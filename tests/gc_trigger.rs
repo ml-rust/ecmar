@@ -38,5 +38,7 @@ fn pending_promise_growth_keeps_gc_runs_linear() -> EcmaResult<()> {
         second <= first * 2 + 8,
         "gc_runs per run is growing: first half {first}, second half {second}"
     );
+    let audit = realm.vm_mut().audit_side_bytes();
+    assert!(audit.is_ok(), "{audit:?}");
     Ok(())
 }

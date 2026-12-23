@@ -377,6 +377,8 @@ pub enum OpCode {
         dst: u16,
         /// Object register.
         obj: u16,
+        /// Base of two consecutive snapshot registers `(shape, proto_epoch)`, or `u16::MAX`.
+        snap: u16,
     },
     /// Returns `true` if `key` still exists on `obj` during `for..in` enumeration.
     ForInHasKey {
@@ -384,8 +386,8 @@ pub enum OpCode {
         dst: u16,
         /// Target object register.
         obj: u16,
-        /// Key array register returned by `ObjectKeys`.
-        keys: u16,
+        /// Base of two consecutive snapshot registers `(shape, proto_epoch)`, or `u16::MAX`.
+        snap: u16,
         /// Key string register.
         key: u16,
     },

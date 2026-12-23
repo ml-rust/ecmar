@@ -1055,7 +1055,7 @@ impl Arm64BaselineEmitter {
         self.patch_b19(ok, ok_pos);
     }
 
-    fn emit_load_ctx(&mut self, dst: u16, depth: u16, slot: u16) {
+    fn emit_load_ctx(&mut self, pc: u32, dst: u16, depth: u16, slot: u16, checked: bool) {
         let mut j_done = None;
         let mut miss = Vec::new();
         if depth <= 8 && usize::from(slot).checked_mul(8).is_some() {
@@ -1084,10 +1084,14 @@ impl Arm64BaselineEmitter {
             self.a.ldr_u64(Reg::X0, Reg::X2, slot_off);
             self.a.mov_imm64(Reg::X10, TAG_EMPTY);
             self.a.cmp_rr(Reg::X0, Reg::X10);
-            let not_empty = self.a.b_cond_rel19(Cond::Ne);
-            self.a.mov_imm64(Reg::X0, TAG_UNDEFINED);
-            let not_empty_pos = self.a.pos();
-            self.patch_b19(not_empty, not_empty_pos);
+            if checked {
+                miss.push(self.a.b_cond_rel19(Cond::Eq));
+            } else {
+                let not_empty = self.a.b_cond_rel19(Cond::Ne);
+                self.a.mov_imm64(Reg::X0, TAG_UNDEFINED);
+                let not_empty_pos = self.a.pos();
+                self.patch_b19(not_empty, not_empty_pos);
+            }
 
             self.a.str_u64(Reg::X0, REGS, reg_off(dst));
             j_done = Some(self.a.b_rel26());
@@ -1097,15 +1101,19 @@ impl Arm64BaselineEmitter {
         for p in miss {
             self.patch_b19(p, slow_pos);
         }
-        self.a.str_u64(FUEL, CTX, OFF_FUEL);
-        self.a.mov_rr(Reg::X0, CTX);
-        self.a.mov_imm64(Reg::X1, u64::from(depth));
-        self.a.mov_imm64(Reg::X2, u64::from(slot));
-        self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
-        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_LOAD_CTX);
-        self.a.blr(Reg::X16);
-        reload_cached_ptrs(&mut self.a);
-        self.a.str_u64(Reg::X0, REGS, reg_off(dst));
+        if checked {
+            self.emit_single_op(pc);
+        } else {
+            self.a.str_u64(FUEL, CTX, OFF_FUEL);
+            self.a.mov_rr(Reg::X0, CTX);
+            self.a.mov_imm64(Reg::X1, u64::from(depth));
+            self.a.mov_imm64(Reg::X2, u64::from(slot));
+            self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
+            self.a.ldr_u64(Reg::X16, Reg::X16, OFF_LOAD_CTX);
+            self.a.blr(Reg::X16);
+            reload_cached_ptrs(&mut self.a);
+            self.a.str_u64(Reg::X0, REGS, reg_off(dst));
+        }
 
         if let Some(j) = j_done {
             let done_pos = self.a.pos();
@@ -1113,7 +1121,7 @@ impl Arm64BaselineEmitter {
         }
     }
 
-    fn emit_store_ctx(&mut self, pc: u32, depth: u16, slot: u16, src: u16) {
+    fn emit_store_ctx(&mut self, pc: u32, depth: u16, slot: u16, src: u16, checked: bool) {
         let mut j_done = None;
         let mut miss = Vec::new();
         if depth <= 8 && usize::from(slot).checked_mul(8).is_some() {
@@ -1139,6 +1147,12 @@ impl Arm64BaselineEmitter {
             miss.push(self.a.b_cond_rel19(Cond::Ls));
 
             let slot_off = ARENA_HDR_PAYLOAD_OFF + usize::from(slot) * 8;
+            if checked {
+                self.a.ldr_u64(Reg::X0, Reg::X2, slot_off);
+                self.a.mov_imm64(Reg::X10, TAG_EMPTY);
+                self.a.cmp_rr(Reg::X0, Reg::X10);
+                miss.push(self.a.b_cond_rel19(Cond::Eq));
+            }
             self.a.ldr_u64(Reg::X3, REGS, reg_off(src));
             self.a.str_u64(Reg::X3, Reg::X2, slot_off);
             self.emit_arena_write_barrier(Reg::X8, Reg::X2, Reg::X3);
@@ -1149,16 +1163,20 @@ impl Arm64BaselineEmitter {
         for p in miss {
             self.patch_b19(p, slow_pos);
         }
-        self.a.str_u64(FUEL, CTX, OFF_FUEL);
-        self.a.ldr_u64(Reg::X3, REGS, reg_off(src));
-        self.a.mov_rr(Reg::X0, CTX);
-        self.a.mov_imm64(Reg::X1, u64::from(depth));
-        self.a.mov_imm64(Reg::X2, u64::from(slot));
-        self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
-        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_STORE_CTX);
-        self.a.blr(Reg::X16);
-        reload_cached_ptrs(&mut self.a);
-        self.emit_check_i32_error(pc);
+        if checked {
+            self.emit_single_op(pc);
+        } else {
+            self.a.str_u64(FUEL, CTX, OFF_FUEL);
+            self.a.ldr_u64(Reg::X3, REGS, reg_off(src));
+            self.a.mov_rr(Reg::X0, CTX);
+            self.a.mov_imm64(Reg::X1, u64::from(depth));
+            self.a.mov_imm64(Reg::X2, u64::from(slot));
+            self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
+            self.a.ldr_u64(Reg::X16, Reg::X16, OFF_STORE_CTX);
+            self.a.blr(Reg::X16);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_i32_error(pc);
+        }
 
         if let Some(j) = j_done {
             let done_pos = self.a.pos();
@@ -2331,8 +2349,14 @@ pub(crate) fn compile_baseline_arm64_bytes(
                 argc,
                 call_ic_idx,
             ),
-            OpCode::LoadCtx { dst, depth, slot } => e.emit_load_ctx(dst, depth, slot),
-            OpCode::StoreCtx { depth, slot, src } => e.emit_store_ctx(pc, depth, slot, src),
+            OpCode::LoadCtx { dst, depth, slot } => e.emit_load_ctx(pc, dst, depth, slot, false),
+            OpCode::LoadCtxChecked {
+                dst, depth, slot, ..
+            } => e.emit_load_ctx(pc, dst, depth, slot, true),
+            OpCode::StoreCtx { depth, slot, src } => e.emit_store_ctx(pc, depth, slot, src, false),
+            OpCode::StoreCtxChecked {
+                depth, slot, src, ..
+            } => e.emit_store_ctx(pc, depth, slot, src, true),
             OpCode::Jump { target } => {
                 let j = e.a.b_rel26();
                 e.pc_patches.push((j, target));

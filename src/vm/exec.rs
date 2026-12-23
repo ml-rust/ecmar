@@ -2345,11 +2345,13 @@ impl Vm {
                     }
                     _ => {
                         let is_async = g.is_async;
+                        let old_regs = g.regs.len();
                         g.state = GeneratorState::Completed;
                         g.regs.clear();
                         g.context = None;
                         g.try_stack.clear();
                         g.pending_throws.clear();
+                        self.heap.account_generator_regs_delta(old_regs, 0);
                         let res = crate::builtins::make_iter_result(self, return_val, true)?;
                         if is_async {
                             let p = self.heap.alloc_promise()?;
@@ -2411,13 +2413,13 @@ impl Vm {
             if !handled {
                 let val = self.pending_exception.take().unwrap_or(return_val);
                 self.pop_frame();
-                if let Some(g) = self.heap.generator_mut(gen_h) {
+                self.heap.update_generator(gen_h, |g| {
                     g.state = GeneratorState::Completed;
                     g.regs.clear();
                     g.context = None;
                     g.try_stack.clear();
                     g.pending_throws.clear();
-                }
+                });
                 let step = crate::builtins::make_iter_result(self, val, true)?;
                 if let Some(p) = async_promise {
                     self.fulfill_promise_plain(p, step);
@@ -2435,21 +2437,21 @@ impl Vm {
             let saved = self.pop_frame_saved();
             match res {
                 Ok(FrameExit::SuspendedYield { value, dst }) => {
-                    if let Some(f) = saved
-                        && let Some(g) = self.heap.generator_mut(gen_h)
-                    {
-                        let extras = f.extras.unwrap_or_default();
-                        g.ip = f.frame.ip;
-                        g.regs = saved_regs;
-                        g.context = f.frame.context();
-                        g.try_stack = extras
-                            .try_stack
-                            .into_iter()
-                            .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
-                            .collect();
-                        g.pending_throws = extras.pending_throws;
-                        g.yield_dst = dst;
-                        g.state = GeneratorState::SuspendedYield;
+                    if let Some(f) = saved {
+                        self.heap.update_generator(gen_h, |g| {
+                            let extras = f.extras.unwrap_or_default();
+                            g.ip = f.frame.ip;
+                            g.regs = saved_regs;
+                            g.context = f.frame.context();
+                            g.try_stack = extras
+                                .try_stack
+                                .into_iter()
+                                .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
+                                .collect();
+                            g.pending_throws = extras.pending_throws;
+                            g.yield_dst = dst;
+                            g.state = GeneratorState::SuspendedYield;
+                        });
                     }
                     let step = crate::builtins::make_iter_result(self, value, false)?;
                     if let Some(p) = async_promise {
@@ -2460,13 +2462,13 @@ impl Vm {
                     }
                 }
                 Ok(FrameExit::Return(val)) => {
-                    if let Some(g) = self.heap.generator_mut(gen_h) {
+                    self.heap.update_generator(gen_h, |g| {
                         g.state = GeneratorState::Completed;
                         g.regs.clear();
                         g.context = None;
                         g.try_stack.clear();
                         g.pending_throws.clear();
-                    }
+                    });
                     let step = crate::builtins::make_iter_result(self, val, true)?;
                     if let Some(p) = async_promise {
                         self.fulfill_promise_plain(p, step);
@@ -2482,13 +2484,13 @@ impl Vm {
                     Ok(JsValue::from_handle(p))
                 }
                 Err(err) => {
-                    if let Some(g) = self.heap.generator_mut(gen_h) {
+                    self.heap.update_generator(gen_h, |g| {
                         g.state = GeneratorState::Completed;
                         g.regs.clear();
                         g.context = None;
                         g.try_stack.clear();
                         g.pending_throws.clear();
-                    }
+                    });
                     if matches!(&err, EcmaError::Thrown(s) if s == Self::GEN_RETURN_SENTINEL) {
                         let val = self.pending_exception.take().unwrap_or(return_val);
                         let step = crate::builtins::make_iter_result(self, val, true)?;
@@ -3502,22 +3504,27 @@ impl Vm {
                 self.coerce_property_key_reg(frame_idx, key)?;
                 self.exec_attach_accessor_key(frame_idx, ctor, key, func, is_static, is_setter)?;
             }
-            OpCode::ObjectKeys { dst, obj } => {
+            OpCode::ObjectKeys { dst, obj, snap } => {
                 let o = self.read_reg(frame_idx, obj);
                 let out = self.op_object_keys(o)?;
-                self.record_for_in_snapshot(frame_idx, out, o);
+                if snap != u16::MAX {
+                    self.record_for_in_snapshot(frame_idx, snap, o);
+                }
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::ForInHasKey {
                 dst,
                 obj,
-                keys,
+                snap,
                 key,
             } => {
                 let o = self.read_reg(frame_idx, obj);
-                let ks = self.read_reg(frame_idx, keys);
                 let k = self.read_reg(frame_idx, key);
-                let has = self.op_for_in_has_key_cached(frame_idx, o, ks, k);
+                let has = if snap != u16::MAX {
+                    self.op_for_in_has_key_cached(frame_idx, snap, o, k)
+                } else {
+                    self.op_for_in_has_key(o, k)
+                };
                 self.write_reg(frame_idx, dst, JsValue::from_bool(has));
             }
             OpCode::AttachMethod {

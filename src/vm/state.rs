@@ -593,6 +593,12 @@ pub struct Vm {
     pub(crate) global_epoch: u64,
     /// Monotonic epoch incremented on prototype-chain mutation or IC weak-clear.
     pub(crate) proto_epoch: u64,
+    /// Bitmask of unmodified built-in iteration protocols (`ITER_INTACT_*`).
+    /// Bit `ITER_GUARD_INIT` is set once watched prototypes have been flagged.
+    pub(crate) iteration_intact: u8,
+    /// Direct-mapped cache of live `ArrayIterator` cursors for inline JIT stepping.
+    pub(crate) fast_array_iters: [crate::heap::FastArrayIter; crate::heap::FAST_ARRAY_ITER_SLOTS],
+
     /// Cached property key string for `Symbol.replace`.
     pub(crate) symbol_replace_key: Option<String>,
     /// Cached property key for well-known `Symbol.hasInstance`.
@@ -659,8 +665,17 @@ pub struct Vm {
     pub(crate) typeof_strings: [Option<Handle>; 8],
     /// Lazily-populated GC-rooted 1-character ASCII string handle cache.
     pub(crate) ascii_chars: [Option<Handle>; 128],
+    /// Heap-stable raw NaN-boxed bits mirror of [`Self::ascii_chars`] for inline JIT access.
+    #[cfg(feature = "jit")]
+    pub(crate) ascii_char_bits: Option<Box<[u64; 128]>>,
     /// Raw NaN-boxed `JsValue` bits of tagged native builtins, indexed by `BuiltinId::index()`.
     pub(crate) builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
+    /// Cached raw NaN-boxed `JsValue` bits of built-in `Function.prototype.call` (`0` when unset).
+    #[cfg(feature = "jit")]
+    pub(crate) fn_call_bits: u64,
+    /// Cached raw NaN-boxed `JsValue` bits of built-in `Function.prototype.apply` (`0` when unset).
+    #[cfg(feature = "jit")]
+    pub(crate) fn_apply_bits: u64,
     /// GC-rooted heap-constant (`String` and `BigInt`) handle cache indexed by `[proto_id][const_idx]`.
     pub(crate) proto_str_cache: Vec<Vec<Option<Handle>>>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
@@ -985,6 +1000,10 @@ impl Vm {
             active_new_target: None,
             global_epoch: 1,
             proto_epoch: 0,
+            iteration_intact: 0,
+            fast_array_iters: [crate::heap::FastArrayIter::default();
+                crate::heap::FAST_ARRAY_ITER_SLOTS],
+
             regexp_fast: Default::default(),
             symbol_replace_key: None,
             symbol_has_instance_key: None,
@@ -1032,7 +1051,13 @@ impl Vm {
             reg_top: 0,
             typeof_strings: [None; 8],
             ascii_chars: [None; 128],
+            #[cfg(feature = "jit")]
+            ascii_char_bits: None,
             builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
+            #[cfg(feature = "jit")]
+            fn_call_bits: 0,
+            #[cfg(feature = "jit")]
+            fn_apply_bits: 0,
             proto_str_cache: Vec::new(),
             temp_roots: Vec::new(),
             host_states: HashMap::new(),
@@ -2566,6 +2591,48 @@ impl Vm {
         }
     }
 
+    /// Lazily caches the built-in `Function.prototype.call` and `Function.prototype.apply`
+    /// handles so JIT call guards can identify them with a single compare.
+    #[cfg(feature = "jit")]
+    pub(crate) fn sync_fn_call_apply_bits(&mut self) {
+        if self.fn_call_bits != 0 && self.fn_apply_bits != 0 {
+            return;
+        }
+        let Some(fp) = self.function_proto else {
+            return;
+        };
+        if self.fn_call_bits == 0
+            && let Some(v) = self.heap.get_own_property(fp, "call", &self.shapes)
+            && let Some(h) = v.as_handle()
+            && let Some(id) = self.heap.native_fn(h)
+            && matches!(
+                self.natives.get(id.0 as usize),
+                Some(NativeCallable::Builtin(f, _))
+                    if std::ptr::fn_addr_eq(*f, crate::builtins::fn_call as BuiltinFn)
+            )
+        {
+            self.fn_call_bits = v.to_bits();
+            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                ctx.fn_call_bits = self.fn_call_bits;
+            }
+        }
+        if self.fn_apply_bits == 0
+            && let Some(v) = self.heap.get_own_property(fp, "apply", &self.shapes)
+            && let Some(h) = v.as_handle()
+            && let Some(id) = self.heap.native_fn(h)
+            && matches!(
+                self.natives.get(id.0 as usize),
+                Some(NativeCallable::Builtin(f, _))
+                    if std::ptr::fn_addr_eq(*f, crate::builtins::fn_apply as BuiltinFn)
+            )
+        {
+            self.fn_apply_bits = v.to_bits();
+            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                ctx.fn_apply_bits = self.fn_apply_bits;
+            }
+        }
+    }
+
     /// Records the observed callee for a call-site inline cache on `proto_id`.
     pub(crate) fn record_call_ic(&mut self, proto_id: u32, call_ic_idx: u16, callee: JsValue) {
         if call_ic_idx == u16::MAX {
@@ -2867,6 +2934,214 @@ impl Vm {
     #[inline]
     pub(crate) fn bump_proto_epoch(&mut self) {
         self.proto_epoch = self.proto_epoch.wrapping_add(1);
+    }
+
+    /// `iteration_intact` bit: `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next` intact.
+    pub(crate) const ITER_INTACT_ARRAY: u8 = 1 << 0;
+    /// `iteration_intact` bit: `Map.prototype[Symbol.iterator]`, `entries`, and `%MapIteratorPrototype%.next` intact.
+    pub(crate) const ITER_INTACT_MAP: u8 = 1 << 1;
+    /// `iteration_intact` bit: `Set.prototype[Symbol.iterator]`, `values`, and `%SetIteratorPrototype%.next` intact.
+    pub(crate) const ITER_INTACT_SET: u8 = 1 << 2;
+    /// `iteration_intact` bit: `String.prototype[Symbol.iterator]` and `%StringIteratorPrototype%.next` intact.
+    pub(crate) const ITER_INTACT_STRING: u8 = 1 << 3;
+    /// `iteration_intact` bit: watched prototypes have been flagged and bits initialized.
+    pub(crate) const ITER_GUARD_INIT: u8 = 1 << 7;
+
+    /// Advances `proto_epoch` and recomputes `iteration_intact` when `handle` is watched.
+    #[inline]
+    pub(crate) fn on_proto_mutated(&mut self, handle: Handle) {
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        if self.heap.is_iter_watched(handle) {
+            self.recompute_iteration_intact();
+        }
+    }
+
+    /// Initializes the iteration-intact guard on first use.
+    #[inline]
+    pub(crate) fn ensure_iteration_guard(&mut self) {
+        if self.iteration_intact & Self::ITER_GUARD_INIT == 0 {
+            self.recompute_iteration_intact();
+        }
+    }
+
+    /// Returns `true` when `val` is the exact built-in function `f`.
+    #[inline]
+    pub(crate) fn is_builtin_fn_addr(&self, val: JsValue, f: BuiltinFn) -> bool {
+        let Some(h) = val.as_handle().filter(|h| h.kind() == HeapKind::NativeFn) else {
+            return false;
+        };
+        let Some(id) = self.heap.native_fn(h) else {
+            return false;
+        };
+        matches!(
+            self.natives.get(id.0 as usize),
+            Some(NativeCallable::Builtin(g, _)) if std::ptr::fn_addr_eq(*g, f)
+        )
+    }
+
+    /// Marks the built-in iteration prototypes with `ITER_WATCHED` and recomputes all
+    /// `ITER_INTACT_*` bits.
+    pub(crate) fn recompute_iteration_intact(&mut self) {
+        let iter_proto = self.iterator_proto;
+        let arr_iter_proto = crate::builtins::array_iter_proto(self);
+        let map_iter_proto = crate::builtins::map_iter_proto(self);
+        let set_iter_proto = crate::builtins::set_iter_proto(self);
+        let str_iter_proto = crate::builtins::string_iter_proto(self);
+
+        for p in [
+            self.array_proto,
+            self.map_proto,
+            self.set_proto,
+            self.string_proto,
+            iter_proto,
+            arr_iter_proto,
+            map_iter_proto,
+            set_iter_proto,
+            str_iter_proto,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.heap.mark_iter_watched(p);
+        }
+
+        let Some(sym_iter) = self.wk.symbol_iterator else {
+            self.iteration_intact = Self::ITER_GUARD_INIT;
+            return;
+        };
+        let Some(ip) = iter_proto else {
+            self.iteration_intact = Self::ITER_GUARD_INIT;
+            return;
+        };
+        let base_next_intact = self
+            .heap
+            .get_own_property_key(ip, self.wk.next, &self.shapes)
+            .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::iter_next_method));
+
+        let sub_proto_clean = |sub: Option<Handle>| -> bool {
+            let Some(sp) = sub else {
+                return false;
+            };
+            self.heap.obj(sp).is_some_and(|o| o.proto() == Some(ip))
+                && self
+                    .heap
+                    .get_own_property_key(sp, self.wk.next, &self.shapes)
+                    .is_none()
+        };
+
+        let mut bits = Self::ITER_GUARD_INIT;
+        if base_next_intact {
+            if sub_proto_clean(arr_iter_proto)
+                && self.array_proto.is_some_and(|ap| {
+                    self.heap
+                        .get_own_property_key(ap, sym_iter, &self.shapes)
+                        .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::arr_values))
+                })
+            {
+                bits |= Self::ITER_INTACT_ARRAY;
+            }
+            if map_iter_proto.is_some_and(|sp| {
+                self.heap.obj(sp).is_some_and(|o| o.proto() == Some(ip))
+                    && self
+                        .heap
+                        .get_own_property_key(sp, self.wk.next, &self.shapes)
+                        .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::map_iter_next))
+            }) && self.map_proto.is_some_and(|mp| {
+                let sym_ok = self
+                    .heap
+                    .get_own_property_key(mp, sym_iter, &self.shapes)
+                    .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::map_entries));
+                let entries_ok = self
+                    .heap
+                    .get_own_property(mp, "entries", &self.shapes)
+                    .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::map_entries));
+                sym_ok && entries_ok
+            }) {
+                bits |= Self::ITER_INTACT_MAP;
+            }
+            if set_iter_proto.is_some_and(|sp| {
+                self.heap.obj(sp).is_some_and(|o| o.proto() == Some(ip))
+                    && self
+                        .heap
+                        .get_own_property_key(sp, self.wk.next, &self.shapes)
+                        .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::set_iter_next))
+            }) && self.set_proto.is_some_and(|sp| {
+                let sym_ok = self
+                    .heap
+                    .get_own_property_key(sp, sym_iter, &self.shapes)
+                    .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::set_values));
+                let values_ok = self
+                    .heap
+                    .get_own_property_key(sp, self.wk.values, &self.shapes)
+                    .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::set_values));
+                sym_ok && values_ok
+            }) {
+                bits |= Self::ITER_INTACT_SET;
+            }
+            if sub_proto_clean(str_iter_proto)
+                && self.string_proto.is_some_and(|stp| {
+                    self.heap
+                        .get_own_property_key(stp, sym_iter, &self.shapes)
+                        .is_some_and(|v| {
+                            self.is_builtin_fn_addr(v, crate::builtins::string_symbol_iterator)
+                        })
+                })
+            {
+                bits |= Self::ITER_INTACT_STRING;
+            }
+        }
+        self.iteration_intact = bits;
+    }
+
+    /// Registers an array iterator in the direct-mapped fast cursor table.
+    #[inline]
+    pub(crate) fn record_fast_array_iter(&mut self, iter_h: Handle, array_h: Handle) {
+        let slot = (iter_h.index() as usize) & (crate::heap::FAST_ARRAY_ITER_SLOTS - 1);
+        let prev = self.fast_array_iters[slot];
+        if prev.iter_bits != 0 {
+            self.write_back_fast_array_iter(prev);
+        }
+        self.fast_array_iters[slot] = crate::heap::FastArrayIter {
+            iter_bits: JsValue::from_handle(iter_h).to_bits(),
+            array_bits: JsValue::from_handle(array_h).to_bits(),
+            index: 0,
+            _pad: 0,
+        };
+    }
+
+    #[inline]
+    fn write_back_fast_array_iter(&mut self, entry: crate::heap::FastArrayIter) {
+        if let Some(prev_h) = JsValue::from_bits(entry.iter_bits).as_handle()
+            && prev_h.kind() == HeapKind::Iterator
+            && let Some(it) = self.heap.iterator_mut(prev_h)
+            && let crate::heap::IteratorSource::Array { index, .. } = &mut it.source
+        {
+            *index = entry.index as usize;
+        }
+    }
+
+    /// Flushes any cached fast cursor for `iter_h` back to its `JsIterator` and clears the slot.
+    #[inline]
+    pub(crate) fn sync_fast_array_iter(&mut self, iter_h: Handle) {
+        let slot = (iter_h.index() as usize) & (crate::heap::FAST_ARRAY_ITER_SLOTS - 1);
+        let entry = self.fast_array_iters[slot];
+        let want = JsValue::from_handle(iter_h).to_bits();
+        if entry.iter_bits == want {
+            self.fast_array_iters[slot] = crate::heap::FastArrayIter::default();
+            self.write_back_fast_array_iter(entry);
+        }
+    }
+
+    /// Flushes and clears all cached fast array iterator cursors (called before GC).
+    #[inline]
+    pub(crate) fn sync_and_clear_fast_array_iters(&mut self) {
+        for slot in 0..crate::heap::FAST_ARRAY_ITER_SLOTS {
+            let entry = self.fast_array_iters[slot];
+            if entry.iter_bits != 0 {
+                self.fast_array_iters[slot] = crate::heap::FastArrayIter::default();
+                self.write_back_fast_array_iter(entry);
+            }
+        }
     }
 
     /// Returns raw pointer and length for `proto_global_ic[proto_id]`.
@@ -3276,29 +3551,41 @@ impl Vm {
             *slot = DirectCallTarget::default();
             return;
         };
-        // A direct call pushes a plain `FRAME_JIT` record: no rest array, no `arguments`
-        // object, no suspension, and no `FrameExtras` (`try`/`with` state), which the
-        // native return path would leak. Class constructors must throw without `new`.
-        // Arrows that capture `this` never carry `FN_FLAG_DIRECT`, so the caller guard
-        // rejects them. Native code cannot run the watchdog closure on a call.
-        let eligible = self.watchdog.is_none()
+        // A direct call pushes a plain `FRAME_JIT` record: no `arguments` object,
+        // no suspension, and no `FrameExtras` (`try`/`with` state), which the native
+        // return path would leak. Class constructors leave `fn_ptr` null so calling
+        // without `new` still throws, while non-derived constructors populate
+        // `construct_fn_ptr`. Arrows that capture `this` never carry `FN_FLAG_DIRECT`,
+        // so the caller guard rejects them. Native code cannot run the watchdog closure.
+        let mut has_try_or_with = false;
+        let mut has_super_call = proto.eval_allow_super_call;
+        let mut has_new_target = false;
+        for op in proto.code.iter() {
+            match op {
+                OpCode::PushTry { .. }
+                | OpCode::PopTry
+                | OpCode::EndFinally { .. }
+                | OpCode::PushWith { .. }
+                | OpCode::PopWith => {
+                    has_try_or_with = true;
+                    break;
+                }
+                OpCode::SuperCall { .. } | OpCode::SuperCallSpread { .. } => {
+                    has_super_call = true;
+                }
+                OpCode::LoadNewTarget { .. } => {
+                    has_new_target = true;
+                }
+                _ => {}
+            }
+        }
+        let base_eligible = self.watchdog.is_none()
             && !proto.is_generator
             && !proto.is_async
-            && !proto.has_rest
-            && !proto.is_class_ctor
             && proto.arguments_reg.is_none()
-            && !proto.code.iter().any(|op| {
-                matches!(
-                    op,
-                    OpCode::PushTry { .. }
-                        | OpCode::PopTry
-                        | OpCode::EndFinally { .. }
-                        | OpCode::PushWith { .. }
-                        | OpCode::PopWith
-                )
-            });
+            && !has_try_or_with;
         let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
-        let fn_ptr = if eligible {
+        let entry_ptr = if base_eligible {
             self.jit_table
                 .get(idx)
                 .and_then(Option::as_ref)
@@ -3310,15 +3597,27 @@ impl Vm {
         } else {
             std::ptr::null()
         };
+        let fn_ptr = if !proto.is_class_ctor {
+            entry_ptr
+        } else {
+            std::ptr::null()
+        };
+        let construct_fn_ptr = if !proto.is_arrow && !has_super_call && !has_new_target {
+            entry_ptr
+        } else {
+            std::ptr::null()
+        };
         let (global_ics_ptr, global_ics_len) = self
             .proto_global_ic
             .get(idx)
             .map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len()));
         *slot = DirectCallTarget {
             fn_ptr,
+            construct_fn_ptr,
             reg_count: u32::from(proto.reg_count),
             param_count: u32::from(proto.param_count),
             is_strict: u32::from(proto.is_strict || proto.is_arrow),
+            has_rest: u32::from(proto.has_rest),
             global_ics_ptr,
             global_ics_len,
         };
@@ -4025,10 +4324,17 @@ impl Vm {
         }
     }
 
+    /// Runs a full GC and verifies `Heap::side_bytes` matches the exact live external payload sum.
+    pub fn audit_side_bytes(&mut self) -> Result<(), String> {
+        self.collect_garbage();
+        self.heap.audit_side_bytes()
+    }
+
     /// Collects all GC roots and runs a full major mark-sweep collection, also reclaiming
     /// unreachable `FunctionProto`s, `proto_str_cache` rows, `template_cache` entries,
     /// and dead `NativeCallable` / `native_props` / `native_protos` entries.
     pub fn collect_garbage(&mut self) -> usize {
+        self.sync_and_clear_fast_array_iters();
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
         self.gather_gc_roots(&mut roots, false);
         let mut live_protos = vec![false; self.protos.len()];
@@ -4138,6 +4444,7 @@ impl Vm {
         if self.heap.can_minor_collect() {
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
             self.gather_gc_roots(&mut roots, true);
+            self.sync_and_clear_fast_array_iters();
             let reclaimed = self.heap.collect_minor_garbage(
                 &roots,
                 &self.array_props,
@@ -4226,8 +4533,12 @@ impl Vm {
         let val = match self.protos.get(p_idx).and_then(|p| p.constants.get(c_idx)) {
             Some(Constant::BigInt(n)) => self.heap.alloc_js_bigint(n.clone())?,
             Some(Constant::String(s)) => {
-                let s = s.to_string();
-                self.heap.alloc_string(s)?
+                if s.len() == 1 && s.is_ascii() {
+                    self.get_or_alloc_ascii_char(s.as_bytes()[0])?
+                } else {
+                    let s = s.to_string();
+                    self.heap.alloc_string(s)?
+                }
             }
             _ => self.heap.alloc_string(String::new())?,
         };
@@ -4303,6 +4614,23 @@ impl Vm {
             *slot = val.as_handle();
         }
         Ok(val)
+    }
+
+    /// Preallocates all 128 GC-rooted single-character ASCII strings and returns a stable
+    /// pointer to their raw NaN-boxed `JsValue` bits for inline JIT `str[i]` reads.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ensure_ascii_char_bits(&mut self) -> Option<*const u64> {
+        if let Some(bits) = &self.ascii_char_bits {
+            return Some(bits.as_ptr());
+        }
+        let mut bits = Box::new([JsValue::undefined().to_bits(); 128]);
+        for b in 0u8..128 {
+            let val = self.get_or_alloc_ascii_char(b).ok()?;
+            bits[b as usize] = val.to_bits();
+        }
+        let ptr = bits.as_ptr();
+        self.ascii_char_bits = Some(bits);
+        Some(ptr)
     }
 
     /// Converts a property key value to its internal string storage key.

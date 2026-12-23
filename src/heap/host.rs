@@ -9,16 +9,12 @@ use super::arena_store::{
 use super::fn_cell;
 use super::{
     INLINE_PROP_SLOTS, IteratorSource, JsString, NativeGcTables, PromiseReaction, PromiseState,
-    WEAK_MAP_ENTRY_BYTES, WEAK_SET_ENTRY_BYTES,
 };
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::gc::header::{word0_shape, word1_proto, word1_storage};
 use crate::gc::{Arena, CellFlags, Collection, GcHost, Tracer, WeakSweep, WeakView};
 use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
-
-/// Estimated byte footprint charged per `FinalizationRegistry` entry.
-const FINALIZATION_ENTRY_BYTES: usize = 24;
 
 /// Post-mark callback invoked before ephemeron convergence and weak sweeping.
 pub type ExtraRootsHook<'a> =
@@ -662,9 +658,9 @@ impl GcHost for HeapGcHost<'_> {
             if let Some(wm) = self.tables.weak_maps.get_mut(payload_idx) {
                 let before_len = wm.entries.len();
                 wm.entries.retain(|k, _| weak.is_live(k.index()));
-                reclaimed = reclaimed.saturating_add(
-                    before_len.saturating_sub(wm.entries.len()) * WEAK_MAP_ENTRY_BYTES,
-                );
+                reclaimed = reclaimed.saturating_add(super::arena_store::weak_map_side_cost(
+                    before_len.saturating_sub(wm.entries.len()),
+                ));
             }
         }
 
@@ -673,9 +669,9 @@ impl GcHost for HeapGcHost<'_> {
             if let Some(ws) = self.tables.weak_sets.get_mut(payload_idx) {
                 let before_len = ws.entries.len();
                 ws.entries.retain(|k| weak.is_live(k.index()));
-                reclaimed = reclaimed.saturating_add(
-                    before_len.saturating_sub(ws.entries.len()) * WEAK_SET_ENTRY_BYTES,
-                );
+                reclaimed = reclaimed.saturating_add(super::arena_store::weak_set_side_cost(
+                    before_len.saturating_sub(ws.entries.len()),
+                ));
             }
         }
 
@@ -694,9 +690,9 @@ impl GcHost for HeapGcHost<'_> {
                     }
                 }
                 fr.entries = alive;
-                reclaimed = reclaimed.saturating_add(
-                    before_len.saturating_sub(fr.entries.len()) * FINALIZATION_ENTRY_BYTES,
-                );
+                reclaimed = reclaimed.saturating_add(super::arena_store::finalization_side_cost(
+                    before_len.saturating_sub(fr.entries.len()),
+                ));
             }
         }
 

@@ -90,6 +90,8 @@ impl CellFlags {
     ///
     /// The sweeper reports such a cell to [`crate::gc::GcHost::cell_freed`].
     pub const HAS_SPARSE_DATA: Self = Self(1 << 6);
+    /// The object is watched by the VM's iteration-intact guard.
+    pub const ITER_WATCHED: Self = Self(1 << 7);
 
     /// Returns the raw flag byte.
     pub const fn bits(self) -> u8 {

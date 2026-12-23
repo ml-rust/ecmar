@@ -9,19 +9,21 @@
 use std::mem::offset_of;
 
 use cranelift_codegen::ir::{
-    Block, InstBuilder, MemFlagsData, SigRef, StackSlotData, StackSlotKind, Value,
+    Block, BlockArg, InstBuilder, MemFlagsData, SigRef, StackSlotData, StackSlotKind, Value,
     condcodes::IntCC, types,
 };
 use cranelift_frontend::FunctionBuilder;
 
 use super::{
-    INLINE_PROP_SLOTS, IrState, OBJECT_HANDLE_PREFIX, STRING_HANDLE_PREFIX, TAG_EMPTY,
-    TAG_UNDEFINED, emit_arena_object_hdr, emit_arena_slot_addr, emit_arena_write_barrier,
+    ARRAY_HANDLE_PREFIX, FUNCTION_HANDLE_PREFIX, INLINE_PROP_SLOTS, IrState, OBJECT_HANDLE_PREFIX,
+    STRING_HANDLE_PREFIX, TAG_BOOL, TAG_EMPTY, TAG_INT, TAG_PREFIX_MASK, TAG_UNDEFINED,
+    emit_arena_kind_hdr, emit_arena_object_hdr, emit_arena_slot_addr, emit_arena_write_barrier,
     emit_cond_branch_with_loop_edges,
 };
 use crate::bytecode::OpCode;
 use crate::gc::header::{CellFlags, CellState, encode_word0};
 use crate::gc::size_class::SizeClass;
+use crate::heap::{FAST_ARRAY_ITER_SLOTS, FAST_META_ARRAY, FastArrayIter};
 use crate::jit::ir::{ObjectLiteralInitAction, VirtualAllocKind};
 use crate::jit::runtime::{
     ITER_STEP_DONE, ITER_STEP_OBJECT, JitAllocState, JitContext, JitHelpers, SPREAD_CALL,
@@ -222,6 +224,45 @@ fn emit_call_spread(
         None => builder.ins().iconst(types::I64, TAG_UNDEFINED),
     };
     let args_v = state.read_reg(builder, args_arr, pc)?;
+    if kind == SPREAD_CALL {
+        let slow_blk = builder.create_block();
+        let done_blk = builder.create_block();
+        let (slot_ptr, len_i32) =
+            super::emit_load_dense_array_args(builder, state, args_v, true, slow_blk);
+        super::emit_direct_call_sequence_ext(
+            builder,
+            state,
+            pc,
+            callee_v,
+            this_v,
+            &[],
+            Some((slot_ptr, len_i32)),
+            None,
+            false,
+            false,
+            slow_blk,
+            done_blk,
+        )?;
+
+        builder.switch_to_block(slow_blk);
+        let kind_v = imm32(builder, kind);
+        let pc_v = imm32(builder, pc);
+        let slow_res = call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, call_spread),
+            state.sigs.call_spread,
+            &[state.ctx_ptr, kind_v, callee_v, this_v, args_v, pc_v],
+        )?;
+        builder.def_var(state.tmp_i64, slow_res);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(done_blk);
+        let final_res = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, final_res, pc + 1)?;
+        return Some(false);
+    }
     let kind_v = imm32(builder, kind);
     let pc_v = imm32(builder, pc);
     let res = call_helper(
@@ -694,6 +735,173 @@ fn emit_runtime_op(
     Some(false)
 }
 
+/// Exact integer limit representable losslessly in an IEEE-754 `f64` register.
+const FOR_IN_MAX_EXACT_EPOCH: u64 = 1u64 << 53;
+
+/// Lowers `OpCode::ObjectKeys` and records `(shape, proto_epoch)` into `regs[snap..=snap+1]`.
+fn emit_object_keys(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    obj: u16,
+    snap: u16,
+) -> Option<bool> {
+    let obj_v = state.read_reg(builder, obj, pc)?;
+    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+    let res = call_runtime_op(builder, state, pc, RuntimeOp::ObjectKeys, 0, obj_v, undef_v)?;
+    state.write_reg(builder, dst, res, pc + 1)?;
+    if snap == u16::MAX {
+        return Some(false);
+    }
+
+    let miss_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    builder.append_block_param(done_blk, types::I64);
+    builder.append_block_param(done_blk, types::I64);
+
+    let (_off, _hdr, shape_i32) =
+        emit_arena_object_hdr(builder, state, obj_v, miss_blk, CellFlags::DICT_MODE.bits());
+    let epoch_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, proto_epoch_ptr) as i32,
+    );
+    let epoch_u64 = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+    let max_epoch = builder
+        .ins()
+        .iconst(types::I64, FOR_IN_MAX_EXACT_EPOCH as i64);
+    let epoch_ok = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, epoch_u64, max_epoch);
+    let hit_blk = builder.create_block();
+    builder.ins().brif(epoch_ok, hit_blk, &[], miss_blk, &[]);
+
+    builder.switch_to_block(hit_blk);
+    let shape_u64 = builder.ins().uextend(types::I64, shape_i32);
+    let tag_int = builder.ins().iconst(types::I64, TAG_INT);
+    let shape_smi = builder.ins().bor(shape_u64, tag_int);
+    let epoch_f64 = builder.ins().fcvt_from_uint(types::F64, epoch_u64);
+    let epoch_bits = builder
+        .ins()
+        .bitcast(types::I64, MemFlagsData::new(), epoch_f64);
+    builder.ins().jump(
+        done_blk,
+        &[BlockArg::Value(shape_smi), BlockArg::Value(epoch_bits)],
+    );
+
+    builder.switch_to_block(miss_blk);
+    let undef_s = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+    let undef_e = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+    builder.ins().jump(
+        done_blk,
+        &[BlockArg::Value(undef_s), BlockArg::Value(undef_e)],
+    );
+
+    builder.switch_to_block(done_blk);
+    let snap_shape = builder.block_params(done_blk)[0];
+    let snap_epoch = builder.block_params(done_blk)[1];
+    state.write_reg(builder, snap, snap_shape, pc + 1)?;
+    state.write_reg(builder, snap + 1, snap_epoch, pc + 1)?;
+    Some(false)
+}
+
+/// Lowers `OpCode::ForInHasKey` with an inline shape + `proto_epoch` guard.
+fn emit_for_in_has_key(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    obj: u16,
+    snap: u16,
+    key: u16,
+) -> Option<bool> {
+    if snap == u16::MAX {
+        return emit_runtime_op(
+            builder,
+            state,
+            pc,
+            RuntimeOp::ForInHasKey,
+            0,
+            Some(obj),
+            Some(key),
+            Some(dst),
+        );
+    }
+
+    let obj_v = state.read_reg(builder, obj, pc)?;
+    let snap_shape_v = state.read_reg(builder, snap, pc)?;
+    let snap_epoch_v = state.read_reg(builder, snap + 1, pc)?;
+
+    let check_obj_blk = builder.create_block();
+    let check_epoch_blk = builder.create_block();
+    let hit_blk = builder.create_block();
+    let slow_blk = builder.create_block();
+    let done_blk = builder.create_block();
+    builder.append_block_param(done_blk, types::I64);
+
+    let prefix_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+    let masked = builder.ins().band(snap_shape_v, prefix_mask);
+    let has_int_tag = builder.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+    builder
+        .ins()
+        .brif(has_int_tag, check_obj_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_obj_blk);
+    let (_off, _hdr, cur_shape_i32) =
+        emit_arena_object_hdr(builder, state, obj_v, slow_blk, CellFlags::DICT_MODE.bits());
+    let snap_shape_i32 = builder.ins().ireduce(types::I32, snap_shape_v);
+    let shape_ok = builder
+        .ins()
+        .icmp(IntCC::Equal, cur_shape_i32, snap_shape_i32);
+    builder
+        .ins()
+        .brif(shape_ok, check_epoch_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_epoch_blk);
+    let epoch_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, proto_epoch_ptr) as i32,
+    );
+    let cur_epoch_u64 = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+    let max_epoch = builder
+        .ins()
+        .iconst(types::I64, FOR_IN_MAX_EXACT_EPOCH as i64);
+    let epoch_in_range =
+        builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, cur_epoch_u64, max_epoch);
+    let cur_epoch_f64 = builder.ins().fcvt_from_uint(types::F64, cur_epoch_u64);
+    let cur_epoch_bits = builder
+        .ins()
+        .bitcast(types::I64, MemFlagsData::new(), cur_epoch_f64);
+    let epoch_eq = builder
+        .ins()
+        .icmp(IntCC::Equal, cur_epoch_bits, snap_epoch_v);
+    let epoch_ok = builder.ins().band(epoch_in_range, epoch_eq);
+    builder.ins().brif(epoch_ok, hit_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(hit_blk);
+    let true_v = builder.ins().iconst(types::I64, TAG_BOOL | 1);
+    builder.ins().jump(done_blk, &[BlockArg::Value(true_v)]);
+
+    builder.switch_to_block(slow_blk);
+    let key_v = state.read_reg(builder, key, pc)?;
+    let slow_res = call_runtime_op(builder, state, pc, RuntimeOp::ForInHasKey, 0, obj_v, key_v)?;
+    builder.ins().jump(done_blk, &[BlockArg::Value(slow_res)]);
+
+    builder.switch_to_block(done_blk);
+    let out_v = builder.block_params(done_blk)[0];
+    state.write_reg(builder, dst, out_v, pc + 1)?;
+    Some(false)
+}
 /// Lowers `OpCode::ToString`. A string operand passes through inline.
 fn emit_to_string(
     builder: &mut FunctionBuilder<'_>,
@@ -735,14 +943,104 @@ fn emit_construct(
     base: u16,
     argc: u16,
 ) -> Option<bool> {
+    use crate::jit::runtime::DirectCallTarget;
+
     let callee_v = state.read_reg(builder, callee, pc)?;
+    let mut arg_vals = Vec::with_capacity(argc as usize);
+    for i in 0..argc {
+        arg_vals.push(state.read_reg(builder, base + i, pc)?);
+    }
+
+    let slow_blk = builder.create_block();
+    let check_target_blk = builder.create_block();
+    let alloc_blk = builder.create_block();
+    let call_blk = builder.create_block();
+    let done_blk = builder.create_block();
+
+    // Quick guard: callee is a direct-callable Function with a non-null `construct_fn_ptr`.
+    let (_fn_off, fn_hdr) =
+        emit_arena_kind_hdr(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, slow_blk);
+    let proto_id = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
+    let fn_flags = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), fn_hdr, 7);
+    let direct_bit = builder
+        .ins()
+        .band_imm_s(fn_flags, i64::from(crate::heap::FN_FLAG_DIRECT.bits()));
+    let is_direct = builder.ins().icmp_imm_s(IntCC::NotEqual, direct_bit, 0);
+    builder
+        .ins()
+        .brif(is_direct, check_target_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_target_blk);
+    let dt_len = load_ctx_word(
+        builder,
+        state,
+        state.ptr_ty,
+        offset_of!(JitContext, direct_targets_len),
+    );
+    let proto_idx_v = if state.ptr_ty == types::I32 {
+        proto_id
+    } else {
+        builder.ins().uextend(state.ptr_ty, proto_id)
+    };
+    let in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, proto_idx_v, dt_len);
+    let load_dt_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(in_bounds, load_dt_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(load_dt_blk);
+    let dt_ptr = load_ctx_word(
+        builder,
+        state,
+        state.ptr_ty,
+        offset_of!(JitContext, direct_targets_ptr),
+    );
+    let dt_stride = builder
+        .ins()
+        .iconst(state.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
+    let dt_off = builder.ins().imul(proto_idx_v, dt_stride);
+    let target_ptr = builder.ins().iadd(dt_ptr, dt_off);
+    let ctor_fn_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        target_ptr,
+        offset_of!(DirectCallTarget, construct_fn_ptr) as i32,
+    );
+    let has_ctor = builder.ins().icmp_imm_s(IntCC::NotEqual, ctor_fn_ptr, 0);
+    builder.ins().brif(has_ctor, alloc_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(alloc_blk);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    let alloc_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, alloc_ctor_instance));
+    let alloc_inst = builder.ins().call_indirect(
+        state.sigs.alloc_ctor_instance,
+        alloc_fn,
+        &[state.ctx_ptr, callee_v],
+    );
+    let inst_val = *builder.inst_results(alloc_inst).first()?;
+    state.reload_fast_meta(builder);
+    let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, inst_val, TAG_EMPTY);
+    builder.ins().brif(is_empty, slow_blk, &[], call_blk, &[]);
+
+    builder.switch_to_block(call_blk);
+    super::emit_direct_call_sequence_ext(
+        builder, state, pc, callee_v, inst_val, &arg_vals, None, None, false, true, slow_blk,
+        done_blk,
+    )?;
+
+    builder.switch_to_block(slow_blk);
     let args_ptr = if argc > 0 {
         let ptr = builder.ins().stack_addr(state.ptr_ty, state.args_slot?, 0);
-        for i in 0..argc {
-            let v = state.read_reg(builder, base + i, pc)?;
+        for (i, &v) in arg_vals.iter().enumerate() {
             builder
                 .ins()
-                .store(MemFlagsData::trusted(), v, ptr, i32::from(i) * 8);
+                .store(MemFlagsData::trusted(), v, ptr, (i as i32) * 8);
         }
         ptr
     } else {
@@ -750,7 +1048,7 @@ fn emit_construct(
     };
     let argc_v = imm32(builder, u32::from(argc));
     let pc_v = imm32(builder, pc);
-    let res = call_helper(
+    let slow_res = call_helper(
         builder,
         state,
         pc,
@@ -758,7 +1056,12 @@ fn emit_construct(
         state.sigs.construct,
         &[state.ctx_ptr, callee_v, args_ptr, argc_v, pc_v],
     )?;
-    state.write_reg(builder, dst, res, pc + 1)?;
+    builder.def_var(state.tmp_i64, slow_res);
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(done_blk);
+    let final_res = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, final_res, pc + 1)?;
     Some(false)
 }
 
@@ -785,10 +1088,178 @@ fn emit_iterator_next(
                 blocks.get(s.after_pc as usize).copied().flatten().is_some()
                     && blocks.get(s.done_pc as usize).copied().flatten().is_some()
             });
+    let Some(site) = site else {
+        let out_slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let out_ptr = builder.ins().stack_addr(state.ptr_ty, out_slot, 0);
+        let unboxed = imm32(builder, 0);
+        let pc_v = imm32(builder, pc);
+        let _status = call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, iterator_next),
+            state.sigs.iterator_next,
+            &[state.ctx_ptr, iter_v, input_v, out_ptr, unboxed, pc_v],
+        )?;
+        let out = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), out_ptr, 0);
+        state.write_reg(builder, dst, out, pc + 1)?;
+        return Some(false);
+    };
+
+    let old = state.read_reg(builder, site.val_reg, pc)?;
+    let slow_block = builder.create_block();
+    let unboxed_block = builder.create_block();
+    builder.append_block_param(unboxed_block, types::I64);
+    builder.append_block_param(unboxed_block, types::I8);
+    let object_block = builder.create_block();
+
+    // Inline fast path: single bit test on `Vm::iteration_intact` + direct-mapped
+    // `FastArrayIter` cursor + dense `FAST_META_ARRAY` load.
+    let intact_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, iteration_intact_ptr) as i32,
+    );
+    let intact = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), intact_ptr, 0);
+    let intact_bit = builder
+        .ins()
+        .band_imm_s(intact, i64::from(Vm::ITER_INTACT_ARRAY));
+    let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, intact_bit, 0);
+    let check_slot_block = builder.create_block();
+    builder
+        .ins()
+        .brif(arr_intact, check_slot_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(check_slot_block);
+    let table_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, fast_array_iters_ptr) as i32,
+    );
+    let iter_idx = builder
+        .ins()
+        .band_imm_s(iter_v, (FAST_ARRAY_ITER_SLOTS - 1) as i64);
+    let iter_idx_ptr = if state.ptr_ty == types::I32 {
+        builder.ins().ireduce(types::I32, iter_idx)
+    } else {
+        iter_idx
+    };
+    let entry_size = builder
+        .ins()
+        .iconst(state.ptr_ty, std::mem::size_of::<FastArrayIter>() as i64);
+    let entry_off = builder.ins().imul(iter_idx_ptr, entry_size);
+    let entry_ptr = builder.ins().iadd(table_ptr, entry_off);
+    let slot_iter = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(FastArrayIter, iter_bits) as i32,
+    );
+    let slot_hit = builder.ins().icmp(IntCC::Equal, slot_iter, iter_v);
+    let check_arr_block = builder.create_block();
+    builder
+        .ins()
+        .brif(slot_hit, check_arr_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(check_arr_block);
+    let arr_v = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(FastArrayIter, array_bits) as i32,
+    );
+    let cur_idx = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        entry_ptr,
+        offset_of!(FastArrayIter, index) as i32,
+    );
+    let (_arr_off, arr_hdr) =
+        emit_arena_kind_hdr(builder, state, arr_v, ARRAY_HANDLE_PREFIX, slow_block);
+    let tag = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), arr_hdr, 0);
+    let arr_len = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
+    let data_ptr = builder
+        .ins()
+        .load(state.ptr_ty, MemFlagsData::trusted(), arr_hdr, 24);
+    let want_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+    let is_arr = builder.ins().icmp(IntCC::Equal, tag, want_tag);
+    let len_ok = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, arr_len, i64::from(u32::MAX as i32));
+    let ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, data_ptr, 0);
+    let dense_ok = builder.ins().band(is_arr, len_ok);
+    let dense_ok = builder.ins().band(dense_ok, ptr_ok);
+    let bounds_block = builder.create_block();
+    builder
+        .ins()
+        .brif(dense_ok, bounds_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(bounds_block);
+    let in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, cur_idx, arr_len);
+    let load_elem_block = builder.create_block();
+    let inline_done_block = builder.create_block();
+    builder
+        .ins()
+        .brif(in_bounds, load_elem_block, &[], inline_done_block, &[]);
+
+    builder.switch_to_block(inline_done_block);
+    let done_one = builder.ins().iconst(types::I8, 1);
+    builder.ins().jump(
+        unboxed_block,
+        &[BlockArg::Value(old), BlockArg::Value(done_one)],
+    );
+
+    builder.switch_to_block(load_elem_block);
+    let idx_ptr = if state.ptr_ty == types::I32 {
+        cur_idx
+    } else {
+        builder.ins().uextend(state.ptr_ty, cur_idx)
+    };
+    let elem_off = builder.ins().ishl_imm_s(idx_ptr, 3);
+    let elem_ptr = builder.ins().iadd(data_ptr, elem_off);
+    let elem = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), elem_ptr, 0);
+    let hole = builder.ins().iconst(types::I64, TAG_EMPTY);
+    let not_hole = builder.ins().icmp(IntCC::NotEqual, elem, hole);
+    let commit_block = builder.create_block();
+    builder
+        .ins()
+        .brif(not_hole, commit_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(commit_block);
+    let next_idx = builder.ins().iadd_imm_s(cur_idx, 1);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        next_idx,
+        entry_ptr,
+        offset_of!(FastArrayIter, index) as i32,
+    );
+    let done_zero = builder.ins().iconst(types::I8, 0);
+    builder.ins().jump(
+        unboxed_block,
+        &[BlockArg::Value(elem), BlockArg::Value(done_zero)],
+    );
+
+    // Slow path: call `jit_iterator_next`.
+    builder.switch_to_block(slow_block);
     let out_slot =
         builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
     let out_ptr = builder.ins().stack_addr(state.ptr_ty, out_slot, 0);
-    let unboxed = imm32(builder, u32::from(site.is_some()));
+    let unboxed = imm32(builder, 1);
     let pc_v = imm32(builder, pc);
     let status = call_helper(
         builder,
@@ -801,26 +1272,27 @@ fn emit_iterator_next(
     let out = builder
         .ins()
         .load(types::I64, MemFlagsData::trusted(), out_ptr, 0);
-    let Some(site) = site else {
-        state.write_reg(builder, dst, out, pc + 1)?;
-        return Some(false);
-    };
-
     let is_object = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, status, i64::from(ITER_STEP_OBJECT));
-    let object_block = builder.create_block();
-    let unboxed_block = builder.create_block();
+    let slow_unboxed_block = builder.create_block();
     builder
         .ins()
-        .brif(is_object, object_block, &[], unboxed_block, &[]);
+        .brif(is_object, object_block, &[], slow_unboxed_block, &[]);
 
-    builder.switch_to_block(unboxed_block);
-    let done = builder
+    builder.switch_to_block(slow_unboxed_block);
+    let slow_done = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, status, i64::from(ITER_STEP_DONE));
-    let old = state.read_reg(builder, site.val_reg, pc)?;
-    let value = builder.ins().select(done, old, out);
+    let slow_value = builder.ins().select(slow_done, old, out);
+    builder.ins().jump(
+        unboxed_block,
+        &[BlockArg::Value(slow_value), BlockArg::Value(slow_done)],
+    );
+
+    builder.switch_to_block(unboxed_block);
+    let value = builder.block_params(unboxed_block)[0];
+    let done = builder.block_params(unboxed_block)[1];
     state.write_reg(builder, site.val_reg, value, site.after_pc)?;
     let done_bits = state.box_bool(builder, done);
     state.write_reg(builder, site.done_reg, done_bits, site.after_pc)?;
@@ -1048,31 +1520,15 @@ pub(super) fn emit(
             Some(val),
             None,
         ),
-        OpCode::ObjectKeys { dst, obj } => emit_runtime_op(
-            builder,
-            state,
-            pc,
-            R::ObjectKeys,
-            0,
-            Some(obj),
-            None,
-            Some(dst),
-        ),
+        OpCode::ObjectKeys { dst, obj, snap } => {
+            emit_object_keys(builder, state, pc, dst, obj, snap)
+        }
         OpCode::ForInHasKey {
             dst,
             obj,
-            keys: _,
+            snap,
             key,
-        } => emit_runtime_op(
-            builder,
-            state,
-            pc,
-            R::ForInHasKey,
-            0,
-            Some(obj),
-            Some(key),
-            Some(dst),
-        ),
+        } => emit_for_in_has_key(builder, state, pc, dst, obj, snap, key),
         OpCode::NewRegExp {
             dst,
             pattern_idx,

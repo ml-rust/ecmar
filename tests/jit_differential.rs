@@ -2704,3 +2704,1620 @@ acc.join(",");
         assert_eq!(got, want, "self re-entrant recompile and disable [{name}]");
     }
 }
+
+#[test]
+fn for_in_snapshot_outer_loop_and_exits() {
+    let source = r#"
+function many(o, n) {
+  let c = 0;
+  for (let i = 0; i < n; i++) {
+    for (const k in o) {
+      c += k.length;
+    }
+  }
+  return c;
+}
+
+function exits(o, p) {
+  let out = [];
+  outer: for (const a in o) {
+    for (const b in p) {
+      if (a === "bb" && b === "y") continue outer;
+      if (a === "ccc" && b === "y") break outer;
+      out.push(a + ":" + b);
+    }
+  }
+  let ret = function () {
+    for (const a in o) {
+      for (const b in p) {
+        if (a === "bb" && b === "y") return a + b;
+      }
+    }
+    return "none";
+  }();
+  let caught = "none";
+  try {
+    for (const a in o) {
+      for (const b in p) {
+        if (a === "ccc" && b === "x") throw a + b;
+      }
+    }
+  } catch (e) {
+    caught = e;
+  }
+  return out.join(",") + "|" + ret + "|" + caught;
+}
+
+function deleteDuringLoop(make) {
+  const o = make();
+  const seen = [];
+  for (const k in o) {
+    seen.push(k);
+    if (k === "a") delete o.c;
+  }
+  return seen.join(",");
+}
+
+function protoMutateDuringLoop() {
+  const proto = { p1: 1, p2: 2 };
+  const o = Object.create(proto);
+  o.a = 1;
+  o.b = 2;
+  const seen = [];
+  for (const k in o) {
+    seen.push(k);
+    if (k === "a") delete proto.p2;
+  }
+  return seen.join(",");
+}
+
+function* genForIn(o) {
+  for (const k in o) {
+    yield k;
+  }
+}
+
+function runGen() {
+  const o = { a: 1, b: 2, c: 3, d: 4 };
+  const g = genForIn(o);
+  const seen = [];
+  seen.push(g.next().value);
+  delete o.c;
+  for (const v of g) {
+    seen.push(v);
+  }
+  return seen.join(",");
+}
+
+const o = { a: 1, bb: 2, ccc: 3, dddd: 4 };
+const p = { x: 1, y: 2, z: 3 };
+let r = 0;
+for (let i = 0; i < 60; i++) {
+  r += many(o, 40);
+}
+const del = [];
+for (let i = 0; i < 80; i++) {
+  del.push(deleteDuringLoop(() => ({ a: 1, b: 2, c: 3, d: 4 })));
+}
+[
+  r,
+  exits(o, p),
+  del[0],
+  del[del.length - 1],
+  protoMutateDuringLoop(),
+  runGen(),
+].join("||");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "for..in snapshot outer loop and exits [{name}]");
+    }
+}
+
+#[test]
+fn iterator_guard_replace_restore_and_spread() {
+    let source = r#"
+function sumForOf(arr) {
+  let s = 0;
+  for (const x of arr) s += x;
+  return s;
+}
+
+function spreadAll(arr) {
+  const f = (a, b, c) => a + b + c;
+  return [...arr].join(",") + "|" + f(...arr);
+}
+
+const arr = [1, 2, 3];
+const arrIterProto = Object.getPrototypeOf(arr[Symbol.iterator]());
+const iterProto = Object.getPrototypeOf(arrIterProto);
+const origBaseNext = iterProto.next;
+
+// Warm up fast path
+let warm = 0;
+for (let i = 0; i < 60; i++) warm += sumForOf(arr);
+
+// 1. Replace ArrayIteratorPrototype.next before loop and between two spreads
+const s1 = spreadAll(arr);
+let calls = 0;
+arrIterProto.next = function () {
+  calls++;
+  if (calls === 1) return { value: 10, done: false };
+  if (calls === 2) return { value: 20, done: false };
+  if (calls === 3) return { value: 30, done: false };
+  calls = 0;
+  return { value: undefined, done: true };
+};
+const s2 = spreadAll(arr);
+const beforeLoop = sumForOf(arr);
+
+// Restore
+delete arrIterProto.next;
+const s3 = spreadAll(arr);
+const restoredSum = sumForOf(arr);
+
+// 2. Replace ArrayIteratorPrototype.next inside a hot loop
+function mutateInsideLoop(a) {
+  let out = [];
+  for (const x of a) {
+    out.push(x);
+    if (x === 2) {
+      let n = 0;
+      arrIterProto.next = function () {
+        n++;
+        if (n === 1) return { value: 99, done: false };
+        return { value: undefined, done: true };
+      };
+    }
+  }
+  delete arrIterProto.next;
+  return out.join(",");
+}
+const inside = mutateInsideLoop([1, 2, 3, 4]);
+
+// 3. Map iterator override & restore
+const m = new Map([["a", 1], ["b", 2]]);
+const mapIterProto = Object.getPrototypeOf(m[Symbol.iterator]());
+const origMapNext = mapIterProto.next;
+const mapBefore = [...m].map(e => e[0] + e[1]).join(",");
+let mCalls = 0;
+mapIterProto.next = function () {
+  mCalls++;
+  if (mCalls === 1) return { value: ["z", 9], done: false };
+  mCalls = 0;
+  return { value: undefined, done: true };
+};
+const mapOverridden = [...m].map(e => e[0] + e[1]).join(",");
+mapIterProto.next = origMapNext;
+const mapRestored = [...m].map(e => e[0] + e[1]).join(",");
+
+// 4. Set iterator override & restore
+const st = new Set([5, 6]);
+const setIterProto = Object.getPrototypeOf(st[Symbol.iterator]());
+const origSetNext = setIterProto.next;
+const setBefore = [...st].join(",");
+let stCalls = 0;
+setIterProto.next = function () {
+  stCalls++;
+  if (stCalls === 1) return { value: 42, done: false };
+  stCalls = 0;
+  return { value: undefined, done: true };
+};
+const setOverridden = [...st].join(",");
+setIterProto.next = origSetNext;
+const setRestored = [...st].join(",");
+
+// 5. String iterator override via %IteratorPrototype%.next & restore
+const strBefore = [..."ab"].join(",");
+let strCalls = 0;
+iterProto.next = function () {
+  strCalls++;
+  if (strCalls === 1) return { value: "X", done: false };
+  strCalls = 0;
+  return { value: undefined, done: true };
+};
+const strOverridden = [..."ab"].join(",");
+iterProto.next = origBaseNext;
+const strRestored = [..."ab"].join(",");
+
+// 6. Single array with own [Symbol.iterator] and custom prototype
+const own = [1, 2, 3];
+own[Symbol.iterator] = function* () { yield 7; yield 8; };
+const customProtoArr = [1, 2];
+Object.setPrototypeOf(customProtoArr, {
+  [Symbol.iterator]: function* () { yield 11; yield 12; }
+});
+
+[
+  warm,
+  s1,
+  s2,
+  beforeLoop,
+  s3,
+  restoredSum,
+  inside,
+  mapBefore,
+  mapOverridden,
+  mapRestored,
+  setBefore,
+  setOverridden,
+  setRestored,
+  strBefore,
+  strOverridden,
+  strRestored,
+  [...own].join(","),
+  [...customProtoArr].join(","),
+].join("||");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "iterator guard replace/restore/spread [{name}]");
+    }
+}
+
+#[test]
+fn array_destructuring_fast_path_and_overrides() {
+    let source = r#"
+function destr(arr) {
+  const [a = 10, b = 20, c = 30] = arr;
+  return a + ":" + b + ":" + c;
+}
+
+function destrShort(arr) {
+  const [a, b, c] = arr;
+  return String(a) + ":" + String(b) + ":" + String(c);
+}
+
+let acc = [];
+for (let i = 0; i < 60; i++) {
+  acc.push(destr([1, 2, 3]));
+}
+const missing = destrShort([4, 5]);
+const defaults = destr([undefined, 6]);
+const holes = destr([1, , 3]);
+
+const arrIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+let n = 0;
+arrIterProto.next = function () {
+  n++;
+  if (n === 1) return { value: 100, done: false };
+  if (n === 2) return { value: 200, done: false };
+  n = 0;
+  return { value: undefined, done: true };
+};
+const overridden = destr([1, 2, 3]);
+delete arrIterProto.next;
+const restored = destr([1, 2, 3]);
+
+[
+  acc[0],
+  acc[acc.length - 1],
+  missing,
+  defaults,
+  holes,
+  overridden,
+  restored,
+].join("||");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "array destructuring fast path [{name}]");
+    }
+}
+
+#[test]
+fn checked_ctx_slots_counter_tdz_and_gc_barrier() {
+    let source = r#"
+function makeCounter() {
+  let c = 0;
+  return () => {
+    c = c + 1;
+    return c;
+  };
+}
+const counter = makeCounter();
+let lastCount = 0;
+for (let i = 0; i < 200; i++) {
+  lastCount = counter();
+}
+
+function makeTdzRead() {
+  const read = () => x;
+  let results = [];
+  for (let i = 0; i < 80; i++) {
+    try {
+      results.push(read());
+    } catch (e) {
+      results.push(e.name);
+    }
+  }
+  let x = 42;
+  for (let i = 0; i < 80; i++) {
+    results.push(read());
+  }
+  return results[0] + ":" + results[79] + ":" + results[80] + ":" + results[159];
+}
+
+function makeTdzWrite() {
+  const write = (v) => { y = v; };
+  let results = [];
+  for (let i = 0; i < 80; i++) {
+    try {
+      write(i);
+      results.push("ok");
+    } catch (e) {
+      results.push(e.name);
+    }
+  }
+  let y = 0;
+  for (let i = 0; i < 80; i++) {
+    write(i + 10);
+    results.push(y);
+  }
+  return results[0] + ":" + results[79] + ":" + results[80] + ":" + results[159];
+}
+
+function makeGcHolder() {
+  let slot = { n: 0 };
+  const set = (v) => { slot = v; };
+  const get = () => slot;
+  for (let i = 0; i < 250; i++) {
+    let fresh = { n: i, arr: [i, i + 1, i + 2] };
+    set(fresh);
+    if (i % 50 === 0) {
+      let churn = [];
+      for (let j = 0; j < 200; j++) churn.push({ j });
+    }
+  }
+  return get().n + ":" + get().arr[2];
+}
+
+[lastCount, makeTdzRead(), makeTdzWrite(), makeGcHolder()].join("||");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "checked ctx slots [{name}]");
+    }
+}
+
+#[test]
+fn shared_jit_ctx_deep_recursion_range_error() {
+    let source = r#"
+function boom(n) {
+  return boom(n + 1) + 1;
+}
+function run() {
+  try {
+    return boom(0);
+  } catch (e) {
+    return e.name;
+  }
+}
+let out = [];
+for (let i = 0; i < 4; i++) {
+  out.push(run());
+}
+out.join("|");
+"#;
+    let want = outcome(source, interpreter());
+    assert_eq!(want, "RangeError|RangeError|RangeError|RangeError");
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "shared JitContext deep recursion [{name}]");
+    }
+}
+
+#[test]
+fn shared_jit_ctx_throw_through_50_direct_frames() {
+    let source = r#"
+function dive(n, shouldThrow) {
+  let tag = n * 3 + 1;
+  if (n === 0) {
+    if (shouldThrow) {
+      throw new Error("boom:" + tag);
+    }
+    return tag;
+  }
+  let res = dive(n - 1, shouldThrow);
+  return res + tag;
+}
+let warm = 0;
+for (let i = 0; i < 60; i++) {
+  warm += dive(5, false);
+}
+let caught = "";
+try {
+  dive(50, true);
+} catch (e) {
+  caught = e.name + ":" + e.message;
+}
+let after = dive(50, false);
+warm + "|" + caught + "|" + after;
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "shared JitContext throw 50 frames [{name}]");
+    }
+}
+
+#[test]
+fn shared_jit_ctx_deopt_innermost_of_5_frames() {
+    let source = r#"
+function f5(o) {
+  return o.x + o.x;
+}
+function f4(o, k) {
+  let keep = k + 4;
+  return f5(o) + keep;
+}
+function f3(o, k) {
+  let keep = k + 3;
+  return f4(o, keep) + keep;
+}
+function f2(o, k) {
+  let keep = k + 2;
+  return f3(o, keep) + keep;
+}
+function f1(o, k) {
+  let keep = k + 1;
+  return f2(o, keep) + keep;
+}
+let base = { x: 10 };
+let sum = 0;
+for (let i = 0; i < 80; i++) {
+  sum += f1(base, i);
+}
+let alt = { y: 1, x: 25 };
+let deopt1 = f1(alt, 7);
+let deopt2 = f1({ x: "hi" }, 2);
+let deopt3 = f1(base, 9);
+[sum, deopt1, deopt2, deopt3].join("|");
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "shared JitContext deopt inner 5 [{name}]");
+    }
+}
+
+#[test]
+fn shared_jit_ctx_gc_inside_nested_direct_call() {
+    let source = r#"
+function leaf(n, box) {
+  let acc = [];
+  for (let i = 0; i < 60; i++) {
+    acc.push({ v: n + i, inner: [i, i + 1, i + 2, i + 3] });
+  }
+  return acc[59].v + acc[59].inner[3] + box.id;
+}
+function f4(n) {
+  let box = { id: n * 4 };
+  let r = leaf(n, box);
+  return r + box.id;
+}
+function f3(n) {
+  let box = { id: n * 3 };
+  let r = f4(n + 1);
+  return r + box.id;
+}
+function f2(n) {
+  let box = { id: n * 2 };
+  let r = f3(n + 1);
+  return r + box.id;
+}
+function f1(n) {
+  let box = { id: n };
+  let r = f2(n + 1);
+  return r + box.id;
+}
+let total = 0;
+for (let i = 0; i < 120; i++) {
+  total += f1(i);
+}
+total;
+"#;
+    let run_with_gc = |mut config: VmConfig| -> (String, u64) {
+        config.max_heap_bytes = 2 * 1024 * 1024;
+        let mut realm = match Realm::with_config(config) {
+            Ok(realm) => realm,
+            Err(err) => return (format!("realm: {err}"), 0),
+        };
+        let out = match realm.eval(source) {
+            Ok(v) => realm.format_value(v),
+            Err(e) => format!("error: {e}"),
+        };
+        (out, realm.stats().gc_runs)
+    };
+    let (want, want_gc) = run_with_gc(interpreter());
+    assert!(want_gc > 0, "expected GC to run during nested direct calls");
+    for (name, config) in jit_configs() {
+        let (got, got_gc) = run_with_gc(config);
+        assert!(got_gc > 0, "expected GC to run [{name}]");
+        assert_eq!(got, want, "shared JitContext gc nested [{name}]");
+    }
+}
+
+#[test]
+fn shared_jit_ctx_callee_grows_reg_stack() {
+    let source = r#"
+function bigFrame(x) {
+  let a0 = x + 0, a1 = x + 1, a2 = x + 2, a3 = x + 3;
+  let a4 = x + 4, a5 = x + 5, a6 = x + 6, a7 = x + 7;
+  let a8 = x + 8, a9 = x + 9, a10 = x + 10, a11 = x + 11;
+  let a12 = x + 12, a13 = x + 13, a14 = x + 14, a15 = x + 15;
+  let a16 = x + 16, a17 = x + 17, a18 = x + 18, a19 = x + 19;
+  let a20 = x + 20, a21 = x + 21, a22 = x + 22, a23 = x + 23;
+  let a24 = x + 24, a25 = x + 25, a26 = x + 26, a27 = x + 27;
+  let a28 = x + 28, a29 = x + 29, a30 = x + 30, a31 = x + 31;
+  return a0 + a7 + a15 + a23 + a31;
+}
+function recurse(depth, x) {
+  let keep1 = depth * 2 + 1;
+  let keep2 = x + 5;
+  if (depth === 0) {
+    return bigFrame(keep2) + keep1;
+  }
+  let inner = recurse(depth - 1, keep2);
+  return inner + keep1 + keep2;
+}
+let acc = 0;
+for (let i = 0; i < 40; i++) {
+  acc += recurse(120, i);
+}
+acc;
+"#;
+    let want = outcome(source, interpreter());
+    for (name, config) in jit_configs() {
+        let got = outcome(source, config);
+        assert_eq!(got, want, "shared JitContext grow reg_stack [{name}]");
+    }
+}
+
+#[test]
+fn shared_jit_ctx_fuel_exhausted_in_nested_call() {
+    let source = r#"
+function inner(n, spin) {
+  if (n <= 0) {
+    let s = 0;
+    for (let i = 0; i < spin; i++) s += i;
+    return s;
+  }
+  return inner(n - 1, spin) + 1;
+}
+function outer(n, spin) {
+  return inner(n, spin) + 10;
+}
+let warm = 0;
+for (let i = 0; i < 60; i++) {
+  warm += outer(5, 5);
+}
+outer(5, 10000);
+"#;
+    let run_with_fuel = |config: VmConfig| -> String {
+        let mut realm = match Realm::with_config(config) {
+            Ok(realm) => realm,
+            Err(err) => return format!("realm: {err}"),
+        };
+        realm.set_fuel(5_000);
+        match realm.eval(source) {
+            Ok(v) => realm.format_value(v),
+            Err(e) => format!("error: {e}"),
+        }
+    };
+    let want = run_with_fuel(interpreter());
+    assert!(
+        want.contains("Fuel") || want.contains("fuel"),
+        "expected fuel error, got {want}"
+    );
+    for (name, config) in jit_configs() {
+        let got = run_with_fuel(config);
+        assert_eq!(got, want, "shared JitContext fuel exhausted [{name}]");
+    }
+}
+
+#[test]
+fn shared_jit_ctx_disable_jit_mid_chain() {
+    let source = r#"
+function leaf(flag, v) {
+  if (flag) {
+    disableJitNow();
+  }
+  return v + 7;
+}
+function mid(flag, v) {
+  let keep = v * 2;
+  return leaf(flag, v + 1) + keep;
+}
+function top(flag, v) {
+  let keep = v + 100;
+  return mid(flag, v + 1) + keep;
+}
+let warm = 0;
+for (let i = 0; i < 60; i++) {
+  warm += top(false, i);
+}
+let crossed = top(true, 10);
+let after = top(false, 20);
+[warm, crossed, after].join("|");
+"#;
+    let run_with_hook = |config: VmConfig| -> String {
+        let mut realm = match Realm::with_config(config) {
+            Ok(realm) => realm,
+            Err(err) => return format!("realm: {err}"),
+        };
+        if let Err(err) = realm.register_host_fn(
+            "disableJitNow",
+            Box::new(|vm, _args| {
+                vm.set_jit_enabled(false);
+                Ok(ecmar::JsValue::undefined())
+            }),
+        ) {
+            return format!("register host fn: {err}");
+        }
+        match realm.eval(source) {
+            Ok(v) => realm.format_value(v),
+            Err(e) => format!("error: {e}"),
+        }
+    };
+    let want = run_with_hook(interpreter());
+    for (name, config) in jit_configs() {
+        let got = run_with_hook(config);
+        assert_eq!(
+            got, want,
+            "shared JitContext disable jit mid-chain [{name}]"
+        );
+    }
+}
+
+#[test]
+fn direct_call_private_methods() {
+    let source = r#"
+class P {
+  #x = 1;
+  #m(a) { return a + this.#x; }
+  pm(a) { return this.#m(a); }
+  inc() { this.#x++; return this.#x; }
+}
+class Other {
+  pm(a) { return a; }
+}
+const p = new P();
+let sum = 0;
+for (let i = 0; i < 400; i++) {
+  sum += p.pm(i & 7);
+}
+const afterInc = p.inc();
+const afterPm = p.pm(10);
+let bad = "ok";
+try {
+  p.pm.call(new Other(), 1);
+} catch (e) {
+  bad = e.name;
+}
+[sum, afterInc, afterPm, bad].join("|");
+"#;
+    assert_matches_expected("direct_call_private_methods", source, "1800|2|12|TypeError");
+}
+
+#[test]
+fn direct_call_class_constructors() {
+    let source = r#"
+class Point {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+  }
+}
+class ReturnsObj {
+  constructor(v) {
+    this.v = v;
+    return { custom: v * 2 };
+  }
+}
+class ReturnsPrim {
+  constructor(v) {
+    this.v = v;
+    return 42;
+  }
+}
+class Base {
+  constructor(a) {
+    this.a = a;
+  }
+}
+class Sub extends Base {
+  constructor(a, b) {
+    super(a);
+    this.b = b;
+  }
+}
+let s = 0;
+let ro = 0;
+let rp = 0;
+let sub = 0;
+for (let i = 0; i < 300; i++) {
+  const p = new Point(i & 3, (i + 1) & 3);
+  s += p.x + p.y;
+  ro += new ReturnsObj(i & 3).custom;
+  rp += new ReturnsPrim(i & 3).v;
+  const q = new Sub(1, i & 3);
+  sub += q.a + q.b;
+}
+let noNew = "ok";
+try {
+  Point(1, 2);
+} catch (e) {
+  noNew = e.name;
+}
+[s, ro, rp, sub, noNew].join("|");
+"#;
+    assert_matches_expected(
+        "direct_call_class_constructors",
+        source,
+        "900|900|450|750|TypeError",
+    );
+}
+
+#[test]
+fn direct_call_fn_call() {
+    let source = r#"
+function sloppy(a, b) { return [typeof this, this && this.v, a + b].join(":"); }
+function strictFn(a, b) { "use strict"; return [this === null ? "null" : this === undefined ? "undef" : typeof this, a + b].join(":"); }
+function add(a, b) { return a + b; }
+let sum = 0;
+for (let i = 0; i < 400; i++) {
+  sum += add.call(null, i & 7, 1);
+}
+const obj = { v: 99 };
+const s1 = sloppy.call(obj, 2, 3);
+const s2 = sloppy.call(null, 2, 3);
+const s3 = sloppy.call(undefined, 2, 3);
+const st1 = strictFn.call(null, 4, 5);
+const st2 = strictFn.call(undefined, 4, 5);
+const origCall = Function.prototype.call;
+Function.prototype.call = function(thisArg, a, b) { return origCall.call(this, thisArg, a, b) + 1000; };
+let patched = 0;
+for (let i = 0; i < 10; i++) {
+  patched += add.call(null, 1, 2);
+}
+Function.prototype.call = origCall;
+[sum, s1, s2, s3, st1, st2, patched].join("|");
+"#;
+    let run = |config: VmConfig| -> String {
+        let mut realm = match Realm::with_config(config) {
+            Ok(realm) => realm,
+            Err(err) => return format!("realm: {err}"),
+        };
+        match realm.eval(source) {
+            Ok(v) => realm.format_value(v),
+            Err(e) => format!("error: {e}"),
+        }
+    };
+    let want = run(interpreter());
+    for (name, config) in jit_configs() {
+        let got = run(config);
+        assert_eq!(got, want, "direct_call_fn_call [{name}]");
+    }
+}
+
+#[test]
+fn direct_call_fn_apply_and_spread() {
+    let source = r#"
+function sumAll(a, b, c, d, e, f, g, h) {
+  return (a || 0) + (b || 0) + (c || 0) + (d || 0) + (e || 0) + (f || 0) + (g || 0) + (h || 0);
+}
+const a0 = [];
+const a2 = [1, 2];
+const a8 = [1, 2, 3, 4, 5, 6, 7, 8];
+const a9 = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+const holey = [1, , 3];
+let total = 0;
+for (let i = 0; i < 300; i++) {
+  total += sumAll.apply(null, a0);
+  total += sumAll.apply(null, a2);
+  total += sumAll.apply(null, a8);
+  total += sumAll(...a0);
+  total += sumAll(...a2);
+  total += sumAll(...a8);
+}
+const bigApply = sumAll.apply(null, a9);
+const bigSpread = sumAll(...a9);
+const holeApply = sumAll.apply(null, holey);
+const holeSpread = sumAll(...holey);
+
+const iterProto = Object.getPrototypeOf([][Symbol.iterator]());
+const origNext = iterProto.next;
+let calls = 0;
+iterProto.next = function() {
+  calls++;
+  if (calls <= 2) return { value: 10, done: false };
+  return { value: undefined, done: true };
+};
+const patchedSpread = sumAll(...a2);
+iterProto.next = origNext;
+
+[total, bigApply, bigSpread, holeApply, holeSpread, patchedSpread].join("|");
+"#;
+    assert_matches_expected(
+        "direct_call_fn_apply_and_spread",
+        source,
+        "23400|36|36|4|4|20",
+    );
+}
+
+#[test]
+fn direct_call_rest_parameters() {
+    let source = r#"
+function f(a, ...rest) {
+  let s = a === undefined ? -1 : a;
+  for (let i = 0; i < rest.length; i++) s += rest[i];
+  return s + rest.length * 100;
+}
+function nested(x, y, z) {
+  return f(x) + f(x, y) + f(x, y, z);
+}
+let total = 0;
+for (let i = 0; i < 300; i++) {
+  total += f();
+  total += f(1);
+  total += f(1, 2);
+  total += f(1, 2, 3, 4, 5);
+  total += nested(1, 2, 3);
+}
+[total, f(), f(1), f(1, 2), f(1, 2, 3, 4, 5)].join("|");
+"#;
+    assert_matches_expected("direct_call_rest_parameters", source, "248400|-1|1|103|415");
+}
+
+#[test]
+fn hot_mutation_map_prototype_get() {
+    let source = r#"
+const origGet = Map.prototype.get;
+const m = new Map();
+m.set(1, 10);
+let sum = 0;
+for (let i = 0; i < 600; i++) {
+  if (i === 300) {
+    Map.prototype.get = function(k) { return origGet.call(this, k) + 5; };
+  }
+  sum += m.get(1);
+}
+Map.prototype.get = origGet;
+sum + "|" + m.get(1);
+"#;
+    assert_matches_expected("hot_mutation_map_prototype_get", source, "7500|10");
+}
+
+#[test]
+fn hot_mutation_map_own_get() {
+    let source = r#"
+const m1 = new Map();
+m1.set(1, 10);
+const m2 = new Map();
+m2.set(1, 20);
+function read(m) {
+  return m.get(1);
+}
+let s1 = 0;
+let s2 = 0;
+for (let i = 0; i < 600; i++) {
+  if (i === 300) {
+    m2.get = function(k) { return 99 + k; };
+  }
+  s1 += read(m1);
+  s2 += read(m2);
+}
+s1 + "|" + s2;
+"#;
+    assert_matches_expected("hot_mutation_map_own_get", source, "6000|36000");
+}
+
+#[test]
+fn hot_mutation_static_method_replace() {
+    let source = r#"
+class A {
+  static m(x) { return x + 1; }
+}
+function callM(x) {
+  return A.m(x);
+}
+let sum = 0;
+for (let i = 0; i < 600; i++) {
+  if (i === 300) {
+    A.m = function(x) { return x + 10; };
+  }
+  sum += callM(2);
+}
+String(sum);
+"#;
+    assert_matches_expected("hot_mutation_static_method_replace", source, "4500");
+}
+
+#[test]
+fn hot_mutation_static_method_delete() {
+    let source = r#"
+class Base {
+  static m() { return 7; }
+}
+class Sub extends Base {
+  static m() { return 3; }
+}
+class Solo {
+  static m() { return 5; }
+}
+function readSub() {
+  return Sub.m();
+}
+function readSolo() {
+  return Solo.m;
+}
+let sSub = 0;
+let sSolo = 0;
+for (let i = 0; i < 600; i++) {
+  if (i === 300) {
+    delete Sub.m;
+    delete Solo.m;
+  }
+  sSub += readSub();
+  const fn = readSolo();
+  sSolo += fn === undefined ? 1 : fn();
+}
+sSub + "|" + sSolo;
+"#;
+    assert_matches_expected("hot_mutation_static_method_delete", source, "3000|1800");
+}
+
+#[test]
+fn hot_mutation_static_getter() {
+    let source = r#"
+class G {
+  static m() { return 4; }
+}
+function callG() {
+  return G.m();
+}
+let gets = 0;
+let sum = 0;
+for (let i = 0; i < 600; i++) {
+  if (i === 300) {
+    Object.defineProperty(G, "m", {
+      configurable: true,
+      get() { gets++; return () => 9; }
+    });
+  }
+  sum += callG();
+}
+sum + "|" + gets;
+"#;
+    assert_matches_expected("hot_mutation_static_getter", source, "3900|300");
+}
+
+#[test]
+fn hot_mutation_class_set_prototype_of() {
+    let source = r#"
+class BaseA {
+  static m() { return 2; }
+}
+class BaseB {
+  static m() { return 8; }
+}
+class Sub extends BaseA {}
+function callSub() {
+  return Sub.m();
+}
+let sum = 0;
+for (let i = 0; i < 600; i++) {
+  if (i === 300) {
+    Object.setPrototypeOf(Sub, BaseB);
+  }
+  sum += callSub();
+}
+String(sum);
+"#;
+    assert_matches_expected("hot_mutation_class_set_prototype_of", source, "3000");
+}
+
+#[test]
+fn hot_mutation_super_method_replace() {
+    let source = r#"
+class Base {
+  m(x) { return x + 1; }
+}
+class Sub extends Base {
+  m(x) { return super.m(x) + 2; }
+}
+const s = new Sub();
+let sum = 0;
+for (let i = 0; i < 600; i++) {
+  if (i === 300) {
+    Base.prototype.m = function(x) { return x + 20; };
+  }
+  sum += s.m(1);
+}
+String(sum);
+"#;
+    assert_matches_expected("hot_mutation_super_method_replace", source, "8100");
+}
+
+#[test]
+fn strings_index_ascii_non_ascii_surrogates_and_equality() {
+    let source = r#"
+const ascii = "hello_world_abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNO";
+const inline = "hello";
+const nonAscii = "héllo 🌍";
+const smile = "😀";
+const rope = ("left_part_" + "0123456789_abcdef_") + ("right_part_" + "0123456789_abcdef");
+const sliced = ascii.slice(0, 5);
+const slicedChar = ascii.slice(4, 5);
+const ropeEq = "left_part_0123456789_abcdef_right_part_0123456789_abcdef";
+const emptyA = "";
+const emptyB = inline.slice(2, 2);
+
+function run() {
+  let hits = 0;
+  let oob = 0;
+  let nonAsciiHits = 0;
+  let surrOk = 0;
+  let eqOk = 0;
+  for (let i = 0; i < 600; i++) {
+    const ch = ascii[i & 63];
+    if (ch === "o") hits++;
+    if (ascii[-1] === undefined && ascii[ascii.length] === undefined && ascii[ascii.length + 5] === undefined) oob++;
+    if (inline[4] === "o" && inline[4] === ch || inline[4] === slicedChar) {
+      if (nonAscii[1] === "é" && nonAscii.length === 8) nonAsciiHits++;
+    }
+    if (smile.length === 2 && smile.charCodeAt(0) === 0xD83D && smile.charCodeAt(1) === 0xDE00 && smile[0].charCodeAt(0) === 0xD83D) surrOk++;
+    if (
+      inline === sliced &&
+      inline !== rope &&
+      rope === ropeEq &&
+      !(rope !== ropeEq) &&
+      ascii[4] === slicedChar &&
+      emptyA === emptyB &&
+      inline.slice(4, 5) === "o" &&
+      inline.slice(0, 4) !== inline
+    ) {
+      eqOk++;
+    }
+  }
+  return [hits, oob, nonAsciiHits, surrOk, eqOk].join("|");
+}
+run();
+"#;
+    assert_matches_expected(
+        "strings_index_ascii_non_ascii_surrogates_and_equality",
+        source,
+        "29|600|600|600|600",
+    );
+}
+
+#[test]
+fn typeof_literal_comparisons_all_types() {
+    let source = r#"
+const sym = Symbol("s");
+const fnProxy = new Proxy(() => 1, {});
+const objProxy = new Proxy({}, {});
+const vals = [
+  undefined,
+  null,
+  true,
+  42,
+  3.14,
+  "hi",
+  sym,
+  10n,
+  () => {},
+  {},
+  [],
+  fnProxy,
+  objProxy,
+];
+
+function checkAll() {
+  let counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 600; i++) {
+    const v = vals[i % vals.length];
+    if (typeof v === "undefined") counts[0]++;
+    if (typeof v === "boolean") counts[1]++;
+    if (typeof v === "number") counts[2]++;
+    if (typeof v === "string") counts[3]++;
+    if (typeof v === "symbol") counts[4]++;
+    if (typeof v === "bigint") counts[5]++;
+    if (typeof v === "function") counts[6]++;
+    if (typeof v === "object") counts[7]++;
+    if (typeof v === "bogus") counts[8]++;
+    if (typeof v !== "bogus" && typeof v == "number" && !(typeof v != "number")) counts[9]++;
+  }
+  return counts.join(",");
+}
+checkAll();
+"#;
+    assert_matches_expected(
+        "typeof_literal_comparisons_all_types",
+        source,
+        "47,46,92,46,46,46,92,185,0,92",
+    );
+}
+
+#[test]
+fn plan04_sem_symbols_and_weak_collections() {
+    let source = r#"
+const out = [];
+const T = (n, f) => {
+  let r;
+  try {
+    r = f();
+    r = typeof r === "bigint" ? r + "n" : typeof r === "symbol" ? r.toString() : JSON.stringify(r) ?? "undefined";
+  } catch (e) {
+    r = "throw " + (e && e.name);
+  }
+  out.push(n + ": " + r);
+};
+const churn = () => {
+  let k = 0;
+  for (let i = 0; i < 20000; i++) {
+    k += [i, { i }].length;
+  }
+  return k;
+};
+T("weakmap symbol key only on object", () => {
+  const o = {}, w = new WeakMap();
+  (() => { const s = Symbol("q"); o[s] = 1; w.set(s, 42); })();
+  churn();
+  churn();
+  return w.get(Object.getOwnPropertySymbols(o)[0]);
+});
+T("weakset symbol", () => {
+  const o = {}, w = new WeakSet();
+  (() => { const s = Symbol("q"); o[s] = 1; w.add(s); })();
+  churn();
+  churn();
+  return w.has(Object.getOwnPropertySymbols(o)[0]);
+});
+T("symbol desc after gc", () => {
+  const o = {};
+  (() => { o[Symbol("desc")] = 1; })();
+  churn();
+  churn();
+  return Object.getOwnPropertySymbols(o)[0].description;
+});
+T("Symbol.for weak", () => {
+  try { new WeakMap().set(Symbol.for("a"), 1); return "ok"; } catch (e) { return e.name; }
+});
+out.join("\n");
+"#;
+    assert_matches_expected(
+        "plan04_sem_symbols_and_weak_collections",
+        source,
+        "weakmap symbol key only on object: 42\n\
+weakset symbol: true\n\
+symbol desc after gc: \"desc\"\n\
+Symbol.for weak: \"TypeError\"",
+    );
+}
+
+#[test]
+fn plan04_sem_global_accessors_and_mutations() {
+    let source = r#"
+const out = [];
+const T = (n, f) => {
+  let r;
+  try {
+    r = f();
+    r = typeof r === "bigint" ? r + "n" : typeof r === "symbol" ? r.toString() : JSON.stringify(r) ?? "undefined";
+  } catch (e) {
+    r = "throw " + (e && e.name);
+  }
+  out.push(n + ": " + r);
+};
+const G = globalThis;
+T("reflect setter", () => {
+  let s = 0;
+  Reflect.defineProperty(G, "g1", { configurable: true, get() { return 7; }, set(v) { s += v; } });
+  for (let i = 0; i < 3000; i++) g1 = 1;
+  return [s, g1];
+});
+T("defineProperties setter", () => {
+  let s = 0;
+  Object.defineProperties(G, { g2: { configurable: true, get() { return 7; }, set(v) { s += v; } } });
+  for (let i = 0; i < 3000; i++) g2 = 1;
+  return [s, g2];
+});
+T("__defineSetter__", () => {
+  let s = 0;
+  G.__defineSetter__("g3", v => { s += v; });
+  for (let i = 0; i < 3000; i++) g3 = 1;
+  return [s, g3];
+});
+T("plain to setter while hot", () => {
+  let s = 0;
+  G.g4 = 0;
+  for (let i = 0; i < 6000; i++) {
+    g4 = 1;
+    if (i === 3000) Object.defineProperty(G, "g4", { configurable: true, get() { return 9; }, set(v) { s += v; } });
+  }
+  return [s, g4];
+});
+T("setter to plain while hot", () => {
+  let s = 0;
+  Object.defineProperty(G, "g5", { configurable: true, get() { return 9; }, set(v) { s += v; } });
+  for (let i = 0; i < 6000; i++) {
+    g5 = i;
+    if (i === 3000) Object.defineProperty(G, "g5", { value: 1, writable: true, configurable: true });
+  }
+  return [s, g5, G.g5];
+});
+T("delete while hot", () => {
+  G.g6 = 1;
+  let n = 0;
+  for (let i = 0; i < 6000; i++) {
+    try { n += g6; } catch (e) { n += 1000; }
+    if (i === 5990) delete G.g6;
+  }
+  return n;
+});
+T("writable off while hot", () => {
+  G.g7 = 1;
+  for (let i = 0; i < 6000; i++) {
+    g7 = i;
+    if (i === 3000) Object.defineProperty(G, "g7", { writable: false });
+  }
+  return [g7, G.g7];
+});
+T("writable strict", () => {
+  "use strict";
+  G.g8 = 1;
+  let e = 0;
+  for (let i = 0; i < 6000; i++) {
+    try { g8 = i; } catch (x) { e++; }
+    if (i === 3000) Object.defineProperty(G, "g8", { writable: false });
+  }
+  return [g8, e];
+});
+T("alias write", () => {
+  G.g9 = 1;
+  let s = 0;
+  for (let i = 0; i < 6000; i++) { G.g9 = i; s += g9; }
+  return s;
+});
+T("alias read", () => {
+  G.g10 = 1;
+  let s = 0;
+  for (let i = 0; i < 6000; i++) { g10 = i; s += G.g10; }
+  return s;
+});
+T("proto global", () => {
+  Object.prototype.gp = 5;
+  let s = 0;
+  for (let i = 0; i < 5000; i++) s += gp;
+  delete Object.prototype.gp;
+  return s;
+});
+out.join("\n");
+"#;
+    assert_matches_expected(
+        "plan04_sem_global_accessors_and_mutations",
+        source,
+        "reflect setter: [3000,7]\n\
+defineProperties setter: [3000,7]\n\
+__defineSetter__: [3000,null]\n\
+plain to setter while hot: [2999,9]\n\
+setter to plain while hot: [4501500,5999,5999]\n\
+delete while hot: 14991\n\
+writable off while hot: [3000,3000]\n\
+writable strict: [3000,2999]\n\
+alias write: 17997000\n\
+alias read: 17997000\n\
+proto global: 25000",
+    );
+}
+
+#[test]
+fn plan04_sem_for_in_semantics() {
+    let source = r#"
+const out = [];
+const T = (n, f) => {
+  let r;
+  try {
+    r = f();
+    r = typeof r === "bigint" ? r + "n" : typeof r === "symbol" ? r.toString() : JSON.stringify(r) ?? "undefined";
+  } catch (e) {
+    r = "throw " + (e && e.name);
+  }
+  out.push(n + ": " + r);
+};
+T("forin delete", () => {
+  const r = [];
+  for (let j = 0; j < 50; j++) {
+    const o = { a: 1, b: 2, c: 3 };
+    for (const k in o) { delete o.b; if (j === 49) r.push(k); }
+  }
+  return r;
+});
+T("forin add", () => {
+  const o = { a: 1 };
+  const r = [];
+  for (const k in o) { o.z = 1; r.push(k); }
+  return r;
+});
+T("forin array shrink", () => {
+  const a = [1, 2, 3, 4];
+  const r = [];
+  for (const k in a) { a.length = 2; r.push(k); }
+  return r;
+});
+T("forin nested same", () => {
+  const o = { a: 1, b: 2, c: 3 };
+  const r = [];
+  for (const k in o) for (const j in o) { if (k === "a" && j === "a") delete o.c; r.push(k + j); }
+  return r;
+});
+T("forin shadow nonenum", () => {
+  const p = { x: 1, y: 2 };
+  const o = Object.create(p);
+  Object.defineProperty(o, "x", { value: 1, enumerable: false });
+  const r = [];
+  for (const k in o) r.push(k);
+  return r;
+});
+T("forin becomes nonenum", () => {
+  const o = { a: 1, b: 2 };
+  const r = [];
+  for (const k in o) { Object.defineProperty(o, "b", { enumerable: false }); r.push(k); }
+  return r;
+});
+T("forin proto delete", () => {
+  const p = { x: 1, y: 2 };
+  const o = Object.create(p);
+  o.a = 1;
+  const r = [];
+  for (const k in o) { delete p.y; r.push(k); }
+  return r;
+});
+T("forin closure let", () => {
+  const f = [];
+  for (let k in { a: 1, b: 2 }) f.push(() => k);
+  return f.map(g => g());
+});
+T("forin generator", () => {
+  function* g(o) { for (const k in o) yield k; }
+  const o = { a: 1, b: 2, c: 3 };
+  const r = [];
+  for (const k of g(o)) { r.push(k); if (k === "a") delete o.b; }
+  return r;
+});
+T("forin var continue", () => {
+  const r = [];
+  l: for (var k in { a: 1, b: 2, c: 3 }) { for (;;) { r.push(k); continue l; } }
+  return [r, k];
+});
+out.join("\n");
+"#;
+    assert_matches_expected(
+        "plan04_sem_for_in_semantics",
+        source,
+        "forin delete: [\"a\",\"c\"]\n\
+forin add: [\"a\"]\n\
+forin array shrink: [\"0\",\"1\"]\n\
+forin nested same: [\"aa\",\"ab\",\"ba\",\"bb\"]\n\
+forin shadow nonenum: [\"y\"]\n\
+forin becomes nonenum: [\"a\",\"b\"]\n\
+forin proto delete: [\"a\",\"x\"]\n\
+forin closure let: [\"a\",\"b\"]\n\
+forin generator: [\"a\",\"c\"]\n\
+forin var continue: [[\"a\",\"b\",\"c\"],\"c\"]",
+    );
+}
+
+#[test]
+fn plan04_sem_spread_mod_dec_update() {
+    let source = r#"
+const out = [];
+const T = (n, f) => {
+  let r;
+  try {
+    r = f();
+    r = typeof r === "bigint" ? r + "n" : typeof r === "symbol" ? r.toString() : JSON.stringify(r) ?? "undefined";
+  } catch (e) {
+    r = "throw " + (e && e.name);
+  }
+  out.push(n + ": " + r);
+};
+T("spread iter next replaced", () => {
+  const P = Object.getPrototypeOf([][Symbol.iterator]());
+  const n = P.next;
+  let r;
+  P.next = function() { const x = n.call(this); if (!x.done) x.value *= 2; return x; };
+  try { r = [[...[1, 2, 3]], Math.max(...[1, 2, 3])]; } finally { P.next = n; }
+  return r;
+});
+T("mod", () => {
+  const r = [];
+  const v = [-2147483648, -5, -1, 0, 1, 5, 2147483647, 2.5, NaN, -0];
+  const m = (a, b) => a % b;
+  for (let i = 0; i < 3000; i++) m(i, 7);
+  for (const a of v) for (const b of v) { const x = m(a, b); r.push(Object.is(x, -0) ? "-0" : String(x)); }
+  return r.join();
+});
+T("dec chain", () => {
+  const r = [];
+  for (const s of [-2147483648, 0, -0, 1.5, "5", null, undefined, true, 2n, NaN, { valueOf() { return 3; } }]) {
+    let a = s, b = s, q = s;
+    const f = x => x--;
+    for (let i = 0; i < 2000; i++) f(i);
+    const u = a--;
+    --b;
+    const w = q++;
+    r.push([a, b, q, u, w, f(s)].map(x => typeof x + (Object.is(x, -0) ? "-0" : String(x))).join());
+  }
+  return r;
+});
+T("dec symbol", () => { let s = Symbol(); s--; });
+T("update order", () => {
+  const l = [];
+  const o = { get a() { l.push("get"); return { valueOf() { l.push("vo"); return 1; } }; }, set a(v) { l.push("set" + v); } };
+  const r = o.a--;
+  return [r, l];
+});
+out.join("\n");
+"#;
+    assert_matches_expected(
+        "plan04_sem_spread_mod_dec_update",
+        source,
+        "spread iter next replaced: [[2,4,6],6]\n\
+mod: \"-0,-3,-0,NaN,-0,-3,-1,-0.5,NaN,NaN,-5,-0,-0,NaN,-0,-0,-5,-0,NaN,NaN,-1,-1,-0,NaN,-0,-1,-1,-1,NaN,NaN,0,0,0,NaN,0,0,0,0,NaN,NaN,1,1,0,NaN,0,1,1,1,NaN,NaN,5,0,0,NaN,0,0,5,0,NaN,NaN,2147483647,2,0,NaN,0,2,0,2,NaN,NaN,2.5,2.5,0.5,NaN,0.5,2.5,2.5,0,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,-0,-0,-0,NaN,-0,-0,-0,-0,NaN,NaN\"\n\
+dec chain: [\"number-2147483649,number-2147483649,number-2147483647,number-2147483648,number-2147483648,number-2147483648\",\"number-1,number-1,number1,number0,number0,number0\",\"number-1,number-1,number1,number-0,number-0,number-0\",\"number0.5,number0.5,number2.5,number1.5,number1.5,number1.5\",\"number4,number4,number6,number5,number5,number5\",\"number-1,number-1,number1,number0,number0,number0\",\"numberNaN,numberNaN,numberNaN,numberNaN,numberNaN,numberNaN\",\"number0,number0,number2,number1,number1,number1\",\"bigint1,bigint1,bigint3,bigint2,bigint2,bigint2\",\"numberNaN,numberNaN,numberNaN,numberNaN,numberNaN,numberNaN\",\"number2,number2,number4,number3,number3,number3\"]\n\
+dec symbol: throw TypeError\n\
+update order: [1,[\"get\",\"vo\",\"set0\"]]",
+    );
+}
+
+#[test]
+fn plan04_sem_typed_arrays() {
+    let source = r#"
+const out = [];
+const T = (n, f) => {
+  let r;
+  try {
+    r = f();
+    r = typeof r === "bigint" ? r + "n" : typeof r === "symbol" ? r.toString() : JSON.stringify(r) ?? "undefined";
+  } catch (e) {
+    r = "throw " + (e && e.name);
+  }
+  out.push(n + ": " + r);
+};
+for (const K of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array]) {
+  T("ta " + K.name, () => {
+    const vs = [0, 1, -1, 127, 128, 255, 256, -128, -129, 32767, 32768, 65535, 65536, -32769, 2147483647, -2147483648, 4294967295, 4294967296, -4294967297, 0.5, 1.5, 2.5, 254.5, 255.5, -0.5, -0, NaN, Infinity, -Infinity, 1e20, "7", null, undefined, true, { valueOf() { return 300; } }];
+    const t = new K(4);
+    const w = (a, i, v) => { a[i] = v; };
+    const g = (a, i) => a[i];
+    for (let i = 0; i < 4000; i++) { w(t, i & 3, i); g(t, i & 3); }
+    const res = [];
+    for (const v of vs) { w(t, 1, v); const x = g(t, 1); res.push(Object.is(x, -0) ? "-0" : String(x)); }
+    w(t, 1.5, 9); w(t, -1, 9); w(t, 4, 9); w(t, -0, 3);
+    res.push(String(g(t, 1.5)), String(g(t, -1)), String(g(t, 4)), String(g(t, -0)), String(g(t, "1")));
+    return res.join();
+  });
+}
+out.join("\n");
+"#;
+    assert_matches_expected(
+        "plan04_sem_typed_arrays",
+        source,
+        "ta Int8Array: \"0,1,-1,127,-128,-1,0,-128,127,-1,0,-1,0,-1,-1,0,-1,0,-1,0,1,2,-2,-1,0,0,0,0,0,0,7,0,0,1,44,undefined,undefined,undefined,3,44\"\n\
+ta Uint8Array: \"0,1,255,127,128,255,0,128,127,255,0,255,0,255,255,0,255,0,255,0,1,2,254,255,0,0,0,0,0,0,7,0,0,1,44,undefined,undefined,undefined,3,44\"\n\
+ta Uint8ClampedArray: \"0,1,0,127,128,255,255,0,0,255,255,255,255,0,255,0,255,255,0,0,2,2,254,255,0,0,0,255,0,255,7,0,0,1,255,undefined,undefined,undefined,3,255\"\n\
+ta Int16Array: \"0,1,-1,127,128,255,256,-128,-129,32767,-32768,-1,0,32767,-1,0,-1,0,-1,0,1,2,254,255,0,0,0,0,0,0,7,0,0,1,300,undefined,undefined,undefined,3,300\"\n\
+ta Uint16Array: \"0,1,65535,127,128,255,256,65408,65407,32767,32768,65535,0,32767,65535,0,65535,0,65535,0,1,2,254,255,0,0,0,0,0,0,7,0,0,1,300,undefined,undefined,undefined,3,300\"\n\
+ta Int32Array: \"0,1,-1,127,128,255,256,-128,-129,32767,32768,65535,65536,-32769,2147483647,-2147483648,-1,0,-1,0,1,2,254,255,0,0,0,0,0,1661992960,7,0,0,1,300,undefined,undefined,undefined,3,300\"\n\
+ta Uint32Array: \"0,1,4294967295,127,128,255,256,4294967168,4294967167,32767,32768,65535,65536,4294934527,2147483647,2147483648,4294967295,0,4294967295,0,1,2,254,255,0,0,0,0,0,1661992960,7,0,0,1,300,undefined,undefined,undefined,3,300\"\n\
+ta Float32Array: \"0,1,-1,127,128,255,256,-128,-129,32767,32768,65535,65536,-32769,2147483648,-2147483648,4294967296,4294967296,-4294967296,0.5,1.5,2.5,254.5,255.5,-0.5,-0,NaN,Infinity,-Infinity,100000002004087730000,7,0,NaN,1,300,undefined,undefined,undefined,3,300\"\n\
+ta Float64Array: \"0,1,-1,127,128,255,256,-128,-129,32767,32768,65535,65536,-32769,2147483647,-2147483648,4294967295,4294967296,-4294967297,0.5,1.5,2.5,254.5,255.5,-0.5,-0,NaN,Infinity,-Infinity,100000000000000000000,7,0,NaN,1,300,undefined,undefined,undefined,3,300\"",
+    );
+}
+
+#[test]
+fn plan04_sem_keys_arrows_undeclared_tdz() {
+    let source = r#"
+const out = [];
+const T = (n, f) => {
+  let r;
+  try {
+    r = f();
+    r = typeof r === "bigint" ? r + "n" : typeof r === "symbol" ? r.toString() : JSON.stringify(r) ?? "undefined";
+  } catch (e) {
+    r = "throw " + (e && e.name);
+  }
+  out.push(n + ": " + r);
+};
+T("float key array", () => {
+  const a = [1, 2, 3];
+  const g = (o, k) => o[k];
+  for (let i = 0; i < 4000; i++) g(a, (i % 3) * 1.0);
+  let k = 0.5;
+  return [g(a, k + 0.5), g(a, -0), g(a, 1.5) ?? null, g(a, NaN) ?? null, g(a, 4294967296) ?? null, g("abc", k * 2)];
+});
+T("float key store", () => {
+  const a = [1, 2, 3];
+  const s = (o, k, v) => { o[k] = v; };
+  for (let i = 0; i < 4000; i++) s(a, i % 3, i);
+  let k = 0.5;
+  s(a, k + 0.5, "x");
+  s(a, k, "y");
+  s(a, k * 6, "z");
+  return [a.length, a, a[0.5]];
+});
+T("arrow this callbacks", () => {
+  class C {
+    constructor() { this.m = 3; this.n = 0; }
+    run(a) { return a.filter(x => x > this.m).map(x => x * this.m).reduce((s, x) => s + x + this.m, 0); }
+    bump(a) { a.forEach(x => { this.n += x; if (this.n > 50) this.m = 0; }); return [this.n, this.m]; }
+  }
+  const c = new C();
+  let r;
+  for (let i = 0; i < 500; i++) r = c.run([1, 2, 3, 4, 5, 6]);
+  return [r, c.bump([10, 20, 30])];
+});
+T("arrow new.target", () => {
+  function F() { this.r = [1, 2].map(() => new.target === F); }
+  let r;
+  for (let i = 0; i < 500; i++) r = new F().r;
+  return r;
+});
+T("undeclared hot", () => {
+  let n = 0;
+  const f = i => { if (i < 4990) return 1; return nope; };
+  for (let i = 0; i < 5000; i++) try { n += f(i); } catch (e) { n += 100; }
+  return n;
+});
+T("typeof undeclared inline", () => {
+  let n = 0;
+  const f = () => typeof nope2;
+  for (let i = 0; i < 5000; i++) if (f() === "undefined") n++;
+  return n;
+});
+T("let tdz hot", () => {
+  let n = 0;
+  for (let i = 0; i < 4000; i++) { try { (() => { q; let q = 1; })(); } catch (e) { n++; } }
+  return n;
+});
+out.join("\n");
+"#;
+    assert_matches_expected(
+        "plan04_sem_keys_arrows_undeclared_tdz",
+        source,
+        "float key array: [2,1,null,null,null,\"b\"]\n\
+float key store: [4,[3999,\"x\",3998,\"z\"],\"y\"]\n\
+arrow this callbacks: [54,[60,0]]\n\
+arrow new.target: [true,true]\n\
+undeclared hot: 5990\n\
+typeof undeclared inline: 5000\n\
+let tdz hot: 4000",
+    );
+}
+
+#[test]
+fn plan04_forin_semantics() {
+    let source = r#"
+function inner(o) { let c = 0; for (const k in o) c += k.length; return c; }
+function many(o, n) { let c = 0; for (let i = 0; i < n; i++) { for (const k in o) c += k.length; } return c; }
+const o = { a: 1, bb: 2, ccc: 3, dddd: 4 };
+const a = many(o, 200);
+let b = 0;
+for (let i = 0; i < 200; i++) b += inner(o);
+const big = {};
+for (let i = 0; i < 200; i++) big["key" + i] = i;
+let c = 0;
+for (let i = 0; i < 20; i++) c += inner(big);
+let d = 0;
+for (let i = 0; i < 500; i++) d += Object.keys(o).length;
+[a, b, c, d].join(",");
+"#;
+    assert_matches_expected("plan04_forin_semantics", source, "2000,2000,21800,2000");
+}

@@ -360,10 +360,8 @@ fn take_error_value(vm: &mut Vm, err: &EcmaError) -> JsValue {
 }
 
 fn push_array_value(vm: &mut Vm, arr_h: Handle, val: JsValue) -> EcmaResult<()> {
-    vm.heap.grow_accounting(8)?;
-    if let Some(mut elems) = vm.heap.array_mut(arr_h) {
-        elems.push(val);
-    }
+    vm.heap.check_budget(crate::heap::VALUE_BYTES)?;
+    vm.heap.update_array_elems(arr_h, |elems| elems.push(val));
     Ok(())
 }
 
@@ -1740,17 +1738,22 @@ fn create_data_property_or_throw(
             }
             vm.define_property(bag, &key, val, attrs)?;
         }
-        let mut grow_len = false;
-        if let Some(mut a) = vm.heap.array_mut(h) {
-            if idx >= a.len() {
-                if idx > 1_000_000 {
-                    return Err(EcmaError::RangeError("Invalid array length".into()));
+        let grow_len = vm
+            .heap
+            .update_array_elems(h, |a| {
+                let mut grew = false;
+                if idx >= a.len() {
+                    if idx > 1_000_000 {
+                        return Err(EcmaError::RangeError("Invalid array length".into()));
+                    }
+                    a.resize(idx + 1, JsValue::empty());
+                    grew = true;
                 }
-                a.resize(idx + 1, JsValue::empty());
-                grow_len = true;
-            }
-            a[idx] = val;
-        }
+                a[idx] = val;
+                Ok(grew)
+            })
+            .transpose()?
+            .unwrap_or(false);
         if grow_len {
             vm.heap.refresh_fast_meta(h);
         }
@@ -1846,13 +1849,15 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             ));
         }
         if !vm.array_props.contains_key(&h) && !proto_has_idx {
-            vm.heap.grow_accounting(args.len().saturating_mul(8))?;
-            let len = if let Some(mut elems) = vm.heap.array_mut(h) {
-                elems.extend_from_slice(args);
-                elems.len()
-            } else {
-                0
-            };
+            vm.heap
+                .check_budget(args.len().saturating_mul(crate::heap::VALUE_BYTES))?;
+            let len = vm
+                .heap
+                .update_array_elems(h, |elems| {
+                    elems.extend_from_slice(args);
+                    elems.len()
+                })
+                .unwrap_or(0);
             return Ok(JsValue::from_int(len as i32));
         }
     }
@@ -1938,17 +1943,8 @@ fn arr_pop(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
                     "Cannot modify a non-extensible or frozen array".into(),
                 ));
             }
-            let popped = if let Some(mut elems) = vm.heap.array_mut(h) {
-                elems.pop()
-            } else {
-                None
-            };
-            return if let Some(val) = popped {
-                vm.heap.shrink_accounting(8);
-                Ok(val.or_undefined())
-            } else {
-                Ok(JsValue::undefined())
-            };
+            let popped = vm.heap.update_array_elems(h, |elems| elems.pop()).flatten();
+            return Ok(popped.map_or_else(JsValue::undefined, JsValue::or_undefined));
         }
     }
     require_mutable_object_like(this)?;
@@ -2010,15 +2006,17 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         if args.is_empty()
             || !array_proto_has_index_in_range(vm, 0, cur_len.saturating_add(args.len()))
         {
-            vm.heap.grow_accounting(args.len().saturating_mul(8))?;
-            let len = if let Some(mut elems) = vm.heap.array_mut(h) {
-                if !args.is_empty() {
-                    elems.splice(0..0, args.iter().copied());
-                }
-                elems.len()
-            } else {
-                0
-            };
+            vm.heap
+                .check_budget(args.len().saturating_mul(crate::heap::VALUE_BYTES))?;
+            let len = vm
+                .heap
+                .update_array_elems(h, |elems| {
+                    if !args.is_empty() {
+                        elems.splice(0..0, args.iter().copied());
+                    }
+                    elems.len()
+                })
+                .unwrap_or(0);
             return Ok(JsValue::from_int(len as i32));
         }
     }
@@ -2079,17 +2077,11 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
                     "Cannot modify a non-extensible or frozen array".into(),
                 ));
             }
-            let shifted = if let Some(mut elems) = vm.heap.array_mut(h) {
-                elems.remove(0)
-            } else {
-                None
-            };
-            return if let Some(val) = shifted {
-                vm.heap.shrink_accounting(8);
-                Ok(val.or_undefined())
-            } else {
-                Ok(JsValue::undefined())
-            };
+            let shifted = vm
+                .heap
+                .update_array_elems(h, |elems| elems.remove(0))
+                .flatten();
+            return Ok(shifted.map_or_else(JsValue::undefined, JsValue::or_undefined));
         }
     }
     require_mutable_object_like(this)?;
@@ -3548,11 +3540,12 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
         }
-        let removed: Vec<JsValue> = if let Some(mut a) = vm.heap.array_mut(h) {
-            a.splice(start..start + del_count, items.iter().copied())
-        } else {
-            Vec::new()
-        };
+        let removed: Vec<JsValue> = vm
+            .heap
+            .update_array_elems(h, |a| {
+                a.splice(start..start + del_count, items.iter().copied())
+            })
+            .unwrap_or_default();
         vm.heap.refresh_fast_meta(h);
         if let Some(target) = species {
             return finish_species_array(vm, target, removed, true);
@@ -3622,9 +3615,7 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 items.iter().copied(),
             )
             .collect();
-        if let Some(mut a) = vm.heap.array_mut(h) {
-            a.replace_all(elems);
-        }
+        vm.heap.update_array_elems(h, |a| a.replace_all(elems));
         if let Some(target) = species {
             return finish_species_array(vm, target, removed, true);
         }
@@ -3696,15 +3687,11 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 vm.check_watchdog()?;
             }
             let val = vm.get_index(this, Vm::number_to_value(i as f64))?;
-            if let Some(mut a) = vm.heap.array_mut(out_h) {
-                a.push(val);
-            }
+            vm.heap.update_array_elems(out_h, |a| a.push(val));
             i += 1;
         }
         for &e in items {
-            if let Some(mut a) = vm.heap.array_mut(out_h) {
-                a.push(e);
-            }
+            vm.heap.update_array_elems(out_h, |a| a.push(e));
             i += 1;
         }
         while i < new_len {
@@ -3713,9 +3700,7 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 vm.check_watchdog()?;
             }
             let val = vm.get_index(this, Vm::number_to_value(r as f64))?;
-            if let Some(mut a) = vm.heap.array_mut(out_h) {
-                a.push(val);
-            }
+            vm.heap.update_array_elems(out_h, |a| a.push(val));
             i += 1;
             r += 1;
         }
@@ -3968,9 +3953,7 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     };
     sort_elements(vm, &mut elems, cmp)?;
     if !write_via_ops && let Some(h) = opt_h {
-        if let Some(mut a) = vm.heap.array_mut(h) {
-            a.replace_all(elems);
-        }
+        vm.heap.update_array_elems(h, |a| a.replace_all(elems));
     } else {
         for (i, val) in elems.iter().enumerate() {
             write_array_like_slot(vm, this, i, *val)?;
@@ -4519,7 +4502,7 @@ fn arr_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
     Ok(JsValue::from_handle(it))
 }
 
-fn arr_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn arr_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     require_object_like(this)?;
     let it = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::ArrayLike {

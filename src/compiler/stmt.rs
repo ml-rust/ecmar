@@ -4166,11 +4166,22 @@ impl Compiler {
             self.set_local_tdz(r, false);
         }
         let keys_reg = self.alloc_temp()?;
+        let snap_reg = self.alloc_temp()?;
+        let snap_epoch_reg = self.alloc_temp()?;
+        debug_assert_eq!(snap_epoch_reg, snap_reg + 1);
         self.cur_mut()?.emit(OpCode::ObjectKeys {
             dst: keys_reg,
             obj: obj_reg,
+            snap: snap_reg,
         });
-        self.compile_array_iter_loop(labels, kind, pattern, (obj_reg, keys_reg), body, result_reg)?;
+        self.compile_array_iter_loop(
+            labels,
+            kind,
+            pattern,
+            (obj_reg, keys_reg, snap_reg),
+            body,
+            result_reg,
+        )?;
         self.pop_scope()
     }
 
@@ -4179,7 +4190,7 @@ impl Compiler {
         labels: Vec<String>,
         kind: Option<VarKind>,
         pattern: &Pattern,
-        (obj_reg, arr_reg): (u16, u16),
+        (obj_reg, arr_reg, snap_reg): (u16, u16, u16),
         body: &Stmt,
         result_reg: Option<u16>,
     ) -> EcmaResult<()> {
@@ -4253,7 +4264,7 @@ impl Compiler {
         self.cur_mut()?.emit(OpCode::ForInHasKey {
             dst: exists_reg,
             obj: obj_reg,
-            keys: arr_reg,
+            snap: snap_reg,
             key: key_reg,
         });
         let j_skip_deleted = self.cur_mut()?.emit(OpCode::JumpIfFalse {

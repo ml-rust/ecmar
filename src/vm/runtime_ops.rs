@@ -164,16 +164,15 @@ impl Vm {
     /// Appends `v` to array `a`.
     pub(super) fn op_array_push(&mut self, a: JsValue, v: JsValue) -> EcmaResult<()> {
         if let Some(h) = a.as_handle() {
-            self.heap.grow_accounting(8)?;
-            if let Some(mut vec) = self.heap.array_mut(h) {
-                vec.push(v);
-            }
+            self.heap.check_budget(crate::heap::VALUE_BYTES)?;
+            self.heap.update_array_elems(h, |vec| vec.push(v));
         }
         Ok(())
     }
 
     /// Appends the elements produced by spreading `s` to array `a`.
     pub(super) fn op_array_spread(&mut self, a: JsValue, s: JsValue) -> EcmaResult<()> {
+        self.ensure_iteration_guard();
         let array_default_iter = s
             .as_handle()
             .filter(|sh| sh.kind() == HeapKind::Array)
@@ -191,10 +190,10 @@ impl Vm {
             };
             if let Some(len) = inline_len {
                 if len > 0 {
-                    self.heap.grow_accounting(len.saturating_mul(8))?;
-                    if let Some(mut vec) = self.heap.array_mut(h) {
-                        vec.extend_from_slice(&stack_buf[..len]);
-                    }
+                    self.heap
+                        .check_budget(len.saturating_mul(crate::heap::VALUE_BYTES))?;
+                    self.heap
+                        .update_array_elems(h, |vec| vec.extend_from_slice(&stack_buf[..len]));
                 }
                 return Ok(());
             }
@@ -259,10 +258,9 @@ impl Vm {
         if let Some(h) = a.as_handle()
             && !items.is_empty()
         {
-            self.heap.grow_accounting(items.len().saturating_mul(8))?;
-            if let Some(mut vec) = self.heap.array_mut(h) {
-                vec.extend(items);
-            }
+            self.heap
+                .check_budget(items.len().saturating_mul(crate::heap::VALUE_BYTES))?;
+            self.heap.update_array_elems(h, |vec| vec.extend(items));
         }
         Ok(())
     }
@@ -490,54 +488,47 @@ impl Vm {
         Ok(JsValue::from_handle(self.heap.alloc_array(vals)?))
     }
 
-    /// Records `(keys_arr, obj, shape, proto_epoch)` for fast-path `for..in` deletion checks.
-    pub(super) fn record_for_in_snapshot(&mut self, frame_idx: usize, keys: JsValue, obj: JsValue) {
-        let (Some(keys_h), Some(obj_h)) = (keys.as_handle(), obj.as_handle()) else {
-            return;
-        };
-        if obj_h.kind() != HeapKind::Object {
-            return;
-        }
-        let Some(shape) = self
-            .heap
-            .obj(obj_h)
-            .filter(|o| !o.is_dict())
-            .map(|o| o.shape())
-        else {
-            return;
-        };
+    /// Exact integer limit representable losslessly in an IEEE-754 `f64` register.
+    const MAX_EXACT_EPOCH: u64 = 1u64 << 53;
+
+    /// Records `(shape, proto_epoch)` into `regs[snap..=snap+1]` for fast-path `for..in` checks.
+    pub(super) fn record_for_in_snapshot(&mut self, frame_idx: usize, snap: u16, obj: JsValue) {
         let proto_epoch = self.proto_epoch;
-        if let Some(extras) = self.frames.extras_or_alloc(frame_idx) {
-            if let Some(entry) = extras.for_in_snaps.iter_mut().find(|e| e.0 == keys_h) {
-                *entry = (keys_h, obj_h, shape, proto_epoch);
-            } else {
-                extras
-                    .for_in_snaps
-                    .push((keys_h, obj_h, shape, proto_epoch));
-            }
+        if proto_epoch <= Self::MAX_EXACT_EPOCH
+            && let Some(obj_h) = obj.as_handle()
+            && obj_h.kind() == HeapKind::Object
+            && let Some(shape) = self
+                .heap
+                .obj(obj_h)
+                .filter(|o| !o.is_dict())
+                .map(|o| o.shape())
+        {
+            self.write_reg(frame_idx, snap, JsValue::from_int(shape.0 as i32));
+            self.write_reg(frame_idx, snap + 1, JsValue::from_f64(proto_epoch as f64));
+            return;
         }
+        self.write_reg(frame_idx, snap, JsValue::undefined());
+        self.write_reg(frame_idx, snap + 1, JsValue::undefined());
     }
 
-    /// Fast-path `for..in` existence check using the snapshot recorded by `ObjectKeys`.
+    /// Fast-path `for..in` existence check using the snapshot in `regs[snap..=snap+1]`.
     pub(super) fn op_for_in_has_key_cached(
         &mut self,
         frame_idx: usize,
+        snap: u16,
         obj: JsValue,
-        keys: JsValue,
         key: JsValue,
     ) -> bool {
-        if let (Some(obj_h), Some(keys_h)) = (obj.as_handle(), keys.as_handle())
+        if self.proto_epoch <= Self::MAX_EXACT_EPOCH
+            && let Some(shape_i32) = self.read_reg(frame_idx, snap).as_int()
+            && let Some(epoch_f) = self.read_reg(frame_idx, snap + 1).as_f64()
+            && epoch_f.to_bits() == (self.proto_epoch as f64).to_bits()
+            && let Some(obj_h) = obj.as_handle()
             && obj_h.kind() == HeapKind::Object
-            && let Some(extras) = self.frames.extras(frame_idx)
-            && extras.for_in_snaps.iter().any(|&(k, o, s, ep)| {
-                k == keys_h
-                    && o == obj_h
-                    && ep == self.proto_epoch
-                    && self
-                        .heap
-                        .obj(obj_h)
-                        .is_some_and(|ob| !ob.is_dict() && ob.shape() == s)
-            })
+            && self
+                .heap
+                .obj(obj_h)
+                .is_some_and(|ob| !ob.is_dict() && ob.shape().0 == shape_i32 as u32)
         {
             return true;
         }

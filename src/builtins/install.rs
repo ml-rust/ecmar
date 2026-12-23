@@ -275,7 +275,11 @@ fn symbol_iterator_this(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     Ok(JsValue::from_handle(h))
 }
 
-fn string_symbol_iterator(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn string_symbol_iterator(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let str_val = string::require_string_this(vm, this)?;
     let h = iterator::make_iterator_handle(vm, str_val)?;
     Ok(JsValue::from_handle(h))

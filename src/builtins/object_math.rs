@@ -2531,7 +2531,7 @@ fn apply_define_property_with_array(
             .remove_property(target, "__ecmar_del_length", &mut vm.shapes)?;
     }
     if vm.heap.obj(target).is_some_and(|o| o.is_prototype()) {
-        vm.bump_proto_epoch();
+        vm.on_proto_mutated(target);
     }
     Ok(())
 }
@@ -4767,7 +4767,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
         if let Some(p) = proto {
             vm.heap.mark_as_prototype(p);
         }
-        vm.bump_proto_epoch();
+        vm.on_proto_mutated(th);
         match vm.heap.cell_mut(th) {
             Some(CellMut::Object(mut o)) => {
                 o.set_proto(proto);

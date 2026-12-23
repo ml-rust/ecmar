@@ -356,33 +356,12 @@ pub(crate) fn has_default_iteration(vm: &Vm, source: Handle) -> bool {
     if vm.array_props.contains_key(&source) || vm.instance_protos.contains_key(&source) {
         return false;
     }
-    let (proto, iter_proto, iterator, next): (_, _, crate::vm::BuiltinFn, crate::vm::BuiltinFn) =
-        match source.kind() {
-            HeapKind::Map => (
-                vm.map_proto,
-                crate::builtins::iterator::map_iter_proto(vm),
-                map_entries,
-                map_iter_next,
-            ),
-            HeapKind::Set => (
-                vm.set_proto,
-                crate::builtins::iterator::set_iter_proto(vm),
-                set_values,
-                set_iter_next,
-            ),
-            _ => return false,
-        };
-    let (Some(proto), Some(iter_proto), Some(key)) = (proto, iter_proto, vm.wk.symbol_iterator)
-    else {
-        return false;
+    let bit = match source.kind() {
+        HeapKind::Map => Vm::ITER_INTACT_MAP,
+        HeapKind::Set => Vm::ITER_INTACT_SET,
+        _ => return false,
     };
-    vm.heap
-        .get_own_property_key(proto, key, &vm.shapes)
-        .is_some_and(|m| is_builtin_fn(vm, m, iterator))
-        && vm
-            .heap
-            .get_own_property_key(iter_proto, vm.wk.next, &vm.shapes)
-            .is_some_and(|n| is_builtin_fn(vm, n, next))
+    vm.iteration_intact & bit != 0
 }
 
 /// Returns `(ctor_is_default, then_is_default)` for `Promise.prototype`.
@@ -430,38 +409,10 @@ fn promise_ctor_species_is_default(vm: &Vm, ctor: JsValue) -> bool {
 /// Returns `true` if `arr_h` has no own property bag and `Array.prototype[Symbol.iterator]`
 /// is still the unmodified intrinsic `Array.prototype.values` function.
 fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
-    if vm.array_props.contains_key(&arr_h) {
+    if (vm.iteration_intact & Vm::ITER_INTACT_ARRAY) == 0 {
         return false;
     }
-    let Some(ap) = vm.array_proto else {
-        return false;
-    };
-    let Some(iter_key) = vm.symbol_iterator_name() else {
-        return false;
-    };
-    let Some((iter_val, iter_desc)) = vm.heap.get_property_descriptor(ap, &iter_key, &vm.shapes)
-    else {
-        return false;
-    };
-    if !matches!(iter_desc.kind, crate::property::PropertyKind::Data) {
-        return false;
-    }
-    let Some((values_val, values_desc)) = vm.heap.get_property_descriptor(ap, "values", &vm.shapes)
-    else {
-        return false;
-    };
-    if !matches!(values_desc.kind, crate::property::PropertyKind::Data) {
-        return false;
-    }
-    let is_native_builtin = iter_val
-        .as_handle()
-        .filter(|h| h.kind() == HeapKind::NativeFn)
-        .and_then(|h| match vm.heap.native_fn(h) {
-            Some(id) => vm.natives.get(id.0 as usize),
-            _ => None,
-        })
-        .is_some_and(|c| matches!(c, crate::vm::NativeCallable::Builtin(_, _)));
-    is_native_builtin && iter_val.to_bits() == values_val.to_bits()
+    !(vm.array_props.contains_key(&arr_h) || vm.instance_protos.contains_key(&arr_h))
 }
 
 #[inline]
@@ -974,6 +925,7 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         && proto_then_default
         && promise_ctor_species_is_default(vm, this);
     let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    vm.ensure_iteration_guard();
     let direct_arr = if is_default_ctor
         && let Some(arr_h) = iter_arg.as_handle()
         && arr_h.kind() == HeapKind::Array
@@ -2011,10 +1963,8 @@ fn map_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
                 }
             };
             if let Some(arr_val) = existing_arr {
-                if let Some(arr_h) = arr_val.as_handle()
-                    && let Some(mut a) = vm.heap.array_mut(arr_h)
-                {
-                    a.push(elem);
+                if let Some(arr_h) = arr_val.as_handle() {
+                    vm.heap.update_array_elems(arr_h, |a| a.push(elem));
                 }
             } else {
                 let arr_h = vm.heap.alloc_array(vec![elem])?;
@@ -2373,7 +2323,7 @@ impl crate::property::HostData for MapIterState {
     }
 }
 
-fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(iter_h) = this.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
         return Err(EcmaError::TypeError(
             "Method Map Iterator.prototype.next called on incompatible receiver".into(),
@@ -2462,7 +2412,7 @@ fn map_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     make_live_map_iterator(vm, this, MapIterKind::Values)
 }
 
-fn map_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn map_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     make_live_map_iterator(vm, this, MapIterKind::Entries)
 }
 
@@ -3205,7 +3155,7 @@ impl crate::property::HostData for SetIterState {
     }
 }
 
-fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(iter_h) = this.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
         return Err(EcmaError::TypeError(
             "Method Set Iterator.prototype.next called on incompatible receiver".into(),
@@ -3288,7 +3238,7 @@ fn make_live_set_iterator(vm: &mut Vm, this: JsValue, kind: SetIterKind) -> Ecma
     Ok(JsValue::from_handle(iter))
 }
 
-fn set_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn set_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     make_live_set_iterator(vm, this, SetIterKind::Values)
 }
 

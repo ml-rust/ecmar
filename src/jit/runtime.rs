@@ -14,14 +14,20 @@ use crate::vm::{BuiltinFn, GlobalIcEntry, IterStep, NativeCallable, RuntimeOp, V
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DirectCallTarget {
-    /// Compiled native entry pointer, or null when ineligible or disabled.
+    /// Compiled native entry pointer for plain calls, or null when ineligible,
+    /// disabled, or a class constructor (which requires `new`).
     pub fn_ptr: *const u8,
+    /// Compiled native entry pointer for `new` construction, or null when
+    /// ineligible, disabled, non-constructor, or derived constructor.
+    pub construct_fn_ptr: *const u8,
     /// Number of register slots required by the callee frame.
     pub reg_count: u32,
     /// Number of named formal parameters (excluding rest).
     pub param_count: u32,
     /// `1` if the callee takes `this` as passed (strict mode or arrow), `0` if it coerces.
     pub is_strict: u32,
+    /// `1` if the callee has a rest parameter at register index `param_count`.
+    pub has_rest: u32,
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
     pub global_ics_ptr: *const GlobalIcEntry,
     /// Number of entries in `global_ics_ptr`.
@@ -33,9 +39,11 @@ impl Default for DirectCallTarget {
     fn default() -> Self {
         Self {
             fn_ptr: std::ptr::null(),
+            construct_fn_ptr: std::ptr::null(),
             reg_count: 0,
             param_count: 0,
             is_strict: 0,
+            has_rest: 0,
             global_ics_ptr: std::ptr::null(),
             global_ics_len: 0,
         }
@@ -89,6 +97,11 @@ pub struct JitContext {
     pub proto_epoch_ptr: *const u64,
     /// Pointer to `Vm::array_props_len`.
     pub array_props_len_ptr: *const u64,
+    /// Pointer to `Vm::iteration_intact`.
+    pub iteration_intact_ptr: *const u8,
+    /// Base pointer to `Vm::fast_array_iters`.
+    pub fast_array_iters_ptr: *mut crate::heap::FastArrayIter,
+
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
     pub global_ics_ptr: *const GlobalIcEntry,
     /// Number of entries in `global_ics_ptr`.
@@ -97,8 +110,14 @@ pub struct JitContext {
     pub ic_hits: u64,
     /// Cached raw NaN-boxed `JsValue` bits for ECMAScript `typeof` result strings.
     pub typeof_bits: [u64; 8],
+    /// Pointer to 128 preallocated, GC-rooted ASCII single-character string bits (`JsValue::to_bits()`).
+    pub ascii_chars_ptr: *const u64,
     /// Raw NaN-boxed `JsValue` bits of tagged native builtins, indexed by `BuiltinId::index()`.
     pub builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
+    /// Raw NaN-boxed `JsValue` bits of built-in `Function.prototype.call` (`0` when unset).
+    pub fn_call_bits: u64,
+    /// Raw NaN-boxed `JsValue` bits of built-in `Function.prototype.apply` (`0` when unset).
+    pub fn_apply_bits: u64,
     /// Base pointer to `Vm::jit_direct_targets`.
     pub direct_targets_ptr: *const DirectCallTarget,
     /// Number of entries in `direct_targets_ptr`.
@@ -215,11 +234,17 @@ impl JitContext {
     pub fn new_persistent(
         vm: *mut Vm,
         typeof_bits: [u64; 8],
+        ascii_chars_ptr: *const u64,
         builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
+        fn_call_bits: u64,
+        fn_apply_bits: u64,
         global_epoch_ptr: *const u64,
         proto_epoch_ptr: *const u64,
         array_props_len_ptr: *const u64,
         reg_top_ptr: *mut usize,
+        iteration_intact_ptr: *const u8,
+        fast_array_iters_ptr: *mut crate::heap::FastArrayIter,
+
         global_this_bits: u64,
         arena_base: *mut u64,
         arena_mask: u32,
@@ -246,10 +271,16 @@ impl JitContext {
             proto_epoch_ptr,
             array_props_len_ptr,
             global_ics_ptr: std::ptr::null(),
+            iteration_intact_ptr,
+            fast_array_iters_ptr,
+
             global_ics_len: 0,
             ic_hits: 0,
             typeof_bits,
+            ascii_chars_ptr,
             builtin_fn_bits,
+            fn_call_bits,
+            fn_apply_bits,
             direct_targets_ptr: std::ptr::null(),
             direct_targets_len: 0,
             frame_stack: std::ptr::null_mut(),
@@ -377,9 +408,7 @@ pub struct JitHelpers {
     pub is_truthy: extern "C" fn(*mut JitContext, u64) -> i32,
     /// Exact ECMAScript `ToInt32` wraparound modulo `2^32`.
     pub to_int32: extern "C" fn(f64) -> i32,
-    /// Resumes or propagates status when a direct native-to-native child returns non-OK.
-    pub resume_child: extern "C" fn(*mut JitContext, *mut JitContext, i32) -> u64,
-    /// Resumes or propagates status when an in-place baseline child returns non-OK.
+    /// Resumes or propagates status when an in-place direct native-to-native child returns non-OK.
     pub resume_child_in_place: extern "C" fn(*mut JitContext, i32, u32, usize, u32, u64) -> u64,
     /// Pushes one value onto a plain dense array without pushing a frame.
     pub array_push_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
@@ -435,6 +464,10 @@ pub struct JitHelpers {
     pub pop_try: extern "C" fn(*mut JitContext),
     /// Spread call: `(kind, callee, this, args_array, pc)`.
     pub call_spread: extern "C" fn(*mut JitContext, u32, u64, u64, u64, u32) -> u64,
+    /// Allocates a rest-parameter array from `(args_ptr, count)`; returns `TAG_EMPTY` on error.
+    pub alloc_rest_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
+    /// Allocates a fresh instance for a non-derived constructor `callee`; returns `TAG_EMPTY` to fall back.
+    pub alloc_ctor_instance: extern "C" fn(*mut JitContext, u64) -> u64,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -468,7 +501,6 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     str_eq: jit_str_eq,
     is_truthy: jit_is_truthy,
     to_int32: jit_to_int32,
-    resume_child: jit_resume_child,
     resume_child_in_place: jit_resume_child_in_place,
     array_push_one: jit_array_push_one,
     array_pop: jit_array_pop,
@@ -497,7 +529,120 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     push_try: jit_push_try,
     pop_try: jit_pop_try,
     call_spread: jit_call_spread,
+    alloc_rest_array: jit_alloc_rest_array,
+    alloc_ctor_instance: jit_alloc_ctor_instance,
 };
+
+/// Allocates a dense rest-parameter array containing `count` values from `args_ptr`.
+///
+/// Returns `JsValue::empty().to_bits()` on allocation error so the caller falls back
+/// to the slow path.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_alloc_rest_array(
+    ctx: *mut JitContext,
+    args_ptr: *const u64,
+    count: u32,
+) -> u64 {
+    let empty_bits = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty_bits;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty_bits;
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
+    let vm = unsafe { &mut *vm_ptr };
+    let raw: &[u64] = if count > 0 && !args_ptr.is_null() {
+        // SAFETY: caller holds `count` initialized NaN-boxed values at `args_ptr`.
+        unsafe { slice::from_raw_parts(args_ptr, count as usize) }
+    } else {
+        &[]
+    };
+    let mut elems = Vec::with_capacity(raw.len());
+    for &bits in raw {
+        elems.push(JsValue::from_bits(bits));
+    }
+    let mark = vm.save_roots();
+    for &v in &elems {
+        vm.push_root(v);
+    }
+    let res = vm.heap.alloc_array(elems);
+    vm.restore_roots(mark);
+    match res {
+        Ok(h) => JsValue::from_handle(h).to_bits(),
+        Err(err) => {
+            record_error(ctx, err);
+            empty_bits
+        }
+    }
+}
+
+/// Allocates an ordinary instance object for a direct-callable non-derived constructor.
+///
+/// Returns `JsValue::empty().to_bits()` when `callee` is derived, non-constructor,
+/// has a non-object own `prototype` override, or allocation fails, signaling the caller
+/// to fall back to `jit_construct`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_alloc_ctor_instance(ctx: *mut JitContext, callee_bits: u64) -> u64 {
+    let empty_bits = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty_bits;
+    }
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty_bits;
+    }
+    let Some(ch) = JsValue::from_bits(callee_bits).as_handle() else {
+        return empty_bits;
+    };
+    if ch.kind() != HeapKind::Function {
+        return empty_bits;
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
+    let vm = unsafe { &mut *vm_ptr };
+    let (is_derived, is_non_ctor, cached_proto, props_bag) = match vm.heap.func(ch) {
+        Some(f) => (
+            f.super_ctor().is_some(),
+            f.is_async() || f.is_generator() || vm.is_non_ctor_closure(f),
+            f.prototype(),
+            f.props(),
+        ),
+        None => return empty_bits,
+    };
+    if is_derived || is_non_ctor {
+        return empty_bits;
+    }
+    if let Some(bag) = props_bag
+        && let Some(prop_val) = vm.heap.get_own_property(bag, "prototype", &vm.shapes)
+        && prop_val
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Object && cached_proto.is_some_and(|cp| cp != h))
+    {
+        return empty_bits;
+    }
+    let mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(ch));
+    let proto = match cached_proto {
+        Some(p) => Some(p),
+        None => match vm.ensure_fn_prototype(ch) {
+            Ok(p) => p.or(vm.object_proto),
+            Err(_) => {
+                vm.restore_roots(mark);
+                return empty_bits;
+            }
+        },
+    };
+    if let Some(p) = proto {
+        vm.heap.mark_as_prototype(p);
+    }
+    let res = vm.heap.alloc_object(proto);
+    vm.restore_roots(mark);
+    match res {
+        Ok(inst) => JsValue::from_handle(inst).to_bits(),
+        Err(_) => empty_bits,
+    }
+}
 
 /// Records `obj_idx` in `Heap::remembered_set` when it belongs to the old generation.
 ///
@@ -2364,116 +2509,7 @@ pub extern "C" fn jit_is_truthy(ctx: *mut JitContext, val_bits: u64) -> i32 {
     i32::from(vm.is_truthy(JsValue::from_bits(val_bits)))
 }
 
-/// Handles a non-OK return status (`Bailout`, `FuelExhausted`, or `Error`) from a direct
-/// native-to-native child JIT call.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn jit_resume_child(
-    parent_ctx: *mut JitContext,
-    child_ctx: *mut JitContext,
-    status: i32,
-) -> u64 {
-    if parent_ctx.is_null() || child_ctx.is_null() {
-        return JsValue::undefined().to_bits();
-    }
-    // SAFETY: Both `parent_ctx` and `child_ctx` are valid, live, and exclusively accessed
-    // during this synchronous trampoline call.
-    let (
-        vm_ptr,
-        child_proto_id,
-        child_reg_base,
-        child_reg_count,
-        child_resume_pc,
-        child_this_bits,
-        child_fuel,
-        child_ic_hits,
-    ) = unsafe {
-        (
-            (*parent_ctx).vm,
-            (*child_ctx).proto_id,
-            (*child_ctx).reg_base,
-            (*child_ctx).reg_count,
-            (*child_ctx).resume_pc,
-            (*child_ctx).this_bits,
-            (*child_ctx).fuel,
-            (*child_ctx).ic_hits,
-        )
-    };
-    if vm_ptr.is_null() {
-        return JsValue::undefined().to_bits();
-    }
-    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
-    let vm = unsafe { &mut *vm_ptr };
-    vm.fuel = child_fuel;
-    vm.stats.ic_hits += child_ic_hits;
-    // SAFETY: `parent_ctx` is valid for the duration of this trampoline call.
-    unsafe {
-        (*parent_ctx).fuel = child_fuel;
-    }
-
-    match status {
-        crate::jit::JIT_STATUS_ERROR => {
-            // SAFETY: Caller guarantees `child_ctx` and `parent_ctx` are valid.
-            let err = unsafe {
-                (*child_ctx)
-                    .pending_error
-                    .take()
-                    .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))
-            };
-            record_error(parent_ctx, err);
-            JsValue::undefined().to_bits()
-        }
-        crate::jit::JIT_STATUS_FUEL_EXHAUSTED => {
-            record_error(parent_ctx, EcmaError::FuelExhausted);
-            JsValue::undefined().to_bits()
-        }
-        _ => {
-            let res = vm.resume_direct_child_bailout(
-                child_proto_id,
-                child_reg_base,
-                child_reg_count,
-                child_resume_pc,
-                JsValue::from_bits(child_this_bits),
-            );
-            let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
-            let inline_slots_ptr = vm.heap.inline_slots_raw();
-            let slot_gen_ptr = vm.heap.slot_gen_raw();
-            // SAFETY: `parent_ctx` is valid and exclusively accessed.
-            let parent_proto_id = unsafe { (*parent_ctx).proto_id };
-            let (gic_ptr, gic_len) = vm.global_ic_raw(parent_proto_id);
-            let dt_ptr = vm.jit_direct_targets.as_ptr();
-            let dt_len = vm.jit_direct_targets.len();
-            let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
-            let rs_cap = vm.reg_stack.len();
-            // SAFETY: Refresh cached pointers in case the resumed interpreter reallocated.
-            unsafe {
-                (*parent_ctx).fuel = vm.fuel;
-                (*parent_ctx).fast_meta_ptr = fm_ptr;
-                (*parent_ctx).fast_meta_len = fm_len;
-                (*parent_ctx).inline_slots_ptr = inline_slots_ptr;
-                (*parent_ctx).slot_gen_ptr = slot_gen_ptr;
-                (*parent_ctx).global_ics_ptr = gic_ptr;
-                (*parent_ctx).global_ics_len = gic_len;
-                (*parent_ctx).direct_targets_ptr = dt_ptr;
-                (*parent_ctx).direct_targets_len = dt_len;
-                (*parent_ctx).reg_stack_base_ptr = rs_base;
-                (*parent_ctx).reg_stack_cap = rs_cap;
-                let p_base = (*parent_ctx).reg_base;
-                if p_base <= rs_cap {
-                    (*parent_ctx).regs_ptr = rs_base.add(p_base);
-                }
-            }
-            match res {
-                Ok(v) => v.to_bits(),
-                Err(err) => {
-                    record_error(parent_ctx, err);
-                    JsValue::undefined().to_bits()
-                }
-            }
-        }
-    }
-}
-
-/// Resumes or propagates status when a direct native-to-native Baseline child returns non-OK
+/// Resumes or propagates status when a direct native-to-native child returns non-OK
 /// while reusing the caller's `JitContext` in place.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_resume_child_in_place(
@@ -2499,6 +2535,10 @@ pub extern "C" fn jit_resume_child_in_place(
     let vm = unsafe { &mut *vm_ptr };
     vm.fuel = child_fuel;
     vm.stats.ic_hits += child_ic_hits;
+    // SAFETY: Reset `ic_hits` so the caller does not double-count hits on its own exit.
+    unsafe {
+        (*ctx).ic_hits = 0;
+    }
 
     match status {
         crate::jit::JIT_STATUS_ERROR => {

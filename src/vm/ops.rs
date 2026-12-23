@@ -662,6 +662,38 @@ impl Vm {
                     && ta_proto == entry.expected_proto
             }
             HeapKind::String => true,
+            HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::Promise
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer => {
+                self.instance_protos.is_empty()
+                    && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+            }
+            HeapKind::Symbol => self.instance_protos.is_empty(),
+            HeapKind::Function => {
+                if entry.holder_handle.kind() == HeapKind::Function {
+                    let Some(f) = self.heap.func(handle) else {
+                        return false;
+                    };
+                    let Some(bag) = f.props() else {
+                        return false;
+                    };
+                    matches!(
+                        self.heap.obj(bag),
+                        Some(o) if !o.is_dict() && o.shape() == entry.receiver_shape
+                    )
+                } else {
+                    matches!(
+                        self.heap.func(handle),
+                        Some(f) if f.props().is_none() && f.proto() == entry.expected_proto
+                    )
+                }
+            }
             _ => false,
         }
     }
@@ -670,8 +702,9 @@ impl Vm {
         &self,
         mut proto: Option<Handle>,
         name: &str,
+        key: Option<PropertyKey>,
     ) -> Option<(Handle, u32, Option<JsValue>)> {
-        let key = self.shapes.atoms.lookup_key(name)?;
+        let key = key.or_else(|| self.shapes.atoms.lookup_key(name))?;
         let mut guard = 0usize;
         while let Some(h) = proto {
             if guard > 64 {
@@ -778,23 +811,76 @@ impl Vm {
         if entry.getter.is_some() {
             return None;
         }
-        let val = match self.heap.obj(entry.holder_handle) {
-            Some(h) if !h.is_dict() => {
-                if h.shape().has_accessor()
-                    && self
-                        .shapes
-                        .slot_attrs(h.shape(), entry.holder_slot)
-                        .is_accessor()
-                {
-                    return None;
-                }
-                self.heap
-                    .get_object_slot(entry.holder_handle, entry.holder_slot)?
+        let val = if entry.receiver_kind == HeapKind::Function
+            && entry.holder_handle.kind() == HeapKind::Function
+        {
+            let bag = self.heap.func(handle)?.props()?;
+            let bag_obj = self.heap.obj(bag)?;
+            if bag_obj.is_dict() || bag_obj.shape() != entry.receiver_shape {
+                return None;
             }
-            _ => return None,
+            if bag_obj.shape().has_accessor()
+                && self
+                    .shapes
+                    .slot_attrs(bag_obj.shape(), entry.holder_slot)
+                    .is_accessor()
+            {
+                return None;
+            }
+            self.heap.get_object_slot(bag, entry.holder_slot)?
+        } else {
+            match self.heap.obj(entry.holder_handle) {
+                Some(h) if !h.is_dict() => {
+                    if h.shape().has_accessor()
+                        && self
+                            .shapes
+                            .slot_attrs(h.shape(), entry.holder_slot)
+                            .is_accessor()
+                    {
+                        return None;
+                    }
+                    self.heap
+                        .get_object_slot(entry.holder_handle, entry.holder_slot)?
+                }
+                _ => return None,
+            }
         };
         self.stats.ic_hits += 1;
         Some(val)
+    }
+
+    fn record_fn_own_bag_ic(
+        &mut self,
+        handle: Handle,
+        bag_shape: crate::shape::ShapeId,
+        fn_proto: Option<Handle>,
+        slot: u32,
+        proto_id: u32,
+        ic_idx: u16,
+    ) {
+        if self.shapes.slot_attrs(bag_shape, slot).is_accessor() {
+            return;
+        }
+        let entry = crate::ic::ProtoIcEntry {
+            receiver_kind: HeapKind::Function,
+            receiver_shape: bag_shape,
+            expected_proto: fn_proto,
+            holder_handle: handle,
+            holder_slot: slot,
+            getter: None,
+            getter_proto_id: None,
+            getter_has_context: false,
+            fast_getter_id: None,
+            proto_epoch: self.proto_epoch,
+        };
+        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+            && proto
+                .ics
+                .get_mut(ic_idx as usize)
+                .is_some_and(|ic| ic.record_proto(entry))
+        {
+            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+        }
     }
 
     fn record_proto_ic(
@@ -803,11 +889,11 @@ impl Vm {
         (receiver_shape, expected_proto): (crate::shape::ShapeId, Option<Handle>),
         walk_proto: Option<Handle>,
         name: &str,
-        proto_id: u32,
-        ic_idx: u16,
+        key: Option<PropertyKey>,
+        (proto_id, ic_idx): (u32, u16),
     ) {
         let Some((holder_handle, holder_slot, getter)) =
-            self.resolve_proto_ic_holder(walk_proto, name)
+            self.resolve_proto_ic_holder(walk_proto, name, key)
         else {
             return;
         };
@@ -1028,7 +1114,7 @@ impl Vm {
         if let Some(slot) = slot_opt {
             if self.heap.set_object_slot_in_place(handle, slot, val) {
                 if is_prototype {
-                    self.bump_proto_epoch();
+                    self.on_proto_mutated(handle);
                 }
                 self.stats.ic_hits += 1;
                 return true;
@@ -1174,9 +1260,16 @@ impl Vm {
                     _ => None,
                 };
                 if !is_dict {
-                    self.record_proto_ic(handle, (shape, proto), proto, name, proto_id, ic_idx);
+                    self.record_proto_ic(
+                        handle,
+                        (shape, proto),
+                        proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
                 }
-                self.get_proto_property(proto, obj, name)
+                self.get_proto_property_keyed(proto, obj, name, key)
             }
             HeapKind::Array => {
                 if name == "length" {
@@ -1194,7 +1287,7 @@ impl Vm {
                     None
                 };
                 if let Some(ArrayPropBag::Obj(bag)) = entry
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1210,16 +1303,19 @@ impl Vm {
                     {
                         return res;
                     }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
                     self.record_proto_ic(
                         handle,
                         (crate::shape::ShapeId::ROOT, self.array_proto),
                         self.array_proto,
                         name,
-                        proto_id,
-                        ic_idx,
+                        key,
+                        (proto_id, ic_idx),
                     );
                 }
-                self.get_proto_property(arr_proto, obj, name)
+                self.get_proto_property_keyed(arr_proto, obj, name, key)
             }
             HeapKind::String => {
                 if name == "length" {
@@ -1243,33 +1339,57 @@ impl Vm {
                 if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx) {
                     return res;
                 }
+                if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                    return Ok(val);
+                }
                 self.record_proto_ic(
                     handle,
                     (crate::shape::ShapeId::ROOT, self.string_proto),
                     self.string_proto,
                     name,
-                    proto_id,
-                    ic_idx,
+                    key,
+                    (proto_id, ic_idx),
                 );
-                self.get_proto_property(self.string_proto, obj, name)
+                self.get_proto_property_keyed(self.string_proto, obj, name, key)
             }
             HeapKind::Promise => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(
-                    self.effective_builtin_proto(handle, self.promise_proto),
-                    obj,
-                    name,
-                )
+                let eff_proto = self.effective_builtin_proto(handle, self.promise_proto);
+                if self.instance_protos.is_empty()
+                    && own_bag.is_none()
+                    && eff_proto == self.promise_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.promise_proto),
+                        self.promise_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(eff_proto, obj, name, key)
             }
             HeapKind::Map => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1280,16 +1400,35 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                self.get_proto_property(
-                    self.effective_builtin_proto(handle, self.map_proto),
-                    obj,
-                    name,
-                )
+                let eff_proto = self.effective_builtin_proto(handle, self.map_proto);
+                if self.instance_protos.is_empty()
+                    && own_bag.is_none()
+                    && eff_proto == self.map_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.map_proto),
+                        self.map_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(eff_proto, obj, name, key)
             }
             HeapKind::Set => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1300,11 +1439,28 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                self.get_proto_property(
-                    self.effective_builtin_proto(handle, self.set_proto),
-                    obj,
-                    name,
-                )
+                let eff_proto = self.effective_builtin_proto(handle, self.set_proto);
+                if self.instance_protos.is_empty()
+                    && own_bag.is_none()
+                    && eff_proto == self.set_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.set_proto),
+                        self.set_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(eff_proto, obj, name, key)
             }
             HeapKind::Symbol => {
                 if name == "description" {
@@ -1317,12 +1473,31 @@ impl Vm {
                         None => Ok(JsValue::undefined()),
                     };
                 }
-                self.get_proto_property(self.symbol_proto, obj, name)
+                if self.instance_protos.is_empty() {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.symbol_proto),
+                        self.symbol_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(self.symbol_proto, obj, name, key)
             }
             HeapKind::ArrayBuffer => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1346,19 +1521,33 @@ impl Vm {
                         return Ok(Self::number_to_value(max as f64));
                     }
                 }
-                self.get_proto_property(
-                    self.effective_builtin_proto(
+                let ab_proto = self.array_buffer_proto.or(self.object_proto);
+                let eff_proto = self.effective_builtin_proto(handle, ab_proto);
+                if self.instance_protos.is_empty() && own_bag.is_none() && eff_proto == ab_proto {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
                         handle,
-                        self.array_buffer_proto.or(self.object_proto),
-                    ),
-                    obj,
-                    name,
-                )
+                        (crate::shape::ShapeId::ROOT, ab_proto),
+                        ab_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(eff_proto, obj, name, key)
             }
             HeapKind::SharedArrayBuffer => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1369,19 +1558,31 @@ impl Vm {
                     };
                     return Ok(Self::number_to_value(len as f64));
                 }
-                self.get_proto_property(
-                    self.effective_builtin_proto(
+                let sab_proto = self.shared_array_buffer_proto.or(self.object_proto);
+                let eff_proto = self.effective_builtin_proto(handle, sab_proto);
+                if self.instance_protos.is_empty() && own_bag.is_none() && eff_proto == sab_proto {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
                         handle,
-                        self.shared_array_buffer_proto.or(self.object_proto),
-                    ),
-                    obj,
-                    name,
-                )
+                        (crate::shape::ShapeId::ROOT, sab_proto),
+                        sab_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(eff_proto, obj, name, key)
             }
             HeapKind::DataView => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1451,16 +1652,16 @@ impl Vm {
                         (crate::shape::ShapeId::ROOT, dv_proto),
                         dv_proto,
                         name,
-                        proto_id,
-                        ic_idx,
+                        key,
+                        (proto_id, ic_idx),
                     );
                 }
-                self.get_proto_property(eff_proto, obj, name)
+                self.get_proto_property_keyed(eff_proto, obj, name, key)
             }
             HeapKind::TypedArray => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1523,11 +1724,11 @@ impl Vm {
                         (crate::shape::ShapeId(tag), ta_proto),
                         ta_proto,
                         name,
-                        proto_id,
-                        ic_idx,
+                        key,
+                        (proto_id, ic_idx),
                     );
                 }
-                self.get_proto_property(eff_proto, obj, name)
+                self.get_proto_property_keyed(eff_proto, obj, name, key)
             }
             HeapKind::Proxy => {
                 let key = self.heap.alloc_string(name)?;
@@ -1538,50 +1739,141 @@ impl Vm {
                 }
             }
             HeapKind::WeakMap => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
                 let proto = self.effective_builtin_proto(handle, self.weak_map_proto);
-                self.get_proto_property(proto, obj, name)
+                if self.instance_protos.is_empty()
+                    && own_bag.is_none()
+                    && proto == self.weak_map_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.weak_map_proto),
+                        self.weak_map_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(proto, obj, name, key)
             }
             HeapKind::WeakSet => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
                 let proto = self.effective_builtin_proto(handle, self.weak_set_proto);
-                self.get_proto_property(proto, obj, name)
+                if self.instance_protos.is_empty()
+                    && own_bag.is_none()
+                    && proto == self.weak_set_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.weak_set_proto),
+                        self.weak_set_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(proto, obj, name, key)
             }
             HeapKind::WeakRef => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
                 let proto = self.effective_builtin_proto(handle, self.weak_ref_proto);
-                self.get_proto_property(proto, obj, name)
+                if self.instance_protos.is_empty()
+                    && own_bag.is_none()
+                    && proto == self.weak_ref_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, self.weak_ref_proto),
+                        self.weak_ref_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(proto, obj, name, key)
             }
             HeapKind::FinalizationRegistry => {
-                if self.array_props_len > 0
-                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                let own_bag = (self.array_props_len > 0)
+                    .then(|| self.array_props.get(&handle).copied())
+                    .flatten();
+                if let Some(ArrayPropBag::Obj(bag)) = own_bag
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
                 let proto = self.effective_builtin_proto(handle, self.finalization_registry_proto);
-                self.get_proto_property(proto, obj, name)
+                if self.instance_protos.is_empty()
+                    && own_bag.is_none()
+                    && proto == self.finalization_registry_proto
+                {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (
+                            crate::shape::ShapeId::ROOT,
+                            self.finalization_registry_proto,
+                        ),
+                        self.finalization_registry_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_proto_property_keyed(proto, obj, name, key)
             }
             HeapKind::BigInt => self.get_proto_property(self.bigint_proto, obj, name),
             HeapKind::Iterator => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1594,7 +1886,7 @@ impl Vm {
                     .then(|| self.array_props.get(&handle).copied())
                     .flatten();
                 if let Some(ArrayPropBag::Obj(bag)) = own_bag
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1632,21 +1924,24 @@ impl Vm {
                     {
                         return res;
                     }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
                     self.record_proto_ic(
                         handle,
                         (crate::shape::ShapeId::ROOT, self.regexp_proto),
                         self.regexp_proto,
                         name,
-                        proto_id,
-                        ic_idx,
+                        key,
+                        (proto_id, ic_idx),
                     );
                 }
-                self.get_proto_property(re_proto, obj, name)
+                self.get_proto_property_keyed(re_proto, obj, name, key)
             }
             HeapKind::Generator => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
-                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                    && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                 {
                     return Ok(val);
                 }
@@ -1668,7 +1963,8 @@ impl Vm {
                         _ => None,
                     };
                     if let Some(props) = props
-                        && let Some(val) = self.read_bag_property(props, "prototype", obj)?
+                        && let Some(val) =
+                            self.read_bag_property_keyed(props, "prototype", key, obj)?
                     {
                         return Ok(val);
                     }
@@ -1677,7 +1973,7 @@ impl Vm {
                     }
                     return Ok(JsValue::undefined());
                 }
-                let (props, fn_proto, proto_id, is_async, is_generator, has_ctor_proto) =
+                let (props, fn_proto, fn_proto_id, is_async, is_generator, has_ctor_proto) =
                     match self.heap.func(handle) {
                         Some(f) => (
                             f.props(),
@@ -1689,16 +1985,44 @@ impl Vm {
                         ),
                         _ => return Ok(JsValue::undefined()),
                     };
-                if let Some(props) = props
-                    && let Some(val) = self.read_bag_property(props, name, obj)?
-                {
-                    return Ok(val);
+                let is_virtual = name == "name"
+                    || name == "length"
+                    || ((name == "caller" || name == "arguments")
+                        && !is_async
+                        && !is_generator
+                        && has_ctor_proto);
+                if let Some(bag) = props {
+                    if !is_virtual
+                        && let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx)
+                    {
+                        return Ok(val);
+                    }
+                    let bag_lookup = key.or_else(|| self.shapes.atoms.lookup_key(name));
+                    let bag_info = self.heap.obj(bag).and_then(|o| {
+                        if let Some(dict) = o.dict() {
+                            bag_lookup
+                                .and_then(|k| dict.get_index(k).map(|i| i as u32))
+                                .map(|s| (true, o.shape(), s))
+                        } else {
+                            bag_lookup
+                                .and_then(|k| self.shapes.lookup_key(o.shape(), k))
+                                .map(|s| (false, o.shape(), s))
+                        }
+                    });
+                    if let Some((is_dict, bag_shape, slot)) = bag_info {
+                        if !is_dict && !is_virtual {
+                            self.record_fn_own_bag_ic(
+                                handle, bag_shape, fn_proto, slot, proto_id, ic_idx,
+                            );
+                        }
+                        return self.read_object_slot(bag, slot, obj);
+                    }
                 }
                 if (name == "caller" || name == "arguments")
                     && !is_async
                     && !is_generator
                     && has_ctor_proto
-                    && let Some(p) = self.protos.get(proto_id as usize)
+                    && let Some(p) = self.protos.get(fn_proto_id as usize)
                     && !p.is_strict
                     && !p.is_arrow
                     && !p.is_async
@@ -1716,7 +2040,7 @@ impl Vm {
                 {
                     let fn_name = self
                         .protos
-                        .get(proto_id as usize)
+                        .get(fn_proto_id as usize)
                         .and_then(|p| p.name.clone())
                         .unwrap_or_default();
                     return self.heap.alloc_string(fn_name);
@@ -1730,17 +2054,31 @@ impl Vm {
                 {
                     let param_count = self
                         .protos
-                        .get(proto_id as usize)
+                        .get(fn_proto_id as usize)
                         .map_or(0, |p| p.param_count as i32);
                     return Ok(JsValue::from_int(param_count));
                 }
-                self.get_function_proto_property(
-                    fn_proto
-                        .or_else(|| self.fn_default_proto(is_async, is_generator))
-                        .or(self.object_proto),
-                    obj,
-                    name,
-                )
+                let walk_proto = fn_proto
+                    .or_else(|| self.fn_default_proto(is_async, is_generator))
+                    .or(self.object_proto);
+                if props.is_none() && !is_virtual {
+                    if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
+                    {
+                        return res;
+                    }
+                    if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        return Ok(val);
+                    }
+                    self.record_proto_ic(
+                        handle,
+                        (crate::shape::ShapeId::ROOT, fn_proto),
+                        walk_proto,
+                        name,
+                        key,
+                        (proto_id, ic_idx),
+                    );
+                }
+                self.get_function_proto_property_keyed(walk_proto, obj, name, key)
             }
             HeapKind::NativeFn => {
                 let mut next_proto = self.function_proto.or(self.object_proto);
@@ -1755,14 +2093,14 @@ impl Vm {
                             return Ok(JsValue::from_handle(*prototype));
                         }
                         if let Some(bag) = self.native_props.get(&nid).copied()
-                            && let Some(val) = self.read_bag_property(bag, name, obj)?
+                            && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                         {
                             return Ok(val);
                         }
                         return Ok(JsValue::undefined());
                     }
                     if let Some(bag) = self.native_props.get(&nid).copied()
-                        && let Some(val) = self.read_bag_property(bag, name, obj)?
+                        && let Some(val) = self.read_bag_property_keyed(bag, name, key, obj)?
                     {
                         return Ok(val);
                     }
@@ -1813,7 +2151,7 @@ impl Vm {
                 if name == "prototype" {
                     return Ok(JsValue::undefined());
                 }
-                self.get_function_proto_property(next_proto, obj, name)
+                self.get_function_proto_property_keyed(next_proto, obj, name, key)
             }
         }
     }
@@ -1825,13 +2163,24 @@ impl Vm {
         name: &str,
         receiver: JsValue,
     ) -> EcmaResult<Option<JsValue>> {
+        self.read_bag_property_keyed(bag, name, None, receiver)
+    }
+
+    /// Reads a property from an auxiliary property-bag object using a pre-resolved key when given.
+    fn read_bag_property_keyed(
+        &mut self,
+        bag: Handle,
+        name: &str,
+        key: Option<PropertyKey>,
+        receiver: JsValue,
+    ) -> EcmaResult<Option<JsValue>> {
+        let key = key.or_else(|| self.shapes.atoms.lookup_key(name));
         let slot = match self.heap.obj(bag) {
             Some(o) => {
                 if let Some(dict) = o.dict() {
-                    dict.get_index_str(&self.shapes.atoms, name)
-                        .map(|i| i as u32)
+                    key.and_then(|k| dict.get_index(k).map(|i| i as u32))
                 } else {
-                    self.shapes.lookup(o.shape(), name)
+                    key.and_then(|k| self.shapes.lookup_key(o.shape(), k))
                 }
             }
             _ => None,
@@ -1896,13 +2245,14 @@ impl Vm {
 
     /// Walks a prototype chain that may contain ordinary objects, JS functions,
     /// and native functions (supporting class static method inheritance).
-    fn get_function_proto_property(
+    fn get_function_proto_property_keyed(
         &mut self,
         mut proto: Option<Handle>,
         receiver: JsValue,
         name: &str,
+        key: Option<PropertyKey>,
     ) -> EcmaResult<JsValue> {
-        let key = self.shapes.atoms.lookup_key(name);
+        let key = key.or_else(|| self.shapes.atoms.lookup_key(name));
         let mut guard = 0usize;
         while let Some(h) = proto {
             if guard > 64 {
@@ -1929,7 +2279,8 @@ impl Vm {
                         f.is_generator(),
                     );
                     if let Some(props) = props
-                        && let Some(val) = self.read_bag_property(props, name, receiver)?
+                        && let Some(val) =
+                            self.read_bag_property_keyed(props, name, key, receiver)?
                     {
                         return Ok(val);
                     }
@@ -1955,7 +2306,7 @@ impl Vm {
                 Some(CellRef::NativeFn(id)) => {
                     let nid = id.0;
                     if let Some(bag) = self.native_props.get(&nid).copied()
-                        && let Some(val) = self.read_bag_property(bag, name, receiver)?
+                        && let Some(val) = self.read_bag_property_keyed(bag, name, key, receiver)?
                     {
                         return Ok(val);
                     }
@@ -2023,7 +2374,7 @@ impl Vm {
                         return Ok(val);
                     }
                     if let Some(ArrayPropBag::Obj(bag)) = entry
-                        && let Some(val) = self.read_bag_property(bag, name, receiver)?
+                        && let Some(val) = self.read_bag_property_keyed(bag, name, key, receiver)?
                     {
                         return Ok(val);
                     }
@@ -2039,7 +2390,7 @@ impl Vm {
                     let kind_idx = ta.kind as usize;
                     if self.array_props_len > 0
                         && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&h)
-                        && let Some(val) = self.read_bag_property(bag, name, receiver)?
+                        && let Some(val) = self.read_bag_property_keyed(bag, name, key, receiver)?
                     {
                         return Ok(val);
                     }
@@ -2071,7 +2422,17 @@ impl Vm {
         receiver: JsValue,
         name: &str,
     ) -> EcmaResult<JsValue> {
-        self.get_function_proto_property(proto, receiver, name)
+        self.get_function_proto_property_keyed(proto, receiver, name, None)
+    }
+
+    pub(crate) fn get_proto_property_keyed(
+        &mut self,
+        proto: Option<Handle>,
+        receiver: JsValue,
+        name: &str,
+        key: Option<PropertyKey>,
+    ) -> EcmaResult<JsValue> {
+        self.get_function_proto_property_keyed(proto, receiver, name, key)
     }
 
     /// Finds an own accessor setter on an object handle without walking its prototype.
@@ -2317,7 +2678,7 @@ impl Vm {
                     self.stats.ic_hits += 1;
                     if self.heap.set_object_slot_in_place(handle, slot, val) {
                         if is_prototype {
-                            self.bump_proto_epoch();
+                            self.on_proto_mutated(handle);
                         }
                         self.sync_global_this_write(handle, name, val);
                         return Ok(());
@@ -2376,7 +2737,7 @@ impl Vm {
                         _ => (shape, 0, false, false, false),
                     };
                 if bump_proto {
-                    self.bump_proto_epoch();
+                    self.on_proto_mutated(handle);
                 }
                 if cacheable
                     && !bump_proto
@@ -2489,7 +2850,7 @@ impl Vm {
                     self.stats.ic_hits += 1;
                     if self.heap.set_object_slot_in_place(handle, slot, val) {
                         if is_prototype {
-                            self.bump_proto_epoch();
+                            self.on_proto_mutated(handle);
                         }
                         self.sync_global_this_write(handle, name, val);
                         return Ok(());
@@ -2611,7 +2972,7 @@ impl Vm {
                         _ => (shape, 0, false, false, false),
                     };
                 if bump_proto {
-                    self.bump_proto_epoch();
+                    self.on_proto_mutated(handle);
                 }
                 if cacheable
                     && !bump_proto
@@ -3396,7 +3757,7 @@ impl Vm {
                 .set_property(handle, &name, val, &mut self.shapes)?;
             self.sync_global_this_write(handle, &name, val);
             if self.heap.obj(handle).is_some_and(|o| o.is_prototype()) {
-                self.bump_proto_epoch();
+                self.on_proto_mutated(handle);
             }
             return Ok(());
         }
@@ -3784,7 +4145,7 @@ impl Vm {
                     .set_property(handle, name, val, &mut self.shapes)?;
                 self.sync_global_this_write(handle, name, val);
                 if self.heap.obj(handle).is_some_and(|o| o.is_prototype()) {
-                    self.bump_proto_epoch();
+                    self.on_proto_mutated(handle);
                 }
                 Ok(())
             }
@@ -3969,13 +4330,13 @@ impl Vm {
         };
         let effective_len = blocked_len.unwrap_or(new_len);
         if effective_len <= MAX_DENSE_ARRAY_LEN {
-            if let Some(mut a) = self.heap.array_mut(handle) {
+            self.heap.update_array_elems(handle, |a| {
                 if effective_len < a.len() {
                     a.truncate(effective_len);
                 } else if effective_len > a.len() {
                     a.resize(effective_len, JsValue::empty());
                 }
-            }
+            });
             if self.array_props_len > 0
                 && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
             {
@@ -3984,11 +4345,11 @@ impl Vm {
                     .remove_property(bag, SPARSE_LEN_KEY, &mut self.shapes)?;
             }
         } else {
-            if let Some(mut a) = self.heap.array_mut(handle)
-                && effective_len < a.len()
-            {
-                a.truncate(effective_len);
-            }
+            self.heap.update_array_elems(handle, |a| {
+                if effective_len < a.len() {
+                    a.truncate(effective_len);
+                }
+            });
             self.set_array_sparse_length(handle, effective_len)?;
         }
         self.heap.refresh_fast_meta(handle);
@@ -4176,17 +4537,17 @@ impl Vm {
             return Ok(());
         }
         if idx >= cur_len {
-            let grow = (idx + 1 - cur_len).saturating_mul(8);
-            self.heap.grow_accounting(grow)?;
+            let grow = (idx + 1 - cur_len).saturating_mul(crate::heap::VALUE_BYTES);
+            self.heap.check_budget(grow)?;
         }
-        if let Some(mut a) = self.heap.array_mut(handle) {
+        self.heap.update_array_elems(handle, |a| {
             if idx >= a.len() {
                 a.resize(idx + 1, JsValue::empty());
             }
             if let Some(slot) = a.get_mut(idx) {
                 *slot = val;
             }
-        }
+        });
         self.heap.refresh_fast_meta(handle);
         Ok(())
     }
@@ -5123,7 +5484,7 @@ impl Vm {
                         self.bump_global_epoch();
                     }
                     if self.heap.obj(h).is_some_and(|o| o.is_prototype()) {
-                        self.bump_proto_epoch();
+                        self.on_proto_mutated(h);
                     }
                 }
                 Ok(deleted)

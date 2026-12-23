@@ -89,20 +89,129 @@ pub const SLICE_RETENTION_PARENT_MIN_BYTES: usize = 256;
 /// on parents larger than [`SLICE_RETENTION_PARENT_MIN_BYTES`], preventing small slices from pinning huge buffers.
 pub const SLICE_RETENTION_MAX_RATIO: usize = 8;
 
+mod inline_str {
+    use super::INLINE_STR_MAX_BYTES;
+
+    /// Validated inline UTF-8 byte buffer (`len <= INLINE_STR_MAX_BYTES`).
+    #[derive(Debug)]
+    pub struct InlineStr {
+        buf: [u8; INLINE_STR_MAX_BYTES],
+        len: u8,
+        utf16_len: u8,
+        is_ascii: bool,
+    }
+
+    impl InlineStr {
+        /// Constructs an `InlineStr` from a valid UTF-8 `&str`, returning `None` if it exceeds
+        /// [`INLINE_STR_MAX_BYTES`].
+        #[inline]
+        pub fn new(s: &str) -> Option<Self> {
+            let len = s.len();
+            if len > INLINE_STR_MAX_BYTES {
+                return None;
+            }
+            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
+            buf[..len].copy_from_slice(s.as_bytes());
+            let is_ascii = s.is_ascii();
+            let utf16_len = if is_ascii {
+                len as u8
+            } else {
+                s.encode_utf16().count() as u8
+            };
+            Some(Self {
+                buf,
+                len: len as u8,
+                utf16_len,
+                is_ascii,
+            })
+        }
+
+        /// Constructs an `InlineStr` from two valid UTF-8 slices whose combined length fits in
+        /// [`INLINE_STR_MAX_BYTES`].
+        #[inline]
+        pub fn from_pair(a: &str, b: &str, is_ascii: bool, utf16_len: u8) -> Option<Self> {
+            let total = a.len().checked_add(b.len())?;
+            if total > INLINE_STR_MAX_BYTES {
+                return None;
+            }
+            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
+            buf[..a.len()].copy_from_slice(a.as_bytes());
+            buf[a.len()..total].copy_from_slice(b.as_bytes());
+            Some(Self {
+                buf,
+                len: total as u8,
+                utf16_len,
+                is_ascii,
+            })
+        }
+
+        /// Constructs an `InlineStr` from ASCII bytes (`<= INLINE_STR_MAX_BYTES` and `< 0x80`).
+        #[inline]
+        pub fn from_ascii_bytes(bytes: &[u8]) -> Option<Self> {
+            let len = bytes.len();
+            if len > INLINE_STR_MAX_BYTES || !bytes.is_ascii() {
+                return None;
+            }
+            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
+            buf[..len].copy_from_slice(bytes);
+            Some(Self {
+                buf,
+                len: len as u8,
+                utf16_len: len as u8,
+                is_ascii: true,
+            })
+        }
+
+        /// Returns the UTF-8 byte length of the inline string.
+        #[inline]
+        pub const fn len(&self) -> usize {
+            self.len as usize
+        }
+
+        /// Returns `true` when the inline string is empty.
+        #[inline]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        /// Returns the cached UTF-16 code unit length of the inline string.
+        #[inline]
+        pub const fn utf16_len(&self) -> usize {
+            self.utf16_len as usize
+        }
+
+        /// Returns `true` when every byte is ASCII (`< 0x80`).
+        #[inline]
+        pub const fn is_ascii(&self) -> bool {
+            self.is_ascii
+        }
+
+        /// Returns the valid UTF-8 byte slice backing the inline string.
+        #[inline]
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.buf[..self.len as usize]
+        }
+
+        /// Returns the inline string as `&str` without re-validating UTF-8.
+        #[inline]
+        #[allow(unsafe_code)]
+        pub fn as_str(&self) -> &str {
+            // SAFETY: `buf`, `len`, and `is_ascii` are private fields constructed exclusively by
+            // `InlineStr::new` (from `&str`), `InlineStr::from_pair` (concatenation of two `&str`s),
+            // and `InlineStr::from_ascii_bytes` (checked `bytes.is_ascii()`), with
+            // `len <= INLINE_STR_MAX_BYTES`. Therefore `buf[..len as usize]` is always valid UTF-8.
+            unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
+        }
+    }
+}
+
+pub use inline_str::InlineStr;
+
 /// String storage representation supporting O(1) concatenation ropes and zero-copy slices.
 #[derive(Debug)]
 pub enum JsString {
     /// Small string stored inline inside the heap slot (`<= 22` UTF-8 bytes, zero Rust heap alloc/Drop).
-    Inline {
-        /// UTF-8 bytes (`buf[..len as usize]` is always valid UTF-8).
-        buf: [u8; INLINE_STR_MAX_BYTES],
-        /// Valid UTF-8 byte length (`<= 22`).
-        len: u8,
-        /// UTF-16 code unit length.
-        utf16_len: u8,
-        /// `true` when every byte is ASCII (`< 0x80`).
-        is_ascii: bool,
-    },
+    Inline(InlineStr),
     /// Contiguous UTF-8 string owned directly as a `String` (zero extra allocation and no atomic refcount).
     Flat {
         /// Contiguous UTF-8 text.
@@ -153,23 +262,10 @@ impl JsString {
     /// Constructs a [`JsString::Inline`] when `s.len() <= INLINE_STR_MAX_BYTES`, or [`JsString::Flat`] otherwise.
     #[inline]
     pub fn from_str_inline_or_flat(s: &str) -> Self {
-        let len = s.len();
-        if len <= INLINE_STR_MAX_BYTES {
-            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
-            buf[..len].copy_from_slice(s.as_bytes());
-            let is_ascii = s.is_ascii();
-            let utf16_len = if is_ascii {
-                len as u8
-            } else {
-                s.encode_utf16().count() as u8
-            };
-            return Self::Inline {
-                buf,
-                len: len as u8,
-                utf16_len,
-                is_ascii,
-            };
+        if let Some(inline) = InlineStr::new(s) {
+            return Self::Inline(inline);
         }
+        let len = s.len();
         let is_ascii = s.is_ascii();
         let utf16_len = if is_ascii {
             len
@@ -206,7 +302,7 @@ impl JsString {
     #[inline]
     pub fn byte_len(&self) -> usize {
         match self {
-            Self::Inline { len, .. } => *len as usize,
+            Self::Inline(s) => s.len(),
             Self::Flat { text, .. } => text.len(),
             Self::Shared { text, .. } => text.len(),
             Self::Sliced { byte_len, .. } | Self::Cons { byte_len, .. } => *byte_len as usize,
@@ -217,7 +313,7 @@ impl JsString {
     #[inline]
     pub const fn utf16_len(&self) -> usize {
         match self {
-            Self::Inline { utf16_len, .. } => *utf16_len as usize,
+            Self::Inline(s) => s.utf16_len(),
             Self::Flat { utf16_len, .. }
             | Self::Shared { utf16_len, .. }
             | Self::Sliced { utf16_len, .. }
@@ -229,8 +325,8 @@ impl JsString {
     #[inline]
     pub const fn is_ascii(&self) -> bool {
         match self {
-            Self::Inline { is_ascii, .. }
-            | Self::Flat { is_ascii, .. }
+            Self::Inline(s) => s.is_ascii(),
+            Self::Flat { is_ascii, .. }
             | Self::Shared { is_ascii, .. }
             | Self::Sliced { is_ascii, .. }
             | Self::Cons { is_ascii, .. } => *is_ascii,
@@ -241,7 +337,7 @@ impl JsString {
     #[inline]
     pub fn as_flat_bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Inline { buf, len, .. } => buf.get(..*len as usize),
+            Self::Inline(s) => Some(s.as_bytes()),
             Self::Flat { text, .. } => Some(text.as_bytes()),
             Self::Shared { text, .. } => Some(text.as_bytes()),
             Self::Sliced {
@@ -261,7 +357,7 @@ impl JsString {
     #[inline]
     pub fn as_flat_str(&self) -> Option<&str> {
         match self {
-            Self::Inline { buf, len, .. } => std::str::from_utf8(&buf[..*len as usize]).ok(),
+            Self::Inline(s) => Some(s.as_str()),
             Self::Flat { text, .. } => Some(text.as_str()),
             Self::Shared { text, .. } => Some(text),
             Self::Sliced {
@@ -286,7 +382,7 @@ pub const DEFAULT_MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
 const MIN_FULL_GC_TRIGGER: usize = 4 * 1024 * 1024;
 
 /// Estimated base size charged per object slot entry.
-const VALUE_BYTES: usize = 8;
+pub(crate) const VALUE_BYTES: usize = 8;
 
 /// Estimated base overhead charged per heap allocation.
 const HEADER_BYTES: usize = 32;
@@ -1629,46 +1725,59 @@ impl HeapObject {
         }
     }
 
+    /// Bytes stored outside the arena for this object, matching `SideTables::free_cell`.
+    pub fn side_cost(&self) -> usize {
+        match self {
+            Self::String(s) => arena_store::string_side_cost(s),
+            Self::Object(o) => o
+                .dict
+                .as_ref()
+                .map_or(0, |d| arena_store::dict_side_cost(d.len())),
+            Self::Array(a) => arena_store::array_side_cost(a.len()),
+            Self::Function(f) => f
+                .captured_with_stack
+                .as_ref()
+                .map_or(0, |ws| ws.len().saturating_mul(VALUE_BYTES)),
+            Self::NativeFn(_) => arena_store::NATIVE_FN_SIDE_BYTES,
+            Self::Promise(p) => arena_store::promise_side_cost(p.reactions.len()),
+            Self::Map(m) => arena_store::map_side_cost(m.entries.len()),
+            Self::Set(s) => arena_store::set_side_cost(s.entries.len()),
+            Self::Symbol(sym) => arena_store::symbol_side_cost(sym),
+            Self::ArrayBuffer(buf) => buf.data.len(),
+            Self::TypedArray(_) => arena_store::TYPED_ARRAY_SIDE_BYTES,
+            Self::RegExp(re) => arena_store::regexp_side_cost(re),
+            Self::Generator(g) => arena_store::generator_side_cost(g.regs.len()),
+            Self::Proxy(_) => arena_store::PROXY_SIDE_BYTES,
+            Self::WeakMap(wm) => arena_store::weak_map_side_cost(wm.entries.len()),
+            Self::WeakSet(ws) => arena_store::weak_set_side_cost(ws.entries.len()),
+            Self::WeakRef(_) => arena_store::WEAK_REF_SIDE_BYTES,
+            Self::FinalizationRegistry(fr) => arena_store::finalization_side_cost(fr.entries.len()),
+            Self::BigInt(b) => match b {
+                crate::bigint::JsBigInt::Small(_) => 0,
+                crate::bigint::JsBigInt::Large(l) => {
+                    arena_store::large_bigint_side_cost(l.limbs.len())
+                }
+            },
+            Self::DataView(_) => arena_store::DATA_VIEW_SIDE_BYTES,
+            Self::SharedArrayBuffer(buf) => buf.len(),
+            Self::Iterator(_) => arena_store::ITERATOR_SIDE_BYTES,
+            Self::Context(_) => 0,
+        }
+    }
+
     /// Estimates the byte footprint accounted against `max_heap_bytes`.
     pub fn byte_size(&self) -> usize {
         HEADER_BYTES
             + match self {
-                Self::String(s) => match s {
-                    JsString::Inline { .. } => 0,
-                    JsString::Flat { text, .. } => text.len(),
-                    JsString::Shared { text, .. } => text.len(),
-                    JsString::Sliced { .. } | JsString::Cons { .. } => 0,
-                },
+                // Arena-resident slots count toward budget checking, not `side_bytes`.
                 Self::Object(o) => {
                     let dict_len = o.dict.as_ref().map_or(0, |d| d.len());
                     (o.slot_len as usize)
                         .saturating_add(dict_len)
                         .saturating_mul(VALUE_BYTES)
                 }
-                Self::Array(a) => a.len().saturating_mul(VALUE_BYTES),
-                Self::Function(f) => f
-                    .captured_with_stack
-                    .as_ref()
-                    .map_or(0, |ws| ws.len().saturating_mul(VALUE_BYTES)),
-                Self::NativeFn(_) => 8,
-                Self::Promise(p) => p.reactions.len().saturating_mul(24),
-                Self::Map(m) => m.entries.len().saturating_mul(VALUE_BYTES * 2),
-                Self::Set(s) => s.entries.len().saturating_mul(VALUE_BYTES),
-                Self::Symbol(sym) => 8 + sym.description.as_ref().map_or(0, String::len),
-                Self::ArrayBuffer(buf) => buf.data.len(),
-                Self::TypedArray(_) => 24,
-                Self::RegExp(re) => re.source.len().saturating_add(re.flags.len()),
-                Self::Generator(g) => g.regs.len().saturating_mul(VALUE_BYTES),
-                Self::Proxy(_) => 24,
-                Self::WeakMap(wm) => wm.entries.len().saturating_mul(WEAK_MAP_ENTRY_BYTES),
-                Self::WeakSet(ws) => ws.entries.len().saturating_mul(WEAK_SET_ENTRY_BYTES),
-                Self::WeakRef(_) => 8,
-                Self::FinalizationRegistry(fr) => fr.entries.len().saturating_mul(24),
-                Self::BigInt(b) => b.approx_heap_bytes(),
-                Self::DataView(_) => 24,
-                Self::SharedArrayBuffer(buf) => buf.len(),
-                Self::Iterator(_) => 32,
                 Self::Context(c) => 8 + c.slots.len().saturating_mul(VALUE_BYTES),
+                other => other.side_cost(),
             }
     }
 }
@@ -1718,6 +1827,23 @@ pub const FAST_META_TA_I16: u32 = u32::MAX - 10;
 pub const FAST_META_TA_U16: u32 = u32::MAX - 11;
 /// Sentinel `shape_or_tag` for an `Int8Array` view with direct backing pointer in `data_ptr`.
 pub const FAST_META_TA_I8: u32 = u32::MAX - 12;
+
+/// Number of direct-mapped entries in the VM's fast array-iterator cursor cache.
+pub const FAST_ARRAY_ITER_SLOTS: usize = 8;
+
+/// Fixed-layout (`#[repr(C)]`) cursor entry for inline Cranelift `ArrayIterator` stepping.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FastArrayIter {
+    /// Raw NaN-boxed handle bits of the live `JsIterator`, or `0` when empty.
+    pub iter_bits: u64,
+    /// Raw NaN-boxed handle bits of the iterated dense `Array`.
+    pub array_bits: u64,
+    /// Next element index to read.
+    pub index: u32,
+    /// Explicit padding to keep the layout 24 bytes with 8-byte alignment.
+    pub _pad: u32,
+}
 
 /// Fixed-layout (`#[repr(C)]`) fast-access descriptor for native Cranelift JIT inline caches.
 #[repr(C)]
@@ -2221,8 +2347,29 @@ impl Heap {
     #[inline]
     fn drain_freed_side_bytes(&mut self) -> usize {
         let freed = self.tables.take_freed_side_bytes();
+        debug_assert!(
+            freed <= self.side_bytes,
+            "side_bytes underflow in drain_freed_side_bytes: freed={freed} > side_bytes={}",
+            self.side_bytes
+        );
         self.side_bytes = self.side_bytes.saturating_sub(freed);
         freed
+    }
+
+    /// Verifies that `side_bytes` exactly matches the sum of live external payloads.
+    ///
+    /// Call after a full GC so no swept-pending cells remain in the side tables.
+    pub fn audit_side_bytes(&self) -> Result<(), String> {
+        let expected = self.tables.total_side_bytes();
+        let actual = self.side_bytes;
+        if actual != expected {
+            Err(format!(
+                "side_bytes mismatch after full GC: tracked={actual}, live_sum={expected}, diff={}",
+                actual as i128 - expected as i128
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     /// Allocates an arena cell without triggering GC, returning `OutOfMemory` on exhaustion.
@@ -2266,11 +2413,7 @@ impl Heap {
     /// Allocates a `JsString` directly without going through [`HeapObject`] dispatch.
     #[inline]
     fn alloc_js_string(&mut self, s: JsString) -> EcmaResult<Handle> {
-        let side_cost = match &s {
-            JsString::Inline { .. } | JsString::Sliced { .. } | JsString::Cons { .. } => 0,
-            JsString::Flat { text, .. } => text.len(),
-            JsString::Shared { text, .. } => text.len(),
-        };
+        let side_cost = arena_store::string_side_cost(&s);
         self.check_budget(HEADER_BYTES.saturating_add(side_cost))?;
         let is_ascii = s.is_ascii();
         let utf16_len = s.utf16_len().min(u32::MAX as usize) as u32;
@@ -2313,7 +2456,7 @@ impl Heap {
 
     /// Allocates a large `BigInt` stored in [`arena_store::SideTables::large_bigint_cells`].
     fn alloc_large_bigint_cell(&mut self, b: crate::bigint::LargeBigInt) -> EcmaResult<Handle> {
-        let side_cost = b.limbs.len().saturating_mul(8);
+        let side_cost = arena_store::large_bigint_side_cost(b.limbs.len());
         self.check_budget(HEADER_BYTES.saturating_add(side_cost))?;
         let init = CellInit::new(HeapKind::BigInt as u8).with_flags(arena_store::BIGINT_FLAG_LARGE);
         let cell = self.alloc_arena_cell(arena_store::BIGINT_CELL_WORDS, init)?;
@@ -2333,7 +2476,7 @@ impl Heap {
 
     /// Allocates a heap object, failing closed with [`EcmaError::OutOfMemory`] if capped.
     pub fn alloc(&mut self, obj: HeapObject) -> EcmaResult<Handle> {
-        let side_cost = obj.byte_size().saturating_sub(HEADER_BYTES);
+        let side_cost = obj.side_cost();
         self.check_budget(obj.byte_size())?;
         match obj {
             HeapObject::Object(o) => {
@@ -2665,15 +2808,12 @@ impl Heap {
     /// Allocates an inline ASCII string without re-validating UTF-8 or ASCII.
     #[inline]
     pub(crate) fn alloc_inline_ascii(&mut self, bytes: &[u8]) -> EcmaResult<Handle> {
-        debug_assert!(bytes.len() <= INLINE_STR_MAX_BYTES && bytes.is_ascii());
-        let mut buf = [0u8; INLINE_STR_MAX_BYTES];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        self.alloc_js_string(JsString::Inline {
-            buf,
-            len: bytes.len() as u8,
-            utf16_len: bytes.len() as u8,
-            is_ascii: true,
-        })
+        if let Some(inline) = InlineStr::from_ascii_bytes(bytes) {
+            return self.alloc_js_string(JsString::Inline(inline));
+        }
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| EcmaError::TypeError("Invalid UTF-8 string bytes".into()))?;
+        self.alloc_js_string(JsString::from_str_inline_or_flat(s))
     }
 
     /// Allocates a flat string object.
@@ -2712,17 +2852,10 @@ impl Heap {
         if total_bytes <= INLINE_STR_MAX_BYTES
             && let (Some(ls), Some(rs)) = (self.js_string(left), self.js_string(right))
             && let (Some(l_str), Some(r_str)) = (ls.as_flat_str(), rs.as_flat_str())
+            && let Some(inline) =
+                InlineStr::from_pair(l_str, r_str, l_ascii && r_ascii, total_u16 as u8)
         {
-            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
-            let l_len = l_str.len();
-            buf[..l_len].copy_from_slice(l_str.as_bytes());
-            buf[l_len..total_bytes].copy_from_slice(r_str.as_bytes());
-            return self.alloc_js_string(JsString::Inline {
-                buf,
-                len: total_bytes as u8,
-                utf16_len: total_u16 as u8,
-                is_ascii: l_ascii && r_ascii,
-            });
+            return self.alloc_js_string(JsString::Inline(inline));
         }
         if total_bytes < CONS_MIN_BYTES {
             let mut buf = String::with_capacity(total_bytes);
@@ -2758,20 +2891,10 @@ impl Heap {
             let sub = s
                 .get(byte_start..byte_end)
                 .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
-            let mut buf = [0u8; INLINE_STR_MAX_BYTES];
-            buf[..slice_len].copy_from_slice(sub.as_bytes());
-            let is_ascii = sub.is_ascii();
-            let utf16_len = if is_ascii {
-                slice_len as u8
-            } else {
-                sub.encode_utf16().count() as u8
-            };
-            return self.alloc(HeapObject::String(JsString::Inline {
-                buf,
-                len: slice_len as u8,
-                utf16_len,
-                is_ascii,
-            }));
+            if let Some(inline) = InlineStr::new(sub) {
+                return self.alloc(HeapObject::String(JsString::Inline(inline)));
+            }
+            return Err(EcmaError::RangeError("Invalid string slice bounds".into()));
         }
         let _ = self
             .flatten_string(handle)
@@ -2780,7 +2903,7 @@ impl Heap {
             .js_string_mut(handle)
             .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
         let (parent, abs_start, is_ascii) = match s {
-            JsString::Inline { .. } => {
+            JsString::Inline(_) => {
                 return Err(EcmaError::RangeError("Invalid string slice bounds".into()));
             }
             JsString::Flat {
@@ -3015,7 +3138,6 @@ impl Heap {
     ) -> EcmaResult<Handle> {
         let handle = self.alloc_object_with_inline(proto, shape, slots)?;
         for (slot, &val) in slots.iter().enumerate().skip(INLINE_PROP_SLOTS) {
-            self.grow_accounting(VALUE_BYTES)?;
             arena_store::write_obj_slot(
                 &mut self.gc,
                 &mut self.tables,
@@ -3035,6 +3157,22 @@ impl Heap {
         if self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8 {
             arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::IS_PROTOTYPE, true);
         }
+    }
+
+    /// Marks a prototype object as watched by the VM's iteration-intact guard.
+    #[inline]
+    pub(crate) fn mark_iter_watched(&mut self, handle: Handle) {
+        let cell = handle.index();
+        if self.gc.is_allocated(cell) {
+            arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::ITER_WATCHED, true);
+        }
+    }
+
+    /// Returns `true` when `handle` is watched by the VM's iteration-intact guard.
+    #[inline]
+    pub(crate) fn is_iter_watched(&self, handle: Handle) -> bool {
+        let cell = handle.index();
+        self.gc.is_allocated(cell) && self.gc.flags(cell).contains(CellFlags::ITER_WATCHED)
     }
 
     /// Returns a reusable small array backing vector with capacity at least `min_cap`.
@@ -3106,7 +3244,76 @@ impl Heap {
 
     /// Releases delta bytes when a mutable container shrinks.
     pub fn shrink_accounting(&mut self, delta: usize) {
+        debug_assert!(
+            delta <= self.side_bytes,
+            "side_bytes underflow in shrink_accounting: delta={delta} > side_bytes={}",
+            self.side_bytes
+        );
         self.side_bytes = self.side_bytes.saturating_sub(delta);
+    }
+
+    /// Adjusts `side_bytes` after an array element vector changes length from
+    /// `old_len` to `new_len`, using the same `array_side_cost` as `free_cell`.
+    #[inline]
+    pub(crate) fn account_array_len_delta(&mut self, old_len: usize, new_len: usize) {
+        let old_cost = arena_store::array_side_cost(old_len);
+        let new_cost = arena_store::array_side_cost(new_len);
+        if new_cost > old_cost {
+            self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
+        } else if old_cost > new_cost {
+            self.shrink_accounting(old_cost - new_cost);
+        }
+    }
+
+    /// Mutates array `handle`'s element vector and updates `side_bytes` by the
+    /// exact delta between old and new `array_side_cost`.
+    #[inline]
+    pub(crate) fn update_array_elems<R>(
+        &mut self,
+        handle: Handle,
+        f: impl FnOnce(&mut view::ArrayViewMut<'_>) -> R,
+    ) -> Option<R> {
+        let (old_len, new_len, ret) = {
+            let mut a = self.array_mut(handle)?;
+            let old_len = a.len();
+            let ret = f(&mut a);
+            let new_len = a.len();
+            (old_len, new_len, ret)
+        };
+        self.account_array_len_delta(old_len, new_len);
+        Some(ret)
+    }
+
+    /// Adjusts `side_bytes` after a generator's `regs` vector changes length from
+    /// `old_len` to `new_len`, using the same `generator_side_cost` as `free_cell`.
+    #[inline]
+    pub(crate) fn account_generator_regs_delta(&mut self, old_len: usize, new_len: usize) {
+        let old_cost = arena_store::generator_side_cost(old_len);
+        let new_cost = arena_store::generator_side_cost(new_len);
+        if new_cost > old_cost {
+            self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
+        } else if old_cost > new_cost {
+            self.shrink_accounting(old_cost - new_cost);
+        }
+    }
+
+    /// Mutates generator `handle` and updates `side_bytes` by the exact delta
+    /// between old and new `generator_side_cost(regs.len())`.
+    #[inline]
+    pub(crate) fn update_generator<R>(
+        &mut self,
+        handle: Handle,
+        f: impl FnOnce(&mut JsGenerator) -> R,
+    ) -> Option<R> {
+        let (old_len, new_len, ret) = {
+            let g = self.generator_mut(handle)?;
+            let old_len = g.regs.len();
+            let ret = f(g);
+            let new_len = g.regs.len();
+            (old_len, new_len, ret)
+        };
+        self.account_generator_regs_delta(old_len, new_len);
+        Some(ret)
     }
 
     /// Fast single-element push onto a plain mutable array without double slot lookup.
@@ -3130,7 +3337,9 @@ impl Heap {
         let new_len = elems.len();
         // JIT code reads the length and element pointer cached in the cell.
         arena_store::sync_array_cell(&mut self.gc, cell, elems);
-        self.side_bytes = self.side_bytes.saturating_add(8);
+        self.side_bytes = self
+            .side_bytes
+            .saturating_add(arena_store::array_side_cost(1));
         if val.as_handle().is_some() {
             self.gc.barrier(cell);
         }
@@ -3155,7 +3364,7 @@ impl Heap {
         }
         let popped = elems.pop()?;
         arena_store::sync_array_cell(&mut self.gc, cell, elems);
-        self.side_bytes = self.side_bytes.saturating_sub(8);
+        self.shrink_accounting(arena_store::array_side_cost(1));
         Some(popped)
     }
 
@@ -3358,7 +3567,7 @@ impl Heap {
             self.grow_accounting(VALUE_BYTES)?;
             return Ok(self.insert_into_dict(handle, key, value, None, shapes));
         }
-        let (new_shape, slot, added) =
+        let (new_shape, slot, _added) =
             match shapes.try_transition_key(shape, key, SlotAttrs::DEFAULT) {
                 Ok(res) => res,
                 Err(EcmaError::OutOfMemory) => {
@@ -3367,9 +3576,6 @@ impl Heap {
                 }
                 Err(e) => return Err(e),
             };
-        if added && slot as usize >= slot_count {
-            self.grow_accounting(VALUE_BYTES)?;
-        }
         arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, value)
             .map_err(|_| EcmaError::OutOfMemory)?;
         self.gc.set_shape(cell, new_shape.0);
@@ -3425,7 +3631,9 @@ impl Heap {
             };
             dict.insert(k, val, desc);
         }
+        let dict_cost = arena_store::dict_side_cost(dict.len());
         self.tables.dict_props.insert(cell, dict);
+        self.side_bytes = self.side_bytes.saturating_add(dict_cost);
         self.tables.accessors.remove(&cell);
         self.gc.set_storage(cell, 0);
         self.gc.write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, 0);
@@ -3624,7 +3832,7 @@ impl Heap {
                 .map(|s| (s, slot, false)),
             None => shapes.try_transition_key(shape, key, attrs),
         };
-        let (new_shape, slot, added) = match step {
+        let (new_shape, slot, _added) = match step {
             Ok(res) => res,
             Err(EcmaError::OutOfMemory) => {
                 if existing_slot.is_none() {
@@ -3634,9 +3842,6 @@ impl Heap {
             }
             Err(e) => return Err(e),
         };
-        if added && slot as usize >= slot_count {
-            self.grow_accounting(VALUE_BYTES)?;
-        }
         arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, stored_val)
             .map_err(|_| EcmaError::OutOfMemory)?;
         self.tables
@@ -3833,10 +4038,11 @@ impl Heap {
             {
                 return Ok(false);
             }
-            if let Some(dict) = self.tables.dict_props.get_mut(&cell) {
-                let _ = dict.remove(key);
+            if let Some(dict) = self.tables.dict_props.get_mut(&cell)
+                && dict.remove(key).is_some()
+            {
+                self.shrink_accounting(VALUE_BYTES);
             }
-            self.shrink_accounting(VALUE_BYTES);
             return Ok(true);
         }
         let shape = ShapeId(self.gc.shape(cell));
@@ -3917,7 +4123,6 @@ impl Heap {
             self.tables.accessors.insert(cell, Box::new(new_pairs));
         }
         self.gc.barrier(cell);
-        self.shrink_accounting(VALUE_BYTES);
         Ok(true)
     }
 
@@ -4087,7 +4292,7 @@ impl Heap {
                 .map(|s| (s, slot, false)),
             None => shapes.try_transition_key(shape, key, attrs),
         };
-        let (new_shape, slot, added) = match step {
+        let (new_shape, slot, _added) = match step {
             Ok(res) => res,
             Err(EcmaError::OutOfMemory) => {
                 if existing.is_none() {
@@ -4098,9 +4303,6 @@ impl Heap {
             }
             Err(e) => return Err(e),
         };
-        if added && slot as usize >= slot_count {
-            self.grow_accounting(VALUE_BYTES)?;
-        }
         arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, stored_val)
             .map_err(|_| EcmaError::OutOfMemory)?;
         self.tables.put_accessor(
@@ -4427,6 +4629,11 @@ impl Heap {
             });
         }
         let freed_side = self.drain_freed_side_bytes();
+        debug_assert!(
+            weak_reclaimed <= self.side_bytes,
+            "side_bytes underflow in full GC weak sweep: reclaimed={weak_reclaimed} > side_bytes={}",
+            self.side_bytes
+        );
         self.side_bytes = self.side_bytes.saturating_sub(weak_reclaimed);
         let live_after = self.gc.live_bytes() as usize;
         let reclaimed = live_before
@@ -4490,6 +4697,11 @@ impl Heap {
             });
         }
         let freed_side = self.drain_freed_side_bytes();
+        debug_assert!(
+            weak_reclaimed <= self.side_bytes,
+            "side_bytes underflow in minor GC weak sweep: reclaimed={weak_reclaimed} > side_bytes={}",
+            self.side_bytes
+        );
         self.side_bytes = self.side_bytes.saturating_sub(weak_reclaimed);
         let live_after = self.gc.live_bytes() as usize;
         let reclaimed = live_before
@@ -4912,8 +5124,8 @@ mod tests {
         let large = heap.alloc(HeapObject::String(JsString::from_flat("x".repeat(4096))))?;
         let small_slice = heap.alloc_sliced_string(large, 10, 16)?;
         match heap.js_string(small_slice) {
-            Some(JsString::Inline { buf, len, .. }) => {
-                assert_eq!(&buf[..*len as usize], b"xxxxxx");
+            Some(JsString::Inline(s)) => {
+                assert_eq!(s.as_bytes(), b"xxxxxx");
             }
             other => {
                 return Err(EcmaError::TypeError(format!(

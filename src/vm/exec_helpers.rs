@@ -283,7 +283,7 @@ impl Vm {
 
     /// Returns `true` if `f` was marked non-constructor (no lazy proto, no `prototype` slot,
     /// and no own `"prototype"` property in its property bag).
-    fn is_non_ctor_closure(&self, f: FnView<'_>) -> bool {
+    pub(crate) fn is_non_ctor_closure(&self, f: FnView<'_>) -> bool {
         if f.has_lazy_proto() || f.prototype().is_some() {
             return false;
         }
@@ -2130,13 +2130,13 @@ impl Vm {
     }
 
     pub(crate) fn complete_generator(&mut self, gen_h: Handle) {
-        if let Some(g) = self.heap.generator_mut(gen_h) {
+        self.heap.update_generator(gen_h, |g| {
             g.state = GeneratorState::Completed;
             g.regs.clear();
             g.context = None;
             g.try_stack.clear();
             g.pending_throws.clear();
-        }
+        });
     }
 
     /// Pushes the frame of a suspended generator and moves its saved state onto it.
@@ -2149,10 +2149,10 @@ impl Vm {
         frame: Frame,
         async_promise: Option<Handle>,
     ) -> EcmaResult<usize> {
-        let mut regs = match self.heap.generator_mut(gen_h) {
-            Some(g) => std::mem::take(&mut g.regs),
-            None => Vec::new(),
-        };
+        let mut regs = self
+            .heap
+            .update_generator(gen_h, |g| std::mem::take(&mut g.regs))
+            .unwrap_or_default();
         let pushed = self.push_saved_frame_with_regs(
             crate::vm::state::SavedFrame {
                 frame,
@@ -2162,9 +2162,10 @@ impl Vm {
         );
         regs.clear();
         let frame_idx = pushed?;
-        if let Some(g) = self.heap.generator_mut(gen_h) {
+        let frames = &mut self.frames;
+        self.heap.update_generator(gen_h, |g| {
             g.regs = regs;
-            if let Some(e) = self.frames.extras_or_alloc(frame_idx) {
+            if let Some(e) = frames.extras_or_alloc(frame_idx) {
                 e.try_stack.extend(g.try_stack.drain(..).map(
                     |(catch_target, catch_reg, finally_target, context)| TryHandler {
                         catch_target,
@@ -2178,7 +2179,7 @@ impl Vm {
                 e.async_promise = async_promise;
                 e.generator = Some(gen_h);
             }
-        }
+        });
         Ok(frame_idx)
     }
 
@@ -2189,27 +2190,28 @@ impl Vm {
         };
         let start = frame.reg_base;
         let end = start.saturating_add(frame.reg_count);
-        let Some(g) = self.heap.generator_mut(gen_h) else {
-            return;
-        };
-        g.regs.clear();
-        if let Some(window) = self.reg_stack.get(start..end) {
-            g.regs.extend_from_slice(window);
-        }
-        g.try_stack.clear();
-        g.pending_throws.clear();
-        if let Some(e) = self.frames.extras_mut(frame_idx) {
-            g.try_stack.extend(
-                e.try_stack
-                    .drain(..)
-                    .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context)),
-            );
-            std::mem::swap(&mut g.pending_throws, &mut e.pending_throws);
-        }
-        g.ip = frame.ip;
-        g.context = frame.context();
-        g.yield_dst = yield_dst;
-        g.state = GeneratorState::SuspendedYield;
+        let reg_stack = &self.reg_stack;
+        let frames = &mut self.frames;
+        self.heap.update_generator(gen_h, |g| {
+            g.regs.clear();
+            if let Some(window) = reg_stack.get(start..end) {
+                g.regs.extend_from_slice(window);
+            }
+            g.try_stack.clear();
+            g.pending_throws.clear();
+            if let Some(e) = frames.extras_mut(frame_idx) {
+                g.try_stack.extend(
+                    e.try_stack
+                        .drain(..)
+                        .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context)),
+                );
+                std::mem::swap(&mut g.pending_throws, &mut e.pending_throws);
+            }
+            g.ip = frame.ip;
+            g.context = frame.context();
+            g.yield_dst = yield_dst;
+            g.state = GeneratorState::SuspendedYield;
+        });
     }
 
     /// Resumes a suspended `async` function frame after its awaited promise settles.
@@ -2995,6 +2997,7 @@ impl Vm {
         is_async: bool,
         is_ys: bool,
     ) -> EcmaResult<JsValue> {
+        self.ensure_iteration_guard();
         let Some(h) = val.as_handle() else {
             return Err(EcmaError::TypeError("Value is not iterable".into()));
         };
@@ -3049,8 +3052,10 @@ impl Vm {
                 Err(EcmaError::TypeError("Object is not iterable".into()))
             }
             HeapKind::Array | HeapKind::String | HeapKind::TypedArray => {
+                let default_array_iter =
+                    h.kind() == HeapKind::Array && self.array_has_default_iterator(h);
                 if h.kind() == HeapKind::Array
-                    && !self.array_has_default_iterator(h)
+                    && !default_array_iter
                     && let Some(key) = self.symbol_iterator_name()
                 {
                     let method = if self.array_props_len > 0 && self.array_props.contains_key(&h) {
@@ -3082,6 +3087,9 @@ impl Vm {
                 // Default iteration: an internal iterator, never visible to user code
                 // except through `ArrayIteratorPrototype` method lookups.
                 let iter = crate::builtins::make_builtin_iterator(self, h)?;
+                if default_array_iter {
+                    self.record_fast_array_iter(iter, h);
+                }
                 Ok(JsValue::from_handle(iter))
             }
             _ => {
@@ -3110,23 +3118,14 @@ impl Vm {
     }
 
     /// Returns `true` when `arr` resolves `[Symbol.iterator]` to the unmodified
-    /// `Array.prototype.values` without running user code.
+    /// `Array.prototype.values` and `%ArrayIteratorPrototype%.next` is unmodified.
+    #[inline]
     pub(crate) fn array_has_default_iterator(&self, arr: Handle) -> bool {
-        if (self.array_props_len > 0 && self.array_props.contains_key(&arr))
-            || self.instance_protos.contains_key(&arr)
-        {
+        if (self.iteration_intact & Self::ITER_INTACT_ARRAY) == 0 {
             return false;
         }
-        let (Some(ap), Some(key), Some(values)) = (
-            self.array_proto,
-            self.wk.symbol_iterator,
-            self.array_values_method(),
-        ) else {
-            return false;
-        };
-        self.heap
-            .get_own_property_key(ap, key, &self.shapes)
-            .is_some_and(|v| v.to_bits() == values.to_bits())
+        !((self.array_props_len > 0 && self.array_props.contains_key(&arr))
+            || self.instance_protos.contains_key(&arr))
     }
 
     /// Returns the `for-of` head that starts at `ls` with `IteratorNext`.
@@ -3277,6 +3276,7 @@ impl Vm {
             return self.resume_generator(ih, input, None).map(IterStep::Object);
         }
         if ih.kind() == HeapKind::Iterator {
+            self.sync_fast_array_iter(ih);
             if let Some((sync, next)) = crate::builtins::async_from_sync_parts(self, ih) {
                 return self
                     .async_from_sync_next_opt(sync, next, (!input.is_undefined()).then_some(input))
@@ -5178,24 +5178,35 @@ impl Vm {
             return Some(());
         }
         let typeof_bits = self.ensure_typeof_bits()?;
+        let ascii_chars_ptr = self.ensure_ascii_char_bits()?;
         let arena_mask = self.heap.arena_mask();
         let arena_base = self.heap.arena_base_mut();
         let vm_ptr = std::ptr::from_mut(self);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
+        let iteration_intact_ptr = std::ptr::addr_of!(self.iteration_intact);
+        let fast_array_iters_ptr = self.fast_array_iters.as_mut_ptr();
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
+        self.sync_fn_call_apply_bits();
         let builtin_fn_bits = self.builtin_fn_bits;
+        let fn_call_bits = self.fn_call_bits;
+        let fn_apply_bits = self.fn_apply_bits;
         let global_this_bits = self.global_this.to_bits();
         let alloc = self.heap.jit_alloc_state(self.object_proto);
         self.jit_ctx = Some(Box::new(crate::jit::JitContext::new_persistent(
             vm_ptr,
             typeof_bits,
+            ascii_chars_ptr,
             builtin_fn_bits,
+            fn_call_bits,
+            fn_apply_bits,
             global_epoch_ptr,
             proto_epoch_ptr,
             array_props_len_ptr,
             reg_top_ptr,
+            iteration_intact_ptr,
+            fast_array_iters_ptr,
             global_this_bits,
             arena_base,
             arena_mask,
@@ -5832,11 +5843,16 @@ impl Vm {
             global_epoch_ptr,
             proto_epoch_ptr,
             array_props_len_ptr,
+            iteration_intact_ptr: std::ptr::addr_of!(self.iteration_intact),
+            fast_array_iters_ptr: self.fast_array_iters.as_mut_ptr(),
             global_ics_ptr,
             global_ics_len,
             ic_hits: 0,
             typeof_bits,
+            ascii_chars_ptr: self.ensure_ascii_char_bits().unwrap_or(std::ptr::null()),
             builtin_fn_bits: self.builtin_fn_bits,
+            fn_call_bits: self.fn_call_bits,
+            fn_apply_bits: self.fn_apply_bits,
             direct_targets_ptr,
             direct_targets_len,
             frame_stack,

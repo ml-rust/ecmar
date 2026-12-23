@@ -241,6 +241,7 @@ mod x86_64_impl {
     const OFF_DT_FN_PTR: i32 = offset_of!(DirectCallTarget, fn_ptr) as i32;
     const OFF_DT_REG_COUNT: i32 = offset_of!(DirectCallTarget, reg_count) as i32;
     const OFF_DT_IS_STRICT: i32 = offset_of!(DirectCallTarget, is_strict) as i32;
+    const OFF_DT_HAS_REST: i32 = offset_of!(DirectCallTarget, has_rest) as i32;
     const OFF_DT_GLOBAL_ICS_PTR: i32 = offset_of!(DirectCallTarget, global_ics_ptr) as i32;
     const OFF_DT_GLOBAL_ICS_LEN: i32 = offset_of!(DirectCallTarget, global_ics_len) as i32;
     const SIZE_DIRECT_TARGET: usize = std::mem::size_of::<DirectCallTarget>();
@@ -436,7 +437,7 @@ mod x86_64_impl {
             self.single_op_patches.push(call_off);
         }
 
-        fn emit_load_ctx(&mut self, dst: u16, depth: u16, slot: u16) {
+        fn emit_load_ctx(&mut self, pc: u32, dst: u16, depth: u16, slot: u16, checked: bool) {
             let mut j_done = None;
             let mut miss = Vec::new();
             if depth <= 8 {
@@ -463,15 +464,19 @@ mod x86_64_impl {
                 self.a.cmp_ri32(Reg::R9, i32::from(slot));
                 miss.push(self.a.jcc_rel32(Cond::Be));
 
-                // Load slot value; replace TAG_EMPTY with TAG_UNDEFINED.
+                // Load slot value; checked falls back on TAG_EMPTY, unchecked yields undefined.
                 let slot_off = ARENA_CTX_SLOTS + i32::from(slot) * 8;
                 self.a.mov_rm(Reg::Rax, Reg::Rdx, slot_off);
                 self.a.mov_ri64(Reg::R10, TAG_EMPTY);
                 self.a.cmp_rr(Reg::Rax, Reg::R10);
-                let j_not_empty = self.a.jcc_rel32(Cond::Ne);
-                self.a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
-                let not_empty_pos = self.a.pos();
-                self.a.patch_rel32(j_not_empty, not_empty_pos);
+                if checked {
+                    miss.push(self.a.jcc_rel32(Cond::E));
+                } else {
+                    let j_not_empty = self.a.jcc_rel32(Cond::Ne);
+                    self.a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
+                    let not_empty_pos = self.a.pos();
+                    self.a.patch_rel32(j_not_empty, not_empty_pos);
+                }
 
                 self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 j_done = Some(self.a.jmp_rel32());
@@ -481,15 +486,19 @@ mod x86_64_impl {
             for p in miss {
                 self.a.patch_rel32(p, slow_pos);
             }
-            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_ri32(Reg::Rsi, u32::from(depth));
-            self.a.mov_ri32(Reg::Rdx, u32::from(slot));
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_LOAD_CTX);
-            self.a.call_r(Reg::Rax);
-            reload_cached_ptrs(&mut self.a);
-            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            if checked {
+                self.emit_single_op(pc);
+            } else {
+                self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+                self.a.mov_rr(Reg::Rdi, CTX);
+                self.a.mov_ri32(Reg::Rsi, u32::from(depth));
+                self.a.mov_ri32(Reg::Rdx, u32::from(slot));
+                self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+                self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_LOAD_CTX);
+                self.a.call_r(Reg::Rax);
+                reload_cached_ptrs(&mut self.a);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            }
 
             if let Some(j) = j_done {
                 let done_pos = self.a.pos();
@@ -497,7 +506,7 @@ mod x86_64_impl {
             }
         }
 
-        fn emit_store_ctx(&mut self, pc: u32, depth: u16, slot: u16, src: u16) {
+        fn emit_store_ctx(&mut self, pc: u32, depth: u16, slot: u16, src: u16, checked: bool) {
             let mut j_done = None;
             let mut miss = Vec::new();
             if depth <= 8 {
@@ -525,8 +534,14 @@ mod x86_64_impl {
                 miss.push(self.a.jcc_rel32(Cond::Be));
 
                 // Store value into `qword[ctx_hdr + 16 + slot * 8]`, then sticky write barrier.
-                self.a.mov_rm(Reg::R8, REGS, reg_off(src));
                 let slot_off = ARENA_CTX_SLOTS + i32::from(slot) * 8;
+                if checked {
+                    self.a.mov_rm(Reg::Rax, Reg::Rdx, slot_off);
+                    self.a.mov_ri64(Reg::R10, TAG_EMPTY);
+                    self.a.cmp_rr(Reg::Rax, Reg::R10);
+                    miss.push(self.a.jcc_rel32(Cond::E));
+                }
+                self.a.mov_rm(Reg::R8, REGS, reg_off(src));
                 self.a.mov_mr(Reg::Rdx, slot_off, Reg::R8);
                 self.emit_arena_write_barrier(Reg::Rcx, Reg::Rdx, Reg::R8);
                 j_done = Some(self.a.jmp_rel32());
@@ -536,16 +551,20 @@ mod x86_64_impl {
             for p in miss {
                 self.a.patch_rel32(p, slow_pos);
             }
-            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
-            self.a.mov_rm(Reg::Rcx, REGS, reg_off(src));
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_ri32(Reg::Rsi, u32::from(depth));
-            self.a.mov_ri32(Reg::Rdx, u32::from(slot));
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_STORE_CTX);
-            self.a.call_r(Reg::Rax);
-            reload_cached_ptrs(&mut self.a);
-            self.emit_check_i32_error(pc);
+            if checked {
+                self.emit_single_op(pc);
+            } else {
+                self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+                self.a.mov_rm(Reg::Rcx, REGS, reg_off(src));
+                self.a.mov_rr(Reg::Rdi, CTX);
+                self.a.mov_ri32(Reg::Rsi, u32::from(depth));
+                self.a.mov_ri32(Reg::Rdx, u32::from(slot));
+                self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+                self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_STORE_CTX);
+                self.a.call_r(Reg::Rax);
+                reload_cached_ptrs(&mut self.a);
+                self.emit_check_i32_error(pc);
+            }
 
             if let Some(j) = j_done {
                 let done_pos = self.a.pos();
@@ -1658,6 +1677,11 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::Rdi, Reg::Rsi, OFF_DT_FN_PTR);
                 self.a.test_rr(Reg::Rdi, Reg::Rdi);
                 miss.push(self.a.jcc_rel32(Cond::E));
+
+                // Baseline direct calls do not build rest arrays; take slow path.
+                self.a.mov_rm32(Reg::R8, Reg::Rsi, OFF_DT_HAS_REST);
+                self.a.test_rr32(Reg::R8, Reg::R8);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
 
                 // An empty fuel budget takes the slow path, which reports exhaustion.
                 self.a.test_rr(FUEL, FUEL);
@@ -2891,8 +2915,18 @@ mod x86_64_impl {
                         call_ic_idx,
                     );
                 }
-                OpCode::LoadCtx { dst, depth, slot } => e.emit_load_ctx(dst, depth, slot),
-                OpCode::StoreCtx { depth, slot, src } => e.emit_store_ctx(pc, depth, slot, src),
+                OpCode::LoadCtx { dst, depth, slot } => {
+                    e.emit_load_ctx(pc, dst, depth, slot, false)
+                }
+                OpCode::LoadCtxChecked {
+                    dst, depth, slot, ..
+                } => e.emit_load_ctx(pc, dst, depth, slot, true),
+                OpCode::StoreCtx { depth, slot, src } => {
+                    e.emit_store_ctx(pc, depth, slot, src, false);
+                }
+                OpCode::StoreCtxChecked {
+                    depth, slot, src, ..
+                } => e.emit_store_ctx(pc, depth, slot, src, true),
                 OpCode::Jump { target } => {
                     let j = e.a.jmp_rel32();
                     e.pc_patches.push((j, target));

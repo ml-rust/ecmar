@@ -61,6 +61,84 @@ use crate::value::{Handle, HeapKind, JsValue};
 /// Reserved well outside the `HeapKind` discriminant range (`0..=22`).
 pub const KIND_SLOTS: u8 = 250;
 
+pub(super) const NATIVE_FN_SIDE_BYTES: usize = 8;
+pub(super) const WEAK_REF_SIDE_BYTES: usize = 8;
+pub(super) const FINALIZATION_ENTRY_BYTES: usize = 24;
+pub(super) const PROMISE_REACTION_BYTES: usize = 24;
+pub(super) const TYPED_ARRAY_SIDE_BYTES: usize = 24;
+pub(super) const DATA_VIEW_SIDE_BYTES: usize = 24;
+pub(super) const PROXY_SIDE_BYTES: usize = 24;
+pub(super) const ITERATOR_SIDE_BYTES: usize = 32;
+
+#[inline]
+pub(super) fn array_side_cost(len: usize) -> usize {
+    len.saturating_mul(VALUE_BYTES)
+}
+
+#[inline]
+pub(super) fn dict_side_cost(len: usize) -> usize {
+    len.saturating_mul(VALUE_BYTES)
+}
+
+#[inline]
+pub(super) fn string_side_cost(s: &JsString) -> usize {
+    match s {
+        JsString::Inline(_) | JsString::Sliced { .. } | JsString::Cons { .. } => 0,
+        JsString::Flat { text, .. } => text.len(),
+        JsString::Shared { text, .. } => text.len(),
+    }
+}
+
+#[inline]
+pub(super) fn symbol_side_cost(sym: &JsSymbol) -> usize {
+    8 + sym.description.as_ref().map_or(0, String::len)
+}
+
+#[inline]
+pub(super) fn promise_side_cost(reactions_len: usize) -> usize {
+    reactions_len.saturating_mul(PROMISE_REACTION_BYTES)
+}
+
+#[inline]
+pub(super) fn map_side_cost(len: usize) -> usize {
+    len.saturating_mul(VALUE_BYTES * 2)
+}
+
+#[inline]
+pub(super) fn set_side_cost(len: usize) -> usize {
+    len.saturating_mul(VALUE_BYTES)
+}
+
+#[inline]
+pub(super) fn weak_map_side_cost(len: usize) -> usize {
+    len.saturating_mul(WEAK_MAP_ENTRY_BYTES)
+}
+
+#[inline]
+pub(super) fn weak_set_side_cost(len: usize) -> usize {
+    len.saturating_mul(WEAK_SET_ENTRY_BYTES)
+}
+
+#[inline]
+pub(super) fn finalization_side_cost(len: usize) -> usize {
+    len.saturating_mul(FINALIZATION_ENTRY_BYTES)
+}
+
+#[inline]
+pub(super) fn regexp_side_cost(re: &JsRegExp) -> usize {
+    re.source.len().saturating_add(re.flags.len())
+}
+
+#[inline]
+pub(super) fn generator_side_cost(regs_len: usize) -> usize {
+    regs_len.saturating_mul(VALUE_BYTES)
+}
+
+#[inline]
+pub(super) fn large_bigint_side_cost(limbs_len: usize) -> usize {
+    limbs_len.saturating_mul(8)
+}
+
 /// Body word offset of the first inline property slot in an `Object` cell.
 pub const OBJ_INLINE_OFFSET: u32 = HEADER_WORDS;
 
@@ -249,6 +327,12 @@ impl<T> SlotTable<T> {
         self.free.push(idx);
         Some(value)
     }
+
+    /// Iterates over all occupied payloads in this slot table.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().filter_map(Option::as_ref)
+    }
 }
 
 /// Converts a raw `u8` GC cell kind byte back into a [`HeapKind`].
@@ -369,6 +453,78 @@ impl SideTables {
         std::mem::take(&mut self.freed_side_bytes)
     }
 
+    /// Recomputes the exact sum of side-table bytes across all live payloads.
+    pub fn total_side_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for elems in self.arrays.iter() {
+            total = total.saturating_add(array_side_cost(elems.len()));
+        }
+        for s in self.strings.iter() {
+            total = total.saturating_add(string_side_cost(s));
+        }
+        for sym in self.symbols.iter() {
+            total = total.saturating_add(symbol_side_cost(sym));
+        }
+        for _ in self.native_fns.iter() {
+            total = total.saturating_add(NATIVE_FN_SIDE_BYTES);
+        }
+        for p in self.promises.iter() {
+            total = total.saturating_add(promise_side_cost(p.reactions.len()));
+        }
+        for m in self.maps.iter() {
+            total = total.saturating_add(map_side_cost(m.entries.len()));
+        }
+        for s in self.sets.iter() {
+            total = total.saturating_add(set_side_cost(s.entries.len()));
+        }
+        for wm in self.weak_maps.iter() {
+            total = total.saturating_add(weak_map_side_cost(wm.entries.len()));
+        }
+        for ws in self.weak_sets.iter() {
+            total = total.saturating_add(weak_set_side_cost(ws.entries.len()));
+        }
+        for _ in self.weak_refs.iter() {
+            total = total.saturating_add(WEAK_REF_SIDE_BYTES);
+        }
+        for fr in self.finalization_registries.iter() {
+            total = total.saturating_add(finalization_side_cost(fr.entries.len()));
+        }
+        for re in self.regexps.iter() {
+            total = total.saturating_add(regexp_side_cost(re));
+        }
+        for buf in self.array_buffers.iter() {
+            total = total.saturating_add(buf.data.len());
+        }
+        for buf in self.shared_array_buffers.iter() {
+            total = total.saturating_add(buf.len());
+        }
+        for _ in self.typed_arrays.iter() {
+            total = total.saturating_add(TYPED_ARRAY_SIDE_BYTES);
+        }
+        for _ in self.data_views.iter() {
+            total = total.saturating_add(DATA_VIEW_SIDE_BYTES);
+        }
+        for g in self.generators.iter() {
+            total = total.saturating_add(generator_side_cost(g.regs.len()));
+        }
+        for _ in self.proxies.iter() {
+            total = total.saturating_add(PROXY_SIDE_BYTES);
+        }
+        for _ in self.iterators.iter() {
+            total = total.saturating_add(ITERATOR_SIDE_BYTES);
+        }
+        for dict in self.dict_props.values() {
+            total = total.saturating_add(dict_side_cost(dict.len()));
+        }
+        for stack in self.with_stacks.values() {
+            total = total.saturating_add(stack.charged);
+        }
+        for b in self.large_bigint_cells.values() {
+            total = total.saturating_add(large_bigint_side_cost(b.limbs.len()));
+        }
+        total
+    }
+
     /// Releases the side-table payload and all sparse per-handle maps for a freed cell.
     ///
     /// Called from [`crate::gc::GcHost::cell_freed`].
@@ -392,13 +548,13 @@ impl SideTables {
                     if !self.large_bigint_cells.is_empty()
                         && let Some(b) = self.large_bigint_cells.remove(&cell_offset)
                     {
-                        freed_bytes = freed_bytes.saturating_add(b.limbs.len().saturating_mul(8));
+                        freed_bytes =
+                            freed_bytes.saturating_add(large_bigint_side_cost(b.limbs.len()));
                     }
                 }
                 HeapKind::Array => {
                     if let Some(mut elems) = self.arrays.free(payload_idx) {
-                        freed_bytes =
-                            freed_bytes.saturating_add(elems.len().saturating_mul(VALUE_BYTES));
+                        freed_bytes = freed_bytes.saturating_add(array_side_cost(elems.len()));
                         if self.free_array_vecs.len() < MAX_FREE_ARRAY_VECS
                             && elems.capacity() >= 2
                             && elems.capacity() <= 16
@@ -410,71 +566,61 @@ impl SideTables {
                 }
                 HeapKind::String => {
                     if let Some(s) = self.strings.free(payload_idx) {
-                        let bytes = match s {
-                            JsString::Inline { .. } => 0,
-                            JsString::Flat { text, .. } => text.len(),
-                            JsString::Shared { text, .. } => text.len(),
-                            JsString::Sliced { .. } | JsString::Cons { .. } => 0,
-                        };
-                        freed_bytes = freed_bytes.saturating_add(bytes);
+                        freed_bytes = freed_bytes.saturating_add(string_side_cost(&s));
                     }
                 }
                 HeapKind::Symbol => {
                     if let Some(sym) = self.symbols.free(payload_idx) {
-                        let bytes = 8 + sym.description.as_ref().map_or(0, String::len);
-                        freed_bytes = freed_bytes.saturating_add(bytes);
+                        freed_bytes = freed_bytes.saturating_add(symbol_side_cost(&sym));
                     }
                 }
                 HeapKind::NativeFn => {
                     if self.native_fns.free(payload_idx).is_some() {
-                        freed_bytes = freed_bytes.saturating_add(8);
+                        freed_bytes = freed_bytes.saturating_add(NATIVE_FN_SIDE_BYTES);
                     }
                 }
                 HeapKind::Promise => {
                     if let Some(p) = self.promises.free(payload_idx) {
                         freed_bytes =
-                            freed_bytes.saturating_add(p.reactions.len().saturating_mul(24));
+                            freed_bytes.saturating_add(promise_side_cost(p.reactions.len()));
                     }
                 }
                 HeapKind::Map => {
                     if let Some(m) = self.maps.free(payload_idx) {
-                        freed_bytes = freed_bytes
-                            .saturating_add(m.entries.len().saturating_mul(VALUE_BYTES * 2));
+                        freed_bytes = freed_bytes.saturating_add(map_side_cost(m.entries.len()));
                     }
                 }
                 HeapKind::Set => {
                     if let Some(s) = self.sets.free(payload_idx) {
-                        freed_bytes =
-                            freed_bytes.saturating_add(s.entries.len().saturating_mul(VALUE_BYTES));
+                        freed_bytes = freed_bytes.saturating_add(set_side_cost(s.entries.len()));
                     }
                 }
                 HeapKind::WeakMap => {
                     if let Some(wm) = self.weak_maps.free(payload_idx) {
-                        freed_bytes = freed_bytes
-                            .saturating_add(wm.entries.len().saturating_mul(WEAK_MAP_ENTRY_BYTES));
+                        freed_bytes =
+                            freed_bytes.saturating_add(weak_map_side_cost(wm.entries.len()));
                     }
                 }
                 HeapKind::WeakSet => {
                     if let Some(ws) = self.weak_sets.free(payload_idx) {
-                        freed_bytes = freed_bytes
-                            .saturating_add(ws.entries.len().saturating_mul(WEAK_SET_ENTRY_BYTES));
+                        freed_bytes =
+                            freed_bytes.saturating_add(weak_set_side_cost(ws.entries.len()));
                     }
                 }
                 HeapKind::WeakRef => {
                     if self.weak_refs.free(payload_idx).is_some() {
-                        freed_bytes = freed_bytes.saturating_add(8);
+                        freed_bytes = freed_bytes.saturating_add(WEAK_REF_SIDE_BYTES);
                     }
                 }
                 HeapKind::FinalizationRegistry => {
                     if let Some(fr) = self.finalization_registries.free(payload_idx) {
                         freed_bytes =
-                            freed_bytes.saturating_add(fr.entries.len().saturating_mul(24));
+                            freed_bytes.saturating_add(finalization_side_cost(fr.entries.len()));
                     }
                 }
                 HeapKind::RegExp => {
                     if let Some(re) = self.regexps.free(payload_idx) {
-                        freed_bytes = freed_bytes
-                            .saturating_add(re.source.len().saturating_add(re.flags.len()));
+                        freed_bytes = freed_bytes.saturating_add(regexp_side_cost(&re));
                     }
                 }
                 HeapKind::ArrayBuffer => {
@@ -489,28 +635,27 @@ impl SideTables {
                 }
                 HeapKind::TypedArray => {
                     if self.typed_arrays.free(payload_idx).is_some() {
-                        freed_bytes = freed_bytes.saturating_add(24);
+                        freed_bytes = freed_bytes.saturating_add(TYPED_ARRAY_SIDE_BYTES);
                     }
                 }
                 HeapKind::DataView => {
                     if self.data_views.free(payload_idx).is_some() {
-                        freed_bytes = freed_bytes.saturating_add(24);
+                        freed_bytes = freed_bytes.saturating_add(DATA_VIEW_SIDE_BYTES);
                     }
                 }
                 HeapKind::Generator => {
                     if let Some(g) = self.generators.free(payload_idx) {
-                        freed_bytes =
-                            freed_bytes.saturating_add(g.regs.len().saturating_mul(VALUE_BYTES));
+                        freed_bytes = freed_bytes.saturating_add(generator_side_cost(g.regs.len()));
                     }
                 }
                 HeapKind::Proxy => {
                     if self.proxies.free(payload_idx).is_some() {
-                        freed_bytes = freed_bytes.saturating_add(24);
+                        freed_bytes = freed_bytes.saturating_add(PROXY_SIDE_BYTES);
                     }
                 }
                 HeapKind::Iterator => {
                     if self.iterators.free(payload_idx).is_some() {
-                        freed_bytes = freed_bytes.saturating_add(32);
+                        freed_bytes = freed_bytes.saturating_add(ITERATOR_SIDE_BYTES);
                     }
                 }
             }
@@ -551,7 +696,7 @@ impl SideTables {
         {
             self.freed_side_bytes = self
                 .freed_side_bytes
-                .saturating_add(dict.len().saturating_mul(VALUE_BYTES));
+                .saturating_add(dict_side_cost(dict.len()));
         }
         if !self.accessors.is_empty() {
             self.accessors.remove(&cell_offset);

@@ -839,16 +839,6 @@ impl JsBigInt {
         Ok(Self::from_sign_limbs(true, out))
     }
 
-    /// Approximate heap bytes owned by this value.
-    pub(crate) fn approx_heap_bytes(&self) -> usize {
-        match self {
-            Self::Small(_) => 0,
-            Self::Large(l) => {
-                std::mem::size_of::<LargeBigInt>() + l.limbs.capacity() * std::mem::size_of::<u64>()
-            }
-        }
-    }
-
     /// Exact addition.
     pub(crate) fn add(&self, rhs: &Self) -> Self {
         if let (Self::Small(a), Self::Small(b)) = (self, rhs)

@@ -235,6 +235,22 @@ pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
         .or(Some(iter_proto))
 }
 
+/// Returns `%ArrayIteratorPrototype%` when installed.
+pub(crate) fn array_iter_proto(vm: &Vm) -> Option<Handle> {
+    let iter_proto = vm.iterator_proto?;
+    vm.heap
+        .get_own_property(iter_proto, ARRAY_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+}
+
+/// Returns `%StringIteratorPrototype%` when installed.
+pub(crate) fn string_iter_proto(vm: &Vm) -> Option<Handle> {
+    let iter_proto = vm.iterator_proto?;
+    vm.heap
+        .get_own_property(iter_proto, STRING_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+}
+
 /// Returns `%MapIteratorPrototype%` when installed.
 pub(crate) fn map_iter_proto(vm: &Vm) -> Option<Handle> {
     let iter_proto = vm.iterator_proto?;
@@ -576,6 +592,7 @@ pub(crate) fn make_builtin_iterator(vm: &mut Vm, h: Handle) -> EcmaResult<Handle
 
 /// Wraps any iterable or iterator into a `HeapObject::Iterator` handle.
 pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Handle> {
+    vm.ensure_iteration_guard();
     let Some(h) = val.as_handle() else {
         return Err(EcmaError::TypeError("Value is not iterable".into()));
     };
@@ -704,23 +721,9 @@ fn is_intrinsic_iter_next(vm: &Vm, val: JsValue) -> bool {
 }
 
 fn array_iter_next_override(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
-    if let Some(iter_proto) = vm.iterator_proto {
-        let array_proto_has_next = vm
-            .heap
-            .get_own_property(iter_proto, ARRAY_ITER_PROTO_KEY, &vm.shapes)
-            .and_then(|v| v.as_handle())
-            .is_some_and(|ap| {
-                vm.heap
-                    .get_own_property_key(ap, vm.wk.next, &vm.shapes)
-                    .is_some()
-            });
-        let base_next_intrinsic = vm
-            .heap
-            .get_own_property_key(iter_proto, vm.wk.next, &vm.shapes)
-            .is_some_and(|v| is_intrinsic_iter_next(vm, v));
-        if !array_proto_has_next && base_next_intrinsic {
-            return Ok(None);
-        }
+    vm.ensure_iteration_guard();
+    if vm.iteration_intact & Vm::ITER_INTACT_ARRAY != 0 {
+        return Ok(None);
     }
     let next_fn = vm.get_prop_ic(JsValue::from_handle(iter_h), "next", u32::MAX, 0)?;
     if is_intrinsic_iter_next(vm, next_fn) {
@@ -747,41 +750,32 @@ pub(crate) fn is_builtin_source_iterator(vm: &Vm, iter_h: Handle) -> bool {
 /// Returns the user `next` method that replaces the intrinsic one on a built-in source
 /// iterator, or `None` when the engine can step `iter_h` itself.
 pub(crate) fn builtin_next_override(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
+    vm.ensure_iteration_guard();
     // An iterator with own properties can shadow `next`.
     if vm.array_props_len > 0 && vm.array_props.contains_key(&iter_h) {
         let next = vm.get_prop_ic(JsValue::from_handle(iter_h), "next", u32::MAX, 0)?;
         return Ok((!is_intrinsic_iter_next(vm, next)).then_some(next));
     }
-    let is_array_like = matches!(
-        vm.heap.iterator(iter_h),
-        Some(it) if matches!(
-            it.source,
-            IteratorSource::Array { .. } | IteratorSource::TypedArray { .. }
-        )
-    );
-    if is_array_like {
-        return array_iter_next_override(vm, iter_h);
-    }
-    // `GetIterator` creates an internal Map or Set iterator only while the `next` of its
-    // prototype is intrinsic, and captures that method.
-    if !matches!(
-        vm.heap.iterator(iter_h),
-        Some(it) if matches!(it.source, IteratorSource::String { .. })
-    ) {
+    let bit = match vm.heap.iterator(iter_h) {
+        Some(it) => match it.source {
+            IteratorSource::Array { .. } | IteratorSource::TypedArray { .. } => {
+                Vm::ITER_INTACT_ARRAY
+            }
+            IteratorSource::Map { .. } => Vm::ITER_INTACT_MAP,
+            IteratorSource::Set { .. } => Vm::ITER_INTACT_SET,
+            IteratorSource::String { .. } => Vm::ITER_INTACT_STRING,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    };
+    if vm.iteration_intact & bit != 0 {
         return Ok(None);
     }
-    // String iterators dispatch through `Iterator.prototype.next`.
-    let intrinsic = vm.iterator_proto.is_some_and(|p| {
-        vm.heap
-            .get_own_property_key(p, vm.wk.next, &vm.shapes)
-            .is_some_and(|v| is_intrinsic_iter_next(vm, v))
-    });
-    if intrinsic {
+    let next_fn = vm.get_prop_ic(JsValue::from_handle(iter_h), "next", u32::MAX, 0)?;
+    if vm.is_builtin_fn_addr(next_fn, iter_next_method) {
         return Ok(None);
     }
-    let proto = vm.iterator_proto;
-    vm.get_proto_property(proto, JsValue::from_handle(iter_h), "next")
-        .map(Some)
+    Ok(Some(next_fn))
 }
 
 /// Steps a built-in source iterator without allocating a result object.
@@ -849,6 +843,7 @@ pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<O
 /// For `IteratorSource::Array`, respects overrides of `ArrayIteratorPrototype.next`
 /// (or `Iterator.prototype.next`).
 pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
+    vm.sync_fast_array_iter(iter_h);
     let is_array = matches!(
         vm.heap.iterator(iter_h),
         Some(it) if matches!(it.source, IteratorSource::Array { .. })
@@ -1917,7 +1912,11 @@ fn iterator_concat_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     make_iter_result(vm, JsValue::undefined(), true)
 }
 
-fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn iter_next_method(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if let Some(wh) = this.as_handle().filter(|h| h.kind() == HeapKind::Object)
         && vm
             .heap

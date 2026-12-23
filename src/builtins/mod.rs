@@ -24,10 +24,11 @@ mod typed_array_kernels;
 mod uri;
 mod weak;
 
-pub(crate) use array::unwrap_array_handle;
+pub(crate) use array::{arr_values, unwrap_array_handle};
 pub(crate) use bigint::to_bigint_value;
 pub(crate) use collections::{
-    has_default_iteration, is_plain_native_promise, then_is_unobservable,
+    has_default_iteration, is_plain_native_promise, map_entries, map_iter_next, set_iter_next,
+    set_values, then_is_unobservable,
 };
 pub(crate) use date::DateData;
 pub(crate) use date_symbol_regex::{
@@ -40,10 +41,11 @@ pub(crate) use error_builtins::{alloc_error_object, format_error_object};
 pub(crate) use eval_fn::global_eval;
 pub(crate) use generator::{gen_next, make_iter_result};
 pub use install::install_builtins;
+pub(crate) use install::string_symbol_iterator;
 pub(crate) use iterator::{
-    async_from_sync_parts, builtin_iter_step, builtin_next_override, collect_iterable,
-    is_builtin_source_iterator, iterator_instance_proto, make_builtin_iterator,
-    next_iterator_value,
+    array_iter_proto, async_from_sync_parts, builtin_iter_step, builtin_next_override,
+    collect_iterable, is_builtin_source_iterator, iter_next_method, iterator_instance_proto,
+    make_builtin_iterator, map_iter_proto, next_iterator_value, set_iter_proto, string_iter_proto,
 };
 pub(crate) use json::parse_json_str;
 pub(crate) use object_math::{ArgumentsData, get_proto_handle, is_extensible_value};
