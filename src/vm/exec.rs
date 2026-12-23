@@ -1843,26 +1843,37 @@ impl Vm {
                     self.poll_bg_compilations();
                     let is_hot = self.maybe_promote_tier1(proto_id);
                     #[cfg(feature = "jit")]
-                    if is_hot {
-                        self.frames[frame_idx].ip = ip;
-                        match self.try_exec_osr(frame_idx, proto_id, target) {
-                            crate::vm::exec_helpers::OsrOutcome::Return(val) => {
-                                return Ok(FrameExit::Return(val));
+                    {
+                        let osr_err = if is_hot {
+                            self.frames[frame_idx].ip = ip;
+                            match self.try_exec_osr(frame_idx, proto_id, target) {
+                                crate::vm::exec_helpers::OsrOutcome::Return(val) => {
+                                    return Ok(FrameExit::Return(val));
+                                }
+                                crate::vm::exec_helpers::OsrOutcome::Error(err) => Some(err),
+                                crate::vm::exec_helpers::OsrOutcome::Deopt => {
+                                    ip = self.frames[frame_idx].ip;
+                                    continue;
+                                }
+                                crate::vm::exec_helpers::OsrOutcome::Skip => None,
                             }
-                            crate::vm::exec_helpers::OsrOutcome::Error(err) => {
-                                return Err(err);
-                            }
-                            crate::vm::exec_helpers::OsrOutcome::Deopt => {
-                                ip = self.frames[frame_idx].ip;
-                                continue;
-                            }
-                            crate::vm::exec_helpers::OsrOutcome::Skip => {}
+                        } else {
+                            None
+                        };
+                        if let Some(err) = osr_err {
+                            ip = self.frames[frame_idx].ip;
+                            Err(err)
+                        } else {
+                            ip = target as usize;
+                            Ok(None)
                         }
                     }
                     #[cfg(not(feature = "jit"))]
-                    let _ = is_hot;
-                    ip = target as usize;
-                    Ok(None)
+                    {
+                        let _ = is_hot;
+                        ip = target as usize;
+                        Ok(None)
+                    }
                 }
                 OpCode::Return { src } => {
                     let val = if !self.frames[frame_idx].has_boxed {
