@@ -5,7 +5,7 @@
 use std::slice;
 
 use crate::error::EcmaError;
-use crate::heap::{FastSlotMeta, HeapObject, PrivateEntry};
+use crate::heap::{FastSlotMeta, PrivateEntry};
 use crate::value::{HeapKind, JsValue};
 use crate::vm::{GlobalIcEntry, Vm};
 
@@ -424,8 +424,8 @@ pub extern "C" fn jit_get_private(ctx: *mut JitContext, obj_bits: u64, name_idx:
             let vm = unsafe { &*vm_ptr };
             let bag = match h.kind() {
                 HeapKind::Object => Some(h),
-                HeapKind::Function => match vm.heap.get(h) {
-                    Some(HeapObject::Function(f)) => f.props,
+                HeapKind::Function => match vm.heap.func(h) {
+                    Some(f) => f.props(),
                     _ => None,
                 },
                 _ => None,
@@ -481,8 +481,8 @@ pub extern "C" fn jit_set_private(
             let vm = unsafe { &mut *vm_ptr };
             let bag = match h.kind() {
                 HeapKind::Object => Some(h),
-                HeapKind::Function => match vm.heap.get(h) {
-                    Some(HeapObject::Function(f)) => f.props,
+                HeapKind::Function => match vm.heap.func(h) {
+                    Some(f) => f.props(),
                     _ => None,
                 },
                 _ => None,
@@ -533,12 +533,11 @@ pub extern "C" fn jit_instanceof(ctx: *mut JitContext, lhs_bits: u64, rhs_bits: 
         {
             // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
             let vm = unsafe { &*vm_ptr };
-            if let (Some(HeapObject::Object(o)), Some(HeapObject::Function(f))) =
-                (vm.heap.get(ih), vm.heap.get(ch))
-                && f.props.is_none()
-                && let Some(target_proto) = f.prototype
+            if let (Some(o), Some(f)) = (vm.heap.obj(ih), vm.heap.func(ch))
+                && f.props().is_none()
+                && let Some(target_proto) = f.prototype()
             {
-                let mut cur = o.proto;
+                let mut cur = o.proto();
                 for _ in 0..8 {
                     let Some(ph) = cur else {
                         return JsValue::from_bool(false).to_bits();
@@ -546,8 +545,8 @@ pub extern "C" fn jit_instanceof(ctx: *mut JitContext, lhs_bits: u64, rhs_bits: 
                     if ph == target_proto {
                         return JsValue::from_bool(true).to_bits();
                     }
-                    match vm.heap.get(ph) {
-                        Some(HeapObject::Object(po)) => cur = po.proto,
+                    match vm.heap.obj(ph) {
+                        Some(po) => cur = po.proto(),
                         _ => break,
                     }
                 }
@@ -1192,23 +1191,23 @@ pub(crate) extern "C" fn jit_call(
                 && let Some(handle) = callee.as_handle()
             {
                 if handle.kind() == HeapKind::Function
-                    && let Some(HeapObject::Function(f)) = vm.heap.get(handle)
-                    && !f.is_async
-                    && !f.is_generator
-                    && f.bound_new_target.is_none()
+                    && let Some(f) = vm.heap.func(handle)
+                    && !f.is_async()
+                    && !f.is_generator()
+                    && f.bound_new_target().is_none()
                     && vm
                         .jit_table
-                        .get(f.proto_id as usize)
+                        .get(f.proto_id() as usize)
                         .and_then(|e| e.as_ref())
                         .is_some_and(|e| !e.disabled && e.compiled.is_some())
                     && vm
                         .protos
-                        .get(f.proto_id as usize)
+                        .get(f.proto_id() as usize)
                         .is_some_and(|p| p.arguments_reg.is_none())
                 {
-                    let callee_proto_id = f.proto_id;
-                    let upvalues = f.upvalues.clone();
-                    let bound_this = f.bound_this;
+                    let callee_proto_id = f.proto_id();
+                    let upvalues = f.upvalues().cloned();
+                    let bound_this = f.bound_this();
                     let (is_arrow, is_strict) = vm
                         .protos
                         .get(callee_proto_id as usize)
@@ -1234,7 +1233,7 @@ pub(crate) extern "C" fn jit_call(
                         Err(e) => Err(e),
                     }
                 } else if handle.kind() == HeapKind::NativeFn
-                    && let Some(HeapObject::NativeFn(id)) = vm.heap.get(handle)
+                    && let Some(id) = vm.heap.native_fn(handle)
                     && let Some(crate::vm::NativeCallable::Bound {
                         target,
                         this_arg,
@@ -1243,18 +1242,18 @@ pub(crate) extern "C" fn jit_call(
                     && bound_args.len() + args.len() <= 8
                     && let Some(target_h) = target.as_handle()
                     && target_h.kind() == HeapKind::Function
-                    && let Some(HeapObject::Function(f)) = vm.heap.get(target_h)
-                    && !f.is_async
-                    && !f.is_generator
-                    && f.bound_new_target.is_none()
+                    && let Some(f) = vm.heap.func(target_h)
+                    && !f.is_async()
+                    && !f.is_generator()
+                    && f.bound_new_target().is_none()
                     && vm
                         .jit_table
-                        .get(f.proto_id as usize)
+                        .get(f.proto_id() as usize)
                         .and_then(|e| e.as_ref())
                         .is_some_and(|e| !e.disabled && e.compiled.is_some())
                     && vm
                         .protos
-                        .get(f.proto_id as usize)
+                        .get(f.proto_id() as usize)
                         .is_some_and(|p| p.arguments_reg.is_none())
                 {
                     let target_val = *target;
@@ -1268,9 +1267,9 @@ pub(crate) extern "C" fn jit_call(
                         buf[b_len + i] = av;
                     }
                     let total = b_len + args.len();
-                    let callee_proto_id = f.proto_id;
-                    let upvalues = f.upvalues.clone();
-                    let fn_bound_this = f.bound_this;
+                    let callee_proto_id = f.proto_id();
+                    let upvalues = f.upvalues().cloned();
+                    let fn_bound_this = f.bound_this();
                     vm.push_root(target_val);
                     vm.push_root(bound_this_val);
                     for &v in &buf[..total] {
@@ -1713,8 +1712,8 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                     }
                 }
                 let flat_str = |h: crate::value::Handle| -> Option<&str> {
-                    match vm.heap.get(h) {
-                        Some(HeapObject::String(s)) => s.as_flat_str(),
+                    match vm.heap.js_string(h) {
+                        Some(s) => s.as_flat_str(),
                         _ => None,
                     }
                 };
@@ -2279,36 +2278,31 @@ pub extern "C" fn jit_object_assign_one(
         return fallback;
     };
     if !vm.is_virtual_alloc_proto_clean()
-        || !matches!(
-            vm.heap.get(obj_proto),
-            Some(HeapObject::Object(p)) if p.proto.is_none()
-        )
+        || !vm.heap.obj(obj_proto).is_some_and(|p| p.proto().is_none())
     {
         return fallback;
     }
-    let target_ok = matches!(
-        vm.heap.get(target_h),
-        Some(HeapObject::Object(o))
-            if o.shape == crate::shape::ShapeId::ROOT
-                && o.slot_len == 0
-                && o.dict.is_none()
-                && o.descriptors.is_none()
-                && !o.frozen
-                && o.extensible
-                && !o.is_prototype
-                && o.proto == Some(obj_proto)
-    );
+    let target_ok = vm.heap.obj(target_h).is_some_and(|o| {
+        o.shape() == crate::shape::ShapeId::ROOT
+            && o.slot_len() == 0
+            && !o.is_dict()
+            && !o.has_descriptors()
+            && !o.frozen()
+            && o.extensible()
+            && !o.is_prototype()
+            && o.proto() == Some(obj_proto)
+    });
     if !target_ok {
         return fallback;
     }
-    let src_shape = match vm.heap.get(src_h) {
-        Some(HeapObject::Object(s))
-            if s.dict.is_none()
-                && s.descriptors.is_none()
-                && s.overflow.is_none()
-                && s.slot_len <= crate::heap::INLINE_PROP_SLOTS as u32 =>
+    let src_shape = match vm.heap.obj(src_h) {
+        Some(s)
+            if !s.is_dict()
+                && !s.has_descriptors()
+                && !s.has_overflow()
+                && s.slot_len() <= crate::heap::INLINE_PROP_SLOTS as u32 =>
         {
-            s.shape
+            s.shape()
         }
         _ => return fallback,
     };
@@ -2512,8 +2506,7 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     if re_h.kind() != HeapKind::RegExp || arg_h.kind() != HeapKind::String {
         return fallback;
     }
-    let cache_hit = if let (Some(HeapObject::RegExp(re)), Some(HeapObject::String(s_obj))) =
-        (vm.heap.get(re_h), vm.heap.get(arg_h))
+    let cache_hit = if let (Some(re), Some(s_obj)) = (vm.heap.regexp(re_h), vm.heap.js_string(arg_h))
         && !re.global
         && !re.sticky
         && let Some(s) = s_obj.as_flat_str()
@@ -2598,7 +2591,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     let (old_fm_ptr, old_fm_len) = unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
     let did_gc = vm.heap.should_collect();
     if !did_gc {
-        let fast_hit = if let Some(HeapObject::RegExp(re)) = vm.heap.get(re_h)
+        let fast_hit = if let Some(re) = vm.heap.regexp(re_h)
             && !re.global
             && !re.sticky
             && !re.flags.contains('d')
@@ -2616,7 +2609,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                 }
                 if hit.has_spans
                     && hit.spans_len > 0
-                    && let Some(HeapObject::String(js_s)) = vm.heap.get(arg_h)
+                    && let Some(js_s) = vm.heap.js_string(arg_h)
                     && let Some(s) = js_s.as_flat_str().filter(|st| st.is_ascii())
                     && let Some((m0_start, _m0_end)) = hit.spans[0]
                 {
@@ -2808,14 +2801,10 @@ pub extern "C" fn jit_string_replace(
     }
     if search_h.kind() == HeapKind::String {
         if !vm.heap.should_collect() {
-            let inline_out = if let (
-                Some(HeapObject::String(s_obj)),
-                Some(HeapObject::String(needle_obj)),
-                Some(HeapObject::String(rep_obj)),
-            ) = (
-                vm.heap.get(str_h),
-                vm.heap.get(search_h),
-                vm.heap.get(repl_h),
+            let inline_out = if let (Some(s_obj), Some(needle_obj), Some(rep_obj)) = (
+                vm.heap.js_string(str_h),
+                vm.heap.js_string(search_h),
+                vm.heap.js_string(repl_h),
             ) {
                 if let (Some(s), Some(needle), Some(rep)) = (
                     s_obj.as_flat_str(),
@@ -2881,7 +2870,7 @@ pub extern "C" fn jit_string_replace(
             && vm.regexp_proto_replace_epoch == vm.proto_epoch
             && !vm.regexp_proto_has_custom_replace
             && (!vm.has_regexp_own_props || !vm.array_props.contains_key(&search_h))
-            && let Some(HeapObject::RegExp(re)) = vm.heap.get(search_h)
+            && let Some(re) = vm.heap.regexp(search_h)
             && !re.global
             && !re.sticky
         {
@@ -2896,8 +2885,8 @@ pub extern "C" fn jit_string_replace(
                 }
                 if hit.has_spans
                     && hit.spans_len > 0
-                    && let (Some(HeapObject::String(s_obj)), Some(HeapObject::String(rep_obj))) =
-                        (vm.heap.get(str_h), vm.heap.get(repl_h))
+                    && let (Some(s_obj), Some(rep_obj)) =
+                        (vm.heap.js_string(str_h), vm.heap.js_string(repl_h))
                     && let (Some(s), Some(rep)) = (s_obj.as_flat_str(), rep_obj.as_flat_str())
                     && s.is_ascii()
                     && rep.is_ascii()

@@ -11678,7 +11678,6 @@ fn emit_branch_undef(
 mod tests {
     use super::*;
     use crate::bytecode::Tier;
-    use crate::heap::HeapObject;
     use crate::jit::runtime::DEFAULT_JIT_HELPERS;
     use crate::vm::{CallFrame, Vm, VmConfig};
 
@@ -12104,7 +12103,7 @@ mod tests {
             panic!("expected value outcome, got {outcome:?}");
         };
         let handle = JsValue::from_bits(bits).as_handle().expect("object handle");
-        assert!(matches!(vm.heap.get(handle), Some(HeapObject::Object(_))));
+        assert!(vm.heap.obj(handle).is_some());
 
         let empty_arr_proto = make_proto(
             0,
@@ -12124,7 +12123,7 @@ mod tests {
             panic!("expected value outcome, got {outcome:?}");
         };
         let handle = JsValue::from_bits(bits).as_handle().expect("array handle");
-        assert!(matches!(vm.heap.get(handle), Some(HeapObject::Array(a)) if a.is_empty()));
+        assert!(vm.heap.array(handle).is_some_and(|a| a.is_empty()));
 
         let arr_proto = make_proto(
             2,
@@ -12148,13 +12147,13 @@ mod tests {
             panic!("expected value outcome, got {outcome:?}");
         };
         let handle = JsValue::from_bits(bits).as_handle().expect("array handle");
-        match vm.heap.get(handle) {
-            Some(HeapObject::Array(a)) => {
+        match vm.heap.array(handle) {
+            Some(a) => {
                 assert_eq!(a.len(), 2);
                 assert_eq!(a[0].to_bits(), JsValue::from_int(10).to_bits());
                 assert_eq!(a[1].to_bits(), JsValue::from_int(20).to_bits());
             }
-            other => panic!("expected array, got {other:?}"),
+            None => panic!("expected array, got {:?}", vm.heap.kind_of(handle)),
         }
     }
 
@@ -12253,9 +12252,9 @@ mod tests {
         let o1_h = vm.heap.alloc_object(None).expect("alloc o1");
         let o1 = JsValue::from_handle(o1_h);
         vm.set_prop_ic(o1, "x", JsValue::from_int(10), 0, 0).ok();
-        let (o1_shape, o1_slot) = match vm.heap.get(o1_h) {
-            Some(HeapObject::Object(o)) => (o.shape, 0_u32),
-            other => panic!("expected object, got {other:?}"),
+        let (o1_shape, o1_slot) = match vm.heap.obj(o1_h) {
+            Some(o) => (o.shape(), 0_u32),
+            None => panic!("expected object, got {:?}", vm.heap.kind_of(o1_h)),
         };
         // Enable and populate fast meta directly via refresh_fast_meta.
         vm.heap.enable_fast_meta();
@@ -12432,7 +12431,7 @@ mod tests {
         );
 
         // Sparse hole (`TAG_EMPTY`) miss falls back to slow path and yields `undefined`.
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(arr_h) {
+        if let Some(mut a) = vm.heap.array_mut(arr_h) {
             a[1] = JsValue::empty();
         }
         vm.heap.refresh_fast_meta(arr_h);
@@ -12535,25 +12534,25 @@ mod tests {
             panic!("expected value outcome, got {outcome:?}");
         };
         let out_h = JsValue::from_bits(bits).as_handle().expect("result array");
-        let elems = match vm.heap.get(out_h) {
-            Some(HeapObject::Array(a)) => a.clone(),
-            other => panic!("expected array, got {other:?}"),
+        let elems = match vm.heap.array(out_h) {
+            Some(a) => a.to_vec(),
+            None => panic!("expected array, got {:?}", vm.heap.kind_of(out_h)),
         };
         assert_eq!(elems.len(), 6);
         assert_eq!(elems[0].to_bits(), JsValue::from_bool(true).to_bits()); // "x" in obj
         assert_eq!(elems[1].to_bits(), JsValue::from_bool(true).to_bits()); // obj instanceof Object
         let keys_h = elems[2].as_handle().expect("keys array");
-        match vm.heap.get(keys_h) {
-            Some(HeapObject::Array(k)) => {
+        match vm.heap.array(keys_h) {
+            Some(k) => {
                 assert_eq!(k.len(), 1);
                 assert_eq!(vm.heap.as_str(k[0]).as_deref(), Some("x"));
             }
-            other => panic!("expected keys array, got {other:?}"),
+            None => panic!("expected keys array, got {:?}", vm.heap.kind_of(keys_h)),
         }
         let arr_h = elems[3].as_handle().expect("new Array(3)");
-        match vm.heap.get(arr_h) {
-            Some(HeapObject::Array(a)) => assert_eq!(a.len(), 3),
-            other => panic!("expected Array(3), got {other:?}"),
+        match vm.heap.array(arr_h) {
+            Some(a) => assert_eq!(a.len(), 3),
+            None => panic!("expected Array(3), got {:?}", vm.heap.kind_of(arr_h)),
         }
         assert_eq!(vm.heap.as_str(elems[4]).as_deref(), Some("a1")); // "a" + 1
         let closure_val = elems[5];
