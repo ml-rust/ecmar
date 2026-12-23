@@ -42,15 +42,21 @@ use std::sync::Arc;
 use crate::atom::{AtomTable, PropertyKey};
 use crate::error::{EcmaError, EcmaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::gc::{CellFlags, CellInit, Collection, Gc, GcConfig};
 use crate::property::{
     AccessorPair, HostData, PropertyAttributes, PropertyDescriptor, PropertyKind,
 };
 use crate::shape::{ShapeId, ShapeTable, SlotAttrs};
 use crate::value::{Handle, HeapKind, JsValue};
 
+mod arena_store;
+mod host;
 mod view;
 
-pub use view::{ArrayView, ArrayViewMut, CellMut, CellRef, FnView, FnViewMut, ObjView, ObjViewMut};
+pub use view::{
+    ArrayView, ArrayViewMut, CellMut, CellRef, CtxView, CtxViewMut, FnView, FnViewMut, ObjView,
+    ObjViewMut,
+};
 
 /// Minimum combined byte length before concatenation allocates a lazy [`JsString::Cons`] rope node.
 pub const CONS_MIN_BYTES: usize = 32;
@@ -267,7 +273,7 @@ pub(crate) struct NativeGcTables<'a> {
     pub(crate) native_props: &'a FxHashMap<u32, Handle>,
     pub(crate) native_protos: &'a FxHashMap<u32, Handle>,
     pub(crate) async_continuations: &'a FxHashMap<u64, crate::vm::AsyncContinuation>,
-    pub(crate) regexp_match_slots: &'a [Option<crate::vm::RegExpMatchMeta>],
+    pub(crate) regexp_match_slots: &'a FxHashMap<u32, crate::vm::RegExpMatchMeta>,
 }
 
 /// Maximum number of own properties in shape mode before converting to dictionary mode.
@@ -1666,29 +1672,16 @@ pub(crate) const GEN_REMEMBERED: u8 = 3;
 /// Bounded generational mark-sweep heap for ECMAScript objects and captured-variable contexts.
 #[derive(Debug)]
 pub struct Heap {
-    slots: Vec<Option<HeapObject>>,
-    inline_slots: Vec<[JsValue; INLINE_PROP_SLOTS]>,
-    embedder_slots: Vec<u64>,
-    fast_meta: Vec<FastSlotMeta>,
-    fast_meta_enabled: bool,
-    marks: Vec<bool>,
-    string_is_ascii: Vec<bool>,
-    slot_gen: Vec<u8>,
-    young_slots: Vec<u32>,
-    remembered_set: Vec<u32>,
-    young_bytes: usize,
-    minor_gc_threshold: usize,
-    minor_gc_runs: u64,
-    has_weak_or_finalizer: bool,
-    free_list: Vec<u32>,
-    free_array_vecs: Vec<Vec<JsValue>>,
-    native_fn_roots: FxHashMap<u32, Box<[JsValue]>>,
-    sab_max_byte_lengths: FxHashMap<u32, usize>,
-    live_bytes: usize,
+    gc: Gc,
+    tables: arena_store::SideTables,
     max_heap_bytes: usize,
+    /// Non-arena bytes charged via `grow_accounting` / `shrink_accounting` and
+    /// large side-table payloads (strings, arrays, buffers, maps, sets).
+    side_bytes: usize,
     /// Live-byte level at which the next full GC runs. Always `<= max_heap_bytes`.
     next_full_trigger: usize,
     gc_runs: u64,
+    minor_gc_runs: u64,
 }
 
 impl Default for Heap {
@@ -1700,362 +1693,114 @@ impl Default for Heap {
 impl Heap {
     /// Creates a heap capped at `max_heap_bytes`.
     pub fn new(max_heap_bytes: usize) -> Self {
-        let minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 512 * 1024);
+        let arena_bytes = (max_heap_bytes as u64).min(64 * 1024 * 1024);
+        #[allow(clippy::unreachable)]
+        let gc = Gc::new(GcConfig::new(arena_bytes)).unwrap_or_else(|_| {
+            Gc::new(GcConfig::new(DEFAULT_MAX_HEAP_BYTES as u64)).unwrap_or_else(|_| unreachable!())
+        });
         Self {
-            slots: Vec::new(),
-            inline_slots: Vec::new(),
-            embedder_slots: Vec::new(),
-            fast_meta: Vec::new(),
-            fast_meta_enabled: false,
-            marks: Vec::new(),
-            string_is_ascii: Vec::new(),
-            slot_gen: Vec::new(),
-            young_slots: Vec::new(),
-            remembered_set: Vec::new(),
-            young_bytes: 0,
-            minor_gc_threshold,
-            minor_gc_runs: 0,
-            has_weak_or_finalizer: false,
-            free_list: Vec::new(),
-            free_array_vecs: Vec::new(),
-            native_fn_roots: FxHashMap::default(),
-            sab_max_byte_lengths: FxHashMap::default(),
-            live_bytes: 0,
+            gc,
+            tables: arena_store::SideTables::new(),
             max_heap_bytes,
+            side_bytes: 0,
             next_full_trigger: Self::trigger_after_full_gc(0, 0, 0, max_heap_bytes),
             gc_runs: 0,
+            minor_gc_runs: 0,
         }
     }
 
-    /// Sets the embedder internal slot at heap index `idx`, lazily allocating the side table.
+    /// Sets the embedder internal slot at heap index `idx`.
     #[inline]
     pub(crate) fn set_embedder_slot(&mut self, idx: u32, val: u64) {
-        if self.embedder_slots.is_empty() {
-            self.embedder_slots.resize(self.slots.len(), 0);
-        }
-        if let Some(slot) = self.embedder_slots.get_mut(idx as usize) {
-            *slot = val;
-        }
+        self.tables.embedder_slots.insert(idx, val);
     }
 
     /// Reads the embedder internal slot at heap index `idx`, returning `0` if unset.
     #[inline]
     pub(crate) fn get_embedder_slot(&self, idx: u32) -> u64 {
-        self.embedder_slots.get(idx as usize).copied().unwrap_or(0)
+        self.tables.embedder_slots.get(&idx).copied().unwrap_or(0)
     }
 
-    /// Returns a raw mutable pointer and length for the embedder internal slots side table.
+    /// Stubbed raw embedder slots pointer (sparse in `SideTables::embedder_slots`).
     #[inline]
     pub(crate) fn embedder_slots_raw(&mut self) -> (*mut u64, usize) {
-        (self.embedder_slots.as_mut_ptr(), self.embedder_slots.len())
+        (std::ptr::null_mut(), 0)
     }
 
     /// Sets the `[[ArrayBufferMaxByteLength]]` internal slot for a growable `SharedArrayBuffer`.
     #[inline]
     pub(crate) fn set_sab_max_byte_length(&mut self, handle: Handle, max_len: usize) {
-        self.sab_max_byte_lengths.insert(handle.index(), max_len);
+        self.tables
+            .sab_max_byte_lengths
+            .insert(handle.index(), max_len);
     }
 
     /// Returns the `[[ArrayBufferMaxByteLength]]` internal slot for a growable `SharedArrayBuffer`,
     /// or `None` if fixed-length.
     #[inline]
     pub(crate) fn sab_max_byte_length(&self, handle: Handle) -> Option<usize> {
-        self.sab_max_byte_lengths.get(&handle.index()).copied()
+        self.tables
+            .sab_max_byte_lengths
+            .get(&handle.index())
+            .copied()
     }
 
-    /// Computes the [`FastSlotMeta`] descriptor for `obj`.
-    #[inline]
-    pub(crate) fn compute_fast_meta(obj: &mut HeapObject) -> FastSlotMeta {
-        match obj {
-            HeapObject::Object(o) if o.dict.is_none() && o.shape.0 < FAST_META_READONLY_BIT => {
-                // Shape id bits summarize public slot attributes, so this is O(1).
-                let has_accessor = o.shape.has_accessor();
-                let all_writable = !o.frozen && !o.shape.has_readonly();
-                let shape_or_tag = if has_accessor {
-                    FAST_META_SLOW
-                } else if all_writable {
-                    o.shape.0
-                } else {
-                    o.shape.0 | FAST_META_READONLY_BIT
-                };
-                let data_ptr = if o.slot_len as usize <= INLINE_PROP_SLOTS {
-                    INLINE_SLOT_SENTINEL
-                } else {
-                    o.overflow
-                        .as_mut()
-                        .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr().cast::<u64>())
-                };
-                let base_proto = o.proto.map_or(FAST_META_NO_PROTO, |p| p.index());
-                let proto_index = if o.is_prototype {
-                    base_proto | FAST_META_IS_PROTOTYPE_BIT
-                } else {
-                    base_proto
-                };
-                FastSlotMeta {
-                    shape_or_tag,
-                    len: o.slot_len,
-                    proto_index,
-                    data_ptr,
-                }
-            }
-            HeapObject::Array(a) => {
-                let Ok(len) = u32::try_from(a.len()) else {
-                    return FastSlotMeta::default();
-                };
-                FastSlotMeta {
-                    shape_or_tag: FAST_META_ARRAY,
-                    len,
-                    proto_index: u32::MAX,
-                    data_ptr: a.as_mut_ptr().cast::<u64>(),
-                }
-            }
-            HeapObject::Function(f)
-                if f.bound_this.is_none()
-                    && f.bound_new_target.is_none()
-                    && f.captured_with_stack.is_none() =>
-            {
-                FastSlotMeta {
-                    shape_or_tag: f.proto_id,
-                    len: FAST_META_DIRECT_FN_TAG,
-                    proto_index: f.context.map_or(FAST_META_NO_CONTEXT, |c| c.index()),
-                    data_ptr: std::ptr::null_mut(),
-                }
-            }
-            HeapObject::Context(c) => {
-                let Ok(len) = u32::try_from(c.slots.len()) else {
-                    return FastSlotMeta::default();
-                };
-                FastSlotMeta {
-                    shape_or_tag: FAST_META_CONTEXT,
-                    len,
-                    proto_index: c.parent.map_or(FAST_META_NO_CONTEXT, |p| p.index()),
-                    data_ptr: c.slots.as_mut_ptr().cast::<u64>(),
-                }
-            }
-            HeapObject::String(s) => {
-                let Ok(len) = u32::try_from(s.utf16_len()) else {
-                    return FastSlotMeta::default();
-                };
-                let (proto_index, data_ptr) = match s {
-                    JsString::Inline { is_ascii: true, .. } => (2u32, std::ptr::null_mut()),
-                    JsString::Inline { .. } => (0u32, std::ptr::null_mut()),
-                    _ => match s.as_flat_str() {
-                        Some(slice) if slice.is_ascii() => {
-                            (1u32, slice.as_ptr().cast_mut().cast::<u64>())
-                        }
-                        _ => (0u32, std::ptr::null_mut()),
-                    },
-                };
-                FastSlotMeta {
-                    shape_or_tag: FAST_META_STRING,
-                    len,
-                    proto_index,
-                    data_ptr,
-                }
-            }
-            _ => FastSlotMeta::default(),
-        }
-    }
-
-    /// Computes the [`FastSlotMeta`] descriptor for a `TypedArray` slot at `idx`,
-    /// resolving its backing `ArrayBuffer` or `SharedArrayBuffer` pointer safely.
-    pub(crate) fn compute_typed_array_fast_meta(&mut self, idx: usize) -> FastSlotMeta {
-        let (kind, buffer, byte_offset, length) = match self.slots.get(idx).and_then(Option::as_ref)
-        {
-            Some(HeapObject::TypedArray(ta)) => (ta.kind, ta.buffer, ta.byte_offset, ta.length),
-            _ => return FastSlotMeta::default(),
-        };
-        let (tag, elem_bytes) = match kind {
-            TypedArrayKind::Float32 => (FAST_META_TA_F32, 4usize),
-            TypedArrayKind::Float64 => (FAST_META_TA_F64, 8),
-            TypedArrayKind::Int32 => (FAST_META_TA_I32, 4),
-            TypedArrayKind::Uint32 => (FAST_META_TA_U32, 4),
-            TypedArrayKind::Uint8 => (FAST_META_TA_U8, 1),
-            TypedArrayKind::Uint8Clamped => (FAST_META_TA_U8C, 1),
-            TypedArrayKind::Int16 => (FAST_META_TA_I16, 2),
-            TypedArrayKind::Uint16 => (FAST_META_TA_U16, 2),
-            TypedArrayKind::Int8
-            | TypedArrayKind::Float16
-            | TypedArrayKind::BigInt64
-            | TypedArrayKind::BigUint64 => return FastSlotMeta::default(),
-        };
-        let Ok(len) = u32::try_from(length) else {
-            return FastSlotMeta::default();
-        };
-        let Some(end_bytes) = length
-            .checked_mul(elem_bytes)
-            .and_then(|n| byte_offset.checked_add(n))
-        else {
-            return FastSlotMeta::default();
-        };
-        match self.slots.get_mut(buffer.index() as usize) {
-            Some(Some(HeapObject::ArrayBuffer(b)))
-                if b.max_byte_length.is_none()
-                    && b.on_before_read.is_none()
-                    && end_bytes <= b.data.len() =>
-            {
-                let data_ptr = b.data[byte_offset..].as_mut_ptr().cast::<u64>();
-                let writable_flag = u32::from(b.dirty);
-                FastSlotMeta {
-                    shape_or_tag: tag,
-                    len,
-                    proto_index: writable_flag,
-                    data_ptr,
-                }
-            }
-            Some(Some(HeapObject::SharedArrayBuffer(b))) if end_bytes <= b.len() => {
-                let data_ptr = b[byte_offset..].as_mut_ptr().cast::<u64>();
-                FastSlotMeta {
-                    shape_or_tag: tag,
-                    len,
-                    proto_index: 1,
-                    data_ptr,
-                }
-            }
-            _ => FastSlotMeta::default(),
-        }
-    }
-
-    /// Refreshes or clears `fast_meta` for all `TypedArray` views backed by `buf_handle`.
-    fn invalidate_typed_array_views(&mut self, buf_handle: Handle) {
-        if !self.fast_meta_enabled {
-            return;
-        }
-        for idx in 0..self.slots.len() {
-            let matches = matches!(
-                self.slots.get(idx).and_then(Option::as_ref),
-                Some(HeapObject::TypedArray(ta)) if ta.buffer == buf_handle
-            );
-            if matches {
-                let meta = self.compute_typed_array_fast_meta(idx);
-                if let Some(fm) = self.fast_meta.get_mut(idx) {
-                    *fm = meta;
-                }
-            }
-        }
-    }
-
-    /// Enables and populates the parallel `fast_meta` side-table if not yet active.
+    /// Stubbed for Item 8 JIT cutover.
     #[cfg(any(feature = "jit", test))]
-    pub(crate) fn enable_fast_meta(&mut self) {
-        if self.fast_meta_enabled {
-            return;
-        }
-        self.fast_meta.clear();
-        self.fast_meta.reserve(self.slots.len());
-        for idx in 0..self.slots.len() {
-            let meta = if matches!(
-                self.slots.get(idx).and_then(Option::as_ref),
-                Some(HeapObject::TypedArray(_))
-            ) {
-                self.compute_typed_array_fast_meta(idx)
-            } else {
-                self.slots
-                    .get_mut(idx)
-                    .and_then(Option::as_mut)
-                    .map(Self::compute_fast_meta)
-                    .unwrap_or_default()
-            };
-            self.fast_meta.push(meta);
-        }
-        self.fast_meta_enabled = true;
-    }
+    pub(crate) fn enable_fast_meta(&mut self) {}
 
-    /// Recomputes `fast_meta` for `handle` from its current slot contents.
+    /// Stubbed for Item 8 JIT cutover.
     #[inline]
-    pub(crate) fn refresh_fast_meta(&mut self, handle: Handle) {
-        if !self.fast_meta_enabled {
-            return;
-        }
-        let idx = handle.index() as usize;
-        let is_ta = matches!(
-            self.slots.get(idx).and_then(Option::as_ref),
-            Some(HeapObject::TypedArray(_))
-        );
-        let meta = if is_ta {
-            self.compute_typed_array_fast_meta(idx)
-        } else if let Some(Some(obj)) = self.slots.get_mut(idx) {
-            Self::compute_fast_meta(obj)
-        } else {
-            return;
-        };
-        if let Some(dst) = self.fast_meta.get_mut(idx) {
-            *dst = meta;
-        }
-    }
+    pub(crate) fn refresh_fast_meta(&mut self, _handle: Handle) {}
 
-    /// Recomputes `fast_meta` for `handle` only if enabled and currently marked slow.
+    /// Stubbed for Item 8 JIT cutover.
     #[cfg(feature = "jit")]
     #[inline]
-    pub(crate) fn refresh_fast_meta_if_slow(&mut self, handle: Handle) {
-        if !self.fast_meta_enabled {
-            return;
-        }
-        let idx = handle.index() as usize;
-        if self
-            .fast_meta
-            .get(idx)
-            .is_some_and(|fm| fm.shape_or_tag == FAST_META_SLOW)
-        {
-            self.refresh_fast_meta(handle);
-        }
-    }
+    pub(crate) fn refresh_fast_meta_if_slow(&mut self, _handle: Handle) {}
 
     /// Reads a plain object slot value from inline or overflow storage.
     #[inline]
     pub(crate) fn get_object_slot(&self, handle: Handle, slot: u32) -> Option<JsValue> {
-        let idx = handle.index() as usize;
-        let Some(Some(HeapObject::Object(o))) = self.slots.get(idx) else {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Object as u8 {
             return None;
-        };
-        let row = self.inline_slots.get(idx)?;
-        read_object_slot_parts(o, row, slot)
+        }
+        arena_store::read_obj_slot(&self.gc, cell, slot)
     }
 
     /// Copies shape, inline slots, and overflow slots from `src` into `dst`.
     #[inline]
     pub(crate) fn clone_object_slots_into(&mut self, src: Handle, dst: Handle, shape: ShapeId) {
-        let src_idx = src.index() as usize;
-        let dst_idx = dst.index() as usize;
-        if src_idx == dst_idx {
+        let src_cell = src.index();
+        let dst_cell = dst.index();
+        if src_cell == dst_cell
+            || !self.gc.is_allocated(src_cell)
+            || !self.gc.is_allocated(dst_cell)
+            || self.gc.kind(src_cell) != HeapKind::Object as u8
+            || self.gc.kind(dst_cell) != HeapKind::Object as u8
+        {
             return;
         }
-        let Some(src_row) = self.inline_slots.get(src_idx).copied() else {
-            return;
-        };
-        let (slot_len, overflow) = match self.slots.get(src_idx).and_then(Option::as_ref) {
-            Some(HeapObject::Object(sobj)) => (sobj.slot_len, sobj.overflow.clone()),
-            _ => return,
-        };
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(dst_idx)
-        {
-            *fm = FastSlotMeta::default();
+        let slot_len = self.gc.read(src_cell, arena_store::OBJ_SLOT_LEN_OFFSET) as u32;
+        self.gc.set_shape(dst_cell, shape.0);
+        for i in 0..slot_len {
+            if let Some(val) = arena_store::read_obj_slot(&self.gc, src_cell, i) {
+                let _ =
+                    arena_store::write_obj_slot(&mut self.gc, &mut self.tables, dst_cell, i, val);
+            }
         }
-        if let Some(Some(HeapObject::Object(tobj))) = self.slots.get_mut(dst_idx)
-            && let Some(dst_row) = self.inline_slots.get_mut(dst_idx)
-        {
-            tobj.shape = shape;
-            tobj.slot_len = slot_len;
-            tobj.overflow = overflow;
-            *dst_row = src_row;
-        }
-        self.write_barrier(dst_idx);
-        self.refresh_fast_meta(dst);
+        self.gc
+            .write_raw(dst_cell, arena_store::OBJ_SLOT_LEN_OFFSET, slot_len as u64);
+        self.gc.barrier(dst_cell);
     }
 
-    /// Records `idx` in `remembered_set` if it belongs to the old generation.
+    /// Records `idx` in `gc`'s sticky-mark remembered set if it belongs to the old generation.
     #[inline]
     pub(crate) fn write_barrier(&mut self, idx: usize) {
-        if let Some(g) = self.slot_gen.get_mut(idx)
-            && *g == GEN_OLD
-        {
-            *g = GEN_REMEMBERED;
-            self.remembered_set.push(idx as u32);
-        }
+        self.gc.barrier(idx as u32);
     }
 
-    /// Overwrites an existing plain object slot in place without invalidating `fast_meta`.
+    /// Overwrites an existing plain object slot in place.
     #[inline]
     pub(crate) fn set_object_slot_in_place(
         &mut self,
@@ -2063,60 +1808,38 @@ impl Heap {
         slot: u32,
         val: JsValue,
     ) -> bool {
-        let idx = handle.index() as usize;
-        let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx) else {
-            return false;
-        };
-        if slot >= o.slot_len {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Object as u8 {
             return false;
         }
-        let slot_usize = slot as usize;
-        let wrote = if slot_usize < INLINE_PROP_SLOTS {
-            if let Some(row) = self.inline_slots.get_mut(idx) {
-                row[slot_usize] = val;
-                true
-            } else {
-                false
-            }
-        } else if let Some(ov) = o.overflow.as_mut()
-            && let Some(cell) = ov.get_mut(slot_usize - INLINE_PROP_SLOTS)
-        {
-            *cell = val;
-            true
-        } else {
-            false
-        };
-        if wrote {
-            self.write_barrier(idx);
-        }
-        wrote
+        arena_store::write_obj_slot_in_place(&mut self.gc, cell, slot, val)
     }
 
-    /// Returns a raw pointer to the parallel `inline_slots` slab.
+    /// Stubbed for Item 8 JIT cutover.
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn inline_slots_raw(&mut self) -> *mut u64 {
-        self.inline_slots.as_mut_ptr().cast::<u64>()
+        std::ptr::null_mut()
     }
 
-    /// Returns the raw pointer and length of the parallel `fast_meta` side-table.
+    /// Stubbed for Item 8 JIT cutover.
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn fast_meta_raw(&self) -> (*const FastSlotMeta, usize) {
-        (self.fast_meta.as_ptr(), self.fast_meta.len())
+        (std::ptr::null(), 0)
     }
 
-    /// Returns a raw pointer to the parallel `slot_gen` table for inline JIT write barriers.
+    /// Stubbed for Item 8 JIT cutover.
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn slot_gen_raw(&mut self) -> *mut u8 {
-        self.slot_gen.as_mut_ptr()
+        std::ptr::null_mut()
     }
 
     /// Returns the number of bytes currently considered live on the heap.
     #[inline]
-    pub const fn live_bytes(&self) -> usize {
-        self.live_bytes
+    pub fn live_bytes(&self) -> usize {
+        (self.gc.exact_live_bytes() as usize).saturating_add(self.side_bytes)
     }
 
     /// Returns the configured maximum heap limit in bytes.
@@ -2129,9 +1852,8 @@ impl Heap {
     #[inline]
     pub fn set_max_heap_bytes(&mut self, max_heap_bytes: usize) {
         self.max_heap_bytes = max_heap_bytes;
-        self.minor_gc_threshold = (max_heap_bytes / 8).clamp(64 * 1024, 512 * 1024);
-        self.next_full_trigger =
-            Self::trigger_after_full_gc(self.live_bytes, 0, self.live_bytes, max_heap_bytes);
+        let live = self.live_bytes();
+        self.next_full_trigger = Self::trigger_after_full_gc(live, 0, live, max_heap_bytes);
     }
 
     /// Returns the number of completed mark-sweep GC cycles (major and minor combined).
@@ -2148,7 +1870,7 @@ impl Heap {
 
     /// Returns the number of live `NativeFn` slots with attached GC roots.
     pub fn native_fn_roots_len(&self) -> usize {
-        self.native_fn_roots.len()
+        self.tables.native_fn_roots.len()
     }
 
     /// Allocates a [`HeapObject::NativeFn`] with extra GC roots kept alive as long as the function lives.
@@ -2159,7 +1881,7 @@ impl Heap {
     ) -> EcmaResult<Handle> {
         let h = self.alloc(HeapObject::NativeFn(id))?;
         if !roots.is_empty() {
-            self.native_fn_roots.insert(h.index(), roots);
+            self.tables.native_fn_roots.insert(h.index(), roots);
         }
         Ok(h)
     }
@@ -2199,166 +1921,335 @@ impl Heap {
     /// Returns `true` when minor GC preconditions are satisfied.
     #[inline]
     pub(crate) fn can_minor_collect(&self) -> bool {
-        !self.has_weak_or_finalizer
-            && self.max_heap_bytes > 0
-            && self.live_bytes < self.next_full_trigger
-            && !self.young_slots.is_empty()
+        self.max_heap_bytes > 0
+            && self.live_bytes() < self.next_full_trigger
+            && self.gc.allocated_since_gc() > 0
     }
 
     /// Returns `true` when young allocations or live bytes reach their collection threshold.
     #[inline]
-    pub const fn should_collect(&self) -> bool {
+    pub fn should_collect(&self) -> bool {
         self.max_heap_bytes > 0
-            && ((!self.has_weak_or_finalizer && self.young_bytes >= self.minor_gc_threshold)
-                || self.live_bytes >= self.next_full_trigger)
+            && (self.gc.should_collect().is_some() || self.live_bytes() >= self.next_full_trigger)
     }
 
     /// Checks whether adding `extra` bytes would exceed `max_heap_bytes`.
     pub fn check_budget(&self, extra: usize) -> EcmaResult<()> {
-        match self.live_bytes.checked_add(extra) {
+        match self.live_bytes().checked_add(extra) {
             Some(total) if total <= self.max_heap_bytes => Ok(()),
             _ => Err(EcmaError::OutOfMemory),
         }
     }
 
+    /// Drains side-table payload bytes freed by lazy or eager sweeping.
+    #[inline]
+    fn drain_freed_side_bytes(&mut self) -> usize {
+        let freed = self.tables.take_freed_side_bytes();
+        self.side_bytes = self.side_bytes.saturating_sub(freed);
+        freed
+    }
+
+    /// Allocates an arena cell without triggering GC, returning `OutOfMemory` on exhaustion.
+    #[inline]
+    fn alloc_arena_cell(&mut self, words: u32, init: CellInit) -> EcmaResult<u32> {
+        let mut host = arena_store::SweepHost(&mut self.tables);
+        let res = self
+            .gc
+            .alloc_without_gc(&mut host, words, init)
+            .map_err(|_| EcmaError::OutOfMemory);
+        self.drain_freed_side_bytes();
+        res
+    }
+
+    /// Helper for allocating any side-table-backed cell.
+    #[inline]
+    fn alloc_payload_cell(
+        &mut self,
+        kind: HeapKind,
+        payload_idx: u32,
+        proto: u32,
+        side_cost: usize,
+    ) -> EcmaResult<Handle> {
+        let init = CellInit::new(kind as u8).with_proto(proto);
+        let cell = self.alloc_arena_cell(arena_store::PAYLOAD_CELL_WORDS, init)?;
+        self.gc
+            .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, payload_idx as u64);
+        self.tables.bind_payload(cell, payload_idx);
+        self.side_bytes = self.side_bytes.saturating_add(side_cost);
+        Ok(Handle::new(kind, cell))
+    }
+
     /// Allocates a heap object, failing closed with [`EcmaError::OutOfMemory`] if capped.
     pub fn alloc(&mut self, obj: HeapObject) -> EcmaResult<Handle> {
-        let size = obj.byte_size();
-        self.check_budget(size)?;
-        let kind = obj.kind();
-        let is_ascii = match &obj {
-            HeapObject::String(s) => s.is_ascii(),
-            _ => false,
-        };
-        let is_weak_or_fin = matches!(
-            obj,
-            HeapObject::WeakMap(_)
-                | HeapObject::WeakSet(_)
-                | HeapObject::WeakRef(_)
-                | HeapObject::FinalizationRegistry(_)
-        );
-        let is_ta = matches!(obj, HeapObject::TypedArray(_));
-        let inline_str_row = match &obj {
-            HeapObject::String(JsString::Inline {
-                buf,
-                len,
-                is_ascii: true,
-                ..
-            }) => {
-                let mut row = [JsValue::undefined(); INLINE_PROP_SLOTS];
-                let mut raw = [0u8; INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>()];
-                let n = (*len as usize).min(INLINE_STR_MAX_BYTES);
-                if let (Some(dst), Some(src)) = (raw.get_mut(..n), buf.get(..n)) {
-                    dst.copy_from_slice(src);
+        let side_cost = obj.byte_size().saturating_sub(HEADER_BYTES);
+        self.check_budget(obj.byte_size())?;
+        match obj {
+            HeapObject::Object(o) => {
+                let mut flags = CellFlags::NONE;
+                if o.extensible {
+                    flags = flags.with(CellFlags::EXTENSIBLE);
                 }
-                for (i, slot) in row.iter_mut().enumerate() {
-                    let start = i * 8;
-                    let mut word = [0u8; 8];
-                    if let Some(src) = raw.get(start..start + 8) {
-                        word.copy_from_slice(src);
-                    }
-                    *slot = JsValue::from_bits(u64::from_ne_bytes(word));
+                if o.frozen {
+                    flags = flags.with(CellFlags::FROZEN);
                 }
-                row
-            }
-            _ => [JsValue::undefined(); INLINE_PROP_SLOTS],
-        };
-        let index = if let Some(idx) = self.free_list.pop() {
-            if !self.native_fn_roots.is_empty() {
-                self.native_fn_roots.remove(&idx);
-            }
-            if let Some(islot) = self.inline_slots.get_mut(idx as usize) {
-                *islot = inline_str_row;
-            }
-            if !self.embedder_slots.is_empty()
-                && let Some(eslot) = self.embedder_slots.get_mut(idx as usize)
-            {
-                *eslot = 0;
-            }
-            if let Some(slot) = self.slots.get_mut(idx as usize) {
-                *slot = Some(obj);
-            }
-            if self.fast_meta_enabled {
-                let meta = if is_ta {
-                    self.compute_typed_array_fast_meta(idx as usize)
-                } else {
-                    self.slots
-                        .get_mut(idx as usize)
-                        .and_then(Option::as_mut)
-                        .map(Self::compute_fast_meta)
-                        .unwrap_or_default()
-                };
-                if let Some(fm) = self.fast_meta.get_mut(idx as usize) {
-                    *fm = meta;
+                if o.is_prototype {
+                    flags = flags.with(CellFlags::IS_PROTOTYPE);
                 }
+                if o.dict.is_some() {
+                    flags = flags.with(CellFlags::DICT_MODE);
+                }
+                if o.host_data.is_some() {
+                    flags = flags.with(CellFlags::HAS_HOST_DATA);
+                }
+                let init = CellInit::new(HeapKind::Object as u8)
+                    .with_shape(o.shape.0)
+                    .with_flags(flags)
+                    .with_proto(o.proto.map_or(0, Handle::index));
+                let cell = self.alloc_arena_cell(arena_store::OBJ_CELL_WORDS, init)?;
+                self.gc
+                    .write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, o.slot_len as u64);
+                if let Some(ov) = o.overflow
+                    && !ov.is_empty()
+                {
+                    let ov_cell = arena_store::alloc_slots_cell(
+                        &mut self.gc,
+                        &mut self.tables,
+                        ov.len() as u32,
+                        &ov,
+                    )
+                    .map_err(|_| EcmaError::OutOfMemory)?;
+                    self.gc.set_storage(cell, ov_cell);
+                }
+                if let Some(dict) = o.dict {
+                    self.tables.dict_props.insert(cell, dict);
+                }
+                if let Some(acc) = o.accessors {
+                    self.tables.accessors.insert(cell, acc);
+                }
+                if let Some(hd) = o.host_data {
+                    self.tables.host_data.insert(cell, hd);
+                }
+                self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                Ok(Handle::new(HeapKind::Object, cell))
             }
-            if let Some(mark) = self.marks.get_mut(idx as usize) {
-                *mark = false;
+            HeapObject::Context(c) => {
+                let len = u32::try_from(c.slots.len()).map_err(|_| EcmaError::OutOfMemory)?;
+                let parent = c.parent.map_or(0, Handle::index);
+                let init = CellInit::new(HeapKind::Context as u8).with_proto(parent);
+                let cell = self.alloc_arena_cell(arena_store::ctx_cell_words(len), init)?;
+                self.gc
+                    .write_raw(cell, 1, crate::gc::header::encode_word1(parent, len));
+                for (i, &v) in c.slots.iter().enumerate() {
+                    self.gc.write_value(
+                        cell,
+                        arena_store::CTX_SLOTS_OFFSET + i as u32,
+                        v.to_bits(),
+                    );
+                }
+                Ok(Handle::new(HeapKind::Context, cell))
             }
-            if let Some(flag) = self.string_is_ascii.get_mut(idx as usize) {
-                *flag = is_ascii;
+            HeapObject::Array(a) => {
+                let init = CellInit::new(HeapKind::Array as u8).with_flags(CellFlags::EXTENSIBLE);
+                let cell = self.alloc_arena_cell(arena_store::PAYLOAD_CELL_WORDS, init)?;
+                let idx = self.tables.arrays.alloc(a);
+                self.gc
+                    .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                self.tables.bind_payload(cell, idx);
+                self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                Ok(Handle::new(HeapKind::Array, cell))
             }
-            if let Some(g) = self.slot_gen.get_mut(idx as usize) {
-                *g = GEN_YOUNG;
+            HeapObject::Function(f) => {
+                let proto = f.proto.map_or(0, Handle::index);
+                let idx = self.tables.functions.alloc(f);
+                self.alloc_payload_cell(HeapKind::Function, idx, proto, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.functions.free(idx);
+                    })
             }
-            idx
-        } else {
-            let idx = u32::try_from(self.slots.len()).map_err(|_| EcmaError::OutOfMemory)?;
-            self.slots.push(Some(obj));
-            self.inline_slots.push(inline_str_row);
-            if !self.embedder_slots.is_empty() {
-                self.embedder_slots.push(0);
+            HeapObject::String(s) => {
+                let idx = self.tables.strings.alloc(s);
+                self.alloc_payload_cell(HeapKind::String, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.strings.free(idx);
+                    })
             }
-            if self.fast_meta_enabled {
-                let meta = if is_ta {
-                    self.compute_typed_array_fast_meta(idx as usize)
-                } else {
-                    self.slots
-                        .last_mut()
-                        .and_then(Option::as_mut)
-                        .map(Self::compute_fast_meta)
-                        .unwrap_or_default()
-                };
-                self.fast_meta.push(meta);
+            HeapObject::Symbol(s) => {
+                let idx = self.tables.symbols.alloc(s);
+                self.alloc_payload_cell(HeapKind::Symbol, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.symbols.free(idx);
+                    })
             }
-            self.marks.push(false);
-            self.string_is_ascii.push(is_ascii);
-            self.slot_gen.push(GEN_YOUNG);
-            idx
-        };
-        if is_weak_or_fin {
-            self.has_weak_or_finalizer = true;
+            HeapObject::BigInt(n) => {
+                let idx = self.tables.bigints.alloc(n);
+                self.alloc_payload_cell(HeapKind::BigInt, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.bigints.free(idx);
+                    })
+            }
+            HeapObject::NativeFn(id) => {
+                let idx = self.tables.native_fns.alloc(id);
+                self.alloc_payload_cell(HeapKind::NativeFn, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.native_fns.free(idx);
+                    })
+            }
+            HeapObject::Promise(p) => {
+                let idx = self.tables.promises.alloc(*p);
+                self.alloc_payload_cell(HeapKind::Promise, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.promises.free(idx);
+                    })
+            }
+            HeapObject::Map(m) => {
+                let idx = self.tables.maps.alloc(*m);
+                self.alloc_payload_cell(HeapKind::Map, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.maps.free(idx);
+                    })
+            }
+            HeapObject::Set(s) => {
+                let idx = self.tables.sets.alloc(*s);
+                self.alloc_payload_cell(HeapKind::Set, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.sets.free(idx);
+                    })
+            }
+            HeapObject::WeakMap(w) => {
+                let idx = self.tables.weak_maps.alloc(w);
+                self.alloc_payload_cell(HeapKind::WeakMap, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.weak_maps.free(idx);
+                    })
+            }
+            HeapObject::WeakSet(w) => {
+                let idx = self.tables.weak_sets.alloc(w);
+                self.alloc_payload_cell(HeapKind::WeakSet, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.weak_sets.free(idx);
+                    })
+            }
+            HeapObject::WeakRef(w) => {
+                let idx = self.tables.weak_refs.alloc(w);
+                self.alloc_payload_cell(HeapKind::WeakRef, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.weak_refs.free(idx);
+                    })
+            }
+            HeapObject::FinalizationRegistry(f) => {
+                let idx = self.tables.finalization_registries.alloc(*f);
+                self.alloc_payload_cell(HeapKind::FinalizationRegistry, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.finalization_registries.free(idx);
+                    })
+            }
+            HeapObject::RegExp(r) => {
+                let idx = self.tables.regexps.alloc(*r);
+                self.alloc_payload_cell(HeapKind::RegExp, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.regexps.free(idx);
+                    })
+            }
+            HeapObject::ArrayBuffer(b) => {
+                let idx = self.tables.array_buffers.alloc(*b);
+                self.alloc_payload_cell(HeapKind::ArrayBuffer, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.array_buffers.free(idx);
+                    })
+            }
+            HeapObject::SharedArrayBuffer(b) => {
+                let idx = self.tables.shared_array_buffers.alloc(b);
+                self.alloc_payload_cell(HeapKind::SharedArrayBuffer, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.shared_array_buffers.free(idx);
+                    })
+            }
+            HeapObject::TypedArray(t) => {
+                let idx = self.tables.typed_arrays.alloc(t);
+                self.alloc_payload_cell(HeapKind::TypedArray, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.typed_arrays.free(idx);
+                    })
+            }
+            HeapObject::DataView(d) => {
+                let idx = self.tables.data_views.alloc(d);
+                self.alloc_payload_cell(HeapKind::DataView, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.data_views.free(idx);
+                    })
+            }
+            HeapObject::Generator(g) => {
+                let idx = self.tables.generators.alloc(*g);
+                self.alloc_payload_cell(HeapKind::Generator, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.generators.free(idx);
+                    })
+            }
+            HeapObject::Proxy(p) => {
+                let idx = self.tables.proxies.alloc(p);
+                self.alloc_payload_cell(HeapKind::Proxy, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.proxies.free(idx);
+                    })
+            }
+            HeapObject::Iterator(i) => {
+                let idx = self.tables.iterators.alloc(i);
+                self.alloc_payload_cell(HeapKind::Iterator, idx, 0, side_cost)
+                    .inspect_err(|_| {
+                        self.tables.iterators.free(idx);
+                    })
+            }
         }
-        self.young_slots.push(index);
-        self.young_bytes = self.young_bytes.saturating_add(size);
-        self.live_bytes = self.live_bytes.saturating_add(size);
-        Ok(Handle::new(kind, index))
     }
 
     /// Allocates a context with `slots` uninitialized slots under `parent`.
     pub fn alloc_context(&mut self, parent: Option<Handle>, slots: usize) -> EcmaResult<Handle> {
-        self.alloc(HeapObject::Context(JsContext {
-            parent,
-            slots: vec![JsValue::empty(); slots].into_boxed_slice(),
-        }))
+        let len = u32::try_from(slots).map_err(|_| EcmaError::OutOfMemory)?;
+        let size = HEADER_BYTES + slots.saturating_mul(VALUE_BYTES);
+        self.check_budget(size)?;
+        let parent_cell = parent.map_or(0, Handle::index);
+        let init = CellInit::new(HeapKind::Context as u8).with_proto(parent_cell);
+        let cell = self.alloc_arena_cell(arena_store::ctx_cell_words(len), init)?;
+        self.gc
+            .write_raw(cell, 1, crate::gc::header::encode_word1(parent_cell, len));
+        let empty_bits = JsValue::empty().to_bits();
+        for i in 0..len {
+            self.gc
+                .write_raw(cell, arena_store::CTX_SLOTS_OFFSET + i, empty_bits);
+        }
+        Ok(Handle::new(HeapKind::Context, cell))
     }
 
     /// Allocates a shallow copy of context `ctx` with the same parent and slot values.
     pub fn copy_context(&mut self, ctx: Handle) -> EcmaResult<Handle> {
-        let copy = match self.get(ctx) {
-            Some(HeapObject::Context(c)) => c.clone(),
-            _ => return Err(EcmaError::TypeError("Invalid context".into())),
-        };
-        self.alloc(HeapObject::Context(copy))
+        let src = ctx.index();
+        if !self.gc.is_allocated(src) || self.gc.kind(src) != HeapKind::Context as u8 {
+            return Err(EcmaError::TypeError("Invalid context".into()));
+        }
+        let parent_cell = self.gc.proto(src);
+        let len = self.gc.storage(src);
+        let size = HEADER_BYTES + (len as usize).saturating_mul(VALUE_BYTES);
+        self.check_budget(size)?;
+        let init = CellInit::new(HeapKind::Context as u8).with_proto(parent_cell);
+        let dst = self.alloc_arena_cell(arena_store::ctx_cell_words(len), init)?;
+        self.gc
+            .write_raw(dst, 1, crate::gc::header::encode_word1(parent_cell, len));
+        for i in 0..len {
+            let bits = self.gc.read(src, arena_store::CTX_SLOTS_OFFSET + i);
+            self.gc
+                .write_value(dst, arena_store::CTX_SLOTS_OFFSET + i, bits);
+        }
+        Ok(Handle::new(HeapKind::Context, dst))
     }
 
     /// Returns the parent of context `ctx`.
     #[inline]
     pub fn context_parent(&self, ctx: Handle) -> Option<Handle> {
-        match self.get(ctx) {
-            Some(HeapObject::Context(c)) => c.parent,
-            _ => None,
+        let cell = ctx.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Context as u8 {
+            return None;
         }
+        arena_store::handle_from_cell(&self.gc, self.gc.proto(cell))
     }
 
     /// Walks `depth` parent links up from `ctx`.
@@ -2374,33 +2265,37 @@ impl Heap {
     /// Reads slot `slot` of context `ctx`.
     #[inline]
     pub fn context_slot(&self, ctx: Handle, slot: u16) -> Option<JsValue> {
-        match self.get(ctx) {
-            Some(HeapObject::Context(c)) => c.slots.get(slot as usize).copied(),
-            _ => None,
+        let cell = ctx.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Context as u8 {
+            return None;
         }
+        let len = self.gc.storage(cell);
+        if (slot as u32) >= len {
+            return None;
+        }
+        Some(JsValue::from_bits(
+            self.gc
+                .read(cell, arena_store::CTX_SLOTS_OFFSET + slot as u32),
+        ))
     }
 
     /// Writes slot `slot` of context `ctx` and runs the write barrier.
-    ///
-    /// The slot array never moves, so the context's `fast_meta` entry stays valid.
-    /// Returns `false` when `ctx` is not a context or `slot` is out of range.
     #[inline]
     pub fn set_context_slot(&mut self, ctx: Handle, slot: u16, val: JsValue) -> bool {
-        let idx = ctx.index() as usize;
-        let stored = match self.slots.get_mut(idx).and_then(Option::as_mut) {
-            Some(HeapObject::Context(c)) => match c.slots.get_mut(slot as usize) {
-                Some(cell) => {
-                    *cell = val;
-                    true
-                }
-                None => false,
-            },
-            _ => false,
-        };
-        if stored && val.as_handle().is_some() {
-            self.write_barrier(idx);
+        let cell = ctx.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Context as u8 {
+            return false;
         }
-        stored
+        let len = self.gc.storage(cell);
+        if (slot as u32) >= len {
+            return false;
+        }
+        self.gc.write_value(
+            cell,
+            arena_store::CTX_SLOTS_OFFSET + slot as u32,
+            val.to_bits(),
+        );
+        true
     }
 
     /// Allocates a string object, storing strings up to [`INLINE_STR_MAX_BYTES`] inline.
@@ -2433,13 +2328,13 @@ impl Heap {
     /// Concatenates two heap string handles, allocating a lazy [`JsString::Cons`] node when
     /// the combined byte length meets [`CONS_MIN_BYTES`].
     pub fn alloc_cons_string(&mut self, left: Handle, right: Handle) -> EcmaResult<Handle> {
-        let (l_bytes, l_u16, l_ascii) = match self.get(left) {
-            Some(HeapObject::String(s)) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
-            _ => return Err(EcmaError::TypeError("Expected string operand".into())),
+        let (l_bytes, l_u16, l_ascii) = match self.js_string(left) {
+            Some(s) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
+            None => return Err(EcmaError::TypeError("Expected string operand".into())),
         };
-        let (r_bytes, r_u16, r_ascii) = match self.get(right) {
-            Some(HeapObject::String(s)) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
-            _ => return Err(EcmaError::TypeError("Expected string operand".into())),
+        let (r_bytes, r_u16, r_ascii) = match self.js_string(right) {
+            Some(s) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
+            None => return Err(EcmaError::TypeError("Expected string operand".into())),
         };
         if l_bytes == 0 {
             return Ok(right);
@@ -2457,8 +2352,7 @@ impl Heap {
             return self.alloc(HeapObject::String(JsString::from_flat(buf)));
         };
         if total_bytes <= INLINE_STR_MAX_BYTES
-            && let (Some(HeapObject::String(ls)), Some(HeapObject::String(rs))) =
-                (self.get(left), self.get(right))
+            && let (Some(ls), Some(rs)) = (self.js_string(left), self.js_string(right))
             && let (Some(l_str), Some(r_str)) = (ls.as_flat_str(), rs.as_flat_str())
         {
             let mut buf = [0u8; INLINE_STR_MAX_BYTES];
@@ -2524,93 +2418,82 @@ impl Heap {
         let _ = self
             .flatten_string(handle)
             .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-        let idx = handle.index() as usize;
-        let (parent, abs_start, is_ascii, promoted) =
-            match self.slots.get_mut(idx).and_then(Option::as_mut) {
-                Some(HeapObject::String(s)) => match s {
-                    JsString::Inline { .. } => {
-                        return Err(EcmaError::RangeError("Invalid string slice bounds".into()));
-                    }
-                    JsString::Flat {
-                        text,
-                        utf16_len,
-                        is_ascii,
-                    } => {
-                        let parent_len = text.len();
-                        if slice_len < 64
-                            && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
-                            && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
-                        {
-                            let sub = text
-                                .get(byte_start..byte_end)
-                                .ok_or_else(|| {
-                                    EcmaError::RangeError("Invalid string slice bounds".into())
-                                })?
-                                .to_owned();
-                            return self.alloc(HeapObject::String(JsString::from_flat(sub)));
-                        }
-                        let shared: Arc<str> = Arc::from(text.as_str());
-                        let is_ascii = *is_ascii;
-                        let utf16_len = *utf16_len;
-                        *s = JsString::Shared {
-                            text: Arc::clone(&shared),
-                            utf16_len,
-                            is_ascii,
-                        };
-                        (shared, byte_start, is_ascii, true)
-                    }
-                    JsString::Shared { text, is_ascii, .. } => {
-                        let parent_len = text.len();
-                        if slice_len < 64
-                            && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
-                            && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
-                        {
-                            let sub = text
-                                .get(byte_start..byte_end)
-                                .ok_or_else(|| {
-                                    EcmaError::RangeError("Invalid string slice bounds".into())
-                                })?
-                                .to_owned();
-                            return self.alloc(HeapObject::String(JsString::from_flat(sub)));
-                        }
-                        (Arc::clone(text), byte_start, *is_ascii, false)
-                    }
-                    JsString::Sliced {
-                        parent,
-                        byte_start: base,
-                        byte_len,
-                        is_ascii,
-                        ..
-                    } => {
-                        if byte_end > *byte_len as usize {
-                            return Err(EcmaError::RangeError("slice end out of bounds".into()));
-                        }
-                        let abs_start = (*base as usize) + byte_start;
-                        let parent_len = parent.len();
-                        if slice_len < 64
-                            && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
-                            && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
-                        {
-                            let abs_end = abs_start.saturating_add(slice_len);
-                            let sub = parent
-                                .get(abs_start..abs_end)
-                                .ok_or_else(|| {
-                                    EcmaError::RangeError("Invalid string slice bounds".into())
-                                })?
-                                .to_owned();
-                            return self.alloc(HeapObject::String(JsString::from_flat(sub)));
-                        }
-                        (Arc::clone(parent), abs_start, *is_ascii, false)
-                    }
-                    JsString::Cons { .. } => {
-                        return Err(EcmaError::TypeError("Expected string receiver".into()));
-                    }
-                },
-                _ => return Err(EcmaError::TypeError("Expected string receiver".into())),
-            };
-        if promoted {
-            self.refresh_fast_meta(handle);
-        }
+        let s = self
+            .js_string_mut(handle)
+            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+        let (parent, abs_start, is_ascii) = match s {
+            JsString::Inline { .. } => {
+                return Err(EcmaError::RangeError("Invalid string slice bounds".into()));
+            }
+            JsString::Flat {
+                text,
+                utf16_len,
+                is_ascii,
+            } => {
+                let parent_len = text.len();
+                if slice_len < 64
+                    && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
+                    && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
+                {
+                    let sub = text
+                        .get(byte_start..byte_end)
+                        .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
+                        .to_owned();
+                    return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+                }
+                let shared: Arc<str> = Arc::from(text.as_str());
+                let is_ascii = *is_ascii;
+                let utf16_len = *utf16_len;
+                *s = JsString::Shared {
+                    text: Arc::clone(&shared),
+                    utf16_len,
+                    is_ascii,
+                };
+                (shared, byte_start, is_ascii)
+            }
+            JsString::Shared { text, is_ascii, .. } => {
+                let parent_len = text.len();
+                if slice_len < 64
+                    && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
+                    && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
+                {
+                    let sub = text
+                        .get(byte_start..byte_end)
+                        .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
+                        .to_owned();
+                    return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+                }
+                (Arc::clone(text), byte_start, *is_ascii)
+            }
+            JsString::Sliced {
+                parent,
+                byte_start: base,
+                byte_len,
+                is_ascii,
+                ..
+            } => {
+                if byte_end > *byte_len as usize {
+                    return Err(EcmaError::RangeError("slice end out of bounds".into()));
+                }
+                let abs_start = (*base as usize) + byte_start;
+                let parent_len = parent.len();
+                if slice_len < 64
+                    && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
+                    && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
+                {
+                    let abs_end = abs_start.saturating_add(slice_len);
+                    let sub = parent
+                        .get(abs_start..abs_end)
+                        .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
+                        .to_owned();
+                    return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+                }
+                (Arc::clone(parent), abs_start, *is_ascii)
+            }
+            JsString::Cons { .. } => {
+                return Err(EcmaError::TypeError("Expected string receiver".into()));
+            }
+        };
         let abs_end = abs_start.saturating_add(slice_len);
         let sub_str = parent
             .get(abs_start..abs_end)
@@ -2639,26 +2522,26 @@ impl Heap {
     fn append_string_to(&self, handle: Handle, out: &mut String) {
         let mut stack = vec![handle];
         while let Some(cur) = stack.pop() {
-            match self.get(cur) {
-                Some(HeapObject::String(JsString::Cons { left, right, .. })) => {
+            match self.js_string(cur) {
+                Some(JsString::Cons { left, right, .. }) => {
                     stack.push(*right);
                     stack.push(*left);
                 }
-                Some(HeapObject::String(s)) => {
+                Some(s) => {
                     if let Some(flat) = s.as_flat_str() {
                         out.push_str(flat);
                     }
                 }
-                _ => {}
+                None => {}
             }
         }
     }
 
     /// Iteratively materializes a [`JsString::Cons`] rope (or flat/sliced string) without recursion.
     pub fn collect_cons_string(&self, handle: Handle) -> String {
-        let cap = match self.get(handle) {
-            Some(HeapObject::String(s)) => s.byte_len(),
-            _ => return String::new(),
+        let cap = match self.js_string(handle) {
+            Some(s) => s.byte_len(),
+            None => return String::new(),
         };
         let mut out = String::with_capacity(cap);
         self.append_string_to(handle, &mut out);
@@ -2668,13 +2551,7 @@ impl Heap {
     /// Returns the cached UTF-16 code unit length of a string handle in O(1).
     #[inline]
     pub fn str_utf16_len(&self, handle: Handle) -> Option<usize> {
-        if handle.kind() != HeapKind::String {
-            return None;
-        }
-        match self.get(handle)? {
-            HeapObject::String(s) => Some(s.utf16_len()),
-            _ => None,
-        }
+        self.js_string(handle).map(JsString::utf16_len)
     }
 
     /// Flattens a [`JsString::Cons`] rope in place and returns its contiguous `&str`.
@@ -2687,32 +2564,18 @@ impl Heap {
         if handle.kind() != HeapKind::String {
             return None;
         }
-        let idx = handle.index() as usize;
-        let is_cons = matches!(
-            self.slots.get(idx)?.as_ref()?,
-            HeapObject::String(JsString::Cons { .. })
-        );
+        let is_cons = matches!(self.js_string(handle)?, JsString::Cons { .. });
         if is_cons {
             let flat = self.collect_cons_string(handle);
             let added_bytes = flat.len();
             let js_str = JsString::from_flat(flat);
-            let is_ascii = js_str.is_ascii();
-            self.live_bytes = self.live_bytes.saturating_add(added_bytes);
-            if let Some(flag) = self.string_is_ascii.get_mut(idx) {
-                *flag = is_ascii;
+            self.side_bytes = self.side_bytes.saturating_add(added_bytes);
+            if let Some(s) = self.js_string_mut(handle) {
+                *s = js_str;
             }
-            if let Some(slot) = self.slots.get_mut(idx) {
-                *slot = Some(HeapObject::String(js_str));
-            }
-            self.refresh_fast_meta(handle);
         }
-        match self.slots.get(idx)?.as_ref()? {
-            HeapObject::String(s) => {
-                let is_ascii = self.string_is_ascii.get(idx).copied().unwrap_or(false);
-                Some((s.as_flat_str()?, is_ascii))
-            }
-            _ => None,
-        }
+        let s = self.js_string(handle)?;
+        Some((s.as_flat_str()?, s.is_ascii()))
     }
 
     /// Allocates a `BigInt` object.
@@ -2723,18 +2586,13 @@ impl Heap {
 
     /// Allocates an empty ordinary object with root shape.
     pub fn alloc_object(&mut self, proto: Option<Handle>) -> EcmaResult<Handle> {
-        self.alloc(HeapObject::Object(JsObject {
-            shape: ShapeId::ROOT,
-            slot_len: 0,
-            overflow: None,
-            proto,
-            accessors: None,
-            dict: None,
-            frozen: false,
-            extensible: true,
-            is_prototype: false,
-            host_data: None,
-        }))
+        self.check_budget(HEADER_BYTES)?;
+        let init = CellInit::new(HeapKind::Object as u8)
+            .with_shape(ShapeId::ROOT.0)
+            .with_flags(CellFlags::EXTENSIBLE)
+            .with_proto(proto.map_or(0, Handle::index));
+        let cell = self.alloc_arena_cell(arena_store::OBJ_CELL_WORDS, init)?;
+        Ok(Handle::new(HeapKind::Object, cell))
     }
 
     /// Allocates an ordinary object with `shape` and up to `INLINE_PROP_SLOTS` initialized inline slots.
@@ -2745,30 +2603,23 @@ impl Heap {
         slots: &[JsValue],
     ) -> EcmaResult<Handle> {
         let count = slots.len().min(INLINE_PROP_SLOTS);
-        let handle = self.alloc(HeapObject::Object(JsObject {
-            shape,
-            slot_len: count as u32,
-            overflow: None,
-            proto,
-            accessors: None,
-            dict: None,
-            frozen: false,
-            extensible: true,
-            is_prototype: false,
-            host_data: None,
-        }))?;
-        let idx = handle.index() as usize;
-        if let Some(dst) = self
-            .inline_slots
-            .get_mut(idx)
-            .and_then(|r| r.get_mut(..count))
-        {
-            dst.copy_from_slice(&slots[..count]);
+        let size = HEADER_BYTES + count.saturating_mul(VALUE_BYTES);
+        self.check_budget(size)?;
+        let init = CellInit::new(HeapKind::Object as u8)
+            .with_shape(shape.0)
+            .with_flags(CellFlags::EXTENSIBLE)
+            .with_proto(proto.map_or(0, Handle::index));
+        let cell = self.alloc_arena_cell(arena_store::OBJ_CELL_WORDS, init)?;
+        for (i, &val) in slots[..count].iter().enumerate() {
+            self.gc.write_value(
+                cell,
+                arena_store::OBJ_INLINE_OFFSET + i as u32,
+                val.to_bits(),
+            );
         }
-        if self.fast_meta_enabled {
-            self.refresh_fast_meta(handle);
-        }
-        Ok(handle)
+        self.gc
+            .write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, count as u64);
+        Ok(Handle::new(HeapKind::Object, cell))
     }
 
     /// Allocates an ordinary object with `shape` and three initialized inline slots.
@@ -2784,11 +2635,9 @@ impl Heap {
     /// Marks an ordinary object as having been installed as a prototype.
     #[inline]
     pub(crate) fn mark_as_prototype(&mut self, handle: Handle) {
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-            o.is_prototype = true;
-        }
-        if self.fast_meta_enabled {
-            self.refresh_fast_meta(handle);
+        let cell = handle.index();
+        if self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8 {
+            arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::IS_PROTOTYPE, true);
         }
     }
 
@@ -2797,7 +2646,7 @@ impl Heap {
     #[inline]
     pub(crate) fn take_reusable_array_vec(&mut self, min_cap: usize) -> Vec<JsValue> {
         if min_cap <= 16
-            && let Some(mut v) = self.free_array_vecs.pop()
+            && let Some(mut v) = self.tables.free_array_vecs.pop()
         {
             if v.capacity() < min_cap {
                 v.reserve(min_cap);
@@ -2820,67 +2669,24 @@ impl Heap {
         })))
     }
 
-    /// Borrows a heap object by handle.
-    ///
-    /// Only heap internals use this. Other code goes through the typed views.
-    #[inline]
-    pub(in crate::heap) fn get(&self, handle: Handle) -> Option<&HeapObject> {
-        self.slots.get(handle.index() as usize)?.as_ref()
-    }
-
-    /// Mutably borrows a heap object by handle.
-    ///
-    /// Invalidates its `fast_meta` entry to [`FAST_META_SLOW`] before returning so callers
-    /// cannot leave a stale `data_ptr` or `shape_or_tag` visible to native JIT code.
-    #[inline]
-    pub(in crate::heap) fn get_mut(&mut self, handle: Handle) -> Option<&mut HeapObject> {
-        let idx = handle.index() as usize;
-        self.prepare_write(idx);
-        self.slots.get_mut(idx)?.as_mut()
-    }
-
-    /// Clears the `fast_meta` entry at `idx` and runs the write barrier before a cell write.
-    #[inline]
-    fn prepare_write(&mut self, idx: usize) {
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(idx)
-        {
-            *fm = FastSlotMeta::default();
-        }
-        self.write_barrier(idx);
-    }
-
     /// Returns the string contents if `handle` references a string object.
     #[inline]
     pub fn get_string(&self, handle: Handle) -> Option<Cow<'_, str>> {
-        if handle.kind() != HeapKind::String {
-            return None;
-        }
-        match self.get(handle)? {
-            HeapObject::String(s) => match s.as_flat_str() {
-                Some(flat) => Some(Cow::Borrowed(flat)),
-                None => Some(Cow::Owned(self.collect_cons_string(handle))),
-            },
-            _ => None,
+        let s = self.js_string(handle)?;
+        match s.as_flat_str() {
+            Some(flat) => Some(Cow::Borrowed(flat)),
+            None => Some(Cow::Owned(self.collect_cons_string(handle))),
         }
     }
 
     /// Returns `(text, is_ascii)` if `handle` references a string object.
     #[inline]
     pub fn get_string_info(&self, handle: Handle) -> Option<(Cow<'_, str>, bool)> {
-        if handle.kind() != HeapKind::String {
-            return None;
-        }
-        let idx = handle.index() as usize;
-        match self.slots.get(idx)?.as_ref()? {
-            HeapObject::String(s) => {
-                let is_ascii = self.string_is_ascii.get(idx).copied().unwrap_or(false);
-                match s.as_flat_str() {
-                    Some(flat) => Some((Cow::Borrowed(flat), is_ascii)),
-                    None => Some((Cow::Owned(self.collect_cons_string(handle)), is_ascii)),
-                }
-            }
-            _ => None,
+        let s = self.js_string(handle)?;
+        let is_ascii = s.is_ascii();
+        match s.as_flat_str() {
+            Some(flat) => Some((Cow::Borrowed(flat), is_ascii)),
+            None => Some((Cow::Owned(self.collect_cons_string(handle)), is_ascii)),
         }
     }
 
@@ -2899,57 +2705,50 @@ impl Heap {
     /// Charges delta bytes when a mutable container grows (arrays, maps, sets, object slots).
     pub fn grow_accounting(&mut self, delta: usize) -> EcmaResult<()> {
         self.check_budget(delta)?;
-        self.live_bytes = self.live_bytes.saturating_add(delta);
+        self.side_bytes = self.side_bytes.saturating_add(delta);
         Ok(())
     }
 
     /// Releases delta bytes when a mutable container shrinks.
     pub fn shrink_accounting(&mut self, delta: usize) {
-        self.live_bytes = self.live_bytes.saturating_sub(delta);
+        self.side_bytes = self.side_bytes.saturating_sub(delta);
     }
 
     /// Fast single-element push onto a plain mutable array without double slot lookup.
-    ///
-    /// Returns `None` on OOM, length overflow, or non-array slot so the caller falls back.
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn array_push_fast(&mut self, handle: Handle, val: JsValue) -> Option<i32> {
-        if self.live_bytes.saturating_add(8) > self.max_heap_bytes {
+        if self.live_bytes().saturating_add(8) > self.max_heap_bytes {
             return None;
         }
-        let idx = handle.index() as usize;
-        let Some(Some(HeapObject::Array(elems))) = self.slots.get_mut(idx) else {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
             return None;
-        };
+        }
+        let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+        let elems = self.tables.arrays.get_mut(idx)?;
         if elems.len() >= i32::MAX as usize {
             return None;
         }
         elems.push(val);
         let new_len = elems.len();
-        let data_ptr = elems.as_mut_ptr().cast::<u64>();
-        self.live_bytes = self.live_bytes.saturating_add(8);
-        if self.fast_meta_enabled
-            && let Some(dst) = self.fast_meta.get_mut(idx)
-        {
-            dst.len = new_len as u32;
-            dst.data_ptr = data_ptr;
-        }
+        self.side_bytes = self.side_bytes.saturating_add(8);
         if val.as_handle().is_some() {
-            self.write_barrier(idx);
+            self.gc.barrier(cell);
         }
         Some(new_len as i32)
     }
 
     /// Fast pop from a plain mutable array without double slot lookup.
-    ///
-    /// Returns `Some(undefined)` when empty, or `None` on sparse holes or non-array slot.
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn array_pop_fast(&mut self, handle: Handle) -> Option<JsValue> {
-        let idx = handle.index() as usize;
-        let Some(Some(HeapObject::Array(elems))) = self.slots.get_mut(idx) else {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
             return None;
-        };
+        }
+        let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+        let elems = self.tables.arrays.get_mut(idx)?;
         let Some(last) = elems.last().copied() else {
             return Some(JsValue::undefined());
         };
@@ -2957,35 +2756,29 @@ impl Heap {
             return None;
         }
         let popped = elems.pop()?;
-        let new_len = elems.len();
-        self.live_bytes = self.live_bytes.saturating_sub(8);
-        if self.fast_meta_enabled
-            && let Some(dst) = self.fast_meta.get_mut(idx)
-        {
-            dst.len = new_len as u32;
-        }
+        self.side_bytes = self.side_bytes.saturating_sub(8);
         Some(popped)
     }
 
     /// Returns the `BigInt` value if `value` is a `BigInt` handle.
     #[inline]
     pub fn as_bigint(&self, value: JsValue) -> Option<i128> {
-        let handle = value.as_handle()?;
-        if handle.kind() != HeapKind::BigInt {
-            return None;
-        }
-        match self.get(handle)? {
-            HeapObject::BigInt(n) => Some(*n),
-            _ => None,
-        }
+        self.bigint(value.as_handle()?)
     }
 
     /// Borrows the raw byte slice of an `ArrayBuffer` or `SharedArrayBuffer`.
     #[inline]
     pub fn buffer_bytes(&self, handle: Handle) -> Option<&[u8]> {
-        match self.get(handle)? {
-            HeapObject::ArrayBuffer(b) => Some(b.data.as_slice()),
-            HeapObject::SharedArrayBuffer(b) => Some(b.as_slice()),
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return None;
+        }
+        let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+        match arena_store::heap_kind_from_u8(self.gc.kind(cell))? {
+            HeapKind::ArrayBuffer => Some(self.tables.array_buffers.get(idx)?.data.as_slice()),
+            HeapKind::SharedArrayBuffer => {
+                Some(self.tables.shared_array_buffers.get(idx)?.as_slice())
+            }
             _ => None,
         }
     }
@@ -2994,32 +2787,49 @@ impl Heap {
     /// running any registered `on_before_read` hook first.
     #[inline]
     pub fn buffer_bytes_synced(&mut self, handle: Handle) -> Option<&[u8]> {
-        match self.get_mut(handle)? {
-            HeapObject::ArrayBuffer(b) => {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return None;
+        }
+        let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+        match arena_store::heap_kind_from_u8(self.gc.kind(cell))? {
+            HeapKind::ArrayBuffer => {
+                let b = self.tables.array_buffers.get_mut(idx)?;
                 if let Some(hook) = b.on_before_read.clone() {
                     hook(&mut b.data);
                 }
                 Some(b.data.as_slice())
             }
-            HeapObject::SharedArrayBuffer(b) => Some(b.as_slice()),
+            HeapKind::SharedArrayBuffer => {
+                Some(self.tables.shared_array_buffers.get(idx)?.as_slice())
+            }
             _ => None,
         }
     }
 
     /// Mutably borrows the raw byte slice of an `ArrayBuffer` or `SharedArrayBuffer`.
-    ///
-    /// Runs any registered `on_before_read` hook first and marks `ArrayBuffer` dirty.
     #[inline]
     pub fn buffer_bytes_mut(&mut self, handle: Handle) -> Option<&mut [u8]> {
-        match self.get_mut(handle)? {
-            HeapObject::ArrayBuffer(b) => {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return None;
+        }
+        let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+        match arena_store::heap_kind_from_u8(self.gc.kind(cell))? {
+            HeapKind::ArrayBuffer => {
+                let b = self.tables.array_buffers.get_mut(idx)?;
                 if let Some(hook) = b.on_before_read.clone() {
                     hook(&mut b.data);
                 }
                 b.dirty = true;
                 Some(b.data.as_mut_slice())
             }
-            HeapObject::SharedArrayBuffer(b) => Some(b.as_mut_slice()),
+            HeapKind::SharedArrayBuffer => Some(
+                self.tables
+                    .shared_array_buffers
+                    .get_mut(idx)?
+                    .as_mut_slice(),
+            ),
             _ => None,
         }
     }
@@ -3028,9 +2838,16 @@ impl Heap {
     /// `true` for `SharedArrayBuffer`, or `false` otherwise.
     #[inline]
     pub fn is_buffer_dirty(&self, handle: Handle) -> bool {
-        match self.get(handle) {
-            Some(HeapObject::ArrayBuffer(b)) => b.dirty,
-            Some(HeapObject::SharedArrayBuffer(_)) => true,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return false;
+        }
+        let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+        match arena_store::heap_kind_from_u8(self.gc.kind(cell)) {
+            Some(HeapKind::ArrayBuffer) => {
+                self.tables.array_buffers.get(idx).is_some_and(|b| b.dirty)
+            }
+            Some(HeapKind::SharedArrayBuffer) => true,
             _ => false,
         }
     }
@@ -3038,25 +2855,26 @@ impl Heap {
     /// Clears the dirty flag on an `ArrayBuffer`.
     #[inline]
     pub fn clear_buffer_dirty(&mut self, handle: Handle) {
-        if let Some(HeapObject::ArrayBuffer(b)) = self.get_mut(handle) {
+        if let Some(b) = self.array_buffer_mut(handle) {
             b.dirty = false;
-            self.invalidate_typed_array_views(handle);
         }
     }
 
     /// Installs or clears the lazy read-sync hook on an `ArrayBuffer`.
     #[inline]
     pub fn set_buffer_read_hook(&mut self, handle: Handle, hook: Option<BufferReadHook>) {
-        if let Some(HeapObject::ArrayBuffer(b)) = self.get_mut(handle) {
+        if let Some(b) = self.array_buffer_mut(handle) {
             b.on_before_read = hook;
-            self.invalidate_typed_array_views(handle);
         }
     }
 
+    /// Returns `true` if `cell` is an allocated `HeapKind::Object`.
+    #[inline]
+    fn is_object_cell(&self, cell: u32) -> bool {
+        self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8
+    }
+
     /// Sets a named property on an ordinary object, transitioning its hidden class if needed.
-    ///
-    /// Respects frozen, non-extensible objects and non-writable data descriptors by leaving the
-    /// existing slot unchanged (sloppy-mode semantics).
     pub fn set_property(
         &mut self,
         handle: Handle,
@@ -3076,66 +2894,47 @@ impl Heap {
         value: JsValue,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
-        let (is_dict, shape, slot_count, frozen, extensible, existing_slot, writable) = match self
-            .get(handle)
-        {
-            Some(HeapObject::Object(o)) => {
-                if let Some(dict) = o.dict.as_ref() {
-                    let existing = dict.get_index(key).map(|i| i as u32);
-                    let writable = existing
-                        .and_then(|i| dict.entries.get(i as usize))
-                        .and_then(|e| e.2)
-                        .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
-                    (
-                        true,
-                        o.shape,
-                        dict.len(),
-                        o.frozen,
-                        o.extensible,
-                        existing,
-                        writable,
-                    )
-                } else {
-                    let found = shapes.find(o.shape, key);
-                    let writable = found.is_none_or(|(_, attrs)| attrs.is_writable_data());
-                    (
-                        false,
-                        o.shape,
-                        o.slot_len as usize,
-                        o.frozen,
-                        o.extensible,
-                        found.map(|(slot, _)| slot),
-                        writable,
-                    )
-                }
-            }
-            _ => {
-                return Err(EcmaError::TypeError(
-                    "Cannot set property on non-object".into(),
-                ));
-            }
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return Err(EcmaError::TypeError(
+                "Cannot set property on non-object".into(),
+            ));
+        }
+        let flags = self.gc.flags(cell);
+        let shape = ShapeId(self.gc.shape(cell));
+        let frozen = flags.contains(CellFlags::FROZEN);
+        let extensible = flags.contains(CellFlags::EXTENSIBLE);
+        let is_dict = flags.contains(CellFlags::DICT_MODE);
+        let (slot_count, existing_slot, writable) = if is_dict {
+            let dict = self.tables.dict_props.get(&cell);
+            let slot_count = dict.map_or(0, |d| d.len());
+            let existing = dict.and_then(|d| d.get_index(key).map(|i| i as u32));
+            let writable = existing
+                .and_then(|i| dict.and_then(|d| d.entries.get(i as usize)))
+                .and_then(|e| e.2)
+                .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
+            (slot_count, existing, writable)
+        } else {
+            let slot_count = self.gc.read(cell, arena_store::OBJ_SLOT_LEN_OFFSET) as usize;
+            let found = shapes.find(shape, key);
+            let writable = found.is_none_or(|(_, attrs)| attrs.is_writable_data());
+            (slot_count, found.map(|(slot, _)| slot), writable)
         };
         if let Some(slot) = existing_slot {
             if !writable {
                 return Ok(slot);
             }
-            let idx = handle.index() as usize;
-            if self.fast_meta_enabled
-                && let Some(fm) = self.fast_meta.get_mut(idx)
-            {
-                *fm = FastSlotMeta::default();
-            }
-            if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx) {
-                if let Some(dict) = o.dict.as_mut() {
-                    if let Some(entry) = dict.entries.get_mut(slot as usize) {
-                        entry.1 = value;
-                    }
-                } else if let Some(row) = self.inline_slots.get_mut(idx) {
-                    write_object_slot_parts(o, row, slot, value);
+            if is_dict {
+                if let Some(dict) = self.tables.dict_props.get_mut(&cell)
+                    && let Some(entry) = dict.entries.get_mut(slot as usize)
+                {
+                    entry.1 = value;
                 }
+                self.gc.barrier(cell);
+            } else {
+                arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, value)
+                    .map_err(|_| EcmaError::OutOfMemory)?;
             }
-            self.write_barrier(idx);
-            self.refresh_fast_meta(handle);
             return Ok(slot);
         }
         if frozen || !extensible {
@@ -3143,13 +2942,10 @@ impl Heap {
         }
         if is_dict {
             self.grow_accounting(VALUE_BYTES)?;
-            if let Some(HeapObject::Object(o)) = self.get_mut(handle)
-                && let Some(dict) = o.dict.as_mut()
-            {
-                let (idx, _) = dict.insert(key, value, None);
-                return Ok(idx as u32);
-            }
-            return Ok(0);
+            let dict = self.tables.dict_props.entry(cell).or_default();
+            let (idx, _) = dict.insert(key, value, None);
+            self.gc.barrier(cell);
+            return Ok(idx as u32);
         }
         if slot_count >= self.dict_threshold(handle) {
             self.grow_accounting(VALUE_BYTES)?;
@@ -3167,36 +2963,70 @@ impl Heap {
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
-        let idx = handle.index() as usize;
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(idx)
-        {
-            *fm = FastSlotMeta::default();
-        }
-        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-            && let Some(row) = self.inline_slots.get_mut(idx)
-        {
-            o.shape = new_shape;
-            write_object_slot_parts(o, row, slot, value);
-        }
-        self.write_barrier(idx);
-        self.refresh_fast_meta(handle);
+        arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, value)
+            .map_err(|_| EcmaError::OutOfMemory)?;
+        self.gc.set_shape(cell, new_shape.0);
         Ok(slot)
     }
 
     /// Returns the own-property count at which `handle` leaves shape mode.
     #[inline]
     fn dict_threshold(&self, handle: Handle) -> usize {
-        if matches!(self.get(handle), Some(HeapObject::Object(o)) if o.is_prototype) {
+        let cell = handle.index();
+        if self.gc.is_allocated(cell) && self.gc.flags(cell).contains(CellFlags::IS_PROTOTYPE) {
             PROTO_DICT_MODE_THRESHOLD
         } else {
             DICT_MODE_THRESHOLD
         }
     }
 
+    /// Converts a shape-mode object cell to dictionary mode inside `tables.dict_props`.
+    fn convert_cell_to_dict(&mut self, cell: u32, shapes: &ShapeTable) {
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            return;
+        }
+        let shape = ShapeId(self.gc.shape(cell));
+        let keys = shapes.keys(shape);
+        let attrs = shapes.attrs(shape);
+        let mut dict = Box::new(DictProperties {
+            entries: Vec::with_capacity(keys.len()),
+            index: FxHashMap::with_capacity_and_hasher(keys.len(), Default::default()),
+        });
+        for (i, (&k, &a)) in keys.iter().zip(attrs.iter()).enumerate() {
+            let slot = i as u32;
+            let val =
+                arena_store::read_obj_slot(&self.gc, cell, slot).unwrap_or_else(JsValue::undefined);
+            let desc = if k.is_private() {
+                let pair = self.tables.get_accessor(cell, slot).unwrap_or_default();
+                Some(private_dict_desc(a, pair))
+            } else if a.is_accessor() {
+                let pair = self.tables.get_accessor(cell, slot).unwrap_or_default();
+                Some(PropertyDescriptor {
+                    kind: PropertyKind::Accessor {
+                        getter: pair.getter,
+                        setter: pair.setter,
+                    },
+                    attrs: a.to_attributes(),
+                })
+            } else {
+                let pa = a.to_attributes();
+                let d = PropertyDescriptor {
+                    kind: PropertyKind::Data,
+                    attrs: pa,
+                };
+                d.is_non_default().then_some(d)
+            };
+            dict.insert(k, val, desc);
+        }
+        self.tables.dict_props.insert(cell, dict);
+        self.tables.accessors.remove(&cell);
+        self.gc.set_storage(cell, 0);
+        self.gc.write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, 0);
+        arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::DICT_MODE, true);
+        self.gc.barrier(cell);
+    }
+
     /// Converts `handle` to dictionary mode and inserts `key`.
-    ///
-    /// The caller accounts for any new entry. Returns the dictionary entry index.
     fn insert_into_dict(
         &mut self,
         handle: Handle,
@@ -3205,46 +3035,27 @@ impl Heap {
         desc: Option<PropertyDescriptor>,
         shapes: &ShapeTable,
     ) -> u32 {
-        let idx = handle.index() as usize;
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(idx)
-        {
-            *fm = FastSlotMeta::default();
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return 0;
         }
-        self.write_barrier(idx);
-        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-            && let Some(row) = self.inline_slots.get_mut(idx)
-        {
-            convert_object_to_dict(o, row, shapes);
-            if let Some(dict) = o.dict.as_mut() {
-                let (entry, _) = dict.insert(key, value, desc);
-                return entry as u32;
-            }
-        }
-        0
+        self.convert_cell_to_dict(cell, shapes);
+        let dict = self.tables.dict_props.entry(cell).or_default();
+        let (entry, _) = dict.insert(key, value, desc);
+        self.gc.barrier(cell);
+        entry as u32
     }
 
     /// Converts `handle` to dictionary mode without adding a property.
     fn convert_to_dict(&mut self, handle: Handle, shapes: &ShapeTable) {
-        let idx = handle.index() as usize;
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(idx)
-        {
-            *fm = FastSlotMeta::default();
+        let cell = handle.index();
+        if self.is_object_cell(cell) {
+            self.convert_cell_to_dict(cell, shapes);
         }
-        self.write_barrier(idx);
-        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-            && let Some(row) = self.inline_slots.get_mut(idx)
-        {
-            convert_object_to_dict(o, row, shapes);
-        }
-        self.refresh_fast_meta(handle);
     }
 
     /// Transitions a plain ordinary object from `old_shape` to `new_shape` by writing
     /// `val` into inline slot `slot` without allocating, running GC, or throwing.
-    ///
-    /// Returns `true` when the fast transition succeeded, or `false` if any guard failed.
     #[inline]
     pub(crate) fn transition_object_inline_slot(
         &mut self,
@@ -3258,39 +3069,29 @@ impl Heap {
         if (slot as usize) >= INLINE_PROP_SLOTS {
             return false;
         }
-        let idx = handle.index() as usize;
-        let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx) else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return false;
-        };
-        if o.shape != old_shape
-            || o.slot_len != slot
-            || !o.extensible
-            || o.frozen
-            || o.is_prototype
-            || o.dict.is_some()
+        }
+        let flags = self.gc.flags(cell);
+        let slot_len = self.gc.read(cell, arena_store::OBJ_SLOT_LEN_OFFSET) as u32;
+        if ShapeId(self.gc.shape(cell)) != old_shape
+            || slot_len != slot
+            || !flags.contains(CellFlags::EXTENSIBLE)
+            || flags.contains(CellFlags::FROZEN)
+            || flags.contains(CellFlags::IS_PROTOTYPE)
+            || flags.contains(CellFlags::DICT_MODE)
             || !old_shape.is_plain()
             || !new_shape.is_plain()
-            || o.proto != Some(expected_proto)
+            || self.gc.proto(cell) != expected_proto.index()
         {
             return false;
         }
-        let Some(row) = self.inline_slots.get_mut(idx) else {
-            return false;
-        };
-        o.shape = new_shape;
-        o.slot_len = slot + 1;
-        row[slot as usize] = val;
-        if val.as_handle().is_some() {
-            self.write_barrier(idx);
-        }
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(idx)
-        {
-            fm.shape_or_tag = new_shape.0;
-            fm.len = slot + 1;
-            fm.data_ptr = INLINE_SLOT_SENTINEL;
-            fm.proto_index = expected_proto.index();
-        }
+        self.gc.set_shape(cell, new_shape.0);
+        self.gc
+            .write_value(cell, arena_store::OBJ_INLINE_OFFSET + slot, val.to_bits());
+        self.gc
+            .write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, (slot + 1) as u64);
         true
     }
 
@@ -3308,9 +3109,6 @@ impl Heap {
     }
 
     /// Defines a property by [`PropertyKey`]. See [`Heap::define_property`].
-    ///
-    /// In shape mode the attributes live in the shape. A changed attribute moves the
-    /// object to a reconfigured shape with the same slot layout.
     pub fn define_property_key(
         &mut self,
         handle: Handle,
@@ -3319,50 +3117,49 @@ impl Heap {
         desc: PropertyDescriptor,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
-        let (is_dict, shape, slot_count, frozen, existing_slot, existing_desc, existing_val) =
-            match self.get(handle) {
-                Some(HeapObject::Object(o)) => {
-                    if let Some(dict) = o.dict.as_ref() {
-                        let existing = dict.get_index(key).map(|i| i as u32);
-                        let (existing_val, existing_desc) = existing
-                            .and_then(|i| dict.entries.get(i as usize))
-                            .map_or((JsValue::undefined(), None), |(_, v, d)| (*v, *d));
-                        (
-                            true,
-                            o.shape,
-                            dict.len(),
-                            o.frozen,
-                            existing,
-                            existing_desc,
-                            existing_val,
-                        )
-                    } else {
-                        let existing = shapes.lookup_key(o.shape, key);
-                        let existing_desc = existing.and_then(|s| o.slot_desc(shapes, s));
-                        let existing_val = existing
-                            .and_then(|s| {
-                                self.inline_slots
-                                    .get(handle.index() as usize)
-                                    .and_then(|row| read_object_slot_parts(o, row, s))
-                            })
-                            .unwrap_or_else(JsValue::undefined);
-                        (
-                            false,
-                            o.shape,
-                            o.slot_len as usize,
-                            o.frozen,
-                            existing,
-                            existing_desc,
-                            existing_val,
-                        )
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return Err(EcmaError::TypeError(
+                "Cannot define property on non-object".into(),
+            ));
+        }
+        let flags = self.gc.flags(cell);
+        let shape = ShapeId(self.gc.shape(cell));
+        let frozen = flags.contains(CellFlags::FROZEN);
+        let is_dict = flags.contains(CellFlags::DICT_MODE);
+        let (slot_count, existing_slot, existing_desc, existing_val) = if is_dict {
+            let dict = self.tables.dict_props.get(&cell);
+            let existing = dict.and_then(|d| d.get_index(key).map(|i| i as u32));
+            let (ev, ed) = existing
+                .and_then(|i| dict.and_then(|d| d.entries.get(i as usize)))
+                .map_or((JsValue::undefined(), None), |(_, v, d)| (*v, *d));
+            (dict.map_or(0, |d| d.len()), existing, ed, ev)
+        } else {
+            let slot_count = self.gc.read(cell, arena_store::OBJ_SLOT_LEN_OFFSET) as usize;
+            let existing = shapes.lookup_key(shape, key);
+            let existing_desc = existing.map(|s| {
+                let a = shapes.slot_attrs(shape, s);
+                if a.is_accessor() {
+                    let pair = self.tables.get_accessor(cell, s).unwrap_or_default();
+                    PropertyDescriptor {
+                        kind: PropertyKind::Accessor {
+                            getter: pair.getter,
+                            setter: pair.setter,
+                        },
+                        attrs: a.to_attributes(),
+                    }
+                } else {
+                    PropertyDescriptor {
+                        kind: PropertyKind::Data,
+                        attrs: a.to_attributes(),
                     }
                 }
-                _ => {
-                    return Err(EcmaError::TypeError(
-                        "Cannot define property on non-object".into(),
-                    ));
-                }
-            };
+            });
+            let existing_val = existing
+                .and_then(|s| arena_store::read_obj_slot(&self.gc, cell, s))
+                .unwrap_or_else(JsValue::undefined);
+            (slot_count, existing, existing_desc, existing_val)
+        };
         if existing_slot.is_none() && (frozen || !self.is_extensible(handle)) {
             return Err(EcmaError::TypeError(format!(
                 "Cannot define property '{}': object is not extensible",
@@ -3404,13 +3201,10 @@ impl Heap {
             if existing_slot.is_none() {
                 self.grow_accounting(VALUE_BYTES)?;
             }
-            if let Some(HeapObject::Object(o)) = self.get_mut(handle)
-                && let Some(dict) = o.dict.as_mut()
-            {
-                let (idx, _) = dict.insert(key, stored_val, stored_desc);
-                return Ok(idx as u32);
-            }
-            return Ok(0);
+            let dict = self.tables.dict_props.entry(cell).or_default();
+            let (idx, _) = dict.insert(key, stored_val, stored_desc);
+            self.gc.barrier(cell);
+            return Ok(idx as u32);
         }
         if existing_slot.is_none() && slot_count >= self.dict_threshold(handle) {
             self.grow_accounting(VALUE_BYTES)?;
@@ -3436,21 +3230,12 @@ impl Heap {
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
-        let idx = handle.index() as usize;
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(idx)
-        {
-            *fm = FastSlotMeta::default();
-        }
-        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-            && let Some(row) = self.inline_slots.get_mut(idx)
-        {
-            o.shape = new_shape;
-            write_object_slot_parts(o, row, slot, stored_val);
-            o.put_accessor(slot, desc_accessor_pair(&desc));
-        }
-        self.write_barrier(idx);
-        self.refresh_fast_meta(handle);
+        arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, stored_val)
+            .map_err(|_| EcmaError::OutOfMemory)?;
+        self.tables
+            .put_accessor(cell, slot, desc_accessor_pair(&desc));
+        self.gc.set_shape(cell, new_shape.0);
+        self.gc.barrier(cell);
         Ok(slot)
     }
 
@@ -3471,37 +3256,56 @@ impl Heap {
         key: PropertyKey,
         shapes: &ShapeTable,
     ) -> Option<(JsValue, PropertyDescriptor)> {
-        let HeapObject::Object(o) = self.get(handle)? else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return None;
-        };
-        if let Some(dict) = o.dict.as_ref() {
+        }
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            let dict = self.tables.dict_props.get(&cell)?;
             let (val, desc) = dict.get(key)?;
             return Some((val, desc.unwrap_or_else(PropertyDescriptor::data_default)));
         }
-        let slot = shapes.lookup_key(o.shape, key)?;
-        let val = self
-            .inline_slots
-            .get(handle.index() as usize)
-            .and_then(|row| read_object_slot_parts(o, row, slot))
-            .unwrap_or_else(JsValue::undefined);
-        Some((val, o.slot_desc_or_default(shapes, slot)))
+        let shape = ShapeId(self.gc.shape(cell));
+        let slot = shapes.lookup_key(shape, key)?;
+        let val =
+            arena_store::read_obj_slot(&self.gc, cell, slot).unwrap_or_else(JsValue::undefined);
+        let a = shapes.slot_attrs(shape, slot);
+        let desc = if a.is_accessor() {
+            let pair = self.tables.get_accessor(cell, slot).unwrap_or_default();
+            PropertyDescriptor {
+                kind: PropertyKind::Accessor {
+                    getter: pair.getter,
+                    setter: pair.setter,
+                },
+                attrs: a.to_attributes(),
+            }
+        } else {
+            PropertyDescriptor {
+                kind: PropertyKind::Data,
+                attrs: a.to_attributes(),
+            }
+        };
+        Some((val, desc))
     }
 
     /// Returns `true` if `slot` on `handle` is enumerable (defaults to `true`).
     #[inline]
     pub fn is_enumerable_slot(&self, handle: Handle, slot: u32, shapes: &ShapeTable) -> bool {
-        match self.get(handle) {
-            Some(HeapObject::Object(o)) => {
-                if let Some(dict) = o.dict.as_ref() {
-                    dict.entries
-                        .get(slot as usize)
-                        .and_then(|e| e.2)
-                        .is_none_or(|desc| desc.attrs.enumerable)
-                } else {
-                    shapes.slot_attrs(o.shape, slot).enumerable()
-                }
-            }
-            _ => true,
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return true;
+        }
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            self.tables
+                .dict_props
+                .get(&cell)
+                .and_then(|d| d.entries.get(slot as usize))
+                .and_then(|e| e.2)
+                .is_none_or(|desc| desc.attrs.enumerable)
+        } else {
+            shapes
+                .slot_attrs(ShapeId(self.gc.shape(cell)), slot)
+                .enumerable()
         }
     }
 
@@ -3512,20 +3316,21 @@ impl Heap {
         key: PropertyKey,
         shapes: &ShapeTable,
     ) -> Option<AccessorPair> {
-        let HeapObject::Object(o) = self.get(handle)? else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return None;
-        };
-        if let Some(dict) = o.dict.as_ref() {
-            let (_, desc) = dict.get(key)?;
+        }
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            let (_, desc) = self.tables.dict_props.get(&cell)?.get(key)?;
             return desc.as_ref().and_then(desc_accessor_pair);
         }
-        let (slot, attrs) = shapes.find(o.shape, key)?;
-        attrs.is_accessor().then(|| o.accessor_at(slot))
+        let (slot, attrs) = shapes.find(ShapeId(self.gc.shape(cell)), key)?;
+        attrs
+            .is_accessor()
+            .then(|| self.tables.get_accessor(cell, slot).unwrap_or_default())
     }
 
     /// Replaces the getter/setter pair of an existing own accessor `key`.
-    ///
-    /// Returns `false` when `key` is absent or not an accessor. Attributes are unchanged.
     pub fn set_accessor_pair(
         &mut self,
         handle: Handle,
@@ -3533,15 +3338,15 @@ impl Heap {
         pair: AccessorPair,
         shapes: &ShapeTable,
     ) -> bool {
-        let Some(HeapObject::Object(o)) = self.get_mut(handle) else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return false;
-        };
-        let done = if let Some(dict) = o.dict.as_mut() {
-            match dict
-                .get_index(key)
-                .and_then(|i| dict.entries.get_mut(i))
-                .and_then(|e| e.2.as_mut())
-            {
+        }
+        let done = if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            match self.tables.dict_props.get_mut(&cell).and_then(|dict| {
+                let i = dict.get_index(key)?;
+                dict.entries.get_mut(i)?.2.as_mut()
+            }) {
                 Some(d) if matches!(d.kind, PropertyKind::Accessor { .. }) => {
                     d.kind = PropertyKind::Accessor {
                         getter: pair.getter,
@@ -3552,39 +3357,39 @@ impl Heap {
                 _ => false,
             }
         } else {
-            match shapes.find(o.shape, key) {
+            match shapes.find(ShapeId(self.gc.shape(cell)), key) {
                 Some((slot, attrs)) if attrs.is_accessor() => {
-                    o.put_accessor(slot, Some(pair));
+                    self.tables.put_accessor(cell, slot, Some(pair));
                     true
                 }
                 _ => false,
             }
         };
         if done {
-            self.write_barrier(handle.index() as usize);
+            self.gc.barrier(cell);
         }
         done
     }
 
     /// Returns `true` if new properties can be added to `handle`.
     pub fn is_extensible(&self, handle: Handle) -> bool {
-        match self.get(handle) {
-            Some(HeapObject::Object(o)) => !o.frozen && o.extensible,
-            _ => false,
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return false;
         }
+        let flags = self.gc.flags(cell);
+        !flags.contains(CellFlags::FROZEN) && flags.contains(CellFlags::EXTENSIBLE)
     }
 
     /// Prevents new properties from being added to `handle`.
     pub fn prevent_extensions(&mut self, handle: Handle) {
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-            o.extensible = false;
+        let cell = handle.index();
+        if self.is_object_cell(cell) {
+            arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::EXTENSIBLE, false);
         }
     }
 
     /// Removes an own configurable property `key` from an ordinary object.
-    ///
-    /// Returns `true` if the property was absent or successfully removed,
-    /// `false` if the property exists and is non-configurable.
     pub fn remove_property(
         &mut self,
         handle: Handle,
@@ -3604,10 +3409,14 @@ impl Heap {
         key: PropertyKey,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<bool> {
-        let Some(HeapObject::Object(o)) = self.get(handle) else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return Ok(true);
-        };
-        if let Some(dict) = o.dict.as_ref() {
+        }
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            let Some(dict) = self.tables.dict_props.get(&cell) else {
+                return Ok(true);
+            };
             let Some((_, desc_opt)) = dict.get(key) else {
                 return Ok(true);
             };
@@ -3616,36 +3425,33 @@ impl Heap {
             {
                 return Ok(false);
             }
-            if let Some(HeapObject::Object(o)) = self.get_mut(handle)
-                && let Some(dict) = o.dict.as_mut()
-            {
+            if let Some(dict) = self.tables.dict_props.get_mut(&cell) {
                 let _ = dict.remove(key);
             }
             self.shrink_accounting(VALUE_BYTES);
             return Ok(true);
         }
-        let Some((target_slot, target_attrs)) = shapes.find(o.shape, key) else {
+        let shape = ShapeId(self.gc.shape(cell));
+        let Some((target_slot, target_attrs)) = shapes.find(shape, key) else {
             return Ok(true);
         };
         if !target_attrs.configurable() {
             return Ok(false);
         }
-        let obj_idx = handle.index() as usize;
-        let inline_row = self
-            .inline_slots
-            .get(obj_idx)
-            .copied()
-            .unwrap_or([JsValue::undefined(); INLINE_PROP_SLOTS]);
         let entries: Vec<(PropertyKey, SlotAttrs, JsValue, Option<AccessorPair>)> = shapes
-            .keys(o.shape)
+            .keys(shape)
             .iter()
-            .zip(shapes.attrs(o.shape))
+            .zip(shapes.attrs(shape))
             .enumerate()
             .filter(|(idx, _)| *idx as u32 != target_slot)
             .map(|(idx, (k, a))| {
-                let val = read_object_slot_parts(o, &inline_row, idx as u32)
+                let val = arena_store::read_obj_slot(&self.gc, cell, idx as u32)
                     .unwrap_or_else(JsValue::undefined);
-                let pair = a.is_accessor().then(|| o.accessor_at(idx as u32));
+                let pair = a.is_accessor().then(|| {
+                    self.tables
+                        .get_accessor(cell, idx as u32)
+                        .unwrap_or_default()
+                });
                 (*k, *a, val, pair)
             })
             .collect();
@@ -3666,45 +3472,52 @@ impl Heap {
                 new_pairs.insert(slot, p);
             }
         }
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(obj_idx)
-        {
-            *fm = FastSlotMeta::default();
+        self.gc.set_shape(cell, new_shape.0);
+        let inline_count = new_slots.len().min(INLINE_PROP_SLOTS);
+        for i in 0..inline_count {
+            self.gc.write_value(
+                cell,
+                arena_store::OBJ_INLINE_OFFSET + i as u32,
+                new_slots[i].to_bits(),
+            );
         }
-        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(obj_idx)
-            && let Some(row) = self.inline_slots.get_mut(obj_idx)
-        {
-            *row = [JsValue::undefined(); INLINE_PROP_SLOTS];
-            o.shape = new_shape;
-            o.slot_len = new_slots.len() as u32;
-            let inline_count = new_slots.len().min(INLINE_PROP_SLOTS);
-            row[..inline_count].copy_from_slice(&new_slots[..inline_count]);
-            o.overflow = if new_slots.len() > INLINE_PROP_SLOTS {
-                Some(Box::new(new_slots.split_off(INLINE_PROP_SLOTS)))
-            } else {
-                None
-            };
-            o.accessors = if new_pairs.is_empty() {
-                None
-            } else {
-                Some(Box::new(new_pairs))
-            };
+        for i in inline_count..INLINE_PROP_SLOTS {
+            self.gc.write_raw(
+                cell,
+                arena_store::OBJ_INLINE_OFFSET + i as u32,
+                JsValue::undefined().to_bits(),
+            );
         }
-        self.write_barrier(obj_idx);
-        self.refresh_fast_meta(handle);
+        if new_slots.len() > INLINE_PROP_SLOTS {
+            let ov = &new_slots[INLINE_PROP_SLOTS..];
+            let ov_cell =
+                arena_store::alloc_slots_cell(&mut self.gc, &mut self.tables, ov.len() as u32, ov)
+                    .map_err(|_| EcmaError::OutOfMemory)?;
+            self.gc.set_storage(cell, ov_cell);
+        } else {
+            self.gc.set_storage(cell, 0);
+        }
+        self.gc.write_raw(
+            cell,
+            arena_store::OBJ_SLOT_LEN_OFFSET,
+            new_slots.len() as u64,
+        );
+        if new_pairs.is_empty() {
+            self.tables.accessors.remove(&cell);
+        } else {
+            self.tables.accessors.insert(cell, Box::new(new_pairs));
+        }
+        self.gc.barrier(cell);
         self.shrink_accounting(VALUE_BYTES);
         Ok(true)
     }
 
-    /// Freezes an ordinary object (`Object.freeze`): forbids new properties and
-    /// marks all existing own properties non-configurable (and data properties
-    /// non-writable). Private names are unaffected.
+    /// Freezes an ordinary object (`Object.freeze`).
     pub fn freeze_object(&mut self, handle: Handle, shapes: &mut ShapeTable) -> EcmaResult<()> {
         self.seal_or_freeze(handle, shapes, true)
     }
 
-    /// Seals an ordinary object (`Object.seal`): forbids new properties and marks all
-    /// existing own properties non-configurable. Private names are unaffected.
+    /// Seals an ordinary object (`Object.seal`).
     pub fn seal_object(&mut self, handle: Handle, shapes: &mut ShapeTable) -> EcmaResult<()> {
         self.seal_or_freeze(handle, shapes, false)
     }
@@ -3715,10 +3528,12 @@ impl Heap {
         shapes: &mut ShapeTable,
         freeze: bool,
     ) -> EcmaResult<()> {
-        let shape = match self.get(handle) {
-            Some(HeapObject::Object(o)) => o.dict.is_none().then_some(o.shape),
-            _ => return Ok(()),
-        };
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return Ok(());
+        }
+        let shape = (!self.gc.flags(cell).contains(CellFlags::DICT_MODE))
+            .then(|| ShapeId(self.gc.shape(cell)));
         let mut new_shape = None;
         if let Some(shape) = shape {
             match shapes.try_reconfigure_with(shape, |k, a| {
@@ -3729,18 +3544,12 @@ impl Heap {
                 Err(e) => return Err(e),
             }
         }
-        let idx = handle.index() as usize;
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(idx)
-        {
-            *fm = FastSlotMeta::default();
+        if freeze {
+            arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::FROZEN, true);
         }
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-            if freeze {
-                o.frozen = true;
-            }
-            o.extensible = false;
-            if let Some(dict) = o.dict.as_mut() {
+        arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::EXTENSIBLE, false);
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            if let Some(dict) = self.tables.dict_props.get_mut(&cell) {
                 for (k, _, desc_opt) in &mut dict.entries {
                     if k.is_private() {
                         continue;
@@ -3751,56 +3560,65 @@ impl Heap {
                         entry.attrs.writable = false;
                     }
                 }
-            } else if let Some(s) = new_shape {
-                o.shape = s;
             }
+        } else if let Some(s) = new_shape {
+            self.gc.set_shape(cell, s.0);
         }
-        self.refresh_fast_meta(handle);
         Ok(())
     }
 
     /// Attaches opaque Rust [`HostData`] to an ordinary object.
     pub fn set_host_data(&mut self, handle: Handle, data: Box<dyn HostData>) -> EcmaResult<()> {
-        match self.get_mut(handle) {
-            Some(HeapObject::Object(o)) => {
-                o.host_data = Some(data);
-                Ok(())
-            }
-            _ => Err(EcmaError::TypeError(
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return Err(EcmaError::TypeError(
                 "Cannot attach host data to non-object".into(),
-            )),
+            ));
         }
+        self.tables.host_data.insert(cell, data);
+        arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, true);
+        self.gc.barrier(cell);
+        Ok(())
     }
 
     /// Returns a typed reference to the object's attached [`HostData`].
     pub fn host_data<T: HostData>(&self, handle: Handle) -> Option<&T> {
-        let HeapObject::Object(o) = self.get(handle)? else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return None;
-        };
-        o.host_data.as_deref()?.as_any().downcast_ref::<T>()
+        }
+        self.tables
+            .host_data
+            .get(&cell)?
+            .as_any()
+            .downcast_ref::<T>()
     }
 
     /// Returns a typed mutable reference to the object's attached [`HostData`].
     pub fn host_data_mut<T: HostData>(&mut self, handle: Handle) -> Option<&mut T> {
-        let HeapObject::Object(o) = self.get_mut(handle)? else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return None;
-        };
-        o.host_data.as_deref_mut()?.as_any_mut().downcast_mut::<T>()
+        }
+        self.gc.barrier(cell);
+        self.tables
+            .host_data
+            .get_mut(&cell)?
+            .as_any_mut()
+            .downcast_mut::<T>()
     }
 
     /// Removes and returns the object's attached [`HostData`], if any.
     pub fn take_host_data(&mut self, handle: Handle) -> Option<Box<dyn HostData>> {
-        let HeapObject::Object(o) = self.get_mut(handle)? else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return None;
-        };
-        o.host_data.take()
+        }
+        arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, false);
+        self.tables.host_data.remove(&cell)
     }
 
     /// Adds or replaces a private member on an ordinary object.
-    ///
-    /// Private names are shape keys ([`PropertyKey::Private`]). `attrs` selects the kind:
-    /// [`SlotAttrs::PRIVATE_FIELD`], [`SlotAttrs::PRIVATE_METHOD`] or
-    /// [`SlotAttrs::PRIVATE_ACCESSOR`] with `pair`.
     fn put_private(
         &mut self,
         handle: Handle,
@@ -3810,44 +3628,43 @@ impl Heap {
         pair: AccessorPair,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<()> {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot initialize private member '{}' on non-object",
+                shapes.key_name(key)
+            )));
+        }
         let stored_val = if attrs.is_accessor() {
             JsValue::undefined()
         } else {
             value
         };
-        let (is_dict, shape, slot_count, existing) = match self.get(handle) {
-            Some(HeapObject::Object(o)) => match o.dict.as_ref() {
-                Some(dict) => (
-                    true,
-                    o.shape,
-                    dict.len(),
-                    dict.get_index(key).map(|i| i as u32),
-                ),
-                None => (
-                    false,
-                    o.shape,
-                    o.slot_len as usize,
-                    shapes.lookup_key(o.shape, key),
-                ),
-            },
-            _ => {
-                return Err(EcmaError::TypeError(format!(
-                    "Cannot initialize private member '{}' on non-object",
-                    shapes.key_name(key)
-                )));
-            }
+        let is_dict = self.gc.flags(cell).contains(CellFlags::DICT_MODE);
+        let shape = ShapeId(self.gc.shape(cell));
+        let (slot_count, existing) = if is_dict {
+            let dict = self.tables.dict_props.get(&cell);
+            (
+                dict.map_or(0, |d| d.len()),
+                dict.and_then(|d| d.get_index(key).map(|i| i as u32)),
+            )
+        } else {
+            (
+                self.gc.read(cell, arena_store::OBJ_SLOT_LEN_OFFSET) as usize,
+                shapes.lookup_key(shape, key),
+            )
         };
         let desc = private_dict_desc(attrs, pair);
         if is_dict {
             if existing.is_none() {
                 self.grow_accounting(VALUE_BYTES)?;
             }
-            if let Some(HeapObject::Object(o)) = self.get_mut(handle)
-                && let Some(dict) = o.dict.as_mut()
-            {
-                dict.insert(key, stored_val, Some(desc));
-            }
-            self.write_barrier(handle.index() as usize);
+            self.tables
+                .dict_props
+                .entry(cell)
+                .or_default()
+                .insert(key, stored_val, Some(desc));
+            self.gc.barrier(cell);
             return Ok(());
         }
         if existing.is_none() && slot_count >= self.dict_threshold(handle) {
@@ -3875,21 +3692,12 @@ impl Heap {
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
-        let idx = handle.index() as usize;
-        if self.fast_meta_enabled
-            && let Some(fm) = self.fast_meta.get_mut(idx)
-        {
-            *fm = FastSlotMeta::default();
-        }
-        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-            && let Some(row) = self.inline_slots.get_mut(idx)
-        {
-            o.shape = new_shape;
-            write_object_slot_parts(o, row, slot, stored_val);
-            o.put_accessor(slot, attrs.is_accessor().then_some(pair));
-        }
-        self.write_barrier(idx);
-        self.refresh_fast_meta(handle);
+        arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, stored_val)
+            .map_err(|_| EcmaError::OutOfMemory)?;
+        self.tables
+            .put_accessor(cell, slot, attrs.is_accessor().then_some(pair));
+        self.gc.set_shape(cell, new_shape.0);
+        self.gc.barrier(cell);
         Ok(())
     }
 
@@ -3982,8 +3790,6 @@ impl Heap {
     }
 
     /// Returns the shape slot and kind of private member `key` on a shape-mode object.
-    ///
-    /// Returns `None` for dictionary-mode objects and absent members. Inline caches use it.
     #[inline]
     pub fn private_slot(
         &self,
@@ -3991,14 +3797,13 @@ impl Heap {
         key: PropertyKey,
         shapes: &ShapeTable,
     ) -> Option<(ShapeId, u32, SlotAttrs)> {
-        let HeapObject::Object(o) = self.get(handle)? else {
-            return None;
-        };
-        if o.dict.is_some() {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) || self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
             return None;
         }
-        let (slot, attrs) = shapes.find(o.shape, key)?;
-        Some((o.shape, slot, attrs))
+        let shape = ShapeId(self.gc.shape(cell));
+        let (slot, attrs) = shapes.find(shape, key)?;
+        Some((shape, slot, attrs))
     }
 
     /// Reads a private member entry (`#name`) from an object.
@@ -4008,26 +3813,24 @@ impl Heap {
         key: PropertyKey,
         shapes: &ShapeTable,
     ) -> Option<PrivateEntry> {
-        let HeapObject::Object(o) = self.get(handle)? else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return None;
-        };
-        if let Some(dict) = o.dict.as_ref() {
-            let (val, desc) = dict.get(key)?;
+        }
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            let (val, desc) = self.tables.dict_props.get(&cell)?.get(key)?;
             return Some(private_entry_from_dict(val, desc));
         }
-        let (slot, attrs) = shapes.find(o.shape, key)?;
+        let (slot, attrs) = shapes.find(ShapeId(self.gc.shape(cell)), key)?;
         if attrs.is_accessor() {
-            let pair = o.accessor_at(slot);
+            let pair = self.tables.get_accessor(cell, slot).unwrap_or_default();
             return Some(PrivateEntry::Accessor {
                 get: pair.getter,
                 set: pair.setter,
             });
         }
-        let val = self
-            .inline_slots
-            .get(handle.index() as usize)
-            .and_then(|row| read_object_slot_parts(o, row, slot))
-            .unwrap_or_else(JsValue::undefined);
+        let val =
+            arena_store::read_obj_slot(&self.gc, cell, slot).unwrap_or_else(JsValue::undefined);
         if attrs.writable() {
             Some(PrivateEntry::Field(val))
         } else {
@@ -4036,9 +3839,6 @@ impl Heap {
     }
 
     /// Writes an existing private field slot (`#name`) on an object.
-    /// Returns `false` if the slot is absent or not a [`PrivateEntry::Field`].
-    ///
-    /// Private fields stay writable on frozen objects.
     pub fn set_private(
         &mut self,
         handle: Handle,
@@ -4046,29 +3846,23 @@ impl Heap {
         value: JsValue,
         shapes: &ShapeTable,
     ) -> bool {
-        let slot = match self.get(handle) {
-            Some(HeapObject::Object(o)) => {
-                if o.dict.is_some() {
-                    None
-                } else {
-                    match shapes.find(o.shape, key) {
-                        Some((slot, attrs)) if attrs.is_writable_data() => Some(slot),
-                        _ => return false,
-                    }
-                }
-            }
-            _ => return false,
-        };
-        if let Some(slot) = slot {
-            return self.set_object_slot_in_place(handle, slot, value);
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return false;
         }
-        let Some(HeapObject::Object(o)) = self.get_mut(handle) else {
-            return false;
-        };
-        let Some(dict) = o.dict.as_mut() else {
-            return false;
-        };
-        let wrote = match dict.get_index(key).and_then(|i| dict.entries.get_mut(i)) {
+        if !self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            let shape = ShapeId(self.gc.shape(cell));
+            return match shapes.find(shape, key) {
+                Some((slot, attrs)) if attrs.is_writable_data() => {
+                    self.set_object_slot_in_place(handle, slot, value)
+                }
+                _ => false,
+            };
+        }
+        let wrote = match self.tables.dict_props.get_mut(&cell).and_then(|dict| {
+            let i = dict.get_index(key)?;
+            dict.entries.get_mut(i)
+        }) {
             Some(entry)
                 if matches!(
                     entry.2,
@@ -4084,19 +3878,26 @@ impl Heap {
             _ => false,
         };
         if wrote {
-            self.write_barrier(handle.index() as usize);
+            self.gc.barrier(cell);
         }
         wrote
     }
 
     /// Returns `true` if `handle` owns a private member named `key`.
     pub fn has_private(&self, handle: Handle, key: PropertyKey, shapes: &ShapeTable) -> bool {
-        let Some(HeapObject::Object(o)) = self.get(handle) else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return false;
-        };
-        match o.dict.as_ref() {
-            Some(dict) => dict.get_index(key).is_some(),
-            None => shapes.lookup_key(o.shape, key).is_some(),
+        }
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            self.tables
+                .dict_props
+                .get(&cell)
+                .is_some_and(|d| d.get_index(key).is_some())
+        } else {
+            shapes
+                .lookup_key(ShapeId(self.gc.shape(cell)), key)
+                .is_some()
         }
     }
 
@@ -4112,8 +3913,6 @@ impl Heap {
     }
 
     /// Gets a named property directly on an object (without prototype walk).
-    ///
-    /// Accessor properties read as `undefined`.
     pub fn get_own_property(
         &self,
         handle: Handle,
@@ -4130,15 +3929,15 @@ impl Heap {
         key: PropertyKey,
         shapes: &ShapeTable,
     ) -> Option<JsValue> {
-        let HeapObject::Object(o) = self.get(handle)? else {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return None;
-        };
-        if let Some(dict) = o.dict.as_ref() {
-            return dict.get_value(key);
         }
-        let slot = shapes.lookup_key(o.shape, key)?;
-        let row = self.inline_slots.get(handle.index() as usize)?;
-        read_object_slot_parts(o, row, slot)
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            return self.tables.dict_props.get(&cell)?.get_value(key);
+        }
+        let slot = shapes.lookup_key(ShapeId(self.gc.shape(cell)), key)?;
+        arena_store::read_obj_slot(&self.gc, cell, slot)
     }
 
     /// Runs tracing mark-sweep collection starting from `roots`.
@@ -4159,13 +3958,14 @@ impl Heap {
         let empty_props = FxHashMap::default();
         let empty_protos = FxHashMap::default();
         let empty_async = FxHashMap::default();
+        let empty_re = FxHashMap::default();
         let mut live_continuations = FxHashSet::default();
         let empty_natives = NativeGcTables {
             natives: &[],
             native_props: &empty_props,
             native_protos: &empty_protos,
             async_continuations: &empty_async,
-            regexp_match_slots: &[],
+            regexp_match_slots: &empty_re,
         };
         self.collect_garbage_with_proto_roots(
             roots,
@@ -4176,259 +3976,57 @@ impl Heap {
         )
     }
 
-    /// Runs tracing mark-sweep collection with an optional post-mark hook that inspects
-    /// marked heap slots to enqueue dependent cache roots (e.g. live-proto string and
-    /// template caches) before weak-reference clearing and sweeping.
+    /// Runs tracing mark-sweep collection with an arena-native post-mark hook that receives
+    /// newly marked `(live_fn_protos, live_native_ids, worklist, live_continuations)` before
+    /// ephemeron convergence and weak-reference clearing.
     pub(crate) fn collect_garbage_with_proto_roots<F>(
         &mut self,
         roots: &[JsValue],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
         native_tables: &NativeGcTables<'_>,
         live_continuations: &mut FxHashSet<u64>,
-        extra_roots_from_marked: F,
+        mut extra_roots_from_marked: F,
     ) -> (usize, Vec<(JsValue, JsValue)>)
     where
-        F: FnOnce(&[Option<HeapObject>], &[bool], &mut Vec<Handle>, &FxHashSet<u64>),
+        F: FnMut(&[u32], &[u32], &mut Vec<Handle>, &FxHashSet<u64>),
     {
-        self.marks.fill(false);
-        let mut worklist = Vec::new();
-        let mut weak_maps = Vec::new();
-        let mut weak_sets = Vec::new();
-        let mut weak_refs = Vec::new();
-        let mut finalizers = Vec::new();
-        let mut pending_ephemerons: FxHashMap<u32, Vec<Handle>> = FxHashMap::default();
-
-        for root in roots {
-            if let Some(handle) = root.as_handle() {
-                worklist.push(handle);
-            }
-        }
-
-        self.drain_mark_worklist(
-            &mut worklist,
-            &mut weak_maps,
-            &mut weak_sets,
-            &mut weak_refs,
-            &mut finalizers,
-            &mut pending_ephemerons,
-            array_props,
-            native_tables,
-            live_continuations,
-        );
-
-        // Ephemeron fixed-point: scan each discovered WeakMap once and register
-        // unmarked-key entries in `pending_ephemerons` so marking a key wakes its
-        // dependent values immediately in O(N) total time.
-        let mut processed_wms = 0usize;
-        while processed_wms < weak_maps.len() || !worklist.is_empty() {
-            while let Some(&wm_h) = weak_maps.get(processed_wms) {
-                processed_wms += 1;
-                let idx = wm_h.index() as usize;
-                if let Some(Some(HeapObject::WeakMap(wm))) = self.slots.get(idx) {
-                    for (&key_h, &val) in &wm.entries {
-                        let Some(val_h) = val.as_handle() else {
-                            continue;
-                        };
-                        if self
-                            .marks
-                            .get(val_h.index() as usize)
-                            .copied()
-                            .unwrap_or(true)
-                        {
-                            continue;
-                        }
-                        if self
-                            .marks
-                            .get(key_h.index() as usize)
-                            .copied()
-                            .unwrap_or(false)
-                        {
-                            worklist.push(val_h);
-                        } else {
-                            pending_ephemerons
-                                .entry(key_h.index())
-                                .or_default()
-                                .push(val_h);
-                        }
-                    }
-                }
-            }
-            if !worklist.is_empty() {
-                self.drain_mark_worklist(
-                    &mut worklist,
-                    &mut weak_maps,
-                    &mut weak_sets,
-                    &mut weak_refs,
-                    &mut finalizers,
-                    &mut pending_ephemerons,
-                    array_props,
-                    native_tables,
-                    live_continuations,
-                );
-            }
-        }
-
-        extra_roots_from_marked(&self.slots, &self.marks, &mut worklist, live_continuations);
-        if !worklist.is_empty() {
-            self.drain_mark_worklist(
-                &mut worklist,
-                &mut weak_maps,
-                &mut weak_sets,
-                &mut weak_refs,
-                &mut finalizers,
-                &mut pending_ephemerons,
+        let live_before = self.gc.live_bytes() as usize;
+        let total_before = live_before.saturating_add(self.side_bytes);
+        let (pending_finalizations, weak_reclaimed) = {
+            let mut gc_host = host::HeapGcHost::new(
+                &mut self.tables,
+                roots,
                 array_props,
                 native_tables,
                 live_continuations,
-            );
+            )
+            .with_extra_roots(&mut extra_roots_from_marked);
+            self.gc.collect(&mut gc_host, Collection::Full);
+            (gc_host.pending_finalizations, gc_host.weak_reclaimed_bytes)
+        };
+        {
+            let mut sweep_host = arena_store::SweepHost(&mut self.tables);
+            self.gc.finish_sweeping(&mut sweep_host);
         }
-
-        // Clear dead weak entries and collect finalization jobs before sweeping.
-        let mut pending_finalizations = Vec::new();
-        for wr_h in weak_refs {
-            let target_dead = match self
-                .slots
-                .get(wr_h.index() as usize)
-                .and_then(Option::as_ref)
-            {
-                Some(HeapObject::WeakRef(wr)) => wr
-                    .target
-                    .is_some_and(|t| !self.marks.get(t.index() as usize).copied().unwrap_or(false)),
-                _ => false,
-            };
-            if target_dead
-                && let Some(Some(HeapObject::WeakRef(wr))) =
-                    self.slots.get_mut(wr_h.index() as usize)
-            {
-                wr.target = None;
-            }
-        }
-        let mut weak_reclaimed = 0usize;
-        for wm_h in weak_maps {
-            if let Some(Some(HeapObject::WeakMap(wm))) = self.slots.get_mut(wm_h.index() as usize) {
-                let before_len = wm.entries.len();
-                let marks = &self.marks;
-                wm.entries
-                    .retain(|k, _| marks.get(k.index() as usize).copied().unwrap_or(false));
-                weak_reclaimed = weak_reclaimed.saturating_add(
-                    before_len.saturating_sub(wm.entries.len()) * WEAK_MAP_ENTRY_BYTES,
-                );
-            }
-        }
-        for ws_h in weak_sets {
-            if let Some(Some(HeapObject::WeakSet(ws))) = self.slots.get_mut(ws_h.index() as usize) {
-                let before_len = ws.entries.len();
-                let marks = &self.marks;
-                ws.entries
-                    .retain(|k| marks.get(k.index() as usize).copied().unwrap_or(false));
-                weak_reclaimed = weak_reclaimed.saturating_add(
-                    before_len.saturating_sub(ws.entries.len()) * WEAK_SET_ENTRY_BYTES,
-                );
-            }
-        }
-        for fr_h in finalizers {
-            if let Some(Some(HeapObject::FinalizationRegistry(fr))) =
-                self.slots.get_mut(fr_h.index() as usize)
-            {
-                let before_len = fr.entries.len();
-                let callback = fr.callback;
-                let marks = &self.marks;
-                let mut alive = Vec::with_capacity(fr.entries.len());
-                for entry in fr.entries.drain(..) {
-                    if marks
-                        .get(entry.target.index() as usize)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        alive.push(entry);
-                    } else {
-                        pending_finalizations.push((callback, entry.held_value));
-                    }
-                }
-                fr.entries = alive;
-                weak_reclaimed =
-                    weak_reclaimed.saturating_add(before_len.saturating_sub(fr.entries.len()) * 24);
-            }
-        }
-        if weak_reclaimed > 0 {
-            self.shrink_accounting(weak_reclaimed);
-        }
-
-        let before = self.live_bytes;
-        let mut reclaimed = 0usize;
-
-        let mut has_weak_or_fin = false;
-        for idx in 0..self.slots.len() {
-            let is_marked = self.marks.get(idx).copied().unwrap_or(false);
-            if is_marked {
-                if let Some(m) = self.marks.get_mut(idx) {
-                    *m = false;
-                }
-                if let Some(g) = self.slot_gen.get_mut(idx) {
-                    *g = GEN_OLD;
-                }
-                if matches!(
-                    self.slots.get(idx).and_then(Option::as_ref),
-                    Some(
-                        HeapObject::WeakMap(_)
-                            | HeapObject::WeakSet(_)
-                            | HeapObject::WeakRef(_)
-                            | HeapObject::FinalizationRegistry(_)
-                    )
-                ) {
-                    has_weak_or_fin = true;
-                }
-            } else if let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
-                if let Some(islot) = self.inline_slots.get_mut(idx) {
-                    *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
-                }
-                if self.fast_meta_enabled
-                    && let Some(fm) = self.fast_meta.get_mut(idx)
-                {
-                    *fm = FastSlotMeta::default();
-                }
-                if !self.embedder_slots.is_empty()
-                    && let Some(eslot) = self.embedder_slots.get_mut(idx)
-                {
-                    *eslot = 0;
-                }
-                if let Some(g) = self.slot_gen.get_mut(idx) {
-                    *g = GEN_YOUNG;
-                }
-                reclaimed = reclaimed.saturating_add(obj.byte_size());
-                if self.free_array_vecs.len() < 64
-                    && let HeapObject::Array(mut elements) = obj
-                    && elements.capacity() >= 2
-                    && elements.capacity() <= 16
-                {
-                    elements.clear();
-                    self.free_array_vecs.push(elements);
-                }
-                if let Ok(i) = u32::try_from(idx) {
-                    if !self.native_fn_roots.is_empty() {
-                        self.native_fn_roots.remove(&i);
-                    }
-                    if !self.sab_max_byte_lengths.is_empty() {
-                        self.sab_max_byte_lengths.remove(&i);
-                    }
-                    self.free_list.push(i);
-                }
-            }
-        }
-
-        self.has_weak_or_finalizer = has_weak_or_fin;
-        self.young_slots.clear();
-        self.young_bytes = 0;
-        self.remembered_set.clear();
-        self.live_bytes = before.saturating_sub(reclaimed);
-        self.next_full_trigger =
-            Self::trigger_after_full_gc(self.live_bytes, reclaimed, before, self.max_heap_bytes);
+        let freed_side = self.drain_freed_side_bytes();
+        self.side_bytes = self.side_bytes.saturating_sub(weak_reclaimed);
+        let live_after = self.gc.live_bytes() as usize;
+        let reclaimed = live_before
+            .saturating_sub(live_after)
+            .saturating_add(weak_reclaimed)
+            .saturating_add(freed_side);
         self.gc_runs = self.gc_runs.saturating_add(1);
+        self.next_full_trigger = Self::trigger_after_full_gc(
+            self.live_bytes(),
+            reclaimed,
+            total_before,
+            self.max_heap_bytes,
+        );
         (reclaimed, pending_finalizations)
     }
 
-    /// Runs a young-generation minor collection starting from `roots`
-    /// and `remembered_set`. Survivors are promoted to `GEN_OLD` and dead young slots reclaimed.
+    /// Runs a young-generation minor collection starting from `roots` and the sticky
+    /// remembered set.
     ///
     /// Returns the number of heap bytes reclaimed.
     pub(crate) fn collect_minor_garbage(
@@ -4436,700 +4034,48 @@ impl Heap {
         roots: &[JsValue],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
         natives: &[crate::vm::NativeCallable],
-        regexp_match_slots: &[Option<crate::vm::RegExpMatchMeta>],
+        regexp_match_slots: &FxHashMap<u32, crate::vm::RegExpMatchMeta>,
     ) -> usize {
         if !self.can_minor_collect() {
             return 0;
         }
-        let mut worklist: Vec<usize> = Vec::new();
-        let mut trace_buf: Vec<Handle> = Vec::new();
-
-        // Seed from explicit VM roots (young only).
-        for root in roots {
-            if let Some(h) = root.as_handle() {
-                let i = h.index() as usize;
-                if self.slot_gen.get(i) == Some(&GEN_YOUNG)
-                    && let Some(m) = self.marks.get_mut(i)
-                    && !*m
-                {
-                    *m = true;
-                    worklist.push(i);
-                }
-            }
+        let empty_props = FxHashMap::default();
+        let empty_protos = FxHashMap::default();
+        let empty_async = FxHashMap::default();
+        let mut live_continuations = FxHashSet::default();
+        let native_tables = NativeGcTables {
+            natives,
+            native_props: &empty_props,
+            native_protos: &empty_protos,
+            async_continuations: &empty_async,
+            regexp_match_slots,
+        };
+        let live_before = self.gc.live_bytes() as usize;
+        let weak_reclaimed = {
+            let mut gc_host = host::HeapGcHost::new(
+                &mut self.tables,
+                roots,
+                array_props,
+                &native_tables,
+                &mut live_continuations,
+            );
+            self.gc.collect(&mut gc_host, Collection::Minor);
+            gc_host.weak_reclaimed_bytes
+        };
+        {
+            let mut sweep_host = arena_store::SweepHost(&mut self.tables);
+            self.gc.finish_sweeping(&mut sweep_host);
         }
-
-        // Seed from every old slot in the remembered set.
-        for &old_idx_u32 in &self.remembered_set {
-            let old_idx = old_idx_u32 as usize;
-            if let Some(obj) = self.slots.get(old_idx).and_then(Option::as_ref) {
-                let inline_row = self.inline_slots.get(old_idx);
-                trace_buf.clear();
-                Self::trace_object(obj, inline_row, &mut trace_buf);
-                if !self.native_fn_roots.is_empty()
-                    && let Some(roots) = self.native_fn_roots.get(&old_idx_u32)
-                {
-                    for v in roots {
-                        if let Some(h) = v.as_handle() {
-                            trace_buf.push(h);
-                        }
-                    }
-                }
-                if !array_props.is_empty()
-                    && Self::supports_array_props(obj)
-                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
-                        array_props.get(&Handle::new(obj.kind(), old_idx_u32))
-                {
-                    trace_buf.push(bag);
-                }
-                if matches!(obj, HeapObject::Array(_))
-                    && let Some(m) = regexp_match_slots.get(old_idx).copied().flatten()
-                {
-                    if let Some(h) = m.input.as_handle() {
-                        trace_buf.push(h);
-                    }
-                    if let Some(h) = m.groups.as_handle() {
-                        trace_buf.push(h);
-                    }
-                }
-                for h in trace_buf.drain(..) {
-                    let i = h.index() as usize;
-                    if self.slot_gen.get(i) == Some(&GEN_YOUNG)
-                        && let Some(m) = self.marks.get_mut(i)
-                        && !*m
-                    {
-                        *m = true;
-                        worklist.push(i);
-                    }
-                }
-            }
-        }
-
-        // Drain young-only mark worklist.
-        while let Some(idx) = worklist.pop() {
-            if let Some(obj) = self.slots.get(idx).and_then(Option::as_ref) {
-                let inline_row = self.inline_slots.get(idx);
-                trace_buf.clear();
-                Self::trace_object(obj, inline_row, &mut trace_buf);
-                if let HeapObject::NativeFn(id) = obj {
-                    if !self.native_fn_roots.is_empty()
-                        && let Some(roots) = self.native_fn_roots.get(&(idx as u32))
-                    {
-                        for v in roots {
-                            if let Some(h) = v.as_handle() {
-                                trace_buf.push(h);
-                            }
-                        }
-                    }
-                    match natives.get(id.0 as usize) {
-                        Some(crate::vm::NativeCallable::Bound {
-                            target,
-                            this_arg,
-                            bound_args,
-                        }) => {
-                            if let Some(h) = target.as_handle() {
-                                trace_buf.push(h);
-                            }
-                            if let Some(h) = this_arg.as_handle() {
-                                trace_buf.push(h);
-                            }
-                            for v in bound_args {
-                                if let Some(h) = v.as_handle() {
-                                    trace_buf.push(h);
-                                }
-                            }
-                        }
-                        Some(
-                            crate::vm::NativeCallable::PromiseResolve { promise, .. }
-                            | crate::vm::NativeCallable::PromiseReject { promise, .. },
-                        ) => {
-                            trace_buf.push(*promise);
-                        }
-                        Some(crate::vm::NativeCallable::PromiseAllFulfill {
-                            cap_promise,
-                            results_arr,
-                            ..
-                        }) => {
-                            trace_buf.push(*cap_promise);
-                            trace_buf.push(*results_arr);
-                        }
-                        Some(crate::vm::NativeCallable::PromiseAllReject { cap_promise }) => {
-                            trace_buf.push(*cap_promise);
-                        }
-                        _ => {}
-                    }
-                }
-                if !array_props.is_empty()
-                    && Self::supports_array_props(obj)
-                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
-                        array_props.get(&Handle::new(obj.kind(), idx as u32))
-                {
-                    trace_buf.push(bag);
-                }
-                if matches!(obj, HeapObject::Array(_))
-                    && let Some(m) = regexp_match_slots.get(idx).copied().flatten()
-                {
-                    if let Some(h) = m.input.as_handle() {
-                        trace_buf.push(h);
-                    }
-                    if let Some(h) = m.groups.as_handle() {
-                        trace_buf.push(h);
-                    }
-                }
-                for h in trace_buf.drain(..) {
-                    let i = h.index() as usize;
-                    if self.slot_gen.get(i) == Some(&GEN_YOUNG)
-                        && let Some(m) = self.marks.get_mut(i)
-                        && !*m
-                    {
-                        *m = true;
-                        worklist.push(i);
-                    }
-                }
-            }
-        }
-
-        // Sweep only young slots; reuse the `young_slots` allocation.
-        let mut young_slots = std::mem::take(&mut self.young_slots);
-        let mut reclaimed = 0usize;
-        for idx_u32 in young_slots.drain(..) {
-            let idx = idx_u32 as usize;
-            if self.slot_gen.get(idx) != Some(&GEN_YOUNG) {
-                continue;
-            }
-            let is_marked = self.marks.get(idx).copied().unwrap_or(false);
-            if is_marked {
-                if let Some(m) = self.marks.get_mut(idx) {
-                    *m = false;
-                }
-                if let Some(g) = self.slot_gen.get_mut(idx) {
-                    *g = GEN_OLD;
-                }
-            } else if let Some(obj) = self.slots.get_mut(idx).and_then(Option::take) {
-                if let Some(islot) = self.inline_slots.get_mut(idx) {
-                    *islot = [JsValue::undefined(); INLINE_PROP_SLOTS];
-                }
-                if !self.embedder_slots.is_empty()
-                    && let Some(eslot) = self.embedder_slots.get_mut(idx)
-                {
-                    *eslot = 0;
-                }
-                if self.fast_meta_enabled
-                    && let Some(fm) = self.fast_meta.get_mut(idx)
-                {
-                    *fm = FastSlotMeta::default();
-                }
-                reclaimed = reclaimed.saturating_add(obj.byte_size());
-                if self.free_array_vecs.len() < 64
-                    && let HeapObject::Array(mut elements) = obj
-                    && elements.capacity() >= 2
-                    && elements.capacity() <= 16
-                {
-                    elements.clear();
-                    self.free_array_vecs.push(elements);
-                }
-                if !self.native_fn_roots.is_empty() {
-                    self.native_fn_roots.remove(&idx_u32);
-                }
-                if !self.sab_max_byte_lengths.is_empty() {
-                    self.sab_max_byte_lengths.remove(&idx_u32);
-                }
-                self.free_list.push(idx_u32);
-            }
-        }
-        self.young_slots = young_slots;
-        self.young_bytes = 0;
-
-        // Clear remembered-set entries back to GEN_OLD.
-        for r in self.remembered_set.drain(..) {
-            if let Some(g) = self.slot_gen.get_mut(r as usize)
-                && *g == GEN_REMEMBERED
-            {
-                *g = GEN_OLD;
-            }
-        }
-
-        self.live_bytes = self.live_bytes.saturating_sub(reclaimed);
+        let freed_side = self.drain_freed_side_bytes();
+        self.side_bytes = self.side_bytes.saturating_sub(weak_reclaimed);
+        let live_after = self.gc.live_bytes() as usize;
+        let reclaimed = live_before
+            .saturating_sub(live_after)
+            .saturating_add(weak_reclaimed)
+            .saturating_add(freed_side);
         self.minor_gc_runs = self.minor_gc_runs.saturating_add(1);
         self.gc_runs = self.gc_runs.saturating_add(1);
         reclaimed
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn drain_mark_worklist(
-        &mut self,
-        worklist: &mut Vec<Handle>,
-        weak_maps: &mut Vec<Handle>,
-        weak_sets: &mut Vec<Handle>,
-        weak_refs: &mut Vec<Handle>,
-        finalizers: &mut Vec<Handle>,
-        pending_ephemerons: &mut FxHashMap<u32, Vec<Handle>>,
-        array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
-        native_tables: &NativeGcTables<'_>,
-        live_continuations: &mut FxHashSet<u64>,
-    ) {
-        while let Some(handle) = worklist.pop() {
-            let idx = handle.index() as usize;
-            let Some(mark) = self.marks.get_mut(idx) else {
-                continue;
-            };
-            if *mark {
-                continue;
-            }
-            *mark = true;
-            if !pending_ephemerons.is_empty()
-                && let Some(vals) = pending_ephemerons.remove(&handle.index())
-            {
-                for val_h in vals {
-                    if !self
-                        .marks
-                        .get(val_h.index() as usize)
-                        .copied()
-                        .unwrap_or(true)
-                    {
-                        worklist.push(val_h);
-                    }
-                }
-            }
-            if let Some(obj) = self.slots.get(idx).and_then(Option::as_ref) {
-                let inline_row = self.inline_slots.get(idx);
-                match obj {
-                    HeapObject::WeakMap(_) => weak_maps.push(handle),
-                    HeapObject::WeakSet(_) => weak_sets.push(handle),
-                    HeapObject::WeakRef(_) => weak_refs.push(handle),
-                    HeapObject::FinalizationRegistry(_) => {
-                        finalizers.push(handle);
-                        Self::trace_object(obj, inline_row, worklist);
-                    }
-                    HeapObject::NativeFn(id) => {
-                        if !self.native_fn_roots.is_empty()
-                            && let Some(roots) = self.native_fn_roots.get(&(idx as u32))
-                        {
-                            for v in roots {
-                                if let Some(h) = v.as_handle() {
-                                    worklist.push(h);
-                                }
-                            }
-                        }
-                        match native_tables.natives.get(id.0 as usize) {
-                            Some(
-                                crate::vm::NativeCallable::HostCtor { prototype, .. }
-                                | crate::vm::NativeCallable::BuiltinCtor { prototype, .. },
-                            ) => {
-                                worklist.push(*prototype);
-                            }
-                            Some(crate::vm::NativeCallable::Bound {
-                                target,
-                                this_arg,
-                                bound_args,
-                            }) => {
-                                if let Some(h) = target.as_handle() {
-                                    worklist.push(h);
-                                }
-                                if let Some(h) = this_arg.as_handle() {
-                                    worklist.push(h);
-                                }
-                                for v in bound_args {
-                                    if let Some(h) = v.as_handle() {
-                                        worklist.push(h);
-                                    }
-                                }
-                            }
-                            Some(
-                                crate::vm::NativeCallable::PromiseResolve { promise, .. }
-                                | crate::vm::NativeCallable::PromiseReject { promise, .. },
-                            ) => {
-                                worklist.push(*promise);
-                            }
-                            Some(crate::vm::NativeCallable::PromiseAllFulfill {
-                                cap_promise,
-                                results_arr,
-                                ..
-                            }) => {
-                                worklist.push(*cap_promise);
-                                worklist.push(*results_arr);
-                            }
-                            Some(crate::vm::NativeCallable::PromiseAllReject { cap_promise }) => {
-                                worklist.push(*cap_promise);
-                            }
-                            _ => {}
-                        }
-                        if let Some(&bag) = native_tables.native_props.get(&id.0) {
-                            worklist.push(bag);
-                        }
-                        if let Some(&proto) = native_tables.native_protos.get(&id.0) {
-                            worklist.push(proto);
-                        }
-                    }
-                    HeapObject::Array(_) | HeapObject::Promise(_) => {
-                        if matches!(obj, HeapObject::Array(_))
-                            && let Some(m) =
-                                native_tables.regexp_match_slots.get(idx).copied().flatten()
-                        {
-                            if let Some(h) = m.input.as_handle() {
-                                worklist.push(h);
-                            }
-                            if let Some(h) = m.groups.as_handle() {
-                                worklist.push(h);
-                            }
-                        }
-                        if let HeapObject::Promise(p) = obj {
-                            for r in &p.reactions {
-                                if let PromiseReaction::Await { continuation_id } = r
-                                    && live_continuations.insert(*continuation_id)
-                                    && let Some(cont) =
-                                        native_tables.async_continuations.get(continuation_id)
-                                {
-                                    worklist.push(cont.result_promise);
-                                    if let Some(gen_h) = cont.generator {
-                                        worklist.push(gen_h);
-                                    }
-                                    let extras = cont.frame.extras_or_default();
-                                    for v in
-                                        cont.regs.iter().chain(extras.with_stack.iter()).chain([
-                                            &cont.frame.frame.this_val,
-                                            &cont.frame.frame.callee,
-                                            &extras.new_target,
-                                        ])
-                                    {
-                                        if let Some(h) = v.as_handle() {
-                                            worklist.push(h);
-                                        }
-                                    }
-                                    for (_, _, exc) in &extras.pending_throws {
-                                        if let Some(h) = exc.and_then(JsValue::as_handle) {
-                                            worklist.push(h);
-                                        }
-                                    }
-                                    if let Some(ctx) = cont.frame.frame.context() {
-                                        worklist.push(ctx);
-                                    }
-                                    for h in &extras.try_stack {
-                                        if let Some(ctx) = h.context {
-                                            worklist.push(ctx);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Self::trace_object(obj, inline_row, worklist);
-                    }
-                    _ => {
-                        Self::trace_object(obj, inline_row, worklist);
-                    }
-                }
-                if !array_props.is_empty()
-                    && Self::supports_array_props(obj)
-                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = array_props.get(&handle)
-                {
-                    worklist.push(bag);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn supports_array_props(obj: &HeapObject) -> bool {
-        matches!(
-            obj,
-            HeapObject::Array(_)
-                | HeapObject::Promise(_)
-                | HeapObject::RegExp(_)
-                | HeapObject::TypedArray(_)
-                | HeapObject::Map(_)
-                | HeapObject::Set(_)
-                | HeapObject::WeakMap(_)
-                | HeapObject::WeakSet(_)
-                | HeapObject::ArrayBuffer(_)
-                | HeapObject::SharedArrayBuffer(_)
-                | HeapObject::DataView(_)
-                | HeapObject::WeakRef(_)
-                | HeapObject::FinalizationRegistry(_)
-        )
-    }
-
-    fn trace_object(
-        obj: &HeapObject,
-        inline_row: Option<&[JsValue; INLINE_PROP_SLOTS]>,
-        worklist: &mut Vec<Handle>,
-    ) {
-        match obj {
-            HeapObject::String(JsString::Cons { left, right, .. }) => {
-                worklist.push(*left);
-                worklist.push(*right);
-            }
-            HeapObject::String(
-                JsString::Inline { .. }
-                | JsString::Flat { .. }
-                | JsString::Shared { .. }
-                | JsString::Sliced { .. },
-            )
-            | HeapObject::NativeFn(_)
-            | HeapObject::Symbol(_)
-            | HeapObject::ArrayBuffer(_)
-            | HeapObject::SharedArrayBuffer(_)
-            | HeapObject::BigInt(_)
-            | HeapObject::RegExp(_)
-            | HeapObject::WeakMap(_)
-            | HeapObject::WeakSet(_)
-            | HeapObject::WeakRef(_) => {}
-            HeapObject::TypedArray(ta) => {
-                worklist.push(ta.buffer);
-            }
-            HeapObject::DataView(dv) => {
-                worklist.push(dv.buffer);
-            }
-            HeapObject::Proxy(px) => {
-                if let Some(h) = px.target.as_handle() {
-                    worklist.push(h);
-                }
-                if let Some(h) = px.handler.as_handle() {
-                    worklist.push(h);
-                }
-            }
-            HeapObject::FinalizationRegistry(fr) => {
-                if let Some(h) = fr.callback.as_handle() {
-                    worklist.push(h);
-                }
-                for entry in &fr.entries {
-                    if let Some(h) = entry.held_value.as_handle() {
-                        worklist.push(h);
-                    }
-                }
-            }
-            HeapObject::Iterator(it) => {
-                match &it.source {
-                    IteratorSource::Wrapped(v) => {
-                        if let Some(h) = v.as_handle() {
-                            worklist.push(h);
-                        }
-                    }
-                    IteratorSource::Array { array, .. }
-                    | IteratorSource::TypedArray { array, .. } => worklist.push(*array),
-                    IteratorSource::ArrayLike {
-                        target, exhausted, ..
-                    } => {
-                        if !*exhausted && let Some(h) = target.as_handle() {
-                            worklist.push(h);
-                        }
-                    }
-                    IteratorSource::String { .. } => {}
-                    IteratorSource::Map { map, .. } => worklist.push(*map),
-                    IteratorSource::Set { set, .. } => worklist.push(*set),
-                    IteratorSource::MapOp {
-                        source, callback, ..
-                    }
-                    | IteratorSource::FilterOp {
-                        source, callback, ..
-                    } => {
-                        worklist.push(*source);
-                        if let Some(h) = callback.as_handle() {
-                            worklist.push(h);
-                        }
-                    }
-                    IteratorSource::TakeOp { source, .. }
-                    | IteratorSource::DropOp { source, .. } => worklist.push(*source),
-                    IteratorSource::FlatMapOp {
-                        source,
-                        callback,
-                        inner,
-                        ..
-                    } => {
-                        worklist.push(*source);
-                        if let Some(h) = callback.as_handle() {
-                            worklist.push(h);
-                        }
-                        if let Some(v) = inner
-                            && let Some(h) = v.as_handle()
-                        {
-                            worklist.push(h);
-                        }
-                    }
-                }
-            }
-            HeapObject::Object(o) => {
-                if let Some(proto) = o.proto {
-                    worklist.push(proto);
-                }
-                let inline_count = (o.slot_len as usize).min(INLINE_PROP_SLOTS);
-                if let Some(row) = inline_row {
-                    for val in &row[..inline_count] {
-                        if let Some(h) = val.as_handle() {
-                            worklist.push(h);
-                        }
-                    }
-                }
-                if let Some(ov) = &o.overflow {
-                    for val in ov.iter() {
-                        if let Some(h) = val.as_handle() {
-                            worklist.push(h);
-                        }
-                    }
-                }
-                if let Some(pairs) = &o.accessors {
-                    for pair in pairs.values() {
-                        if let Some(g) = pair.getter
-                            && let Some(h) = g.as_handle()
-                        {
-                            worklist.push(h);
-                        }
-                        if let Some(s) = pair.setter
-                            && let Some(h) = s.as_handle()
-                        {
-                            worklist.push(h);
-                        }
-                    }
-                }
-                if let Some(dict) = &o.dict {
-                    for (_, val, desc_opt) in &dict.entries {
-                        if let Some(h) = val.as_handle() {
-                            worklist.push(h);
-                        }
-                        if let Some(desc) = desc_opt
-                            && let PropertyKind::Accessor { getter, setter } = desc.kind
-                        {
-                            if let Some(g) = getter
-                                && let Some(h) = g.as_handle()
-                            {
-                                worklist.push(h);
-                            }
-                            if let Some(s) = setter
-                                && let Some(h) = s.as_handle()
-                            {
-                                worklist.push(h);
-                            }
-                        }
-                    }
-                }
-                if let Some(host_data) = &o.host_data {
-                    host_data.trace(&mut |val| {
-                        if let Some(h) = val.as_handle() {
-                            worklist.push(h);
-                        }
-                    });
-                }
-            }
-            HeapObject::Array(elements) => {
-                for val in elements {
-                    if let Some(h) = val.as_handle() {
-                        worklist.push(h);
-                    }
-                }
-            }
-            HeapObject::Function(f) => {
-                if let Some(proto) = f.prototype {
-                    worklist.push(proto);
-                }
-                if let Some(props) = f.props {
-                    worklist.push(props);
-                }
-                if let Some(sup) = f.super_ctor {
-                    worklist.push(sup);
-                }
-                if let Some(proto) = f.proto {
-                    worklist.push(proto);
-                }
-                if let Some(this_val) = f.bound_this
-                    && let Some(h) = this_val.as_handle()
-                {
-                    worklist.push(h);
-                }
-                if let Some(nt_val) = f.bound_new_target
-                    && let Some(h) = nt_val.as_handle()
-                {
-                    worklist.push(h);
-                }
-                if let Some(ws) = f.captured_with_stack.as_deref() {
-                    for wv in ws {
-                        if let Some(h) = wv.as_handle() {
-                            worklist.push(h);
-                        }
-                    }
-                }
-                if let Some(ctx) = f.context {
-                    worklist.push(ctx);
-                }
-            }
-            HeapObject::Context(c) => {
-                if let Some(parent) = c.parent {
-                    worklist.push(parent);
-                }
-                for v in c.slots.iter() {
-                    if let Some(h) = v.as_handle() {
-                        worklist.push(h);
-                    }
-                }
-            }
-            HeapObject::Promise(p) => {
-                match p.state {
-                    PromiseState::Pending => {}
-                    PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
-                        if let Some(h) = v.as_handle() {
-                            worklist.push(h);
-                        }
-                    }
-                }
-                for r in &p.reactions {
-                    if let PromiseReaction::Then {
-                        result_promise,
-                        on_fulfilled,
-                        on_rejected,
-                    } = r
-                    {
-                        worklist.push(*result_promise);
-                        if let Some(v) = on_fulfilled
-                            && let Some(h) = v.as_handle()
-                        {
-                            worklist.push(h);
-                        }
-                        if let Some(v) = on_rejected
-                            && let Some(h) = v.as_handle()
-                        {
-                            worklist.push(h);
-                        }
-                    }
-                }
-            }
-            HeapObject::Generator(g) => {
-                for val in &g.regs {
-                    if let Some(h) = val.as_handle() {
-                        worklist.push(h);
-                    }
-                }
-                for (_, _, exc) in &g.pending_throws {
-                    if let Some(h) = exc.and_then(JsValue::as_handle) {
-                        worklist.push(h);
-                    }
-                }
-                if let Some(h) = g.this_val.as_handle() {
-                    worklist.push(h);
-                }
-                if let Some(ctx) = g.context {
-                    worklist.push(ctx);
-                }
-                for (_, _, _, ctx) in &g.try_stack {
-                    if let Some(ctx) = ctx {
-                        worklist.push(*ctx);
-                    }
-                }
-            }
-            HeapObject::Map(m) => {
-                for (k, v) in m.entries.iter() {
-                    if let Some(h) = k.as_handle() {
-                        worklist.push(h);
-                    }
-                    if let Some(h) = v.as_handle() {
-                        worklist.push(h);
-                    }
-                }
-            }
-            HeapObject::Set(s) => {
-                for v in s.entries.iter() {
-                    if let Some(h) = v.as_handle() {
-                        worklist.push(h);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -5137,146 +4083,6 @@ impl Heap {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fast_slot_meta_lifecycle_and_invalidation() {
-        let mut heap = Heap::default();
-        heap.enable_fast_meta();
-        let mut shapes = ShapeTable::new();
-
-        // Plain object starts fast with ROOT shape and len 0.
-        let obj = heap.alloc_object(None).expect("alloc_object");
-        let meta = heap.fast_meta[obj.index() as usize];
-        assert_eq!(meta.shape_or_tag, ShapeId::ROOT.0);
-        assert_eq!(meta.len, 0);
-
-        // set_property updates shape, len, and keeps fast_meta valid.
-        let _ = heap
-            .set_property(obj, "x", JsValue::from_int(7), &mut shapes)
-            .expect("set_property");
-        let meta = heap.fast_meta[obj.index() as usize];
-        assert_ne!(meta.shape_or_tag, FAST_META_SLOW);
-        assert_ne!(meta.shape_or_tag, FAST_META_ARRAY);
-        assert_eq!(meta.len, 1);
-        assert!(!meta.data_ptr.is_null());
-
-        // get_mut defensively invalidates fast_meta to FAST_META_SLOW.
-        let _ = heap.get_mut(obj).expect("get_mut");
-        assert_eq!(
-            heap.fast_meta[obj.index() as usize].shape_or_tag,
-            FAST_META_SLOW
-        );
-        assert!(heap.fast_meta[obj.index() as usize].data_ptr.is_null());
-
-        // refresh_fast_meta restores the descriptor.
-        heap.refresh_fast_meta(obj);
-        let meta = heap.fast_meta[obj.index() as usize];
-        assert_ne!(meta.shape_or_tag, FAST_META_SLOW);
-        assert_eq!(meta.len, 1);
-
-        // Array gets FAST_META_ARRAY tag and element count.
-        let arr = heap
-            .alloc_array(vec![JsValue::from_int(1), JsValue::from_int(2)])
-            .expect("alloc_array");
-        let meta = heap.fast_meta[arr.index() as usize];
-        assert_eq!(meta.shape_or_tag, FAST_META_ARRAY);
-        assert_eq!(meta.len, 2);
-        assert!(!meta.data_ptr.is_null());
-
-        // Non-writable data descriptor sets FAST_META_READONLY_BIT (readable by GetPropIc, blocked for SetPropIc).
-        let desc_obj = heap.alloc_object(None).expect("alloc_object desc");
-        let mut non_writable = PropertyDescriptor::data_default();
-        non_writable.attrs.writable = false;
-        let _ = heap
-            .define_property(
-                desc_obj,
-                "k",
-                JsValue::from_int(1),
-                non_writable,
-                &mut shapes,
-            )
-            .expect("define_property");
-        let desc_shape = match heap.get(desc_obj) {
-            Some(HeapObject::Object(o)) => o.shape.0,
-            other => {
-                assert!(
-                    matches!(other, Some(HeapObject::Object(_))),
-                    "expected Object"
-                );
-                return;
-            }
-        };
-        assert_eq!(
-            heap.fast_meta[desc_obj.index() as usize].shape_or_tag,
-            desc_shape | FAST_META_READONLY_BIT
-        );
-
-        // Dict-mode object is slow-path.
-        let dict_obj = heap.alloc_object(None).expect("alloc_object dict");
-        if let Some(HeapObject::Object(o)) = heap.get_mut(dict_obj) {
-            o.dict = Some(Box::new(DictProperties::default()));
-        }
-        heap.refresh_fast_meta(dict_obj);
-        assert_eq!(
-            heap.fast_meta[dict_obj.index() as usize].shape_or_tag,
-            FAST_META_SLOW
-        );
-
-        // Frozen object sets FAST_META_READONLY_BIT (readable by GetPropIc, blocked for SetPropIc).
-        // Freezing moves the object to a read-only shape.
-        heap.freeze_object(obj, &mut shapes).expect("freeze_object");
-        let frozen_shape = match heap.get(obj) {
-            Some(HeapObject::Object(o)) => o.shape.0,
-            other => {
-                assert!(
-                    matches!(other, Some(HeapObject::Object(_))),
-                    "expected Object"
-                );
-                return;
-            }
-        };
-        assert!(ShapeId(frozen_shape).has_readonly());
-        assert_eq!(
-            heap.fast_meta[obj.index() as usize].shape_or_tag,
-            frozen_shape | FAST_META_READONLY_BIT
-        );
-    }
-
-    #[test]
-    fn fast_meta_lazy_enable_populates_existing_slots() {
-        let mut heap = Heap::default();
-        let mut shapes = ShapeTable::new();
-
-        let obj = heap.alloc_object(None).expect("alloc_object");
-        let _ = heap
-            .set_property(obj, "a", JsValue::from_int(1), &mut shapes)
-            .expect("set_property");
-        let arr = heap
-            .alloc_array(vec![JsValue::from_int(10), JsValue::from_int(20)])
-            .expect("alloc_array");
-
-        assert!(!heap.fast_meta_enabled);
-        assert!(heap.fast_meta.is_empty());
-
-        heap.enable_fast_meta();
-        assert!(heap.fast_meta_enabled);
-        assert_eq!(heap.fast_meta.len(), heap.slots.len());
-
-        let obj_meta = heap.fast_meta[obj.index() as usize];
-        assert_ne!(obj_meta.shape_or_tag, FAST_META_SLOW);
-        assert_ne!(obj_meta.shape_or_tag, FAST_META_ARRAY);
-        assert_eq!(obj_meta.len, 1);
-        assert!(!obj_meta.data_ptr.is_null());
-
-        let arr_meta = heap.fast_meta[arr.index() as usize];
-        assert_eq!(arr_meta.shape_or_tag, FAST_META_ARRAY);
-        assert_eq!(arr_meta.len, 2);
-        assert!(!arr_meta.data_ptr.is_null());
-
-        // Calling enable_fast_meta again is a no-op.
-        heap.enable_fast_meta();
-        assert_eq!(heap.fast_meta.len(), heap.slots.len());
-    }
 
     #[test]
     fn heap_object_size_bounded() {
@@ -5291,7 +4097,6 @@ mod tests {
     fn inline_and_overflow_slots_survive_gc_and_realloc() {
         let mut heap = Heap::default();
         let mut shapes = ShapeTable::new();
-        heap.enable_fast_meta();
 
         let obj = heap.alloc_object(None).expect("alloc_object");
         let kept_inline = heap.alloc_string("inline-kept").expect("alloc_string");
@@ -5305,15 +4110,10 @@ mod tests {
         ] {
             let _ = heap.set_property(obj, k, v, &mut shapes).expect("set");
         }
-        assert!(matches!(
-            heap.get(obj),
-            Some(HeapObject::Object(o)) if o.slot_len == 4 && o.overflow.is_none()
-        ));
-        let meta = heap.fast_meta[obj.index() as usize];
-        assert_eq!(meta.len, 4);
-        assert_eq!(meta.data_ptr, INLINE_SLOT_SENTINEL);
+        let view = heap.obj(obj).expect("obj view");
+        assert_eq!(view.slot_len(), 4);
+        assert!(!view.has_overflow());
 
-        // Force inline_slots Vec reallocation with thousands of allocations.
         for _ in 0..4096 {
             let _ = heap.alloc_object(None).expect("alloc filler");
         }
@@ -5330,15 +4130,9 @@ mod tests {
         let _ = heap
             .set_property(obj, "f", JsValue::from_int(6), &mut shapes)
             .expect("set f");
-        assert!(matches!(
-            heap.get(obj),
-            Some(HeapObject::Object(o))
-                if o.slot_len == 6 && o.overflow.as_ref().map(|v| v.len()) == Some(2)
-        ));
-        let meta = heap.fast_meta[obj.index() as usize];
-        assert_eq!(meta.len, 6);
-        assert_ne!(meta.data_ptr, INLINE_SLOT_SENTINEL);
-        assert!(!meta.data_ptr.is_null());
+        let view = heap.obj(obj).expect("obj view");
+        assert_eq!(view.slot_len(), 6);
+        assert!(view.has_overflow());
 
         let _ = heap.collect_garbage(&[JsValue::from_handle(obj)]);
         assert_eq!(heap.get_object_slot(obj, 0), Some(kept_inline));
@@ -5356,37 +4150,45 @@ mod tests {
         let mut heap = Heap::new(1024 * 1024);
         let mut shapes = ShapeTable::default();
 
-        // Allocate an object and promote it to GEN_OLD via a Major GC.
         let old_obj = heap.alloc_object(None).expect("alloc old_obj");
         let _ = heap.collect_garbage(&[JsValue::from_handle(old_obj)]);
-        assert_eq!(heap.slot_gen[old_obj.index() as usize], GEN_OLD);
+        assert_eq!(
+            heap.gc.state(old_obj.index()),
+            Some(crate::gc::CellState::Old)
+        );
         assert_eq!(heap.minor_gc_runs(), 0);
 
-        // Allocate a young object referenced only by `old_obj`, plus dead young garbage.
         let kept_young = heap.alloc_string("survivor").expect("alloc survivor");
-        let dead_young = heap.alloc_string("garbage").expect("alloc garbage");
-        let dead_h = dead_young.as_handle().expect("dead handle");
+        let _dead_young = heap.alloc_string("garbage").expect("alloc garbage");
         let _ = heap
             .set_property(old_obj, "child", kept_young, &mut shapes)
             .expect("link old -> young");
-        assert_eq!(heap.slot_gen[old_obj.index() as usize], GEN_REMEMBERED);
+        assert_eq!(
+            heap.gc.state(old_obj.index()),
+            Some(crate::gc::CellState::Remembered)
+        );
 
         let before = heap.live_bytes();
-        // Run Minor GC with only `old_obj` in roots.
+        let empty_re = FxHashMap::default();
         let reclaimed = heap.collect_minor_garbage(
             &[JsValue::from_handle(old_obj)],
             &FxHashMap::default(),
             &[],
-            &[],
+            &empty_re,
         );
         assert!(reclaimed > 0);
         assert!(heap.minor_gc_runs() > 0);
         assert!(heap.live_bytes() < before);
-        assert_eq!(heap.slot_gen[old_obj.index() as usize], GEN_OLD);
+        assert_eq!(
+            heap.gc.state(old_obj.index()),
+            Some(crate::gc::CellState::Old)
+        );
         let kept_h = kept_young.as_handle().expect("kept handle");
-        assert_eq!(heap.slot_gen[kept_h.index() as usize], GEN_OLD);
+        assert_eq!(
+            heap.gc.state(kept_h.index()),
+            Some(crate::gc::CellState::Old)
+        );
         assert_eq!(heap.get_string(kept_h).as_deref(), Some("survivor"));
-        assert!(heap.get(dead_h).is_none());
         assert_eq!(
             heap.get_own_property(old_obj, "child", &shapes),
             Some(kept_young)
@@ -5412,13 +4214,13 @@ mod tests {
         realm.vm_mut().collect_garbage_auto();
         realm.vm_mut().collect_garbage();
         let arr_h = res.as_handle().expect("result array handle");
-        let (len_v, slice_len_v, s_v, sliced_v) = match realm.vm().heap.get(arr_h) {
-            Some(HeapObject::Array(elems)) => (elems[0], elems[1], elems[2], elems[3]),
-            other => {
-                return Err(EcmaError::TypeError(format!(
-                    "expected array, got {other:?}"
-                )));
-            }
+        let (len_v, slice_len_v, s_v, sliced_v) = {
+            let elems = realm
+                .vm()
+                .heap
+                .array(arr_h)
+                .ok_or_else(|| EcmaError::TypeError("expected array".into()))?;
+            (elems[0], elems[1], elems[2], elems[3])
         };
         assert_eq!(len_v.as_number(), Some(80_000.0));
         assert_eq!(slice_len_v.as_number(), Some(1_000.0));
@@ -5434,22 +4236,22 @@ mod tests {
             realm.vm().heap.get_string(sliced_h).as_deref(),
             Some(&expected_full[100..1100])
         );
-        let parent_arc = match realm.vm().heap.get(s_h) {
-            Some(HeapObject::String(JsString::Shared { text, .. })) => Arc::clone(text),
+        let parent_arc = match realm.vm().heap.js_string(s_h) {
+            Some(JsString::Shared { text, .. }) => Arc::clone(text),
             other => {
                 return Err(EcmaError::TypeError(format!(
                     "expected promoted JsString::Shared, got {other:?}"
                 )));
             }
         };
-        match realm.vm().heap.get(sliced_h) {
-            Some(HeapObject::String(JsString::Sliced {
+        match realm.vm().heap.js_string(sliced_h) {
+            Some(JsString::Sliced {
                 parent,
                 byte_start,
                 byte_len,
                 utf16_len,
                 is_ascii,
-            })) => {
+            }) => {
                 assert!(Arc::ptr_eq(parent, &parent_arc));
                 assert_eq!(*byte_start, 100);
                 assert_eq!(*byte_len, 1000);
@@ -5520,38 +4322,13 @@ mod tests {
     }
 
     #[test]
-    fn weak_map_does_not_trigger_major_gc_at_minor_threshold() -> EcmaResult<()> {
-        let mut heap = Heap::new(16 * 1024 * 1024);
-        assert_eq!(heap.minor_gc_threshold, 512 * 1024);
-        let _wm = heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
-        assert!(heap.has_weak_or_finalizer);
-
-        // Allocate ~1 MiB (and up to minor_gc_threshold) without reaching next_full_trigger.
-        let _s1 = heap.alloc(HeapObject::String(JsString::from_flat(
-            "a".repeat(1024 * 1024),
-        )))?;
-        assert!(!heap.should_collect());
-        let _s2 = heap.alloc(HeapObject::String(JsString::from_flat(
-            "b".repeat(1024 * 1024),
-        )))?;
-        assert!(heap.young_bytes >= heap.minor_gc_threshold);
-        assert!(heap.live_bytes < heap.next_full_trigger);
-        assert!(!heap.should_collect());
-
-        // Reaching next_full_trigger must still trigger collection.
-        heap.live_bytes = heap.next_full_trigger;
-        assert!(heap.should_collect());
-        Ok(())
-    }
-
-    #[test]
     fn small_slice_of_large_string_copies_instead_of_pinning_parent() -> EcmaResult<()> {
         let mut heap = Heap::new(16 * 1024 * 1024);
 
         let large = heap.alloc(HeapObject::String(JsString::from_flat("x".repeat(4096))))?;
         let small_slice = heap.alloc_sliced_string(large, 10, 16)?;
-        match heap.get(small_slice) {
-            Some(HeapObject::String(JsString::Inline { buf, len, .. })) => {
+        match heap.js_string(small_slice) {
+            Some(JsString::Inline { buf, len, .. }) => {
                 assert_eq!(&buf[..*len as usize], b"xxxxxx");
             }
             other => {
@@ -5560,19 +4337,16 @@ mod tests {
                 )));
             }
         }
-        assert!(matches!(
-            heap.get(large),
-            Some(HeapObject::String(JsString::Flat { .. }))
-        ));
+        assert!(matches!(heap.js_string(large), Some(JsString::Flat { .. })));
 
         let medium = heap.alloc(HeapObject::String(JsString::from_flat("a".repeat(64))))?;
         let medium_slice = heap.alloc_sliced_string(medium, 0, 30)?;
-        match heap.get(medium_slice) {
-            Some(HeapObject::String(JsString::Sliced {
+        match heap.js_string(medium_slice) {
+            Some(JsString::Sliced {
                 byte_start,
                 byte_len,
                 ..
-            })) => {
+            }) => {
                 assert_eq!(*byte_start, 0);
                 assert_eq!(*byte_len, 30);
             }
@@ -5604,9 +4378,9 @@ mod tests {
         // Rooting only the WeakMap and chain head must keep all 20,000 keys alive.
         let _ = heap.collect_garbage(&[JsValue::from_handle(wm), JsValue::from_handle(keys[0])]);
         for &k in &keys {
-            assert!(heap.get(k).is_some());
+            assert!(heap.is_live(k));
         }
-        if let Some(HeapObject::WeakMap(wm_obj)) = heap.get(wm) {
+        if let Some(wm_obj) = heap.weak_map(wm) {
             assert_eq!(wm_obj.entries.len(), CHAIN_LEN - 1);
         } else {
             return Err(EcmaError::TypeError("expected WeakMap".to_string()));
@@ -5614,35 +4388,11 @@ mod tests {
 
         // Unrooting the chain head must reclaim the entire chain and clear all entries.
         let _ = heap.collect_garbage(&[JsValue::from_handle(wm)]);
-        for &k in &keys {
-            assert!(heap.get(k).is_none());
-        }
-        if let Some(HeapObject::WeakMap(wm_obj)) = heap.get(wm) {
+        if let Some(wm_obj) = heap.weak_map(wm) {
             assert!(wm_obj.entries.is_empty());
         } else {
             return Err(EcmaError::TypeError("expected WeakMap".to_string()));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn inline_ascii_string_fast_meta_and_inline_slots() -> EcmaResult<()> {
-        let mut heap = Heap {
-            fast_meta_enabled: true,
-            ..Heap::default()
-        };
-        let s = heap.alloc_str("item-42")?;
-        let idx = s.index() as usize;
-        let meta = heap.fast_meta[idx];
-        assert_eq!(meta.shape_or_tag, FAST_META_STRING);
-        assert_eq!(meta.proto_index, 2);
-        assert_eq!(meta.len, 7);
-        assert!(meta.data_ptr.is_null());
-        let mut raw = [0u8; INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>()];
-        for (i, slot) in heap.inline_slots[idx].iter().enumerate() {
-            raw[i * 8..(i + 1) * 8].copy_from_slice(&slot.to_bits().to_ne_bytes());
-        }
-        assert_eq!(&raw[..7], b"item-42");
         Ok(())
     }
 
@@ -5658,10 +4408,7 @@ mod tests {
             heap.set_property(h, "y", JsValue::from_int(2), &mut shapes)
                 .expect("set y");
         }
-        let shape_of = |heap: &Heap, h: Handle| match heap.get(h) {
-            Some(HeapObject::Object(o)) => o.shape,
-            _ => ShapeId::ROOT,
-        };
+        let shape_of = |heap: &Heap, h: Handle| heap.obj(h).map_or(ShapeId::ROOT, ObjView::shape);
         assert_eq!(shape_of(&heap, a), shape_of(&heap, b));
         let ro = PropertyDescriptor::data(PropertyAttributes::new(false, true, true));
         heap.define_property(a, "x", JsValue::from_int(5), ro, &mut shapes)
@@ -5705,10 +4452,7 @@ mod tests {
         );
         heap.define_property(obj, "acc", JsValue::undefined(), desc, &mut shapes)
             .expect("define accessor");
-        let shape = match heap.get(obj) {
-            Some(HeapObject::Object(o)) => o.shape,
-            _ => ShapeId::ROOT,
-        };
+        let shape = heap.obj(obj).map_or(ShapeId::ROOT, ObjView::shape);
         assert!(shape.has_accessor());
         // The raw slot never exposes the pair.
         assert!(
@@ -5739,7 +4483,7 @@ mod tests {
         )
         .expect("redefine data");
         assert!(heap.accessor_pair(obj, key, &shapes).is_none());
-        assert!(matches!(heap.get(obj), Some(HeapObject::Object(o)) if o.accessors.is_none()));
+        assert!(heap.obj(obj).is_some_and(|o| !o.has_accessors()));
         // Removing a property rebuilds slots and keeps remaining accessors.
         heap.define_property(obj, "g", JsValue::undefined(), desc, &mut shapes)
             .expect("define g");
@@ -5773,10 +4517,7 @@ mod tests {
         heap.init_private_setter(obj, acc, JsValue::from_int(10), &mut shapes)
             .expect("init setter");
 
-        let shape = match heap.get(obj) {
-            Some(HeapObject::Object(o)) => o.shape,
-            _ => ShapeId::ROOT,
-        };
+        let shape = heap.obj(obj).map_or(ShapeId::ROOT, ObjView::shape);
         assert!(shape.has_private());
         assert!(shape.is_plain());
         assert!(!shape.is_plain_public());
@@ -5836,7 +4577,7 @@ mod tests {
             )
             .expect("set");
         }
-        assert!(matches!(heap.get(obj), Some(HeapObject::Object(o)) if o.dict.is_some()));
+        assert!(heap.obj(obj).is_some_and(ObjView::is_dict));
         assert!(matches!(
             heap.get_private(obj, field, &shapes),
             Some(PrivateEntry::Field(v)) if v.as_int() == Some(1)

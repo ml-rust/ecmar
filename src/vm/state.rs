@@ -703,8 +703,8 @@ pub struct Vm {
     pub(crate) array_props: FxHashMap<Handle, ArrayPropBag>,
     /// Mirror of `array_props.len()` as `u64` for zero-cost JIT prototype-IC checks.
     pub(crate) array_props_len: u64,
-    /// Slot-indexed side-table for lazy `RegExp.exec` match metadata (`{ index, input, groups }`).
-    pub(crate) regexp_match_slots: Vec<Option<RegExpMatchMeta>>,
+    /// Handle-index side-table for lazy `RegExp.exec` match metadata (`{ index, input, groups }`).
+    pub(crate) regexp_match_slots: FxHashMap<u32, RegExpMatchMeta>,
     /// Live handles with active entries in `regexp_match_slots` for O(K) GC tracing and sweeping.
     pub(crate) regexp_match_handles: Vec<Handle>,
     /// Whether any `HeapKind::RegExp` handle has an own-property bag in `array_props`.
@@ -1013,7 +1013,7 @@ impl Vm {
             native_null_protos: crate::fxhash::FxHashSet::default(),
             array_props: FxHashMap::default(),
             array_props_len: 0,
-            regexp_match_slots: Vec::new(),
+            regexp_match_slots: FxHashMap::default(),
             regexp_match_handles: Vec::new(),
             has_regexp_own_props: false,
             instance_protos: FxHashMap::default(),
@@ -3077,7 +3077,7 @@ impl Vm {
         self.instance_protos.get(&h).copied().unwrap_or(default)
     }
 
-    /// Stores lazy `RegExp.exec` match metadata for `handle` in the O(1) slot side-table.
+    /// Stores lazy `RegExp.exec` match metadata for `handle` in the O(1) side-table.
     #[inline]
     pub(crate) fn set_regexp_match(
         &mut self,
@@ -3086,17 +3086,15 @@ impl Vm {
         input: JsValue,
         groups: JsValue,
     ) {
-        let idx = handle.index() as usize;
-        if idx >= self.regexp_match_slots.len() {
-            self.regexp_match_slots.resize(idx + 1, None);
-        }
-        let was_none = self.regexp_match_slots[idx].is_none();
-        self.regexp_match_slots[idx] = Some(RegExpMatchMeta {
-            index,
-            input,
-            groups,
-        });
-        if was_none {
+        let prev = self.regexp_match_slots.insert(
+            handle.index(),
+            RegExpMatchMeta {
+                index,
+                input,
+                groups,
+            },
+        );
+        if prev.is_none() {
             self.regexp_match_handles.push(handle);
         }
     }
@@ -3104,23 +3102,19 @@ impl Vm {
     /// Reads lazy `RegExp.exec` match metadata for `handle` in O(1).
     #[inline]
     pub(crate) fn get_regexp_match(&self, handle: Handle) -> Option<RegExpMatchMeta> {
-        if self.regexp_match_handles.is_empty() {
+        if self.regexp_match_slots.is_empty() {
             return None;
         }
-        self.regexp_match_slots
-            .get(handle.index() as usize)
-            .copied()
-            .flatten()
+        self.regexp_match_slots.get(&handle.index()).copied()
     }
 
     /// Removes and returns lazy `RegExp.exec` match metadata for `handle`.
     #[inline]
     pub(crate) fn take_regexp_match(&mut self, handle: Handle) -> Option<RegExpMatchMeta> {
-        if self.regexp_match_handles.is_empty() {
+        if self.regexp_match_slots.is_empty() {
             return None;
         }
-        let idx = handle.index() as usize;
-        self.regexp_match_slots.get_mut(idx).and_then(Option::take)
+        self.regexp_match_slots.remove(&handle.index())
     }
 
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
@@ -3135,9 +3129,7 @@ impl Vm {
                 if heap.is_live(h) {
                     true
                 } else {
-                    if let Some(slot) = slots.get_mut(h.index() as usize) {
-                        *slot = None;
-                    }
+                    slots.remove(&h.index());
                     false
                 }
             });
@@ -3428,7 +3420,7 @@ impl Vm {
             &self.array_props,
             &native_tables,
             &mut live_continuations,
-            |slots, marks, worklist, live_continuations| {
+            |live_fn_protos, live_native_ids, worklist, live_continuations| {
                 let mut proto_stack: Vec<u32> = Vec::new();
                 let mut mark_proto = |pid: u32| {
                     let idx = pid as usize;
@@ -3447,19 +3439,12 @@ impl Vm {
                         mark_proto(cont.frame.frame.proto_id);
                     }
                 }
-                for (slot_idx, slot) in slots.iter().enumerate() {
-                    if !marks.get(slot_idx).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    match slot {
-                        Some(HeapObject::Function(f)) => mark_proto(f.proto_id),
-                        Some(HeapObject::Generator(g)) => mark_proto(g.proto_id),
-                        Some(HeapObject::NativeFn(id)) => {
-                            if let Some(flag) = live_natives.get_mut(id.0 as usize) {
-                                *flag = true;
-                            }
-                        }
-                        _ => {}
+                for &pid in live_fn_protos {
+                    mark_proto(pid);
+                }
+                for &nid in live_native_ids {
+                    if let Some(flag) = live_natives.get_mut(nid as usize) {
+                        *flag = true;
                     }
                 }
                 drop(mark_proto);

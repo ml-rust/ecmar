@@ -157,6 +157,17 @@ impl Gc {
         self.live_bytes
     }
 
+    /// Returns exact bytes held by allocated cells, excluding unallocated tails
+    /// of active bump windows.
+    #[inline]
+    pub fn exact_live_bytes(&self) -> u64 {
+        let mut unused = 0u64;
+        for w in &self.cursors {
+            unused += u64::from(w.end.saturating_sub(w.cursor)) * 8;
+        }
+        self.live_bytes.saturating_sub(unused)
+    }
+
     /// Returns bytes handed out since the last collection.
     #[inline]
     pub fn allocated_since_gc(&self) -> u64 {

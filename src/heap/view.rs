@@ -13,13 +13,17 @@
 
 use std::ops::{Deref, DerefMut, RangeBounds};
 
+use super::arena_store::{
+    CTX_SLOTS_OFFSET, OBJ_SLOT_LEN_OFFSET, PAYLOAD_INDEX_OFFSET, SideTables, handle_from_cell,
+    heap_kind_from_u8, read_obj_slot, set_cell_flag, write_obj_slot,
+};
 use super::{
-    DictProperties, HeapObject, INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsContext, JsDataView,
-    JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsObject, JsPromise, JsProxy, JsRegExp,
-    JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
-    read_object_slot_parts, write_object_slot_parts,
+    DictProperties, JsArrayBuffer, JsClosure, JsDataView, JsFinalizationRegistry, JsGenerator,
+    JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray,
+    JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
 };
 use crate::fxhash::FxHashMap;
+use crate::gc::{CellFlags, Gc};
 use crate::property::{AccessorPair, HostData};
 use crate::shape::ShapeId;
 use crate::value::{Handle, HeapKind, JsValue};
@@ -27,109 +31,111 @@ use crate::value::{Handle, HeapKind, JsValue};
 /// Read-only view of an ordinary object.
 #[derive(Clone, Copy)]
 pub struct ObjView<'a> {
-    o: &'a JsObject,
-    row: &'a [JsValue; INLINE_PROP_SLOTS],
+    gc: &'a Gc,
+    tables: &'a SideTables,
+    cell: u32,
 }
 
 impl<'a> ObjView<'a> {
     /// Returns the hidden class.
     #[inline]
     pub fn shape(self) -> ShapeId {
-        self.o.shape
+        ShapeId(self.gc.shape(self.cell))
     }
 
     /// Returns the `[[Prototype]]` handle.
     #[inline]
     pub fn proto(self) -> Option<Handle> {
-        self.o.proto
+        handle_from_cell(self.gc, self.gc.proto(self.cell))
     }
 
     /// Returns the number of initialized property slots.
     #[inline]
     pub fn slot_len(self) -> u32 {
-        self.o.slot_len
+        self.gc.read(self.cell, OBJ_SLOT_LEN_OFFSET) as u32
     }
 
     /// Reads property slot `slot`. Returns `None` past the initialized slots.
     #[inline]
     pub fn slot(self, slot: u32) -> Option<JsValue> {
-        read_object_slot_parts(self.o, self.row, slot)
+        read_obj_slot(self.gc, self.cell, slot)
     }
 
     /// Returns `true` if slots past the inline capacity are allocated.
     #[inline]
     pub fn has_overflow(self) -> bool {
-        self.o.overflow.is_some()
+        self.gc.storage(self.cell) != 0
     }
 
     /// Returns `true` if new properties can be added.
     #[inline]
     pub fn extensible(self) -> bool {
-        self.o.extensible
+        self.gc.flags(self.cell).contains(CellFlags::EXTENSIBLE)
     }
 
     /// Returns `true` if `Object.freeze` ran on this object.
     #[inline]
     pub fn frozen(self) -> bool {
-        self.o.frozen
+        self.gc.flags(self.cell).contains(CellFlags::FROZEN)
     }
 
     /// Returns `true` if this object is installed as a prototype.
     #[inline]
     pub fn is_prototype(self) -> bool {
-        self.o.is_prototype
+        self.gc.flags(self.cell).contains(CellFlags::IS_PROTOTYPE)
     }
 
     /// Returns `true` if the object uses dictionary storage.
     #[inline]
     pub fn is_dict(self) -> bool {
-        self.o.dict.is_some()
+        self.gc.flags(self.cell).contains(CellFlags::DICT_MODE)
     }
 
     /// Returns the dictionary storage, if the object is in dictionary mode.
     #[inline]
     pub fn dict(self) -> Option<&'a DictProperties> {
-        self.o.dict.as_deref()
+        self.tables.dict_props.get(&self.cell).map(Box::as_ref)
     }
 
     /// Returns `true` if any accessor slot pair is stored.
     #[inline]
     pub fn has_accessors(self) -> bool {
-        self.o.accessors.is_some()
+        self.tables
+            .accessors
+            .get(&self.cell)
+            .is_some_and(|m| !m.is_empty())
     }
 
     /// Returns the accessor pair of shape slot `slot`, if present.
     #[inline]
     pub fn accessor(self, slot: u32) -> Option<AccessorPair> {
-        self.o
-            .accessors
-            .as_ref()
-            .and_then(|a| a.get(&slot).copied())
+        self.tables.get_accessor(self.cell, slot)
     }
 
     /// Returns the table of accessor slot pairs.
     #[inline]
     pub fn accessors(self) -> Option<&'a FxHashMap<u32, AccessorPair>> {
-        self.o.accessors.as_deref()
+        self.tables.accessors.get(&self.cell).map(Box::as_ref)
     }
 
     /// Returns `true` if embedder host data is attached.
     #[inline]
     pub fn has_host_data(self) -> bool {
-        self.o.host_data.is_some()
+        self.gc.flags(self.cell).contains(CellFlags::HAS_HOST_DATA)
     }
 
     /// Returns the attached embedder host data.
     #[inline]
     pub fn host_data(self) -> Option<&'a dyn HostData> {
-        self.o.host_data.as_deref()
+        self.tables.host_data.get(&self.cell).map(Box::as_ref)
     }
 }
 
 /// Mutable view of an ordinary object.
 pub struct ObjViewMut<'a> {
-    o: &'a mut JsObject,
-    row: &'a mut [JsValue; INLINE_PROP_SLOTS],
+    gc: &'a mut Gc,
+    tables: &'a mut SideTables,
+    cell: u32,
 }
 
 impl ObjViewMut<'_> {
@@ -137,144 +143,149 @@ impl ObjViewMut<'_> {
     #[inline]
     pub fn view(&self) -> ObjView<'_> {
         ObjView {
-            o: &*self.o,
-            row: &*self.row,
+            gc: &*self.gc,
+            tables: &*self.tables,
+            cell: self.cell,
         }
     }
 
     /// Returns the hidden class.
     #[inline]
     pub fn shape(&self) -> ShapeId {
-        self.o.shape
+        ShapeId(self.gc.shape(self.cell))
     }
 
     /// Sets the hidden class.
     #[inline]
     pub fn set_shape(&mut self, shape: ShapeId) {
-        self.o.shape = shape;
+        self.gc.set_shape(self.cell, shape.0);
     }
 
     /// Returns the `[[Prototype]]` handle.
     #[inline]
     pub fn proto(&self) -> Option<Handle> {
-        self.o.proto
+        handle_from_cell(self.gc, self.gc.proto(self.cell))
     }
 
     /// Sets the `[[Prototype]]` handle.
     #[inline]
     pub fn set_proto(&mut self, proto: Option<Handle>) {
-        self.o.proto = proto;
+        self.gc.set_proto(self.cell, proto.map_or(0, Handle::index));
     }
 
     /// Returns the number of initialized property slots.
     #[inline]
     pub fn slot_len(&self) -> u32 {
-        self.o.slot_len
+        self.gc.read(self.cell, OBJ_SLOT_LEN_OFFSET) as u32
     }
 
     /// Reads property slot `slot`.
     #[inline]
     pub fn slot(&self, slot: u32) -> Option<JsValue> {
-        read_object_slot_parts(&*self.o, &*self.row, slot)
+        read_obj_slot(self.gc, self.cell, slot)
     }
 
     /// Writes property slot `slot`, extending the initialized slots if needed.
     #[inline]
     pub fn set_slot(&mut self, slot: u32, val: JsValue) {
-        write_object_slot_parts(self.o, self.row, slot, val);
+        let res = write_obj_slot(self.gc, self.tables, self.cell, slot, val);
+        debug_assert!(
+            res.is_ok(),
+            "OOM growing object slots in ObjViewMut::set_slot"
+        );
     }
 
     /// Returns `true` if new properties can be added.
     #[inline]
     pub fn extensible(&self) -> bool {
-        self.o.extensible
+        self.gc.flags(self.cell).contains(CellFlags::EXTENSIBLE)
     }
 
     /// Sets whether new properties can be added.
     #[inline]
     pub fn set_extensible(&mut self, extensible: bool) {
-        self.o.extensible = extensible;
+        set_cell_flag(self.gc, self.cell, CellFlags::EXTENSIBLE, extensible);
     }
 
     /// Returns `true` if `Object.freeze` ran on this object.
     #[inline]
     pub fn frozen(&self) -> bool {
-        self.o.frozen
+        self.gc.flags(self.cell).contains(CellFlags::FROZEN)
     }
 
     /// Sets the frozen flag.
     #[inline]
     pub fn set_frozen(&mut self, frozen: bool) {
-        self.o.frozen = frozen;
+        set_cell_flag(self.gc, self.cell, CellFlags::FROZEN, frozen);
     }
 
     /// Returns `true` if this object is installed as a prototype.
     #[inline]
     pub fn is_prototype(&self) -> bool {
-        self.o.is_prototype
+        self.gc.flags(self.cell).contains(CellFlags::IS_PROTOTYPE)
     }
 
     /// Sets the prototype flag.
     #[inline]
     pub fn set_is_prototype(&mut self, is_prototype: bool) {
-        self.o.is_prototype = is_prototype;
+        set_cell_flag(self.gc, self.cell, CellFlags::IS_PROTOTYPE, is_prototype);
     }
 
     /// Returns `true` if the object uses dictionary storage.
     #[inline]
     pub fn is_dict(&self) -> bool {
-        self.o.dict.is_some()
+        self.gc.flags(self.cell).contains(CellFlags::DICT_MODE)
     }
 
     /// Returns the dictionary storage.
     #[inline]
     pub fn dict(&self) -> Option<&DictProperties> {
-        self.o.dict.as_deref()
+        self.tables.dict_props.get(&self.cell).map(Box::as_ref)
     }
 
     /// Returns the dictionary storage for modification.
     #[inline]
     pub fn dict_mut(&mut self) -> Option<&mut DictProperties> {
-        self.o.dict.as_deref_mut()
+        self.tables.dict_props.get_mut(&self.cell).map(Box::as_mut)
     }
 
     /// Returns `true` if any accessor slot pair is stored.
     #[inline]
     pub fn has_accessors(&self) -> bool {
-        self.o.accessors.is_some()
+        self.tables
+            .accessors
+            .get(&self.cell)
+            .is_some_and(|m| !m.is_empty())
     }
 
     /// Returns the accessor pair of shape slot `slot`, if present.
     #[inline]
     pub fn accessor(&self, slot: u32) -> Option<AccessorPair> {
-        self.o
-            .accessors
-            .as_ref()
-            .and_then(|a| a.get(&slot).copied())
+        self.tables.get_accessor(self.cell, slot)
     }
 
     /// Returns the table of accessor slot pairs.
     #[inline]
     pub fn accessors(&self) -> Option<&FxHashMap<u32, AccessorPair>> {
-        self.o.accessors.as_deref()
+        self.tables.accessors.get(&self.cell).map(Box::as_ref)
     }
 
     /// Sets or clears the accessor pair of shape slot `slot`.
     #[inline]
     pub fn set_accessor(&mut self, slot: u32, pair: Option<AccessorPair>) {
-        self.o.put_accessor(slot, pair);
+        self.tables.put_accessor(self.cell, slot, pair);
     }
 
     /// Returns `true` if embedder host data is attached.
     #[inline]
     pub fn has_host_data(&self) -> bool {
-        self.o.host_data.is_some()
+        self.gc.flags(self.cell).contains(CellFlags::HAS_HOST_DATA)
     }
 
     /// Returns the attached embedder host data for modification.
     #[inline]
     pub fn host_data_mut(&mut self) -> Option<&mut (dyn HostData + 'static)> {
-        self.o.host_data.as_deref_mut()
+        self.tables.host_data.get_mut(&self.cell).map(Box::as_mut)
     }
 
     /// Replaces the attached host data and returns the previous value.
@@ -283,7 +294,96 @@ impl ObjViewMut<'_> {
         &mut self,
         data: Option<Box<dyn HostData>>,
     ) -> Option<Box<dyn HostData>> {
-        std::mem::replace(&mut self.o.host_data, data)
+        let has_data = data.is_some();
+        set_cell_flag(self.gc, self.cell, CellFlags::HAS_HOST_DATA, has_data);
+        match data {
+            Some(d) => self.tables.host_data.insert(self.cell, d),
+            None => self.tables.host_data.remove(&self.cell),
+        }
+    }
+}
+
+/// Read-only view of a captured-variable context stored directly in the arena.
+#[derive(Clone, Copy)]
+pub struct CtxView<'a> {
+    gc: &'a Gc,
+    cell: u32,
+}
+
+impl CtxView<'_> {
+    /// Returns the parent context handle.
+    #[inline]
+    pub fn parent(self) -> Option<Handle> {
+        handle_from_cell(self.gc, self.gc.proto(self.cell))
+    }
+
+    /// Returns the number of captured variable slots.
+    #[inline]
+    pub fn len(self) -> usize {
+        self.gc.storage(self.cell) as usize
+    }
+
+    /// Returns `true` if the context has zero slots.
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads slot `slot`.
+    #[inline]
+    pub fn slot(self, slot: u32) -> Option<JsValue> {
+        if slot >= self.gc.storage(self.cell) {
+            return None;
+        }
+        Some(JsValue::from_bits(
+            self.gc.read(self.cell, CTX_SLOTS_OFFSET + slot),
+        ))
+    }
+}
+
+/// Mutable view of a captured-variable context stored directly in the arena.
+pub struct CtxViewMut<'a> {
+    gc: &'a mut Gc,
+    cell: u32,
+}
+
+impl CtxViewMut<'_> {
+    /// Returns a read-only view of the same context.
+    #[inline]
+    pub fn view(&self) -> CtxView<'_> {
+        CtxView {
+            gc: &*self.gc,
+            cell: self.cell,
+        }
+    }
+
+    /// Returns the parent context handle.
+    #[inline]
+    pub fn parent(&self) -> Option<Handle> {
+        handle_from_cell(self.gc, self.gc.proto(self.cell))
+    }
+
+    /// Returns the number of captured variable slots.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.gc.storage(self.cell) as usize
+    }
+
+    /// Returns `true` if the context has zero slots.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Writes slot `slot` through the write barrier.
+    #[inline]
+    pub fn set_slot(&mut self, slot: u32, val: JsValue) -> bool {
+        if slot >= self.gc.storage(self.cell) {
+            return false;
+        }
+        self.gc
+            .write_value(self.cell, CTX_SLOTS_OFFSET + slot, val.to_bits());
+        true
     }
 }
 
@@ -709,8 +809,8 @@ pub enum CellRef<'a> {
     SharedArrayBuffer(&'a Vec<u8>),
     /// Iterator helper payload.
     Iterator(&'a JsIterator),
-    /// Heap context payload.
-    Context(&'a JsContext),
+    /// Heap context view.
+    Context(CtxView<'a>),
 }
 
 impl CellRef<'_> {
@@ -790,25 +890,26 @@ pub enum CellMut<'a> {
     SharedArrayBuffer(&'a mut Vec<u8>),
     /// Iterator helper payload.
     Iterator(&'a mut JsIterator),
-    /// Heap context payload.
-    Context(&'a mut JsContext),
+    /// Heap context view.
+    Context(CtxViewMut<'a>),
 }
 
-/// Generates a read accessor and a mutable accessor for a payload kind.
+/// Generates a read accessor and a mutable accessor for a side-table payload kind.
 macro_rules! payload_accessors {
-    ($($variant:ident => $get:ident, $get_mut:ident, $ty:ty;)*) => {
+    ($($variant:ident => $table:ident, $get:ident, $get_mut:ident, $ty:ty;)*) => {
         impl super::Heap {
             $(
                 #[doc = concat!("Returns the `", stringify!($variant), "` payload of `handle`.")]
                 #[inline]
                 pub fn $get(&self, handle: Handle) -> Option<&$ty> {
-                    match self.slot_ref(handle)? {
-                        HeapObject::$variant(p) => {
-                            let r: &$ty = p;
-                            Some(r)
-                        }
-                        _ => None,
+                    let cell = handle.index();
+                    if !self.gc.is_allocated(cell)
+                        || self.gc.kind(cell) != HeapKind::$variant as u8
+                    {
+                        return None;
                     }
+                    let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+                    self.tables.$table.get(idx)
                 }
 
                 #[doc = concat!("Returns the `", stringify!($variant), "` payload of `handle` for modification.")]
@@ -816,13 +917,15 @@ macro_rules! payload_accessors {
                 #[doc = "Runs the write barrier for the cell."]
                 #[inline]
                 pub fn $get_mut(&mut self, handle: Handle) -> Option<&mut $ty> {
-                    match self.slot_mut_for_write(handle)? {
-                        HeapObject::$variant(p) => {
-                            let r: &mut $ty = p;
-                            Some(r)
-                        }
-                        _ => None,
+                    let cell = handle.index();
+                    if !self.gc.is_allocated(cell)
+                        || self.gc.kind(cell) != HeapKind::$variant as u8
+                    {
+                        return None;
                     }
+                    self.gc.barrier(cell);
+                    let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+                    self.tables.$table.get_mut(idx)
                 }
             )*
         }
@@ -830,81 +933,87 @@ macro_rules! payload_accessors {
 }
 
 payload_accessors! {
-    String => js_string, js_string_mut, JsString;
-    Promise => promise, promise_mut, JsPromise;
-    Map => map, map_mut, JsMap;
-    Set => js_set, js_set_mut, JsSet;
-    Symbol => symbol, symbol_mut, JsSymbol;
-    ArrayBuffer => array_buffer, array_buffer_mut, JsArrayBuffer;
-    TypedArray => typed_array, typed_array_mut, JsTypedArray;
-    RegExp => regexp, regexp_mut, JsRegExp;
-    Generator => generator, generator_mut, JsGenerator;
-    Proxy => proxy, proxy_mut, JsProxy;
-    WeakMap => weak_map, weak_map_mut, JsWeakMap;
-    WeakSet => weak_set, weak_set_mut, JsWeakSet;
-    WeakRef => weak_ref, weak_ref_mut, JsWeakRef;
-    FinalizationRegistry => finalization_registry, finalization_registry_mut, JsFinalizationRegistry;
-    DataView => data_view, data_view_mut, JsDataView;
-    SharedArrayBuffer => shared_buffer, shared_buffer_mut, Vec<u8>;
-    Iterator => iterator, iterator_mut, JsIterator;
-    Context => context, context_mut, JsContext;
+    String => strings, js_string, js_string_mut, JsString;
+    Promise => promises, promise, promise_mut, JsPromise;
+    Map => maps, map, map_mut, JsMap;
+    Set => sets, js_set, js_set_mut, JsSet;
+    Symbol => symbols, symbol, symbol_mut, JsSymbol;
+    ArrayBuffer => array_buffers, array_buffer, array_buffer_mut, JsArrayBuffer;
+    TypedArray => typed_arrays, typed_array, typed_array_mut, JsTypedArray;
+    RegExp => regexps, regexp, regexp_mut, JsRegExp;
+    Generator => generators, generator, generator_mut, JsGenerator;
+    Proxy => proxies, proxy, proxy_mut, JsProxy;
+    WeakMap => weak_maps, weak_map, weak_map_mut, JsWeakMap;
+    WeakSet => weak_sets, weak_set, weak_set_mut, JsWeakSet;
+    WeakRef => weak_refs, weak_ref, weak_ref_mut, JsWeakRef;
+    FinalizationRegistry => finalization_registries, finalization_registry, finalization_registry_mut, JsFinalizationRegistry;
+    DataView => data_views, data_view, data_view_mut, JsDataView;
+    SharedArrayBuffer => shared_array_buffers, shared_buffer, shared_buffer_mut, Vec<u8>;
+    Iterator => iterators, iterator, iterator_mut, JsIterator;
 }
 
 impl super::Heap {
-    /// Returns the stored cell for `handle`.
-    #[inline]
-    fn slot_ref(&self, handle: Handle) -> Option<&HeapObject> {
-        self.slots.get(handle.index() as usize)?.as_ref()
-    }
-
-    /// Returns the stored cell for `handle` after the write barrier and fast-path invalidation.
-    #[inline]
-    fn slot_mut_for_write(&mut self, handle: Handle) -> Option<&mut HeapObject> {
-        self.get_mut(handle)
-    }
-
     /// Returns `true` if `handle` refers to a live cell.
     #[inline]
     pub fn is_live(&self, handle: Handle) -> bool {
-        self.slot_ref(handle).is_some()
+        let cell = handle.index();
+        self.gc.is_allocated(cell) && self.gc.kind(cell) == handle.kind() as u8
     }
 
     /// Returns the kind of the live cell at `handle`.
     #[inline]
     pub fn kind_of(&self, handle: Handle) -> Option<HeapKind> {
-        self.slot_ref(handle).map(HeapObject::kind)
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return None;
+        }
+        heap_kind_from_u8(self.gc.kind(cell))
     }
 
     /// Returns a read-only view of the cell at `handle`.
     pub fn cell(&self, handle: Handle) -> Option<CellRef<'_>> {
-        let idx = handle.index() as usize;
-        Some(match self.slots.get(idx)?.as_ref()? {
-            HeapObject::String(s) => CellRef::String(s),
-            HeapObject::Object(o) => CellRef::Object(ObjView {
-                o,
-                row: self.inline_slots.get(idx)?,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return None;
+        }
+        let hk = heap_kind_from_u8(self.gc.kind(cell))?;
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        Some(match hk {
+            HeapKind::String => CellRef::String(self.tables.strings.get(idx)?),
+            HeapKind::Object => CellRef::Object(ObjView {
+                gc: &self.gc,
+                tables: &self.tables,
+                cell,
             }),
-            HeapObject::Array(a) => CellRef::Array(ArrayView { elems: a }),
-            HeapObject::Function(f) => CellRef::Function(FnView { f }),
-            HeapObject::NativeFn(id) => CellRef::NativeFn(*id),
-            HeapObject::Promise(p) => CellRef::Promise(p),
-            HeapObject::Map(m) => CellRef::Map(m),
-            HeapObject::Set(s) => CellRef::Set(s),
-            HeapObject::Symbol(s) => CellRef::Symbol(s),
-            HeapObject::ArrayBuffer(b) => CellRef::ArrayBuffer(b),
-            HeapObject::TypedArray(t) => CellRef::TypedArray(t),
-            HeapObject::RegExp(r) => CellRef::RegExp(r),
-            HeapObject::Generator(g) => CellRef::Generator(g),
-            HeapObject::Proxy(p) => CellRef::Proxy(p),
-            HeapObject::WeakMap(w) => CellRef::WeakMap(w),
-            HeapObject::WeakSet(w) => CellRef::WeakSet(w),
-            HeapObject::WeakRef(w) => CellRef::WeakRef(w),
-            HeapObject::FinalizationRegistry(f) => CellRef::FinalizationRegistry(f),
-            HeapObject::BigInt(n) => CellRef::BigInt(*n),
-            HeapObject::DataView(d) => CellRef::DataView(d),
-            HeapObject::SharedArrayBuffer(b) => CellRef::SharedArrayBuffer(b),
-            HeapObject::Iterator(i) => CellRef::Iterator(i),
-            HeapObject::Context(c) => CellRef::Context(c),
+            HeapKind::Array => CellRef::Array(ArrayView {
+                elems: self.tables.arrays.get(idx)?,
+            }),
+            HeapKind::Function => CellRef::Function(FnView {
+                f: self.tables.functions.get(idx)?,
+            }),
+            HeapKind::NativeFn => CellRef::NativeFn(*self.tables.native_fns.get(idx)?),
+            HeapKind::Promise => CellRef::Promise(self.tables.promises.get(idx)?),
+            HeapKind::Map => CellRef::Map(self.tables.maps.get(idx)?),
+            HeapKind::Set => CellRef::Set(self.tables.sets.get(idx)?),
+            HeapKind::Symbol => CellRef::Symbol(self.tables.symbols.get(idx)?),
+            HeapKind::ArrayBuffer => CellRef::ArrayBuffer(self.tables.array_buffers.get(idx)?),
+            HeapKind::TypedArray => CellRef::TypedArray(self.tables.typed_arrays.get(idx)?),
+            HeapKind::RegExp => CellRef::RegExp(self.tables.regexps.get(idx)?),
+            HeapKind::Generator => CellRef::Generator(self.tables.generators.get(idx)?),
+            HeapKind::Proxy => CellRef::Proxy(self.tables.proxies.get(idx)?),
+            HeapKind::WeakMap => CellRef::WeakMap(self.tables.weak_maps.get(idx)?),
+            HeapKind::WeakSet => CellRef::WeakSet(self.tables.weak_sets.get(idx)?),
+            HeapKind::WeakRef => CellRef::WeakRef(self.tables.weak_refs.get(idx)?),
+            HeapKind::FinalizationRegistry => {
+                CellRef::FinalizationRegistry(self.tables.finalization_registries.get(idx)?)
+            }
+            HeapKind::BigInt => CellRef::BigInt(*self.tables.bigints.get(idx)?),
+            HeapKind::DataView => CellRef::DataView(self.tables.data_views.get(idx)?),
+            HeapKind::SharedArrayBuffer => {
+                CellRef::SharedArrayBuffer(self.tables.shared_array_buffers.get(idx)?)
+            }
+            HeapKind::Iterator => CellRef::Iterator(self.tables.iterators.get(idx)?),
+            HeapKind::Context => CellRef::Context(CtxView { gc: &self.gc, cell }),
         })
     }
 
@@ -912,47 +1021,67 @@ impl super::Heap {
     ///
     /// Runs the write barrier for the cell.
     pub fn cell_mut(&mut self, handle: Handle) -> Option<CellMut<'_>> {
-        let idx = handle.index() as usize;
-        self.prepare_write(idx);
-        let row = self.inline_slots.get_mut(idx);
-        Some(match self.slots.get_mut(idx)?.as_mut()? {
-            HeapObject::String(s) => CellMut::String(s),
-            HeapObject::Object(o) => CellMut::Object(ObjViewMut { o, row: row? }),
-            HeapObject::Array(a) => CellMut::Array(ArrayViewMut { elems: a }),
-            HeapObject::Function(f) => CellMut::Function(FnViewMut { f }),
-            HeapObject::NativeFn(id) => CellMut::NativeFn(*id),
-            HeapObject::Promise(p) => CellMut::Promise(p),
-            HeapObject::Map(m) => CellMut::Map(m),
-            HeapObject::Set(s) => CellMut::Set(s),
-            HeapObject::Symbol(s) => CellMut::Symbol(s),
-            HeapObject::ArrayBuffer(b) => CellMut::ArrayBuffer(b),
-            HeapObject::TypedArray(t) => CellMut::TypedArray(t),
-            HeapObject::RegExp(r) => CellMut::RegExp(r),
-            HeapObject::Generator(g) => CellMut::Generator(g),
-            HeapObject::Proxy(p) => CellMut::Proxy(p),
-            HeapObject::WeakMap(w) => CellMut::WeakMap(w),
-            HeapObject::WeakSet(w) => CellMut::WeakSet(w),
-            HeapObject::WeakRef(w) => CellMut::WeakRef(w),
-            HeapObject::FinalizationRegistry(f) => CellMut::FinalizationRegistry(f),
-            HeapObject::BigInt(n) => CellMut::BigInt(*n),
-            HeapObject::DataView(d) => CellMut::DataView(d),
-            HeapObject::SharedArrayBuffer(b) => CellMut::SharedArrayBuffer(b),
-            HeapObject::Iterator(i) => CellMut::Iterator(i),
-            HeapObject::Context(c) => CellMut::Context(c),
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return None;
+        }
+        let hk = heap_kind_from_u8(self.gc.kind(cell))?;
+        self.gc.barrier(cell);
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        Some(match hk {
+            HeapKind::String => CellMut::String(self.tables.strings.get_mut(idx)?),
+            HeapKind::Object => CellMut::Object(ObjViewMut {
+                gc: &mut self.gc,
+                tables: &mut self.tables,
+                cell,
+            }),
+            HeapKind::Array => CellMut::Array(ArrayViewMut {
+                elems: self.tables.arrays.get_mut(idx)?,
+            }),
+            HeapKind::Function => CellMut::Function(FnViewMut {
+                f: self.tables.functions.get_mut(idx)?,
+            }),
+            HeapKind::NativeFn => CellMut::NativeFn(*self.tables.native_fns.get(idx)?),
+            HeapKind::Promise => CellMut::Promise(self.tables.promises.get_mut(idx)?),
+            HeapKind::Map => CellMut::Map(self.tables.maps.get_mut(idx)?),
+            HeapKind::Set => CellMut::Set(self.tables.sets.get_mut(idx)?),
+            HeapKind::Symbol => CellMut::Symbol(self.tables.symbols.get_mut(idx)?),
+            HeapKind::ArrayBuffer => CellMut::ArrayBuffer(self.tables.array_buffers.get_mut(idx)?),
+            HeapKind::TypedArray => CellMut::TypedArray(self.tables.typed_arrays.get_mut(idx)?),
+            HeapKind::RegExp => CellMut::RegExp(self.tables.regexps.get_mut(idx)?),
+            HeapKind::Generator => CellMut::Generator(self.tables.generators.get_mut(idx)?),
+            HeapKind::Proxy => CellMut::Proxy(self.tables.proxies.get_mut(idx)?),
+            HeapKind::WeakMap => CellMut::WeakMap(self.tables.weak_maps.get_mut(idx)?),
+            HeapKind::WeakSet => CellMut::WeakSet(self.tables.weak_sets.get_mut(idx)?),
+            HeapKind::WeakRef => CellMut::WeakRef(self.tables.weak_refs.get_mut(idx)?),
+            HeapKind::FinalizationRegistry => {
+                CellMut::FinalizationRegistry(self.tables.finalization_registries.get_mut(idx)?)
+            }
+            HeapKind::BigInt => CellMut::BigInt(*self.tables.bigints.get(idx)?),
+            HeapKind::DataView => CellMut::DataView(self.tables.data_views.get_mut(idx)?),
+            HeapKind::SharedArrayBuffer => {
+                CellMut::SharedArrayBuffer(self.tables.shared_array_buffers.get_mut(idx)?)
+            }
+            HeapKind::Iterator => CellMut::Iterator(self.tables.iterators.get_mut(idx)?),
+            HeapKind::Context => CellMut::Context(CtxViewMut {
+                gc: &mut self.gc,
+                cell,
+            }),
         })
     }
 
     /// Returns a read-only view of the ordinary object at `handle`.
     #[inline]
     pub fn obj(&self, handle: Handle) -> Option<ObjView<'_>> {
-        let idx = handle.index() as usize;
-        match self.slots.get(idx)?.as_ref()? {
-            HeapObject::Object(o) => Some(ObjView {
-                o,
-                row: self.inline_slots.get(idx)?,
-            }),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Object as u8 {
+            return None;
         }
+        Some(ObjView {
+            gc: &self.gc,
+            tables: &self.tables,
+            cell,
+        })
     }
 
     /// Returns a mutable view of the ordinary object at `handle`.
@@ -960,22 +1089,55 @@ impl super::Heap {
     /// Runs the write barrier for the cell.
     #[inline]
     pub fn obj_mut(&mut self, handle: Handle) -> Option<ObjViewMut<'_>> {
-        let idx = handle.index() as usize;
-        self.prepare_write(idx);
-        let row = self.inline_slots.get_mut(idx)?;
-        match self.slots.get_mut(idx)?.as_mut()? {
-            HeapObject::Object(o) => Some(ObjViewMut { o, row }),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Object as u8 {
+            return None;
         }
+        self.gc.barrier(cell);
+        Some(ObjViewMut {
+            gc: &mut self.gc,
+            tables: &mut self.tables,
+            cell,
+        })
+    }
+
+    /// Returns a read-only view of the context at `handle`.
+    #[inline]
+    pub fn context(&self, handle: Handle) -> Option<CtxView<'_>> {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Context as u8 {
+            return None;
+        }
+        Some(CtxView { gc: &self.gc, cell })
+    }
+
+    /// Returns a mutable view of the context at `handle`.
+    ///
+    /// Runs the write barrier for the cell.
+    #[inline]
+    pub fn context_mut(&mut self, handle: Handle) -> Option<CtxViewMut<'_>> {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Context as u8 {
+            return None;
+        }
+        self.gc.barrier(cell);
+        Some(CtxViewMut {
+            gc: &mut self.gc,
+            cell,
+        })
     }
 
     /// Returns a read-only view of the dense array at `handle`.
     #[inline]
     pub fn array(&self, handle: Handle) -> Option<ArrayView<'_>> {
-        match self.slot_ref(handle)? {
-            HeapObject::Array(a) => Some(ArrayView { elems: a }),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
+            return None;
         }
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        Some(ArrayView {
+            elems: self.tables.arrays.get(idx)?,
+        })
     }
 
     /// Returns a mutable view of the dense array at `handle`.
@@ -983,10 +1145,15 @@ impl super::Heap {
     /// Runs the write barrier for the cell.
     #[inline]
     pub fn array_mut(&mut self, handle: Handle) -> Option<ArrayViewMut<'_>> {
-        match self.slot_mut_for_write(handle)? {
-            HeapObject::Array(a) => Some(ArrayViewMut { elems: a }),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
+            return None;
         }
+        self.gc.barrier(cell);
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        Some(ArrayViewMut {
+            elems: self.tables.arrays.get_mut(idx)?,
+        })
     }
 
     /// Returns the length of the dense array at `handle`.
@@ -1010,19 +1177,26 @@ impl super::Heap {
         handle: Handle,
         f: impl FnOnce(&mut Vec<JsValue>) -> R,
     ) -> Option<R> {
-        match self.slot_mut_for_write(handle)? {
-            HeapObject::Array(a) => Some(f(a)),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
+            return None;
         }
+        self.gc.barrier(cell);
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        self.tables.arrays.get_mut(idx).map(f)
     }
 
     /// Returns a read-only view of the bytecode closure at `handle`.
     #[inline]
     pub fn func(&self, handle: Handle) -> Option<FnView<'_>> {
-        match self.slot_ref(handle)? {
-            HeapObject::Function(f) => Some(FnView { f }),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Function as u8 {
+            return None;
         }
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        Some(FnView {
+            f: self.tables.functions.get(idx)?,
+        })
     }
 
     /// Returns a mutable view of the bytecode closure at `handle`.
@@ -1030,36 +1204,52 @@ impl super::Heap {
     /// Runs the write barrier for the cell.
     #[inline]
     pub fn func_mut(&mut self, handle: Handle) -> Option<FnViewMut<'_>> {
-        match self.slot_mut_for_write(handle)? {
-            HeapObject::Function(f) => Some(FnViewMut { f }),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Function as u8 {
+            return None;
         }
+        self.gc.barrier(cell);
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        Some(FnViewMut {
+            f: self.tables.functions.get_mut(idx)?,
+        })
     }
 
     /// Returns the native function id stored at `handle`.
     #[inline]
     pub fn native_fn(&self, handle: Handle) -> Option<NativeFnId> {
-        match self.slot_ref(handle)? {
-            HeapObject::NativeFn(id) => Some(*id),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::NativeFn as u8 {
+            return None;
         }
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        self.tables.native_fns.get(idx).copied()
     }
 
     /// Returns the `BigInt` value stored at `handle`.
     #[inline]
     pub fn bigint(&self, handle: Handle) -> Option<i128> {
-        match self.slot_ref(handle)? {
-            HeapObject::BigInt(n) => Some(*n),
-            _ => None,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::BigInt as u8 {
+            return None;
         }
+        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        self.tables.bigints.get(idx).copied()
     }
 
     /// Returns the `[[Prototype]]` of an ordinary object or closure.
     #[inline]
     pub fn proto_of(&self, handle: Handle) -> Option<Handle> {
-        match self.slot_ref(handle)? {
-            HeapObject::Object(o) => o.proto,
-            HeapObject::Function(f) => f.proto,
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return None;
+        }
+        match heap_kind_from_u8(self.gc.kind(cell))? {
+            HeapKind::Object => handle_from_cell(&self.gc, self.gc.proto(cell)),
+            HeapKind::Function => {
+                let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+                self.tables.functions.get(idx)?.proto
+            }
             _ => None,
         }
     }
@@ -1170,16 +1360,12 @@ mod tests {
     fn mutable_view_runs_write_barrier() -> crate::error::EcmaResult<()> {
         let mut heap = Heap::default();
         let h = heap.alloc_object(None)?;
-        let idx = h.index() as usize;
-        if let Some(g) = heap.slot_gen.get_mut(idx) {
-            *g = crate::heap::GEN_OLD;
-        }
+        let cell = h.index();
+        let _ = heap.collect_garbage(&[JsValue::from_handle(h)]);
+        assert_eq!(heap.gc.state(cell), Some(crate::gc::CellState::Old));
         let _ = heap.obj_mut(h);
-        assert_eq!(
-            heap.slot_gen.get(idx).copied(),
-            Some(crate::heap::GEN_REMEMBERED)
-        );
-        assert!(heap.remembered_set.contains(&(idx as u32)));
+        assert_eq!(heap.gc.state(cell), Some(crate::gc::CellState::Remembered));
+        assert!(heap.gc.remembered().contains(&cell));
         Ok(())
     }
 }
