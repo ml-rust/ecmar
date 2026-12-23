@@ -1130,6 +1130,62 @@ fn parse_tz_id_offset_ns(tz: &str) -> EcmaResult<i128> {
     parse_tz_offset_ns_inner(tz, false)
 }
 
+/// Resolves an IANA time zone identifier to its canonical casing from `/usr/share/zoneinfo`.
+fn canonicalize_iana_case(t: &str) -> Option<String> {
+    static TZ_CANONICAL_CASE: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, map: &mut HashMap<String, String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    let name = entry.file_name();
+                    if dir == root && matches!(name.to_str(), Some("posix" | "right" | "SystemV")) {
+                        continue;
+                    }
+                    walk(root, &path, map);
+                } else if file_type.is_file() || file_type.is_symlink() {
+                    let Ok(rel) = path.strip_prefix(root) else {
+                        continue;
+                    };
+                    let Some(id) = rel.to_str() else {
+                        continue;
+                    };
+                    if dir == root
+                        && matches!(
+                            id,
+                            "iso3166.tab"
+                                | "zone.tab"
+                                | "zone1970.tab"
+                                | "tzdata.zi"
+                                | "leap-seconds.list"
+                                | "leapseconds"
+                                | "localtime"
+                                | "posixrules"
+                                | "SECURITY"
+                                | "VERSION"
+                                | "README"
+                                | "+VERSION"
+                        )
+                    {
+                        continue;
+                    }
+                    map.insert(id.to_ascii_lowercase(), id.to_string());
+                }
+            }
+        }
+        let mut map = HashMap::new();
+        let root = std::path::Path::new("/usr/share/zoneinfo");
+        walk(root, root, &mut map);
+        map
+    });
+    TZ_CANONICAL_CASE.get(&t.to_ascii_lowercase()).cloned()
+}
+
 /// Validates and canonicalizes a bare time zone identifier (no ISO date-time wrapper).
 fn canonicalize_bare_tz_id(t: &str) -> EcmaResult<(String, i128)> {
     if t.eq_ignore_ascii_case("UTC") {
@@ -1149,7 +1205,8 @@ fn canonicalize_bare_tz_id(t: &str) -> EcmaResult<(String, i128)> {
         return Ok((format_offset_ns(off), off));
     }
     let off = parse_tz_offset_ns_simple(t)?;
-    Ok((t.to_string(), off))
+    let canon = canonicalize_iana_case(t).unwrap_or_else(|| t.to_string());
+    Ok((canon, off))
 }
 
 /// Validates and canonicalizes a time zone identifier or ISO date-time string into `(id, offset_ns)`.
@@ -6837,6 +6894,24 @@ fn to_plain_year_month_data_with_overflow(
     if !is_js_object(val) {
         return Err(EcmaError::TypeError("Invalid PlainYearMonth value".into()));
     }
+    to_plain_year_month_object_with_overflow(vm, val, Some(overflow), None)
+}
+
+/// Converts a property-bag object to `TemporalPlainYearMonthData`, reading `opts` after fields.
+fn to_plain_year_month_data_with_opts(
+    vm: &mut Vm,
+    val: JsValue,
+    opts: JsValue,
+) -> EcmaResult<TemporalPlainYearMonthData> {
+    to_plain_year_month_object_with_overflow(vm, val, None, Some(opts))
+}
+
+fn to_plain_year_month_object_with_overflow(
+    vm: &mut Vm,
+    val: JsValue,
+    overflow_arg: Option<&str>,
+    opts_arg: Option<JsValue>,
+) -> EcmaResult<TemporalPlainYearMonthData> {
     let calendar = resolve_calendar_property(vm, val)?;
     let mv = vm.get_property(val, "month")?;
     let raw_month = if mv.is_undefined() {
@@ -6846,6 +6921,11 @@ fn to_plain_year_month_data_with_overflow(
     };
     let month_code = opt_prop_month_code(vm, val)?;
     let cal_year = resolve_year_from_bag(vm, val, &calendar)?;
+    let overflow = match (overflow_arg, opts_arg) {
+        (Some(o), _) => o,
+        (None, Some(opts)) => parse_overflow(vm, opts)?,
+        (None, None) => "constrain",
+    };
     let max_m = cal_months_in_year(&calendar, cal_year);
     let month_opt = match raw_month {
         None => None,
@@ -7042,6 +7122,19 @@ fn to_plain_month_day_data_with_overflow(
     let mv_present = !mv.is_undefined();
     let cal_year = if calendar != ISO_CALENDAR && mv_present {
         Some(resolve_year_from_bag(vm, val, &calendar)?)
+    } else if calendar != ISO_CALENDAR {
+        // Reject out-of-range year/eraYear even when monthCode is provided instead of month.
+        if let Some(y) = opt_prop_f64(vm, val, "year")?
+            && !(-271821.0..=275760.0).contains(&y)
+        {
+            return Err(EcmaError::RangeError("ISO date out of range".into()));
+        }
+        if let Some(ey) = opt_prop_f64(vm, val, "eraYear")?
+            && !(-271821.0..=275760.0).contains(&ey)
+        {
+            return Err(EcmaError::RangeError("ISO date out of range".into()));
+        }
+        None
     } else {
         None
     };
@@ -10226,15 +10319,20 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
     define_static(vm, cid, "from", 1, |vm, _, args| {
         let item = arg(args, 0);
         let opts = arg(args, 1);
-        let ym = if vm.heap.as_str(item).is_some() {
+        let ym = if let Some(h) = item.as_handle()
+            && let Some(existing) = vm.host_data::<TemporalPlainYearMonthData>(h)
+        {
+            let ym = existing.clone();
+            let _ = parse_overflow(vm, opts)?;
+            ym
+        } else if vm.heap.as_str(item).is_some() {
             let ym = to_plain_year_month_data_with_overflow(vm, item, "constrain")?;
             let _ = parse_overflow(vm, opts)?;
             ym
         } else if !is_js_object(item) {
             return Err(EcmaError::TypeError("Invalid PlainYearMonth value".into()));
         } else {
-            let overflow = parse_overflow(vm, opts)?;
-            to_plain_year_month_data_with_overflow(vm, item, overflow)?
+            to_plain_year_month_data_with_opts(vm, item, opts)?
         };
         alloc_with_data(vm, "PlainYearMonth", ym)
     })?;

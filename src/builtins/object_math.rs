@@ -1152,57 +1152,7 @@ fn obj_proto_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         }
         return Ok(JsValue::undefined());
     }
-    let current = match vm.heap.get(h) {
-        Some(HeapObject::Object(o)) => Some((o.proto, o.extensible)),
-        Some(HeapObject::Function(f)) => Some((f.proto, true)),
-        Some(HeapObject::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), true)),
-        _ => None,
-    };
-    if let Some((cur_proto, extensible)) = current {
-        if cur_proto == target_proto {
-            return Ok(JsValue::undefined());
-        }
-        if !extensible {
-            return Err(EcmaError::TypeError(
-                "Cannot set prototype of non-extensible object".into(),
-            ));
-        }
-        let mut p = target_proto;
-        let mut guard = 0usize;
-        while let Some(ph) = p {
-            if ph == h {
-                return Err(EcmaError::TypeError("Cyclic __proto__ value".into()));
-            }
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
-            p = get_proto_handle(vm, ph);
-        }
-        if let Some(p) = target_proto {
-            vm.heap.mark_as_prototype(p);
-        }
-        vm.bump_proto_epoch();
-        match vm.heap.get_mut(h) {
-            Some(HeapObject::Object(o)) => {
-                o.proto = target_proto;
-            }
-            Some(HeapObject::Function(f)) => {
-                f.proto = target_proto;
-            }
-            Some(HeapObject::NativeFn(id)) => {
-                let nid = id.0;
-                if let Some(p) = target_proto {
-                    vm.native_protos.insert(nid, p);
-                    vm.native_null_protos.remove(&nid);
-                } else {
-                    vm.native_protos.remove(&nid);
-                    vm.native_null_protos.insert(nid);
-                }
-            }
-            _ => {}
-        }
-    }
+    set_ordinary_prototype(vm, h, target_proto)?;
     Ok(JsValue::undefined())
 }
 
@@ -4619,10 +4569,84 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
             }
             return Ok(target);
         }
-        let current = match vm.heap.get(th) {
-            Some(HeapObject::Object(o)) => Some((o.proto, o.frozen || !o.extensible)),
-            Some(HeapObject::Function(f)) => Some((f.proto, false)),
-            Some(HeapObject::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
+        set_ordinary_prototype(vm, th, proto)?;
+    }
+    Ok(target)
+}
+
+fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> EcmaResult<()> {
+    let current = match vm.heap.get(th) {
+        Some(HeapObject::Object(o)) => Some((o.proto, o.frozen || !o.extensible)),
+        Some(HeapObject::Function(f)) => Some((f.proto, false)),
+        Some(HeapObject::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
+        Some(
+            HeapObject::Array(_)
+            | HeapObject::ArrayBuffer(_)
+            | HeapObject::SharedArrayBuffer(_)
+            | HeapObject::TypedArray(_)
+            | HeapObject::DataView(_)
+            | HeapObject::Map(_)
+            | HeapObject::Set(_)
+            | HeapObject::Promise(_)
+            | HeapObject::RegExp(_),
+        ) => {
+            let non_ext = vm.array_props_len > 0
+                && matches!(
+                    vm.array_props.get(&th),
+                    Some(crate::vm::ArrayPropBag::Obj(bag))
+                        if matches!(vm.heap.get(*bag), Some(HeapObject::Object(o)) if o.frozen || !o.extensible)
+                );
+            Some((get_proto_handle(vm, th), non_ext))
+        }
+        _ => None,
+    };
+    if let Some((cur_proto, non_extensible)) = current {
+        if cur_proto == proto {
+            return Ok(());
+        }
+        if Some(th) == vm.object_proto {
+            return Err(EcmaError::TypeError(
+                "Cannot change prototype of Object.prototype".into(),
+            ));
+        }
+        if non_extensible {
+            return Err(EcmaError::TypeError(
+                "Cannot change prototype of non-extensible object".into(),
+            ));
+        }
+        let mut walk = proto;
+        let mut guard = 0usize;
+        while let Some(p) = walk {
+            if p == th {
+                return Err(EcmaError::TypeError("Cyclic __proto__ value".into()));
+            }
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            walk = get_proto_handle(vm, p);
+        }
+        if let Some(p) = proto {
+            vm.heap.mark_as_prototype(p);
+        }
+        vm.bump_proto_epoch();
+        match vm.heap.get_mut(th) {
+            Some(HeapObject::Object(o)) => {
+                o.proto = proto;
+            }
+            Some(HeapObject::Function(f)) => {
+                f.proto = proto;
+            }
+            Some(HeapObject::NativeFn(id)) => {
+                let nid = id.0;
+                if let Some(p) = proto {
+                    vm.native_protos.insert(nid, p);
+                    vm.native_null_protos.remove(&nid);
+                } else {
+                    vm.native_protos.remove(&nid);
+                    vm.native_null_protos.insert(nid);
+                }
+            }
             Some(
                 HeapObject::Array(_)
                 | HeapObject::ArrayBuffer(_)
@@ -4634,81 +4658,12 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
                 | HeapObject::Promise(_)
                 | HeapObject::RegExp(_),
             ) => {
-                let non_ext = vm.array_props_len > 0
-                    && matches!(
-                        vm.array_props.get(&th),
-                        Some(crate::vm::ArrayPropBag::Obj(bag))
-                            if matches!(vm.heap.get(*bag), Some(HeapObject::Object(o)) if o.frozen || !o.extensible)
-                    );
-                Some((get_proto_handle(vm, th), non_ext))
+                vm.instance_protos.insert(th, proto);
             }
-            _ => None,
-        };
-        if let Some((cur_proto, non_extensible)) = current {
-            if cur_proto == proto {
-                return Ok(target);
-            }
-            if Some(th) == vm.object_proto {
-                return Err(EcmaError::TypeError(
-                    "Cannot change prototype of Object.prototype".into(),
-                ));
-            }
-            if non_extensible {
-                return Err(EcmaError::TypeError(
-                    "Cannot change prototype of non-extensible object".into(),
-                ));
-            }
-            let mut walk = proto;
-            let mut guard = 0usize;
-            while let Some(p) = walk {
-                if p == th {
-                    return Err(EcmaError::TypeError("Cyclic __proto__ value".into()));
-                }
-                if guard > 64 {
-                    break;
-                }
-                guard += 1;
-                walk = get_proto_handle(vm, p);
-            }
-            if let Some(p) = proto {
-                vm.heap.mark_as_prototype(p);
-            }
-            vm.bump_proto_epoch();
-            match vm.heap.get_mut(th) {
-                Some(HeapObject::Object(o)) => {
-                    o.proto = proto;
-                }
-                Some(HeapObject::Function(f)) => {
-                    f.proto = proto;
-                }
-                Some(HeapObject::NativeFn(id)) => {
-                    let nid = id.0;
-                    if let Some(p) = proto {
-                        vm.native_protos.insert(nid, p);
-                        vm.native_null_protos.remove(&nid);
-                    } else {
-                        vm.native_protos.remove(&nid);
-                        vm.native_null_protos.insert(nid);
-                    }
-                }
-                Some(
-                    HeapObject::Array(_)
-                    | HeapObject::ArrayBuffer(_)
-                    | HeapObject::SharedArrayBuffer(_)
-                    | HeapObject::TypedArray(_)
-                    | HeapObject::DataView(_)
-                    | HeapObject::Map(_)
-                    | HeapObject::Set(_)
-                    | HeapObject::Promise(_)
-                    | HeapObject::RegExp(_),
-                ) => {
-                    vm.instance_protos.insert(th, proto);
-                }
-                _ => {}
-            }
+            _ => {}
         }
     }
-    Ok(target)
+    Ok(())
 }
 
 fn proxy_own_keys_all(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {

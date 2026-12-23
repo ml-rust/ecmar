@@ -1458,10 +1458,18 @@ impl Vm {
                         let r = self
                             .get_or_alloc_const_string(proto_id, u32::from(name_idx))
                             .and_then(|key_h| {
-                                crate::builtins::proxy_set_with_handle(self, h, key_h, v, receiver)
+                                let ok = crate::builtins::proxy_set_with_handle(
+                                    self, h, key_h, v, receiver,
+                                )?;
+                                if !ok && self.is_current_frame_strict() {
+                                    return Err(EcmaError::TypeError(
+                                        "'set' on proxy: trap returned falsish".into(),
+                                    ));
+                                }
+                                Ok(())
                             });
                         ip = self.frames[frame_idx].ip;
-                        r.map(|_| None)
+                        r.map(|()| None)
                     } else {
                         self.frames[frame_idx].ip = ip;
                         let r = self.exec_one(frame_idx, proto_id, op);
@@ -3098,7 +3106,12 @@ impl Vm {
                     && h.kind() == HeapKind::Proxy
                 {
                     let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
-                    let _ = crate::builtins::proxy_set_with_handle(self, h, key_h, v, receiver)?;
+                    let ok = crate::builtins::proxy_set_with_handle(self, h, key_h, v, receiver)?;
+                    if !ok && self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(
+                            "'set' on proxy: trap returned falsish".into(),
+                        ));
+                    }
                 } else if self
                     .protos
                     .get(proto_id as usize)

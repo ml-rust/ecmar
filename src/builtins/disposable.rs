@@ -362,6 +362,110 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
+/// Installs `%AsyncIteratorPrototype%[Symbol.asyncDispose]`.
+pub(crate) fn install_async_iterator_dispose(
+    vm: &mut Vm,
+    async_gen_proto: Handle,
+) -> EcmaResult<()> {
+    let Some(async_iter_proto) = (match vm.heap.get(async_gen_proto) {
+        Some(HeapObject::Object(o)) => o.proto,
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let Some(sym_key) = well_known_symbol_key(vm, "asyncDispose") else {
+        return Ok(());
+    };
+    let method = vm.alloc_builtin(async_iterator_async_dispose)?;
+    if let Some(h) = method.as_handle() {
+        let bag = vm.resolve_prop_target(h)?;
+        let ro_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+        let _ = vm.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_int(0),
+            ro_desc,
+            &mut vm.shapes,
+        )?;
+        let name_val = vm.heap.alloc_string("[Symbol.asyncDispose]")?;
+        let _ = vm
+            .heap
+            .define_property(bag, "name", name_val, ro_desc, &mut vm.shapes)?;
+    }
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let _ = vm
+        .heap
+        .define_property(async_iter_proto, &sym_key, method, desc, &mut vm.shapes)?;
+    Ok(())
+}
+
+fn async_iterator_async_dispose_unwrap(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    Ok(JsValue::undefined())
+}
+
+fn async_iterator_async_dispose(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let ret_val = match vm.get_property(this, "return") {
+        Ok(v) => v,
+        Err(e) => {
+            let reason = ecma_error_to_js_value(vm, e)?;
+            return alloc_promise_settled(vm, PromiseState::Rejected(reason));
+        }
+    };
+    if ret_val.is_nullish() {
+        return alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()));
+    }
+    if !Vm::is_callable_value(ret_val) {
+        let reason =
+            ecma_error_to_js_value(vm, EcmaError::TypeError("return is not a function".into()))?;
+        return alloc_promise_settled(vm, PromiseState::Rejected(reason));
+    }
+    let result = match vm.call_value(ret_val, this, &[]) {
+        Ok(v) => v,
+        Err(e) => {
+            let reason = ecma_error_to_js_value(vm, e)?;
+            return alloc_promise_settled(vm, PromiseState::Rejected(reason));
+        }
+    };
+    if let Some(rh) = result.as_handle()
+        && let Some(HeapObject::Promise(p)) = vm.heap.get(rh)
+    {
+        return match p.state {
+            PromiseState::Rejected(reason) => {
+                alloc_promise_settled(vm, PromiseState::Rejected(reason))
+            }
+            PromiseState::Fulfilled(_) => {
+                alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()))
+            }
+            PromiseState::Pending => {
+                let unwrap_fn = vm.alloc_builtin(async_iterator_async_dispose_unwrap)?;
+                let then_fn = match vm.get_property(result, "then") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let reason = ecma_error_to_js_value(vm, e)?;
+                        return alloc_promise_settled(vm, PromiseState::Rejected(reason));
+                    }
+                };
+                match vm.call_value(then_fn, result, &[unwrap_fn]) {
+                    Ok(p) => Ok(p),
+                    Err(e) => {
+                        let reason = ecma_error_to_js_value(vm, e)?;
+                        alloc_promise_settled(vm, PromiseState::Rejected(reason))
+                    }
+                }
+            }
+        };
+    }
+    alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()))
+}
+
 // ---------------------------------------------------------------------------
 // DisposableStack
 // ---------------------------------------------------------------------------

@@ -260,16 +260,21 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
             || in_class_field_init
             || !param_names.is_empty())
     {
-        if source.trim().is_empty() {
+        let stripped = if strict {
+            Vm::strip_hashbang(&source)
+        } else {
+            &source
+        };
+        if stripped.trim().is_empty() {
             return Ok(JsValue::undefined());
         }
         vm.pending_exception = None;
         let eval_src = if strict {
-            format!("\"use strict\";\n{source}")
+            format!("\"use strict\";\n{stripped}")
         } else {
             source.clone()
         };
-        let program = crate::parser::Parser::parse_direct_eval_source(
+        let mut program = crate::parser::Parser::parse_direct_eval_source(
             &eval_src,
             strict,
             allow_super_property,
@@ -278,6 +283,9 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
             in_class_field_init,
             &param_names,
         )?;
+        if strict && !program.body.is_empty() {
+            program.body.insert(1, Vm::void_zero_stmt());
+        }
         let (mut new_protos, entry_id) = crate::compiler::Compiler::compile(&program)?;
         let base_id = vm.rebase_and_load_protos(&mut new_protos);
         return vm.run_script(base_id + entry_id);

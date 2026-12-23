@@ -1983,7 +1983,7 @@ impl Vm {
         None
     }
 
-    fn is_current_frame_strict(&self) -> bool {
+    pub(super) fn is_current_frame_strict(&self) -> bool {
         self.frames
             .last()
             .and_then(|f| self.protos.get(f.proto_id as usize))
@@ -2474,9 +2474,14 @@ impl Vm {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
                 {
-                    if let Some(setter_opt) = self.find_own_accessor_setter(bag, name) {
-                        if let Some(setter) = setter_opt.flatten() {
+                    if let Some(Some(setter_opt)) = self.find_own_accessor_setter(bag, name) {
+                        if let Some(setter) = setter_opt {
                             let _ = self.call_value(setter, obj, &[val])?;
+                        } else if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot set property '{name}' which has only a getter{}",
+                                self.format_stack_suffix()
+                            )));
                         }
                         return Ok(());
                     }
@@ -2782,9 +2787,14 @@ impl Vm {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
                 {
-                    if let Some(setter_opt) = self.find_own_accessor_setter(bag, name) {
-                        if let Some(setter) = setter_opt.flatten() {
+                    if let Some(Some(setter_opt)) = self.find_own_accessor_setter(bag, name) {
+                        if let Some(setter) = setter_opt {
                             let _ = self.call_value(setter, obj, &[val])?;
+                        } else if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot set property '{name}' which has only a getter{}",
+                                self.format_stack_suffix()
+                            )));
                         }
                         return Ok(());
                     }
@@ -3712,6 +3722,33 @@ impl Vm {
                     }
                     guard += 1;
                     match self.heap.get(h) {
+                        Some(HeapObject::Proxy(_)) => {
+                            let key = self.heap.alloc_string(idx_str)?;
+                            let ok = if let Some(kh) = key.as_handle() {
+                                crate::builtins::proxy_set_with_handle(
+                                    self,
+                                    h,
+                                    kh,
+                                    val,
+                                    JsValue::from_handle(handle),
+                                )?
+                            } else {
+                                crate::builtins::proxy_set(
+                                    self,
+                                    h,
+                                    key,
+                                    val,
+                                    JsValue::from_handle(handle),
+                                )?
+                            };
+                            if !ok && self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "'set' on proxy: trap returned falsish for property '{idx_str}'{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
                         Some(HeapObject::Object(o)) => {
                             if let Some((_, desc)) =
                                 self.heap.get_property_descriptor(h, idx_str, &self.shapes)

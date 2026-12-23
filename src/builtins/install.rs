@@ -97,6 +97,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.generator_proto = Some(gen_proto);
     vm.async_generator_proto = Some(async_gen_proto);
     generator::install(vm, gen_proto, async_gen_proto)?;
+    disposable::install_async_iterator_dispose(vm, async_gen_proto)?;
     if let Some(HeapObject::Object(o)) = vm.heap.get_mut(gen_proto) {
         o.proto = Some(iter_proto);
     }
@@ -153,10 +154,8 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         )?;
         if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
             && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
-            && let Some(sym_h) = tag_sym.as_handle()
-            && let Some(HeapObject::Symbol(sym)) = vm.heap.get(sym_h)
         {
-            let tag_key = format!("@@sym:{}", sym.id);
+            let tag_key = vm.to_property_key(tag_sym).into_owned();
             let tag_val = vm.heap.alloc_string("AsyncFunction")?;
             let _ = vm.heap.define_property(
                 async_fn_proto,

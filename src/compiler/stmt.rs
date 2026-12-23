@@ -1989,6 +1989,7 @@ impl Compiler {
             && extra_stmts.is_empty()
             && bind_this_as.is_none()
             && effective_super.is_none()
+            && self.private_scopes.is_empty()
             && self.cur()?.with_depth == 0
             && func.body.len() >= 3;
         if can_defer

@@ -2197,6 +2197,7 @@ impl Compiler {
                     });
                     if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
                         self.compile_expr_named(value, dst, name)?;
+                        self.emit_check_with_prop_still_exists(obj_reg, name_idx, name)?;
                         let set_ic = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.emit(OpCode::SetPropIc {
                             obj: obj_reg,
@@ -2220,6 +2221,7 @@ impl Compiler {
                     self.compile_expr(value, rhs)?;
                     let inst = Self::compound_assign_op(op, dst, old, rhs);
                     self.cur_mut()?.emit(inst);
+                    self.emit_check_with_prop_still_exists(obj_reg, name_idx, name)?;
                     let set_ic = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.emit(OpCode::SetPropIc {
                         obj: obj_reg,
@@ -2506,6 +2508,41 @@ impl Compiler {
         let inst = Self::compound_assign_op(op, dst, old, rhs);
         self.cur_mut()?.emit(inst);
         self.emit_write_target(target, dst)
+    }
+
+    /// ECMA-262 §9.1.1.2.5 (`SetMutableBinding` for Object Environment Records):
+    /// in strict mode, throw `ReferenceError` if a `with`-resolved property was
+    /// deleted before `PutValue`.
+    fn emit_check_with_prop_still_exists(
+        &mut self,
+        obj_reg: u16,
+        name_idx: u16,
+        name: &str,
+    ) -> EcmaResult<()> {
+        if !self.cur()?.is_strict {
+            return Ok(());
+        }
+        self.with_saved_regs(|c| {
+            let key_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::LoadConst {
+                dst: key_reg,
+                idx: name_idx,
+            });
+            let exists_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::In {
+                dst: exists_reg,
+                a: key_reg,
+                b: obj_reg,
+            });
+            let j_exists = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: exists_reg,
+                target: 0,
+            });
+            c.emit_throw_ref_error(&format!("{name} is not defined"))?;
+            let exists_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_exists, exists_pc);
+            Ok(())
+        })
     }
 
     fn emit_write_target(&mut self, target: &Expr, val_reg: u16) -> EcmaResult<()> {

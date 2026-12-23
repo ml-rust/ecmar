@@ -63,10 +63,7 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
-        ctor: |vm, _, _args| {
-            let h = vm.heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
-            Ok(JsValue::from_handle(h))
-        },
+        ctor: wm_ctor,
         prototype: proto,
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
@@ -74,6 +71,152 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     crate::builtins::intl::set_to_string_tag(vm, proto, "WeakMap")?;
     vm.globals.insert("WeakMap".into(), ctor);
     Ok(())
+}
+
+fn is_js_object(val: JsValue) -> bool {
+    val.as_handle().is_some_and(|h| {
+        !matches!(
+            h.kind(),
+            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+        )
+    })
+}
+
+fn close_iterator_silent(vm: &mut Vm, iter_val: JsValue) {
+    if let Ok(ret) = vm.get_property(iter_val, "return")
+        && Vm::is_callable_value(ret)
+    {
+        let _ = vm.call_value(ret, iter_val, &[]);
+    }
+}
+
+fn wm_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this
+        .as_handle()
+        .is_none_or(|h| h.kind() != HeapKind::Object)
+        || this.as_handle() == vm.global_this.as_handle()
+    {
+        return Err(EcmaError::TypeError(
+            "Constructor WeakMap requires 'new'".into(),
+        ));
+    }
+    let h = vm.heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
+    let wm_val = JsValue::from_handle(h);
+    if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
+        let root_mark = vm.save_roots();
+        vm.push_root(wm_val);
+        let res = populate_weak_map_from_iterable(vm, wm_val, iter);
+        vm.restore_roots(root_mark);
+        res?;
+    }
+    Ok(wm_val)
+}
+
+fn populate_weak_map_from_iterable(vm: &mut Vm, wm_val: JsValue, iter: JsValue) -> EcmaResult<()> {
+    let root_mark = vm.save_roots();
+    vm.push_root(wm_val);
+    let res = (|| -> EcmaResult<()> {
+        let adder = vm.get_property(wm_val, "set")?;
+        if !Vm::is_callable_value(adder) {
+            return Err(EcmaError::TypeError("WeakMap set is not a function".into()));
+        }
+        vm.push_root(adder);
+        let sym_ctor = vm
+            .globals
+            .get("Symbol")
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Object is not iterable".into()))?;
+        let iter_sym = vm.get_property(sym_ctor, "iterator")?;
+        let iter_key = vm.to_property_key(iter_sym).into_owned();
+        let iter_method = vm.get_property(iter, &iter_key)?;
+        if !Vm::is_callable_value(iter_method) {
+            return Err(EcmaError::TypeError("Object is not iterable".into()));
+        }
+        let iter_val = vm.call_value(iter_method, iter, &[])?;
+        if !is_js_object(iter_val) {
+            return Err(EcmaError::TypeError(
+                "Iterator result is not an object".into(),
+            ));
+        }
+        vm.push_root(iter_val);
+        let next_method = vm.get_property(iter_val, "next")?;
+        if !Vm::is_callable_value(next_method) {
+            return Err(EcmaError::TypeError(
+                "Iterator next is not a function".into(),
+            ));
+        }
+        vm.push_root(next_method);
+        loop {
+            let iter_mark = vm.save_roots();
+            let step = match vm.call_value(next_method, iter_val, &[]) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            if !is_js_object(step) {
+                vm.restore_roots(iter_mark);
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            }
+            vm.push_root(step);
+            let done = match vm.get_prop_ic(step, "done", u32::MAX, 0) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            if vm.is_truthy(done) {
+                vm.restore_roots(iter_mark);
+                break;
+            }
+            let item = match vm.get_prop_ic(step, "value", u32::MAX, 0) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            vm.push_root(item);
+            if !is_js_object(item) {
+                close_iterator_silent(vm, iter_val);
+                vm.restore_roots(iter_mark);
+                return Err(EcmaError::TypeError(
+                    "Iterator value is not an entry object".into(),
+                ));
+            }
+            let k = match vm.get_prop_ic(item, "0", u32::MAX, 0) {
+                Ok(val) => val,
+                Err(e) => {
+                    close_iterator_silent(vm, iter_val);
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            vm.push_root(k);
+            let v = match vm.get_prop_ic(item, "1", u32::MAX, 0) {
+                Ok(val) => val,
+                Err(e) => {
+                    close_iterator_silent(vm, iter_val);
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            vm.push_root(v);
+            if let Err(e) = vm.call_value(adder, wm_val, &[k, v]) {
+                close_iterator_silent(vm, iter_val);
+                vm.restore_roots(iter_mark);
+                return Err(e);
+            }
+            vm.restore_roots(iter_mark);
+        }
+        Ok(())
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn wm_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

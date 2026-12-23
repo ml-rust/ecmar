@@ -1538,10 +1538,12 @@ impl Vm {
                     self.format_not_a_function(ctor)
                 )));
             };
-            // ES2024 CreateDynamicFunction parses arguments before calling
-            // GetPrototypeFromConstructor(newTarget, "%Function.prototype%").
+            // ES2024 CreateDynamicFunction, RegExp, and TypedArray read/validate
+            // arguments before calling GetPrototypeFromConstructor(newTarget, ...).
             let defer_proto_lookup = new_target.is_some_and(|nt| !nt.is_nullish())
-                && self.globals.get("Function") == Some(&ctor);
+                && (self.globals.get("Function") == Some(&ctor)
+                    || self.globals.get("RegExp") == Some(&ctor)
+                    || self.typed_array_protos.contains(&Some(proto)));
             let mut final_proto = if defer_proto_lookup {
                 proto
             } else if let Some(nt) = new_target

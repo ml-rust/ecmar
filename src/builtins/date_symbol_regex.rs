@@ -661,7 +661,7 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
     }
     let annex_b = preprocess_annex_b_backrefs(source, has_u_or_v);
     let v_sets = if parsed.unicode_sets {
-        preprocess_unicode_sets_char_classes(&annex_b)?
+        preprocess_unicode_sets_char_classes(&annex_b, parsed.ignore_case)?
     } else {
         Cow::Borrowed(annex_b.as_ref())
     };
@@ -1206,6 +1206,31 @@ fn set_regexp_last_index_strict(vm: &mut Vm, handle: Handle, next: usize) -> Ecm
     Ok(())
 }
 
+fn get_regexp_last_index_value(vm: &mut Vm, rx: JsValue) -> EcmaResult<JsValue> {
+    if let Some(h) = rx.as_handle()
+        && h.kind() == crate::value::HeapKind::RegExp
+    {
+        if vm.array_props_len > 0
+            && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
+            && let Some((val, desc)) = vm
+                .heap
+                .get_property_descriptor(bag, "lastIndex", &vm.shapes)
+        {
+            return match desc.kind {
+                crate::property::PropertyKind::Data => Ok(val),
+                crate::property::PropertyKind::Accessor { getter, .. } => match getter {
+                    Some(getter_fn) => vm.call_value(getter_fn, rx, &[]),
+                    None => Ok(JsValue::undefined()),
+                },
+            };
+        }
+        if let Some(HeapObject::RegExp(re)) = vm.heap.get(h) {
+            return Ok(Vm::number_to_value(re.last_index as f64));
+        }
+    }
+    vm.get_property(rx, "lastIndex")
+}
+
 fn get_regexp_last_index(
     vm: &mut Vm,
     this: JsValue,
@@ -1335,7 +1360,7 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         let match_str_val = vm.heap.alloc_string(&match_str)?;
         matches.push(match_str_val);
         if match_str.is_empty() {
-            let li_val = vm.get_property(this, "lastIndex")?;
+            let li_val = get_regexp_last_index_value(vm, this)?;
             let this_index = to_length_checked(vm, li_val)?;
             let next_index = advance_string_index(&s, this_index, full_unicode);
             set_last_index_strict(vm, this, Vm::number_to_value(next_index as f64))?;
@@ -1353,14 +1378,14 @@ fn regexp_symbol_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
-    let prev_last_index = vm.get_property(this, "lastIndex")?;
+    let prev_last_index = get_regexp_last_index_value(vm, this)?;
     let zero = JsValue::from_int(0);
     if !same_value_js(vm, prev_last_index, zero) {
         set_last_index_strict(vm, this, zero)?;
     }
 
     let result = regexp_exec_abstract(vm, this, s_val)?;
-    let current_last_index = vm.get_property(this, "lastIndex")?;
+    let current_last_index = get_regexp_last_index_value(vm, this)?;
     if !same_value_js(vm, current_last_index, prev_last_index) {
         set_last_index_strict(vm, this, prev_last_index)?;
     }
@@ -1530,7 +1555,7 @@ pub(super) fn regexp_symbol_replace(
         let match_val = vm.get_property(result, "0")?;
         let match_str = to_string_checked(vm, match_val)?;
         if match_str.is_empty() {
-            let li_val = vm.get_property(this, "lastIndex")?;
+            let li_val = get_regexp_last_index_value(vm, this)?;
             let this_index = to_length_checked(vm, li_val)?;
             let next_index = advance_string_index(&s, this_index, full_unicode);
             set_last_index_strict(vm, this, Vm::number_to_value(next_index as f64))?;
@@ -1670,7 +1695,7 @@ fn regexp_string_iterator_next(
     let match_str_val = vm.get_property(match_val, "0")?;
     let match_str = to_string_checked(vm, match_str_val)?;
     if match_str.is_empty() {
-        let li_val = vm.get_property(matcher, "lastIndex")?;
+        let li_val = get_regexp_last_index_value(vm, matcher)?;
         let this_index = to_length_checked(vm, li_val)?;
         let s_str = to_string_checked(vm, s_val)?;
         let next_index = advance_string_index(&s_str, this_index, full_unicode);
@@ -5469,6 +5494,103 @@ fn v_ranges_complement(a: &[(u32, u32)]) -> Vec<(u32, u32)> {
     v_ranges_diff(&ALL_SCALARS, a)
 }
 
+fn v_simple_case_fold_char(ch: char) -> char {
+    match ch {
+        '\u{017F}' => 's',
+        '\u{212A}' => 'k',
+        '\u{2126}' => '\u{03C9}',
+        '\u{212B}' => '\u{00E5}',
+        '\u{00B5}' => '\u{03BC}',
+        '\u{03C2}' => '\u{03C3}',
+        '\u{03D0}' => '\u{03B2}',
+        '\u{03D1}' => '\u{03B8}',
+        '\u{03D5}' => '\u{03C6}',
+        '\u{03D6}' => '\u{03C0}',
+        '\u{03F0}' => '\u{03BA}',
+        '\u{03F1}' => '\u{03C1}',
+        '\u{03F5}' => '\u{03B5}',
+        '\u{1E9B}' => '\u{1E61}',
+        _ if ch.is_ascii_uppercase() => ch.to_ascii_lowercase(),
+        _ => {
+            let mut it = ch.to_lowercase();
+            match (it.next(), it.next()) {
+                (Some(c), None) => c,
+                _ => ch,
+            }
+        }
+    }
+}
+
+fn v_simple_case_fold_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        out.push(v_simple_case_fold_char(ch));
+    }
+    out
+}
+
+fn v_expand_case_fold_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    const ALL_SCALARS: [(u32, u32); 2] = [(0x0000, 0xD7FF), (0xE000, 0x10FFFF)];
+    if ranges.is_empty() || ranges == ALL_SCALARS {
+        return ranges.to_vec();
+    }
+    const MULTI_GROUPS: &[&[u32]] = &[
+        &[0x0053, 0x0073, 0x017F], // S, s, ſ
+        &[0x004B, 0x006B, 0x212A], // K, k, K
+        &[0x03A9, 0x03C9, 0x2126], // Ω, ω, Ω
+        &[0x00C5, 0x00E5, 0x212B], // Å, å, Å
+        &[0x039C, 0x03BC, 0x00B5], // Μ, μ, µ
+        &[0x03A3, 0x03C3, 0x03C2], // Σ, σ, ς
+        &[0x0392, 0x03B2, 0x03D0], // Β, β, ϐ
+        &[0x0398, 0x03B8, 0x03D1], // Θ, θ, ϑ
+        &[0x03A6, 0x03C6, 0x03D5], // Φ, φ, ϕ
+        &[0x03A0, 0x03C0, 0x03D6], // Π, π, ϖ
+        &[0x039A, 0x03BA, 0x03F0], // Κ, κ, ϰ
+        &[0x03A1, 0x03C1, 0x03F1], // Ρ, ρ, ϱ
+        &[0x0395, 0x03B5, 0x03F5], // Ε, ε, ϵ
+        &[0x1E60, 0x1E61, 0x1E9B], // Ṡ, ṡ, ẛ
+    ];
+    let mut out = ranges.to_vec();
+    for &(lo, hi) in ranges {
+        if lo <= 0x005A && hi >= 0x0041 {
+            out.push((lo.max(0x0041) + 0x20, hi.min(0x005A) + 0x20));
+        }
+        if lo <= 0x007A && hi >= 0x0061 {
+            out.push((lo.max(0x0061) - 0x20, hi.min(0x007A) - 0x20));
+        }
+        for group in MULTI_GROUPS {
+            if group.iter().any(|&cp| lo <= cp && cp <= hi) {
+                for &m in *group {
+                    out.push((m, m));
+                }
+            }
+        }
+        if hi >= 0x0080 {
+            let nlo = lo.max(0x0080);
+            if hi.saturating_sub(nlo) <= 4096 {
+                for cp in nlo..=hi {
+                    let Some(ch) = char::from_u32(cp) else {
+                        continue;
+                    };
+                    let mut lc = ch.to_lowercase();
+                    if let (Some(c), None) = (lc.next(), lc.next())
+                        && c != ch
+                    {
+                        out.push((c as u32, c as u32));
+                    }
+                    let mut uc = ch.to_uppercase();
+                    if let (Some(c), None) = (uc.next(), uc.next())
+                        && c != ch
+                    {
+                        out.push((c as u32, c as u32));
+                    }
+                }
+            }
+        }
+    }
+    v_normalize_ranges(out)
+}
+
 fn v_js_whitespace_ranges() -> Vec<(u32, u32)> {
     vec![
         (0x0009, 0x000D), // \t \n \v \f \r
@@ -5585,10 +5707,6 @@ enum VCharSetExpr {
 impl VCharSetExpr {
     fn empty() -> Self {
         Self::Ranges(Vec::new())
-    }
-
-    fn single(cp: u32) -> Self {
-        Self::Ranges(vec![(cp, cp)])
     }
 
     fn is_empty(&self) -> bool {
@@ -6015,7 +6133,11 @@ fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
     }
 }
 
-fn v_parse_string_disjunction(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeClassSet> {
+fn v_parse_string_disjunction(
+    chars: &[char],
+    i: &mut usize,
+    ignore_case: bool,
+) -> EcmaResult<VUnicodeClassSet> {
     // Expects chars[*i..] to start with "\q{"
     *i += 3;
     let mut set = VUnicodeClassSet::empty();
@@ -6033,6 +6155,9 @@ fn v_parse_string_disjunction(chars: &[char], i: &mut usize) -> EcmaResult<VUnic
                 if let (Some(only), None) = (iter.next(), iter.next()) {
                     let cp = only as u32;
                     ranges.push((cp, cp));
+                } else if ignore_case {
+                    let folded = v_simple_case_fold_str(&current);
+                    set.strings.insert(folded);
                 } else {
                     set.strings.insert(std::mem::take(&mut current));
                 }
@@ -6052,14 +6177,24 @@ fn v_parse_string_disjunction(chars: &[char], i: &mut usize) -> EcmaResult<VUnic
             }
         }
     }
-    set.chars = VCharSetExpr::Ranges(v_normalize_ranges(ranges));
+    let norm = v_normalize_ranges(ranges);
+    let final_ranges = if ignore_case {
+        v_expand_case_fold_ranges(&norm)
+    } else {
+        norm
+    };
+    set.chars = VCharSetExpr::Ranges(final_ranges);
     Ok(set)
 }
 
-fn v_parse_class_operand(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeClassSet> {
+fn v_parse_class_operand(
+    chars: &[char],
+    i: &mut usize,
+    ignore_case: bool,
+) -> EcmaResult<VUnicodeClassSet> {
     let ch = chars[*i];
     if ch == '[' {
-        return v_parse_class_set(chars, i);
+        return v_parse_class_set(chars, i, ignore_case);
     }
     if ch == '\\' {
         let Some(&next) = chars.get(*i + 1) else {
@@ -6080,19 +6215,21 @@ fn v_parse_class_operand(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeCl
                     v_ranges_complement(&[(0x30, 0x39)]),
                 )));
             }
-            'w' => {
+            'w' | 'W' => {
                 *i += 2;
-                return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(vec![
-                    (0x30, 0x39),
-                    (0x41, 0x5A),
-                    (0x5F, 0x5F),
-                    (0x61, 0x7A),
-                ])));
-            }
-            'W' => {
-                *i += 2;
+                let base = [(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)];
+                let expanded = if ignore_case {
+                    v_expand_case_fold_ranges(&base)
+                } else {
+                    base.to_vec()
+                };
+                let final_ranges = if next == 'W' {
+                    v_ranges_complement(&expanded)
+                } else {
+                    expanded
+                };
                 return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(
-                    v_ranges_complement(&[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)]),
+                    final_ranges,
                 )));
             }
             's' => {
@@ -6108,7 +6245,7 @@ fn v_parse_class_operand(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeCl
                 )));
             }
             'q' if chars.get(*i + 2) == Some(&'{') => {
-                return v_parse_string_disjunction(chars, i);
+                return v_parse_string_disjunction(chars, i, ignore_case);
             }
             'p' | 'P' if chars.get(*i + 2) == Some(&'{') => {
                 let negated = next == 'P';
@@ -6137,10 +6274,15 @@ fn v_parse_class_operand(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeCl
                     });
                 }
                 if let Some(ranges) = v_known_property_ranges(&expr) {
-                    let final_ranges = if negated {
-                        v_ranges_complement(&ranges)
+                    let expanded = if ignore_case {
+                        v_expand_case_fold_ranges(&ranges)
                     } else {
                         ranges
+                    };
+                    let final_ranges = if negated {
+                        v_ranges_complement(&expanded)
+                    } else {
+                        expanded
                     };
                     return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(
                         final_ranges,
@@ -6179,16 +6321,26 @@ fn v_parse_class_operand(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeCl
                 "Invalid RegExp: range out of order in character class".into(),
             ));
         }
-        return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(vec![(
-            lo, hi,
-        )])));
+        let ranges = if ignore_case {
+            v_expand_case_fold_ranges(&[(lo, hi)])
+        } else {
+            vec![(lo, hi)]
+        };
+        return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(ranges)));
     }
-    Ok(VUnicodeClassSet::from_chars(VCharSetExpr::single(
-        first as u32,
-    )))
+    let ranges = if ignore_case {
+        v_expand_case_fold_ranges(&[(first as u32, first as u32)])
+    } else {
+        vec![(first as u32, first as u32)]
+    };
+    Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(ranges)))
 }
 
-fn v_parse_class_set(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeClassSet> {
+fn v_parse_class_set(
+    chars: &[char],
+    i: &mut usize,
+    ignore_case: bool,
+) -> EcmaResult<VUnicodeClassSet> {
     *i += 1; // consume '['
     let negated = if chars.get(*i) == Some(&'^') {
         *i += 1;
@@ -6215,7 +6367,7 @@ fn v_parse_class_set(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeClassS
             *i += 2;
             continue;
         }
-        let operand = v_parse_class_operand(chars, i)?;
+        let operand = v_parse_class_operand(chars, i, ignore_case)?;
         acc = Some(match (acc, pending_op.take()) {
             (None, _) => operand,
             (Some(lhs), Some('&')) => VUnicodeClassSet::intersect(lhs, operand),
@@ -6228,7 +6380,10 @@ fn v_parse_class_set(chars: &[char], i: &mut usize) -> EcmaResult<VUnicodeClassS
     ))
 }
 
-fn preprocess_unicode_sets_char_classes(pattern: &str) -> EcmaResult<Cow<'_, str>> {
+fn preprocess_unicode_sets_char_classes(
+    pattern: &str,
+    ignore_case: bool,
+) -> EcmaResult<Cow<'_, str>> {
     if !pattern.contains('[') {
         return Ok(Cow::Borrowed(pattern));
     }
@@ -6247,7 +6402,7 @@ fn preprocess_unicode_sets_char_classes(pattern: &str) -> EcmaResult<Cow<'_, str
                 }
             }
             '[' => {
-                let set = v_parse_class_set(&chars, &mut i)?;
+                let set = v_parse_class_set(&chars, &mut i, ignore_case)?;
                 set.emit(&mut out);
             }
             ch => {
