@@ -302,7 +302,7 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
         if depth > MAX_PROTO_DEPTH || h.kind() != HeapKind::Object {
             return false;
         }
-        if Some(h) == vm.global_this.as_handle() {
+        if vm.is_global_object(h) {
             return false;
         }
         depth += 1;

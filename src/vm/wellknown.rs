@@ -107,7 +107,7 @@ impl Vm {
     /// is absent.
     #[inline]
     pub(crate) fn own_data_fast(&self, h: Handle, key: PropertyKey) -> Option<JsValue> {
-        if h.kind() != HeapKind::Object || self.global_this.as_handle() == Some(h) {
+        if h.kind() != HeapKind::Object || self.is_global_object(h) {
             return None;
         }
         let o = self.heap.obj(h)?;

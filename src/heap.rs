@@ -2060,6 +2060,10 @@ pub struct Heap {
     /// Off-heap function data bytes (bytecode, constants, inline caches) that contribute
     /// only to the full-GC trigger and never to `max_heap_bytes` / OOM checks.
     external_bytes: usize,
+    /// Realm that new cells belong to.
+    pub(crate) realm_tag: u32,
+    /// Realm of each built-in instance created outside the first realm.
+    pub(crate) realm_of: crate::fxhash::FxHashMap<Handle, u32>,
     /// Live-byte level at which the next full GC runs.
     next_full_trigger: usize,
     gc_runs: u64,
@@ -2094,6 +2098,8 @@ impl Heap {
             max_heap_bytes,
             side_bytes: 0,
             external_bytes: 0,
+            realm_tag: 0,
+            realm_of: crate::fxhash::FxHashMap::default(),
             next_full_trigger: Self::initial_full_trigger(0, max_heap_bytes),
             gc_runs: 0,
             full_gc_runs: 0,
@@ -2824,6 +2830,27 @@ impl Heap {
 
     /// Allocates a heap object, failing closed with [`EcmaError::OutOfMemory`] if capped.
     pub fn alloc(&mut self, obj: HeapObject) -> EcmaResult<Handle> {
+        let h = self.alloc_cell(obj)?;
+        // Other kinds store their prototype, or take the realm from their code.
+        if self.realm_tag != 0
+            && !matches!(
+                h.kind(),
+                HeapKind::Object
+                    | HeapKind::String
+                    | HeapKind::Symbol
+                    | HeapKind::BigInt
+                    | HeapKind::Context
+                    | HeapKind::Function
+                    | HeapKind::NativeFn
+                    | HeapKind::Proxy
+            )
+        {
+            self.realm_of.insert(h, self.realm_tag);
+        }
+        Ok(h)
+    }
+
+    fn alloc_cell(&mut self, obj: HeapObject) -> EcmaResult<Handle> {
         let side_cost = obj.side_cost();
         self.check_budget(obj.byte_size())?;
         match obj {

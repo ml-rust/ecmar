@@ -5,6 +5,7 @@ mod exec_helpers;
 mod frame;
 mod ops;
 mod promise;
+mod realms;
 mod runtime_ops;
 mod state;
 pub mod validity;
@@ -27,6 +28,7 @@ pub(crate) use runtime_ops::js_pow;
 #[cfg(feature = "jit")]
 pub(crate) use state::FrameExit;
 
+pub use realms::RealmId;
 #[cfg(feature = "jit")]
 pub(crate) use state::GcReason;
 pub(crate) use state::lookup_regexp_results_cache_slice;

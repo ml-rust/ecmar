@@ -211,7 +211,7 @@ fn alloc_iter_sub_proto(
 
 /// Returns the ECMAScript `[[Prototype]]` for a `HeapKind::Iterator` handle.
 pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
-    let iter_proto = vm.iterator_proto?;
+    let iter_proto = vm.effective_builtin_proto(h, vm.iterator_proto)?;
     let key = match vm.heap.iterator(h) {
         Some(it) => match it.source {
             IteratorSource::Array { .. }
@@ -877,7 +877,7 @@ pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<O
         && let Some(o) = vm.heap.obj(sh)
         && !o.is_dict()
         && o.shape().is_plain()
-        && vm.global_this.as_handle() != Some(sh)
+        && !vm.is_global_object(sh)
     {
         let (done_opt, val_opt) = if vm.iter_result_shape == Some(o.shape()) {
             (
@@ -1445,7 +1445,7 @@ fn is_js_object(val: JsValue) -> bool {
 
 fn is_iterator_instance(vm: &Vm, h: Handle) -> bool {
     if matches!(h.kind(), HeapKind::Iterator | HeapKind::Generator) {
-        return true;
+        return !vm.multi_realm() || vm.realm_of(h) == vm.cur_realm;
     }
     let Some(iter_proto) = vm.iterator_proto else {
         return false;

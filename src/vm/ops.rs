@@ -1274,9 +1274,7 @@ impl Vm {
                     }
                 }
 
-                if Some(handle) == self.global_this.as_handle()
-                    && let Some(&gval) = self.globals.get(name)
-                {
+                if let Some(&gval) = self.globals_of(handle).and_then(|g| g.get(name)) {
                     return Ok(gval);
                 }
                 // Prototype chain walk.
@@ -1998,6 +1996,7 @@ impl Vm {
                 } else {
                     self.generator_proto
                 };
+                let proto = self.effective_builtin_proto(handle, proto);
                 self.get_proto_property(proto, obj, name)
             }
             HeapKind::Function => {
@@ -2717,7 +2716,10 @@ impl Vm {
 
     #[inline]
     fn sync_global_this_write(&mut self, handle: Handle, name: &str, val: JsValue) {
-        if Some(handle) == self.global_this.as_handle() && self.globals.contains_key(name) {
+        if self
+            .globals_of(handle)
+            .is_some_and(|g| g.contains_key(name))
+        {
             if matches!(name, "NaN" | "Infinity" | "undefined")
                 && self
                     .heap
@@ -2734,7 +2736,9 @@ impl Vm {
                 None => true,
             };
             if writable_data {
-                self.globals.insert(name.to_owned(), val);
+                if let Some(t) = self.global_tables_mut(handle) {
+                    t.globals.insert(name.to_owned(), val);
+                }
                 self.bump_global_epoch();
             }
         }
@@ -2743,7 +2747,7 @@ impl Vm {
     /// Returns `true` if `handle.[[Set]](name, ...)` is blocked by a non-writable
     /// own or inherited data property (or a virtual read-only global).
     pub(super) fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
-        if Some(handle) == self.global_this.as_handle()
+        if self.is_global_object(handle)
             && matches!(name, "NaN" | "Infinity" | "undefined")
             && self
                 .heap
@@ -3891,9 +3895,7 @@ impl Vm {
                 if let Some(slot) = own_slot {
                     return self.read_object_slot(handle, slot, obj);
                 }
-                if Some(handle) == self.global_this.as_handle()
-                    && let Some(&gval) = self.globals.get(name.as_ref())
-                {
+                if let Some(&gval) = self.globals_of(handle).and_then(|g| g.get(name.as_ref())) {
                     return Ok(gval);
                 }
                 if proto.is_none() {
@@ -4340,7 +4342,7 @@ impl Vm {
                     }
                 };
                 let skip_setter = name != "__proto__"
-                    && Some(handle) != self.global_this.as_handle()
+                    && !self.is_global_object(handle)
                     && self.is_virtual_alloc_proto_clean()
                     && matches!(
                         self.heap.obj(handle),
@@ -5553,8 +5555,7 @@ impl Vm {
             }
             guard += 1;
             if h.kind() == HeapKind::Object
-                && Some(h) == self.global_this.as_handle()
-                && self.globals.contains_key(key_str)
+                && self.globals_of(h).is_some_and(|g| g.contains_key(key_str))
             {
                 return true;
             }
@@ -5632,8 +5633,9 @@ impl Vm {
                 }
                 guard += 1;
                 if h.kind() == HeapKind::Object
-                    && Some(h) == self.global_this.as_handle()
-                    && self.globals.contains_key(key_str.as_ref())
+                    && self
+                        .globals_of(h)
+                        .is_some_and(|g| g.contains_key(key_str.as_ref()))
                 {
                     return Ok(JsValue::from_bool(true));
                 }
@@ -5809,8 +5811,7 @@ impl Vm {
             }
             depth += 1;
             if ch.kind() == HeapKind::Object
-                && Some(ch) == self.global_this.as_handle()
-                && self.globals.contains_key(name)
+                && self.globals_of(ch).is_some_and(|g| g.contains_key(name))
             {
                 return Ok(Ok(true));
             }
@@ -5944,21 +5945,26 @@ impl Vm {
             }
             HeapKind::Object => {
                 let k = self.to_property_key(key).into_owned();
-                let is_global_this = Some(h) == self.global_this.as_handle();
+                let is_global_this = self.is_global_object(h);
                 if is_global_this
                     && self.heap.get_own_property(h, &k, &self.shapes).is_none()
-                    && self.globals.contains_key(&k)
+                    && self.globals_of(h).is_some_and(|g| g.contains_key(&k))
                 {
                     if matches!(k.as_str(), "NaN" | "Infinity" | "undefined") {
                         return Ok(false);
                     }
-                    self.globals.remove(&k);
+                    if let Some(t) = self.global_tables_mut(h) {
+                        t.globals.remove(&k);
+                    }
                     self.bump_global_epoch();
                     return Ok(true);
                 }
                 let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;
                 if deleted {
-                    if is_global_this && self.globals.remove(&k).is_some() {
+                    if self
+                        .global_tables_mut(h)
+                        .is_some_and(|t| t.globals.remove(&k).is_some())
+                    {
                         self.bump_global_epoch();
                     }
                     if self.heap.obj(h).is_some_and(|o| o.is_prototype()) {

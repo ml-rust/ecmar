@@ -877,7 +877,7 @@ impl Vm {
                 {
                     return None;
                 }
-                if Some(start) == self.global_this.as_handle() && self.globals.contains_key(key) {
+                if self.globals_of(start).is_some_and(|g| g.contains_key(key)) {
                     return None;
                 }
                 match self.heap.obj(start) {
@@ -1064,7 +1064,7 @@ impl Vm {
                 {
                     return true;
                 }
-                if Some(handle) == self.global_this.as_handle() && self.globals.contains_key(key) {
+                if self.globals_of(handle).is_some_and(|g| g.contains_key(key)) {
                     return true;
                 }
                 match self.heap.obj(handle) {
@@ -1161,7 +1161,7 @@ impl Vm {
                 self.effective_builtin_proto(handle, self.finalization_registry_proto)
             }
             HeapKind::BigInt => self.bigint_proto,
-            HeapKind::Iterator => self.iterator_proto,
+            HeapKind::Iterator => self.effective_builtin_proto(handle, self.iterator_proto),
             HeapKind::Context => return false,
             HeapKind::TypedArray => {
                 if let Some(n) = super::ops::canonical_numeric_index_string(key) {
@@ -1209,11 +1209,12 @@ impl Vm {
                     Some(g) => g.is_async,
                     _ => false,
                 };
-                if is_async {
+                let default = if is_async {
                     self.async_generator_proto
                 } else {
                     self.generator_proto
-                }
+                };
+                self.effective_builtin_proto(handle, default)
             }
             HeapKind::NativeFn => {
                 if let Some(id) = self.heap.native_fn(handle) {
@@ -1658,13 +1659,15 @@ impl Vm {
             }
             return Ok(None);
         }
+        let realm = self.realm_of(fn_handle);
         let parent_proto = if is_generator && is_async {
             self.async_generator_proto.or(self.object_proto)
         } else if is_generator {
             self.generator_proto.or(self.object_proto)
         } else {
             self.object_proto
-        };
+        }
+        .map(|p| self.intrinsic_in_realm(p, realm));
         let po = self.heap.alloc_object(parent_proto)?;
         if !is_generator {
             let desc = crate::property::PropertyDescriptor {
@@ -1771,6 +1774,17 @@ impl Vm {
         } else {
             None
         };
+        // Another realm would otherwise supply its own default prototype.
+        let closure_proto = if self.multi_realm() {
+            match (is_async, is_generator) {
+                (true, true) => self.async_generator_fn_proto,
+                (false, true) => self.generator_fn_proto,
+                (true, false) => self.async_fn_proto,
+                (false, false) => self.function_proto,
+            }
+        } else {
+            None
+        };
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
             proto_id: child_id,
             context,
@@ -1780,7 +1794,7 @@ impl Vm {
             prototype: None,
             props: None,
             super_ctor: None,
-            proto: None,
+            proto: closure_proto,
             bound_this,
             bound_new_target,
             captured_with_stack,
@@ -2095,6 +2109,10 @@ impl Vm {
                     self.format_not_a_function(ctor)
                 )));
             };
+            if let Some(realm) = self.foreign_callee(ch) {
+                return self
+                    .enter_realm(realm, |vm| vm.exec_new_with_target(ctor, args, new_target));
+            }
             // ES2024 CreateDynamicFunction, RegExp, and TypedArray read/validate
             // arguments before calling GetPrototypeFromConstructor(newTarget, ...).
             let defer_proto_lookup = new_target.is_some_and(|nt| !nt.is_nullish())
@@ -2116,7 +2134,7 @@ impl Vm {
                             HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
                         )
                     })
-                    .unwrap_or(proto)
+                    .unwrap_or_else(|| self.fallback_proto(nt, proto))
             } else {
                 proto
             };
@@ -2146,7 +2164,7 @@ impl Vm {
                             HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
                         )
                     })
-                    .unwrap_or(proto);
+                    .unwrap_or_else(|| self.fallback_proto(nt, proto));
                 self.mark_proto_chain_as_prototype(final_proto);
             }
             if is_constructor_object_override(result) {
@@ -2219,16 +2237,18 @@ impl Vm {
             )));
         }
         let ctor_proto = self.ensure_fn_prototype(ch)?;
-        let proto = if let Some(nt) = new_target
-            && !nt.is_nullish()
-        {
+        let proto = if let Some(nt) = new_target.filter(|nt| !nt.is_nullish()) {
             self.get_property(nt, "prototype")?
                 .as_handle()
-                .filter(|h| h.kind() == HeapKind::Object)
-                .or(ctor_proto)
-                .or(self.object_proto)
+                .filter(|h| {
+                    !matches!(
+                        h.kind(),
+                        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                    )
+                })
+                .or_else(|| self.object_proto.map(|p| self.fallback_proto(nt, p)))
         } else {
-            ctor_proto.or(self.object_proto)
+            ctor_proto.or_else(|| self.object_proto.map(|p| self.fallback_proto(ctor, p)))
         };
         if let Some(p) = proto {
             self.mark_proto_chain_as_prototype(p);
@@ -2709,6 +2729,15 @@ impl Vm {
         value: JsValue,
         is_fulfill: bool,
     ) -> EcmaResult<()> {
+        // Errors and iterator results made here belong to the function's realm.
+        if self.multi_realm()
+            && let Some(cont) = self.async_continuations.get(&continuation_id)
+            && let Some(realm) = self.foreign_proto(cont.frame.frame.proto_id)
+        {
+            return self.enter_realm(realm, |vm| {
+                vm.resume_async_continuation(continuation_id, value, is_fulfill)
+            });
+        }
         let Some(cont) = self.async_continuations.remove(&continuation_id) else {
             return Ok(());
         };

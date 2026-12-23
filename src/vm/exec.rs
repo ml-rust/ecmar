@@ -261,6 +261,11 @@ impl Vm {
         new_target: JsValue,
     ) -> EcmaResult<JsValue> {
         let is_direct_eval = std::mem::take(&mut self.direct_eval_call);
+        if let Some(realm) = callee.as_handle().and_then(|h| self.foreign_callee(h)) {
+            return self.enter_realm(realm, |vm| {
+                vm.call_value_with_new_target(callee, this_val, args, new_target)
+            });
+        }
         self.consume_fuel()?;
         let active_depth = self.frames.len();
         if active_depth >= self.max_call_depth {
@@ -1422,6 +1427,11 @@ impl Vm {
     /// Calls to plain bytecode functions push a frame and continue in this loop.
     /// Every frame above `entry_idx` is popped before this returns.
     pub(super) fn run_frame_loop(&mut self, entry_idx: usize) -> EcmaResult<FrameExit> {
+        if self.multi_realm()
+            && let Some(realm) = self.foreign_frame(entry_idx)
+        {
+            return self.enter_realm(realm, |vm| vm.run_frame_loop(entry_idx));
+        }
         let res = self.run_frame_loop_inner(entry_idx);
         while self.frames.len() > entry_idx + 1 {
             let _ = self.pop_frame();
@@ -2909,7 +2919,7 @@ impl Vm {
             .heap
             .func(handle)
             .is_some_and(|func| !func.is_async() && !func.is_generator());
-        if !eligible {
+        if !eligible || self.foreign_callee(handle).is_some() {
             return Ok(FlatCall::Fallback);
         }
         let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];

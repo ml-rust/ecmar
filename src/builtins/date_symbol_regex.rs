@@ -109,7 +109,11 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             ("unscopables", "Symbol.unscopables"),
             ("isConcatSpreadable", "Symbol.isConcatSpreadable"),
         ];
-        for (prop, desc) in well_known {
+        for (i, (prop, desc)) in well_known.into_iter().enumerate() {
+            if let Some(&h) = vm.well_known_symbols.get(i) {
+                vm.set_native_prop(nid, prop, JsValue::from_handle(h))?;
+                continue;
+            }
             let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
             vm.symbol_descriptions.insert(id, Some(desc.into()));
             let h = vm.heap.alloc(HeapObject::Symbol(JsSymbol {
@@ -118,6 +122,7 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             }))?;
             let val = JsValue::from_handle(h);
             vm.symbol_cells.insert(id, h);
+            vm.well_known_symbols.push(h);
             if prop == "replace" {
                 vm.symbol_replace_key = Some(vm.to_property_key(val).into_owned());
             }
@@ -939,6 +944,11 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             "RegExp.prototype.compile called on incompatible receiver".into(),
         ));
     };
+    if vm.multi_realm() && vm.realm_of(h) != vm.cur_realm {
+        return Err(EcmaError::TypeError(
+            "RegExp.prototype.compile cannot be called on a RegExp from another realm".into(),
+        ));
+    }
     if let Some(&proto) = vm.instance_protos.get(&h)
         && proto != vm.regexp_proto
     {

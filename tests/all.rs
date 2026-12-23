@@ -340,6 +340,310 @@ fn host_fn_console_map_set_and_optional_chaining() -> EcmaResult<()> {
     Ok(())
 }
 
+/// Evaluates `src` with `other` bound to the global object of a second realm.
+fn eval_with_other_realm(src: &str) -> EcmaResult<String> {
+    let mut realm = Realm::new()?;
+    let vm = realm.vm_mut();
+    let id = vm.create_realm()?;
+    let other = vm.in_realm(id, |vm| vm.eval_source("globalThis"))?;
+    vm.set_global("other", other);
+    let out = realm.eval(src)?;
+    realm.drain_microtasks()?;
+    Ok(realm.format_value(out))
+}
+
+#[test]
+fn created_realm_has_its_own_intrinsics_and_globals() -> EcmaResult<()> {
+    for (src, expected) in [
+        (
+            "[other.Array !== Array, other.Symbol.iterator === Symbol.iterator].join()",
+            "true,true",
+        ),
+        (
+            "var x = 1; other.eval('var x = 2'); [x, other.x].join()",
+            "1,2",
+        ),
+        ("other.y = 5; other.eval('y += 1; y') + other.y", "12"),
+        (
+            "other.eval('var z = 1'); delete other.eval; [typeof other.eval, typeof eval].join()",
+            "undefined,function",
+        ),
+        (
+            "other.eval('let hidden = 3; function f() { return hidden }'); other.f()",
+            "3",
+        ),
+        (
+            "var a = other.eval('[1, 2]'); [a instanceof other.Array, a instanceof Array, Array.isArray(a), a.map(v => v * 2).join('-')].join()",
+            "true,false,true,2-4",
+        ),
+        (
+            "var m = new other.Map([[1, 2]]); [m instanceof other.Map, m instanceof Map, Map.prototype.get.call(m, 1)].join()",
+            "true,false,2",
+        ),
+        (
+            "Object.getPrototypeOf(other.eval('(function () {})')) === other.Function.prototype",
+            "true",
+        ),
+        (
+            "Object.getPrototypeOf(other.eval('[].values()')) === Object.getPrototypeOf(other.Array.prototype.values.call([]))",
+            "true",
+        ),
+        (
+            "['Array', 'Map', 'Set'].map((n) => { const o = new other[n](), own = Object.getPrototypeOf(o); \
+             return [globalThis[n].prototype, own].every((p) => Object.getPrototypeOf(Object.setPrototypeOf(o, p)) === p); }).join()",
+            "true,true,true",
+        ),
+        // Changing a realm's intrinsics from outside reaches the checks it has cached.
+        (
+            "other.eval('function put(k) { const o = {}; o[k] = 1; return o[k]; }'); const before = other.put('a'); \
+             Object.defineProperty(other.Object.prototype, 'b', { set() {}, get: () => 'accessor' }); \
+             [before, other.put('b'), other.put('c')].join()",
+            "1,accessor,1",
+        ),
+        (
+            "other.eval('var closed = 0; function first() { for (const x of [1, 2]) return x; }'); const before = other.first(); \
+             Object.setPrototypeOf(Object.getPrototypeOf(other.eval('[].values()')), { return() { other.closed++; return {}; } }); \
+             [before, other.first(), other.closed].join()",
+            "1,1,1",
+        ),
+    ] {
+        assert_eq!(eval_with_other_realm(src)?, expected, "{src}");
+    }
+    Ok(())
+}
+
+#[test]
+fn functions_run_in_the_realm_that_created_them() -> EcmaResult<()> {
+    for (src, expected) in [
+        // Sloppy `this`, thrown errors and array literals belong to the callee's realm.
+        (
+            "other.eval('(function () { return this })')() === other",
+            "true",
+        ),
+        (
+            "try { other.eval('(function () { null.x })')() } catch (e) { [e instanceof other.TypeError, e instanceof TypeError].join() }",
+            "true,false",
+        ),
+        (
+            "try { other.decodeURI('%') } catch (e) { e instanceof other.URIError }",
+            "true",
+        ),
+        (
+            "other.eval('(function (cb) { return cb() })')(() => [] instanceof Array)",
+            "true",
+        ),
+        (
+            "other.cb = () => { throw new TypeError('x') }; other.eval('try { cb() } catch (e) { e instanceof TypeError }')",
+            "false",
+        ),
+        // A generator resumed through this realm's `next` keeps its own globals.
+        (
+            "other.v = 7; var g = other.eval('(function* () { yield v })')(); Object.getPrototypeOf((function* () {}).prototype).next.call(g).value",
+            "7",
+        ),
+        // The default prototype comes from the realm of `newTarget`.
+        (
+            "var nt = new other.Function(); nt.prototype = null; [Reflect.construct(Map, [], nt) instanceof other.Map, Reflect.construct(DisposableStack, [], nt) instanceof other.DisposableStack, Reflect.construct(function () {}, [], nt) instanceof other.Object].join()",
+            "true,true,true",
+        ),
+        (
+            "var a = [1]; a.constructor = other.Array; a.map(v => v) instanceof Array",
+            "true",
+        ),
+        (
+            "try { new other.parseInt() } catch (e) { e instanceof TypeError }",
+            "true",
+        ),
+        (
+            "var t = 0, f = other.eval('var n = 0; (function (i) { n += i; return n })'); for (var i = 0; i < 3000; i++) t = f(1); [t, other.n].join()",
+            "3000,3000",
+        ),
+    ] {
+        assert_eq!(eval_with_other_realm(src)?, expected, "{src}");
+    }
+    Ok(())
+}
+
+#[test]
+fn created_realm_survives_gc_and_resumes_async_functions() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let vm = realm.vm_mut();
+    let id = vm.create_realm()?;
+    let other = vm.in_realm(id, |vm| {
+        vm.eval_source(
+            "var log = []; var kept = { a: [1, 2, 3] };
+             async function run() { await 0; log.push(typeof kept, [] instanceof Array); }
+             globalThis",
+        )
+    })?;
+    vm.set_global("other", other);
+    realm.eval("other.run(); var kept = 1; var arr = other.eval('[4, 5]');")?;
+    realm.collect_garbage();
+    realm.drain_microtasks()?;
+    realm.collect_garbage();
+    let out = realm.eval(
+        "[other.log.join(), other.kept.a.length, arr instanceof other.Array, new other.Set([1]).size].join('|')",
+    )?;
+    assert_eq!(realm.format_value(out), "object,true|3|true|1");
+    Ok(())
+}
+
+#[test]
+fn async_yield_star_errors_come_from_the_generator_realm() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let vm = realm.vm_mut();
+    let id = vm.create_realm()?;
+    let other = vm.in_realm(id, |vm| {
+        vm.eval_source(
+            "async function* gen() {
+                 yield* { [Symbol.asyncIterator]() { return { next: () => 1 }; } };
+             }
+             async function* ok() { await 0; yield 1; }
+             globalThis",
+        )
+    })?;
+    vm.set_global("other", other);
+    realm.eval(
+        "var log = [];
+         other.gen().next().catch((e) => log.push(e instanceof other.TypeError, e instanceof TypeError));
+         other.ok().next().then((r) => log.push(Object.getPrototypeOf(r) === other.Object.prototype));",
+    )?;
+    realm.drain_microtasks()?;
+    let out = realm.eval("log.sort().join()")?;
+    assert_eq!(realm.format_value(out), "false,true,true");
+    Ok(())
+}
+
+/// Each realm tracks for itself whether its iteration protocol is unmodified.
+#[test]
+fn replacing_an_array_iterator_only_affects_its_own_realm() -> EcmaResult<()> {
+    let count =
+        "(() => { let n = 0; for (const x of [1, 2, 3]) n++; return n + [...[1, 2]].length; })";
+    let patch = "Array.prototype[Symbol.iterator] = function* () { yield 0; };";
+    for (setup, expected) in [
+        (patch.to_string(), "2,5"),
+        (format!("other.{patch}"), "5,2"),
+        (format!("other.eval(`{patch}`);"), "5,2"),
+    ] {
+        let src = format!(
+            "var here = {count}, there = other.eval(`{count}`);
+             here(); there(); {setup} here(); there(); [here(), there()].toString()"
+        );
+        assert_eq!(eval_with_other_realm(&src)?, expected, "{setup}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reflect_construct_uses_the_prototype_of_new_target() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        "function F() {}
+         function proto(value) {
+             var nt = function () {};
+             nt.prototype = value;
+             return Object.getPrototypeOf(Reflect.construct(F, [], nt));
+         }
+         var arr = [];
+         [proto(null) === Object.prototype, proto(1) === Object.prototype, proto(arr) === arr].join()",
+    )?;
+    assert_eq!(realm.format_value(out), "true,true,true");
+    Ok(())
+}
+
+/// Recycled native function slots must follow the realm that reuses them.
+#[test]
+fn recycled_natives_belong_to_the_realm_that_reuses_them() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let vm = realm.vm_mut();
+    let id = vm.create_realm()?;
+    let other = vm.in_realm(id, |vm| {
+        vm.eval_source("for (var i = 0; i < 200; i++) new Promise(() => {}); globalThis")
+    })?;
+    vm.set_global("other", other);
+    realm.collect_garbage();
+    let out = realm.eval(
+        "var bad = 0;
+         for (var i = 0; i < 300; i++) {
+             new Promise((res, rej) => {
+                 if (Object.getPrototypeOf(res) !== Function.prototype) bad++;
+                 if (Object.getPrototypeOf(rej) !== Function.prototype) bad++;
+             });
+         }
+         bad",
+    )?;
+    assert_eq!(realm.format_value(out), "0");
+    Ok(())
+}
+
+/// Function ids freed by a collection must not keep the realm of their old owner.
+#[test]
+fn for_in_sees_enumerable_keys_of_its_own_realm_prototype() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let vm = realm.vm_mut();
+    let id = vm.create_realm()?;
+    let src = "(function () { var o = { a: 1 }, k = []; for (var p in o) k.push(p); return k.join(); })()";
+    vm.in_realm(id, |vm| vm.eval_source("Object.prototype.extra = 1"))?;
+    for _ in 0..2 {
+        let out = vm.eval_source(src)?;
+        assert_eq!(vm.format_value(out), "a");
+        let out = vm.in_realm(id, |vm| vm.eval_source(src))?;
+        assert_eq!(vm.format_value(out), "a,extra");
+    }
+    Ok(())
+}
+
+#[test]
+fn recycled_functions_belong_to_the_realm_that_reuses_them() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let vm = realm.vm_mut();
+    let id = vm.create_realm()?;
+    vm.in_realm(id, |vm| vm.eval_source("(() => 1)() + (() => 2)()"))?;
+    // A live function after the dead ones keeps their slots, so they are reused.
+    realm.eval("function last() {}")?;
+    realm.collect_garbage();
+    let out = realm.eval(
+        "var mine = 1;
+         function a() { return mine; }
+         function b() { return a() + (() => mine)(); }
+         [b(), a.call() === 1].join()",
+    )?;
+    assert_eq!(realm.format_value(out), "2,true");
+    Ok(())
+}
+
+/// Creating a realm from compiled code turns the JIT off without breaking that code.
+#[test]
+fn realm_created_inside_a_hot_loop() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    realm.set_jit_enabled(true);
+    realm.register_host_fn(
+        "makeRealm",
+        Box::new(|vm, _| {
+            let id = vm.create_realm()?;
+            vm.in_realm(id, |vm| vm.eval_source("globalThis"))
+        }),
+    )?;
+    let out = realm.eval(
+        "function add(a, b) { return a + b }
+         function run() {
+             var t = 0, other = null;
+             for (var i = 0; i < 6000; i++) {
+                 if (i === 4000) other = makeRealm();
+                 t = add(t, Math.max(1, 0));
+                 if (other !== null && i % 500 === 0) t += other.eval('[1, 1]').length;
+             }
+             return [t, other.Array !== Array, [] instanceof Array].join();
+         }
+         run()",
+    )?;
+    assert_eq!(realm.format_value(out), "6008,true,true");
+    realm.set_jit_enabled(true);
+    let out = realm.eval("var n = 0; for (var i = 0; i < 5000; i++) n += add(i, 1) - i; n")?;
+    assert_eq!(realm.format_value(out), "5000");
+    Ok(())
+}
+
 #[test]
 fn recursion_depth_and_json_guards() -> EcmaResult<()> {
     // Infinite JS recursion returns RangeError.

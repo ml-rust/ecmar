@@ -1069,6 +1069,18 @@ pub struct Vm {
     pub(crate) natives: Vec<NativeCallable>,
     /// Free-list of tombstoned indices in [`Vm::natives`] available for reuse.
     pub(crate) free_natives: Vec<u32>,
+    /// Saved realms by id; empty until a second realm exists, `None` for the running one.
+    pub(crate) realms: Vec<Option<Box<crate::vm::realms::RealmState>>>,
+    /// Id of the running realm.
+    pub(crate) cur_realm: u32,
+    /// Realm of each compiled function.
+    pub(crate) proto_realm: Vec<u32>,
+    /// Realm of each native callable.
+    pub(crate) native_realm: Vec<u32>,
+    /// First native id of the running realm's built-ins.
+    pub(crate) native_base: u32,
+    /// Well-known symbols, shared by every realm.
+    pub(crate) well_known_symbols: Vec<Handle>,
     /// FIFO Promise microtask queue.
     pub(crate) microtasks: VecDeque<Microtask>,
     /// Captured console messages.
@@ -1543,6 +1555,12 @@ impl Vm {
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
             free_natives: Vec::new(),
+            realms: Vec::new(),
+            cur_realm: 0,
+            proto_realm: Vec::new(),
+            native_realm: Vec::new(),
+            native_base: 0,
+            well_known_symbols: Vec::new(),
             microtasks: VecDeque::new(),
             console: Vec::new(),
             stats: VmStats::default(),
@@ -1734,6 +1752,10 @@ impl Vm {
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         #[cfg(feature = "jit")]
         {
+            // Compiled code assumes a single set of intrinsics.
+            if enabled && self.multi_realm() {
+                return;
+            }
             if enabled {
                 self.bg_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 if self.jit_compiler.is_none() && crate::jit::probe_wx_support() {
@@ -2060,6 +2082,13 @@ impl Vm {
                 return;
             }
         };
+        // Without an entry `obj` falls back to the intrinsic of its own realm.
+        let default_proto = if self.multi_realm() {
+            let realm = self.realm_of(obj);
+            default_proto.map(|p| self.intrinsic_in_realm(p, realm))
+        } else {
+            default_proto
+        };
         let old_proto = if self.instance_protos.contains_key(&obj) {
             self.instance_protos.get(&obj).copied().flatten()
         } else {
@@ -2217,6 +2246,7 @@ impl Vm {
             if let Some(slot) = self.protos.get_mut(idx) {
                 *slot = proto;
             }
+            self.claim_proto(pid);
             self.live_protos.push(pid);
             pid
         } else {
@@ -2284,6 +2314,7 @@ impl Vm {
                 if let Some(slot) = self.protos.get_mut(reused as usize) {
                     *slot = proto;
                 }
+                self.claim_proto(reused);
                 reused
             } else {
                 let next = self.protos.len() as u32;
@@ -3598,6 +3629,7 @@ impl Vm {
             {
                 *slot = callable;
                 self.mark_native_dirty(id);
+                self.claim_native(id);
                 return Ok(crate::heap::NativeFnId(id));
             }
         }
@@ -4305,7 +4337,9 @@ impl Vm {
     /// Does nothing if `obj` is not tracked in `self.proto_cells` (except bumping
     /// `scalar_repl_cell` if `obj` is `Object.prototype` or `Array.prototype`).
     pub(crate) fn invalidate_proto(&mut self, obj: Handle) {
-        let is_scalar_owner = Some(obj) == self.object_proto || Some(obj) == self.array_proto;
+        // With several realms `obj` may be an intrinsic of a realm that is not running.
+        let is_scalar_owner =
+            Some(obj) == self.object_proto || Some(obj) == self.array_proto || self.multi_realm();
         if !self.proto_cells.contains_key(&obj) {
             if is_scalar_owner {
                 self.scalar_repl_cell.bump();
@@ -4382,13 +4416,22 @@ impl Vm {
     /// `iteration_intact` bit: watched prototypes have been flagged and bits initialized.
     pub(crate) const ITER_GUARD_INIT: u8 = 1 << 7;
 
+    /// Recomputes `iteration_intact` after a watched prototype of any realm changed.
+    pub(crate) fn iteration_protocol_changed(&mut self) {
+        // The other realms recompute on their next use.
+        for st in self.realms.iter_mut().flatten() {
+            st.iteration_intact = 0;
+        }
+        self.recompute_iteration_intact();
+    }
+
     /// Invalidates `handle`'s validity cell (if tracked) and updates `iteration_intact`
     /// and `fn_call_bits`/`fn_apply_bits` when watched.
     #[inline]
     pub(crate) fn on_proto_mutated(&mut self, handle: Handle) {
         self.invalidate_proto(handle);
         if self.heap.is_iter_watched(handle) {
-            self.recompute_iteration_intact();
+            self.iteration_protocol_changed();
         }
         #[cfg(feature = "jit")]
         if let Some(fp) = self.function_proto {
@@ -5350,6 +5393,12 @@ impl Vm {
         include_proto_caches: bool,
         mut f: impl FnMut(&'static str, JsValue),
     ) {
+        for st in self.realms.iter().flatten() {
+            st.visit_roots(|v| f("realms", v));
+        }
+        for &h in &self.well_known_symbols {
+            f("well_known_symbols", JsValue::from_handle(h));
+        }
         for &v in self.globals.values() {
             f("globals", v);
         }
@@ -5831,7 +5880,7 @@ impl Vm {
         }
 
         self.invalidate_proto(snap.target);
-        self.recompute_iteration_intact();
+        self.iteration_protocol_changed();
         #[cfg(feature = "jit")]
         self.sync_fn_call_apply_bits();
         if Some(snap.target) == self.global_this.as_handle() {
@@ -6373,7 +6422,16 @@ impl Vm {
         if self.instance_protos.is_empty() {
             return default;
         }
-        self.instance_protos.get(&h).copied().unwrap_or(default)
+        if let Some(p) = self.instance_protos.get(&h) {
+            return *p;
+        }
+        if self.multi_realm() {
+            let realm = self.realm_of(h);
+            if realm != self.cur_realm {
+                return default.map(|p| self.intrinsic_in_realm(p, realm));
+            }
+        }
+        default
     }
 
     /// Stores lazy `RegExp.exec` match metadata for `handle` in the O(1) side-table.
@@ -6433,6 +6491,11 @@ impl Vm {
             });
         }
         self.instance_protos.retain(|h, _| self.heap.is_live(*h));
+        if !self.heap.realm_of.is_empty() {
+            let mut tags = std::mem::take(&mut self.heap.realm_of);
+            tags.retain(|h, _| self.heap.is_live(*h));
+            self.heap.realm_of = tags;
+        }
         self.symbol_cells.retain(|_, h| self.heap.is_live(*h));
         let mut cleared_proto_ic = false;
         #[cfg(feature = "jit")]
@@ -6913,6 +6976,7 @@ impl Vm {
             }
             truncated = true;
         }
+        self.proto_realm.truncate(self.protos.len());
         if truncated {
             let len = self.protos.len();
             self.free_protos.retain(|&p| (p as usize) < len);

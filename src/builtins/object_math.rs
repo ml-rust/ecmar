@@ -2501,9 +2501,9 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, JsValue::undefined(), desc, &mut vm.shapes)?;
-        if Some(target) == vm.global_this.as_handle() {
-            vm.global_non_plain.insert(key.to_owned());
-            vm.globals.remove(key);
+        if let Some(t) = vm.global_tables_mut(target) {
+            t.non_plain.insert(key.to_owned());
+            t.globals.remove(key);
             vm.bump_global_epoch();
         }
     } else {
@@ -2523,13 +2523,13 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, value, desc, &mut vm.shapes)?;
-        if Some(target) == vm.global_this.as_handle() {
+        if let Some(t) = vm.global_tables_mut(target) {
             if !writable {
-                vm.global_non_plain.insert(key.to_owned());
-                vm.globals.remove(key);
+                t.non_plain.insert(key.to_owned());
+                t.globals.remove(key);
             } else {
-                vm.global_non_plain.remove(key);
-                if let Some(slot) = vm.globals.get_mut(key) {
+                t.non_plain.remove(key);
+                if let Some(slot) = t.globals.get_mut(key) {
                     *slot = value;
                 }
             }
@@ -3155,8 +3155,8 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                     .map(std::borrow::Cow::into_owned)
                     .collect()
             };
-            if Some(h) == vm.global_this.as_handle() {
-                for k in vm.globals.keys() {
+            if let Some(globals) = vm.globals_of(h) {
+                for k in globals.keys() {
                     if !Vm::is_symbol_key(k)
                         && !k.starts_with('\0')
                         && !keys.iter().any(|existing| existing == k)
@@ -3424,9 +3424,7 @@ fn get_own_descriptor_for(
             if let Some(found) = vm.heap.get_property_descriptor(target_h, key, &vm.shapes) {
                 return Ok(Some(found));
             }
-            if Some(target_h) == vm.global_this.as_handle()
-                && let Some(&val) = vm.globals.get(key)
-            {
+            if let Some(&val) = vm.globals_of(target_h).and_then(|g| g.get(key)) {
                 let attrs = if matches!(key, "NaN" | "Infinity" | "undefined") {
                     PropertyAttributes::new(false, false, false)
                 } else {
@@ -4485,8 +4483,8 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
                     vm.on_proto_mutated(th);
                 }
-                if Some(bag) == vm.global_this.as_handle() {
-                    vm.global_this_sealed = true;
+                if let Some(t) = vm.global_tables_mut(bag) {
+                    *t.sealed = true;
                     vm.bump_global_epoch();
                 }
             }
@@ -4531,8 +4529,8 @@ fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
                     vm.on_proto_mutated(th);
                 }
-                if Some(bag) == vm.global_this.as_handle() {
-                    vm.global_this_sealed = true;
+                if let Some(t) = vm.global_tables_mut(bag) {
+                    *t.sealed = true;
                     vm.bump_global_epoch();
                 }
             }
@@ -4827,7 +4825,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
         }
         vm.on_set_prototype_of(th, cur_proto, proto);
         if vm.heap.is_iter_watched(th) {
-            vm.recompute_iteration_intact();
+            vm.iteration_protocol_changed();
         }
         let mut dirty_native_proto = None;
         let mut record_instance_proto = false;
@@ -5035,8 +5033,8 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
                     vm.on_proto_mutated(th);
                 }
-                if Some(bag) == vm.global_this.as_handle() {
-                    vm.global_this_sealed = true;
+                if let Some(t) = vm.global_tables_mut(bag) {
+                    *t.sealed = true;
                     vm.bump_global_epoch();
                 }
             }
@@ -5112,7 +5110,9 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
     let has = match h.kind() {
         HeapKind::Object => {
             prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
-                || (Some(h) == vm.global_this.as_handle() && vm.globals.contains_key(key.as_ref()))
+                || vm
+                    .globals_of(h)
+                    .is_some_and(|g| g.contains_key(key.as_ref()))
         }
         HeapKind::Array => {
             if key.as_ref() == "length" {

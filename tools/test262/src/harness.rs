@@ -143,6 +143,10 @@ const MAX_AGENT_SLEEP_MS: f64 = 200.0;
 
 /// Installs the Test262 host bindings (`$262`, `$262.agent`, `print`, and async `$DONE` tracking) into `realm`.
 pub fn install_test262_host(realm: &mut Realm) -> EcmaResult<()> {
+    install_host(realm.vm_mut())
+}
+
+fn install_host(realm: &mut Vm) -> EcmaResult<()> {
     let start_instant = Instant::now();
     let report_queue: Rc<RefCell<VecDeque<String>>> = Rc::new(RefCell::new(VecDeque::new()));
 
@@ -155,6 +159,16 @@ pub fn install_test262_host(realm: &mut Realm) -> EcmaResult<()> {
         }),
     )?;
 
+    realm.register_host_fn(
+        "__ecmar_create_realm",
+        Box::new(|vm, _args| {
+            let id = vm.create_realm()?;
+            vm.in_realm(id, |vm| {
+                install_host(vm)?;
+                vm.eval_source("$262")
+            })
+        }),
+    )?;
     realm.register_host_fn(
         "__ecmar_gc",
         Box::new(|vm, _args| {
@@ -275,7 +289,7 @@ var $262 = {
     return __ecmar_detach_array_buffer(ab);
   },
   createRealm: function() {
-    throw new TypeError("$262.createRealm is not supported");
+    return __ecmar_create_realm();
   },
   agent: {
     start: function(script) {
@@ -316,6 +330,6 @@ var $262 = {
   }
 };
 "#;
-    realm.eval(bootstrap)?;
+    realm.eval_source(bootstrap)?;
     Ok(())
 }

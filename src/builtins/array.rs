@@ -321,7 +321,7 @@ fn is_intrinsic_array_ctor(vm: &Vm, val: JsValue) -> bool {
         vm.natives.get(id.0 as usize),
         Some(crate::vm::NativeCallable::BuiltinCtor { ctor, .. })
             if std::ptr::fn_addr_eq(*ctor, array_ctor as crate::vm::BuiltinFn)
-    )
+    ) && vm.foreign_callee(h).is_none()
 }
 
 fn array_is_array(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1674,6 +1674,9 @@ fn array_species_create(
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let mut ctor = vm.get_property(original_array, "constructor")?;
+    if vm.is_foreign_intrinsic_ctor(ctor, vm.array_proto) {
+        ctor = JsValue::undefined();
+    }
     if !is_primitive_value(ctor)
         && let Some(sym_ctor) = vm.globals.get("Symbol").copied()
         && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
