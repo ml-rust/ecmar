@@ -1,7 +1,7 @@
 //! `Object`, `Math`, and `console` built-in namespaces.
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::HeapObject;
+use crate::heap::{CellMut, CellRef, HeapObject};
 use crate::property::{PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::shape::ShapeId;
 use crate::value::{Handle, HeapKind, JsValue};
@@ -203,20 +203,18 @@ fn is_fresh_boolean_instance(vm: &Vm, this: JsValue) -> Option<Handle> {
     if h.kind() != HeapKind::Object {
         return None;
     }
-    let HeapObject::Object(obj) = vm.heap.get(h)? else {
-        return None;
-    };
-    if obj.host_data.is_some() {
+    let obj = vm.heap.obj(h)?;
+    if obj.has_host_data() {
         return None;
     }
-    let mut cur = obj.proto;
+    let mut cur = obj.proto();
     for _ in 0..32 {
         let p = cur?;
         if p == target {
             return Some(h);
         }
-        cur = match vm.heap.get(p) {
-            Some(HeapObject::Object(po)) => po.proto,
+        cur = match vm.heap.obj(p) {
+            Some(po) => po.proto(),
             _ => None,
         };
     }
@@ -424,12 +422,12 @@ pub(crate) fn obj_proto_to_string(
         h
     };
     if fn_handle.kind() == HeapKind::Function {
-        let fn_proto = match vm.heap.get(fn_handle) {
-            Some(HeapObject::Function(f)) if f.is_async && f.is_generator => {
+        let fn_proto = match vm.heap.func(fn_handle) {
+            Some(f) if f.is_async() && f.is_generator() => {
                 vm.async_generator_fn_proto
             }
-            Some(HeapObject::Function(f)) if f.is_generator => vm.generator_fn_proto,
-            Some(HeapObject::Function(f)) if f.is_async => vm.async_fn_proto,
+            Some(f) if f.is_generator() => vm.generator_fn_proto,
+            Some(f) if f.is_async() => vm.async_fn_proto,
             _ => None,
         };
         if let Some(fp) = fn_proto
@@ -669,8 +667,8 @@ fn obj_proto_property_is_enumerable(
             } else {
                 key.parse::<usize>()
                     .ok()
-                    .zip(match vm.heap.get(h) {
-                        Some(HeapObject::Array(a)) => Some(a.len()),
+                    .zip(match vm.heap.array(h) {
+                        Some(a) => Some(a.len()),
                         _ => None,
                     })
                     .is_some_and(|(idx, len)| idx < len)
@@ -697,7 +695,7 @@ fn obj_proto_property_is_enumerable(
                 if let Some(arg0) = args.first().copied()
                     && arg0
                         .as_handle()
-                        .is_some_and(|ah| matches!(vm.heap.get(ah), Some(HeapObject::Symbol(_))))
+                        .is_some_and(|ah| vm.heap.symbol(ah).is_some())
                 {
                     arg0
                 } else if let Ok(id) = key[crate::vm::SYMBOL_KEY_PREFIX.len()..].parse::<u64>() {
@@ -737,7 +735,7 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
             "Failed to allocate Function.prototype".into(),
         ));
     };
-    if let Some(HeapObject::NativeFn(id)) = vm.heap.get(fn_proto) {
+    if let Some(id) = vm.heap.native_fn(fn_proto) {
         vm.native_protos.insert(id.0, obj_proto);
     }
     let fn_proto_bag = vm.resolve_prop_target(fn_proto)?;
@@ -783,8 +781,8 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
         let _ = vm
             .heap
             .define_property(bag, "name", empty, ro_desc, &mut vm.shapes)?;
-        if let Some(HeapObject::Object(o)) = vm.heap.get_mut(bag) {
-            o.extensible = false;
+        if let Some(mut o) = vm.heap.obj_mut(bag) {
+            o.set_extensible(false);
         }
     }
     vm.throw_type_error = throw_type_err.as_handle();
@@ -846,9 +844,9 @@ fn fn_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
     };
     let text = match h.kind() {
         HeapKind::Function => {
-            let name = match vm.heap.get(h) {
-                Some(HeapObject::Function(f)) => {
-                    let (props, proto_id) = (f.props, f.proto_id);
+            let name = match vm.heap.func(h) {
+                Some(f) => {
+                    let (props, proto_id) = (f.props(), f.proto_id());
                     let own_name = props
                         .and_then(|p| vm.heap.get_own_property(p, "name", &vm.shapes))
                         .and_then(|v| vm.heap.as_str(v))
@@ -865,8 +863,8 @@ fn fn_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
             format_native_fn(&name)
         }
         HeapKind::NativeFn => {
-            let name = match vm.heap.get(h) {
-                Some(HeapObject::NativeFn(id)) => vm
+            let name = match vm.heap.native_fn(h) {
+                Some(id) => vm
                     .native_props
                     .get(&id.0)
                     .and_then(|p| vm.heap.get_own_property(*p, "name", &vm.shapes))
@@ -881,7 +879,7 @@ fn fn_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
             let mut cur = this;
             let mut hops = 0usize;
             while let Some(ch) = cur.as_handle()
-                && let Some(HeapObject::Proxy(p)) = vm.heap.get(ch)
+                && let Some(p) = vm.heap.proxy(ch)
                 && hops < 64
             {
                 cur = p.target;
@@ -1023,8 +1021,8 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
 
 fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
     match h.kind() {
-        HeapKind::Object => match vm.heap.get(h) {
-            Some(HeapObject::Object(o)) => o.proto,
+        HeapKind::Object => match vm.heap.obj(h) {
+            Some(o) => o.proto(),
             _ => None,
         },
         HeapKind::Array => vm.effective_builtin_proto(h, vm.array_proto),
@@ -1034,8 +1032,8 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::Set => vm.effective_builtin_proto(h, vm.set_proto),
         HeapKind::Symbol => vm.symbol_proto,
         HeapKind::TypedArray => {
-            let default = match vm.heap.get(h) {
-                Some(HeapObject::TypedArray(ta)) => vm
+            let default = match vm.heap.typed_array(h) {
+                Some(ta) => vm
                     .typed_array_protos
                     .get(ta.kind as usize)
                     .copied()
@@ -1046,8 +1044,8 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
             vm.effective_builtin_proto(h, default)
         }
         HeapKind::RegExp => vm.effective_builtin_proto(h, vm.regexp_proto),
-        HeapKind::Generator => match vm.heap.get(h) {
-            Some(HeapObject::Generator(g)) if g.is_async => vm.async_generator_proto,
+        HeapKind::Generator => match vm.heap.generator(h) {
+            Some(g) if g.is_async => vm.async_generator_proto,
             _ => vm.generator_proto,
         },
         HeapKind::ArrayBuffer => vm.effective_builtin_proto(h, vm.array_buffer_proto),
@@ -1059,14 +1057,14 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::FinalizationRegistry => vm.finalization_registry_proto,
         HeapKind::BigInt => vm.bigint_proto,
         HeapKind::Iterator => crate::builtins::iterator::iterator_instance_proto(vm, h),
-        HeapKind::Function => match vm.heap.get(h) {
-            Some(HeapObject::Function(f)) => f
-                .proto
-                .or(if f.is_async && f.is_generator {
+        HeapKind::Function => match vm.heap.func(h) {
+            Some(f) => f
+                .proto()
+                .or(if f.is_async() && f.is_generator() {
                     vm.async_generator_fn_proto
-                } else if f.is_generator {
+                } else if f.is_generator() {
                     vm.generator_fn_proto
-                } else if f.is_async {
+                } else if f.is_async() {
                     vm.async_fn_proto
                 } else {
                     None
@@ -1075,8 +1073,8 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
                 .or(vm.object_proto),
             _ => vm.function_proto.or(vm.object_proto),
         },
-        HeapKind::NativeFn => match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => {
+        HeapKind::NativeFn => match vm.heap.native_fn(h) {
+            Some(id) => {
                 if vm.native_null_protos.contains(&id.0) {
                     None
                 } else {
@@ -1529,14 +1527,14 @@ fn plain_object_fast_shape(vm: &Vm, h: Handle) -> Option<(crate::shape::ShapeId,
     if h.kind() != HeapKind::Object {
         return None;
     }
-    let Some(HeapObject::Object(o)) = vm.heap.get(h) else {
+    let Some(o) = vm.heap.obj(h) else {
         return None;
     };
-    if o.dict.is_some() || o.descriptors.is_some() {
+    if o.is_dict() || o.has_descriptors() {
         return None;
     }
-    let keys = vm.shapes.keys(o.shape);
-    if keys.len() != o.slot_len as usize {
+    let keys = vm.shapes.keys(o.shape());
+    if keys.len() != o.slot_len() as usize {
         return None;
     }
     for k in keys {
@@ -1544,7 +1542,7 @@ fn plain_object_fast_shape(vm: &Vm, h: Handle) -> Option<(crate::shape::ShapeId,
             return None;
         }
     }
-    Some((o.shape, keys.len()))
+    Some((o.shape(), keys.len()))
 }
 
 fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1784,8 +1782,8 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn has_inherited_accessor(vm: &Vm, start: Handle, key: &str) -> bool {
-    let mut cur = match vm.heap.get(start) {
-        Some(HeapObject::Object(o)) => o.proto,
+    let mut cur = match vm.heap.obj(start) {
+        Some(o) => o.proto(),
         _ => None,
     };
     let mut guard = 0usize;
@@ -1797,8 +1795,8 @@ fn has_inherited_accessor(vm: &Vm, start: Handle, key: &str) -> bool {
         if let Some(desc) = vm.heap.get_property_descriptor(h, key, &vm.shapes) {
             return matches!(desc.1.kind, PropertyKind::Accessor { .. });
         }
-        cur = match vm.heap.get(h) {
-            Some(HeapObject::Object(o)) => o.proto,
+        cur = match vm.heap.obj(h) {
+            Some(o) => o.proto(),
             _ => None,
         };
     }
@@ -1862,20 +1860,18 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
 fn own_enumerable_keys_with_symbols(vm: &Vm, src_val: JsValue, src_h: Handle) -> Vec<String> {
     let mut keys = vm.own_keys(src_val);
     if let Some(bag) = existing_prop_bag(vm, src_h)
-        && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+        && let Some(o) = vm.heap.obj(bag)
     {
-        if let Some(dict) = o.dict.as_ref() {
+        if let Some(dict) = o.dict() {
             for (k, _, desc) in &dict.entries {
                 if Vm::is_symbol_key(k) && desc.is_none_or(|d| d.attrs.enumerable) {
                     keys.push(k.clone());
                 }
             }
         } else {
-            for (idx, k) in vm.shapes.keys(o.shape).iter().enumerate() {
+            for (idx, k) in vm.shapes.keys(o.shape()).iter().enumerate() {
                 if Vm::is_symbol_key(k)
-                    && o.descriptors
-                        .as_ref()
-                        .and_then(|d| d.get(&(idx as u32)))
+                    && o.descriptor(idx as u32)
                         .is_none_or(|desc| desc.attrs.enumerable)
                 {
                     keys.push(k.to_string());
@@ -1926,8 +1922,8 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                                     "Cannot assign to read only property '{k}' of object"
                                 )));
                             }
-                        } else if let Some(HeapObject::Object(tobj)) = vm.heap.get(target_h)
-                            && (!tobj.extensible || tobj.frozen)
+                        } else if let Some(tobj) = vm.heap.obj(target_h)
+                            && (!tobj.extensible() || tobj.frozen())
                             && !has_inherited_accessor(vm, target_h, &k)
                         {
                             return Err(EcmaError::TypeError(format!(
@@ -1942,52 +1938,50 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         };
         let target_is_plain = {
             let op = vm.object_proto;
-            match vm.heap.get(target_h) {
-                Some(HeapObject::Object(tobj))
-                    if tobj.dict.is_none()
-                        && tobj.descriptors.is_none()
-                        && tobj.extensible
-                        && !tobj.is_prototype
-                        && tobj.proto == op =>
+            match vm.heap.obj(target_h) {
+                Some(tobj)
+                    if !tobj.is_dict()
+                        && !tobj.has_descriptors()
+                        && tobj.extensible()
+                        && !tobj.is_prototype()
+                        && tobj.proto() == op =>
                 {
                     vm.is_virtual_alloc_proto_clean()
                         || op.is_some_and(|p| {
-                            matches!(
-                                vm.heap.get(p),
-                                Some(HeapObject::Object(pobj))
-                                    if pobj.descriptors.is_none()
-                                        && pobj.dict.is_none()
-                                        && pobj.proto.is_none()
-                            )
+                            vm.heap.obj(p).is_some_and(|pobj| {
+                                !pobj.has_descriptors()
+                                    && !pobj.is_dict()
+                                    && pobj.proto().is_none()
+                            })
                         })
                 }
                 _ => false,
             }
         };
         if target_is_plain
-            && let Some((src_shape, src_len)) = match vm.heap.get(src_h) {
-                Some(HeapObject::Object(sobj))
-                    if sobj.dict.is_none() && sobj.descriptors.is_none() =>
+            && let Some((src_shape, src_len)) = match vm.heap.obj(src_h) {
+                Some(sobj)
+                    if !sobj.is_dict() && !sobj.has_descriptors() =>
                 {
-                    Some((sobj.shape, sobj.slot_len as usize))
+                    Some((sobj.shape(), sobj.slot_len() as usize))
                 }
                 _ => None,
             }
         {
-            let target_is_empty = matches!(
-                vm.heap.get(target_h),
-                Some(HeapObject::Object(tobj)) if tobj.shape == ShapeId::ROOT
-            );
+            let target_is_empty = vm
+                .heap
+                .obj(target_h)
+                .is_some_and(|tobj| tobj.shape() == ShapeId::ROOT);
             if target_is_empty {
                 vm.heap.clone_object_slots_into(src_h, target_h, src_shape);
                 continue;
             }
             for slot_idx in 0..src_len {
-                let Some((key, val)) = (match vm.heap.get(src_h) {
-                    Some(HeapObject::Object(sobj)) => {
+                let Some((key, val)) = (match vm.heap.obj(src_h) {
+                    Some(sobj) => {
                         let k = vm
                             .shapes
-                            .keys(sobj.shape)
+                            .keys(sobj.shape())
                             .get(slot_idx)
                             .map(|k| k.to_string());
                         let v = vm.heap.get_object_slot(src_h, slot_idx as u32);
@@ -2037,8 +2031,8 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                             "Cannot assign to read only property '{k}' of object"
                         )));
                     }
-                } else if let Some(HeapObject::Object(tobj)) = vm.heap.get(target_h)
-                    && (!tobj.extensible || tobj.frozen)
+                } else if let Some(tobj) = vm.heap.obj(target_h)
+                    && (!tobj.extensible() || tobj.frozen())
                     && !has_inherited_accessor(vm, target_h, &k)
                 {
                     return Err(EcmaError::TypeError(format!(
@@ -2088,7 +2082,7 @@ fn has_desc_prop(vm: &Vm, desc_val: JsValue, desc_h: Handle, key: &str) -> bool 
             vm.has_property_str(desc_val, key)
         }
         HeapKind::NativeFn => {
-            if let Some(HeapObject::NativeFn(id)) = vm.heap.get(desc_h)
+            if let Some(id) = vm.heap.native_fn(desc_h)
                 && let Some(&bag) = vm.native_props.get(&id.0)
                 && vm.heap.get_own_property(bag, key, &vm.shapes).is_some()
             {
@@ -2120,10 +2114,8 @@ fn array_existing_element_desc(
     arr_h: Handle,
     idx: u32,
 ) -> Option<(JsValue, PropertyDescriptor)> {
-    let HeapObject::Array(a) = vm.heap.get(arr_h)? else {
-        return None;
-    };
-    let elem = a.get(idx as usize).copied()?;
+    let a = vm.heap.array(arr_h)?;
+    let elem = a.at(idx as usize)?;
     if elem.is_empty() {
         return None;
     }
@@ -2194,11 +2186,8 @@ fn apply_define_property_with_array(
                     "Cannot define property: {key}"
                 )));
             };
-            let immutable = match vm.heap.get(target) {
-                Some(HeapObject::TypedArray(ta)) => matches!(
-                    vm.heap.get(ta.buffer),
-                    Some(HeapObject::ArrayBuffer(b)) if b.immutable
-                ),
+            let immutable = match vm.heap.typed_array(target) {
+                Some(ta) => vm.heap.array_buffer(ta.buffer).is_some_and(|b| b.immutable),
                 _ => false,
             };
             if immutable {
@@ -2375,7 +2364,7 @@ fn apply_define_property_with_array(
             .heap
             .define_property(target, key, value, desc, &mut vm.shapes)?;
         if let Some((arr_h, idx)) = array_elem
-            && let Some(HeapObject::Array(a)) = vm.heap.get_mut(arr_h)
+            && let Some(mut a) = vm.heap.array_mut(arr_h)
             && let Some(slot) = a.get_mut(idx as usize)
         {
             *slot = value;
@@ -2391,7 +2380,7 @@ fn apply_define_property_with_array(
             .heap
             .remove_property(target, "__ecmar_del_length", &mut vm.shapes)?;
     }
-    if matches!(vm.heap.get(target), Some(HeapObject::Object(o)) if o.is_prototype) {
+    if vm.heap.obj(target).is_some_and(|o| o.is_prototype()) {
         vm.bump_proto_epoch();
     }
     Ok(())
@@ -2425,8 +2414,8 @@ fn resolve_define_target(
         HeapKind::Promise => vm.ensure_promise_prop_bag(h).map(Some),
         HeapKind::TypedArray => Ok(Some(h)),
         HeapKind::Proxy => {
-            let inner = match vm.heap.get(h) {
-                Some(HeapObject::Proxy(p)) => p.target,
+            let inner = match vm.heap.proxy(h) {
+                Some(p) => p.target,
                 _ => JsValue::undefined(),
             };
             resolve_define_target(vm, inner, fn_name)
@@ -2477,14 +2466,8 @@ fn canonical_numeric_index_string(vm: &Vm, key: &str) -> Option<f64> {
 }
 
 fn typed_array_current_length(vm: &Vm, h: Handle) -> Option<usize> {
-    let HeapObject::TypedArray(ta) = vm.heap.get(h)? else {
-        return None;
-    };
-    let ta = *ta;
-    let detached = matches!(
-        vm.heap.get(ta.buffer),
-        Some(HeapObject::ArrayBuffer(b)) if b.detached
-    );
+    let ta = *vm.heap.typed_array(h)?;
+    let detached = vm.heap.array_buffer(ta.buffer).is_some_and(|b| b.detached);
     if detached {
         return None;
     }
@@ -2531,8 +2514,8 @@ fn unwrap_proxy_target(vm: &Vm, mut target: JsValue) -> Option<Handle> {
             return None;
         }
         guard += 1;
-        target = match vm.heap.get(h) {
-            Some(HeapObject::Proxy(p)) => p.target,
+        target = match vm.heap.proxy(h) {
+            Some(p) => p.target,
             _ => return None,
         };
     }
@@ -2550,8 +2533,8 @@ fn get_array_length_and_writable(vm: &Vm, array_h: Handle) -> (u32, bool) {
                 .get_own_property(bag, ARRAY_SPARSE_LEN_KEY, &vm.shapes)
         })
         .map_or_else(
-            || match vm.heap.get(array_h) {
-                Some(HeapObject::Array(a)) => a.len() as u32,
+            || match vm.heap.array(array_h) {
+                Some(a) => a.len() as u32,
                 _ => 0,
             },
             |v| vm.to_number(v) as u32,
@@ -2561,7 +2544,7 @@ fn get_array_length_and_writable(vm: &Vm, array_h: Handle) -> (u32, bool) {
 
 fn set_array_backing_length(vm: &mut Vm, array_h: Handle, new_len: usize) -> EcmaResult<()> {
     if new_len <= MAX_DENSE_ARRAY_LEN {
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(array_h) {
+        if let Some(mut a) = vm.heap.array_mut(array_h) {
             if new_len < a.len() {
                 a.truncate(new_len);
             } else if new_len > a.len() {
@@ -2574,7 +2557,7 @@ fn set_array_backing_length(vm: &mut Vm, array_h: Handle, new_len: usize) -> Ecm
                 .remove_property(bag, ARRAY_SPARSE_LEN_KEY, &mut vm.shapes)?;
         }
     } else {
-        if let Some(HeapObject::Array(a)) = vm.heap.get_mut(array_h)
+        if let Some(mut a) = vm.heap.array_mut(array_h)
             && new_len < a.len()
         {
             a.truncate(new_len);
@@ -2704,9 +2687,9 @@ fn apply_array_set_length(vm: &mut Vm, array_h: Handle, desc_val: JsValue) -> Ec
     let mut blocked_len: Option<u32> = None;
 
     if let Some(bag) = existing_prop_bag(vm, array_h) {
-        let mut indices: Vec<(u32, String)> = match vm.heap.get(bag) {
-            Some(HeapObject::Object(o)) => {
-                if let Some(dict) = o.dict.as_ref() {
+        let mut indices: Vec<(u32, String)> = match vm.heap.obj(bag) {
+            Some(o) => {
+                if let Some(dict) = o.dict() {
                     dict.entries
                         .iter()
                         .filter_map(|(k, _, _)| {
@@ -2717,7 +2700,7 @@ fn apply_array_set_length(vm: &mut Vm, array_h: Handle, desc_val: JsValue) -> Ec
                         .collect()
                 } else {
                     vm.shapes
-                        .keys(o.shape)
+                        .keys(o.shape())
                         .iter()
                         .filter_map(|k| {
                             parse_array_index_str(k)
@@ -2859,10 +2842,10 @@ fn ensure_fn_meta_prop(vm: &mut Vm, orig: JsValue, bag: Handle, key: &str) -> Ec
     {
         return Ok(());
     }
-    let Some(HeapObject::Function(closure)) = vm.heap.get(orig_h) else {
+    let Some(closure) = vm.heap.func(orig_h) else {
         return Ok(());
     };
-    let proto_id = closure.proto_id;
+    let proto_id = closure.proto_id();
     let val = if key == "length" {
         let arity = vm
             .protos
@@ -2967,9 +2950,9 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
     let Some(h) = target.as_handle() else {
         return Vec::new();
     };
-    match vm.heap.get(h) {
-        Some(HeapObject::Object(o)) => {
-            let mut keys: Vec<String> = if let Some(dict) = o.dict.as_ref() {
+    match vm.heap.cell(h) {
+        Some(CellRef::Object(o)) => {
+            let mut keys: Vec<String> = if let Some(dict) = o.dict() {
                 dict.entries
                     .iter()
                     .map(|(k, _, _)| k)
@@ -2978,7 +2961,7 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                     .collect()
             } else {
                 vm.shapes
-                    .keys(o.shape)
+                    .keys(o.shape())
                     .iter()
                     .filter(|k| !Vm::is_symbol_key(k) && !k.starts_with('\0'))
                     .map(|k| k.to_string())
@@ -2997,7 +2980,7 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             sort_ordinary_string_keys(&mut keys);
             keys
         }
-        Some(HeapObject::Array(a)) => {
+        Some(CellRef::Array(a)) => {
             let mut keys: Vec<String> = a
                 .iter()
                 .enumerate()
@@ -3011,16 +2994,16 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                 keys.push("groups".into());
             }
             if let Some(bag) = existing_prop_bag(vm, h)
-                && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+                && let Some(o) = vm.heap.obj(bag)
             {
-                if let Some(dict) = o.dict.as_ref() {
+                if let Some(dict) = o.dict() {
                     for (k, _, _) in &dict.entries {
                         if !Vm::is_symbol_key(k) && !k.starts_with('\0') && k != "length" {
                             keys.push(k.clone());
                         }
                     }
                 } else {
-                    for k in vm.shapes.keys(o.shape) {
+                    for k in vm.shapes.keys(o.shape()) {
                         if !Vm::is_symbol_key(k) && !k.starts_with('\0') && k.as_ref() != "length" {
                             keys.push(k.to_string());
                         }
@@ -3029,7 +3012,7 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             keys
         }
-        Some(HeapObject::String(_)) => {
+        Some(CellRef::String(_)) => {
             let count = target
                 .as_handle()
                 .and_then(|h| vm.heap.get_string(h))
@@ -3038,20 +3021,20 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             keys.push("length".into());
             keys
         }
-        Some(HeapObject::TypedArray(_)) => {
+        Some(CellRef::TypedArray(_)) => {
             let len = typed_array_current_length(vm, h).unwrap_or(0);
             let mut keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
             if let Some(bag) = existing_prop_bag(vm, h)
-                && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+                && let Some(o) = vm.heap.obj(bag)
             {
-                if let Some(dict) = o.dict.as_ref() {
+                if let Some(dict) = o.dict() {
                     for (k, _, _) in &dict.entries {
                         if !Vm::is_symbol_key(k) && !k.starts_with('\0') {
                             keys.push(k.clone());
                         }
                     }
                 } else {
-                    for k in vm.shapes.keys(o.shape) {
+                    for k in vm.shapes.keys(o.shape()) {
                         if !Vm::is_symbol_key(k) && !k.starts_with('\0') {
                             keys.push(k.to_string());
                         }
@@ -3060,20 +3043,20 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             keys
         }
-        Some(HeapObject::RegExp(_)) => {
+        Some(CellRef::RegExp(_)) => {
             let mut keys = vec!["lastIndex".into()];
             if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
-                && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+                && let Some(o) = vm.heap.obj(bag)
             {
-                if let Some(dict) = o.dict.as_ref() {
+                if let Some(dict) = o.dict() {
                     for (k, _, _) in &dict.entries {
                         if !Vm::is_symbol_key(k) && !k.starts_with('\0') && k != "lastIndex" {
                             keys.push(k.clone());
                         }
                     }
                 } else {
-                    for k in vm.shapes.keys(o.shape) {
+                    for k in vm.shapes.keys(o.shape()) {
                         if !Vm::is_symbol_key(k)
                             && !k.starts_with('\0')
                             && k.as_ref() != "lastIndex"
@@ -3085,12 +3068,12 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             keys
         }
-        Some(HeapObject::Function(f)) => {
+        Some(CellRef::Function(f)) => {
             let mut keys = f
-                .props
-                .and_then(|p| match vm.heap.get(p) {
-                    Some(HeapObject::Object(o)) => {
-                        if let Some(dict) = o.dict.as_ref() {
+                .props()
+                .and_then(|p| match vm.heap.obj(p) {
+                    Some(o) => {
+                        if let Some(dict) = o.dict() {
                             Some(
                                 dict.entries
                                     .iter()
@@ -3102,7 +3085,7 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                         } else {
                             Some(
                                 vm.shapes
-                                    .keys(o.shape)
+                                    .keys(o.shape())
                                     .iter()
                                     .filter(|k| !Vm::is_symbol_key(k))
                                     .map(|k| k.to_string())
@@ -3126,13 +3109,13 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             keys
         }
-        Some(HeapObject::NativeFn(id)) => {
+        Some(CellRef::NativeFn(id)) => {
             let mut keys = vm
                 .native_props
                 .get(&id.0)
-                .and_then(|p| match vm.heap.get(*p) {
-                    Some(HeapObject::Object(o)) => {
-                        if let Some(dict) = o.dict.as_ref() {
+                .and_then(|p| match vm.heap.obj(*p) {
+                    Some(o) => {
+                        if let Some(dict) = o.dict() {
                             Some(
                                 dict.entries
                                     .iter()
@@ -3144,7 +3127,7 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                         } else {
                             Some(
                                 vm.shapes
-                                    .keys(o.shape)
+                                    .keys(o.shape())
                                     .iter()
                                     .filter(|k| !Vm::is_symbol_key(k))
                                     .map(|k| k.to_string())
@@ -3179,21 +3162,21 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             keys
         }
         Some(
-            HeapObject::Map(_)
-            | HeapObject::Set(_)
-            | HeapObject::WeakMap(_)
-            | HeapObject::WeakSet(_)
-            | HeapObject::ArrayBuffer(_)
-            | HeapObject::SharedArrayBuffer(_)
-            | HeapObject::DataView(_)
-            | HeapObject::WeakRef(_)
-            | HeapObject::FinalizationRegistry(_),
+            CellRef::Map(_)
+            | CellRef::Set(_)
+            | CellRef::WeakMap(_)
+            | CellRef::WeakSet(_)
+            | CellRef::ArrayBuffer(_)
+            | CellRef::SharedArrayBuffer(_)
+            | CellRef::DataView(_)
+            | CellRef::WeakRef(_)
+            | CellRef::FinalizationRegistry(_),
         ) => {
             if vm.array_props_len > 0
                 && let Some(bag) = existing_prop_bag(vm, h)
-                && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+                && let Some(o) = vm.heap.obj(bag)
             {
-                if let Some(dict) = o.dict.as_ref() {
+                if let Some(dict) = o.dict() {
                     dict.entries
                         .iter()
                         .map(|(k, _, _)| k)
@@ -3202,7 +3185,7 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                         .collect()
                 } else {
                     vm.shapes
-                        .keys(o.shape)
+                        .keys(o.shape())
                         .iter()
                         .filter(|k| !Vm::is_symbol_key(k) && !k.starts_with('\0'))
                         .map(|k| k.to_string())
@@ -3265,7 +3248,7 @@ fn get_own_descriptor_for(
                 return Ok(Some(found));
             }
             if let Ok(idx) = key.parse::<usize>()
-                && let Some(HeapObject::Array(a)) = vm.heap.get(target_h)
+                && let Some(a) = vm.heap.array(target_h)
             {
                 let Some(&elem) = a.get(idx) else {
                     return Ok(None);
@@ -3290,11 +3273,8 @@ fn get_own_descriptor_for(
                 else {
                     return Ok(None);
                 };
-                let immutable = match vm.heap.get(target_h) {
-                    Some(HeapObject::TypedArray(ta)) => matches!(
-                        vm.heap.get(ta.buffer),
-                        Some(HeapObject::ArrayBuffer(b)) if b.immutable
-                    ),
+                let immutable = match vm.heap.typed_array(target_h) {
+                    Some(ta) => vm.heap.array_buffer(ta.buffer).is_some_and(|b| b.immutable),
                     _ => false,
                 };
                 let attrs = if immutable {
@@ -3329,8 +3309,8 @@ fn get_own_descriptor_for(
                 return Ok(Some(found));
             }
             if target_h.kind() == HeapKind::RegExp && key == "lastIndex" {
-                let li = match vm.heap.get(target_h) {
-                    Some(HeapObject::RegExp(re)) => Vm::number_to_value(re.last_index as f64),
+                let li = match vm.heap.regexp(target_h) {
+                    Some(re) => Vm::number_to_value(re.last_index as f64),
                     _ => JsValue::from_int(0),
                 };
                 return Ok(Some((
@@ -3341,8 +3321,8 @@ fn get_own_descriptor_for(
             Ok(None)
         }
         HeapKind::Function => {
-            let (props, proto_id) = match vm.heap.get(target_h) {
-                Some(HeapObject::Function(f)) => (f.props, f.proto_id),
+            let (props, proto_id) = match vm.heap.func(target_h) {
+                Some(f) => (f.props(), f.proto_id()),
                 _ => return Ok(None),
             };
             if let Some(bag) = props
@@ -3400,8 +3380,8 @@ fn get_own_descriptor_for(
             }
         }
         HeapKind::NativeFn => {
-            let Some(nid) = (match vm.heap.get(target_h) {
-                Some(HeapObject::NativeFn(id)) => Some(id.0),
+            let Some(nid) = (match vm.heap.native_fn(target_h) {
+                Some(id) => Some(id.0),
                 _ => None,
             }) else {
                 return Ok(None);
@@ -3490,8 +3470,8 @@ fn get_own_descriptor_for(
             Ok(None)
         }
         HeapKind::Proxy => {
-            let inner = match vm.heap.get(target_h) {
-                Some(HeapObject::Proxy(p)) => p.target,
+            let inner = match vm.heap.proxy(target_h) {
+                Some(p) => p.target,
                 _ => return Ok(None),
             };
             let Some(inner_h) = inner.as_handle() else {
@@ -3569,9 +3549,9 @@ fn obj_get_own_property_descriptors(
                     )?;
                 }
             }
-            let sym_keys: Vec<String> = match vm.heap.get(target_h) {
-                Some(HeapObject::Object(o)) => {
-                    if let Some(dict) = o.dict.as_ref() {
+            let sym_keys: Vec<String> = match vm.heap.obj(target_h) {
+                Some(o) => {
+                    if let Some(dict) = o.dict() {
                         dict.entries
                             .iter()
                             .map(|(k, _, _)| k)
@@ -3580,7 +3560,7 @@ fn obj_get_own_property_descriptors(
                             .collect()
                     } else {
                         vm.shapes
-                            .keys(o.shape)
+                            .keys(o.shape())
                             .iter()
                             .filter(|k| Vm::is_symbol_key(k))
                             .map(|k| k.to_string())
@@ -3633,8 +3613,8 @@ fn obj_get_own_property_descriptors(
                     .define_property(out, "length", len_desc, out_data_desc, &mut vm.shapes)?;
         }
         HeapKind::Array => {
-            let items = match vm.heap.get(target_h) {
-                Some(HeapObject::Array(a)) => a.clone(),
+            let items = match vm.heap.array(target_h) {
+                Some(a) => a.to_vec(),
                 _ => Vec::new(),
             };
             let len = items.len();
@@ -3746,9 +3726,9 @@ fn obj_get_own_property_symbols(
                 })
                 .collect()
         } else if let Some(bag) = existing_prop_bag(vm, h)
-            && let Some(HeapObject::Object(o)) = vm.heap.get(bag)
+            && let Some(o) = vm.heap.obj(bag)
         {
-            if let Some(dict) = o.dict.as_ref() {
+            if let Some(dict) = o.dict() {
                 dict.entries
                     .iter()
                     .map(|(k, _, _)| k)
@@ -3761,7 +3741,7 @@ fn obj_get_own_property_symbols(
                     .collect()
             } else {
                 vm.shapes
-                    .keys(o.shape)
+                    .keys(o.shape())
                     .iter()
                     .filter(|k| {
                         k.strip_prefix("\u{0001}__sym_")
@@ -3940,8 +3920,8 @@ fn obj_from_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
 }
 
 fn close_iterator(vm: &mut Vm, iter_h: Handle) {
-    let target = match vm.heap.get(iter_h) {
-        Some(HeapObject::Iterator(it)) => match &it.source {
+    let target = match vm.heap.iterator(iter_h) {
+        Some(it) => match &it.source {
             crate::heap::IteratorSource::Wrapped(v) => *v,
             _ => return,
         },
@@ -4105,7 +4085,7 @@ fn obj_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             let mut pushed_to: Option<Handle> = None;
             if let Some(existing) = vm.heap.get_own_property(out, &key_str, &vm.shapes)
                 && let Some(arr_h) = existing.as_handle()
-                && let Some(HeapObject::Array(a)) = vm.heap.get_mut(arr_h)
+                && let Some(mut a) = vm.heap.array_mut(arr_h)
             {
                 a.push(elem);
                 pushed_to = Some(arr_h);
@@ -4172,12 +4152,12 @@ fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
             .get(&h)
             .copied()
             .map(|crate::vm::ArrayPropBag::Obj(bag)| bag),
-        HeapKind::Function => match vm.heap.get(h) {
-            Some(HeapObject::Function(f)) => f.props,
+        HeapKind::Function => match vm.heap.func(h) {
+            Some(f) => f.props(),
             _ => None,
         },
-        HeapKind::NativeFn => match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => vm.native_props.get(&id.0).copied(),
+        HeapKind::NativeFn => match vm.heap.native_fn(h) {
+            Some(id) => vm.native_props.get(&id.0).copied(),
             _ => None,
         },
         _ => None,
@@ -4273,8 +4253,8 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                         .get_property_descriptor(bag, "lastIndex", &vm.shapes)
                         .is_none()
                 {
-                    let li = match vm.heap.get(th) {
-                        Some(HeapObject::RegExp(re)) => Vm::number_to_value(re.last_index as f64),
+                    let li = match vm.heap.regexp(th) {
+                        Some(re) => Vm::number_to_value(re.last_index as f64),
                         _ => JsValue::from_int(0),
                     };
                     let _ = vm.heap.define_property(
@@ -4285,33 +4265,31 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                         &mut vm.shapes,
                     )?;
                 }
-                let slot_count = match vm.heap.get(bag) {
-                    Some(HeapObject::Object(o)) => {
-                        if o.dict.is_some() {
+                let slot_count = match vm.heap.obj(bag) {
+                    Some(o) => {
+                        if o.is_dict() {
                             0
                         } else {
-                            vm.shapes.get(o.shape).map_or(0, |s| s.slot_count())
+                            vm.shapes.get(o.shape()).map_or(0, |s| s.slot_count())
                         }
                     }
                     _ => 0,
                 };
-                if let Some(HeapObject::Object(o)) = vm.heap.get_mut(bag) {
-                    o.extensible = false;
-                    if let Some(dict) = o.dict.as_mut() {
+                if let Some(mut o) = vm.heap.obj_mut(bag) {
+                    o.set_extensible(false);
+                    if let Some(dict) = o.dict_mut() {
                         for (_, _, desc_opt) in &mut dict.entries {
                             let entry =
                                 desc_opt.get_or_insert_with(PropertyDescriptor::data_default);
                             entry.attrs.configurable = false;
                         }
                     } else if slot_count > 0 {
-                        let descs = o
-                            .descriptors
-                            .get_or_insert_with(|| Box::new(crate::fxhash::FxHashMap::default()));
                         for slot in 0..slot_count as u32 {
-                            let entry = descs
-                                .entry(slot)
-                                .or_insert_with(PropertyDescriptor::data_default);
+                            let mut entry = o
+                                .descriptor(slot)
+                                .unwrap_or_else(PropertyDescriptor::data_default);
                             entry.attrs.configurable = false;
+                            o.set_descriptor(slot, Some(entry));
                         }
                     }
                 }
@@ -4405,22 +4383,20 @@ fn obj_is_sealed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             vm, th, false,
         )?));
     }
-    let sealed = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.get(bag)) {
-        Some(HeapObject::Object(o)) => {
-            if o.frozen {
+    let sealed = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.obj(bag)) {
+        Some(o) => {
+            if o.frozen() {
                 true
-            } else if o.extensible {
+            } else if o.extensible() {
                 false
-            } else if let Some(dict) = o.dict.as_ref() {
+            } else if let Some(dict) = o.dict() {
                 dict.entries
                     .iter()
                     .all(|(_, _, desc_opt)| desc_opt.is_some_and(|desc| !desc.attrs.configurable))
             } else {
-                let slot_count = vm.shapes.get(o.shape).map_or(0, |s| s.slot_count());
+                let slot_count = vm.shapes.get(o.shape()).map_or(0, |s| s.slot_count());
                 (0..slot_count as u32).all(|slot| {
-                    o.descriptors
-                        .as_ref()
-                        .and_then(|d| d.get(&slot))
+                    o.descriptor(slot)
                         .is_some_and(|desc| !desc.attrs.configurable)
                 })
             }
@@ -4446,13 +4422,13 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             vm, th, true,
         )?));
     }
-    let frozen = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.get(bag)) {
-        Some(HeapObject::Object(o)) => {
-            if o.frozen {
+    let frozen = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.obj(bag)) {
+        Some(o) => {
+            if o.frozen() {
                 true
-            } else if o.extensible {
+            } else if o.extensible() {
                 false
-            } else if let Some(dict) = o.dict.as_ref() {
+            } else if let Some(dict) = o.dict() {
                 dict.entries.iter().all(|(_, _, desc_opt)| {
                     desc_opt.is_some_and(|desc| {
                         !desc.attrs.configurable
@@ -4460,11 +4436,9 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                     })
                 })
             } else {
-                let slot_count = vm.shapes.get(o.shape).map_or(0, |s| s.slot_count());
+                let slot_count = vm.shapes.get(o.shape()).map_or(0, |s| s.slot_count());
                 (0..slot_count as u32).all(|slot| {
-                    o.descriptors
-                        .as_ref()
-                        .and_then(|d| d.get(&slot))
+                    o.descriptor(slot)
                         .is_some_and(|desc| {
                             !desc.attrs.configurable
                                 && (!matches!(desc.kind, PropertyKind::Data)
@@ -4575,26 +4549,26 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
 }
 
 fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> EcmaResult<()> {
-    let current = match vm.heap.get(th) {
-        Some(HeapObject::Object(o)) => Some((o.proto, o.frozen || !o.extensible)),
-        Some(HeapObject::Function(f)) => Some((f.proto, false)),
-        Some(HeapObject::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
+    let current = match vm.heap.cell(th) {
+        Some(CellRef::Object(o)) => Some((o.proto(), o.frozen() || !o.extensible())),
+        Some(CellRef::Function(f)) => Some((f.proto(), false)),
+        Some(CellRef::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
         Some(
-            HeapObject::Array(_)
-            | HeapObject::ArrayBuffer(_)
-            | HeapObject::SharedArrayBuffer(_)
-            | HeapObject::TypedArray(_)
-            | HeapObject::DataView(_)
-            | HeapObject::Map(_)
-            | HeapObject::Set(_)
-            | HeapObject::Promise(_)
-            | HeapObject::RegExp(_),
+            CellRef::Array(_)
+            | CellRef::ArrayBuffer(_)
+            | CellRef::SharedArrayBuffer(_)
+            | CellRef::TypedArray(_)
+            | CellRef::DataView(_)
+            | CellRef::Map(_)
+            | CellRef::Set(_)
+            | CellRef::Promise(_)
+            | CellRef::RegExp(_),
         ) => {
             let non_ext = vm.array_props_len > 0
                 && matches!(
                     vm.array_props.get(&th),
                     Some(crate::vm::ArrayPropBag::Obj(bag))
-                        if matches!(vm.heap.get(*bag), Some(HeapObject::Object(o)) if o.frozen || !o.extensible)
+                        if vm.heap.obj(*bag).is_some_and(|o| o.frozen() || !o.extensible())
                 );
             Some((get_proto_handle(vm, th), non_ext))
         }
@@ -4630,14 +4604,14 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
             vm.heap.mark_as_prototype(p);
         }
         vm.bump_proto_epoch();
-        match vm.heap.get_mut(th) {
-            Some(HeapObject::Object(o)) => {
-                o.proto = proto;
+        match vm.heap.cell_mut(th) {
+            Some(CellMut::Object(mut o)) => {
+                o.set_proto(proto);
             }
-            Some(HeapObject::Function(f)) => {
-                f.proto = proto;
+            Some(CellMut::Function(mut f)) => {
+                f.set_proto(proto);
             }
-            Some(HeapObject::NativeFn(id)) => {
+            Some(CellMut::NativeFn(id)) => {
                 let nid = id.0;
                 if let Some(p) = proto {
                     vm.native_protos.insert(nid, p);
@@ -4648,15 +4622,15 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
                 }
             }
             Some(
-                HeapObject::Array(_)
-                | HeapObject::ArrayBuffer(_)
-                | HeapObject::SharedArrayBuffer(_)
-                | HeapObject::TypedArray(_)
-                | HeapObject::DataView(_)
-                | HeapObject::Map(_)
-                | HeapObject::Set(_)
-                | HeapObject::Promise(_)
-                | HeapObject::RegExp(_),
+                CellMut::Array(_)
+                | CellMut::ArrayBuffer(_)
+                | CellMut::SharedArrayBuffer(_)
+                | CellMut::TypedArray(_)
+                | CellMut::DataView(_)
+                | CellMut::Map(_)
+                | CellMut::Set(_)
+                | CellMut::Promise(_)
+                | CellMut::RegExp(_),
             ) => {
                 vm.instance_protos.insert(th, proto);
             }
@@ -4668,7 +4642,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
 
 fn proxy_own_keys_all(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
     let mut cur = proxy_h;
-    while let Some(HeapObject::Proxy(p)) = vm.heap.get(cur) {
+    while let Some(p) = vm.heap.proxy(cur) {
         let (target, handler) = (p.target, p.handler);
         let has_trap = handler.as_handle().is_some_and(|hh| {
             vm.heap
@@ -4681,14 +4655,14 @@ fn proxy_own_keys_all(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
         let Some(th) = target.as_handle() else {
             return Ok(Vec::new());
         };
-        match vm.heap.get(th) {
-            Some(HeapObject::Proxy(_)) => cur = th,
-            Some(HeapObject::Object(o)) => {
-                let keys = if let Some(dict) = o.dict.as_ref() {
+        match vm.heap.cell(th) {
+            Some(CellRef::Proxy(_)) => cur = th,
+            Some(CellRef::Object(o)) => {
+                let keys = if let Some(dict) = o.dict() {
                     dict.entries.iter().map(|(k, _, _)| k.clone()).collect()
                 } else {
                     vm.shapes
-                        .keys(o.shape)
+                        .keys(o.shape())
                         .iter()
                         .map(|k| k.to_string())
                         .collect()
@@ -4751,8 +4725,8 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 }
             }
             HeapKind::Array => {
-                let elems: Vec<(usize, JsValue)> = match vm.heap.get(th) {
-                    Some(HeapObject::Array(a)) => a
+                let elems: Vec<(usize, JsValue)> = match vm.heap.array(th) {
+                    Some(a) => a
                         .iter()
                         .copied()
                         .enumerate()
@@ -4795,8 +4769,8 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         .get_property_descriptor(bag, "lastIndex", &vm.shapes)
                         .is_none()
                 {
-                    let li = match vm.heap.get(th) {
-                        Some(HeapObject::RegExp(re)) => Vm::number_to_value(re.last_index as f64),
+                    let li = match vm.heap.regexp(th) {
+                        Some(re) => Vm::number_to_value(re.last_index as f64),
                         _ => JsValue::from_int(0),
                     };
                     let _ = vm.heap.define_property(
@@ -4810,12 +4784,13 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 vm.heap.freeze_object(bag, &vm.shapes)?;
             }
             HeapKind::TypedArray => {
-                if let Some(HeapObject::TypedArray(ta)) = vm.heap.get(th) {
+                if let Some(ta) = vm.heap.typed_array(th) {
                     let ta = *ta;
-                    let is_resizable = matches!(
-                        vm.heap.get(ta.buffer),
-                        Some(HeapObject::ArrayBuffer(b)) if b.max_byte_length.is_some()
-                    ) || vm.heap.sab_max_byte_length(ta.buffer).is_some();
+                    let is_resizable = vm
+                        .heap
+                        .array_buffer(ta.buffer)
+                        .is_some_and(|b| b.max_byte_length.is_some())
+                        || vm.heap.sab_max_byte_length(ta.buffer).is_some();
                     if is_resizable {
                         return Err(EcmaError::TypeError(
                             "Cannot freeze a TypedArray backed by a resizable or growable buffer"
@@ -4867,7 +4842,7 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
             if key == "length" {
                 true
             } else if let Ok(idx) = key.parse::<usize>()
-                && let Some(HeapObject::Array(a)) = vm.heap.get(h)
+                && let Some(a) = vm.heap.array(h)
                 && idx < a.len()
                 && !a[idx].is_empty()
             {
@@ -4944,8 +4919,8 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
         }
         HeapKind::Generator => false,
         HeapKind::Function => {
-            let props = match vm.heap.get(h) {
-                Some(HeapObject::Function(f)) => f.props,
+            let props = match vm.heap.func(h) {
+                Some(f) => f.props(),
                 _ => None,
             };
             let in_bag =
@@ -4966,8 +4941,8 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                     _ => false,
                 }
         }
-        HeapKind::NativeFn => match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => {
+        HeapKind::NativeFn => match vm.heap.native_fn(h) {
+            Some(id) => {
                 let bag = vm.native_props.get(&id.0).copied();
                 let in_bag =
                     bag.is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
