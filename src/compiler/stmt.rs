@@ -2037,6 +2037,7 @@ impl Compiler {
                 arguments_reg: None,
                 code: std::sync::Arc::new(Vec::new()),
                 constants: std::sync::Arc::new(Vec::new()),
+                const_keys: std::sync::Arc::from(Vec::new()),
                 upvalues,
                 ics: Vec::new(),
                 live_proto_ics: Box::new([]),

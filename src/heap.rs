@@ -41,8 +41,11 @@ use std::sync::Arc;
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
-use crate::shape::{ShapeId, ShapeTable};
+use crate::atom::{AtomTable, PropertyKey};
+use crate::property::{
+    AccessorPair, HostData, PropertyAttributes, PropertyDescriptor, PropertyKind,
+};
+use crate::shape::{ShapeId, ShapeTable, SlotAttrs};
 use crate::value::{Handle, HeapKind, JsValue};
 
 mod view;
@@ -280,39 +283,57 @@ pub const DICT_MODE_THRESHOLD: usize = 64;
 pub const PROTO_DICT_MODE_THRESHOLD: usize = 128;
 
 /// Insertion-ordered dictionary storage for objects with many or dynamic properties.
+///
+/// Entries include private names ([`PropertyKey::Private`]). Enumeration must skip them.
 #[derive(Debug, Default)]
 pub struct DictProperties {
     /// Insertion-ordered `(key, value, optional_descriptor)` entries.
-    pub entries: Vec<(String, JsValue, Option<PropertyDescriptor>)>,
-    /// Index into `entries` keyed by property name for O(1) lookup.
-    pub index: FxHashMap<String, usize>,
+    pub entries: Vec<(PropertyKey, JsValue, Option<PropertyDescriptor>)>,
+    /// Index into `entries` keyed by property key for O(1) lookup.
+    pub index: FxHashMap<PropertyKey, usize>,
 }
 
 impl DictProperties {
     /// Returns the entry index for `key`, if present.
     #[inline]
-    pub fn get_index(&self, key: &str) -> Option<usize> {
-        self.index.get(key).copied()
+    pub fn get_index(&self, key: PropertyKey) -> Option<usize> {
+        self.index.get(&key).copied()
+    }
+
+    /// Returns the entry index for a string-encoded key, if present.
+    #[inline]
+    pub fn get_index_str(&self, atoms: &AtomTable, key: &str) -> Option<usize> {
+        self.get_index(atoms.lookup_key(key)?)
     }
 
     /// Returns `(value, optional_descriptor)` for `key`, if present.
     #[inline]
-    pub fn get(&self, key: &str) -> Option<(JsValue, Option<PropertyDescriptor>)> {
-        let idx = *self.index.get(key)?;
+    pub fn get(&self, key: PropertyKey) -> Option<(JsValue, Option<PropertyDescriptor>)> {
+        let idx = *self.index.get(&key)?;
         self.entries.get(idx).map(|(_, v, d)| (*v, *d))
+    }
+
+    /// Returns `(value, optional_descriptor)` for a string-encoded key, if present.
+    #[inline]
+    pub fn get_str(
+        &self,
+        atoms: &AtomTable,
+        key: &str,
+    ) -> Option<(JsValue, Option<PropertyDescriptor>)> {
+        self.get(atoms.lookup_key(key)?)
     }
 
     /// Returns the value for `key`, if present.
     #[inline]
-    pub fn get_value(&self, key: &str) -> Option<JsValue> {
-        let idx = *self.index.get(key)?;
+    pub fn get_value(&self, key: PropertyKey) -> Option<JsValue> {
+        let idx = *self.index.get(&key)?;
         self.entries.get(idx).map(|(_, v, _)| *v)
     }
 
     /// Inserts or updates `key`, returning `(entry_index, was_new)`.
     pub fn insert(
         &mut self,
-        key: String,
+        key: PropertyKey,
         value: JsValue,
         desc: Option<PropertyDescriptor>,
     ) -> (usize, bool) {
@@ -324,14 +345,14 @@ impl DictProperties {
             return (idx, false);
         }
         let idx = self.entries.len();
-        self.index.insert(key.clone(), idx);
+        self.index.insert(key, idx);
         self.entries.push((key, value, desc));
         (idx, true)
     }
 
     /// Removes `key` while preserving insertion order of remaining entries.
-    pub fn remove(&mut self, key: &str) -> Option<(JsValue, Option<PropertyDescriptor>)> {
-        let idx = self.index.remove(key)?;
+    pub fn remove(&mut self, key: PropertyKey) -> Option<(JsValue, Option<PropertyDescriptor>)> {
+        let idx = self.index.remove(&key)?;
         let (_, val, desc) = self.entries.remove(idx);
         for (k, _, _) in self.entries.iter().skip(idx) {
             if let Some(slot) = self.index.get_mut(k) {
@@ -341,7 +362,7 @@ impl DictProperties {
         Some((val, desc))
     }
 
-    /// Returns the number of entries in this dictionary.
+    /// Returns the number of entries in this dictionary, private names included.
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -390,12 +411,14 @@ pub struct JsObject {
     pub(crate) overflow: Option<Box<Vec<JsValue>>>,
     /// Optional prototype object handle.
     pub proto: Option<Handle>,
-    /// Lazily allocated descriptor metadata for non-default or accessor slots.
-    pub descriptors: Option<Box<FxHashMap<u32, PropertyDescriptor>>>,
+    /// Lazily allocated getter/setter pairs for accessor slots, keyed by slot index.
+    ///
+    /// The shape marks accessor slots ([`SlotAttrs::ACCESSOR`]). Their object slot holds
+    /// `undefined`. Read and write pairs through [`Heap::accessor_pair`] and
+    /// [`Heap::set_accessor_pair`] so a later heap layout can move them into the slot.
+    pub accessors: Option<Box<FxHashMap<u32, AccessorPair>>>,
     /// Lazily allocated dictionary storage when object leaves shape mode.
     pub dict: Option<Box<DictProperties>>,
-    /// Lazily allocated private field/method slot table (`#name`).
-    pub private_fields: Option<Box<FxHashMap<String, PrivateEntry>>>,
     /// Whether this object has been frozen via `Object.freeze`.
     pub frozen: bool,
     /// Whether new properties may be added to this object.
@@ -413,9 +436,8 @@ impl std::fmt::Debug for JsObject {
             .field("slot_len", &self.slot_len)
             .field("overflow_len", &self.overflow.as_ref().map(|v| v.len()))
             .field("proto", &self.proto)
-            .field("descriptors", &self.descriptors)
+            .field("accessors", &self.accessors)
             .field("dict_len", &self.dict.as_ref().map(|d| d.len()))
-            .field("has_private_fields", &self.private_fields.is_some())
             .field("frozen", &self.frozen)
             .field("extensible", &self.extensible)
             .field("is_prototype", &self.is_prototype)
@@ -468,6 +490,142 @@ fn write_object_slot_parts(
     }
 }
 
+impl JsObject {
+    /// Returns the descriptor of shape-mode `slot` when it differs from default data.
+    ///
+    /// Returns `None` for writable, enumerable, configurable data slots.
+    #[inline]
+    pub fn slot_desc(&self, shapes: &ShapeTable, slot: u32) -> Option<PropertyDescriptor> {
+        let attrs = shapes.slot_attrs(self.shape, slot);
+        if attrs == SlotAttrs::DEFAULT {
+            return None;
+        }
+        Some(self.desc_from_attrs(attrs, slot))
+    }
+
+    /// Returns the full descriptor of shape-mode `slot`.
+    #[inline]
+    pub fn slot_desc_or_default(&self, shapes: &ShapeTable, slot: u32) -> PropertyDescriptor {
+        self.desc_from_attrs(shapes.slot_attrs(self.shape, slot), slot)
+    }
+
+    #[inline]
+    fn desc_from_attrs(&self, attrs: SlotAttrs, slot: u32) -> PropertyDescriptor {
+        if attrs.is_accessor() {
+            let pair = self.accessor_at(slot);
+            PropertyDescriptor::accessor(pair.getter, pair.setter, attrs.to_attributes())
+        } else {
+            PropertyDescriptor::data(attrs.to_attributes())
+        }
+    }
+
+    /// Returns every non-private own key as its string-encoded name, in slot order.
+    ///
+    /// Covers shape and dictionary mode. Symbol keys keep their encoded form.
+    pub fn key_names(&self, shapes: &ShapeTable) -> Vec<String> {
+        match self.dict.as_ref() {
+            Some(dict) => dict
+                .entries
+                .iter()
+                .filter(|(k, _, _)| !k.is_private())
+                .map(|(k, _, _)| shapes.key_name(*k).into_owned())
+                .collect(),
+            None => shapes
+                .keys(self.shape)
+                .iter()
+                .filter(|k| !k.is_private())
+                .map(|k| shapes.key_name(*k).into_owned())
+                .collect(),
+        }
+    }
+
+    /// Returns every non-private own key with its descriptor, in slot order.
+    ///
+    /// Covers shape and dictionary mode. Accessor values read as `undefined`.
+    pub fn key_descs(&self, shapes: &ShapeTable) -> Vec<(PropertyKey, PropertyDescriptor)> {
+        match self.dict.as_ref() {
+            Some(dict) => dict
+                .entries
+                .iter()
+                .filter(|(k, _, _)| !k.is_private())
+                .map(|(k, _, d)| (*k, d.unwrap_or_else(PropertyDescriptor::data_default)))
+                .collect(),
+            None => shapes
+                .keys(self.shape)
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| !k.is_private())
+                .map(|(i, k)| (*k, self.slot_desc_or_default(shapes, i as u32)))
+                .collect(),
+        }
+    }
+
+    /// Returns the accessor pair stored for shape-mode `slot` (empty when absent).
+    #[inline]
+    pub fn accessor_at(&self, slot: u32) -> AccessorPair {
+        self.accessors
+            .as_ref()
+            .and_then(|m| m.get(&slot).copied())
+            .unwrap_or_default()
+    }
+
+    /// Stores or clears the accessor pair for shape-mode `slot`.
+    #[inline]
+    fn put_accessor(&mut self, slot: u32, pair: Option<AccessorPair>) {
+        match pair {
+            Some(p) => {
+                self.accessors
+                    .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                    .insert(slot, p);
+            }
+            None => {
+                if let Some(m) = self.accessors.as_mut() {
+                    m.remove(&slot);
+                    if m.is_empty() {
+                        self.accessors = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns the accessor pair carried by `desc`, or `None` for data descriptors.
+#[inline]
+fn desc_accessor_pair(desc: &PropertyDescriptor) -> Option<AccessorPair> {
+    match desc.kind {
+        PropertyKind::Accessor { getter, setter } => Some(AccessorPair { getter, setter }),
+        PropertyKind::Data => None,
+    }
+}
+
+/// Returns the dictionary descriptor that encodes a private member of `attrs`.
+#[inline]
+fn private_dict_desc(attrs: SlotAttrs, pair: AccessorPair) -> PropertyDescriptor {
+    if attrs.is_accessor() {
+        PropertyDescriptor::accessor(
+            pair.getter,
+            pair.setter,
+            PropertyAttributes::new(false, false, false),
+        )
+    } else {
+        PropertyDescriptor::data(PropertyAttributes::new(attrs.writable(), false, false))
+    }
+}
+
+/// Decodes a private member entry from a dictionary value and descriptor.
+#[inline]
+fn private_entry_from_dict(val: JsValue, desc: Option<PropertyDescriptor>) -> PrivateEntry {
+    match desc.map(|d| (d.kind, d.attrs.writable)) {
+        Some((PropertyKind::Accessor { getter, setter }, _)) => PrivateEntry::Accessor {
+            get: getter,
+            set: setter,
+        },
+        Some((PropertyKind::Data, false)) => PrivateEntry::Method(val),
+        Some((PropertyKind::Data, true)) | None => PrivateEntry::Field(val),
+    }
+}
+
 fn convert_object_to_dict(
     o: &mut JsObject,
     inline_row: &mut [JsValue; INLINE_PROP_SLOTS],
@@ -484,21 +642,17 @@ fn convert_object_to_dict(
         for (idx, k) in keys.iter().enumerate() {
             let val = read_object_slot_parts(o, inline_row, idx as u32)
                 .unwrap_or_else(JsValue::undefined);
-            let desc = o
-                .descriptors
-                .as_ref()
-                .and_then(|d| d.get(&(idx as u32)).copied());
+            let desc = o.slot_desc(shapes, idx as u32);
             let pos = dict.entries.len();
-            let ks = k.to_string();
-            dict.index.insert(ks.clone(), pos);
-            dict.entries.push((ks, val, desc));
+            dict.index.insert(*k, pos);
+            dict.entries.push((*k, val, desc));
         }
     }
     o.shape = ShapeId::ROOT;
     o.slot_len = 0;
     o.overflow = None;
     *inline_row = [JsValue::undefined(); INLINE_PROP_SLOTS];
-    o.descriptors = None;
+    o.accessors = None;
     o.dict = Some(dict);
 }
 
@@ -1386,10 +1540,8 @@ impl HeapObject {
                 },
                 Self::Object(o) => {
                     let dict_len = o.dict.as_ref().map_or(0, |d| d.len());
-                    let priv_len = o.private_fields.as_ref().map_or(0, |m| m.len());
                     (o.slot_len as usize)
                         .saturating_add(dict_len)
-                        .saturating_add(priv_len)
                         .saturating_mul(VALUE_BYTES)
                 }
                 Self::Array(a) => a.len().saturating_mul(VALUE_BYTES),
@@ -1608,14 +1760,9 @@ impl Heap {
     pub(crate) fn compute_fast_meta(obj: &mut HeapObject) -> FastSlotMeta {
         match obj {
             HeapObject::Object(o) if o.dict.is_none() && o.shape.0 < FAST_META_READONLY_BIT => {
-                let has_accessor = o.descriptors.as_ref().is_some_and(|d| {
-                    d.values()
-                        .any(|desc| matches!(desc.kind, PropertyKind::Accessor { .. }))
-                });
-                let all_writable = !o.frozen
-                    && o.descriptors
-                        .as_ref()
-                        .is_none_or(|d| d.values().all(|desc| desc.attrs.writable));
+                // Shape id bits summarize public slot attributes, so this is O(1).
+                let has_accessor = o.shape.has_accessor();
+                let all_writable = !o.frozen && !o.shape.has_readonly();
                 let shape_or_tag = if has_accessor {
                     FAST_META_SLOW
                 } else if all_writable {
@@ -2541,9 +2688,8 @@ impl Heap {
             slot_len: 0,
             overflow: None,
             proto,
-            descriptors: None,
+            accessors: None,
             dict: None,
-            private_fields: None,
             frozen: false,
             extensible: true,
             is_prototype: false,
@@ -2564,9 +2710,8 @@ impl Heap {
             slot_len: count as u32,
             overflow: None,
             proto,
-            descriptors: None,
+            accessors: None,
             dict: None,
-            private_fields: None,
             frozen: false,
             extensible: true,
             is_prototype: false,
@@ -2879,6 +3024,18 @@ impl Heap {
         value: JsValue,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
+        let k = shapes.atoms.key(key);
+        self.set_property_key(handle, k, value, shapes)
+    }
+
+    /// Sets a property by [`PropertyKey`]. See [`Heap::set_property`].
+    pub fn set_property_key(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        value: JsValue,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<u32> {
         let (is_dict, shape, slot_count, frozen, extensible, existing_slot, writable) = match self
             .get(handle)
         {
@@ -2899,17 +3056,15 @@ impl Heap {
                         writable,
                     )
                 } else {
-                    let existing = shapes.lookup(o.shape, key);
-                    let writable = existing
-                        .and_then(|s| o.descriptors.as_ref()?.get(&s))
-                        .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
+                    let found = shapes.find(o.shape, key);
+                    let writable = found.is_none_or(|(_, attrs)| attrs.is_writable_data());
                     (
                         false,
                         o.shape,
                         o.slot_len as usize,
                         o.frozen,
                         o.extensible,
-                        existing,
+                        found.map(|(slot, _)| slot),
                         writable,
                     )
                 }
@@ -2951,61 +3106,24 @@ impl Heap {
             if let Some(HeapObject::Object(o)) = self.get_mut(handle)
                 && let Some(dict) = o.dict.as_mut()
             {
-                let (idx, _) = dict.insert(key.to_owned(), value, None);
+                let (idx, _) = dict.insert(key, value, None);
                 return Ok(idx as u32);
             }
             return Ok(0);
         }
-        let dict_threshold = if matches!(self.get(handle), Some(HeapObject::Object(o)) if o.is_prototype)
-        {
-            PROTO_DICT_MODE_THRESHOLD
-        } else {
-            DICT_MODE_THRESHOLD
-        };
-        if slot_count >= dict_threshold {
+        if slot_count >= self.dict_threshold(handle) {
             self.grow_accounting(VALUE_BYTES)?;
-            let idx = handle.index() as usize;
-            if self.fast_meta_enabled
-                && let Some(fm) = self.fast_meta.get_mut(idx)
-            {
-                *fm = FastSlotMeta::default();
-            }
-            self.write_barrier(idx);
-            if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-                && let Some(row) = self.inline_slots.get_mut(idx)
-            {
-                convert_object_to_dict(o, row, shapes);
-                if let Some(dict) = o.dict.as_mut() {
-                    let (idx, _) = dict.insert(key.to_owned(), value, None);
-                    return Ok(idx as u32);
-                }
-            }
-            return Ok(0);
+            return Ok(self.insert_into_dict(handle, key, value, None, shapes));
         }
-        let (new_shape, slot, added) = match shapes.try_transition(shape, key) {
-            Ok(res) => res,
-            Err(EcmaError::OutOfMemory) => {
-                self.grow_accounting(VALUE_BYTES)?;
-                let idx = handle.index() as usize;
-                if self.fast_meta_enabled
-                    && let Some(fm) = self.fast_meta.get_mut(idx)
-                {
-                    *fm = FastSlotMeta::default();
+        let (new_shape, slot, added) =
+            match shapes.try_transition_key(shape, key, SlotAttrs::DEFAULT) {
+                Ok(res) => res,
+                Err(EcmaError::OutOfMemory) => {
+                    self.grow_accounting(VALUE_BYTES)?;
+                    return Ok(self.insert_into_dict(handle, key, value, None, shapes));
                 }
-                self.write_barrier(idx);
-                if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-                    && let Some(row) = self.inline_slots.get_mut(idx)
-                {
-                    convert_object_to_dict(o, row, shapes);
-                    if let Some(dict) = o.dict.as_mut() {
-                        let (idx, _) = dict.insert(key.to_owned(), value, None);
-                        return Ok(idx as u32);
-                    }
-                }
-                return Ok(0);
-            }
-            Err(e) => return Err(e),
-        };
+                Err(e) => return Err(e),
+            };
         if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
@@ -3024,6 +3142,63 @@ impl Heap {
         self.write_barrier(idx);
         self.refresh_fast_meta(handle);
         Ok(slot)
+    }
+
+    /// Returns the own-property count at which `handle` leaves shape mode.
+    #[inline]
+    fn dict_threshold(&self, handle: Handle) -> usize {
+        if matches!(self.get(handle), Some(HeapObject::Object(o)) if o.is_prototype) {
+            PROTO_DICT_MODE_THRESHOLD
+        } else {
+            DICT_MODE_THRESHOLD
+        }
+    }
+
+    /// Converts `handle` to dictionary mode and inserts `key`.
+    ///
+    /// The caller accounts for any new entry. Returns the dictionary entry index.
+    fn insert_into_dict(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        value: JsValue,
+        desc: Option<PropertyDescriptor>,
+        shapes: &ShapeTable,
+    ) -> u32 {
+        let idx = handle.index() as usize;
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(idx)
+        {
+            *fm = FastSlotMeta::default();
+        }
+        self.write_barrier(idx);
+        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+            && let Some(row) = self.inline_slots.get_mut(idx)
+        {
+            convert_object_to_dict(o, row, shapes);
+            if let Some(dict) = o.dict.as_mut() {
+                let (entry, _) = dict.insert(key, value, desc);
+                return entry as u32;
+            }
+        }
+        0
+    }
+
+    /// Converts `handle` to dictionary mode without adding a property.
+    fn convert_to_dict(&mut self, handle: Handle, shapes: &ShapeTable) {
+        let idx = handle.index() as usize;
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(idx)
+        {
+            *fm = FastSlotMeta::default();
+        }
+        self.write_barrier(idx);
+        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+            && let Some(row) = self.inline_slots.get_mut(idx)
+        {
+            convert_object_to_dict(o, row, shapes);
+        }
+        self.refresh_fast_meta(handle);
     }
 
     /// Transitions a plain ordinary object from `old_shape` to `new_shape` by writing
@@ -3053,7 +3228,8 @@ impl Heap {
             || o.frozen
             || o.is_prototype
             || o.dict.is_some()
-            || o.descriptors.is_some()
+            || !old_shape.is_plain()
+            || !new_shape.is_plain()
             || o.proto != Some(expected_proto)
         {
             return false;
@@ -3087,6 +3263,22 @@ impl Heap {
         desc: PropertyDescriptor,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
+        let k = shapes.atoms.key(key);
+        self.define_property_key(handle, k, value, desc, shapes)
+    }
+
+    /// Defines a property by [`PropertyKey`]. See [`Heap::define_property`].
+    ///
+    /// In shape mode the attributes live in the shape. A changed attribute moves the
+    /// object to a reconfigured shape with the same slot layout.
+    pub fn define_property_key(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        value: JsValue,
+        desc: PropertyDescriptor,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<u32> {
         let (is_dict, shape, slot_count, frozen, existing_slot, existing_desc, existing_val) =
             match self.get(handle) {
                 Some(HeapObject::Object(o)) => {
@@ -3105,9 +3297,8 @@ impl Heap {
                             existing_val,
                         )
                     } else {
-                        let existing = shapes.lookup(o.shape, key);
-                        let existing_desc =
-                            existing.and_then(|s| o.descriptors.as_ref()?.get(&s).copied());
+                        let existing = shapes.lookup_key(o.shape, key);
+                        let existing_desc = existing.and_then(|s| o.slot_desc(shapes, s));
                         let existing_val = existing
                             .and_then(|s| {
                                 self.inline_slots
@@ -3134,7 +3325,8 @@ impl Heap {
             };
         if existing_slot.is_none() && (frozen || !self.is_extensible(handle)) {
             return Err(EcmaError::TypeError(format!(
-                "Cannot define property '{key}': object is not extensible"
+                "Cannot define property '{}': object is not extensible",
+                shapes.key_name(key)
             )));
         }
         if let Some(prev) = existing_desc
@@ -3146,7 +3338,8 @@ impl Heap {
                 || (!prev.attrs.writable && desc.attrs.writable)
             {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot redefine non-configurable property '{key}'"
+                    "Cannot redefine non-configurable property '{}'",
+                    shapes.key_name(key)
                 )));
             }
             if matches!(prev.kind, PropertyKind::Data) && !prev.attrs.writable {
@@ -3155,7 +3348,8 @@ impl Heap {
                         && existing_val.as_f64().is_some_and(f64::is_nan));
                 if !same_value {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot redefine non-configurable property '{key}'"
+                        "Cannot redefine non-configurable property '{}'",
+                        shapes.key_name(key)
                     )));
                 }
                 return Ok(existing_slot.unwrap_or(0));
@@ -3173,60 +3367,29 @@ impl Heap {
             if let Some(HeapObject::Object(o)) = self.get_mut(handle)
                 && let Some(dict) = o.dict.as_mut()
             {
-                let (idx, _) = dict.insert(key.to_owned(), stored_val, stored_desc);
+                let (idx, _) = dict.insert(key, stored_val, stored_desc);
                 return Ok(idx as u32);
             }
             return Ok(0);
         }
-        let dict_threshold = if matches!(self.get(handle), Some(HeapObject::Object(o)) if o.is_prototype)
-        {
-            PROTO_DICT_MODE_THRESHOLD
-        } else {
-            DICT_MODE_THRESHOLD
-        };
-        if existing_slot.is_none() && slot_count >= dict_threshold {
+        if existing_slot.is_none() && slot_count >= self.dict_threshold(handle) {
             self.grow_accounting(VALUE_BYTES)?;
-            let idx = handle.index() as usize;
-            if self.fast_meta_enabled
-                && let Some(fm) = self.fast_meta.get_mut(idx)
-            {
-                *fm = FastSlotMeta::default();
-            }
-            self.write_barrier(idx);
-            if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-                && let Some(row) = self.inline_slots.get_mut(idx)
-            {
-                convert_object_to_dict(o, row, shapes);
-                if let Some(dict) = o.dict.as_mut() {
-                    let (idx, _) = dict.insert(key.to_owned(), stored_val, stored_desc);
-                    return Ok(idx as u32);
-                }
-            }
-            return Ok(0);
+            return Ok(self.insert_into_dict(handle, key, stored_val, stored_desc, shapes));
         }
-        let (new_shape, slot, added) = match shapes.try_transition(shape, key) {
+        let attrs = SlotAttrs::from_descriptor(&desc);
+        let step = match existing_slot {
+            Some(slot) => shapes
+                .try_reconfigure(shape, slot, attrs)
+                .map(|s| (s, slot, false)),
+            None => shapes.try_transition_key(shape, key, attrs),
+        };
+        let (new_shape, slot, added) = match step {
             Ok(res) => res,
             Err(EcmaError::OutOfMemory) => {
                 if existing_slot.is_none() {
                     self.grow_accounting(VALUE_BYTES)?;
                 }
-                let idx = handle.index() as usize;
-                if self.fast_meta_enabled
-                    && let Some(fm) = self.fast_meta.get_mut(idx)
-                {
-                    *fm = FastSlotMeta::default();
-                }
-                self.write_barrier(idx);
-                if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
-                    && let Some(row) = self.inline_slots.get_mut(idx)
-                {
-                    convert_object_to_dict(o, row, shapes);
-                    if let Some(dict) = o.dict.as_mut() {
-                        let (idx, _) = dict.insert(key.to_owned(), stored_val, stored_desc);
-                        return Ok(idx as u32);
-                    }
-                }
-                return Ok(0);
+                return Ok(self.insert_into_dict(handle, key, stored_val, stored_desc, shapes));
             }
             Err(e) => return Err(e),
         };
@@ -3244,13 +3407,7 @@ impl Heap {
         {
             o.shape = new_shape;
             write_object_slot_parts(o, row, slot, stored_val);
-            if let Some(d) = stored_desc {
-                o.descriptors
-                    .get_or_insert_with(|| Box::new(FxHashMap::default()))
-                    .insert(slot, d);
-            } else if let Some(map) = o.descriptors.as_mut() {
-                map.remove(&slot);
-            }
+            o.put_accessor(slot, desc_accessor_pair(&desc));
         }
         self.write_barrier(idx);
         self.refresh_fast_meta(handle);
@@ -3264,6 +3421,16 @@ impl Heap {
         key: &str,
         shapes: &ShapeTable,
     ) -> Option<(JsValue, PropertyDescriptor)> {
+        self.get_property_descriptor_key(handle, shapes.atoms.lookup_key(key)?, shapes)
+    }
+
+    /// Returns the own slot value and descriptor for `key`. See [`Heap::get_property_descriptor`].
+    pub fn get_property_descriptor_key(
+        &self,
+        handle: Handle,
+        key: PropertyKey,
+        shapes: &ShapeTable,
+    ) -> Option<(JsValue, PropertyDescriptor)> {
         let HeapObject::Object(o) = self.get(handle)? else {
             return None;
         };
@@ -3271,23 +3438,18 @@ impl Heap {
             let (val, desc) = dict.get(key)?;
             return Some((val, desc.unwrap_or_else(PropertyDescriptor::data_default)));
         }
-        let slot = shapes.lookup(o.shape, key)?;
+        let slot = shapes.lookup_key(o.shape, key)?;
         let val = self
             .inline_slots
             .get(handle.index() as usize)
             .and_then(|row| read_object_slot_parts(o, row, slot))
             .unwrap_or_else(JsValue::undefined);
-        let desc = o
-            .descriptors
-            .as_ref()
-            .and_then(|d| d.get(&slot).copied())
-            .unwrap_or_else(PropertyDescriptor::data_default);
-        Some((val, desc))
+        Some((val, o.slot_desc_or_default(shapes, slot)))
     }
 
     /// Returns `true` if `slot` on `handle` is enumerable (defaults to `true`).
     #[inline]
-    pub fn is_enumerable_slot(&self, handle: Handle, slot: u32) -> bool {
+    pub fn is_enumerable_slot(&self, handle: Handle, slot: u32, shapes: &ShapeTable) -> bool {
         match self.get(handle) {
             Some(HeapObject::Object(o)) => {
                 if let Some(dict) = o.dict.as_ref() {
@@ -3296,14 +3458,72 @@ impl Heap {
                         .and_then(|e| e.2)
                         .is_none_or(|desc| desc.attrs.enumerable)
                 } else {
-                    o.descriptors
-                        .as_ref()
-                        .and_then(|d| d.get(&slot))
-                        .is_none_or(|desc| desc.attrs.enumerable)
+                    shapes.slot_attrs(o.shape, slot).enumerable()
                 }
             }
             _ => true,
         }
+    }
+
+    /// Returns the accessor pair of `key` on `handle`, if `key` is an own accessor.
+    pub fn accessor_pair(
+        &self,
+        handle: Handle,
+        key: PropertyKey,
+        shapes: &ShapeTable,
+    ) -> Option<AccessorPair> {
+        let HeapObject::Object(o) = self.get(handle)? else {
+            return None;
+        };
+        if let Some(dict) = o.dict.as_ref() {
+            let (_, desc) = dict.get(key)?;
+            return desc.as_ref().and_then(desc_accessor_pair);
+        }
+        let (slot, attrs) = shapes.find(o.shape, key)?;
+        attrs.is_accessor().then(|| o.accessor_at(slot))
+    }
+
+    /// Replaces the getter/setter pair of an existing own accessor `key`.
+    ///
+    /// Returns `false` when `key` is absent or not an accessor. Attributes are unchanged.
+    pub fn set_accessor_pair(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        pair: AccessorPair,
+        shapes: &ShapeTable,
+    ) -> bool {
+        let Some(HeapObject::Object(o)) = self.get_mut(handle) else {
+            return false;
+        };
+        let done = if let Some(dict) = o.dict.as_mut() {
+            match dict
+                .get_index(key)
+                .and_then(|i| dict.entries.get_mut(i))
+                .and_then(|e| e.2.as_mut())
+            {
+                Some(d) if matches!(d.kind, PropertyKind::Accessor { .. }) => {
+                    d.kind = PropertyKind::Accessor {
+                        getter: pair.getter,
+                        setter: pair.setter,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            match shapes.find(o.shape, key) {
+                Some((slot, attrs)) if attrs.is_accessor() => {
+                    o.put_accessor(slot, Some(pair));
+                    true
+                }
+                _ => false,
+            }
+        };
+        if done {
+            self.write_barrier(handle.index() as usize);
+        }
+        done
     }
 
     /// Returns `true` if new properties can be added to `handle`.
@@ -3331,6 +3551,19 @@ impl Heap {
         key: &str,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<bool> {
+        let Some(k) = shapes.atoms.lookup_key(key) else {
+            return Ok(true);
+        };
+        self.remove_property_key(handle, k, shapes)
+    }
+
+    /// Removes an own configurable property by [`PropertyKey`]. See [`Heap::remove_property`].
+    pub fn remove_property_key(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<bool> {
         let Some(HeapObject::Object(o)) = self.get(handle) else {
             return Ok(true);
         };
@@ -3351,12 +3584,10 @@ impl Heap {
             self.shrink_accounting(VALUE_BYTES);
             return Ok(true);
         }
-        let Some(target_slot) = shapes.lookup(o.shape, key) else {
+        let Some((target_slot, target_attrs)) = shapes.find(o.shape, key) else {
             return Ok(true);
         };
-        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&target_slot))
-            && !desc.attrs.configurable
-        {
+        if !target_attrs.configurable() {
             return Ok(false);
         }
         let obj_idx = handle.index() as usize;
@@ -3365,27 +3596,25 @@ impl Heap {
             .get(obj_idx)
             .copied()
             .unwrap_or([JsValue::undefined(); INLINE_PROP_SLOTS]);
-        let entries: Vec<(String, JsValue, Option<PropertyDescriptor>)> = shapes
+        let entries: Vec<(PropertyKey, SlotAttrs, JsValue, Option<AccessorPair>)> = shapes
             .keys(o.shape)
             .iter()
+            .zip(shapes.attrs(o.shape))
             .enumerate()
-            .filter(|(_, k)| k.as_ref() != key)
-            .map(|(idx, k)| {
+            .filter(|(idx, _)| *idx as u32 != target_slot)
+            .map(|(idx, (k, a))| {
                 let val = read_object_slot_parts(o, &inline_row, idx as u32)
                     .unwrap_or_else(JsValue::undefined);
-                let desc = o
-                    .descriptors
-                    .as_ref()
-                    .and_then(|d| d.get(&(idx as u32)).copied());
-                (k.to_string(), val, desc)
+                let pair = a.is_accessor().then(|| o.accessor_at(idx as u32));
+                (*k, *a, val, pair)
             })
             .collect();
 
         let mut new_shape = ShapeId::ROOT;
         let mut new_slots = Vec::with_capacity(entries.len());
-        let mut new_descs = FxHashMap::default();
-        for (k, v, desc) in entries {
-            let (next, slot, _) = shapes.try_transition(new_shape, &k)?;
+        let mut new_pairs: FxHashMap<u32, AccessorPair> = FxHashMap::default();
+        for (k, a, v, pair) in entries {
+            let (next, slot, _) = shapes.try_transition_key(new_shape, k, a)?;
             new_shape = next;
             if new_slots.len() <= slot as usize {
                 new_slots.resize(slot as usize + 1, JsValue::undefined());
@@ -3393,8 +3622,8 @@ impl Heap {
             if let Some(s) = new_slots.get_mut(slot as usize) {
                 *s = v;
             }
-            if let Some(d) = desc {
-                new_descs.insert(slot, d);
+            if let Some(p) = pair {
+                new_pairs.insert(slot, p);
             }
         }
         if self.fast_meta_enabled
@@ -3415,10 +3644,10 @@ impl Heap {
             } else {
                 None
             };
-            o.descriptors = if new_descs.is_empty() {
+            o.accessors = if new_pairs.is_empty() {
                 None
             } else {
-                Some(Box::new(new_descs))
+                Some(Box::new(new_pairs))
             };
         }
         self.write_barrier(obj_idx);
@@ -3429,42 +3658,61 @@ impl Heap {
 
     /// Freezes an ordinary object (`Object.freeze`): forbids new properties and
     /// marks all existing own properties non-configurable (and data properties
-    /// non-writable).
-    pub fn freeze_object(&mut self, handle: Handle, shapes: &ShapeTable) -> EcmaResult<()> {
-        let slot_count = match self.get(handle) {
-            Some(HeapObject::Object(o)) => {
-                if o.dict.is_some() {
-                    0
-                } else {
-                    shapes.get(o.shape).map_or(0, |s| s.slot_count())
-                }
-            }
+    /// non-writable). Private names are unaffected.
+    pub fn freeze_object(&mut self, handle: Handle, shapes: &mut ShapeTable) -> EcmaResult<()> {
+        self.seal_or_freeze(handle, shapes, true)
+    }
+
+    /// Seals an ordinary object (`Object.seal`): forbids new properties and marks all
+    /// existing own properties non-configurable. Private names are unaffected.
+    pub fn seal_object(&mut self, handle: Handle, shapes: &mut ShapeTable) -> EcmaResult<()> {
+        self.seal_or_freeze(handle, shapes, false)
+    }
+
+    fn seal_or_freeze(
+        &mut self,
+        handle: Handle,
+        shapes: &mut ShapeTable,
+        freeze: bool,
+    ) -> EcmaResult<()> {
+        let shape = match self.get(handle) {
+            Some(HeapObject::Object(o)) => o.dict.is_none().then_some(o.shape),
             _ => return Ok(()),
         };
+        let mut new_shape = None;
+        if let Some(shape) = shape {
+            match shapes.try_reconfigure_with(shape, |k, a| {
+                if k.is_private() { a } else { a.sealed(freeze) }
+            }) {
+                Ok(s) => new_shape = Some(s),
+                Err(EcmaError::OutOfMemory) => self.convert_to_dict(handle, shapes),
+                Err(e) => return Err(e),
+            }
+        }
+        let idx = handle.index() as usize;
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(idx)
+        {
+            *fm = FastSlotMeta::default();
+        }
         if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-            o.frozen = true;
+            if freeze {
+                o.frozen = true;
+            }
             o.extensible = false;
             if let Some(dict) = o.dict.as_mut() {
-                for (_, _, desc_opt) in &mut dict.entries {
+                for (k, _, desc_opt) in &mut dict.entries {
+                    if k.is_private() {
+                        continue;
+                    }
                     let entry = desc_opt.get_or_insert_with(PropertyDescriptor::data_default);
                     entry.attrs.configurable = false;
-                    if matches!(entry.kind, PropertyKind::Data) {
+                    if freeze && matches!(entry.kind, PropertyKind::Data) {
                         entry.attrs.writable = false;
                     }
                 }
-            } else if slot_count > 0 {
-                let descs = o
-                    .descriptors
-                    .get_or_insert_with(|| Box::new(FxHashMap::default()));
-                for slot in 0..slot_count as u32 {
-                    let entry = descs
-                        .entry(slot)
-                        .or_insert_with(PropertyDescriptor::data_default);
-                    entry.attrs.configurable = false;
-                    if matches!(entry.kind, PropertyKind::Data) {
-                        entry.attrs.writable = false;
-                    }
-                }
+            } else if let Some(s) = new_shape {
+                o.shape = s;
             }
         }
         self.refresh_fast_meta(handle);
@@ -3508,134 +3756,303 @@ impl Heap {
         o.host_data.take()
     }
 
-    /// Ensures `handle` is an ordinary object and accounts for a new private slot if `key` is absent.
-    fn prepare_private_slot(&mut self, handle: Handle, key: &str) -> EcmaResult<()> {
-        let needs_grow = match self.get(handle) {
-            Some(HeapObject::Object(o)) => o
-                .private_fields
-                .as_ref()
-                .is_none_or(|m| !m.contains_key(key)),
+    /// Adds or replaces a private member on an ordinary object.
+    ///
+    /// Private names are shape keys ([`PropertyKey::Private`]). `attrs` selects the kind:
+    /// [`SlotAttrs::PRIVATE_FIELD`], [`SlotAttrs::PRIVATE_METHOD`] or
+    /// [`SlotAttrs::PRIVATE_ACCESSOR`] with `pair`.
+    fn put_private(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        value: JsValue,
+        attrs: SlotAttrs,
+        pair: AccessorPair,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<()> {
+        let stored_val = if attrs.is_accessor() {
+            JsValue::undefined()
+        } else {
+            value
+        };
+        let (is_dict, shape, slot_count, existing) = match self.get(handle) {
+            Some(HeapObject::Object(o)) => match o.dict.as_ref() {
+                Some(dict) => (true, o.shape, dict.len(), dict.get_index(key).map(|i| i as u32)),
+                None => (
+                    false,
+                    o.shape,
+                    o.slot_len as usize,
+                    shapes.lookup_key(o.shape, key),
+                ),
+            },
             _ => {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot initialize private member '{key}' on non-object"
+                    "Cannot initialize private member '{}' on non-object",
+                    shapes.key_name(key)
                 )));
             }
         };
-        if needs_grow {
+        let desc = private_dict_desc(attrs, pair);
+        if is_dict {
+            if existing.is_none() {
+                self.grow_accounting(VALUE_BYTES)?;
+            }
+            if let Some(HeapObject::Object(o)) = self.get_mut(handle)
+                && let Some(dict) = o.dict.as_mut()
+            {
+                dict.insert(key, stored_val, Some(desc));
+            }
+            self.write_barrier(handle.index() as usize);
+            return Ok(());
+        }
+        if existing.is_none() && slot_count >= self.dict_threshold(handle) {
+            self.grow_accounting(VALUE_BYTES)?;
+            self.insert_into_dict(handle, key, stored_val, Some(desc), shapes);
+            return Ok(());
+        }
+        let step = match existing {
+            Some(slot) => shapes
+                .try_reconfigure(shape, slot, attrs)
+                .map(|s| (s, slot, false)),
+            None => shapes.try_transition_key(shape, key, attrs),
+        };
+        let (new_shape, slot, added) = match step {
+            Ok(res) => res,
+            Err(EcmaError::OutOfMemory) => {
+                if existing.is_none() {
+                    self.grow_accounting(VALUE_BYTES)?;
+                }
+                self.insert_into_dict(handle, key, stored_val, Some(desc), shapes);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if added && slot as usize >= slot_count {
             self.grow_accounting(VALUE_BYTES)?;
         }
+        let idx = handle.index() as usize;
+        if self.fast_meta_enabled
+            && let Some(fm) = self.fast_meta.get_mut(idx)
+        {
+            *fm = FastSlotMeta::default();
+        }
+        if let Some(Some(HeapObject::Object(o))) = self.slots.get_mut(idx)
+            && let Some(row) = self.inline_slots.get_mut(idx)
+        {
+            o.shape = new_shape;
+            write_object_slot_parts(o, row, slot, stored_val);
+            o.put_accessor(slot, attrs.is_accessor().then_some(pair));
+        }
+        self.write_barrier(idx);
+        self.refresh_fast_meta(handle);
         Ok(())
     }
 
     /// Initializes a private data field slot (`#name`) on an object.
-    pub fn init_private(&mut self, handle: Handle, key: &str, value: JsValue) -> EcmaResult<()> {
-        self.prepare_private_slot(handle, key)?;
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-            o.private_fields
-                .get_or_insert_with(|| Box::new(FxHashMap::default()))
-                .insert(key.to_owned(), PrivateEntry::Field(value));
-        }
-        Ok(())
+    pub fn init_private(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        value: JsValue,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<()> {
+        self.put_private(
+            handle,
+            key,
+            value,
+            SlotAttrs::PRIVATE_FIELD,
+            AccessorPair::default(),
+            shapes,
+        )
     }
 
     /// Initializes a private method slot (`#name`) on an object.
     pub fn init_private_method(
         &mut self,
         handle: Handle,
-        key: &str,
+        key: PropertyKey,
         value: JsValue,
+        shapes: &mut ShapeTable,
     ) -> EcmaResult<()> {
-        self.prepare_private_slot(handle, key)?;
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-            o.private_fields
-                .get_or_insert_with(|| Box::new(FxHashMap::default()))
-                .insert(key.to_owned(), PrivateEntry::Method(value));
-        }
-        Ok(())
+        self.put_private(
+            handle,
+            key,
+            value,
+            SlotAttrs::PRIVATE_METHOD,
+            AccessorPair::default(),
+            shapes,
+        )
     }
 
     /// Initializes or updates the getter half of a private accessor slot (`#name`).
     pub fn init_private_getter(
         &mut self,
         handle: Handle,
-        key: &str,
+        key: PropertyKey,
         getter: JsValue,
+        shapes: &mut ShapeTable,
     ) -> EcmaResult<()> {
-        self.prepare_private_slot(handle, key)?;
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-            let map = o
-                .private_fields
-                .get_or_insert_with(|| Box::new(FxHashMap::default()));
-            if let Some(PrivateEntry::Accessor { get, .. }) = map.get_mut(key) {
-                *get = Some(getter);
-            } else {
-                map.insert(
-                    key.to_owned(),
-                    PrivateEntry::Accessor {
-                        get: Some(getter),
-                        set: None,
-                    },
-                );
-            }
-        }
-        Ok(())
+        let setter = match self.get_private(handle, key, shapes) {
+            Some(PrivateEntry::Accessor { set, .. }) => set,
+            _ => None,
+        };
+        let pair = AccessorPair {
+            getter: Some(getter),
+            setter,
+        };
+        self.put_private(
+            handle,
+            key,
+            JsValue::undefined(),
+            SlotAttrs::PRIVATE_ACCESSOR,
+            pair,
+            shapes,
+        )
     }
 
     /// Initializes or updates the setter half of a private accessor slot (`#name`).
     pub fn init_private_setter(
         &mut self,
         handle: Handle,
-        key: &str,
+        key: PropertyKey,
         setter: JsValue,
+        shapes: &mut ShapeTable,
     ) -> EcmaResult<()> {
-        self.prepare_private_slot(handle, key)?;
-        if let Some(HeapObject::Object(o)) = self.get_mut(handle) {
-            let map = o
-                .private_fields
-                .get_or_insert_with(|| Box::new(FxHashMap::default()));
-            if let Some(PrivateEntry::Accessor { set, .. }) = map.get_mut(key) {
-                *set = Some(setter);
-            } else {
-                map.insert(
-                    key.to_owned(),
-                    PrivateEntry::Accessor {
-                        get: None,
-                        set: Some(setter),
-                    },
-                );
-            }
-        }
-        Ok(())
+        let getter = match self.get_private(handle, key, shapes) {
+            Some(PrivateEntry::Accessor { get, .. }) => get,
+            _ => None,
+        };
+        let pair = AccessorPair {
+            getter,
+            setter: Some(setter),
+        };
+        self.put_private(
+            handle,
+            key,
+            JsValue::undefined(),
+            SlotAttrs::PRIVATE_ACCESSOR,
+            pair,
+            shapes,
+        )
     }
 
-    /// Reads a private member entry (`#name`) from an object.
-    pub fn get_private(&self, handle: Handle, key: &str) -> Option<PrivateEntry> {
+    /// Returns the shape slot and kind of private member `key` on a shape-mode object.
+    ///
+    /// Returns `None` for dictionary-mode objects and absent members. Inline caches use it.
+    #[inline]
+    pub fn private_slot(
+        &self,
+        handle: Handle,
+        key: PropertyKey,
+        shapes: &ShapeTable,
+    ) -> Option<(ShapeId, u32, SlotAttrs)> {
         let HeapObject::Object(o) = self.get(handle)? else {
             return None;
         };
-        o.private_fields.as_ref()?.get(key).copied()
+        if o.dict.is_some() {
+            return None;
+        }
+        let (slot, attrs) = shapes.find(o.shape, key)?;
+        Some((o.shape, slot, attrs))
+    }
+
+    /// Reads a private member entry (`#name`) from an object.
+    pub fn get_private(
+        &self,
+        handle: Handle,
+        key: PropertyKey,
+        shapes: &ShapeTable,
+    ) -> Option<PrivateEntry> {
+        let HeapObject::Object(o) = self.get(handle)? else {
+            return None;
+        };
+        if let Some(dict) = o.dict.as_ref() {
+            let (val, desc) = dict.get(key)?;
+            return Some(private_entry_from_dict(val, desc));
+        }
+        let (slot, attrs) = shapes.find(o.shape, key)?;
+        if attrs.is_accessor() {
+            let pair = o.accessor_at(slot);
+            return Some(PrivateEntry::Accessor {
+                get: pair.getter,
+                set: pair.setter,
+            });
+        }
+        let val = self
+            .inline_slots
+            .get(handle.index() as usize)
+            .and_then(|row| read_object_slot_parts(o, row, slot))
+            .unwrap_or_else(JsValue::undefined);
+        if attrs.writable() {
+            Some(PrivateEntry::Field(val))
+        } else {
+            Some(PrivateEntry::Method(val))
+        }
     }
 
     /// Writes an existing private field slot (`#name`) on an object.
     /// Returns `false` if the slot is absent or not a [`PrivateEntry::Field`].
-    pub fn set_private(&mut self, handle: Handle, key: &str, value: JsValue) -> bool {
+    ///
+    /// Private fields stay writable on frozen objects.
+    pub fn set_private(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        value: JsValue,
+        shapes: &ShapeTable,
+    ) -> bool {
+        let slot = match self.get(handle) {
+            Some(HeapObject::Object(o)) => {
+                if o.dict.is_some() {
+                    None
+                } else {
+                    match shapes.find(o.shape, key) {
+                        Some((slot, attrs)) if attrs.is_writable_data() => Some(slot),
+                        _ => return false,
+                    }
+                }
+            }
+            _ => return false,
+        };
+        if let Some(slot) = slot {
+            return self.set_object_slot_in_place(handle, slot, value);
+        }
         let Some(HeapObject::Object(o)) = self.get_mut(handle) else {
             return false;
         };
-        let Some(map) = o.private_fields.as_mut() else {
+        let Some(dict) = o.dict.as_mut() else {
             return false;
         };
-        if let Some(PrivateEntry::Field(slot)) = map.get_mut(key) {
-            *slot = value;
-            true
-        } else {
-            false
+        let wrote = match dict.get_index(key).and_then(|i| dict.entries.get_mut(i)) {
+            Some(entry)
+                if matches!(
+                    entry.2,
+                    Some(PropertyDescriptor {
+                        kind: PropertyKind::Data,
+                        attrs: PropertyAttributes { writable: true, .. },
+                    })
+                ) =>
+            {
+                entry.1 = value;
+                true
+            }
+            _ => false,
+        };
+        if wrote {
+            self.write_barrier(handle.index() as usize);
         }
+        wrote
     }
 
-    /// Returns `true` if `handle` owns a private field or method named `key`.
-    pub fn has_private(&self, handle: Handle, key: &str) -> bool {
-        self.get_private(handle, key).is_some()
+    /// Returns `true` if `handle` owns a private member named `key`.
+    pub fn has_private(&self, handle: Handle, key: PropertyKey, shapes: &ShapeTable) -> bool {
+        let Some(HeapObject::Object(o)) = self.get(handle) else {
+            return false;
+        };
+        match o.dict.as_ref() {
+            Some(dict) => dict.get_index(key).is_some(),
+            None => shapes.lookup_key(o.shape, key).is_some(),
+        }
     }
 
     /// Returns the own property attributes for `key`, if `handle` is an ordinary object.
@@ -3650,10 +4067,22 @@ impl Heap {
     }
 
     /// Gets a named property directly on an object (without prototype walk).
+    ///
+    /// Accessor properties read as `undefined`.
     pub fn get_own_property(
         &self,
         handle: Handle,
         key: &str,
+        shapes: &ShapeTable,
+    ) -> Option<JsValue> {
+        self.get_own_property_key(handle, shapes.atoms.lookup_key(key)?, shapes)
+    }
+
+    /// Gets an own property by [`PropertyKey`]. See [`Heap::get_own_property`].
+    pub fn get_own_property_key(
+        &self,
+        handle: Handle,
+        key: PropertyKey,
         shapes: &ShapeTable,
     ) -> Option<JsValue> {
         let HeapObject::Object(o) = self.get(handle)? else {
@@ -3662,7 +4091,7 @@ impl Heap {
         if let Some(dict) = o.dict.as_ref() {
             return dict.get_value(key);
         }
-        let slot = shapes.lookup(o.shape, key)?;
+        let slot = shapes.lookup_key(o.shape, key)?;
         let row = self.inline_slots.get(handle.index() as usize)?;
         read_object_slot_parts(o, row, slot)
     }
@@ -4558,19 +4987,17 @@ impl Heap {
                         }
                     }
                 }
-                if let Some(descs) = &o.descriptors {
-                    for desc in descs.values() {
-                        if let PropertyKind::Accessor { getter, setter } = desc.kind {
-                            if let Some(g) = getter
-                                && let Some(h) = g.as_handle()
-                            {
-                                worklist.push(h);
-                            }
-                            if let Some(s) = setter
-                                && let Some(h) = s.as_handle()
-                            {
-                                worklist.push(h);
-                            }
+                if let Some(pairs) = &o.accessors {
+                    for pair in pairs.values() {
+                        if let Some(g) = pair.getter
+                            && let Some(h) = g.as_handle()
+                        {
+                            worklist.push(h);
+                        }
+                        if let Some(s) = pair.setter
+                            && let Some(h) = s.as_handle()
+                        {
+                            worklist.push(h);
                         }
                     }
                 }
@@ -4591,29 +5018,6 @@ impl Heap {
                                 && let Some(h) = s.as_handle()
                             {
                                 worklist.push(h);
-                            }
-                        }
-                    }
-                }
-                if let Some(private_fields) = &o.private_fields {
-                    for entry in private_fields.values() {
-                        match *entry {
-                            PrivateEntry::Field(val) | PrivateEntry::Method(val) => {
-                                if let Some(h) = val.as_handle() {
-                                    worklist.push(h);
-                                }
-                            }
-                            PrivateEntry::Accessor { get, set } => {
-                                if let Some(g) = get
-                                    && let Some(h) = g.as_handle()
-                                {
-                                    worklist.push(h);
-                                }
-                                if let Some(s) = set
-                                    && let Some(h) = s.as_handle()
-                                {
-                                    worklist.push(h);
-                                }
                             }
                         }
                     }
@@ -4849,6 +5253,8 @@ mod tests {
         );
 
         // Frozen object sets FAST_META_READONLY_BIT (readable by GetPropIc, blocked for SetPropIc).
+        // Freezing moves the object to a read-only shape.
+        heap.freeze_object(obj, &mut shapes).expect("freeze_object");
         let frozen_shape = match heap.get(obj) {
             Some(HeapObject::Object(o)) => o.shape.0,
             other => {
@@ -4859,7 +5265,7 @@ mod tests {
                 return;
             }
         };
-        heap.freeze_object(obj, &shapes).expect("freeze_object");
+        assert!(ShapeId(frozen_shape).has_readonly());
         assert_eq!(
             heap.fast_meta[obj.index() as usize].shape_or_tag,
             frozen_shape | FAST_META_READONLY_BIT
@@ -5268,5 +5674,200 @@ mod tests {
         }
         assert_eq!(&raw[..7], b"item-42");
         Ok(())
+    }
+
+    #[test]
+    fn define_property_moves_attributes_into_the_shape() {
+        let mut heap = Heap::default();
+        let mut shapes = ShapeTable::new();
+        let a = heap.alloc_object(None).expect("alloc a");
+        let b = heap.alloc_object(None).expect("alloc b");
+        for h in [a, b] {
+            heap.set_property(h, "x", JsValue::from_int(1), &mut shapes)
+                .expect("set x");
+            heap.set_property(h, "y", JsValue::from_int(2), &mut shapes)
+                .expect("set y");
+        }
+        let shape_of = |heap: &Heap, h: Handle| match heap.get(h) {
+            Some(HeapObject::Object(o)) => o.shape,
+            _ => ShapeId::ROOT,
+        };
+        assert_eq!(shape_of(&heap, a), shape_of(&heap, b));
+        let ro = PropertyDescriptor::data(PropertyAttributes::new(false, true, true));
+        heap.define_property(a, "x", JsValue::from_int(5), ro, &mut shapes)
+            .expect("define x");
+        let sa = shape_of(&heap, a);
+        assert_ne!(sa, shape_of(&heap, b));
+        assert!(sa.has_readonly());
+        let (val, desc) = heap
+            .get_property_descriptor(a, "x", &shapes)
+            .expect("descriptor x");
+        assert_eq!(val.as_int(), Some(5));
+        assert!(!desc.attrs.writable);
+        assert!(desc.attrs.enumerable);
+        // Writes to a non-writable slot are ignored.
+        heap.set_property(a, "x", JsValue::from_int(9), &mut shapes)
+            .expect("set x again");
+        assert_eq!(
+            heap.get_own_property(a, "x", &shapes).and_then(|v| v.as_int()),
+            Some(5)
+        );
+        // Same redefinition on `b` reaches the same shape.
+        heap.define_property(b, "x", JsValue::from_int(5), ro, &mut shapes)
+            .expect("define b.x");
+        assert_eq!(shape_of(&heap, a), shape_of(&heap, b));
+        // Slot layout is kept, so `y` is still slot 1.
+        assert_eq!(shapes.slot_of(sa, "y"), Some(1));
+    }
+
+    #[test]
+    fn accessor_pairs_live_beside_the_slot() {
+        let mut heap = Heap::default();
+        let mut shapes = ShapeTable::new();
+        let obj = heap.alloc_object(None).expect("alloc");
+        let getter = JsValue::from_int(11);
+        let setter = JsValue::from_int(22);
+        let desc = PropertyDescriptor::accessor(
+            Some(getter),
+            Some(setter),
+            PropertyAttributes::ACCESSOR_DEFAULT,
+        );
+        heap.define_property(obj, "acc", JsValue::undefined(), desc, &mut shapes)
+            .expect("define accessor");
+        let shape = match heap.get(obj) {
+            Some(HeapObject::Object(o)) => o.shape,
+            _ => ShapeId::ROOT,
+        };
+        assert!(shape.has_accessor());
+        // The raw slot never exposes the pair.
+        assert!(
+            heap.get_own_property(obj, "acc", &shapes)
+                .is_some_and(|v| v.is_undefined())
+        );
+        let key = shapes.atoms.key("acc");
+        let pair = heap.accessor_pair(obj, key, &shapes).expect("pair");
+        assert_eq!(pair.getter, Some(getter));
+        assert_eq!(pair.setter, Some(setter));
+        let (_, d) = heap
+            .get_property_descriptor(obj, "acc", &shapes)
+            .expect("descriptor");
+        assert_eq!(
+            d.kind,
+            PropertyKind::Accessor {
+                getter: Some(getter),
+                setter: Some(setter)
+            }
+        );
+        // Redefining as data drops the pair.
+        heap.define_property(
+            obj,
+            "acc",
+            JsValue::from_int(3),
+            PropertyDescriptor::data_default(),
+            &mut shapes,
+        )
+        .expect("redefine data");
+        assert!(heap.accessor_pair(obj, key, &shapes).is_none());
+        assert!(matches!(heap.get(obj), Some(HeapObject::Object(o)) if o.accessors.is_none()));
+        // Removing a property rebuilds slots and keeps remaining accessors.
+        heap.define_property(obj, "g", JsValue::undefined(), desc, &mut shapes)
+            .expect("define g");
+        assert!(heap.remove_property(obj, "acc", &mut shapes).expect("remove"));
+        let g = shapes.atoms.key("g");
+        assert_eq!(
+            heap.accessor_pair(obj, g, &shapes).and_then(|p| p.getter),
+            Some(getter)
+        );
+    }
+
+    #[test]
+    fn private_names_are_shape_keys() {
+        let mut heap = Heap::default();
+        let mut shapes = ShapeTable::new();
+        let obj = heap.alloc_object(None).expect("alloc");
+        heap.set_property(obj, "pub", JsValue::from_int(1), &mut shapes)
+            .expect("set pub");
+        let field = shapes.atoms.private_key("#f\u{0}1");
+        let method = shapes.atoms.private_key("#m\u{0}1");
+        let acc = shapes.atoms.private_key("#a\u{0}1");
+        heap.init_private(obj, field, JsValue::from_int(7), &mut shapes)
+            .expect("init field");
+        heap.init_private_method(obj, method, JsValue::from_int(8), &mut shapes)
+            .expect("init method");
+        heap.init_private_getter(obj, acc, JsValue::from_int(9), &mut shapes)
+            .expect("init getter");
+        heap.init_private_setter(obj, acc, JsValue::from_int(10), &mut shapes)
+            .expect("init setter");
+
+        let shape = match heap.get(obj) {
+            Some(HeapObject::Object(o)) => o.shape,
+            _ => ShapeId::ROOT,
+        };
+        assert!(shape.has_private());
+        assert!(shape.is_plain());
+        assert!(!shape.is_plain_public());
+        assert!(matches!(
+            heap.get_private(obj, field, &shapes),
+            Some(PrivateEntry::Field(v)) if v.as_int() == Some(7)
+        ));
+        assert!(matches!(
+            heap.get_private(obj, method, &shapes),
+            Some(PrivateEntry::Method(v)) if v.as_int() == Some(8)
+        ));
+        assert!(matches!(
+            heap.get_private(obj, acc, &shapes),
+            Some(PrivateEntry::Accessor { get: Some(g), set: Some(s) })
+                if g.as_int() == Some(9) && s.as_int() == Some(10)
+        ));
+        let (pshape, slot, attrs) = heap.private_slot(obj, field, &shapes).expect("slot");
+        assert_eq!(pshape, shape);
+        assert_eq!(slot, 1);
+        assert_eq!(attrs, SlotAttrs::PRIVATE_FIELD);
+        // Private names are invisible to string lookups with the same text.
+        assert!(heap.get_own_property(obj, "#f\u{0}1", &shapes).is_none());
+        // Methods are read-only, fields are writable.
+        assert!(!heap.set_private(obj, method, JsValue::from_int(0), &shapes));
+        assert!(heap.set_private(obj, field, JsValue::from_int(70), &shapes));
+        assert!(matches!(
+            heap.get_private(obj, field, &shapes),
+            Some(PrivateEntry::Field(v)) if v.as_int() == Some(70)
+        ));
+        // Freeze leaves private fields writable.
+        heap.freeze_object(obj, &mut shapes).expect("freeze");
+        assert!(heap.set_private(obj, field, JsValue::from_int(71), &shapes));
+        assert!(!heap.is_extensible(obj));
+        let pub_desc = heap
+            .get_property_descriptor(obj, "pub", &shapes)
+            .expect("pub desc");
+        assert!(!pub_desc.1.attrs.writable);
+        assert!(heap.has_private(obj, field, &shapes));
+        let other = heap.alloc_object(None).expect("alloc other");
+        assert!(!heap.has_private(other, field, &shapes));
+    }
+
+    #[test]
+    fn private_names_survive_dictionary_mode() {
+        let mut heap = Heap::default();
+        let mut shapes = ShapeTable::new();
+        let obj = heap.alloc_object(None).expect("alloc");
+        let field = shapes.atoms.private_key("#f\u{0}2");
+        heap.init_private(obj, field, JsValue::from_int(1), &mut shapes)
+            .expect("init");
+        for i in 0..(DICT_MODE_THRESHOLD + 2) {
+            heap.set_property(obj, &format!("p{i}"), JsValue::from_int(i as i32), &mut shapes)
+                .expect("set");
+        }
+        assert!(matches!(heap.get(obj), Some(HeapObject::Object(o)) if o.dict.is_some()));
+        assert!(matches!(
+            heap.get_private(obj, field, &shapes),
+            Some(PrivateEntry::Field(v)) if v.as_int() == Some(1)
+        ));
+        assert!(heap.set_private(obj, field, JsValue::from_int(2), &shapes));
+        heap.freeze_object(obj, &mut shapes).expect("freeze");
+        assert!(heap.set_private(obj, field, JsValue::from_int(3), &shapes));
+        assert!(matches!(
+            heap.get_private(obj, field, &shapes),
+            Some(PrivateEntry::Field(v)) if v.as_int() == Some(3)
+        ));
     }
 }

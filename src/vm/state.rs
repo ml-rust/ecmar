@@ -1182,8 +1182,27 @@ impl Vm {
         let _ = prev;
     }
 
+    /// Interns every string constant and returns the keys parallel to `constants`.
+    fn resolve_const_keys(
+        &mut self,
+        constants: &[crate::bytecode::Constant],
+    ) -> std::sync::Arc<[Option<crate::atom::PropertyKey>]> {
+        constants
+            .iter()
+            .map(|c| match c {
+                crate::bytecode::Constant::String(s) => Some(self.shapes.atoms.key(s)),
+                crate::bytecode::Constant::Number(_) | crate::bytecode::Constant::BigInt(_) => {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Rebases `MakeClosure` prototype IDs in `new_protos` and appends them to `self.protos`.
     pub(crate) fn rebase_and_load_protos(&mut self, new_protos: &mut Vec<FunctionProto>) -> u32 {
+        for proto in new_protos.iter_mut() {
+            proto.const_keys = self.resolve_const_keys(&proto.constants);
+        }
         let base_id = self.protos.len() as u32;
         if base_id > 0 {
             for proto in new_protos.iter_mut() {
@@ -1217,6 +1236,7 @@ impl Vm {
             }
         };
         let base_nested = self.rebase_and_load_protos(&mut nested);
+        let const_keys = self.resolve_const_keys(&compiled.constants);
         if base_nested > 0 {
             for op in std::sync::Arc::make_mut(&mut compiled.code) {
                 if let OpCode::MakeClosure {
@@ -1232,6 +1252,7 @@ impl Vm {
             slot.arguments_reg = compiled.arguments_reg;
             slot.code = compiled.code;
             slot.constants = compiled.constants;
+            slot.const_keys = const_keys;
             slot.ics = compiled.ics;
             slot.live_proto_ics = compiled.live_proto_ics;
             slot.call_ics = compiled.call_ics;

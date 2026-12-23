@@ -3604,7 +3604,9 @@ fn emit_op(
             state.write_reg(builder, dst, res, pc + 1)?;
             Some(false)
         }
-        OpCode::GetPrivate { dst, obj, name_idx } => {
+        OpCode::GetPrivate {
+            dst, obj, name_idx, ..
+        } => {
             let obj_v = state.read_reg(builder, obj, pc)?;
             let idx_v = builder.ins().iconst(types::I32, i64::from(name_idx));
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_private));
@@ -3619,7 +3621,9 @@ fn emit_op(
             state.write_reg(builder, dst, res, pc + 1)?;
             Some(false)
         }
-        OpCode::SetPrivate { obj, name_idx, val } => {
+        OpCode::SetPrivate {
+            obj, name_idx, val, ..
+        } => {
             let obj_v = state.read_reg(builder, obj, pc)?;
             let val_v = state.read_reg(builder, val, pc)?;
             let idx_v = builder.ins().iconst(types::I32, i64::from(name_idx));
@@ -11727,6 +11731,7 @@ mod tests {
             arguments_reg: None,
             code: std::sync::Arc::new(code),
             constants: std::sync::Arc::new(constants),
+            const_keys: std::sync::Arc::from(Vec::new()),
             upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),
@@ -12360,7 +12365,7 @@ mod tests {
         );
 
         // Frozen object invalidates fast meta and falls back to slow path.
-        vm.heap.freeze_object(o1_h, &vm.shapes).expect("freeze o1");
+        vm.heap.freeze_object(o1_h, &mut vm.shapes).expect("freeze o1");
         vm.heap.refresh_fast_meta(o1_h);
         assert_eq!(
             exec_on_vm(&mut vm, &get_fn, get_id, 2, &[o1]),

@@ -180,7 +180,7 @@ fn read_own_prop_with_getter(
     let (val, getter) = match vm.heap.obj(bag) {
         Some(o) => {
             if let Some(dict) = o.dict() {
-                let Some(idx) = dict.get_index(name) else {
+                let Some(idx) = dict.get_index_str(&vm.shapes.atoms, name) else {
                     return Ok(None);
                 };
                 if let Some((_, v, desc_opt)) = dict.entries.get(idx) {
@@ -198,10 +198,10 @@ fn read_own_prop_with_getter(
                 let Some(slot) = vm.shapes.lookup(o.shape(), name) else {
                     return Ok(None);
                 };
-                if let Some(desc) = o.descriptor(slot)
-                    && let PropertyKind::Accessor { getter, .. } = desc.kind
-                {
-                    (None, Some(getter))
+                let attrs = vm.shapes.slot_attrs(o.shape(), slot);
+                if attrs.is_accessor() {
+                    let pair = o.accessor(slot).unwrap_or_default();
+                    (None, Some(pair.getter))
                 } else {
                     (vm.heap.get_object_slot(bag, slot), None)
                 }

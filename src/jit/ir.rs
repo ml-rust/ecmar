@@ -2227,6 +2227,7 @@ mod tests {
             arguments_reg: None,
             code: std::sync::Arc::new(code),
             constants: std::sync::Arc::new(constants),
+            const_keys: std::sync::Arc::from(Vec::new()),
             upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),

@@ -263,7 +263,7 @@ pub(crate) fn get_proxy_trap(
         && let Some(o) = vm.heap.obj(h)
         && !o.is_dict()
         && let Some(slot) = vm.shapes.lookup(o.shape(), trap_name)
-        && o.descriptor(slot).is_none()
+        && vm.shapes.slot_attrs(o.shape(), slot) == crate::shape::SlotAttrs::DEFAULT
     {
         let trap = vm
             .heap
@@ -312,7 +312,7 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
             return false;
         }
         if let Some(slot) = vm.shapes.lookup(o.shape(), trap_name) {
-            if o.descriptor(slot).is_some() {
+            if vm.shapes.slot_attrs(o.shape(), slot) != crate::shape::SlotAttrs::DEFAULT {
                 return false;
             }
             let val = vm
@@ -340,9 +340,7 @@ fn lookup_writable_own_slot(vm: &Vm, obj_h: Handle, name: &str) -> Result<Option
     let Some(slot) = vm.shapes.lookup(o.shape(), name) else {
         return Ok(None);
     };
-    if let Some(desc) = o.descriptor(slot)
-        && (matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable)
-    {
+    if !vm.shapes.slot_attrs(o.shape(), slot).is_writable_data() {
         return Err(());
     }
     Ok(Some(slot))
@@ -566,14 +564,28 @@ fn target_own_descriptor(
     match vm.heap.cell(h)? {
         CellRef::Object(o) => {
             if let Some(dict) = o.dict() {
-                return dict.get(key);
+                return dict.get_str(&vm.shapes.atoms, key);
             }
             let slot = vm.shapes.lookup(o.shape(), key)?;
             let val = vm
                 .heap
                 .get_object_slot(h, slot)
                 .unwrap_or_else(JsValue::undefined);
-            let desc = o.descriptor(slot);
+            let attrs = vm.shapes.slot_attrs(o.shape(), slot);
+            let desc = if attrs == crate::shape::SlotAttrs::DEFAULT {
+                None
+            } else if attrs.is_accessor() {
+                let pair = o.accessor(slot).unwrap_or_default();
+                Some(crate::property::PropertyDescriptor::accessor(
+                    pair.getter,
+                    pair.setter,
+                    attrs.to_attributes(),
+                ))
+            } else {
+                Some(crate::property::PropertyDescriptor::data(
+                    attrs.to_attributes(),
+                ))
+            };
             Some((val, desc))
         }
         CellRef::Array(a) => {
@@ -832,16 +844,17 @@ fn collect_obj_all_own_keys(vm: &Vm, h: Handle) -> Vec<String> {
         return dict
             .entries
             .iter()
-            .map(|(k, _, _)| k)
+            .filter(|(k, _, _)| !k.is_private())
+            .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
             .filter(|k| is_user_own_key(k))
-            .cloned()
             .collect();
     }
     vm.shapes
         .keys(o.shape())
         .iter()
+        .filter(|k| !k.is_private())
+        .map(|k| vm.shapes.key_name(*k).into_owned())
         .filter(|k| is_user_own_key(k))
-        .map(|k| k.to_string())
         .collect()
 }
 
@@ -1438,7 +1451,7 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
             Some(CellRef::Proxy(_)) => return PropLookup::Proxy(h),
             Some(CellRef::Object(o)) => {
                 if let Some(dict) = o.dict() {
-                    if let Some((val, desc_opt)) = dict.get(name) {
+                    if let Some((val, desc_opt)) = dict.get_str(&vm.shapes.atoms, name) {
                         if let Some(desc) = desc_opt
                             && let PropertyKind::Accessor { getter, setter } = desc.kind
                         {
@@ -1451,20 +1464,21 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                         };
                     }
                 } else if let Some(slot) = vm.shapes.lookup(o.shape(), name) {
-                    let desc_opt = o.descriptor(slot);
-                    if let Some(desc) = desc_opt
-                        && let PropertyKind::Accessor { getter, setter } = desc.kind
-                    {
-                        return PropLookup::Accessor { getter, setter };
+                    let attrs = vm.shapes.slot_attrs(o.shape(), slot);
+                    if attrs.is_accessor() {
+                        let pair = o.accessor(slot).unwrap_or_default();
+                        return PropLookup::Accessor {
+                            getter: pair.getter,
+                            setter: pair.setter,
+                        };
                     }
                     let val = vm
                         .heap
                         .get_object_slot(h, slot)
                         .unwrap_or_else(JsValue::undefined);
-                    let writable = desc_opt.is_none_or(|d| d.attrs.writable);
                     return PropLookup::Data {
                         value: val,
-                        writable,
+                        writable: attrs.writable(),
                     };
                 }
                 cur = o.proto();

@@ -2349,6 +2349,7 @@ mod tests {
                 Constant::Number(1.0),
                 Constant::String("hello".into()),
             ]),
+            const_keys: std::sync::Arc::from(Vec::new()),
             upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),

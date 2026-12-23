@@ -277,6 +277,8 @@ pub enum OpCode {
         obj: u16,
         /// Private name constant index.
         name_idx: u16,
+        /// Inline cache slot index in `FunctionProto::ics`, or `u16::MAX` for none.
+        ic_idx: u16,
     },
     /// Writes a private member (`#name`) on `obj` with brand check.
     SetPrivate {
@@ -286,6 +288,8 @@ pub enum OpCode {
         name_idx: u16,
         /// Value register.
         val: u16,
+        /// Inline cache slot index in `FunctionProto::ics`, or `u16::MAX` for none.
+        ic_idx: u16,
     },
     /// Initializes a private member slot (`#name`) on `obj`.
     InitPrivate {
@@ -974,6 +978,11 @@ pub struct FunctionProto {
     pub code: std::sync::Arc<Vec<OpCode>>,
     /// Constant pool.
     pub constants: std::sync::Arc<Vec<Constant>>,
+    /// Realm property keys for string constants, parallel to `constants`.
+    ///
+    /// The VM fills this when it loads the prototype, so property and private-name
+    /// opcodes never hash a name at run time. Empty until loaded.
+    pub const_keys: std::sync::Arc<[Option<crate::atom::PropertyKey>]>,
     /// Upvalue capture descriptors.
     pub upvalues: Vec<UpvalueDesc>,
     /// Inline property caches indexed by `ic_idx`.
@@ -1050,6 +1059,7 @@ impl FunctionProto {
         self.name = None;
         self.code = std::sync::Arc::clone(&EMPTY_PROTO_CODE);
         self.constants = std::sync::Arc::clone(&EMPTY_PROTO_CONSTANTS);
+        self.const_keys = std::sync::Arc::from(Vec::new());
         self.upvalues = Vec::new();
         self.ics = Vec::new();
         self.live_proto_ics = Box::new([]);

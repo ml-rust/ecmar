@@ -650,7 +650,7 @@ pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<O
     if let Some(sh) = step.as_handle()
         && let Some(o) = vm.heap.obj(sh)
         && !o.is_dict()
-        && !o.has_descriptors()
+        && o.shape().is_plain()
     {
         let (done_opt, val_opt) = if vm.iter_result_shape == Some(o.shape()) {
             (
@@ -2911,6 +2911,15 @@ fn sort_own_property_keys(keys: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Returns `false` for internal hidden keys that `Iterator.zipKeyed` never visits.
+fn zip_keyed_visible_key(k: &str) -> bool {
+    !k.starts_with('\0')
+        && (!k.starts_with("\u{0001}__sym_")
+            || k
+                .strip_prefix("\u{0001}__sym_")
+                .is_some_and(|rest| rest.parse::<u64>().is_ok()))
+}
+
 fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec<String>> {
     let Some(h) = iterables.as_handle() else {
         return Ok(Vec::new());
@@ -2922,26 +2931,18 @@ fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec
         let raw = if let Some(dict) = o.dict() {
             dict.entries
                 .iter()
-                .map(|(k, _, _)| k)
-                .filter(|k| {
-                    !k.starts_with('\0')
-                        && (!k.starts_with("\u{0001}__sym_")
-                            || k.strip_prefix("\u{0001}__sym_")
-                                .is_some_and(|rest| rest.parse::<u64>().is_ok()))
-                })
-                .cloned()
+                .map(|(k, _, _)| *k)
+                .filter(|k| !k.is_private())
+                .map(|k| vm.shapes.key_name(k).into_owned())
+                .filter(|k| zip_keyed_visible_key(k))
                 .collect()
         } else {
             vm.shapes
                 .keys(o.shape())
                 .iter()
-                .filter(|k| {
-                    !k.starts_with('\0')
-                        && (!k.starts_with("\u{0001}__sym_")
-                            || k.strip_prefix("\u{0001}__sym_")
-                                .is_some_and(|rest| rest.parse::<u64>().is_ok()))
-                })
-                .map(|k| k.to_string())
+                .filter(|k| !k.is_private())
+                .map(|k| vm.shapes.key_name(*k).into_owned())
+                .filter(|k| zip_keyed_visible_key(k))
                 .collect()
         };
         return Ok(sort_own_property_keys(raw));

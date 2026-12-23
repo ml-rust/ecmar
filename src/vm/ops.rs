@@ -1,5 +1,6 @@
 //! Property access (with inline caches), arithmetic, equality, and `typeof` helpers.
 
+use crate::atom::PropertyKey;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{CellRef, HeapObject};
 use crate::property::PropertyKind;
@@ -628,6 +629,7 @@ impl Vm {
         mut proto: Option<Handle>,
         name: &str,
     ) -> Option<(Handle, u32, Option<JsValue>)> {
+        let key = self.shapes.atoms.lookup_key(name)?;
         let mut guard = 0usize;
         while let Some(h) = proto {
             if guard > 64 {
@@ -640,11 +642,12 @@ impl Vm {
                     if o.is_dict() {
                         return None;
                     }
-                    if let Some(slot) = self.shapes.lookup(o.shape(), name) {
-                        if let Some(desc) = o.descriptor(slot)
-                            && let PropertyKind::Accessor { getter, .. } = desc.kind
-                        {
-                            return getter.map(|g| (h, slot, Some(g)));
+                    if let Some(slot) = self.shapes.lookup_key(o.shape(), key) {
+                        if self.shapes.slot_attrs(o.shape(), slot).is_accessor() {
+                            return o
+                                .accessor(slot)
+                                .and_then(|p| p.getter)
+                                .map(|g| (h, slot, Some(g)));
                         }
                         return Some((h, slot, None));
                     }
@@ -720,8 +723,11 @@ impl Vm {
         }
         let val = match self.heap.obj(entry.holder_handle) {
             Some(h) if !h.is_dict() => {
-                if let Some(desc) = h.descriptor(entry.holder_slot)
-                    && matches!(desc.kind, PropertyKind::Accessor { .. })
+                if h.shape().has_accessor()
+                    && self
+                        .shapes
+                        .slot_attrs(h.shape(), entry.holder_slot)
+                        .is_accessor()
                 {
                     return None;
                 }
@@ -832,8 +838,8 @@ impl Vm {
             {
                 let val = match self.heap.obj(handle) {
                     Some(o) => {
-                        if let Some(desc) = o.descriptor(slot)
-                            && matches!(desc.kind, PropertyKind::Accessor { .. })
+                        if o.shape().has_accessor()
+                            && self.shapes.slot_attrs(o.shape(), slot).is_accessor()
                         {
                             return None;
                         }
@@ -856,8 +862,11 @@ impl Vm {
         }
         let val = match self.heap.obj(entry.holder_handle) {
             Some(h) if !h.is_dict() => {
-                if let Some(desc) = h.descriptor(entry.holder_slot)
-                    && matches!(desc.kind, PropertyKind::Accessor { .. })
+                if h.shape().has_accessor()
+                    && self
+                        .shapes
+                        .slot_attrs(h.shape(), entry.holder_slot)
+                        .is_accessor()
                 {
                     return None;
                 }
@@ -886,7 +895,7 @@ impl Vm {
             return false;
         }
         let (shape, is_prototype) = match self.heap.obj(handle) {
-            Some(o) if !o.is_dict() && !o.has_descriptors() && !o.frozen() => {
+            Some(o) if !o.is_dict() && o.shape().is_plain() && !o.frozen() => {
                 (o.shape(), o.is_prototype())
             }
             _ => return false,
@@ -944,6 +953,21 @@ impl Vm {
         proto_id: u32,
         ic_idx: u16,
     ) -> EcmaResult<JsValue> {
+        self.get_prop_ic_keyed(obj, name, None, proto_id, ic_idx)
+    }
+
+    /// Reads a named property using the inline cache at `(proto_id, ic_idx)`.
+    ///
+    /// `key` is the pre-resolved key of `name`. With `Some`, own-property lookups
+    /// compare atoms only and never hash `name`.
+    pub(crate) fn get_prop_ic_keyed(
+        &mut self,
+        obj: JsValue,
+        name: &str,
+        key: Option<PropertyKey>,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> EcmaResult<JsValue> {
         if obj.is_nullish() {
             return Err(EcmaError::TypeError(format!(
                 "Cannot read property '{name}' of null or undefined{}",
@@ -963,12 +987,14 @@ impl Vm {
 
         match handle.kind() {
             HeapKind::Object => {
+                let key = key.or_else(|| self.shapes.atoms.lookup_key(name));
                 let (is_dict, shape, dict_slot) = match self.heap.obj(handle) {
                     Some(o) => (
                         o.is_dict(),
                         o.shape(),
                         o.dict()
-                            .and_then(|d| d.get_index(name).map(|i| i as u32)),
+                            .zip(key)
+                            .and_then(|(d, k)| d.get_index(k).map(|i| i as u32)),
                     ),
                     _ => return Ok(JsValue::undefined()),
                 };
@@ -1001,7 +1027,7 @@ impl Vm {
                     self.stats.ic_misses += 1;
 
                     // Slow path: shape-table lookup, then populate IC on own-property hit.
-                    if let Some(slot) = self.shapes.lookup(shape, name) {
+                    if let Some(slot) = key.and_then(|k| self.shapes.lookup_key(shape, k)) {
                         if let Some(proto) = self.protos.get_mut(proto_id as usize)
                             && proto
                                 .ics
@@ -1619,7 +1645,7 @@ impl Vm {
         let slot = match self.heap.obj(bag) {
             Some(o) => {
                 if let Some(dict) = o.dict() {
-                    dict.get_index(name).map(|i| i as u32)
+                    dict.get_index_str(&self.shapes.atoms, name).map(|i| i as u32)
                 } else {
                     self.shapes.lookup(o.shape(), name)
                 }
@@ -1653,9 +1679,8 @@ impl Vm {
                     } else {
                         (None, None)
                     }
-                } else if let Some(desc) = o.descriptor(slot)
-                    && let PropertyKind::Accessor { getter, .. } = desc.kind
-                {
+                } else if self.shapes.slot_attrs(o.shape(), slot).is_accessor() {
+                    let getter = o.accessor(slot).and_then(|p| p.getter);
                     (None, Some(getter))
                 } else {
                     (self.heap.get_object_slot(handle, slot), None)
@@ -1689,6 +1714,7 @@ impl Vm {
         receiver: JsValue,
         name: &str,
     ) -> EcmaResult<JsValue> {
+        let key = self.shapes.atoms.lookup_key(name);
         let mut guard = 0usize;
         while let Some(h) = proto {
             if guard > 64 {
@@ -1697,11 +1723,10 @@ impl Vm {
             guard += 1;
             match self.heap.cell(h) {
                 Some(CellRef::Object(o)) => {
-                    let slot = if let Some(dict) = o.dict() {
-                        dict.get_index(name).map(|i| i as u32)
-                    } else {
-                        self.shapes.lookup(o.shape(), name)
-                    };
+                    let slot = key.and_then(|k| match o.dict() {
+                        Some(dict) => dict.get_index(k).map(|i| i as u32),
+                        None => self.shapes.lookup_key(o.shape(), k),
+                    });
                     if let Some(slot) = slot {
                         return self.read_object_slot(h, slot, receiver);
                     }
@@ -1855,7 +1880,7 @@ impl Vm {
             return None;
         };
         if let Some(dict) = o.dict() {
-            if let Some((_, desc_opt)) = dict.get(name) {
+            if let Some((_, desc_opt)) = dict.get_str(&self.shapes.atoms, name) {
                 if let Some(desc) = desc_opt
                     && let PropertyKind::Accessor { setter, .. } = desc.kind
                 {
@@ -1864,9 +1889,8 @@ impl Vm {
                 return Some(None);
             }
         } else if let Some(slot) = self.shapes.lookup(o.shape(), name) {
-            if let Some(desc) = o.descriptor(slot)
-                && let PropertyKind::Accessor { setter, .. } = desc.kind
-            {
+            if self.shapes.slot_attrs(o.shape(), slot).is_accessor() {
+                let setter = o.accessor(slot).and_then(|p| p.setter);
                 return Some(Some(setter));
             }
             return Some(None);
@@ -2048,6 +2072,19 @@ impl Vm {
         proto_id: u32,
         ic_idx: u16,
     ) -> EcmaResult<()> {
+        self.define_own_prop_ic_keyed(obj, name, None, val, proto_id, ic_idx)
+    }
+
+    /// Keyed form of [`Vm::define_own_prop_ic`]. `key` is the pre-resolved key of `name`.
+    pub(crate) fn define_own_prop_ic_keyed(
+        &mut self,
+        obj: JsValue,
+        name: &str,
+        key: Option<PropertyKey>,
+        val: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
             return Err(EcmaError::TypeError(format!(
                 "Cannot define property '{name}' on primitive{}",
@@ -2060,7 +2097,7 @@ impl Vm {
                     match self.heap.obj(handle) {
                         Some(o) => {
                             let pre = (!o.is_dict()
-                                && !o.has_descriptors()
+                                && o.shape().is_plain()
                                 && o.extensible()
                                 && !o.frozen()
                                 && !o.is_prototype()
@@ -2069,7 +2106,7 @@ impl Vm {
                             (
                                 o.is_dict(),
                                 o.shape(),
-                                o.has_descriptors(),
+                                !o.shape().is_plain(),
                                 o.frozen(),
                                 o.is_prototype(),
                                 pre,
@@ -2120,15 +2157,19 @@ impl Vm {
                 let desc = crate::property::PropertyDescriptor::data(
                     crate::property::PropertyAttributes::new(true, true, true),
                 );
+                let key = match key {
+                    Some(k) => k,
+                    None => self.shapes.atoms.key(name),
+                };
                 let slot = self
                     .heap
-                    .define_property(handle, name, val, desc, &mut self.shapes)?;
+                    .define_property_key(handle, key, val, desc, &mut self.shapes)?;
                 self.sync_global_this_write(handle, name, val);
                 let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
                     match self.heap.obj(handle) {
                         Some(o) => {
                             let plain = !o.is_dict()
-                                && !o.has_descriptors()
+                                && o.shape().is_plain()
                                 && o.extensible()
                                 && !o.frozen()
                                 && !o.is_prototype()
@@ -2136,7 +2177,7 @@ impl Vm {
                             (
                                 o.shape(),
                                 o.slot_len(),
-                                !o.is_dict() && !o.has_descriptors() && !o.frozen(),
+                                !o.is_dict() && o.shape().is_plain() && !o.frozen(),
                                 o.is_prototype(),
                                 plain,
                             )
@@ -2192,6 +2233,19 @@ impl Vm {
         proto_id: u32,
         ic_idx: u16,
     ) -> EcmaResult<()> {
+        self.set_prop_ic_keyed(obj, name, None, val, proto_id, ic_idx)
+    }
+
+    /// Keyed form of [`Vm::set_prop_ic`]. `key` is the pre-resolved key of `name`.
+    pub(crate) fn set_prop_ic_keyed(
+        &mut self,
+        obj: JsValue,
+        name: &str,
+        key: Option<PropertyKey>,
+        val: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
             if obj.is_null() || obj.is_undefined() || self.is_current_frame_strict() {
                 return Err(EcmaError::TypeError(format!(
@@ -2207,7 +2261,7 @@ impl Vm {
                     match self.heap.obj(handle) {
                         Some(o) => {
                             let pre = (!o.is_dict()
-                                && !o.has_descriptors()
+                                && o.shape().is_plain()
                                 && o.extensible()
                                 && !o.frozen()
                                 && !o.is_prototype()
@@ -2216,7 +2270,7 @@ impl Vm {
                             (
                                 o.is_dict(),
                                 o.shape(),
-                                o.has_descriptors(),
+                                !o.shape().is_plain(),
                                 o.frozen(),
                                 o.is_prototype(),
                                 pre,
@@ -2316,15 +2370,19 @@ impl Vm {
                         self.format_stack_suffix()
                     )));
                 }
+                let key = match key {
+                    Some(k) => k,
+                    None => self.shapes.atoms.key(name),
+                };
                 let slot = self
                     .heap
-                    .set_property(handle, name, val, &mut self.shapes)?;
+                    .set_property_key(handle, key, val, &mut self.shapes)?;
                 self.sync_global_this_write(handle, name, val);
                 let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
                     match self.heap.obj(handle) {
                         Some(o) => {
                             let plain = !o.is_dict()
-                                && !o.has_descriptors()
+                                && o.shape().is_plain()
                                 && o.extensible()
                                 && !o.frozen()
                                 && !o.is_prototype()
@@ -2332,7 +2390,7 @@ impl Vm {
                             (
                                 o.shape(),
                                 o.slot_len(),
-                                !o.is_dict() && !o.has_descriptors() && !o.frozen(),
+                                !o.is_dict() && o.shape().is_plain() && !o.frozen(),
                                 o.is_prototype(),
                                 plain,
                             )
@@ -2961,7 +3019,7 @@ impl Vm {
                 let (own_slot, proto) = match self.heap.obj(handle) {
                     Some(o) => {
                         let slot = if let Some(dict) = o.dict() {
-                            dict.get_index(&name).map(|i| i as u32)
+                            dict.get_index_str(&self.shapes.atoms, &name).map(|i| i as u32)
                         } else {
                             self.shapes.lookup(o.shape(), &name)
                         };
@@ -3390,7 +3448,7 @@ impl Vm {
                         self.heap.obj(handle),
                         Some(o)
                             if o.proto() == self.object_proto
-                                && !o.has_descriptors()
+                                && o.shape().is_plain()
                                 && !o.is_dict()
                     );
                 if !skip_setter {
@@ -3522,20 +3580,18 @@ impl Vm {
                 if let Some(dict) = o.dict() {
                     dict.entries
                         .iter()
-                        .filter_map(|(k, _, _)| {
-                            parse_array_index(k)
-                                .filter(|&i| i as usize >= new_len)
-                                .map(|_| k.clone())
+                        .filter_map(|(k, _, _)| match *k {
+                            PropertyKey::Index(i) if i as usize >= new_len => Some(i.to_string()),
+                            _ => None,
                         })
                         .collect()
                 } else {
                     self.shapes
                         .keys(o.shape())
                         .iter()
-                        .filter_map(|k| {
-                            parse_array_index(k)
-                                .filter(|&i| i as usize >= new_len)
-                                .map(|_| k.to_string())
+                        .filter_map(|k| match *k {
+                            PropertyKey::Index(i) if i as usize >= new_len => Some(i.to_string()),
+                            _ => None,
                         })
                         .collect()
                 }
@@ -3827,22 +3883,19 @@ impl Vm {
                     dict.entries
                         .iter()
                         .filter(|(k, _, desc)| {
-                            !k.starts_with(SYMBOL_KEY_PREFIX)
+                            !k.is_symbol()
+                                && !k.is_private()
                                 && desc.is_none_or(|d| d.attrs.enumerable)
                         })
-                        .map(|(k, _, _)| k.clone())
+                        .map(|(k, _, _)| self.shapes.key_name(*k).into_owned())
                         .collect()
                 } else {
                     self.shapes
                         .keys(o.shape())
                         .iter()
-                        .enumerate()
-                        .filter(|(idx, k)| {
-                            !k.starts_with(SYMBOL_KEY_PREFIX)
-                                && o.descriptor(*idx as u32)
-                                    .is_none_or(|desc| desc.attrs.enumerable)
-                        })
-                        .map(|(_, k)| k.to_string())
+                        .zip(self.shapes.attrs(o.shape()))
+                        .filter(|(k, a)| !k.is_symbol() && !k.is_private() && a.enumerable())
+                        .map(|(k, _)| self.shapes.key_name(*k).into_owned())
                         .collect()
                 }
             }
@@ -3942,28 +3995,22 @@ impl Vm {
         let mut indices: Vec<(u32, String)> = Vec::new();
         let mut strings: Vec<String> = Vec::new();
         let mut symbols: Vec<String> = Vec::new();
+        let mut push_key = |k: PropertyKey| match k {
+            PropertyKey::Private(_) => {}
+            PropertyKey::Symbol(_) => symbols.push(self.shapes.key_name(k).into_owned()),
+            PropertyKey::Index(i) => indices.push((i, i.to_string())),
+            PropertyKey::String(_) => strings.push(self.shapes.key_name(k).into_owned()),
+        };
         if let Some(dict) = o.dict() {
             for (k, _, _) in &dict.entries {
-                if k.starts_with(SYMBOL_KEY_PREFIX) {
-                    symbols.push(k.clone());
-                } else if let Some(idx) = parse_array_index(k) {
-                    indices.push((idx, k.clone()));
-                } else {
-                    strings.push(k.clone());
-                }
+                push_key(*k);
             }
         } else {
             for (idx, k) in self.shapes.keys(o.shape()).iter().enumerate() {
                 if idx >= o.slot_len() as usize {
                     break;
                 }
-                if k.starts_with(SYMBOL_KEY_PREFIX) {
-                    symbols.push(k.to_string());
-                } else if let Some(arr_idx) = parse_array_index(k) {
-                    indices.push((arr_idx, k.to_string()));
-                } else {
-                    strings.push(k.to_string());
-                }
+                push_key(*k);
             }
         }
         indices.sort_by_key(|(i, _)| *i);
@@ -4076,21 +4123,21 @@ impl Vm {
         if let Some(dict) = o.dict() {
             dict.entries
                 .iter()
-                .filter(|(k, _, _)| !k.starts_with(SYMBOL_KEY_PREFIX))
-                .map(|(k, _, desc)| (k.clone(), desc.is_none_or(|d| d.attrs.enumerable)))
+                .filter(|(k, _, _)| !k.is_symbol() && !k.is_private())
+                .map(|(k, _, desc)| {
+                    (
+                        self.shapes.key_name(*k).into_owned(),
+                        desc.is_none_or(|d| d.attrs.enumerable),
+                    )
+                })
                 .collect()
         } else {
             self.shapes
                 .keys(o.shape())
                 .iter()
-                .enumerate()
-                .filter(|(_, k)| !k.starts_with(SYMBOL_KEY_PREFIX))
-                .map(|(idx, k)| {
-                    let is_enum = o
-                        .descriptor(idx as u32)
-                        .is_none_or(|desc| desc.attrs.enumerable);
-                    (k.to_string(), is_enum)
-                })
+                .zip(self.shapes.attrs(o.shape()))
+                .filter(|(k, _)| !k.is_symbol() && !k.is_private())
+                .map(|(k, a)| (self.shapes.key_name(*k).into_owned(), a.enumerable()))
                 .collect()
         }
     }

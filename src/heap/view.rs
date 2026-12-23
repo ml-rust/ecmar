@@ -18,10 +18,10 @@ use super::{
     DictProperties, HeapObject, INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsDataView,
     JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsObject, JsPromise, JsProxy,
     JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet,
-    NativeFnId, PrivateEntry, UpvalueId, read_object_slot_parts, write_object_slot_parts,
+    NativeFnId, UpvalueId, read_object_slot_parts, write_object_slot_parts,
 };
 use crate::fxhash::FxHashMap;
-use crate::property::{HostData, PropertyDescriptor};
+use crate::property::{AccessorPair, HostData};
 use crate::shape::ShapeId;
 use crate::value::{Handle, HeapKind, JsValue};
 
@@ -93,31 +93,22 @@ impl<'a> ObjView<'a> {
         self.o.dict.as_deref()
     }
 
-    /// Returns `true` if any slot carries a non-default descriptor.
+    /// Returns `true` if any accessor slot pair is stored.
     #[inline]
-    pub fn has_descriptors(self) -> bool {
-        self.o.descriptors.is_some()
+    pub fn has_accessors(self) -> bool {
+        self.o.accessors.is_some()
     }
 
-    /// Returns the descriptor of shape slot `slot`, if it is not the default.
+    /// Returns the accessor pair of shape slot `slot`, if present.
     #[inline]
-    pub fn descriptor(self, slot: u32) -> Option<PropertyDescriptor> {
-        self.o
-            .descriptors
-            .as_ref()
-            .and_then(|d| d.get(&slot).copied())
+    pub fn accessor(self, slot: u32) -> Option<AccessorPair> {
+        self.o.accessors.as_ref().and_then(|a| a.get(&slot).copied())
     }
 
-    /// Returns the table of non-default slot descriptors.
+    /// Returns the table of accessor slot pairs.
     #[inline]
-    pub fn descriptors(self) -> Option<&'a FxHashMap<u32, PropertyDescriptor>> {
-        self.o.descriptors.as_deref()
-    }
-
-    /// Returns the private member table.
-    #[inline]
-    pub fn private_fields(self) -> Option<&'a FxHashMap<String, PrivateEntry>> {
-        self.o.private_fields.as_deref()
+    pub fn accessors(self) -> Option<&'a FxHashMap<u32, AccessorPair>> {
+        self.o.accessors.as_deref()
     }
 
     /// Returns `true` if embedder host data is attached.
@@ -245,51 +236,28 @@ impl ObjViewMut<'_> {
         self.o.dict.as_deref_mut()
     }
 
-    /// Returns the descriptor of shape slot `slot`, if it is not the default.
+    /// Returns `true` if any accessor slot pair is stored.
     #[inline]
-    pub fn descriptor(&self, slot: u32) -> Option<PropertyDescriptor> {
-        self.o
-            .descriptors
-            .as_ref()
-            .and_then(|d| d.get(&slot).copied())
+    pub fn has_accessors(&self) -> bool {
+        self.o.accessors.is_some()
     }
 
-    /// Sets or clears the descriptor of shape slot `slot`.
-    pub fn set_descriptor(&mut self, slot: u32, desc: Option<PropertyDescriptor>) {
-        match desc {
-            Some(d) => {
-                self.o
-                    .descriptors
-                    .get_or_insert_with(Default::default)
-                    .insert(slot, d);
-            }
-            None => {
-                if let Some(map) = self.o.descriptors.as_mut() {
-                    map.remove(&slot);
-                    if map.is_empty() {
-                        self.o.descriptors = None;
-                    }
-                }
-            }
-        }
+    /// Returns the accessor pair of shape slot `slot`, if present.
+    #[inline]
+    pub fn accessor(&self, slot: u32) -> Option<AccessorPair> {
+        self.o.accessors.as_ref().and_then(|a| a.get(&slot).copied())
     }
 
-    /// Returns `true` if any slot carries a non-default descriptor.
+    /// Returns the table of accessor slot pairs.
     #[inline]
-    pub fn has_descriptors(&self) -> bool {
-        self.o.descriptors.is_some()
+    pub fn accessors(&self) -> Option<&FxHashMap<u32, AccessorPair>> {
+        self.o.accessors.as_deref()
     }
 
-    /// Returns the private member table.
+    /// Sets or clears the accessor pair of shape slot `slot`.
     #[inline]
-    pub fn private_fields(&self) -> Option<&FxHashMap<String, PrivateEntry>> {
-        self.o.private_fields.as_deref()
-    }
-
-    /// Returns the private member table for modification, creating it if absent.
-    #[inline]
-    pub fn private_fields_mut(&mut self) -> &mut FxHashMap<String, PrivateEntry> {
-        self.o.private_fields.get_or_insert_with(Default::default)
+    pub fn set_accessor(&mut self, slot: u32, pair: Option<AccessorPair>) {
+        self.o.put_accessor(slot, pair);
     }
 
     /// Returns `true` if embedder host data is attached.
@@ -1119,18 +1087,22 @@ mod tests {
     }
 
     #[test]
-    fn obj_view_descriptor_set_and_clear() -> crate::error::EcmaResult<()> {
+    fn obj_view_accessor_set_and_clear() -> crate::error::EcmaResult<()> {
         let mut heap = Heap::default();
         let h = heap.alloc_object(None)?;
-        let desc = PropertyDescriptor::default();
+        let pair = AccessorPair {
+            getter: Some(JsValue::from_f64(1.0)),
+            setter: None,
+        };
         if let Some(mut o) = heap.obj_mut(h) {
-            o.set_descriptor(0, Some(desc));
+            o.set_accessor(0, Some(pair));
         }
-        assert_eq!(heap.obj(h).and_then(|o| o.descriptor(0)), Some(desc));
+        assert!(heap.obj(h).is_some_and(ObjView::has_accessors));
+        assert_eq!(heap.obj(h).and_then(|o| o.accessor(0)), Some(pair));
         if let Some(mut o) = heap.obj_mut(h) {
-            o.set_descriptor(0, None);
+            o.set_accessor(0, None);
         }
-        assert!(heap.obj(h).is_some_and(|o| !o.has_descriptors()));
+        assert!(heap.obj(h).is_some_and(|o| !o.has_accessors()));
         Ok(())
     }
 

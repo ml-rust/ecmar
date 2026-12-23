@@ -33,6 +33,7 @@
 #![deny(unsafe_code)]
 
 pub mod ast;
+pub mod atom;
 pub mod builtins;
 pub mod bytecode;
 pub mod compiler;
@@ -53,13 +54,14 @@ pub mod tier1;
 pub mod value;
 pub mod vm;
 
+pub use atom::{Atom, AtomTable, PropertyKey};
 pub use error::{EcmaError, EcmaResult, EvalPhase};
 pub use heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId, UpvalueId};
 pub use ic::{IcEntry, IcState, IcStats, PropertyIc};
 pub use modules::ModuleLoader;
 pub use property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 pub use runtime::Realm;
-pub use shape::{Shape, ShapeId, ShapeTable};
+pub use shape::{Shape, ShapeId, ShapeTable, SlotAttrs};
 pub use value::{Handle, HeapKind, JsValue};
 pub use vm::{
     ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
