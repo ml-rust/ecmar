@@ -83,6 +83,14 @@ impl Arena {
         self.words.as_ptr()
     }
 
+    /// Returns a mutable arena base address for JIT code.
+    ///
+    /// The address stays valid for the arena's lifetime because it never moves.
+    #[inline]
+    pub fn base_ptr_mut(&mut self) -> *mut u64 {
+        self.words.as_mut_ptr()
+    }
+
     #[inline]
     fn index(&self, cell: u32, off: u32) -> usize {
         (cell.wrapping_add(off) & self.mask) as usize

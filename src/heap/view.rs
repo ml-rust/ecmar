@@ -15,7 +15,7 @@ use std::ops::{Deref, DerefMut, RangeBounds};
 
 use super::arena_store::{
     CTX_SLOTS_OFFSET, OBJ_SLOT_LEN_OFFSET, PAYLOAD_INDEX_OFFSET, SideTables, handle_from_cell,
-    heap_kind_from_u8, read_obj_slot, set_cell_flag, write_obj_slot,
+    heap_kind_from_u8, read_obj_slot, set_cell_flag, sync_array_cell, sync_fn_cell, write_obj_slot,
 };
 use super::{
     DictProperties, JsArrayBuffer, JsClosure, JsDataView, JsFinalizationRegistry, JsGenerator,
@@ -421,8 +421,18 @@ impl Deref for ArrayView<'_> {
 /// Mutable view of a dense array.
 ///
 /// Dereferences to the element slice. Length changes go through the methods.
+/// Dropping the view synchronizes the arena cell's cached length and element pointer.
 pub struct ArrayViewMut<'a> {
+    gc: &'a mut Gc,
+    cell: u32,
     elems: &'a mut Vec<JsValue>,
+}
+
+impl Drop for ArrayViewMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        sync_array_cell(self.gc, self.cell, self.elems);
+    }
 }
 
 impl ArrayViewMut<'_> {
@@ -637,6 +647,8 @@ impl<'a> FnView<'a> {
 
 /// Mutable view of a bytecode closure.
 pub struct FnViewMut<'a> {
+    gc: &'a mut Gc,
+    cell: u32,
     f: &'a mut JsClosure,
 }
 
@@ -735,30 +747,35 @@ impl FnViewMut<'_> {
     #[inline]
     pub fn set_proto(&mut self, proto: Option<Handle>) {
         self.f.proto = proto;
+        self.gc.set_proto(self.cell, proto.map_or(0, Handle::index));
     }
 
     /// Sets the bound `this` of an arrow function.
     #[inline]
     pub fn set_bound_this(&mut self, this: Option<JsValue>) {
         self.f.bound_this = this;
+        sync_fn_cell(self.gc, self.cell, self.f);
     }
 
     /// Sets the bound `new.target` of an arrow function.
     #[inline]
     pub fn set_bound_new_target(&mut self, new_target: Option<JsValue>) {
         self.f.bound_new_target = new_target;
+        sync_fn_cell(self.gc, self.cell, self.f);
     }
 
     /// Sets the captured `with` scope objects.
     #[inline]
     pub fn set_captured_with_stack(&mut self, stack: Option<Vec<JsValue>>) {
         self.f.captured_with_stack = stack.map(Box::new);
+        sync_fn_cell(self.gc, self.cell, self.f);
     }
 
     /// Sets the captured heap context handle.
     #[inline]
     pub fn set_context(&mut self, context: Option<Handle>) {
         self.f.context = context;
+        sync_fn_cell(self.gc, self.cell, self.f);
     }
 }
 
@@ -1036,9 +1053,13 @@ impl super::Heap {
                 cell,
             }),
             HeapKind::Array => CellMut::Array(ArrayViewMut {
+                gc: &mut self.gc,
+                cell,
                 elems: self.tables.arrays.get_mut(idx)?,
             }),
             HeapKind::Function => CellMut::Function(FnViewMut {
+                gc: &mut self.gc,
+                cell,
                 f: self.tables.functions.get_mut(idx)?,
             }),
             HeapKind::NativeFn => CellMut::NativeFn(*self.tables.native_fns.get(idx)?),
@@ -1152,6 +1173,8 @@ impl super::Heap {
         self.gc.barrier(cell);
         let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
         Some(ArrayViewMut {
+            gc: &mut self.gc,
+            cell,
             elems: self.tables.arrays.get_mut(idx)?,
         })
     }
@@ -1183,7 +1206,10 @@ impl super::Heap {
         }
         self.gc.barrier(cell);
         let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-        self.tables.arrays.get_mut(idx).map(f)
+        let elems = self.tables.arrays.get_mut(idx)?;
+        let out = f(elems);
+        sync_array_cell(&mut self.gc, cell, elems);
+        Some(out)
     }
 
     /// Returns a read-only view of the bytecode closure at `handle`.
@@ -1211,6 +1237,8 @@ impl super::Heap {
         self.gc.barrier(cell);
         let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
         Some(FnViewMut {
+            gc: &mut self.gc,
+            cell,
             f: self.tables.functions.get_mut(idx)?,
         })
     }

@@ -1742,16 +1742,16 @@ impl Vm {
                 if final_proto != proto
                     && let Some(oh) = result.as_handle()
                 {
-                    match self.heap.cell_mut(oh) {
+                    let bumped = match self.heap.cell_mut(oh) {
                         Some(CellMut::Object(mut o)) if o.proto() == Some(proto) => {
                             o.set_proto(Some(final_proto));
-                            self.bump_proto_epoch();
+                            true
                         }
                         Some(CellMut::Function(mut f))
                             if f.proto() == Some(proto) || f.proto().is_none() =>
                         {
                             f.set_proto(Some(final_proto));
-                            self.bump_proto_epoch();
+                            true
                         }
                         Some(
                             CellMut::Array(_)
@@ -1765,9 +1765,12 @@ impl Vm {
                             | CellMut::RegExp(_),
                         ) => {
                             self.instance_protos.insert(oh, Some(final_proto));
-                            self.bump_proto_epoch();
+                            true
                         }
-                        _ => {}
+                        _ => false,
+                    };
+                    if bumped {
+                        self.bump_proto_epoch();
                     }
                 }
                 return Ok(result);
@@ -4837,6 +4840,8 @@ impl Vm {
             return Some(());
         }
         let typeof_bits = self.ensure_typeof_bits()?;
+        let arena_mask = self.heap.arena_mask();
+        let arena_base = self.heap.arena_base_mut();
         let vm_ptr = std::ptr::from_mut(self);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
         let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
@@ -4853,6 +4858,8 @@ impl Vm {
             array_props_len_ptr,
             reg_top_ptr,
             global_this_bits,
+            arena_base,
+            arena_mask,
         )));
         Some(())
     }
@@ -5360,6 +5367,8 @@ impl Vm {
         let reg_stack_cap = self.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
         let global_this_bits = self.global_this.to_bits();
+        let arena_mask = self.heap.arena_mask();
+        let arena_base = self.heap.arena_base_mut();
         let vm_ptr = std::ptr::from_mut(self);
         let ctx = crate::jit::JitContext {
             vm: vm_ptr,
@@ -5399,6 +5408,8 @@ impl Vm {
             deopt_site_id: u32::MAX,
             pending_error: None,
             baseline_osr_budget: u64::MAX,
+            arena_base,
+            arena_mask,
         };
         Some(FastJsComparator {
             proto_id,

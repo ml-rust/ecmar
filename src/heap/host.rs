@@ -324,8 +324,8 @@ impl GcHost for HeapGcHost<'_> {
                 tracer.values(arena, cell, CTX_SLOTS_OFFSET, storage);
             }
             HeapKind::Array => {
+                // Header `storage` holds the inline array length (not a cell handle).
                 tracer.edge(proto);
-                tracer.edge(storage);
                 let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
                 if let Some(elems) = self.tables.arrays.get(payload_idx) {
                     for &v in elems {

@@ -53,6 +53,12 @@ mod arena_store;
 mod host;
 mod view;
 
+#[allow(unused_imports)]
+pub(crate) use arena_store::{
+    ARRAY_CELL_WORDS, ARRAY_DATA_PTR_OFFSET, FN_CELL_WORDS, FN_FLAG_DIRECT, PAYLOAD_INDEX_OFFSET,
+    STR_CELL_WORDS, STR_DATA_PTR_OFFSET, STR_FLAG_ASCII, TA_CELL_WORDS, TA_DATA_PTR_OFFSET,
+    ta_fast_tag,
+};
 pub use view::{
     ArrayView, ArrayViewMut, CellMut, CellRef, CtxView, CtxViewMut, FnView, FnViewMut, ObjView,
     ObjViewMut,
@@ -1749,9 +1755,41 @@ impl Heap {
     #[cfg(any(feature = "jit", test))]
     pub(crate) fn enable_fast_meta(&mut self) {}
 
-    /// Stubbed for Item 8 JIT cutover.
+    /// Synchronizes a `TypedArray` arena cell's inline header and data pointer
+    /// from its side-table payload and backing buffer.
     #[inline]
-    pub(crate) fn refresh_fast_meta(&mut self, _handle: Handle) {}
+    pub(crate) fn sync_typed_array_header(&mut self, cell: u32) {
+        if self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::TypedArray as u8 {
+            arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
+        }
+    }
+
+    /// Synchronizes inline arena hot fields for `Array`, `Function`, and `TypedArray` cells.
+    #[inline]
+    pub(crate) fn refresh_fast_meta(&mut self, handle: Handle) {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) {
+            return;
+        }
+        match arena_store::heap_kind_from_u8(self.gc.kind(cell)) {
+            Some(HeapKind::Array) => {
+                let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+                if let Some(elems) = self.tables.arrays.get(idx) {
+                    arena_store::sync_array_cell(&mut self.gc, cell, elems);
+                }
+            }
+            Some(HeapKind::Function) => {
+                let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+                if let Some(f) = self.tables.functions.get(idx) {
+                    arena_store::sync_fn_cell(&mut self.gc, cell, f);
+                }
+            }
+            Some(HeapKind::TypedArray) => {
+                arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
+            }
+            _ => {}
+        }
+    }
 
     /// Stubbed for Item 8 JIT cutover.
     #[cfg(feature = "jit")]
@@ -1792,6 +1830,18 @@ impl Heap {
         self.gc
             .write_raw(dst_cell, arena_store::OBJ_SLOT_LEN_OFFSET, slot_len as u64);
         self.gc.barrier(dst_cell);
+    }
+
+    /// Returns a mutable pointer to the GC arena base for JIT code.
+    #[inline]
+    pub fn arena_base_mut(&mut self) -> *mut u64 {
+        self.gc.base_ptr_mut()
+    }
+
+    /// Returns the GC arena index mask (`len_words - 1`) for JIT code.
+    #[inline]
+    pub fn arena_mask(&self) -> u32 {
+        self.gc.mask()
     }
 
     /// Records `idx` in `gc`'s sticky-mark remembered set if it belongs to the old generation.
@@ -2049,29 +2099,72 @@ impl Heap {
                 Ok(Handle::new(HeapKind::Context, cell))
             }
             HeapObject::Array(a) => {
-                let init = CellInit::new(HeapKind::Array as u8).with_flags(CellFlags::EXTENSIBLE);
-                let cell = self.alloc_arena_cell(arena_store::PAYLOAD_CELL_WORDS, init)?;
+                let init = CellInit::new(HeapKind::Array as u8)
+                    .with_shape(FAST_META_ARRAY)
+                    .with_flags(CellFlags::EXTENSIBLE);
+                let cell = self.alloc_arena_cell(arena_store::ARRAY_CELL_WORDS, init)?;
                 let idx = self.tables.arrays.alloc(a);
                 self.gc
                     .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                if let Some(elems) = self.tables.arrays.get(idx) {
+                    arena_store::sync_array_cell(&mut self.gc, cell, elems);
+                }
                 self.tables.bind_payload(cell, idx);
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 Ok(Handle::new(HeapKind::Array, cell))
             }
             HeapObject::Function(f) => {
+                let proto_id = f.proto_id;
                 let proto = f.proto.map_or(0, Handle::index);
+                let ctx = f.context.map_or(0, Handle::index);
+                let flags = if arena_store::fn_is_direct(&f) {
+                    arena_store::FN_FLAG_DIRECT
+                } else {
+                    CellFlags::NONE
+                };
                 let idx = self.tables.functions.alloc(f);
-                self.alloc_payload_cell(HeapKind::Function, idx, proto, side_cost)
+                let init = CellInit::new(HeapKind::Function as u8)
+                    .with_shape(proto_id)
+                    .with_flags(flags)
+                    .with_proto(proto);
+                let cell = self
+                    .alloc_arena_cell(arena_store::FN_CELL_WORDS, init)
                     .inspect_err(|_| {
                         self.tables.functions.free(idx);
-                    })
+                    })?;
+                self.gc
+                    .write_raw(cell, 1, crate::gc::header::encode_word1(proto, ctx));
+                self.gc
+                    .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                self.tables.bind_payload(cell, idx);
+                self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                Ok(Handle::new(HeapKind::Function, cell))
             }
             HeapObject::String(s) => {
+                let is_ascii = s.is_ascii();
+                let utf16_len = s.utf16_len().min(u32::MAX as usize) as u32;
+                let flat_ascii_ptr = arena_store::str_flat_ascii_ptr(&s);
+                let flags = if is_ascii {
+                    arena_store::STR_FLAG_ASCII
+                } else {
+                    CellFlags::NONE
+                };
                 let idx = self.tables.strings.alloc(s);
-                self.alloc_payload_cell(HeapKind::String, idx, 0, side_cost)
+                let init = CellInit::new(HeapKind::String as u8).with_flags(flags);
+                let cell = self
+                    .alloc_arena_cell(arena_store::STR_CELL_WORDS, init)
                     .inspect_err(|_| {
                         self.tables.strings.free(idx);
-                    })
+                    })?;
+                self.gc
+                    .write_raw(cell, 1, crate::gc::header::encode_word1(0, utf16_len));
+                self.gc
+                    .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                self.gc
+                    .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET, flat_ascii_ptr);
+                self.tables.bind_payload(cell, idx);
+                self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                Ok(Handle::new(HeapKind::String, cell))
             }
             HeapObject::Symbol(s) => {
                 let idx = self.tables.symbols.alloc(s);
@@ -2165,11 +2258,20 @@ impl Heap {
                     })
             }
             HeapObject::TypedArray(t) => {
+                let tag = arena_store::ta_fast_tag(t.kind);
                 let idx = self.tables.typed_arrays.alloc(t);
-                self.alloc_payload_cell(HeapKind::TypedArray, idx, 0, side_cost)
+                let init = CellInit::new(HeapKind::TypedArray as u8).with_shape(tag);
+                let cell = self
+                    .alloc_arena_cell(arena_store::TA_CELL_WORDS, init)
                     .inspect_err(|_| {
                         self.tables.typed_arrays.free(idx);
-                    })
+                    })?;
+                self.gc
+                    .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                self.tables.bind_payload(cell, idx);
+                self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
+                Ok(Handle::new(HeapKind::TypedArray, cell))
             }
             HeapObject::DataView(d) => {
                 let idx = self.tables.data_views.alloc(d);
@@ -2449,6 +2551,13 @@ impl Heap {
                     utf16_len,
                     is_ascii,
                 };
+                let ptr = if is_ascii {
+                    shared.as_ptr() as usize as u64
+                } else {
+                    0
+                };
+                self.gc
+                    .write_raw(handle.index(), arena_store::STR_DATA_PTR_OFFSET, ptr);
                 (shared, byte_start, is_ascii)
             }
             JsString::Shared { text, is_ascii, .. } => {
@@ -2573,6 +2682,7 @@ impl Heap {
             if let Some(s) = self.js_string_mut(handle) {
                 *s = js_str;
             }
+            arena_store::sync_string_cell(&mut self.gc, &self.tables, handle.index());
         }
         let s = self.js_string(handle)?;
         Some((s.as_flat_str()?, s.is_ascii()))

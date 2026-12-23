@@ -11,8 +11,7 @@ use std::mem::offset_of;
 
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::heap::{
-    FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_READONLY_BIT, FastSlotMeta, GEN_OLD, GEN_YOUNG,
-    INLINE_PROP_SLOTS,
+    FAST_META_ARRAY, FAST_META_NO_PROTO, FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
 };
 use crate::ic::{CallTarget, LiveProtoIc};
 use crate::jit::baseline::compiler::touches_boxed;
@@ -38,6 +37,7 @@ const STRING_HANDLE_PREFIX: u64 = 0xfffd_0000;
 const OBJECT_HANDLE_PREFIX: u64 = 0xfffd_0001;
 const ARRAY_HANDLE_PREFIX: u64 = 0xfffd_0002;
 const REGEXP_HANDLE_PREFIX: u64 = 0xfffd_000b;
+const CONTEXT_HANDLE_PREFIX: u64 = 0xfffd_0016;
 const TAG_HANDLE_HIGH16: u64 = 0xfffd;
 
 const _: () = assert!(std::mem::size_of::<FastSlotMeta>() == 24);
@@ -563,8 +563,11 @@ const OFF_THIS_BITS: usize = offset_of!(JitContext, this_bits);
 const OFF_FUEL: usize = offset_of!(JitContext, fuel);
 const OFF_OUT_BITS: usize = offset_of!(JitContext, out_bits);
 const OFF_RESUME_PC: usize = offset_of!(JitContext, resume_pc);
+const OFF_CONTEXT_BITS: usize = offset_of!(JitContext, context_bits);
 const OFF_HELPERS: usize = offset_of!(JitContext, helpers);
 const OFF_FAST_STATUS: usize = offset_of!(JitContext, fast_status);
+const OFF_ARENA_BASE: usize = offset_of!(JitContext, arena_base);
+const OFF_ARENA_MASK: usize = offset_of!(JitContext, arena_mask);
 
 const OFF_EXEC_SINGLE_OP: usize = offset_of!(JitHelpers, exec_single_op);
 const OFF_IS_TRUTHY: usize = offset_of!(JitHelpers, is_truthy);
@@ -587,6 +590,21 @@ const OFF_NEW_OBJECT: usize = offset_of!(JitHelpers, new_object);
 const OFF_NEW_ARRAY: usize = offset_of!(JitHelpers, new_array);
 const OFF_STR_EQ: usize = offset_of!(JitHelpers, str_eq);
 const OFF_WRITE_BARRIER: usize = offset_of!(JitHelpers, write_barrier);
+const OFF_BARRIER_CELL: usize = offset_of!(JitHelpers, barrier_cell);
+
+// Arena cell header layout (§3.2, little-endian 64-bit).
+const ARENA_HDR_SHAPE_OFF: usize = 0;
+const ARENA_HDR_STATE_OFF: usize = 5;
+const ARENA_HDR_FLAGS_OFF: usize = 7;
+const ARENA_HDR_PROTO_OFF: usize = 8;
+const ARENA_HDR_STORAGE_OFF: usize = 12;
+const ARENA_HDR_PAYLOAD_OFF: usize = 16;
+const ARENA_OBJ_SLOT_LEN_OFF: usize = ARENA_HDR_PAYLOAD_OFF + INLINE_PROP_SLOTS * 8;
+const ARENA_SLOTS_DATA_OFF: usize = 24;
+const ARENA_CELL_STATE_OLD: u64 = 2;
+const ARENA_FLAG_FROZEN: u64 = 1 << 1;
+const ARENA_FLAG_IS_PROTOTYPE: u64 = 1 << 2;
+const ARENA_FLAG_DICT_MODE: u64 = 1 << 3;
 
 const OFF_LP_EPOCH: usize = offset_of!(LiveProtoIc, proto_epoch);
 const OFF_LP_EXPECTED_PROTO: usize = offset_of!(LiveProtoIc, expected_proto_idx);
@@ -1001,6 +1019,47 @@ impl Arm64BaselineEmitter {
     }
 
     fn emit_load_ctx(&mut self, dst: u16, depth: u16, slot: u16) {
+        let mut j_done = None;
+        let mut miss = Vec::new();
+        if depth <= 8 && usize::from(slot).checked_mul(8).is_some() {
+            self.a.ldr_u64(Reg::X0, CTX, OFF_CONTEXT_BITS);
+            self.a.lsr_imm(Reg::X9, Reg::X0, 32);
+            self.a.mov_imm64(Reg::X10, CONTEXT_HANDLE_PREFIX);
+            self.a.cmp_rr(Reg::X9, Reg::X10);
+            miss.push(self.a.b_cond_rel19(Cond::Ne));
+
+            self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
+            self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
+            self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+
+            for _ in 0..depth {
+                self.a.ldr_u32(Reg::X8, Reg::X2, ARENA_HDR_PROTO_OFF);
+                self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+            }
+
+            // Guard `slot < len` where `len = *(u32*)(ctx_hdr + 12)`.
+            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_STORAGE_OFF);
+            self.a.mov_imm64(Reg::X10, u64::from(slot));
+            self.a.cmp_w(Reg::X9, Reg::X10);
+            miss.push(self.a.b_cond_rel19(Cond::Ls));
+
+            let slot_off = ARENA_HDR_PAYLOAD_OFF + usize::from(slot) * 8;
+            self.a.ldr_u64(Reg::X0, Reg::X2, slot_off);
+            self.a.mov_imm64(Reg::X10, TAG_EMPTY);
+            self.a.cmp_rr(Reg::X0, Reg::X10);
+            let not_empty = self.a.b_cond_rel19(Cond::Ne);
+            self.a.mov_imm64(Reg::X0, TAG_UNDEFINED);
+            let not_empty_pos = self.a.pos();
+            self.patch_b19(not_empty, not_empty_pos);
+
+            self.a.str_u64(Reg::X0, REGS, reg_off(dst));
+            j_done = Some(self.a.b_rel26());
+        }
+
+        let slow_pos = self.a.pos();
+        for p in miss {
+            self.patch_b19(p, slow_pos);
+        }
         self.a.str_u64(FUEL, CTX, OFF_FUEL);
         self.a.mov_rr(Reg::X0, CTX);
         self.a.mov_imm64(Reg::X1, u64::from(depth));
@@ -1010,9 +1069,49 @@ impl Arm64BaselineEmitter {
         self.a.blr(Reg::X16);
         reload_cached_ptrs(&mut self.a);
         self.a.str_u64(Reg::X0, REGS, reg_off(dst));
+
+        if let Some(j) = j_done {
+            let done_pos = self.a.pos();
+            self.patch_b26(j, done_pos);
+        }
     }
 
     fn emit_store_ctx(&mut self, pc: u32, depth: u16, slot: u16, src: u16) {
+        let mut j_done = None;
+        let mut miss = Vec::new();
+        if depth <= 8 && usize::from(slot).checked_mul(8).is_some() {
+            self.a.ldr_u64(Reg::X0, CTX, OFF_CONTEXT_BITS);
+            self.a.lsr_imm(Reg::X9, Reg::X0, 32);
+            self.a.mov_imm64(Reg::X10, CONTEXT_HANDLE_PREFIX);
+            self.a.cmp_rr(Reg::X9, Reg::X10);
+            miss.push(self.a.b_cond_rel19(Cond::Ne));
+
+            self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
+            self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
+            self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+
+            for _ in 0..depth {
+                self.a.ldr_u32(Reg::X8, Reg::X2, ARENA_HDR_PROTO_OFF);
+                self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+            }
+
+            // Guard `slot < len` where `len = *(u32*)(ctx_hdr + 12)`.
+            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_STORAGE_OFF);
+            self.a.mov_imm64(Reg::X10, u64::from(slot));
+            self.a.cmp_w(Reg::X9, Reg::X10);
+            miss.push(self.a.b_cond_rel19(Cond::Ls));
+
+            let slot_off = ARENA_HDR_PAYLOAD_OFF + usize::from(slot) * 8;
+            self.a.ldr_u64(Reg::X3, REGS, reg_off(src));
+            self.a.str_u64(Reg::X3, Reg::X2, slot_off);
+            self.emit_arena_write_barrier(Reg::X8, Reg::X2, Reg::X3);
+            j_done = Some(self.a.b_rel26());
+        }
+
+        let slow_pos = self.a.pos();
+        for p in miss {
+            self.patch_b19(p, slow_pos);
+        }
         self.a.str_u64(FUEL, CTX, OFF_FUEL);
         self.a.ldr_u64(Reg::X3, REGS, reg_off(src));
         self.a.mov_rr(Reg::X0, CTX);
@@ -1023,6 +1122,11 @@ impl Arm64BaselineEmitter {
         self.a.blr(Reg::X16);
         reload_cached_ptrs(&mut self.a);
         self.emit_check_i32_error(pc);
+
+        if let Some(j) = j_done {
+            let done_pos = self.a.pos();
+            self.patch_b26(j, done_pos);
+        }
     }
 
     /// Checks `w0 != 0` after an `i32`-returning helper; sets `resume_pc = pc` on error.
@@ -1073,6 +1177,48 @@ impl Arm64BaselineEmitter {
         self.patch_b19(skip1, done);
         self.patch_b19(skip2, done);
         self.patch_b19(skip3, done);
+    }
+
+    /// Computes `out_hdr = arena_base + ((cell & arena_mask) as u64) * 8`.
+    /// Guards `cell != 0` and `arena_base != null`, branching to `miss` otherwise.
+    /// Clobbers `X16` and `tmp`. `out_hdr` must not alias `cell` if the caller needs `cell`.
+    fn emit_arena_hdr(&mut self, cell: Reg, out_hdr: Reg, tmp: Reg, miss: &mut Vec<usize>) {
+        miss.push(self.a.cbz_w(cell));
+        self.a.ldr_u64(out_hdr, CTX, OFF_ARENA_BASE);
+        miss.push(self.a.cbz(out_hdr));
+        self.a.ldr_u32(tmp, CTX, OFF_ARENA_MASK);
+        self.a.and_w(tmp, cell, tmp);
+        self.a.lsl_imm(tmp, tmp, 3);
+        self.a.add_rr(out_hdr, out_hdr, tmp);
+    }
+
+    /// Emits an inline sticky-mark write barrier after storing `val` into `cell` (header `hdr`).
+    /// Calls `JitHelpers::barrier_cell(ctx, cell as u32)` when `(val >> 48) == 0xfffd` and
+    /// `*(u8*)(hdr + 5) == CellState::Old (2)`.
+    /// Preserves `CTX`, `REGS`, `FAST_META`, `INLINE_SLOTS`, and `FUEL`.
+    fn emit_arena_write_barrier(&mut self, cell: Reg, hdr: Reg, val: Reg) {
+        self.a.lsr_imm(Reg::X9, val, 48);
+        self.a.mov_imm64(Reg::X10, TAG_HANDLE_HIGH16);
+        self.a.cmp_rr(Reg::X9, Reg::X10);
+        let skip1 = self.a.b_cond_rel19(Cond::Ne);
+
+        self.a.ldrb_u8(Reg::X9, hdr, ARENA_HDR_STATE_OFF);
+        self.a.mov_imm64(Reg::X10, ARENA_CELL_STATE_OLD);
+        self.a.cmp_w(Reg::X9, Reg::X10);
+        let skip2 = self.a.b_cond_rel19(Cond::Ne);
+
+        // `barrier_cell` cannot throw or trigger GC: no fuel flush / pointer reload needed.
+        if cell != Reg::X1 {
+            self.a.mov_rr(Reg::X1, cell);
+        }
+        self.a.mov_rr(Reg::X0, CTX);
+        self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
+        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_BARRIER_CELL);
+        self.a.blr(Reg::X16);
+
+        let done = self.a.pos();
+        self.patch_b19(skip1, done);
+        self.patch_b19(skip2, done);
     }
 
     /// Checks `obj_v` (`X0`) matches `prefix` and `obj_idx < fast_meta_len`.
@@ -1177,29 +1323,39 @@ impl Arm64BaselineEmitter {
             && entry.slot.checked_mul(8).is_some()
         {
             self.a.ldr_u64(Reg::X0, REGS, reg_off(obj));
-            self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
+            self.a.lsr_imm(Reg::X9, Reg::X0, 32);
+            self.a.mov_imm64(Reg::X10, OBJECT_HANDLE_PREFIX);
+            self.a.cmp_rr(Reg::X9, Reg::X10);
+            miss.push(self.a.b_cond_rel19(Cond::Ne));
 
-            self.a.ldr_u32(Reg::X9, Reg::X2, OFF_FM_SHAPE);
-            self.a
-                .mov_imm64(Reg::X10, u64::from(!FAST_META_READONLY_BIT));
-            self.a.and_w(Reg::X9, Reg::X9, Reg::X10);
+            self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
+            self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
+            self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+
+            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
             self.a.mov_imm64(Reg::X10, u64::from(entry.shape.0));
             self.a.cmp_w(Reg::X9, Reg::X10);
             miss.push(self.a.b_cond_rel19(Cond::Ne));
 
-            self.a.ldr_u32(Reg::X9, Reg::X2, OFF_FM_LEN);
+            // Reject dictionary-mode objects.
+            self.a.ldrb_u8(Reg::X9, Reg::X2, ARENA_HDR_FLAGS_OFF);
+            self.a.mov_imm64(Reg::X10, ARENA_FLAG_DICT_MODE);
+            self.a.tst_rr(Reg::X9, Reg::X10);
+            miss.push(self.a.b_cond_rel19(Cond::Ne));
+
+            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_OBJ_SLOT_LEN_OFF);
             self.a.mov_imm64(Reg::X10, u64::from(entry.slot));
             self.a.cmp_w(Reg::X9, Reg::X10);
             miss.push(self.a.b_cond_rel19(Cond::Ls));
 
             if (entry.slot as usize) < INLINE_PROP_SLOTS {
-                self.a.lsl_imm(Reg::X9, Reg::X8, 5);
-                self.a.add_rr(Reg::X9, Reg::X9, INLINE_SLOTS);
-                self.a.ldr_u64(Reg::X0, Reg::X9, (entry.slot as usize) * 8);
+                let off = ARENA_HDR_PAYLOAD_OFF + (entry.slot as usize) * 8;
+                self.a.ldr_u64(Reg::X0, Reg::X2, off);
             } else {
-                self.a.ldr_u64(Reg::X9, Reg::X2, OFF_FM_DATA_PTR);
-                miss.push(self.a.cbz(Reg::X9));
-                let ovf_off = ((entry.slot as usize) - INLINE_PROP_SLOTS) * 8;
+                self.a.ldr_u32(Reg::X8, Reg::X2, ARENA_HDR_STORAGE_OFF);
+                self.emit_arena_hdr(Reg::X8, Reg::X9, Reg::X10, &mut miss);
+                let ovf_off =
+                    ARENA_SLOTS_DATA_OFF + ((entry.slot as usize) - INLINE_PROP_SLOTS) * 8;
                 self.a.ldr_u64(Reg::X0, Reg::X9, ovf_off);
             }
             self.a.str_u64(Reg::X0, REGS, reg_off(dst));
@@ -1238,12 +1394,16 @@ impl Arm64BaselineEmitter {
                     // Guard receiver kind / shape / expected proto.
                     match entry.receiver_kind {
                         HeapKind::Object => {
-                            self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
+                            self.a.lsr_imm(Reg::X9, Reg::X0, 32);
+                            self.a.mov_imm64(Reg::X10, OBJECT_HANDLE_PREFIX);
+                            self.a.cmp_rr(Reg::X9, Reg::X10);
+                            miss.push(self.a.b_cond_rel19(Cond::Ne));
 
-                            self.a.ldr_u32(Reg::X9, Reg::X2, OFF_FM_SHAPE);
-                            self.a
-                                .mov_imm64(Reg::X10, u64::from(!FAST_META_READONLY_BIT));
-                            self.a.and_w(Reg::X9, Reg::X9, Reg::X10);
+                            self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
+                            self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
+                            self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+
+                            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
                             if live_ic_addr.is_some() {
                                 self.a.ldr_u32(Reg::X10, Reg::X11, OFF_LP_RECV_SHAPE);
                             } else {
@@ -1253,15 +1413,24 @@ impl Arm64BaselineEmitter {
                             self.a.cmp_w(Reg::X9, Reg::X10);
                             miss.push(self.a.b_cond_rel19(Cond::Ne));
 
-                            self.a.ldr_u32(Reg::X9, Reg::X2, OFF_FM_PROTO_INDEX);
-                            self.a.mov_imm64(Reg::X10, u64::from(FAST_META_NO_PROTO));
-                            self.a.and_w(Reg::X9, Reg::X9, Reg::X10);
+                            // Reject dictionary-mode receivers.
+                            self.a.ldrb_u8(Reg::X9, Reg::X2, ARENA_HDR_FLAGS_OFF);
+                            self.a.mov_imm64(Reg::X10, ARENA_FLAG_DICT_MODE);
+                            self.a.tst_rr(Reg::X9, Reg::X10);
+                            miss.push(self.a.b_cond_rel19(Cond::Ne));
+
+                            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_PROTO_OFF);
                             if live_ic_addr.is_some() {
                                 self.a.ldr_u32(Reg::X10, Reg::X11, OFF_LP_EXPECTED_PROTO);
+                                // LiveProtoIc uses FAST_META_NO_PROTO for None; arena hdr+8 uses 0.
+                                self.a.mov_imm64(Reg::X12, u64::from(FAST_META_NO_PROTO));
+                                self.a.cmp_w(Reg::X10, Reg::X12);
+                                let not_no_proto = self.a.b_cond_rel19(Cond::Ne);
+                                self.a.mov_imm64(Reg::X10, 0);
+                                let not_no_proto_pos = self.a.pos();
+                                self.patch_b19(not_no_proto, not_no_proto_pos);
                             } else {
-                                let want_proto = entry
-                                    .expected_proto
-                                    .map_or(FAST_META_NO_PROTO, |h| h.index());
+                                let want_proto = entry.expected_proto.map_or(0, |h| h.index());
                                 self.a.mov_imm64(Reg::X10, u64::from(want_proto));
                             }
                             self.a.cmp_w(Reg::X9, Reg::X10);
@@ -1337,16 +1506,15 @@ impl Arm64BaselineEmitter {
                             self.a.mov_imm64(Reg::X9, u64::from(entry.holder_slot));
                         }
 
-                        self.a.ldr_u64(Reg::X10, CTX, OFF_FAST_META_LEN);
-                        self.a.cmp_rr(Reg::X8, Reg::X10);
-                        miss.push(self.a.b_cond_rel19(Cond::Cs));
+                        self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X10, &mut miss);
 
-                        self.a.lsl_imm(Reg::X2, Reg::X8, 1);
-                        self.a.add_rr(Reg::X2, Reg::X2, Reg::X8);
-                        self.a.lsl_imm(Reg::X2, Reg::X2, 3);
-                        self.a.add_rr(Reg::X2, Reg::X2, FAST_META);
+                        // Reject dictionary-mode holders.
+                        self.a.ldrb_u8(Reg::X10, Reg::X2, ARENA_HDR_FLAGS_OFF);
+                        self.a.mov_imm64(Reg::X11, ARENA_FLAG_DICT_MODE);
+                        self.a.tst_rr(Reg::X10, Reg::X11);
+                        miss.push(self.a.b_cond_rel19(Cond::Ne));
 
-                        self.a.ldr_u32(Reg::X10, Reg::X2, OFF_FM_LEN);
+                        self.a.ldr_u32(Reg::X10, Reg::X2, ARENA_OBJ_SLOT_LEN_OFF);
                         self.a.cmp_w(Reg::X10, Reg::X9);
                         miss.push(self.a.b_cond_rel19(Cond::Ls));
 
@@ -1354,16 +1522,18 @@ impl Arm64BaselineEmitter {
                         self.a.cmp_w(Reg::X9, Reg::X10);
                         let j_ovf = self.a.b_cond_rel19(Cond::Cs);
 
-                        self.a.lsl_imm(Reg::X10, Reg::X8, 5);
-                        self.a.add_rr(Reg::X10, Reg::X10, INLINE_SLOTS);
+                        self.a
+                            .add_imm12(Reg::X10, Reg::X2, ARENA_HDR_PAYLOAD_OFF as u16);
                         self.a.lsl_imm(Reg::X9, Reg::X9, 3);
                         self.a.ldr_u64_reg_off(Reg::X0, Reg::X10, Reg::X9);
                         let j_store = self.a.b_rel26();
 
                         let ovf_pos = self.a.pos();
                         self.patch_b19(j_ovf, ovf_pos);
-                        self.a.ldr_u64(Reg::X10, Reg::X2, OFF_FM_DATA_PTR);
-                        miss.push(self.a.cbz(Reg::X10));
+                        self.a.ldr_u32(Reg::X8, Reg::X2, ARENA_HDR_STORAGE_OFF);
+                        self.emit_arena_hdr(Reg::X8, Reg::X10, Reg::X11, &mut miss);
+                        self.a
+                            .add_imm12(Reg::X10, Reg::X10, ARENA_SLOTS_DATA_OFF as u16);
                         self.a.sub_imm12(Reg::X9, Reg::X9, INLINE_PROP_SLOTS as u16);
                         self.a.lsl_imm(Reg::X9, Reg::X9, 3);
                         self.a.ldr_u64_reg_off(Reg::X0, Reg::X10, Reg::X9);
@@ -1419,36 +1589,46 @@ impl Arm64BaselineEmitter {
             && entry.slot.checked_mul(8).is_some()
         {
             self.a.ldr_u64(Reg::X0, REGS, reg_off(obj));
-            self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
+            self.a.lsr_imm(Reg::X9, Reg::X0, 32);
+            self.a.mov_imm64(Reg::X10, OBJECT_HANDLE_PREFIX);
+            self.a.cmp_rr(Reg::X9, Reg::X10);
+            miss.push(self.a.b_cond_rel19(Cond::Ne));
 
-            // Do NOT mask `FAST_META_READONLY_BIT` on writes.
-            self.a.ldr_u32(Reg::X9, Reg::X2, OFF_FM_SHAPE);
+            self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
+            self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
+            self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+
+            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
             self.a.mov_imm64(Reg::X10, u64::from(entry.shape.0));
             self.a.cmp_w(Reg::X9, Reg::X10);
             miss.push(self.a.b_cond_rel19(Cond::Ne));
 
-            // Reject prototype objects (`FAST_META_IS_PROTOTYPE_BIT` sets bit 31).
-            self.a.ldr_u32(Reg::X9, Reg::X2, OFF_FM_PROTO_INDEX);
-            self.a.lsr_imm(Reg::X9, Reg::X9, 31);
-            miss.push(self.a.cbnz_w(Reg::X9));
+            // Reject frozen, prototype, and dictionary-mode objects.
+            self.a.ldrb_u8(Reg::X9, Reg::X2, ARENA_HDR_FLAGS_OFF);
+            self.a.mov_imm64(
+                Reg::X10,
+                ARENA_FLAG_FROZEN | ARENA_FLAG_IS_PROTOTYPE | ARENA_FLAG_DICT_MODE,
+            );
+            self.a.tst_rr(Reg::X9, Reg::X10);
+            miss.push(self.a.b_cond_rel19(Cond::Ne));
 
-            self.a.ldr_u32(Reg::X9, Reg::X2, OFF_FM_LEN);
+            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_OBJ_SLOT_LEN_OFF);
             self.a.mov_imm64(Reg::X10, u64::from(entry.slot));
             self.a.cmp_w(Reg::X9, Reg::X10);
             miss.push(self.a.b_cond_rel19(Cond::Ls));
 
             self.a.ldr_u64(Reg::X3, REGS, reg_off(val));
             if (entry.slot as usize) < INLINE_PROP_SLOTS {
-                self.a.lsl_imm(Reg::X9, Reg::X8, 5);
-                self.a.add_rr(Reg::X9, Reg::X9, INLINE_SLOTS);
-                self.a.str_u64(Reg::X3, Reg::X9, (entry.slot as usize) * 8);
+                let off = ARENA_HDR_PAYLOAD_OFF + (entry.slot as usize) * 8;
+                self.a.str_u64(Reg::X3, Reg::X2, off);
             } else {
-                self.a.ldr_u64(Reg::X9, Reg::X2, OFF_FM_DATA_PTR);
-                miss.push(self.a.cbz(Reg::X9));
-                let ovf_off = ((entry.slot as usize) - INLINE_PROP_SLOTS) * 8;
-                self.a.str_u64(Reg::X3, Reg::X9, ovf_off);
+                self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_STORAGE_OFF);
+                self.emit_arena_hdr(Reg::X9, Reg::X10, Reg::X11, &mut miss);
+                let ovf_off =
+                    ARENA_SLOTS_DATA_OFF + ((entry.slot as usize) - INLINE_PROP_SLOTS) * 8;
+                self.a.str_u64(Reg::X3, Reg::X10, ovf_off);
             }
-            self.emit_write_barrier(Reg::X8, Reg::X3);
+            self.emit_arena_write_barrier(Reg::X8, Reg::X2, Reg::X3);
             j_done = Some(self.a.b_rel26());
         }
 

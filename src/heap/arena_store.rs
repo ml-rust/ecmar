@@ -42,13 +42,15 @@
 //!     [`SideTables`].
 
 use super::{
-    DictProperties, INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsDataView,
-    JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet,
-    JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId, VALUE_BYTES,
-    WEAK_MAP_ENTRY_BYTES, WEAK_SET_ENTRY_BYTES,
+    DictProperties, FAST_META_SLOW, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I16,
+    FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32,
+    INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsDataView, JsFinalizationRegistry, JsGenerator,
+    JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray,
+    JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId, TypedArrayKind, VALUE_BYTES, WEAK_MAP_ENTRY_BYTES,
+    WEAK_SET_ENTRY_BYTES,
 };
 use crate::fxhash::FxHashMap;
-use crate::gc::header::HEADER_WORDS;
+use crate::gc::header::{HEADER_WORDS, encode_word1};
 use crate::gc::{Arena, CellFlags, CellInit, Gc, GcError, GcHost, Tracer};
 use crate::property::{AccessorPair, HostData};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -93,6 +95,97 @@ pub const PAYLOAD_INDEX_OFFSET: u32 = HEADER_WORDS;
 
 /// Total word size of a cell whose payload lives in a [`SlotTable`].
 pub const PAYLOAD_CELL_WORDS: u32 = HEADER_WORDS + 1;
+
+/// Header flag on `HeapKind::Function` cells marking eligibility for direct JIT calls
+/// (no bound `this`, no bound `new.target`, no captured `with` stack).
+/// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on function cells.
+pub const FN_FLAG_DIRECT: CellFlags = CellFlags::HAS_ELEMENTS;
+
+/// Total word size of a `Function` arena cell (`header + payload_idx + spare`).
+pub const FN_CELL_WORDS: u32 = HEADER_WORDS + 2;
+
+/// Body word offset of the cached raw element data pointer (`u64`) on a `TypedArray` cell.
+pub const TA_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
+
+/// Total word size of a `TypedArray` arena cell (`header + payload_idx + data_ptr`).
+pub const TA_CELL_WORDS: u32 = HEADER_WORDS + 2;
+
+/// Body word offset of the cached element slice pointer (`u64`) on an `Array` cell.
+pub const ARRAY_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
+
+/// Total word size of an `Array` arena cell (`header + payload_idx + data_ptr`).
+pub const ARRAY_CELL_WORDS: u32 = HEADER_WORDS + 2;
+
+/// Header flag on `HeapKind::String` cells indicating all bytes are ASCII (`< 0x80`).
+/// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on string cells.
+pub const STR_FLAG_ASCII: CellFlags = CellFlags::HAS_ELEMENTS;
+
+/// Body word offset of the cached flat ASCII byte pointer (`u64`) on a `String` cell.
+/// Holds `0` for `Inline`, `Cons`, and non-ASCII strings.
+pub const STR_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
+
+/// Total word size of a `String` arena cell (`header + payload_idx + flat_ascii_ptr`).
+pub const STR_CELL_WORDS: u32 = HEADER_WORDS + 2;
+
+/// Computes the stable flat ASCII data pointer for a [`JsString`], or `0` if inline/cons/non-ASCII.
+///
+/// `JsString::Inline` bytes live inside `SlotTable<JsString>`'s backing `Vec`, which can
+/// reallocate on future allocations, so inline strings always store `0`.
+#[inline]
+pub fn str_flat_ascii_ptr(s: &JsString) -> u64 {
+    match s {
+        JsString::Flat {
+            text,
+            is_ascii: true,
+            ..
+        } => text.as_ptr() as usize as u64,
+        JsString::Shared {
+            text,
+            is_ascii: true,
+            ..
+        } => text.as_ptr() as usize as u64,
+        JsString::Sliced {
+            parent,
+            byte_start,
+            byte_len,
+            is_ascii: true,
+            ..
+        } => {
+            let start = *byte_start as usize;
+            let end = start + *byte_len as usize;
+            parent
+                .get(start..end)
+                .map_or(0, |sub| sub.as_ptr() as usize as u64)
+        }
+        _ => 0,
+    }
+}
+
+/// Maps a [`TypedArrayKind`] to its inline header `shape` tag (`FAST_META_TA_*`),
+/// or [`FAST_META_SLOW`] for kinds without a JIT fast path.
+#[inline]
+pub const fn ta_fast_tag(kind: TypedArrayKind) -> u32 {
+    match kind {
+        TypedArrayKind::Float32 => FAST_META_TA_F32,
+        TypedArrayKind::Float64 => FAST_META_TA_F64,
+        TypedArrayKind::Int32 => FAST_META_TA_I32,
+        TypedArrayKind::Uint32 => FAST_META_TA_U32,
+        TypedArrayKind::Uint8 => FAST_META_TA_U8,
+        TypedArrayKind::Uint8Clamped => FAST_META_TA_U8C,
+        TypedArrayKind::Int16 => FAST_META_TA_I16,
+        TypedArrayKind::Uint16 => FAST_META_TA_U16,
+        TypedArrayKind::Int8
+        | TypedArrayKind::Float16
+        | TypedArrayKind::BigInt64
+        | TypedArrayKind::BigUint64 => FAST_META_SLOW,
+    }
+}
+
+/// Returns `true` if closure `f` is eligible for direct JIT calls.
+#[inline]
+pub const fn fn_is_direct(f: &JsClosure) -> bool {
+    f.bound_this.is_none() && f.bound_new_target.is_none() && f.captured_with_stack.is_none()
+}
 
 /// Maximum number of recycled array element vectors kept in [`SideTables::free_array_vecs`].
 const MAX_FREE_ARRAY_VECS: usize = 64;
@@ -712,4 +805,104 @@ pub fn write_obj_slot(
         gc.write_raw(cell, OBJ_SLOT_LEN_OFFSET, (slot + 1) as u64);
     }
     Ok(())
+}
+
+/// Synchronizes an `Array` arena cell's cached length (`word1.storage`) and element
+/// pointer (`ARRAY_DATA_PTR_OFFSET`) from its side-table slice.
+#[inline]
+pub fn sync_array_cell(gc: &mut Gc, cell: u32, elems: &[JsValue]) {
+    let len = elems.len().min(u32::MAX as usize) as u32;
+    gc.write_raw(cell, 1, encode_word1(0, len));
+    gc.write_raw(cell, ARRAY_DATA_PTR_OFFSET, elems.as_ptr() as usize as u64);
+}
+
+/// Synchronizes a `Function` arena cell's [`FN_FLAG_DIRECT`] flag and `word1`
+/// (`proto`, `context`) from its closure payload.
+#[inline]
+pub fn sync_fn_cell(gc: &mut Gc, cell: u32, f: &JsClosure) {
+    set_cell_flag(gc, cell, FN_FLAG_DIRECT, fn_is_direct(f));
+    gc.write_raw(
+        cell,
+        1,
+        encode_word1(
+            f.proto.map_or(0, Handle::index),
+            f.context.map_or(0, Handle::index),
+        ),
+    );
+}
+
+/// Computes `(writable_flag, elem_len, data_ptr)` for a typed array view over `bytes`.
+#[inline]
+fn ta_view_fields(ta: &JsTypedArray, bytes: &[u8], writable_ok: bool) -> (u32, u32, u64) {
+    let elem_size = ta.kind.byte_width();
+    if ta.byte_offset > bytes.len() {
+        return (0, 0, 0);
+    }
+    let avail = bytes.len() - ta.byte_offset;
+    let elem_len = if ta.auto_length {
+        Some(avail / elem_size)
+    } else {
+        ta.length
+            .checked_mul(elem_size)
+            .filter(|&need| need <= avail)
+            .map(|_| ta.length)
+    };
+    match elem_len {
+        Some(n) => {
+            let len = n.min(u32::MAX as usize) as u32;
+            let ptr = bytes.as_ptr().wrapping_add(ta.byte_offset) as usize as u64;
+            (u32::from(writable_ok), len, ptr)
+        }
+        None => (0, 0, 0),
+    }
+}
+
+/// Synchronizes a `TypedArray` arena cell's inline header (`shape`, `writable`, `len`)
+/// and raw element pointer (`TA_DATA_PTR_OFFSET`) from its backing buffer.
+pub fn sync_typed_array_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
+    let payload_idx = gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+    let Some(ta) = tables.typed_arrays.get(payload_idx) else {
+        return;
+    };
+    let tag = ta_fast_tag(ta.kind);
+    let buf_cell = ta.buffer.index();
+    let (writable, len, data_ptr) = if !gc.is_allocated(buf_cell) {
+        (0, 0, 0)
+    } else {
+        let buf_idx = gc.read(buf_cell, PAYLOAD_INDEX_OFFSET) as u32;
+        match heap_kind_from_u8(gc.kind(buf_cell)) {
+            Some(HeapKind::ArrayBuffer) => match tables.array_buffers.get(buf_idx) {
+                Some(buf)
+                    if !buf.detached
+                        && buf.max_byte_length.is_none()
+                        && buf.on_before_read.is_none() =>
+                {
+                    ta_view_fields(ta, &buf.data, !buf.immutable)
+                }
+                _ => (0, 0, 0),
+            },
+            Some(HeapKind::SharedArrayBuffer) => match tables.shared_array_buffers.get(buf_idx) {
+                Some(buf) => ta_view_fields(ta, buf.as_slice(), true),
+                None => (0, 0, 0),
+            },
+            _ => (0, 0, 0),
+        }
+    };
+    gc.set_shape(cell, tag);
+    gc.write_raw(cell, 1, encode_word1(writable, len));
+    gc.write_raw(cell, TA_DATA_PTR_OFFSET, data_ptr);
+}
+
+/// Synchronizes a `String` arena cell's inline header ([`STR_FLAG_ASCII`], `utf16_len`)
+/// and cached flat ASCII pointer ([`STR_DATA_PTR_OFFSET`]).
+#[inline]
+pub fn sync_string_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
+    let payload_idx = gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+    let Some(s) = tables.strings.get(payload_idx) else {
+        return;
+    };
+    set_cell_flag(gc, cell, STR_FLAG_ASCII, s.is_ascii());
+    let len = s.utf16_len().min(u32::MAX as usize) as u32;
+    gc.write_raw(cell, 1, encode_word1(0, len));
+    gc.write_raw(cell, STR_DATA_PTR_OFFSET, str_flat_ascii_ptr(s));
 }

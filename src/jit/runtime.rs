@@ -124,6 +124,10 @@ pub struct JitContext {
     pub pending_error: Option<EcmaError>,
     /// Synthetic iteration budget for Baseline OSR tier-up (`u64::MAX` = unlimited).
     pub baseline_osr_budget: u64,
+    /// Mutable base pointer to the GC arena word buffer (invariant for the VM's lifetime).
+    pub arena_base: *mut u64,
+    /// GC arena index mask (`len_words - 1`) for masked addressing.
+    pub arena_mask: u32,
 }
 
 /// Snapshot of per-entry dynamic `JitContext` fields saved/restored across re-entrant calls.
@@ -177,6 +181,8 @@ impl JitContext {
         array_props_len_ptr: *const u64,
         reg_top_ptr: *mut usize,
         global_this_bits: u64,
+        arena_base: *mut u64,
+        arena_mask: u32,
     ) -> Self {
         Self {
             vm,
@@ -216,6 +222,8 @@ impl JitContext {
             deopt_site_id: u32::MAX,
             pending_error: None,
             baseline_osr_budget: u64::MAX,
+            arena_base,
+            arena_mask,
         }
     }
 
@@ -351,6 +359,8 @@ pub struct JitHelpers {
     pub string_replace: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
     /// Records an old-generation slot in `Heap::remembered_set` without allocating or throwing.
     pub write_barrier: extern "C" fn(*mut JitContext, u32),
+    /// Records an old-generation arena `cell` in `Heap::remembered_set` without allocating or throwing.
+    pub barrier_cell: extern "C" fn(*mut JitContext, u32),
     /// Performs a zero-allocation inline shape transition on a plain object (`1` hit, `0` miss).
     pub set_prop_transition: extern "C" fn(*mut JitContext, u64, u64, u32, u32, u32) -> u8,
     /// Reads a private member (`#name`) with zero-allocation fast path.
@@ -404,6 +414,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     regexp_exec: jit_regexp_exec,
     string_replace: jit_string_replace,
     write_barrier: jit_write_barrier,
+    barrier_cell: jit_barrier_cell,
     set_prop_transition: jit_set_prop_transition,
     get_private: jit_get_private,
     set_private: jit_set_private,
@@ -423,6 +434,23 @@ pub extern "C" fn jit_write_barrier(ctx: *mut JitContext, obj_idx: u32) {
         let vm_ptr = (*ctx).vm;
         if !vm_ptr.is_null() {
             (*vm_ptr).heap.write_barrier(obj_idx as usize);
+        }
+    }
+}
+
+/// Records `cell` in `Heap::remembered_set` when it belongs to the old generation.
+///
+/// Never allocates, triggers GC, or throws; safe to call without flushing JIT registers.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_barrier_cell(ctx: *mut JitContext, cell: u32) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if !vm_ptr.is_null() {
+            (*vm_ptr).heap.write_barrier(cell as usize);
         }
     }
 }
@@ -3144,9 +3172,15 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
             exec_res?;
             return Ok(SINGLE_OP_OK);
         }
-        // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel back.
+        let updated_ctx_bits = vm
+            .frames
+            .get(frame_idx)
+            .and_then(|f| f.context())
+            .map_or(0, |h| JsValue::from_handle(h).to_bits());
+        // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel and context back.
         unsafe {
             (*ctx).fuel = vm.fuel;
+            (*ctx).context_bits = updated_ctx_bits;
         }
         match exec_res {
             Ok(None) => {

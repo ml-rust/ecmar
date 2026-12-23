@@ -2373,12 +2373,18 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, value, desc, &mut vm.shapes)?;
-        if let Some((arr_h, idx)) = array_elem
-            && let Some(mut a) = vm.heap.array_mut(arr_h)
-            && let Some(slot) = a.get_mut(idx as usize)
-        {
-            *slot = value;
-            vm.heap.write_barrier(arr_h.index() as usize);
+        if let Some((arr_h, idx)) = array_elem {
+            let wrote = if let Some(mut a) = vm.heap.array_mut(arr_h)
+                && let Some(slot) = a.get_mut(idx as usize)
+            {
+                *slot = value;
+                true
+            } else {
+                false
+            };
+            if wrote {
+                vm.heap.write_barrier(arr_h.index() as usize);
+            }
         }
     }
     if key == "name" {

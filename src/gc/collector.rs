@@ -142,6 +142,12 @@ impl Gc {
         self.arena.base_ptr()
     }
 
+    /// Returns a mutable arena base address for JIT code.
+    #[inline]
+    pub fn base_ptr_mut(&mut self) -> *mut u64 {
+        self.arena.base_ptr_mut()
+    }
+
     /// Returns the arena index mask for JIT code.
     #[inline]
     pub fn mask(&self) -> u32 {

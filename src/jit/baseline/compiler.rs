@@ -140,8 +140,8 @@ mod x86_64_impl {
 
     use crate::bytecode::{Constant, FunctionProto, OpCode};
     use crate::heap::{
-        FAST_META_ARRAY, FAST_META_DIRECT_FN_TAG, FAST_META_NO_PROTO, FAST_META_READONLY_BIT,
-        FAST_META_TA_F32, FAST_META_TA_I32, FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
+        FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_TA_F32, FAST_META_TA_I32, FN_FLAG_DIRECT,
+        GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
     };
     use crate::ic::{BuiltinId, CallTarget, IcState, LiveProtoIc};
     use crate::jit::CodeArena;
@@ -185,7 +185,6 @@ mod x86_64_impl {
     const OFF_HAS_ERROR: i32 = offset_of!(JitContext, has_error) as i32;
     const OFF_REGS_PTR: i32 = offset_of!(JitContext, regs_ptr) as i32;
     const OFF_FAST_META_PTR: i32 = offset_of!(JitContext, fast_meta_ptr) as i32;
-    const OFF_FAST_META_LEN: i32 = offset_of!(JitContext, fast_meta_len) as i32;
     const OFF_INLINE_SLOTS_PTR: i32 = offset_of!(JitContext, inline_slots_ptr) as i32;
     const OFF_SLOT_GEN_PTR: i32 = offset_of!(JitContext, slot_gen_ptr) as i32;
     const OFF_GLOBAL_EPOCH_PTR: i32 = offset_of!(JitContext, global_epoch_ptr) as i32;
@@ -216,6 +215,24 @@ mod x86_64_impl {
     const OFF_FS_LEN: i32 = offset_of!(crate::vm::FrameStackRaw, len) as i32;
     const OFF_FS_CAP: i32 = offset_of!(crate::vm::FrameStackRaw, cap) as i32;
     const OFF_GLOBAL_THIS_BITS: i32 = offset_of!(JitContext, global_this_bits) as i32;
+    const OFF_ARENA_BASE: i32 = offset_of!(JitContext, arena_base) as i32;
+    const OFF_ARENA_MASK: i32 = offset_of!(JitContext, arena_mask) as i32;
+
+    const ARENA_HDR_SHAPE: i32 = 0;
+    const ARENA_HDR_STATE: i32 = 5;
+    const ARENA_HDR_FLAGS: i32 = 7;
+    const ARENA_HDR_PROTO: i32 = 8;
+    const ARENA_HDR_STORAGE: i32 = 12;
+    const ARENA_OBJ_INLINE_SLOTS: i32 = 16;
+    const ARENA_OBJ_SLOT_LEN: i32 = 16 + (INLINE_PROP_SLOTS as i32) * 8;
+    const ARENA_OVF_LEN: i32 = 16;
+    const ARENA_OVF_DATA: i32 = 24;
+    const ARENA_HDR_DATA_PTR: i32 = 24;
+    const ARENA_CTX_SLOTS: i32 = 16;
+    const ARENA_CELL_STATE_OLD: i32 = 2;
+    const ARENA_FLAG_FROZEN: u32 = 1 << 1;
+    const ARENA_FLAG_IS_PROTOTYPE: u32 = 1 << 2;
+    const ARENA_FLAG_DICT_MODE: u32 = 1 << 3;
 
     const OFF_DT_FN_PTR: i32 = offset_of!(DirectCallTarget, fn_ptr) as i32;
     const OFF_DT_REG_COUNT: i32 = offset_of!(DirectCallTarget, reg_count) as i32;
@@ -261,6 +278,7 @@ mod x86_64_impl {
     const OFF_NEW_ARRAY: i32 = offset_of!(JitHelpers, new_array) as i32;
     const OFF_STR_EQ: i32 = offset_of!(JitHelpers, str_eq) as i32;
     const OFF_WRITE_BARRIER: i32 = offset_of!(JitHelpers, write_barrier) as i32;
+    const OFF_BARRIER_CELL: i32 = offset_of!(JitHelpers, barrier_cell) as i32;
 
     const OFF_LP_EPOCH: i32 = offset_of!(LiveProtoIc, proto_epoch) as i32;
     const OFF_LP_EXPECTED_PROTO: i32 = offset_of!(LiveProtoIc, expected_proto_idx) as i32;
@@ -269,11 +287,6 @@ mod x86_64_impl {
     const OFF_LP_GETTER_PROTO_ID: i32 = offset_of!(LiveProtoIc, getter_proto_id) as i32;
     const OFF_LP_FAST_GETTER_ID: i32 = offset_of!(LiveProtoIc, fast_getter_id) as i32;
     const OFF_LP_RECV_SHAPE: i32 = offset_of!(LiveProtoIc, receiver_shape) as i32;
-
-    const OFF_FM_SHAPE: i32 = offset_of!(FastSlotMeta, shape_or_tag) as i32;
-    const OFF_FM_LEN: i32 = offset_of!(FastSlotMeta, len) as i32;
-    const OFF_FM_PROTO_INDEX: i32 = offset_of!(FastSlotMeta, proto_index) as i32;
-    const OFF_FM_DATA_PTR: i32 = offset_of!(FastSlotMeta, data_ptr) as i32;
 
     const OFF_GIC_EPOCH: i32 = offset_of!(GlobalIcEntry, epoch) as i32;
     const OFF_GIC_VALUE: i32 = offset_of!(GlobalIcEntry, value) as i32;
@@ -421,6 +434,50 @@ mod x86_64_impl {
         }
 
         fn emit_load_ctx(&mut self, dst: u16, depth: u16, slot: u16) {
+            let mut j_done = None;
+            let mut miss = Vec::new();
+            if depth <= 8 {
+                // Load ctx_bits; fast path requires non-zero and arena_base != 0.
+                self.a.mov_rm(Reg::Rax, CTX, OFF_CONTEXT_BITS);
+                self.a.test_rr(Reg::Rax, Reg::Rax);
+                miss.push(self.a.jcc_rel32(Cond::E));
+                self.emit_arena_hdr(&mut miss);
+
+                // Walk `depth` parent links (`dword[ctx_hdr + 8]`).
+                for _ in 0..depth {
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_PROTO);
+                    self.a.test_rr32(Reg::Rcx, Reg::Rcx);
+                    miss.push(self.a.jcc_rel32(Cond::E));
+                    self.a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
+                    self.a.and_rr32(Reg::R9, Reg::Rcx);
+                    self.a.shl_ri8(Reg::R9, 3);
+                    self.a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
+                    self.a.add_rr(Reg::Rdx, Reg::R9);
+                }
+
+                // Guard slot < len (dword[ctx_hdr + 12]).
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_STORAGE);
+                self.a.cmp_ri32(Reg::R9, i32::from(slot));
+                miss.push(self.a.jcc_rel32(Cond::Be));
+
+                // Load slot value; replace TAG_EMPTY with TAG_UNDEFINED.
+                let slot_off = ARENA_CTX_SLOTS + i32::from(slot) * 8;
+                self.a.mov_rm(Reg::Rax, Reg::Rdx, slot_off);
+                self.a.mov_ri64(Reg::R10, TAG_EMPTY);
+                self.a.cmp_rr(Reg::Rax, Reg::R10);
+                let j_not_empty = self.a.jcc_rel32(Cond::Ne);
+                self.a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
+                let not_empty_pos = self.a.pos();
+                self.a.patch_rel32(j_not_empty, not_empty_pos);
+
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                j_done = Some(self.a.jmp_rel32());
+            }
+
+            let slow_pos = self.a.pos();
+            for p in miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rr(Reg::Rdi, CTX);
             self.a.mov_ri32(Reg::Rsi, u32::from(depth));
@@ -430,9 +487,52 @@ mod x86_64_impl {
             self.a.call_r(Reg::Rax);
             reload_cached_ptrs(&mut self.a);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+
+            if let Some(j) = j_done {
+                let done_pos = self.a.pos();
+                self.a.patch_rel32(j, done_pos);
+            }
         }
 
         fn emit_store_ctx(&mut self, pc: u32, depth: u16, slot: u16, src: u16) {
+            let mut j_done = None;
+            let mut miss = Vec::new();
+            if depth <= 8 {
+                // Load ctx_bits; fast path requires non-zero and arena_base != 0.
+                self.a.mov_rm(Reg::Rax, CTX, OFF_CONTEXT_BITS);
+                self.a.test_rr(Reg::Rax, Reg::Rax);
+                miss.push(self.a.jcc_rel32(Cond::E));
+                self.emit_arena_hdr(&mut miss);
+
+                // Walk `depth` parent links (`dword[ctx_hdr + 8]`).
+                for _ in 0..depth {
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_PROTO);
+                    self.a.test_rr32(Reg::Rcx, Reg::Rcx);
+                    miss.push(self.a.jcc_rel32(Cond::E));
+                    self.a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
+                    self.a.and_rr32(Reg::R9, Reg::Rcx);
+                    self.a.shl_ri8(Reg::R9, 3);
+                    self.a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
+                    self.a.add_rr(Reg::Rdx, Reg::R9);
+                }
+
+                // Guard slot < len (dword[ctx_hdr + 12]).
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_STORAGE);
+                self.a.cmp_ri32(Reg::R9, i32::from(slot));
+                miss.push(self.a.jcc_rel32(Cond::Be));
+
+                // Store value into `qword[ctx_hdr + 16 + slot * 8]`, then sticky write barrier.
+                self.a.mov_rm(Reg::R8, REGS, reg_off(src));
+                let slot_off = ARENA_CTX_SLOTS + i32::from(slot) * 8;
+                self.a.mov_mr(Reg::Rdx, slot_off, Reg::R8);
+                self.emit_arena_write_barrier(Reg::Rcx, Reg::Rdx, Reg::R8);
+                j_done = Some(self.a.jmp_rel32());
+            }
+
+            let slow_pos = self.a.pos();
+            for p in miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(src));
             self.a.mov_rr(Reg::Rdi, CTX);
@@ -443,6 +543,11 @@ mod x86_64_impl {
             self.a.call_r(Reg::Rax);
             reload_cached_ptrs(&mut self.a);
             self.emit_check_i32_error(pc);
+
+            if let Some(j) = j_done {
+                let done_pos = self.a.pos();
+                self.a.patch_rel32(j, done_pos);
+            }
         }
 
         /// Checks `ctx.has_error != 0` without clobbering `rax`; sets `resume_pc = pc` on error.
@@ -470,68 +575,61 @@ mod x86_64_impl {
             self.a.patch_rel32(ok, ok_pos);
         }
 
-        /// Emits an inline generational write barrier after storing `val` (`Rcx`) into `obj_idx` (`R8`).
-        /// Preserves `CTX`, `REGS`, `FAST_META`, `INLINE_SLOTS`, and `FUEL`.
-        fn emit_write_barrier(&mut self, obj_idx: Reg, val: Reg) {
-            // Skip unless `(val & 0xffff_0000_0000_0000) == TAG_HANDLE`.
-            self.a.mov_rr(Reg::Rax, val);
-            self.a.shr_ri8(Reg::Rax, 48);
-            self.a.cmp_ri32(Reg::Rax, 0xfffd);
-            let skip1 = self.a.jcc_rel32(Cond::Ne);
-
-            // Load slot generation table; skip unless `sg[obj_idx] == GEN_OLD`.
-            self.a.mov_rm(Reg::Rdx, CTX, OFF_SLOT_GEN_PTR);
-            self.a.mov_rr(Reg::R9, Reg::Rdx);
-            self.a.add_rr(Reg::R9, obj_idx);
-            self.a.movzx_rm8(Reg::Rax, Reg::R9, 0);
-            self.a.cmp_ri32(Reg::Rax, i32::from(GEN_OLD));
-            let skip2 = self.a.jcc_rel32(Cond::Ne);
-
-            // Skip unless `sg[val as u32] == GEN_YOUNG`.
-            self.a.mov_rr(Reg::R9, val);
-            self.a.mov_ri32(Reg::R10, u32::MAX);
-            self.a.and_rr(Reg::R9, Reg::R10);
-            self.a.add_rr(Reg::R9, Reg::Rdx);
-            self.a.movzx_rm8(Reg::Rax, Reg::R9, 0);
-            self.a.cmp_ri32(Reg::Rax, i32::from(GEN_YOUNG));
-            let skip3 = self.a.jcc_rel32(Cond::Ne);
-
-            // `write_barrier` cannot throw or trigger GC: no fuel flush / pointer reload needed.
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_rr(Reg::Rsi, obj_idx);
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_WRITE_BARRIER);
-            self.a.call_r(Reg::Rax);
-
-            let done = self.a.pos();
-            self.a.patch_rel32(skip1, done);
-            self.a.patch_rel32(skip2, done);
-            self.a.patch_rel32(skip3, done);
-        }
-
-        /// Checks `obj_v` (`Rax`) matches `prefix` and `obj_idx < fast_meta_len`.
-        /// On hit, leaves zero-extended `obj_idx` in `R8` and `&fast_meta[obj_idx]` in `Rdx`.
-        fn emit_load_fast_meta_addr(&mut self, prefix: u64, miss: &mut Vec<usize>) {
+        /// Guards `(Rax >> 32) == prefix`. Clobbers `R9`, `R10`.
+        fn emit_guard_handle_prefix(&mut self, prefix: u64, miss: &mut Vec<usize>) {
             self.a.mov_rr(Reg::R9, Reg::Rax);
             self.a.shr_ri8(Reg::R9, 32);
             self.a.mov_ri32(Reg::R10, prefix as u32);
             self.a.cmp_rr(Reg::R9, Reg::R10);
             miss.push(self.a.jcc_rel32(Cond::Ne));
+        }
 
-            self.a.mov_rr(Reg::R8, Reg::Rax);
+        /// Given `Rax = handle_bits` (already checked for the expected handle prefix),
+        /// checks `arena_base != 0` and `(u32)Rax != 0`, then leaves zero-extended
+        /// `cell_off` in `Rcx` and `hdr_ptr = arena_base + ((cell_off & arena_mask) << 3)` in `Rdx`.
+        /// Clobbers `R9`, `R10`.
+        fn emit_arena_hdr(&mut self, miss: &mut Vec<usize>) {
+            self.a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
+            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+            miss.push(self.a.jcc_rel32(Cond::E));
+
+            self.a.mov_rr(Reg::Rcx, Reg::Rax);
             self.a.mov_ri32(Reg::R10, u32::MAX);
-            self.a.and_rr(Reg::R8, Reg::R10);
+            self.a.and_rr(Reg::Rcx, Reg::R10);
+            self.a.test_rr32(Reg::Rcx, Reg::Rcx);
+            miss.push(self.a.jcc_rel32(Cond::E));
 
-            self.a.mov_rm(Reg::R9, CTX, OFF_FAST_META_LEN);
-            self.a.cmp_rr(Reg::R8, Reg::R9);
-            miss.push(self.a.jcc_rel32(Cond::Ae));
+            self.a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
+            self.a.and_rr32(Reg::R9, Reg::Rcx);
+            self.a.shl_ri8(Reg::R9, 3);
+            self.a.add_rr(Reg::Rdx, Reg::R9);
+        }
 
-            // FastSlotMeta is 24 bytes on x86-64: obj_idx * 24 = (obj_idx * 3) << 3.
-            self.a.mov_rr(Reg::Rdx, Reg::R8);
-            self.a.shl_ri8(Reg::Rdx, 1);
-            self.a.add_rr(Reg::Rdx, Reg::R8);
-            self.a.shl_ri8(Reg::Rdx, 3);
-            self.a.add_rr(Reg::Rdx, FAST_META);
+        /// Emits a sticky-mark arena write barrier after storing `val_reg` into cell
+        /// `(cell_off_reg, hdr_reg)`. Calls `JitHelpers::barrier_cell(CTX, cell_off)` if
+        /// `(val_reg >> 48) == 0xfffd` and `byte[hdr_reg + 5] == CellState::Old (2)`.
+        /// Preserves `CTX`, `REGS`, `FAST_META`, `INLINE_SLOTS`, and `FUEL`.
+        fn emit_arena_write_barrier(&mut self, cell_off_reg: Reg, hdr_reg: Reg, val_reg: Reg) {
+            self.a.mov_rr(Reg::Rax, val_reg);
+            self.a.shr_ri8(Reg::Rax, 48);
+            self.a.cmp_ri32(Reg::Rax, 0xfffd);
+            let skip1 = self.a.jcc_rel32(Cond::Ne);
+
+            self.a.movzx_rm8(Reg::Rax, hdr_reg, ARENA_HDR_STATE);
+            self.a.cmp_ri32(Reg::Rax, ARENA_CELL_STATE_OLD);
+            let skip2 = self.a.jcc_rel32(Cond::Ne);
+
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rr(Reg::Rsi, cell_off_reg);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_BARRIER_CELL);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+
+            let done = self.a.pos();
+            self.a.patch_rel32(skip1, done);
+            self.a.patch_rel32(skip2, done);
         }
 
         fn emit_load_const_str(&mut self, pc: u32, dst: u16, idx: u16) {
@@ -617,37 +715,50 @@ mod x86_64_impl {
                     entries.iter().all(|e| {
                         e.slot
                             .checked_mul(8)
+                            .and_then(|v| v.checked_add(ARENA_OVF_DATA as u32))
                             .and_then(|v| i32::try_from(v).ok())
                             .is_some()
                     })
                 })
             {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
+                self.emit_guard_handle_prefix(OBJECT_HANDLE_PREFIX, &mut miss);
+                self.emit_arena_hdr(&mut miss);
 
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
-                self.a.mov_ri32(Reg::R10, !FAST_META_READONLY_BIT);
-                self.a.and_rr32(Reg::Rcx, Reg::R10);
+                // Guard !DICT_MODE (`byte[hdr + 7] & 8 == 0`).
+                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+                self.a.and_rr32(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
 
                 for (i, entry) in entries.iter().enumerate() {
                     self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
                     let j_next = self.a.jcc_rel32(Cond::Ne);
 
-                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
-                    self.a.cmp_ri32(Reg::Rcx, entry.slot as i32);
+                    self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_OBJ_SLOT_LEN);
+                    self.a.cmp_ri32(Reg::R9, entry.slot as i32);
                     miss.push(self.a.jcc_rel32(Cond::Be));
 
                     if (entry.slot as usize) < INLINE_PROP_SLOTS {
-                        self.a.mov_rr(Reg::R9, Reg::R8);
-                        self.a.shl_ri8(Reg::R9, 5);
-                        self.a.add_rr(Reg::R9, INLINE_SLOTS);
-                        self.a.mov_rm(Reg::Rax, Reg::R9, (entry.slot * 8) as i32);
+                        let off = ARENA_OBJ_INLINE_SLOTS + (entry.slot as i32) * 8;
+                        self.a.mov_rm(Reg::Rax, Reg::Rdx, off);
                     } else {
-                        self.a.mov_rm(Reg::R9, Reg::Rdx, OFF_FM_DATA_PTR);
-                        self.a.test_rr(Reg::R9, Reg::R9);
+                        self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_STORAGE);
+                        self.a.test_rr32(Reg::R9, Reg::R9);
                         miss.push(self.a.jcc_rel32(Cond::E));
-                        let ovf_off = ((entry.slot - INLINE_PROP_SLOTS as u32) * 8) as i32;
-                        self.a.mov_rm(Reg::Rax, Reg::R9, ovf_off);
+                        self.a.mov_rm32(Reg::R10, CTX, OFF_ARENA_MASK);
+                        self.a.and_rr32(Reg::R9, Reg::R10);
+                        self.a.shl_ri8(Reg::R9, 3);
+                        self.a.mov_rm(Reg::R10, CTX, OFF_ARENA_BASE);
+                        self.a.add_rr(Reg::R10, Reg::R9);
+                        let ov_idx = (entry.slot - INLINE_PROP_SLOTS as u32) as i32;
+                        self.a.mov_rm32(Reg::R9, Reg::R10, ARENA_OVF_LEN);
+                        self.a.cmp_ri32(Reg::R9, ov_idx);
+                        miss.push(self.a.jcc_rel32(Cond::Be));
+                        self.a
+                            .mov_rm(Reg::Rax, Reg::R10, ARENA_OVF_DATA + ov_idx * 8);
                     }
                     self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                     self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
@@ -702,11 +813,16 @@ mod x86_64_impl {
                         // Guard receiver kind / shape / expected proto.
                         match entry.receiver_kind {
                             HeapKind::Object => {
-                                self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
+                                self.emit_guard_handle_prefix(OBJECT_HANDLE_PREFIX, &mut miss);
+                                self.emit_arena_hdr(&mut miss);
 
-                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
-                                self.a.mov_ri32(Reg::R10, !FAST_META_READONLY_BIT);
-                                self.a.and_rr32(Reg::Rcx, Reg::R10);
+                                // Guard !DICT_MODE (`byte[hdr + 7] & 8 == 0`).
+                                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                                self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+                                self.a.and_rr32(Reg::R9, Reg::R10);
+                                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
                                 if live_ic_addr.is_some() {
                                     self.a.mov_rm32(Reg::R10, Reg::R11, OFF_LP_RECV_SHAPE);
                                 } else {
@@ -715,15 +831,17 @@ mod x86_64_impl {
                                 self.a.cmp_rr32(Reg::Rcx, Reg::R10);
                                 miss.push(self.a.jcc_rel32(Cond::Ne));
 
-                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_PROTO_INDEX);
-                                self.a.mov_ri32(Reg::R10, FAST_META_NO_PROTO);
-                                self.a.and_rr32(Reg::Rcx, Reg::R10);
+                                // LiveProtoIc uses FAST_META_NO_PROTO for null; arena hdr uses 0.
+                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_PROTO);
                                 if live_ic_addr.is_some() {
                                     self.a.mov_rm32(Reg::R10, Reg::R11, OFF_LP_EXPECTED_PROTO);
+                                    self.a.cmp_ri32(Reg::R10, FAST_META_NO_PROTO as i32);
+                                    let j_proto_ok = self.a.jcc_rel32(Cond::Ne);
+                                    self.a.xor_rr32(Reg::R10, Reg::R10);
+                                    let proto_ok_pos = self.a.pos();
+                                    self.a.patch_rel32(j_proto_ok, proto_ok_pos);
                                 } else {
-                                    let want_proto = entry
-                                        .expected_proto
-                                        .map_or(FAST_META_NO_PROTO, |h| h.index());
+                                    let want_proto = entry.expected_proto.map_or(0, |h| h.index());
                                     self.a.mov_ri32(Reg::R10, want_proto);
                                 }
                                 self.a.cmp_rr32(Reg::Rcx, Reg::R10);
@@ -801,41 +919,55 @@ mod x86_64_impl {
                                 self.a.mov_ri32(Reg::R9, entry.holder_slot);
                             }
 
-                            self.a.mov_rm(Reg::R10, CTX, OFF_FAST_META_LEN);
-                            self.a.cmp_rr(Reg::R8, Reg::R10);
-                            miss.push(self.a.jcc_rel32(Cond::Ae));
+                            // Guard arena_base != 0 and holder_cell != 0.
+                            self.a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
+                            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                            miss.push(self.a.jcc_rel32(Cond::E));
+                            self.a.test_rr32(Reg::R8, Reg::R8);
+                            miss.push(self.a.jcc_rel32(Cond::E));
 
-                            self.a.mov_rr(Reg::Rdx, Reg::R8);
-                            self.a.shl_ri8(Reg::Rdx, 1);
+                            // Rdx = holder_hdr = arena_base + ((holder_cell & arena_mask) << 3).
+                            self.a.mov_rm32(Reg::R10, CTX, OFF_ARENA_MASK);
+                            self.a.and_rr32(Reg::R8, Reg::R10);
+                            self.a.shl_ri8(Reg::R8, 3);
                             self.a.add_rr(Reg::Rdx, Reg::R8);
-                            self.a.shl_ri8(Reg::Rdx, 3);
-                            self.a.add_rr(Reg::Rdx, FAST_META);
 
-                            self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
+                            // Guard !DICT_MODE on holder.
+                            self.a.movzx_rm8(Reg::R10, Reg::Rdx, ARENA_HDR_FLAGS);
+                            self.a.mov_ri32(Reg::Rcx, ARENA_FLAG_DICT_MODE);
+                            self.a.and_rr32(Reg::R10, Reg::Rcx);
+                            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                            // Guard holder_slot < slot_len.
+                            self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_OBJ_SLOT_LEN);
                             self.a.cmp_rr32(Reg::Rcx, Reg::R9);
                             miss.push(self.a.jcc_rel32(Cond::Be));
 
                             self.a.cmp_ri32(Reg::R9, INLINE_PROP_SLOTS as i32);
                             let j_ovf = self.a.jcc_rel32(Cond::Ae);
 
-                            self.a.mov_rr(Reg::R10, Reg::R8);
-                            self.a.shl_ri8(Reg::R10, 5);
-                            self.a.add_rr(Reg::R10, INLINE_SLOTS);
-                            self.a.mov_rr(Reg::Rcx, Reg::R9);
-                            self.a.shl_ri8(Reg::Rcx, 3);
-                            self.a.add_rr(Reg::R10, Reg::Rcx);
-                            self.a.mov_rm(Reg::Rax, Reg::R10, 0);
+                            self.a.shl_ri8(Reg::R9, 3);
+                            self.a.add_rr(Reg::Rdx, Reg::R9);
+                            self.a.mov_rm(Reg::Rax, Reg::Rdx, ARENA_OBJ_INLINE_SLOTS);
                             let j_store = self.a.jmp_rel32();
 
                             let ovf_pos = self.a.pos();
                             self.a.patch_rel32(j_ovf, ovf_pos);
-                            self.a.mov_rm(Reg::R10, Reg::Rdx, OFF_FM_DATA_PTR);
-                            self.a.test_rr(Reg::R10, Reg::R10);
+                            self.a.mov_rm32(Reg::R8, Reg::Rdx, ARENA_HDR_STORAGE);
+                            self.a.test_rr32(Reg::R8, Reg::R8);
                             miss.push(self.a.jcc_rel32(Cond::E));
+                            self.a.mov_rm32(Reg::R10, CTX, OFF_ARENA_MASK);
+                            self.a.and_rr32(Reg::R8, Reg::R10);
+                            self.a.shl_ri8(Reg::R8, 3);
+                            self.a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
+                            self.a.add_rr(Reg::Rdx, Reg::R8);
                             self.a.sub_ri32(Reg::R9, INLINE_PROP_SLOTS as i32);
+                            self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_OVF_LEN);
+                            self.a.cmp_rr32(Reg::Rcx, Reg::R9);
+                            miss.push(self.a.jcc_rel32(Cond::Be));
                             self.a.shl_ri8(Reg::R9, 3);
-                            self.a.add_rr(Reg::R10, Reg::R9);
-                            self.a.mov_rm(Reg::Rax, Reg::R10, 0);
+                            self.a.add_rr(Reg::Rdx, Reg::R9);
+                            self.a.mov_rm(Reg::Rax, Reg::Rdx, ARENA_OVF_DATA);
 
                             let store_pos = self.a.pos();
                             self.a.patch_rel32(j_store, store_pos);
@@ -892,44 +1024,58 @@ mod x86_64_impl {
                     entries.iter().all(|e| {
                         e.slot
                             .checked_mul(8)
+                            .and_then(|v| v.checked_add(ARENA_OVF_DATA as u32))
                             .and_then(|v| i32::try_from(v).ok())
                             .is_some()
                     })
                 })
             {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                self.emit_load_fast_meta_addr(OBJECT_HANDLE_PREFIX, &mut miss);
+                self.emit_guard_handle_prefix(OBJECT_HANDLE_PREFIX, &mut miss);
+                self.emit_arena_hdr(&mut miss);
 
-                // Reject prototype objects (`FAST_META_IS_PROTOTYPE_BIT` sets sign bit 31).
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_PROTO_INDEX);
-                self.a.test_rr32(Reg::Rcx, Reg::Rcx);
-                miss.push(self.a.jcc_rel32(Cond::L));
+                // Reject frozen, prototype, and dict-mode objects.
+                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                self.a.mov_ri32(
+                    Reg::R10,
+                    ARENA_FLAG_FROZEN | ARENA_FLAG_IS_PROTOTYPE | ARENA_FLAG_DICT_MODE,
+                );
+                self.a.and_rr32(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
 
-                // Do NOT mask `FAST_META_READONLY_BIT` on writes so readonly objects miss.
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
+                self.a.mov_rr(Reg::R8, Reg::Rcx);
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
 
                 for (i, entry) in entries.iter().enumerate() {
                     self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
                     let j_next = self.a.jcc_rel32(Cond::Ne);
 
-                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
-                    self.a.cmp_ri32(Reg::Rcx, entry.slot as i32);
+                    self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_OBJ_SLOT_LEN);
+                    self.a.cmp_ri32(Reg::R9, entry.slot as i32);
                     miss.push(self.a.jcc_rel32(Cond::Be));
 
                     self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
                     if (entry.slot as usize) < INLINE_PROP_SLOTS {
-                        self.a.mov_rr(Reg::R9, Reg::R8);
-                        self.a.shl_ri8(Reg::R9, 5);
-                        self.a.add_rr(Reg::R9, INLINE_SLOTS);
-                        self.a.mov_mr(Reg::R9, (entry.slot * 8) as i32, Reg::Rcx);
+                        let off = ARENA_OBJ_INLINE_SLOTS + (entry.slot as i32) * 8;
+                        self.a.mov_mr(Reg::Rdx, off, Reg::Rcx);
+                        self.emit_arena_write_barrier(Reg::R8, Reg::Rdx, Reg::Rcx);
                     } else {
-                        self.a.mov_rm(Reg::R9, Reg::Rdx, OFF_FM_DATA_PTR);
-                        self.a.test_rr(Reg::R9, Reg::R9);
+                        self.a.mov_rm32(Reg::R8, Reg::Rdx, ARENA_HDR_STORAGE);
+                        self.a.test_rr32(Reg::R8, Reg::R8);
                         miss.push(self.a.jcc_rel32(Cond::E));
-                        let ovf_off = ((entry.slot - INLINE_PROP_SLOTS as u32) * 8) as i32;
-                        self.a.mov_mr(Reg::R9, ovf_off, Reg::Rcx);
+                        self.a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
+                        self.a.and_rr32(Reg::R9, Reg::R8);
+                        self.a.shl_ri8(Reg::R9, 3);
+                        self.a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
+                        self.a.add_rr(Reg::Rdx, Reg::R9);
+                        let ov_idx = (entry.slot - INLINE_PROP_SLOTS as u32) as i32;
+                        self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_OVF_LEN);
+                        self.a.cmp_ri32(Reg::R9, ov_idx);
+                        miss.push(self.a.jcc_rel32(Cond::Be));
+                        self.a
+                            .mov_mr(Reg::Rdx, ARENA_OVF_DATA + ov_idx * 8, Reg::Rcx);
+                        self.emit_arena_write_barrier(Reg::R8, Reg::Rdx, Reg::Rcx);
                     }
-                    self.emit_write_barrier(Reg::R8, Reg::Rcx);
                     self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
                     self.a.add_ri64(Reg::R9, 1);
                     self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
@@ -989,27 +1135,31 @@ mod x86_64_impl {
             if emit_arr {
                 let mut not_array = Vec::new();
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                self.emit_load_fast_meta_addr(
+                self.emit_guard_handle_prefix(
                     ARRAY_HANDLE_PREFIX,
                     if emit_ta { &mut not_array } else { &mut miss },
                 );
+                self.emit_arena_hdr(&mut miss);
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
                 self.a.mov_ri64(Reg::R9, TAG_MASK);
                 miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
 
-                self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
                 self.a.cmp_ri32(Reg::R9, FAST_META_ARRAY as i32);
                 miss.push(self.a.jcc_rel32(Cond::Ne));
 
+                self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
+                self.a.cmp_ri32(Reg::R10, u32::MAX as i32);
+                miss.push(self.a.jcc_rel32(Cond::E));
+
                 self.a.mov_rr(Reg::R9, Reg::Rcx);
-                self.a.mov_ri32(Reg::R10, u32::MAX);
-                self.a.and_rr(Reg::R9, Reg::R10);
-                self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+                self.a.mov_ri32(Reg::R11, u32::MAX);
+                self.a.and_rr(Reg::R9, Reg::R11);
                 self.a.cmp_rr32(Reg::R9, Reg::R10);
                 miss.push(self.a.jcc_rel32(Cond::Ae));
 
-                self.a.mov_rm(Reg::Rdx, Reg::Rdx, OFF_FM_DATA_PTR);
+                self.a.mov_rm(Reg::Rdx, Reg::Rdx, ARENA_HDR_DATA_PTR);
                 self.a.test_rr(Reg::Rdx, Reg::Rdx);
                 miss.push(self.a.jcc_rel32(Cond::E));
 
@@ -1033,13 +1183,14 @@ mod x86_64_impl {
 
             if emit_ta {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                self.emit_load_fast_meta_addr(TYPED_ARRAY_HANDLE_PREFIX, &mut miss);
+                self.emit_guard_handle_prefix(TYPED_ARRAY_HANDLE_PREFIX, &mut miss);
+                self.emit_arena_hdr(&mut miss);
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
                 self.a.mov_ri64(Reg::R9, TAG_MASK);
                 miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
 
-                self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
 
                 if emit_f32 {
                     self.a.cmp_ri32(Reg::R9, FAST_META_TA_F32 as i32);
@@ -1051,11 +1202,11 @@ mod x86_64_impl {
                     self.a.mov_rr(Reg::R9, Reg::Rcx);
                     self.a.mov_ri32(Reg::R10, u32::MAX);
                     self.a.and_rr(Reg::R9, Reg::R10);
-                    self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+                    self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
                     self.a.cmp_rr32(Reg::R9, Reg::R10);
                     miss.push(self.a.jcc_rel32(Cond::Ae));
 
-                    self.a.mov_rm(Reg::Rdx, Reg::Rdx, OFF_FM_DATA_PTR);
+                    self.a.mov_rm(Reg::Rdx, Reg::Rdx, ARENA_HDR_DATA_PTR);
                     self.a.test_rr(Reg::Rdx, Reg::Rdx);
                     miss.push(self.a.jcc_rel32(Cond::E));
 
@@ -1079,11 +1230,11 @@ mod x86_64_impl {
                     self.a.mov_rr(Reg::R9, Reg::Rcx);
                     self.a.mov_ri32(Reg::R10, u32::MAX);
                     self.a.and_rr(Reg::R9, Reg::R10);
-                    self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+                    self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
                     self.a.cmp_rr32(Reg::R9, Reg::R10);
                     miss.push(self.a.jcc_rel32(Cond::Ae));
 
-                    self.a.mov_rm(Reg::Rdx, Reg::Rdx, OFF_FM_DATA_PTR);
+                    self.a.mov_rm(Reg::Rdx, Reg::Rdx, ARENA_HDR_DATA_PTR);
                     self.a.test_rr(Reg::Rdx, Reg::Rdx);
                     miss.push(self.a.jcc_rel32(Cond::E));
 
@@ -1129,10 +1280,13 @@ mod x86_64_impl {
             if emit_arr {
                 let mut not_array = Vec::new();
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                self.emit_load_fast_meta_addr(
+                self.emit_guard_handle_prefix(
                     ARRAY_HANDLE_PREFIX,
                     if emit_ta { &mut not_array } else { &mut miss },
                 );
+                self.emit_arena_hdr(&mut miss);
+                // Preserve cell_off across key/val loads for the arena write barrier.
+                self.a.mov_rr(Reg::R8, Reg::Rcx);
 
                 self.a.mov_rm(Reg::R9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                 self.a.mov_rm(Reg::R9, Reg::R9, 0);
@@ -1143,19 +1297,22 @@ mod x86_64_impl {
                 self.a.mov_ri64(Reg::R9, TAG_MASK);
                 miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
 
-                self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
                 self.a.cmp_ri32(Reg::R9, FAST_META_ARRAY as i32);
                 miss.push(self.a.jcc_rel32(Cond::Ne));
 
+                self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
+                self.a.cmp_ri32(Reg::R10, u32::MAX as i32);
+                miss.push(self.a.jcc_rel32(Cond::E));
+
                 self.a.mov_rr(Reg::R9, Reg::Rcx);
-                self.a.mov_ri32(Reg::R10, u32::MAX);
-                self.a.and_rr(Reg::R9, Reg::R10);
-                self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+                self.a.mov_ri32(Reg::R11, u32::MAX);
+                self.a.and_rr(Reg::R9, Reg::R11);
                 self.a.cmp_rr32(Reg::R9, Reg::R10);
                 miss.push(self.a.jcc_rel32(Cond::Ae));
 
-                self.a.mov_rm(Reg::Rdx, Reg::Rdx, OFF_FM_DATA_PTR);
-                self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                self.a.mov_rm(Reg::R11, Reg::Rdx, ARENA_HDR_DATA_PTR);
+                self.a.test_rr(Reg::R11, Reg::R11);
                 miss.push(self.a.jcc_rel32(Cond::E));
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
@@ -1164,9 +1321,9 @@ mod x86_64_impl {
                 miss.push(self.a.jcc_rel32(Cond::E));
 
                 self.a.shl_ri8(Reg::R9, 3);
-                self.a.add_rr(Reg::Rdx, Reg::R9);
-                self.a.mov_mr(Reg::Rdx, 0, Reg::Rcx);
-                self.emit_write_barrier(Reg::R8, Reg::Rcx);
+                self.a.add_rr(Reg::R11, Reg::R9);
+                self.a.mov_mr(Reg::R11, 0, Reg::Rcx);
+                self.emit_arena_write_barrier(Reg::R8, Reg::Rdx, Reg::Rcx);
                 done_jumps.push(self.a.jmp_rel32());
 
                 if emit_ta {
@@ -1179,13 +1336,19 @@ mod x86_64_impl {
 
             if emit_ta {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                self.emit_load_fast_meta_addr(TYPED_ARRAY_HANDLE_PREFIX, &mut miss);
+                self.emit_guard_handle_prefix(TYPED_ARRAY_HANDLE_PREFIX, &mut miss);
+                self.emit_arena_hdr(&mut miss);
+
+                // TypedArray writable flag (1 = writable, attached, non-resizable).
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_PROTO);
+                self.a.test_rr32(Reg::R9, Reg::R9);
+                miss.push(self.a.jcc_rel32(Cond::E));
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
                 self.a.mov_ri64(Reg::R9, TAG_MASK);
                 miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
 
-                self.a.mov_rm32(Reg::R9, Reg::Rdx, OFF_FM_SHAPE);
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
 
                 if emit_f32 {
                     self.a.cmp_ri32(Reg::R9, FAST_META_TA_F32 as i32);
@@ -1197,12 +1360,12 @@ mod x86_64_impl {
                     self.a.mov_rr(Reg::R9, Reg::Rcx);
                     self.a.mov_ri32(Reg::R10, u32::MAX);
                     self.a.and_rr(Reg::R9, Reg::R10);
-                    self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+                    self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
                     self.a.cmp_rr32(Reg::R9, Reg::R10);
                     miss.push(self.a.jcc_rel32(Cond::Ae));
 
                     // Keep element address in R11 (preserved across emit_load_number_xmm).
-                    self.a.mov_rm(Reg::R11, Reg::Rdx, OFF_FM_DATA_PTR);
+                    self.a.mov_rm(Reg::R11, Reg::Rdx, ARENA_HDR_DATA_PTR);
                     self.a.test_rr(Reg::R11, Reg::R11);
                     miss.push(self.a.jcc_rel32(Cond::E));
                     self.a.shl_ri8(Reg::R9, 2);
@@ -1226,11 +1389,11 @@ mod x86_64_impl {
                     self.a.mov_rr(Reg::R9, Reg::Rcx);
                     self.a.mov_ri32(Reg::R10, u32::MAX);
                     self.a.and_rr(Reg::R9, Reg::R10);
-                    self.a.mov_rm32(Reg::R10, Reg::Rdx, OFF_FM_LEN);
+                    self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
                     self.a.cmp_rr32(Reg::R9, Reg::R10);
                     miss.push(self.a.jcc_rel32(Cond::Ae));
 
-                    self.a.mov_rm(Reg::R11, Reg::Rdx, OFF_FM_DATA_PTR);
+                    self.a.mov_rm(Reg::R11, Reg::Rdx, ARENA_HDR_DATA_PTR);
                     self.a.test_rr(Reg::R11, Reg::R11);
                     miss.push(self.a.jcc_rel32(Cond::E));
                     self.a.shl_ri8(Reg::R9, 2);
@@ -1450,11 +1613,13 @@ mod x86_64_impl {
             {
                 // 1. Guard callee is a plain Function handle matching `target_proto_id`.
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
-                self.emit_load_fast_meta_addr(FUNCTION_HANDLE_PREFIX, &mut miss);
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_LEN);
-                self.a.cmp_ri32(Reg::Rcx, FAST_META_DIRECT_FN_TAG as i32);
-                miss.push(self.a.jcc_rel32(Cond::Ne));
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_FM_SHAPE);
+                self.emit_guard_handle_prefix(FUNCTION_HANDLE_PREFIX, &mut miss);
+                self.emit_arena_hdr(&mut miss);
+                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                self.a.mov_ri32(Reg::R10, u32::from(FN_FLAG_DIRECT.bits()));
+                self.a.and_rr32(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::E));
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
                 self.a.cmp_ri32(Reg::Rcx, target_proto_id as i32);
                 miss.push(self.a.jcc_rel32(Cond::Ne));
 
