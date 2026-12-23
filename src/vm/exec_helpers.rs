@@ -1126,6 +1126,23 @@ impl Vm {
 
     /// Executes `OpCode::Instanceof` with a prototype-walk cycle guard.
     pub(super) fn exec_instanceof(&mut self, inst: JsValue, ctor: JsValue) -> EcmaResult<bool> {
+        // Fast path: plain Object instanceof JS Function/class with unoverridden `.prototype`.
+        if let (Some(ih), Some(ch)) = (inst.as_handle(), ctor.as_handle())
+            && let (Some(HeapObject::Object(o)), Some(HeapObject::Function(f))) =
+                (self.heap.get(ih), self.heap.get(ch))
+            && f.props.is_none()
+            && let Some(target_proto) = f.prototype
+        {
+            if o.proto == Some(target_proto) {
+                return Ok(true);
+            }
+            if let Some(p1) = o.proto
+                && let Some(HeapObject::Object(o1)) = self.heap.get(p1)
+                && o1.proto == Some(target_proto)
+            {
+                return Ok(true);
+            }
+        }
         let Some(mut ch) = ctor.as_handle().filter(|h| {
             !matches!(
                 h.kind(),
@@ -1196,6 +1213,11 @@ impl Vm {
                 "Function has non-object prototype in instanceof check".into(),
             ));
         };
+        if let Some(HeapObject::Object(o)) = self.heap.get(ih)
+            && o.proto == Some(target_proto)
+        {
+            return Ok(true);
+        }
         let mut cur = if ih.kind() == HeapKind::Proxy {
             crate::builtins::proxy_get_prototype_of(self, ih)?.as_handle()
         } else {
@@ -2379,6 +2401,7 @@ impl Vm {
             if frame.ip > 0 {
                 self.protos
                     .get(frame.proto_id as usize)
+                    .filter(|p| p.is_generator)
                     .and_then(|p| Self::match_yield_star_at_loop_start(&p.code, frame.ip - 1))
                     .filter(|s| !s.is_async)
             } else {
@@ -2390,6 +2413,9 @@ impl Vm {
             return self.finish_iterator_next(frame_idx, dst, step, ys_site);
         }
         if ih.kind() == HeapKind::Iterator {
+            if let Some(step) = crate::builtins::try_array_iter_next(self, ih, input)? {
+                return self.finish_iterator_next(frame_idx, dst, step, ys_site);
+            }
             let next_fn = self.get_proto_property(self.iterator_proto, iter_v, "next")?;
             let step = self.call_value(next_fn, iter_v, &[input])?;
             return self.finish_iterator_next(frame_idx, dst, step, ys_site);
@@ -2410,15 +2436,33 @@ impl Vm {
             let step = self.call_value(next_fn, inner, &[input])?;
             return self.finish_iterator_next(frame_idx, dst, step, ys_site);
         }
-        if let Some(src_v) = self
-            .heap
-            .get_own_property(ih, "__ecmar_iter_src", &self.shapes)
-        {
-            let idx = self
-                .heap
-                .get_own_property(ih, "__ecmar_iter_idx", &self.shapes)
-                .and_then(|v| v.as_int())
-                .unwrap_or(0) as usize;
+        let fast_iter_slots = match self.heap.get(ih) {
+            Some(HeapObject::Object(o)) if o.dict.is_none() => {
+                let shape = o.shape;
+                self.shapes
+                    .lookup(shape, "__ecmar_iter_src")
+                    .map(|src_slot| (src_slot, self.shapes.lookup(shape, "__ecmar_iter_idx")))
+            }
+            _ => None,
+        };
+        let iter_src_and_idx = if let Some((src_slot, idx_slot)) = fast_iter_slots {
+            self.heap
+                .get_object_slot(ih, src_slot)
+                .map(|src_v| (src_v, idx_slot))
+        } else {
+            self.heap
+                .get_own_property(ih, "__ecmar_iter_src", &self.shapes)
+                .map(|src_v| (src_v, None))
+        };
+        if let Some((src_v, idx_slot)) = iter_src_and_idx {
+            let idx = match idx_slot {
+                Some(slot) => self.heap.get_object_slot(ih, slot),
+                None => self
+                    .heap
+                    .get_own_property(ih, "__ecmar_iter_idx", &self.shapes),
+            }
+            .and_then(|v| v.as_int())
+            .unwrap_or(0) as usize;
             let (elem, done) = match src_v.as_handle() {
                 Some(src_h) => match self.heap.get(src_h) {
                     Some(HeapObject::Array(arr)) => {
@@ -2453,12 +2497,17 @@ impl Vm {
                 None => (JsValue::undefined(), true),
             };
             if !done {
-                let _ = self.heap.set_property(
-                    ih,
-                    "__ecmar_iter_idx",
-                    JsValue::from_int((idx + 1) as i32),
-                    &mut self.shapes,
-                )?;
+                let next_idx = JsValue::from_int((idx + 1) as i32);
+                let wrote = idx_slot
+                    .is_some_and(|slot| self.heap.set_object_slot_in_place(ih, slot, next_idx));
+                if !wrote {
+                    let _ = self.heap.set_property(
+                        ih,
+                        "__ecmar_iter_idx",
+                        next_idx,
+                        &mut self.shapes,
+                    )?;
+                }
             }
             let step = crate::builtins::make_iter_result(self, elem, done)?;
             return self.finish_iterator_next(frame_idx, dst, step, ys_site);
@@ -2486,11 +2535,24 @@ impl Vm {
                     "Iterator result is not an object".into(),
                 ));
             }
-            let root_mark = self.save_roots();
-            self.push_root(step);
-            let done_res = self.get_property(step, "done");
-            self.restore_roots(root_mark);
-            let done_val = done_res?;
+            let fast_done = self
+                .iter_result_shape
+                .zip(step.as_handle())
+                .and_then(|(expected, sh)| match self.heap.get(sh) {
+                    Some(HeapObject::Object(o)) if o.dict.is_none() && o.shape == expected => {
+                        self.heap.get_object_slot(sh, 1)
+                    }
+                    _ => None,
+                });
+            let done_val = if let Some(v) = fast_done {
+                v
+            } else {
+                let root_mark = self.save_roots();
+                self.push_root(step);
+                let done_res = self.get_property(step, "done");
+                self.restore_roots(root_mark);
+                done_res?
+            };
             let done = self.is_truthy(done_val) && !self.is_html_dda_value(done_val);
             self.write_reg(frame_idx, dst, step);
             if done {

@@ -174,6 +174,9 @@ pub(crate) fn to_bigint_value(vm: &Vm, val: JsValue) -> EcmaResult<i128> {
 
 fn bigint_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if let Some(n) = val.as_int() {
+        return vm.heap.alloc_bigint(i128::from(n));
+    }
     let prim = vm.to_primitive_hint(val, "number")?;
     let n = to_bigint_value(vm, prim)?;
     vm.heap.alloc_bigint(n)

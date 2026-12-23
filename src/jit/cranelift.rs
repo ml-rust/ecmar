@@ -632,7 +632,7 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
             valid_reg(dst)
                 && matches!(
                     proto.constants.get(idx as usize),
-                    Some(Constant::Number(_) | Constant::String(_))
+                    Some(Constant::Number(_) | Constant::String(_) | Constant::BigInt(_))
                 )
         }
         OpCode::LoadSmi { dst, .. }
@@ -3769,6 +3769,9 @@ fn emit_load_const(
             state.check_helper_error(builder, pc + 1);
             state.reload_fast_meta(builder);
             state.write_reg(builder, dst, val, pc + 1)?;
+        }
+        Constant::BigInt(_) => {
+            return emit_single_op_fallback(builder, state, pc, Some(dst));
         }
         _ => return None,
     }

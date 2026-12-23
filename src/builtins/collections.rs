@@ -281,6 +281,181 @@ fn collection_get_species(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
     Ok(this)
 }
 
+#[inline]
+fn is_builtin_fn(vm: &Vm, val: JsValue, expected: crate::vm::BuiltinFn) -> bool {
+    let Some(h) = val.as_handle().filter(|h| h.kind() == HeapKind::NativeFn) else {
+        return false;
+    };
+    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+        return false;
+    };
+    matches!(
+        vm.natives.get(id.0 as usize),
+        Some(crate::vm::NativeCallable::Builtin(f, _)) if std::ptr::fn_addr_eq(*f, expected)
+    )
+}
+
+#[inline]
+fn is_builtin_promise_ctor(vm: &Vm, val: JsValue) -> bool {
+    let Some(h) = val.as_handle().filter(|h| h.kind() == HeapKind::NativeFn) else {
+        return false;
+    };
+    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+        return false;
+    };
+    matches!(
+        vm.natives.get(id.0 as usize),
+        Some(crate::vm::NativeCallable::BuiltinCtor { ctor, .. })
+            if std::ptr::fn_addr_eq(*ctor, promise_ctor as crate::vm::BuiltinFn)
+    )
+}
+
+/// Formats a well-known `Symbol.<name>` property key into `buf` without heap allocation.
+fn well_known_symbol_key_in_buf<'a>(
+    vm: &Vm,
+    name: &str,
+    buf: &'a mut [u8; 32],
+) -> Option<&'a str> {
+    let sym_ctor_h = vm.globals.get("Symbol").copied()?.as_handle()?;
+    let crate::vm::state::ArrayPropBag::Obj(sym_bag) = vm.array_props.get(&sym_ctor_h)? else {
+        return None;
+    };
+    let (sym_val, desc) = vm.heap.get_property_descriptor(*sym_bag, name, &vm.shapes)?;
+    if desc.getter.is_some() || desc.setter.is_some() {
+        return None;
+    }
+    let sym_h = sym_val.as_handle()?;
+    let sym_id = match vm.heap.get(sym_h) {
+        Some(HeapObject::Symbol(s)) => s.id,
+        _ => return None,
+    };
+    let prefix = crate::vm::state::SYMBOL_KEY_PREFIX.as_bytes();
+    let mut digits = [0u8; 20];
+    let mut n = sym_id;
+    let mut dpos = digits.len();
+    loop {
+        dpos = dpos.saturating_sub(1);
+        if let Some(slot) = digits.get_mut(dpos) {
+            *slot = b'0' + (n % 10) as u8;
+        }
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let digit_slice = digits.get(dpos..)?;
+    let total = prefix.len().checked_add(digit_slice.len())?;
+    if total > buf.len() {
+        return None;
+    }
+    buf.get_mut(..prefix.len())?.copy_from_slice(prefix);
+    buf.get_mut(prefix.len()..total)?
+        .copy_from_slice(digit_slice);
+    std::str::from_utf8(buf.get(..total)?).ok()
+}
+
+/// Returns `(ctor_is_default, then_is_default)` for `Promise.prototype`.
+#[inline]
+fn promise_proto_defaults(vm: &Vm, default_ctor: JsValue) -> (bool, bool) {
+    let Some(pp) = vm.promise_proto else {
+        return (false, false);
+    };
+    let ctor_ok = vm
+        .heap
+        .get_property_descriptor(pp, "constructor", &vm.shapes)
+        .is_some_and(|(v, d)| {
+            d.getter.is_none() && d.setter.is_none() && v.to_bits() == default_ctor.to_bits()
+        });
+    let then_ok = vm
+        .heap
+        .get_property_descriptor(pp, "then", &vm.shapes)
+        .is_some_and(|(v, d)| {
+            d.getter.is_none()
+                && d.setter.is_none()
+                && is_builtin_fn(vm, v, promise_then as crate::vm::BuiltinFn)
+        });
+    (ctor_ok, then_ok)
+}
+
+/// Returns `true` if `ctor` is the intrinsic `Promise` constructor with its default
+/// `[Symbol.species]` getter intact.
+fn promise_ctor_species_is_default(vm: &Vm, ctor: JsValue) -> bool {
+    if !is_builtin_promise_ctor(vm, ctor) {
+        return false;
+    }
+    let Some(ctor_h) = ctor.as_handle() else {
+        return false;
+    };
+    let Some(crate::vm::state::ArrayPropBag::Obj(bag)) = vm.array_props.get(&ctor_h) else {
+        return false;
+    };
+    let mut key_buf = [0u8; 32];
+    let Some(species_key) = well_known_symbol_key_in_buf(vm, "species", &mut key_buf) else {
+        return false;
+    };
+    matches!(
+        vm.heap.get_property_descriptor(*bag, species_key, &vm.shapes),
+        Some((_, desc))
+            if desc.setter.is_none()
+                && desc.getter.is_some_and(|g| {
+                    is_builtin_fn(vm, g, collection_get_species as crate::vm::BuiltinFn)
+                })
+    )
+}
+
+/// Returns `true` if `arr_h` has no own property bag and `Array.prototype[Symbol.iterator]`
+/// is still the unmodified intrinsic `Array.prototype.values` function.
+fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
+    if vm.array_props.contains_key(&arr_h) {
+        return false;
+    }
+    let Some(ap) = vm.array_proto else {
+        return false;
+    };
+    let mut key_buf = [0u8; 32];
+    let Some(iter_key) = well_known_symbol_key_in_buf(vm, "iterator", &mut key_buf) else {
+        return false;
+    };
+    let Some((iter_val, iter_desc)) = vm.heap.get_property_descriptor(ap, iter_key, &vm.shapes)
+    else {
+        return false;
+    };
+    if iter_desc.getter.is_some() || iter_desc.setter.is_some() {
+        return false;
+    }
+    let Some((values_val, values_desc)) =
+        vm.heap.get_property_descriptor(ap, "values", &vm.shapes)
+    else {
+        return false;
+    };
+    if values_desc.getter.is_some() || values_desc.setter.is_some() {
+        return false;
+    }
+    let is_native_builtin = iter_val
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::NativeFn)
+        .and_then(|h| match vm.heap.get(h) {
+            Some(HeapObject::NativeFn(id)) => vm.natives.get(id.0 as usize),
+            _ => None,
+        })
+        .is_some_and(|c| matches!(c, crate::vm::NativeCallable::Builtin(_, _)));
+    is_native_builtin && iter_val.to_bits() == values_val.to_bits()
+}
+
+#[inline]
+fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaResult<JsValue> {
+    let shape = vm.iter_result_shape()?;
+    let rm = vm.save_roots();
+    vm.push_root(value);
+    let res = vm.heap.alloc_object_with_inline(
+        vm.object_proto,
+        shape,
+        &[value, JsValue::from_bool(done)],
+    );
+    vm.restore_roots(rm);
+    Ok(JsValue::from_handle(res?))
+}
+
 fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let executor = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !Vm::is_callable_value(executor) {
@@ -383,10 +558,15 @@ fn promise_resolve(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         ));
     }
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if val
-        .as_handle()
-        .is_some_and(|h| h.kind() == HeapKind::Promise)
+    if let Some(val_h) = val.as_handle()
+        && val_h.kind() == HeapKind::Promise
     {
+        if is_builtin_promise_ctor(vm, this)
+            && !vm.array_props.contains_key(&val_h)
+            && promise_proto_defaults(vm, this).0
+        {
+            return Ok(val);
+        }
         let root_mark = vm.save_roots();
         vm.push_root(this);
         vm.push_root(val);
@@ -492,6 +672,12 @@ fn promise_then(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         .get("Promise")
         .copied()
         .unwrap_or_else(JsValue::undefined);
+    if !vm.array_props.contains_key(&h)
+        && promise_proto_defaults(vm, default_ctor).0
+        && promise_ctor_species_is_default(vm, default_ctor)
+    {
+        return vm.promise_then(h, on_fulfilled, on_rejected);
+    }
     let ctor = promise_species_constructor(vm, this)?;
     if ctor.to_bits() == default_ctor.to_bits() {
         return vm.promise_then(h, on_fulfilled, on_rejected);
@@ -749,16 +935,47 @@ fn promise_with_resolvers(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
 
 fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cap = new_promise_capability(vm, this)?;
-    let promise_resolve = match get_promise_resolve(vm, this) {
+    let resolve_fn = match get_promise_resolve(vm, this) {
         Ok(f) => f,
         Err(err) => return reject_abrupt(vm, &cap, &err),
     };
-    let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let iter_h = match make_iterator_handle(vm, iter_arg) {
-        Ok(h) => h,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
+    let is_default_ctor = is_builtin_promise_ctor(vm, this);
+    let is_default_resolve =
+        is_default_ctor && is_builtin_fn(vm, resolve_fn, promise_resolve as crate::vm::BuiltinFn);
+    let (proto_ctor_default, proto_then_default) = if is_default_resolve {
+        promise_proto_defaults(vm, this)
+    } else {
+        (false, false)
     };
-    let results_h = vm.heap.alloc_array(Vec::new())?;
+    let fast_native_promise = is_default_resolve
+        && proto_ctor_default
+        && proto_then_default
+        && promise_ctor_species_is_default(vm, this);
+    let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let direct_arr = if is_default_ctor
+        && let Some(arr_h) = iter_arg.as_handle()
+        && arr_h.kind() == HeapKind::Array
+        && array_iter_is_default(vm, arr_h)
+    {
+        Some(arr_h)
+    } else {
+        None
+    };
+    let iter_h = if direct_arr.is_some() {
+        None
+    } else {
+        match make_iterator_handle(vm, iter_arg) {
+            Ok(h) => Some(h),
+            Err(err) => return reject_abrupt(vm, &cap, &err),
+        }
+    };
+    let initial_cap = direct_arr
+        .and_then(|arr_h| match vm.heap.get(arr_h) {
+            Some(HeapObject::Array(a)) => Some(a.len()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let results_h = vm.heap.alloc_array(Vec::with_capacity(initial_cap))?;
     let results_val = JsValue::from_handle(results_h);
     let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
     let mut index = 0usize;
@@ -767,25 +984,59 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     vm.push_root(cap.promise);
     vm.push_root(cap.resolve);
     vm.push_root(cap.reject);
-    vm.push_root(promise_resolve);
-    vm.push_root(JsValue::from_handle(iter_h));
+    vm.push_root(resolve_fn);
+    if let Some(arr_h) = direct_arr {
+        vm.push_root(JsValue::from_handle(arr_h));
+    }
+    if let Some(ih) = iter_h {
+        vm.push_root(JsValue::from_handle(ih));
+    }
     vm.push_root(results_val);
     let loop_err: Option<EcmaError> = loop {
-        let next_value = match next_iterator_value(vm, iter_h) {
-            Ok(Some(v)) => v,
-            Ok(None) => break None,
-            Err(err) => break Some(err),
+        let next_value = if let Some(arr_h) = direct_arr {
+            match vm.heap.get(arr_h) {
+                Some(HeapObject::Array(a)) => match a.get(index).copied() {
+                    Some(v) => v,
+                    None => break None,
+                },
+                _ => break None,
+            }
+        } else if let Some(ih) = iter_h {
+            match next_iterator_value(vm, ih) {
+                Ok(Some(v)) => v,
+                Ok(None) => break None,
+                Err(err) => break Some(err),
+            }
+        } else {
+            break None;
         };
         if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h) {
             elems.push(JsValue::undefined());
         }
-        let next_promise = match vm.call_value(promise_resolve, this, &[next_value]) {
-            Ok(p) => p,
-            Err(err) => {
-                iterator_close_silent(vm, iter_h);
-                break Some(err);
+        let fast_p = if fast_native_promise
+            && let Some(p_h) = next_value.as_handle()
+            && p_h.kind() == HeapKind::Promise
+            && !vm.array_props.contains_key(&p_h)
+        {
+            Some(p_h)
+        } else {
+            None
+        };
+        let next_promise = if fast_p.is_some() {
+            next_value
+        } else {
+            match vm.call_value(resolve_fn, this, &[next_value]) {
+                Ok(p) => p,
+                Err(err) => {
+                    if let Some(ih) = iter_h {
+                        iterator_close_silent(vm, ih);
+                    }
+                    break Some(err);
+                }
             }
         };
+        let inner_rm = vm.save_roots();
+        vm.push_root(next_promise);
         let rem_rc = std::rc::Rc::clone(&remaining);
         let already_called = std::rc::Rc::new(std::cell::Cell::new(false));
         let cap_resolve = cap.resolve;
@@ -809,14 +1060,30 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 Ok(JsValue::undefined())
             }),
             &[cap_resolve, results_val],
-        )?;
-        set_fn_meta(vm, on_fulfill, "", 1)?;
+        );
+        let on_fulfill = match on_fulfill {
+            Ok(f) => f,
+            Err(err) => {
+                vm.restore_roots(inner_rm);
+                break Some(err);
+            }
+        };
+        if let Err(err) = set_fn_meta(vm, on_fulfill, "", 1) {
+            vm.restore_roots(inner_rm);
+            break Some(err);
+        }
         remaining.set(remaining.get().saturating_add(1));
-        let invoke_res = vm
-            .get_property(next_promise, "then")
-            .and_then(|then_fn| vm.call_value(then_fn, next_promise, &[on_fulfill, cap.reject]));
+        let invoke_res = if let Some(p_h) = fast_p {
+            vm.promise_then(p_h, Some(on_fulfill), Some(cap.reject))
+        } else {
+            vm.get_property(next_promise, "then")
+                .and_then(|then_fn| vm.call_value(then_fn, next_promise, &[on_fulfill, cap.reject]))
+        };
+        vm.restore_roots(inner_rm);
         if let Err(err) = invoke_res {
-            iterator_close_silent(vm, iter_h);
+            if let Some(ih) = iter_h {
+                iterator_close_silent(vm, ih);
+            }
             break Some(err);
         }
         index += 1;
@@ -1981,14 +2248,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         ));
     };
     if exhausted {
-        let res_obj = vm.heap.alloc_object(vm.object_proto)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "done", JsValue::from_bool(true), &mut vm.shapes)?;
-        return Ok(JsValue::from_handle(res_obj));
+        return make_iter_result(vm, JsValue::undefined(), true);
     }
     let map_val = vm
         .heap
@@ -2002,14 +2262,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             s.exhausted = true;
             s.last_key_bits = None;
         }
-        let res_obj = vm.heap.alloc_object(vm.object_proto)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "done", JsValue::from_bool(true), &mut vm.shapes)?;
-        return Ok(JsValue::from_handle(res_obj));
+        return make_iter_result(vm, JsValue::undefined(), true);
     };
     let mut i = cursor;
     if let Some(prev_bits) = last_key_bits
@@ -2047,14 +2300,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             JsValue::undefined(),
             &mut vm.shapes,
         )?;
-        let res_obj = vm.heap.alloc_object(vm.object_proto)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "done", JsValue::from_bool(true), &mut vm.shapes)?;
-        return Ok(JsValue::from_handle(res_obj));
+        return make_iter_result(vm, JsValue::undefined(), true);
     };
     if let Some(s) = vm.heap.host_data_mut::<MapIterState>(iter_h) {
         s.cursor = i + 1;
@@ -2068,17 +2314,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             JsValue::from_handle(pair)
         }
     };
-    let rm = vm.save_roots();
-    vm.push_root(value);
-    let res_obj = vm.heap.alloc_object(vm.object_proto)?;
-    vm.restore_roots(rm);
-    let _ = vm
-        .heap
-        .set_property(res_obj, "value", value, &mut vm.shapes)?;
-    let _ = vm
-        .heap
-        .set_property(res_obj, "done", JsValue::from_bool(false), &mut vm.shapes)?;
-    Ok(JsValue::from_handle(res_obj))
+    make_iter_result(vm, value, false)
 }
 
 fn make_live_map_iterator(vm: &mut Vm, this: JsValue, kind: MapIterKind) -> EcmaResult<JsValue> {
@@ -2952,14 +3188,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         ));
     };
     if exhausted {
-        let res_obj = vm.heap.alloc_object(vm.object_proto)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "done", JsValue::from_bool(true), &mut vm.shapes)?;
-        return Ok(JsValue::from_handle(res_obj));
+        return make_iter_result(vm, JsValue::undefined(), true);
     }
     let set_val = vm
         .heap
@@ -2973,14 +3202,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             s.exhausted = true;
             s.last_val_bits = None;
         }
-        let res_obj = vm.heap.alloc_object(vm.object_proto)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "done", JsValue::from_bool(true), &mut vm.shapes)?;
-        return Ok(JsValue::from_handle(res_obj));
+        return make_iter_result(vm, JsValue::undefined(), true);
     };
     let mut i = cursor;
     if let Some(prev_bits) = last_val_bits
@@ -3018,14 +3240,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             JsValue::undefined(),
             &mut vm.shapes,
         )?;
-        let res_obj = vm.heap.alloc_object(vm.object_proto)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "value", JsValue::undefined(), &mut vm.shapes)?;
-        let _ = vm
-            .heap
-            .set_property(res_obj, "done", JsValue::from_bool(true), &mut vm.shapes)?;
-        return Ok(JsValue::from_handle(res_obj));
+        return make_iter_result(vm, JsValue::undefined(), true);
     };
     if let Some(s) = vm.heap.host_data_mut::<SetIterState>(iter_h) {
         s.cursor = i + 1;
@@ -3038,17 +3253,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             JsValue::from_handle(pair)
         }
     };
-    let rm = vm.save_roots();
-    vm.push_root(value);
-    let res_obj = vm.heap.alloc_object(vm.object_proto)?;
-    vm.restore_roots(rm);
-    let _ = vm
-        .heap
-        .set_property(res_obj, "value", value, &mut vm.shapes)?;
-    let _ = vm
-        .heap
-        .set_property(res_obj, "done", JsValue::from_bool(false), &mut vm.shapes)?;
-    Ok(JsValue::from_handle(res_obj))
+    make_iter_result(vm, value, false)
 }
 
 fn make_live_set_iterator(vm: &mut Vm, this: JsValue, kind: SetIterKind) -> EcmaResult<JsValue> {

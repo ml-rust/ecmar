@@ -547,6 +547,45 @@ fn array_iter_next_override(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<Js
     Ok(Some(next_fn))
 }
 
+/// Fast path for `OpCode::IteratorNext` on a `HeapObject::Iterator` backed by an `Array`.
+///
+/// Returns `Ok(Some(step))` when `iter_h` is an array iterator (bypassing prototype lookup
+/// and `call_value` when `ArrayIteratorPrototype.next` and `Iterator.prototype.next` are
+/// unoverridden), or `Ok(None)` for non-array iterators.
+pub(crate) fn try_array_iter_next(
+    vm: &mut Vm,
+    iter_h: Handle,
+    input: JsValue,
+) -> EcmaResult<Option<JsValue>> {
+    let (array, index) = match vm.heap.get(iter_h) {
+        Some(HeapObject::Iterator(it)) => match it.source {
+            IteratorSource::Array { array, index } => (array, index),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if let Some(next_fn) = array_iter_next_override(vm, iter_h)? {
+        let step = vm.call_value(next_fn, JsValue::from_handle(iter_h), &[input])?;
+        return Ok(Some(step));
+    }
+    let elem = match vm.heap.get(array) {
+        Some(HeapObject::Array(a)) => a.get(index).copied().map(JsValue::or_undefined),
+        _ => None,
+    };
+    let step = if let Some(v) = elem {
+        if let Some(HeapObject::Iterator(it)) = vm.heap.get_mut(iter_h) {
+            it.source = IteratorSource::Array {
+                array,
+                index: index + 1,
+            };
+        }
+        make_iter_result(vm, v, false)?
+    } else {
+        make_iter_result(vm, JsValue::undefined(), true)?
+    };
+    Ok(Some(step))
+}
+
 /// Advances a `HeapObject::Iterator` handle by one step, returning `Ok(Some(val))` or `Ok(None)`.
 ///
 /// For `IteratorSource::Array`, respects overrides of `ArrayIteratorPrototype.next`
