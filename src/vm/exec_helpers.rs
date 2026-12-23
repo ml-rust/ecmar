@@ -15,6 +15,19 @@ use crate::vm::state::{
     AsyncContinuation, CallFrame, FrameExit, Microtask, NativeCallable, TryHandler, Vm,
 };
 
+enum GeneratorStep {
+    Value(JsValue, bool),
+    YieldStarStep(JsValue),
+    AsyncPromise(Handle),
+}
+
+struct ForOfSite {
+    done_reg: u16,
+    val_reg: u16,
+    done_pc: u32,
+    after_pc: u32,
+}
+
 /// Bytecode metadata for a compiler-emitted `yield*` delegation loop.
 #[derive(Clone, Copy)]
 pub(crate) struct YieldStarSite {
@@ -2022,21 +2035,71 @@ impl Vm {
         Some((site, iter_val))
     }
 
-    /// Resumes a sync or async generator via `.next(val)` or `.throw(err)`.
-    #[inline(never)]
-    pub(crate) fn resume_generator(
+    /// Returns `true` when `gen_h` is a synchronous generator with no own properties and
+    /// `Generator.prototype.next` is still a non-accessor builtin data property.
+    pub(crate) fn is_sync_generator_intrinsic_next(&self, gen_h: Handle) -> bool {
+        if self.array_props_len > 0 && self.array_props.contains_key(&gen_h) {
+            return false;
+        }
+        let is_sync = matches!(
+            self.heap.get(gen_h),
+            Some(HeapObject::Generator(g)) if !g.is_async
+        );
+        if !is_sync {
+            return false;
+        }
+        let Some(gen_proto) = self.generator_proto else {
+            return false;
+        };
+        let Some(HeapObject::Object(o)) = self.heap.get(gen_proto) else {
+            return false;
+        };
+        if o.dict.is_some() {
+            return false;
+        }
+        let Some(slot) = self.shapes.lookup(o.shape, "next") else {
+            return false;
+        };
+        if let Some(descs) = o.descriptors.as_ref()
+            && descs
+                .get(&slot)
+                .is_some_and(|d| !matches!(d.kind, crate::property::PropertyKind::Data))
+        {
+            return false;
+        }
+        let Some(next_val) = self.heap.get_object_slot(gen_proto, slot) else {
+            return false;
+        };
+        let Some(nh) = next_val.as_handle() else {
+            return false;
+        };
+        matches!(
+            self.heap.get(nh),
+            Some(HeapObject::NativeFn(id))
+                if matches!(
+                    self.natives.get(id.0 as usize),
+                    Some(crate::vm::NativeCallable::Builtin(f, _))
+                        if std::ptr::fn_addr_eq(
+                            *f,
+                            crate::builtins::generator::gen_next as crate::vm::BuiltinFn,
+                        )
+                )
+        )
+    }
+
+    fn resume_generator_step(
         &mut self,
         gen_h: Handle,
         input: JsValue,
         throw_val: Option<JsValue>,
-    ) -> EcmaResult<JsValue> {
+    ) -> EcmaResult<GeneratorStep> {
         let root_mark = self.save_roots();
         self.push_root(JsValue::from_handle(gen_h));
         self.push_root(input);
         if let Some(err_v) = throw_val {
             self.push_root(err_v);
         }
-        let body_res = (|| -> EcmaResult<JsValue> {
+        let body_res = (|| -> EcmaResult<GeneratorStep> {
             let (snapshot, was_start) = match self.heap.get_mut(gen_h) {
                 Some(HeapObject::Generator(g)) => match g.state {
                     GeneratorState::Completed => {
@@ -2045,19 +2108,22 @@ impl Vm {
                             if is_async {
                                 let p = self.heap.alloc_promise()?;
                                 self.reject_promise(p, err_v);
-                                return Ok(JsValue::from_handle(p));
+                                return Ok(GeneratorStep::AsyncPromise(p));
                             }
                             self.pending_exception = Some(err_v);
                             return Err(EcmaError::Thrown(self.format_value(err_v)));
                         }
-                        let res =
-                            crate::builtins::make_iter_result(self, JsValue::undefined(), true)?;
                         if is_async {
+                            let res = crate::builtins::make_iter_result(
+                                self,
+                                JsValue::undefined(),
+                                true,
+                            )?;
                             let p = self.heap.alloc_promise()?;
                             self.fulfill_promise(p, res);
-                            return Ok(JsValue::from_handle(p));
+                            return Ok(GeneratorStep::AsyncPromise(p));
                         }
-                        return Ok(res);
+                        return Ok(GeneratorStep::Value(JsValue::undefined(), true));
                     }
                     GeneratorState::Executing => {
                         return Err(EcmaError::TypeError(
@@ -2122,7 +2188,7 @@ impl Vm {
                     self.complete_generator(gen_h);
                     if let Some(p) = async_promise {
                         self.reject_promise(p, err_v);
-                        return Ok(JsValue::from_handle(p));
+                        return Ok(GeneratorStep::AsyncPromise(p));
                     }
                     return Err(err);
                 }
@@ -2142,37 +2208,36 @@ impl Vm {
                     if let Some(f) = saved {
                         self.save_generator_frame(gen_h, f, saved_regs, dst);
                     }
-                    let step = if async_promise.is_none()
+                    if async_promise.is_none()
                         && self
                             .detect_yield_star_suspended(gen_h)
                             .is_some_and(|(site, _)| !site.is_async)
                     {
-                        value
-                    } else {
-                        crate::builtins::make_iter_result(self, value, false)?
-                    };
+                        return Ok(GeneratorStep::YieldStarStep(value));
+                    }
                     if let Some(p) = async_promise {
+                        let step = crate::builtins::make_iter_result(self, value, false)?;
                         self.fulfill_promise(p, step);
-                        Ok(JsValue::from_handle(p))
+                        Ok(GeneratorStep::AsyncPromise(p))
                     } else {
-                        Ok(step)
+                        Ok(GeneratorStep::Value(value, false))
                     }
                 }
                 Ok(FrameExit::Return(val)) => {
                     self.complete_generator(gen_h);
-                    let step = crate::builtins::make_iter_result(self, val, true)?;
                     if let Some(p) = async_promise {
+                        let step = crate::builtins::make_iter_result(self, val, true)?;
                         self.fulfill_promise(p, step);
-                        Ok(JsValue::from_handle(p))
+                        Ok(GeneratorStep::AsyncPromise(p))
                     } else {
-                        Ok(step)
+                        Ok(GeneratorStep::Value(val, true))
                     }
                 }
                 Ok(FrameExit::SuspendedAsync(p)) => {
                     if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
                         g.state = GeneratorState::SuspendedYield;
                     }
-                    Ok(JsValue::from_handle(p))
+                    Ok(GeneratorStep::AsyncPromise(p))
                 }
                 Err(err) => {
                     self.complete_generator(gen_h);
@@ -2183,7 +2248,7 @@ impl Vm {
                             self.error_to_js_value(&err)?
                         };
                         self.reject_promise(p, reason);
-                        Ok(JsValue::from_handle(p))
+                        Ok(GeneratorStep::AsyncPromise(p))
                     } else {
                         Err(err)
                     }
@@ -2192,6 +2257,56 @@ impl Vm {
         })();
         self.restore_roots(root_mark);
         body_res
+    }
+
+    /// Resumes a synchronous generator and returns `(value, done)` directly without allocating
+    /// an intermediate `{ value, done }` iterator result object when not inside `yield*`.
+    #[inline(never)]
+    pub(crate) fn resume_generator_raw(
+        &mut self,
+        gen_h: Handle,
+        sent: JsValue,
+        throw_val: Option<JsValue>,
+    ) -> EcmaResult<(JsValue, bool)> {
+        match self.resume_generator_step(gen_h, sent, throw_val)? {
+            GeneratorStep::Value(value, done) => Ok((value, done)),
+            GeneratorStep::YieldStarStep(step) => {
+                let root_mark = self.save_roots();
+                self.push_root(step);
+                let res = (|| -> EcmaResult<(JsValue, bool)> {
+                    let done_val = self.get_property(step, "done")?;
+                    let done = self.is_truthy(done_val) && !self.is_html_dda_value(done_val);
+                    let value = if done {
+                        JsValue::undefined()
+                    } else {
+                        self.get_property(step, "value")?
+                    };
+                    Ok((value, done))
+                })();
+                self.restore_roots(root_mark);
+                res
+            }
+            GeneratorStep::AsyncPromise(_) => Err(EcmaError::TypeError(
+                "Expected synchronous Generator receiver".into(),
+            )),
+        }
+    }
+
+    /// Resumes a sync or async generator via `.next(val)` or `.throw(err)`.
+    #[inline(never)]
+    pub(crate) fn resume_generator(
+        &mut self,
+        gen_h: Handle,
+        input: JsValue,
+        throw_val: Option<JsValue>,
+    ) -> EcmaResult<JsValue> {
+        match self.resume_generator_step(gen_h, input, throw_val)? {
+            GeneratorStep::Value(value, done) => {
+                crate::builtins::make_iter_result(self, value, done)
+            }
+            GeneratorStep::YieldStarStep(step) => Ok(step),
+            GeneratorStep::AsyncPromise(p) => Ok(JsValue::from_handle(p)),
+        }
     }
 
     /// Looks up and invokes `[Symbol.asyncIterator]` (when `is_async`) or `[Symbol.iterator]`
@@ -2382,6 +2497,67 @@ impl Vm {
         }
     }
 
+    fn match_for_of_at_loop_start(
+        code: &[crate::bytecode::OpCode],
+        constants: &[crate::bytecode::Constant],
+        ls: usize,
+    ) -> Option<ForOfSite> {
+        use crate::bytecode::{Constant, OpCode};
+        let OpCode::IteratorNext { dst: step_reg, .. } = *code.get(ls)? else {
+            return None;
+        };
+        let Some(OpCode::GetPropIc {
+            dst: done_reg,
+            obj: d_obj,
+            name_idx: done_name_idx,
+            ..
+        }) = code.get(ls + 1)
+        else {
+            return None;
+        };
+        if *d_obj != step_reg
+            || !matches!(
+                constants.get(*done_name_idx as usize),
+                Some(Constant::String(s)) if s.as_ref() == "done"
+            )
+        {
+            return None;
+        }
+        let Some(OpCode::JumpIfTrue {
+            cond: j_cond,
+            target: done_pc,
+        }) = code.get(ls + 2)
+        else {
+            return None;
+        };
+        if *j_cond != *done_reg {
+            return None;
+        }
+        let Some(OpCode::GetPropIc {
+            dst: val_reg,
+            obj: v_obj,
+            name_idx: val_name_idx,
+            ..
+        }) = code.get(ls + 3)
+        else {
+            return None;
+        };
+        if *v_obj != step_reg
+            || !matches!(
+                constants.get(*val_name_idx as usize),
+                Some(Constant::String(s)) if s.as_ref() == "value"
+            )
+        {
+            return None;
+        }
+        Some(ForOfSite {
+            done_reg: *done_reg,
+            val_reg: *val_reg,
+            done_pc: *done_pc,
+            after_pc: (ls + 4) as u32,
+        })
+    }
+
     /// Executes `OpCode::IteratorNext` returning `{ value, done }` (or a `Promise` for async generators).
     #[inline(never)]
     pub(super) fn exec_iterator_next(
@@ -2409,6 +2585,44 @@ impl Vm {
             }
         };
         if ih.kind() == HeapKind::Generator {
+            let is_sync_intrinsic = self.is_sync_generator_intrinsic_next(ih);
+            if is_sync_intrinsic && ys_site.is_none() {
+                let for_of_site = {
+                    let frame = &self.frames[frame_idx];
+                    if frame.ip > 0 {
+                        self.protos.get(frame.proto_id as usize).and_then(|p| {
+                            Self::match_for_of_at_loop_start(&p.code, &p.constants, frame.ip - 1)
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(site) = for_of_site {
+                    let (value, done) = self.resume_generator_raw(ih, input, None)?;
+                    self.write_reg(frame_idx, site.done_reg, JsValue::from_bool(done));
+                    if done {
+                        self.frames[frame_idx].ip = site.done_pc as usize;
+                    } else {
+                        self.write_reg(frame_idx, site.val_reg, value);
+                        self.frames[frame_idx].ip = site.after_pc as usize;
+                    }
+                    return Ok(());
+                }
+            }
+            let is_async_gen = matches!(
+                self.heap.get(ih),
+                Some(HeapObject::Generator(g)) if g.is_async
+            );
+            if !is_sync_intrinsic && !is_async_gen {
+                let next_fn = self.get_prop_ic(iter_v, "next", u32::MAX, 0)?;
+                if !Self::is_callable_value(next_fn) {
+                    return Err(EcmaError::TypeError(
+                        "Iterator next is not a function".into(),
+                    ));
+                }
+                let step = self.call_value(next_fn, iter_v, &[input])?;
+                return self.finish_iterator_next(frame_idx, dst, step, ys_site);
+            }
             let step = self.resume_generator(ih, input, None)?;
             return self.finish_iterator_next(frame_idx, dst, step, ys_site);
         }
@@ -4383,13 +4597,22 @@ impl Vm {
                 }
                 Some((f, entry.tier))
             })?;
-        let (reg_count, param_count) = self.protos.get(proto_id as usize).and_then(|p| {
-            if p.arguments_reg.is_some() || p.has_rest {
+        let (reg_count, param_count, has_rest) = self.protos.get(proto_id as usize).and_then(|p| {
+            if p.arguments_reg.is_some() {
                 None
             } else {
-                Some((p.reg_count, p.param_count as usize))
+                Some((p.reg_count, p.param_count as usize, p.has_rest))
             }
         })?;
+        let rest_val = if has_rest {
+            let rest_slice = args.get(param_count..).unwrap_or(&[]);
+            match self.heap.alloc_array(rest_slice.to_vec()) {
+                Ok(h) => Some(JsValue::from_handle(h)),
+                Err(err) => return Some(Err(err)),
+            }
+        } else {
+            None
+        };
         let frame = CallFrame::new(proto_id, 0, reg_count as usize, upvalues.cloned(), this_val);
 
         let typeof_bits = self.ensure_typeof_bits()?;
@@ -4403,6 +4626,11 @@ impl Vm {
                 if let Some(slot) = regs.get_mut(i) {
                     *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
                 }
+            }
+            if let Some(rv) = rest_val
+                && let Some(slot) = regs.get_mut(param_count)
+            {
+                *slot = rv;
             }
         }
         let reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);

@@ -1,6 +1,8 @@
 //! `Array` constructor statics and `Array.prototype` methods.
 
-use crate::builtins::iterator::{make_iterator_handle, next_iterator_value};
+use crate::builtins::iterator::{
+    make_iterator_handle, next_iterator_value, read_iter_result_value,
+};
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{ArrayIterKind, HeapObject, IteratorSource, JsIterator, PromiseState};
 use crate::value::{Handle, HeapKind, JsValue};

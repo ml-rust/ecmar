@@ -934,13 +934,52 @@ fn promise_with_resolvers(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     Ok(JsValue::from_handle(out))
 }
 
+fn reject_promise_all_cap(
+    vm: &mut Vm,
+    cap_promise: JsValue,
+    cap_default_h: Option<Handle>,
+    cap_custom: &Option<PromiseCapability>,
+    err: &EcmaError,
+) -> EcmaResult<JsValue> {
+    if let Some(cap) = cap_custom {
+        reject_abrupt(vm, cap, err)
+    } else {
+        let rm = vm.save_roots();
+        vm.push_root(cap_promise);
+        let reason = err_to_js_value(vm, err);
+        vm.restore_roots(rm);
+        let reason = reason?;
+        if let Some(p_h) = cap_default_h {
+            vm.reject_promise(p_h, reason);
+        }
+        Ok(cap_promise)
+    }
+}
+
 fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let cap = new_promise_capability(vm, this)?;
+    let is_default_ctor = is_builtin_promise_ctor(vm, this);
+    let (cap_promise, cap_default_h, cap_custom) = if is_default_ctor {
+        let h = vm.heap.alloc_promise()?;
+        (JsValue::from_handle(h), Some(h), None)
+    } else {
+        let cap = new_promise_capability(vm, this)?;
+        (cap.promise, None, Some(cap))
+    };
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(cap_promise);
+    if let Some(cap) = &cap_custom {
+        vm.push_root(cap.resolve);
+        vm.push_root(cap.reject);
+    }
     let resolve_fn = match get_promise_resolve(vm, this) {
         Ok(f) => f,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_promise_all_cap(vm, cap_promise, cap_default_h, &cap_custom, &err);
+        }
     };
-    let is_default_ctor = is_builtin_promise_ctor(vm, this);
+    vm.push_root(resolve_fn);
     let is_default_resolve =
         is_default_ctor && is_builtin_fn(vm, resolve_fn, promise_resolve as crate::vm::BuiltinFn);
     let (proto_ctor_default, proto_then_default) = if is_default_resolve {
@@ -967,32 +1006,41 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     } else {
         match make_iterator_handle(vm, iter_arg) {
             Ok(h) => Some(h),
-            Err(err) => return reject_abrupt(vm, &cap, &err),
+            Err(err) => {
+                vm.restore_roots(root_mark);
+                return reject_promise_all_cap(vm, cap_promise, cap_default_h, &cap_custom, &err);
+            }
         }
     };
-    let initial_cap = direct_arr
-        .and_then(|arr_h| match vm.heap.get(arr_h) {
-            Some(HeapObject::Array(a)) => Some(a.len()),
-            _ => None,
-        })
-        .unwrap_or(0);
-    let results_h = vm.heap.alloc_array(Vec::with_capacity(initial_cap))?;
-    let results_val = JsValue::from_handle(results_h);
-    let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
-    let mut index = 0usize;
-    let root_mark = vm.save_roots();
-    vm.push_root(this);
-    vm.push_root(cap.promise);
-    vm.push_root(cap.resolve);
-    vm.push_root(cap.reject);
-    vm.push_root(resolve_fn);
     if let Some(arr_h) = direct_arr {
         vm.push_root(JsValue::from_handle(arr_h));
     }
     if let Some(ih) = iter_h {
         vm.push_root(JsValue::from_handle(ih));
     }
+    let initial_len = direct_arr
+        .and_then(|arr_h| match vm.heap.get(arr_h) {
+            Some(HeapObject::Array(a)) => Some(a.len()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let results_h = match vm.heap.alloc_array(if direct_arr.is_some() {
+        vec![JsValue::undefined(); initial_len]
+    } else {
+        Vec::new()
+    }) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
+    };
+    let results_val = JsValue::from_handle(results_h);
     vm.push_root(results_val);
+    let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
+    let mut index = 0usize;
+    let mut lazy_reject: Option<JsValue> = None;
+    let mut lazy_reject_has_meta = false;
     let loop_err: Option<EcmaError> = loop {
         let next_value = if let Some(arr_h) = direct_arr {
             match vm.heap.get(arr_h) {
@@ -1011,7 +1059,9 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         } else {
             break None;
         };
-        if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h) {
+        if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+            && index >= elems.len()
+        {
             elems.push(JsValue::undefined());
         }
         let fast_p = if fast_native_promise
@@ -1036,32 +1086,94 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 }
             }
         };
+        let reject_fn = if let Some(cap) = &cap_custom {
+            cap.reject
+        } else {
+            let rf = match lazy_reject {
+                Some(f) => f,
+                None => {
+                    let Some(p_h) = cap_default_h else {
+                        break Some(EcmaError::TypeError("Invalid promise capability".into()));
+                    };
+                    // Root next_promise across lazy_reject allocation (at most once per call).
+                    vm.push_root(next_promise);
+                    let f = match vm.alloc_host_method_rooted(
+                        Box::new(move |vm, _this, rargs| {
+                            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
+                            vm.reject_promise(p_h, reason);
+                            Ok(JsValue::undefined())
+                        }),
+                        &[cap_promise],
+                    ) {
+                        Ok(f) => f,
+                        Err(err) => break Some(err),
+                    };
+                    vm.push_root(f);
+                    lazy_reject = Some(f);
+                    f
+                }
+            };
+            if fast_p.is_none() && !lazy_reject_has_meta {
+                if let Err(err) = set_fn_meta(vm, rf, "", 1) {
+                    break Some(err);
+                }
+                lazy_reject_has_meta = true;
+            }
+            rf
+        };
         let inner_rm = vm.save_roots();
         vm.push_root(next_promise);
         let rem_rc = std::rc::Rc::clone(&remaining);
-        let already_called = std::rc::Rc::new(std::cell::Cell::new(false));
-        let cap_resolve = cap.resolve;
+        let already_called = std::cell::Cell::new(false);
         let idx = index;
-        let on_fulfill = vm.alloc_host_method_rooted(
-            Box::new(move |vm, _this, fargs| {
-                if already_called.replace(true) {
-                    return Ok(JsValue::undefined());
-                }
-                let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
-                    && let Some(slot) = elems.get_mut(idx)
-                {
-                    *slot = val;
-                }
-                let left = rem_rc.get().saturating_sub(1);
-                rem_rc.set(left);
-                if left == 0 {
-                    let _ = vm.call_value(cap_resolve, JsValue::undefined(), &[results_val])?;
-                }
-                Ok(JsValue::undefined())
-            }),
-            &[cap_resolve, results_val],
-        );
+        let on_fulfill = if let Some(cap) = &cap_custom {
+            let cap_resolve = cap.resolve;
+            vm.alloc_host_method_rooted(
+                Box::new(move |vm, _this, fargs| {
+                    if already_called.replace(true) {
+                        return Ok(JsValue::undefined());
+                    }
+                    let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+                    if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                        && let Some(slot) = elems.get_mut(idx)
+                    {
+                        *slot = val;
+                    }
+                    let left = rem_rc.get().saturating_sub(1);
+                    rem_rc.set(left);
+                    if left == 0 {
+                        let _ = vm.call_value(cap_resolve, JsValue::undefined(), &[results_val])?;
+                    }
+                    Ok(JsValue::undefined())
+                }),
+                &[cap_resolve, results_val],
+            )
+        } else {
+            let Some(p_h) = cap_default_h else {
+                vm.restore_roots(inner_rm);
+                break Some(EcmaError::TypeError("Invalid promise capability".into()));
+            };
+            vm.alloc_host_method_rooted(
+                Box::new(move |vm, _this, fargs| {
+                    if already_called.replace(true) {
+                        return Ok(JsValue::undefined());
+                    }
+                    let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+                    if let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+                        && let Some(slot) = elems.get_mut(idx)
+                    {
+                        *slot = val;
+                    }
+                    let left = rem_rc.get().saturating_sub(1);
+                    rem_rc.set(left);
+                    if left == 0 {
+                        vm.fulfill_promise(p_h, results_val);
+                    }
+                    Ok(JsValue::undefined())
+                }),
+                &[cap_promise, results_val],
+            )
+        };
         let on_fulfill = match on_fulfill {
             Ok(f) => f,
             Err(err) => {
@@ -1069,16 +1181,18 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 break Some(err);
             }
         };
-        if let Err(err) = set_fn_meta(vm, on_fulfill, "", 1) {
+        if (fast_p.is_none() || cap_custom.is_some())
+            && let Err(err) = set_fn_meta(vm, on_fulfill, "", 1)
+        {
             vm.restore_roots(inner_rm);
             break Some(err);
         }
         remaining.set(remaining.get().saturating_add(1));
         let invoke_res = if let Some(p_h) = fast_p {
-            vm.promise_then(p_h, Some(on_fulfill), Some(cap.reject))
+            vm.promise_then(p_h, Some(on_fulfill), Some(reject_fn))
         } else {
             vm.get_property(next_promise, "then")
-                .and_then(|then_fn| vm.call_value(then_fn, next_promise, &[on_fulfill, cap.reject]))
+                .and_then(|then_fn| vm.call_value(then_fn, next_promise, &[on_fulfill, reject_fn]))
         };
         vm.restore_roots(inner_rm);
         if let Err(err) = invoke_res {
@@ -1091,22 +1205,31 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     };
     vm.restore_roots(root_mark);
     if let Some(err) = loop_err {
-        return reject_abrupt(vm, &cap, &err);
+        return reject_promise_all_cap(vm, cap_promise, cap_default_h, &cap_custom, &err);
+    }
+    if direct_arr.is_some()
+        && let Some(HeapObject::Array(elems)) = vm.heap.get_mut(results_h)
+    {
+        elems.truncate(index);
     }
     let left = remaining.get().saturating_sub(1);
     remaining.set(left);
     if left == 0 {
-        let rm = vm.save_roots();
-        vm.push_root(cap.promise);
-        vm.push_root(cap.resolve);
-        vm.push_root(results_val);
-        let res = vm.call_value(cap.resolve, JsValue::undefined(), &[results_val]);
-        vm.restore_roots(rm);
-        if let Err(err) = res {
-            return reject_abrupt(vm, &cap, &err);
+        if let Some(cap) = &cap_custom {
+            let rm = vm.save_roots();
+            vm.push_root(cap.promise);
+            vm.push_root(cap.resolve);
+            vm.push_root(results_val);
+            let res = vm.call_value(cap.resolve, JsValue::undefined(), &[results_val]);
+            vm.restore_roots(rm);
+            if let Err(err) = res {
+                return reject_abrupt(vm, cap, &err);
+            }
+        } else if let Some(p_h) = cap_default_h {
+            vm.fulfill_promise(p_h, results_val);
         }
     }
-    Ok(cap.promise)
+    Ok(cap_promise)
 }
 
 fn own_enumerable_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> {

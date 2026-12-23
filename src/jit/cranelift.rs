@@ -542,7 +542,7 @@ impl JitCompiler {
 
 /// Returns `true` when `proto` can be compiled profitably by the Cranelift backend.
 pub fn is_eligible(proto: &FunctionProto) -> bool {
-    if proto.is_async || proto.is_generator || proto.has_rest || proto.code.is_empty() {
+    if proto.is_async || proto.is_generator || proto.code.is_empty() {
         return false;
     }
     let reg_count = proto.reg_count as usize;
@@ -12508,5 +12508,66 @@ mod tests {
         // OOB path: Float32Array(4) bails out cleanly at pc 3 (len <= 12).
         let oob_out = exec_on_vm(&mut vm, &jit_fn, proto_id, 8, &[short4]);
         assert_eq!(oob_out, JitOutcome::Bailout { resume_pc: 3 });
+    }
+
+    #[test]
+    fn has_rest_function_compiles_and_runs_in_cranelift() {
+        // Equivalent to: function collect(first, ...rest) { return first + rest.length; }
+        let code = vec![
+            OpCode::GetPropIc {
+                dst: 2,
+                obj: 1,
+                name_idx: 0,
+                ic_idx: 0,
+            },
+            OpCode::Add { dst: 3, a: 0, b: 2 },
+            OpCode::Return { src: 3 },
+        ];
+        let mut proto = make_proto(
+            1,
+            4,
+            code,
+            vec![Constant::String(std::sync::Arc::from("length"))],
+        );
+        proto.has_rest = true;
+
+        assert!(is_eligible(&proto), "has_rest proto should be JIT-eligible");
+        assert!(
+            !is_pure_inline_callee(&proto),
+            "has_rest proto must stay excluded from inlining"
+        );
+
+        let mut vm = Vm::new(VmConfig::default());
+        crate::builtins::install_builtins(&mut vm).expect("install builtins");
+        let proto_id = vm.protos.len() as u32;
+        vm.protos.push(proto.clone());
+        let mut compiler = JitCompiler::new().expect("host JIT compiler");
+        let jit_fn = compiler.compile(&proto).expect("compile has_rest proto");
+
+        for (first, rest_vals, expected) in [
+            (10.0, vec![], 10.0),
+            (10.0, vec![JsValue::from_f64(2.0)], 11.0),
+            (
+                10.0,
+                vec![
+                    JsValue::from_f64(1.0),
+                    JsValue::from_f64(2.0),
+                    JsValue::from_f64(3.0),
+                ],
+                13.0,
+            ),
+        ] {
+            let rest_arr = JsValue::from_handle(
+                vm.heap.alloc_array(rest_vals).expect("alloc rest array"),
+            );
+            let out = exec_on_vm(
+                &mut vm,
+                &jit_fn,
+                proto_id,
+                4,
+                &[JsValue::from_f64(first), rest_arr],
+            );
+            assert_eq!(out, JitOutcome::Value(JsValue::from_f64(expected).to_bits()));
+        }
     }
 }

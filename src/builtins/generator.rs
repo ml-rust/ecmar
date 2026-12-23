@@ -210,7 +210,7 @@ fn async_gen_throw(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     gen_throw(vm, this, args)
 }
 
-fn gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let gen_h = require_generator(this)?;
     let is_async = require_not_executing(vm, gen_h)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
