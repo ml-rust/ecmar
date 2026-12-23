@@ -21,13 +21,14 @@ impl Compiler {
                 Some(k) => self.emit_declare_and_store(k, name, val_reg),
                 None => {
                     if self.is_enclosing_script_tdz(name)
-                        && let Some(uv_idx) = self.resolve_script_tdz_flag_upvalue(name)
+                        && let Some(flag) = self.resolve_script_tdz_flag(name)
                     {
                         self.with_saved_regs(|c| {
                             let flag_reg = c.alloc_temp()?;
-                            c.cur_mut()?.emit(OpCode::GetUpvalue {
+                            c.cur_mut()?.emit(OpCode::LoadCtx {
                                 dst: flag_reg,
-                                idx: uv_idx,
+                                depth: flag.depth,
+                                slot: flag.slot,
                             });
                             let j_ok = c.cur_mut()?.emit(OpCode::JumpIfTrue {
                                 cond: flag_reg,
@@ -80,15 +81,13 @@ impl Compiler {
                     None => self.declare_local(name, kind == VarKind::Const)?,
                 }
             };
-            if self.cur()?.closure_loop_depth > 0 && matches!(kind, VarKind::Let | VarKind::Const) {
-                self.emit_box_local(local_reg)?;
-            }
             if local_reg != val_reg {
                 self.cur_mut()?.emit(OpCode::Move {
                     dst: local_reg,
                     src: val_reg,
                 });
             }
+            self.emit_sync_local(local_reg)?;
             if is_lexical {
                 self.set_local_tdz(local_reg, false);
             }

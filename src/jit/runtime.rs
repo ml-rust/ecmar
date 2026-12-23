@@ -130,10 +130,8 @@ pub struct JitContext {
     pub global_this_bits: u64,
     /// Active `Vm::frames.len()` at entry to this native JIT frame.
     pub vm_frames_depth: u32,
-    /// Pointer to the closure's captured `UpvalueId` slice for direct JIT calls.
-    pub upvalues_ptr: *const u32,
-    /// Number of entries in `upvalues_ptr`.
-    pub upvalues_len: u32,
+    /// Raw NaN-boxed bits of the closure's captured `Context` handle (`0` when none).
+    pub context_bits: u64,
     /// Status returned by the last `call_fast_host` / `call_fast_getter` invocation (`0` = ok).
     pub fast_status: i32,
     /// Index into `CompiledNativeFn::deopt_sites` on inlined error/bailout (`u32::MAX` when none).
@@ -178,16 +176,10 @@ pub struct JitHelpers {
     pub call_fast_host: extern "C" fn(*mut JitContext, u32, u64, *const u64, u32) -> u64,
     /// Invokes a monomorphic `NativeCallable::HostGetterFast` directly with zero VM overhead.
     pub call_fast_getter: extern "C" fn(*mut JitContext, u32, u64) -> u64,
-    /// Reads a local register (dereferencing any boxed upvalue cell).
-    pub get_boxed: extern "C" fn(*mut JitContext, u32) -> u64,
-    /// Writes a local register (updating any boxed upvalue cell and frame slot).
-    pub set_boxed: extern "C" fn(*mut JitContext, u32, u64) -> i32,
-    /// Reads a captured upvalue by index.
-    pub get_upvalue: extern "C" fn(*mut JitContext, u32) -> u64,
-    /// Writes a captured upvalue by index.
-    pub set_upvalue: extern "C" fn(*mut JitContext, u32, u64) -> i32,
-    /// Ensures a local register is backed by a heap upvalue cell.
-    pub box_local: extern "C" fn(*mut JitContext, u32) -> i32,
+    /// Reads slot `slot` from the context `depth` parent links above the active frame's context.
+    pub load_ctx: extern "C" fn(*mut JitContext, u32, u32) -> u64,
+    /// Writes slot `slot` in the context `depth` parent links above the active frame's context.
+    pub store_ctx: extern "C" fn(*mut JitContext, u32, u32, u64) -> i32,
     /// Reads the active call frame's `this` binding.
     pub load_this: extern "C" fn(*mut JitContext) -> u64,
     /// Allocates and returns a string constant from `proto.constants[idx]`.
@@ -266,11 +258,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     call_host_method: jit_call_host_method,
     call_fast_host: jit_call_fast_host,
     call_fast_getter: jit_call_fast_getter,
-    get_boxed: jit_get_boxed,
-    set_boxed: jit_set_boxed,
-    get_upvalue: jit_get_upvalue,
-    set_upvalue: jit_set_upvalue,
-    box_local: jit_box_local,
+    load_ctx: jit_load_ctx,
+    store_ctx: jit_store_ctx,
     load_this: jit_load_this,
     load_const_str: jit_load_const_str,
     typeof_val: jit_typeof_val,
@@ -1213,7 +1202,7 @@ pub(crate) extern "C" fn jit_call(
                         .is_some_and(|p| p.arguments_reg.is_none())
                 {
                     let callee_proto_id = f.proto_id();
-                    let upvalues = f.upvalues().cloned();
+                    let context = f.context();
                     let bound_this = f.bound_this();
                     let (is_arrow, is_strict) = vm
                         .protos
@@ -1232,7 +1221,7 @@ pub(crate) extern "C" fn jit_call(
                             callee_proto_id,
                             args,
                             effective_this,
-                            upvalues.as_ref(),
+                            context,
                         ) {
                             Some(r) => r,
                             None => vm.call_value(callee, this_val, args),
@@ -1275,7 +1264,7 @@ pub(crate) extern "C" fn jit_call(
                     }
                     let total = b_len + args.len();
                     let callee_proto_id = f.proto_id();
-                    let upvalues = f.upvalues().cloned();
+                    let context = f.context();
                     let fn_bound_this = f.bound_this();
                     vm.push_root(target_val);
                     vm.push_root(bound_this_val);
@@ -1299,7 +1288,7 @@ pub(crate) extern "C" fn jit_call(
                             callee_proto_id,
                             &buf[..total],
                             effective_this,
-                            upvalues.as_ref(),
+                            context,
                         ) {
                             Some(r) => r,
                             None => vm.call_value(callee, this_val, args),
@@ -1322,103 +1311,37 @@ pub(crate) extern "C" fn jit_call(
     )
 }
 
-/// Reads a frame register, dereferencing its heap upvalue cell when boxed.
-pub extern "C" fn jit_get_boxed(ctx: *mut JitContext, reg: u32) -> u64 {
+/// Reads a captured variable slot from the active frame's context chain.
+pub extern "C" fn jit_load_ctx(ctx: *mut JitContext, depth: u32, slot: u32) -> u64 {
     with_ctx_vm(
         ctx,
         JsValue::undefined().to_bits(),
-        |vm, frame_idx, _proto_id| Ok(vm.read_reg(frame_idx, reg as u16).to_bits()),
-    )
-}
-
-/// Writes a frame register, updating its heap upvalue cell when boxed.
-/// Writes a potentially-boxed local register (`frame.boxed` or `reg_stack`) and mirrors
-/// `val_bits` into `ctx.regs_ptr` so single-op fallbacks never overwrite pre-boxed locals.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn jit_set_boxed(ctx: *mut JitContext, reg: u32, val_bits: u64) -> i32 {
-    if !ctx.is_null() {
-        // SAFETY: `ctx` is valid and `reg < reg_count` is guaranteed by JIT register validation.
-        unsafe {
-            let r = reg as usize;
-            if !(*ctx).regs_ptr.is_null() && r < (*ctx).reg_count {
-                *(*ctx).regs_ptr.add(r) = val_bits;
-            }
-        }
-    }
-    with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
-        vm.write_reg(frame_idx, reg as u16, JsValue::from_bits(val_bits));
-        Ok(0)
-    })
-}
-
-/// Reads a captured upvalue slot from the active frame.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn jit_get_upvalue(ctx: *mut JitContext, idx: u32) -> u64 {
-    if ctx.is_null() {
-        return JsValue::undefined().to_bits();
-    }
-    // SAFETY: Caller guarantees `ctx` is valid for the duration of this trampoline call.
-    let (uv_ptr, uv_len, frame_idx) =
-        unsafe { ((*ctx).upvalues_ptr, (*ctx).upvalues_len, (*ctx).frame_idx) };
-    with_ctx_vm(
-        ctx,
-        JsValue::undefined().to_bits(),
-        |vm, _frame_idx, _proto_id| {
-            let uv = if frame_idx == usize::MAX {
-                if !uv_ptr.is_null() && idx < uv_len {
-                    // SAFETY: `uv_ptr` points to the GC-rooted closure's `Rc<[UpvalueId]>` buffer
-                    // with at least `uv_len` elements.
-                    Some(crate::heap::UpvalueId(unsafe { *uv_ptr.add(idx as usize) }))
-                } else {
-                    None
-                }
+        |vm, frame_idx, _proto_id| {
+            let val = vm.load_ctx_slot(frame_idx, depth as u16, slot as u16)?;
+            let val = if val.is_empty() {
+                JsValue::undefined()
             } else {
-                vm.frames
-                    .get(frame_idx)
-                    .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied())
+                val
             };
-            let val = uv
-                .map(|u| vm.heap.get_upvalue(u))
-                .unwrap_or_else(JsValue::undefined);
             Ok(val.to_bits())
         },
     )
 }
 
-/// Writes a captured upvalue slot on the active frame.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn jit_set_upvalue(ctx: *mut JitContext, idx: u32, val_bits: u64) -> i32 {
-    if ctx.is_null() {
-        return 1;
-    }
-    // SAFETY: Caller guarantees `ctx` is valid for the duration of this trampoline call.
-    let (uv_ptr, uv_len, frame_idx) =
-        unsafe { ((*ctx).upvalues_ptr, (*ctx).upvalues_len, (*ctx).frame_idx) };
-    with_ctx_vm(ctx, 1, |vm, _frame_idx, _proto_id| {
-        let uv = if frame_idx == usize::MAX {
-            if !uv_ptr.is_null() && idx < uv_len {
-                // SAFETY: `uv_ptr` points to the GC-rooted closure's `Rc<[UpvalueId]>` buffer
-                // with at least `uv_len` elements.
-                Some(crate::heap::UpvalueId(unsafe { *uv_ptr.add(idx as usize) }))
-            } else {
-                None
-            }
-        } else {
-            vm.frames
-                .get(frame_idx)
-                .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied())
-        };
-        if let Some(u) = uv {
-            vm.heap.set_upvalue(u, JsValue::from_bits(val_bits));
-        }
-        Ok(0)
-    })
-}
-
-/// Boxes a local register into a heap upvalue cell if not already boxed.
-pub extern "C" fn jit_box_local(ctx: *mut JitContext, reg: u32) -> i32 {
-    with_ctx_vm_gc_retry(ctx, 1, &[], |vm, frame_idx, _proto_id| {
-        vm.exec_box_local(frame_idx, reg as u16)?;
+/// Writes a captured variable slot in the active frame's context chain.
+pub extern "C" fn jit_store_ctx(
+    ctx: *mut JitContext,
+    depth: u32,
+    slot: u32,
+    val_bits: u64,
+) -> i32 {
+    with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
+        vm.store_ctx_slot(
+            frame_idx,
+            depth as u16,
+            slot as u16,
+            JsValue::from_bits(val_bits),
+        )?;
         Ok(0)
     })
 }

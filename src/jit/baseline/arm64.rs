@@ -568,8 +568,8 @@ const OFF_FAST_STATUS: usize = offset_of!(JitContext, fast_status);
 
 const OFF_EXEC_SINGLE_OP: usize = offset_of!(JitHelpers, exec_single_op);
 const OFF_IS_TRUTHY: usize = offset_of!(JitHelpers, is_truthy);
-const OFF_GET_UPVALUE: usize = offset_of!(JitHelpers, get_upvalue);
-const OFF_SET_UPVALUE: usize = offset_of!(JitHelpers, set_upvalue);
+const OFF_LOAD_CTX: usize = offset_of!(JitHelpers, load_ctx);
+const OFF_STORE_CTX: usize = offset_of!(JitHelpers, store_ctx);
 const OFF_LOAD_CONST_STR: usize = offset_of!(JitHelpers, load_const_str);
 const OFF_GET_GLOBAL: usize = offset_of!(JitHelpers, get_global);
 const OFF_SET_GLOBAL: usize = offset_of!(JitHelpers, set_global);
@@ -1000,24 +1000,26 @@ impl Arm64BaselineEmitter {
         self.patch_b19(ok, ok_pos);
     }
 
-    fn emit_get_upvalue(&mut self, dst: u16, idx: u16) {
+    fn emit_load_ctx(&mut self, dst: u16, depth: u16, slot: u16) {
         self.a.str_u64(FUEL, CTX, OFF_FUEL);
         self.a.mov_rr(Reg::X0, CTX);
-        self.a.mov_imm64(Reg::X1, u64::from(idx));
+        self.a.mov_imm64(Reg::X1, u64::from(depth));
+        self.a.mov_imm64(Reg::X2, u64::from(slot));
         self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
-        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_GET_UPVALUE);
+        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_LOAD_CTX);
         self.a.blr(Reg::X16);
         reload_cached_ptrs(&mut self.a);
         self.a.str_u64(Reg::X0, REGS, reg_off(dst));
     }
 
-    fn emit_set_upvalue(&mut self, pc: u32, idx: u16, src: u16) {
+    fn emit_store_ctx(&mut self, pc: u32, depth: u16, slot: u16, src: u16) {
         self.a.str_u64(FUEL, CTX, OFF_FUEL);
-        self.a.ldr_u64(Reg::X2, REGS, reg_off(src));
+        self.a.ldr_u64(Reg::X3, REGS, reg_off(src));
         self.a.mov_rr(Reg::X0, CTX);
-        self.a.mov_imm64(Reg::X1, u64::from(idx));
+        self.a.mov_imm64(Reg::X1, u64::from(depth));
+        self.a.mov_imm64(Reg::X2, u64::from(slot));
         self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
-        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_SET_UPVALUE);
+        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_STORE_CTX);
         self.a.blr(Reg::X16);
         reload_cached_ptrs(&mut self.a);
         self.emit_check_i32_error(pc);
@@ -2106,8 +2108,8 @@ pub(crate) fn compile_baseline_arm64_bytes(
                 argc,
                 call_ic_idx,
             ),
-            OpCode::GetUpvalue { dst, idx } => e.emit_get_upvalue(dst, idx),
-            OpCode::SetUpvalue { idx, src } => e.emit_set_upvalue(pc, idx, src),
+            OpCode::LoadCtx { dst, depth, slot } => e.emit_load_ctx(dst, depth, slot),
+            OpCode::StoreCtx { depth, slot, src } => e.emit_store_ctx(pc, depth, slot, src),
             OpCode::Jump { target } => {
                 let j = e.a.b_rel26();
                 e.pc_patches.push((j, target));
@@ -2350,7 +2352,6 @@ mod tests {
                 Constant::String("hello".into()),
             ]),
             const_keys: std::sync::Arc::from(Vec::new()),
-            upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),
             call_ics: Vec::new(),

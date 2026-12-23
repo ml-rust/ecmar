@@ -1,4 +1,21 @@
-//! Compiler state, register allocation, lexical scopes, and upvalue resolution.
+//! Compiler state, register allocation, lexical scopes, and captured-variable contexts.
+//!
+//! # Captured variables
+//!
+//! A binding that an inner function references lives in a heap context, not a register.
+//! Each scope with at least one captured binding owns one context (`PushContext` at scope
+//! entry, `PopContext` at exit). Closures capture the frame's current context, and code
+//! reaches a binding with `LoadCtx`/`StoreCtx` by walking `depth` parent links.
+//!
+//! The compiler is single-pass, so it learns that a binding is captured only when an inner
+//! function resolves it. Each function therefore compiles under a [`CapturePlan`]. When an
+//! inner function captures a register binding, the owning function records it and recompiles
+//! with the grown plan. Declaration and scope ordinals are stable across passes, so the plan
+//! keys on them. Plans are cached per function AST node so nested functions converge in one
+//! extra pass.
+//!
+//! Direct `eval` code runs in the global scope in this engine, so it never reads locals and
+//! needs no name map.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +28,7 @@ pub(super) fn next_super_name() -> String {
 }
 
 use crate::ast::{ClassField, ClassMethod, Expr, Program, Stmt};
-use crate::bytecode::{Constant, FunctionProto, OpCode, TemplateSite, Tier, UpvalueDesc};
+use crate::bytecode::{Constant, FunctionProto, LazyCapture, OpCode, TemplateSite, Tier};
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::PropertyIc;
 
@@ -22,9 +39,57 @@ pub(super) struct Local {
     pub(super) depth: u32,
     pub(super) reg: u16,
     pub(super) is_const: bool,
-    pub(super) is_captured: bool,
-    pub(super) is_boxed: bool,
     pub(super) is_tdz: bool,
+    /// Declaration ordinal inside the function, stable across compile passes.
+    pub(super) decl_id: u32,
+    /// Context slot when an inner function captures this binding.
+    pub(super) ctx_slot: Option<u16>,
+    /// The binding started in TDZ (`let`/`const`/`class`), so closure accesses check the hole.
+    pub(super) lexical: bool,
+}
+
+/// One active lexical scope of a function.
+#[derive(Debug, Clone)]
+pub(super) struct ScopeFrame {
+    /// Scope ordinal inside the function, stable across compile passes (root is 0).
+    pub(super) id: u32,
+    /// PC of this scope's `PushContext` when the scope owns a context.
+    pub(super) ctx_push_pc: Option<usize>,
+    /// Context slots handed out so far.
+    pub(super) ctx_slots: u16,
+}
+
+/// Capture decisions one compile pass of a function follows.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CapturePlan {
+    /// Declaration ids stored in contexts.
+    pub(super) decls: HashSet<u32>,
+    /// Scope ids that own a context.
+    pub(super) scopes: HashSet<u32>,
+}
+
+/// Context location of a binding owned by an enclosing function (or a lazy capture).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CtxRef {
+    /// Parent links from the current context.
+    pub(super) depth: u16,
+    /// Slot inside the target context.
+    pub(super) slot: u16,
+    /// Binding is `const`.
+    pub(super) is_const: bool,
+    /// Accesses must check for the TDZ hole.
+    pub(super) tdz: bool,
+}
+
+/// Maximum compile passes per function before capture analysis reports an internal error.
+pub(super) const MAX_CAPTURE_PASSES: u32 = 32;
+
+/// Name prefix of the script frame's hidden TDZ flag locals.
+const SCRIPT_TDZ_FLAG_PREFIX: &str = "\0tdz:";
+
+/// Returns the hidden local name of the script TDZ flag for top-level lexical `name`.
+fn script_tdz_flag_name(name: &str) -> String {
+    format!("{SCRIPT_TDZ_FLAG_PREFIX}{name}")
 }
 
 /// Active loop or switch patch lists for `break` and `continue`.
@@ -69,18 +134,25 @@ pub(super) struct FuncState {
     pub(super) call_ics: Vec<crate::ic::CallIc>,
     pub(super) template_sites: Vec<TemplateSite>,
     pub(super) locals: Vec<Local>,
-    pub(super) upvalues: Vec<UpvalueDesc>,
-    /// Pre-assigned outer binding names when materializing a lazy function prototype.
-    pub(super) prebound_upvalues: Vec<String>,
+    /// Outer bindings reachable through the closure context when materializing a lazy prototype.
+    pub(super) prebound: Vec<LazyCapture>,
     pub(super) scope_depth: u32,
+    /// Active scopes; index equals scope depth, index 0 is the function root.
+    pub(super) scopes: Vec<ScopeFrame>,
+    pub(super) next_scope_id: u32,
+    pub(super) next_decl_id: u32,
+    /// Capture decisions this pass follows.
+    pub(super) capture_plan: CapturePlan,
+    /// Scope id of every declaration made in this pass, indexed by declaration id.
+    pub(super) decl_scopes: Vec<u32>,
+    /// Register declarations that inner functions captured during this pass.
+    pub(super) discovered_captures: HashSet<u32>,
     pub(super) with_depth: u32,
     /// `with_depth` inherited from the enclosing function frame; when
     /// `with_depth > outer_with_depth`, a `with` block is active inside the current frame.
     pub(super) outer_with_depth: u32,
-    pub(super) closure_loop_depth: u32,
     pub(super) next_reg: u16,
     pub(super) max_reg: u16,
-    pub(super) boxed_reg_watermark: u16,
     pub(super) loops: Vec<LoopCtx>,
     pub(super) try_stack: Vec<TryCtx>,
     pub(super) pending_labels: Vec<String>,
@@ -144,15 +216,22 @@ impl FuncState {
             call_ics: Vec::new(),
             template_sites: Vec::new(),
             locals: Vec::new(),
-            upvalues: Vec::new(),
-            prebound_upvalues: Vec::new(),
+            prebound: Vec::new(),
             scope_depth: 0,
+            scopes: vec![ScopeFrame {
+                id: 0,
+                ctx_push_pc: None,
+                ctx_slots: 0,
+            }],
+            next_scope_id: 1,
+            next_decl_id: 0,
+            capture_plan: CapturePlan::default(),
+            decl_scopes: Vec::new(),
+            discovered_captures: HashSet::new(),
             with_depth: 0,
             outer_with_depth: 0,
-            closure_loop_depth: 0,
             next_reg: 0,
             max_reg: 0,
-            boxed_reg_watermark: 0,
             loops: Vec::new(),
             try_stack: Vec::new(),
             pending_labels: Vec::new(),
@@ -185,10 +264,6 @@ impl FuncState {
         Ok(reg)
     }
 
-    pub(super) fn mark_boxed_reg(&mut self, reg: u16) {
-        self.boxed_reg_watermark = self.boxed_reg_watermark.max(reg.saturating_add(1));
-    }
-
     pub(super) fn restore_regs(&mut self, saved: u16) {
         let local_watermark = self
             .locals
@@ -196,7 +271,72 @@ impl FuncState {
             .map(|l| l.reg.saturating_add(1))
             .max()
             .unwrap_or(0);
-        self.next_reg = saved.max(self.boxed_reg_watermark).max(local_watermark);
+        self.next_reg = saved.max(local_watermark);
+    }
+
+    /// Emits the root `PushContext` when the capture plan gives the function root a context.
+    ///
+    /// Must run before any other instruction of the function.
+    pub(super) fn open_root_context(&mut self) {
+        if self.capture_plan.scopes.contains(&0)
+            && let Some(root) = self.scopes.first_mut()
+            && root.ctx_push_pc.is_none()
+        {
+            let pc = self.code.len();
+            self.code.push(OpCode::PushContext { slots: 0 });
+            root.ctx_push_pc = Some(pc);
+        }
+    }
+
+    /// Counts contexts owned by scopes deeper than `depth`.
+    pub(super) fn ctx_scopes_above(&self, depth: u32) -> u32 {
+        self.scopes
+            .iter()
+            .skip(depth as usize + 1)
+            .filter(|s| s.ctx_push_pc.is_some())
+            .count() as u32
+    }
+
+    /// Returns `true` when the innermost scope owns a context.
+    pub(super) fn current_scope_has_context(&self) -> bool {
+        self.scopes.last().is_some_and(|s| s.ctx_push_pc.is_some())
+    }
+
+    /// Counts all contexts the active scopes own.
+    pub(super) fn active_ctx_count(&self) -> u32 {
+        self.scopes
+            .iter()
+            .filter(|s| s.ctx_push_pc.is_some())
+            .count() as u32
+    }
+
+    /// Writes the final slot count into a scope's `PushContext`.
+    fn patch_ctx_slots(&mut self, scope: &ScopeFrame) {
+        if let Some(pc) = scope.ctx_push_pc
+            && let Some(OpCode::PushContext { slots }) = self.code.get_mut(pc)
+        {
+            *slots = scope.ctx_slots;
+        }
+    }
+
+    /// Returns the plan for the next pass when inner functions captured register bindings.
+    pub(super) fn next_capture_plan(&self) -> Option<CapturePlan> {
+        if self.discovered_captures.is_empty() {
+            return None;
+        }
+        let mut plan = self.capture_plan.clone();
+        plan.decls.extend(self.discovered_captures.iter().copied());
+        plan.scopes = plan
+            .decls
+            .iter()
+            .filter_map(|d| self.decl_scopes.get(*d as usize).copied())
+            .collect();
+        Some(plan)
+    }
+
+    /// Returns the capture plan this pass followed (for reuse as a hint).
+    pub(super) fn final_capture_plan(&self) -> CapturePlan {
+        self.capture_plan.clone()
     }
 
     pub(super) fn add_const(&mut self, c: Constant) -> EcmaResult<u16> {
@@ -270,7 +410,11 @@ impl FuncState {
         }
     }
 
-    pub(super) fn finish(self) -> FunctionProto {
+    pub(super) fn finish(mut self) -> FunctionProto {
+        let open_scopes = self.scopes.clone();
+        for scope in &open_scopes {
+            self.patch_ctx_slots(scope);
+        }
         let has_loop = self
             .code
             .iter()
@@ -289,7 +433,6 @@ impl FuncState {
             code: std::sync::Arc::new(self.code),
             constants: std::sync::Arc::new(self.constants),
             const_keys: std::sync::Arc::from(Vec::new()),
-            upvalues: self.upvalues,
             live_proto_ics: if self.ics.is_empty() {
                 Box::new([])
             } else {
@@ -345,6 +488,20 @@ pub struct Compiler {
     pub(super) exported_bindings: HashMap<String, String>,
     /// Stack of lexical private-name environments for enclosing classes.
     pub(super) private_scopes: Vec<PrivateScope>,
+    /// Final capture plans of compiled functions, keyed by [`capture_hint_key`].
+    pub(super) capture_hints: HashMap<(usize, usize, usize, usize), CapturePlan>,
+}
+
+/// Builds the capture-hint cache key for a function AST node.
+///
+/// A wrong hit only costs speed: the fixed-point loop still adds missing captures.
+pub(super) fn capture_hint_key(func: &crate::ast::FuncDecl) -> (usize, usize, usize, usize) {
+    (
+        std::ptr::from_ref(func) as usize,
+        func.body.as_ptr() as usize,
+        func.body.len(),
+        func.params.len(),
+    )
 }
 
 impl Compiler {
@@ -379,7 +536,21 @@ impl Compiler {
         let is_async = program.is_module && has_top_level_await(&program.body);
         let is_strict = program.is_module || has_use_strict_directive(&program.body);
         let mut compiler = Self {
-            funcs: vec![FuncState::new(
+            funcs: Vec::new(),
+            finished: Vec::new(),
+            is_module: program.is_module,
+            module_ns_global,
+            imported_bindings,
+            exported_bindings,
+            private_scopes: Vec::new(),
+            capture_hints: HashMap::new(),
+        };
+        let mut plan = CapturePlan::default();
+        for _ in 0..MAX_CAPTURE_PASSES {
+            compiler.funcs.clear();
+            compiler.finished.clear();
+            compiler.private_scopes.clear();
+            let mut state = FuncState::new(
                 Some(if program.is_module {
                     "<module>".into()
                 } else {
@@ -390,15 +561,29 @@ impl Compiler {
                 false,
                 false,
                 is_strict,
-            )],
-            finished: Vec::new(),
-            is_module: program.is_module,
-            module_ns_global,
-            imported_bindings,
-            exported_bindings,
-            private_scopes: Vec::new(),
-        };
+            );
+            state.capture_plan = plan;
+            state.open_root_context();
+            compiler.funcs.push(state);
+            let entry_state = compiler.compile_program_pass(program, is_strict)?;
+            if let Some(next) = entry_state.next_capture_plan() {
+                plan = next;
+                continue;
+            }
+            let entry_id = compiler.finished.len() as u32;
+            compiler.finished.push(entry_state.finish());
+            return Ok((compiler.finished, entry_id));
+        }
+        Err(EcmaError::SyntaxError(
+            "Internal compiler error: captured-variable analysis did not converge".into(),
+        ))
+    }
 
+    /// Compiles one pass of a script or module body into the pushed root frame.
+    ///
+    /// Returns the popped root frame state.
+    fn compile_program_pass(&mut self, program: &Program, is_strict: bool) -> EcmaResult<FuncState> {
+        let compiler = self;
         let result_reg = compiler.cur_mut()?.alloc_reg()?;
         compiler
             .cur_mut()?
@@ -510,13 +695,10 @@ impl Compiler {
         }
 
         compiler.cur_mut()?.emit(OpCode::Return { src: result_reg });
-        let entry_state = compiler
+        compiler
             .funcs
             .pop()
-            .ok_or_else(|| EcmaError::SyntaxError("Missing script compiler frame".into()))?;
-        let entry_id = compiler.finished.len() as u32;
-        compiler.finished.push(entry_state.finish());
-        Ok((compiler.finished, entry_id))
+            .ok_or_else(|| EcmaError::SyntaxError("Missing script compiler frame".into()))
     }
 
     pub(super) fn compile_script_stmt(&mut self, stmt: &Stmt, result_reg: u16) -> EcmaResult<()> {
@@ -633,38 +815,51 @@ impl Compiler {
             .ok_or_else(|| EcmaError::SyntaxError("Compiler frame stack empty".into()))
     }
 
+    /// Opens a nested scope; emits `PushContext` when the capture plan gives it a context.
     pub(super) fn push_scope(&mut self) -> EcmaResult<()> {
-        self.cur_mut()?.scope_depth += 1;
+        let state = self.cur_mut()?;
+        state.scope_depth += 1;
+        let id = state.next_scope_id;
+        state.next_scope_id += 1;
+        let ctx_push_pc = state
+            .capture_plan
+            .scopes
+            .contains(&id)
+            .then(|| state.emit(OpCode::PushContext { slots: 0 }));
+        state.scopes.push(ScopeFrame {
+            id,
+            ctx_push_pc,
+            ctx_slots: 0,
+        });
         Ok(())
     }
 
+    /// Closes the innermost scope; emits `PopContext` when the scope owns a context.
     pub(super) fn pop_scope(&mut self) -> EcmaResult<()> {
         let state = self.cur_mut()?;
         let depth = state.scope_depth;
         while state.locals.last().is_some_and(|l| l.depth == depth) {
-            if let Some(local) = state.locals.pop()
-                && (local.is_boxed || local.is_captured)
-            {
-                state.emit(OpCode::CloseLocal { reg: local.reg });
+            state.locals.pop();
+        }
+        if depth > 0
+            && let Some(scope) = state.scopes.pop()
+        {
+            state.patch_ctx_slots(&scope);
+            if scope.ctx_push_pc.is_some() {
+                state.emit(OpCode::PopContext);
             }
         }
         state.scope_depth = depth.saturating_sub(1);
         Ok(())
     }
 
-    pub(super) fn emit_close_locals_above(&mut self, target_depth: u32) -> EcmaResult<()> {
-        let regs: Vec<u16> = self
-            .cur()?
-            .locals
-            .iter()
-            .rev()
-            .take_while(|l| l.depth > target_depth)
-            .filter(|l| l.is_boxed || l.is_captured)
-            .map(|l| l.reg)
-            .collect();
+    /// Emits a `PopContext` for every context owned by scopes deeper than `target_depth`.
+    ///
+    /// Used before `break`/`continue` jumps that leave those scopes.
+    pub(super) fn emit_pop_contexts_above(&mut self, target_depth: u32) -> EcmaResult<()> {
         let state = self.cur_mut()?;
-        for reg in regs {
-            state.emit(OpCode::CloseLocal { reg });
+        for _ in 0..state.ctx_scopes_above(target_depth) {
+            state.emit(OpCode::PopContext);
         }
         Ok(())
     }
@@ -673,14 +868,34 @@ impl Compiler {
         let state = self.cur_mut()?;
         let reg = state.alloc_reg()?;
         let depth = state.scope_depth;
+        let decl_id = state.next_decl_id;
+        state.next_decl_id += 1;
+        let scope_idx = state.scopes.len().saturating_sub(1);
+        let scope_id = state.scopes.get(scope_idx).map_or(0, |s| s.id);
+        state.decl_scopes.push(scope_id);
+        let ctx_slot = if state.capture_plan.decls.contains(&decl_id) {
+            match state.scopes.get_mut(scope_idx) {
+                Some(scope) if scope.ctx_push_pc.is_some() => {
+                    let slot = scope.ctx_slots;
+                    scope.ctx_slots = slot
+                        .checked_add(1)
+                        .ok_or_else(|| EcmaError::RangeError("Context slot overflow".into()))?;
+                    Some(slot)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         state.locals.push(Local {
             name: name.to_owned(),
             depth,
             reg,
             is_const,
-            is_captured: false,
-            is_boxed: false,
             is_tdz: false,
+            decl_id,
+            ctx_slot,
+            lexical: false,
         });
         Ok(reg)
     }
@@ -690,10 +905,88 @@ impl Compiler {
             for local in state.locals.iter_mut().rev() {
                 if local.reg == reg {
                     local.is_tdz = is_tdz;
+                    if is_tdz {
+                        local.lexical = true;
+                    }
                     break;
                 }
             }
         }
+    }
+
+    /// Returns the `(depth, slot)` context location of the current-frame local in `reg`.
+    pub(super) fn local_ctx_loc(&self, reg: u16) -> Option<(u16, u16)> {
+        let state = self.funcs.last()?;
+        let local = state.locals.iter().rev().find(|l| l.reg == reg)?;
+        let slot = local.ctx_slot?;
+        let depth = u16::try_from(state.ctx_scopes_above(local.depth)).ok()?;
+        Some((depth, slot))
+    }
+
+    /// Copies a local's register into its context slot when the binding is captured.
+    ///
+    /// Call after every direct register write that initializes or updates a binding.
+    pub(super) fn emit_sync_local(&mut self, reg: u16) -> EcmaResult<()> {
+        if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+            self.cur_mut()?.emit(OpCode::StoreCtx {
+                depth,
+                slot,
+                src: reg,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reloads a captured local's register from its context slot before a direct register read.
+    pub(super) fn emit_load_local(&mut self, reg: u16) -> EcmaResult<()> {
+        if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+            self.cur_mut()?.emit(OpCode::LoadCtx {
+                dst: reg,
+                depth,
+                slot,
+            });
+        }
+        Ok(())
+    }
+
+    /// Emits a read of an enclosing-function binding into `dst`.
+    pub(super) fn emit_load_ctx_ref(&mut self, b: CtxRef, dst: u16, name: &str) -> EcmaResult<()> {
+        if b.tdz {
+            let name_idx = self.cur_mut()?.add_string_const(name)?;
+            self.cur_mut()?.emit(OpCode::LoadCtxChecked {
+                dst,
+                depth: b.depth,
+                slot: b.slot,
+                name_idx,
+            });
+        } else {
+            self.cur_mut()?.emit(OpCode::LoadCtx {
+                dst,
+                depth: b.depth,
+                slot: b.slot,
+            });
+        }
+        Ok(())
+    }
+
+    /// Emits a write of `src` into an enclosing-function binding.
+    pub(super) fn emit_store_ctx_ref(&mut self, b: CtxRef, src: u16, name: &str) -> EcmaResult<()> {
+        if b.tdz {
+            let name_idx = self.cur_mut()?.add_string_const(name)?;
+            self.cur_mut()?.emit(OpCode::StoreCtxChecked {
+                depth: b.depth,
+                slot: b.slot,
+                src,
+                name_idx,
+            });
+        } else {
+            self.cur_mut()?.emit(OpCode::StoreCtx {
+                depth: b.depth,
+                slot: b.slot,
+                src,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn resolve_private_name(&self, name: &str) -> String {
@@ -1037,8 +1330,8 @@ impl Compiler {
             _ => return Ok(()),
         };
         for name in names {
+            let flag_reg = self.declare_local(&script_tdz_flag_name(&name), false)?;
             let state = self.cur_mut()?;
-            let flag_reg = state.alloc_reg()?;
             state.emit(OpCode::LoadBool {
                 dst: flag_reg,
                 val: false,
@@ -1049,7 +1342,7 @@ impl Compiler {
     }
 
     pub(super) fn clear_script_tdz(&mut self, name: &str) {
-        if let Some(state) = self.funcs.last_mut() {
+        let flag_reg = if let Some(state) = self.funcs.last_mut() {
             state.script_tdz.remove(name);
             if state.is_script
                 && let Some(&flag_reg) = state.script_tdz_flags.get(name)
@@ -1058,7 +1351,15 @@ impl Compiler {
                     dst: flag_reg,
                     val: true,
                 });
+                Some(flag_reg)
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(reg) = flag_reg {
+            let _ = self.emit_sync_local(reg);
         }
     }
 
@@ -1083,16 +1384,14 @@ impl Compiler {
         true
     }
 
-    pub(super) fn resolve_script_tdz_flag_upvalue(&mut self, name: &str) -> Option<u16> {
+    /// Resolves the script frame's TDZ flag for top-level lexical `name` from an inner function.
+    pub(super) fn resolve_script_tdz_flag(&mut self, name: &str) -> Option<CtxRef> {
         if self.funcs.len() <= 1 {
             return None;
         }
-        let flag_reg = self.funcs.first()?.script_tdz_flags.get(name).copied()?;
-        let mut prev_uv = self.add_upvalue(1, UpvalueDesc::Local(flag_reg))?;
-        for idx in 2..self.funcs.len() {
-            prev_uv = self.add_upvalue(idx, UpvalueDesc::Upvalue(prev_uv))?;
-        }
-        Some(prev_uv)
+        self.funcs.first()?.script_tdz_flags.get(name)?;
+        let frame_idx = self.funcs.len() - 1;
+        self.resolve_outer_binding(frame_idx, &script_tdz_flag_name(name))
     }
 
     pub(super) fn predeclare_script_tdz(&mut self, stmts: &[Stmt]) {
@@ -1226,15 +1525,15 @@ impl Compiler {
     pub(super) fn emit_read_derived_slot(&mut self, name: &str, dst: u16) -> EcmaResult<()> {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, _)) = self.resolve_local_at(frame_idx, name) {
-            if reg != dst {
+            if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                self.cur_mut()?.emit(OpCode::LoadCtx { dst, depth, slot });
+            } else if reg != dst {
                 self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
             }
             return Ok(());
         }
-        if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
-            self.cur_mut()?
-                .emit(OpCode::GetUpvalue { dst, idx: uv_idx });
-            return Ok(());
+        if let Some(b) = self.resolve_outer_binding(frame_idx, name) {
+            return self.emit_load_ctx_ref(b, dst, name);
         }
         self.emit_throw_ref_error(
             "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
@@ -1244,15 +1543,16 @@ impl Compiler {
     pub(super) fn emit_write_derived_slot(&mut self, name: &str, src: u16) -> EcmaResult<()> {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, _)) = self.resolve_local_at(frame_idx, name) {
-            if reg != src {
+            if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                self.cur_mut()?
+                    .emit(OpCode::StoreCtx { depth, slot, src });
+            } else if reg != src {
                 self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
             }
             return Ok(());
         }
-        if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
-            self.cur_mut()?
-                .emit(OpCode::SetUpvalue { idx: uv_idx, src });
-            return Ok(());
+        if let Some(b) = self.resolve_outer_binding(frame_idx, name) {
+            return self.emit_store_ctx_ref(b, src, name);
         }
         Ok(())
     }
@@ -1311,10 +1611,10 @@ impl Compiler {
 
     pub(super) fn lookup_local_in_scope(&self, name: &str) -> Option<(u16, bool)> {
         let state = self.funcs.last()?;
-        if state.is_script {
+        let depth = state.scope_depth;
+        if state.is_script && depth == 0 {
             return None;
         }
-        let depth = state.scope_depth;
         for local in state.locals.iter().rev() {
             if local.depth != depth {
                 break;
@@ -1326,69 +1626,91 @@ impl Compiler {
         None
     }
 
-    pub(super) fn resolve_local_at(&self, frame_idx: usize, name: &str) -> Option<(u16, bool)> {
+    /// Finds the innermost visible local named `name` in frame `frame_idx`.
+    ///
+    /// Top-level script bindings are globals, so depth-0 script locals are skipped
+    /// except the compiler's script TDZ flags.
+    fn find_local_pos(&self, frame_idx: usize, name: &str) -> Option<usize> {
         let state = self.funcs.get(frame_idx)?;
-        for local in state.locals.iter().rev() {
-            if state.is_script && local.depth == 0 {
-                continue;
-            }
-            if local.name == name {
-                return Some((local.reg, local.is_const));
-            }
-        }
-        None
+        state.locals.iter().rposition(|local| {
+            local.name == name
+                && !(state.is_script
+                    && local.depth == 0
+                    && !local.name.starts_with(SCRIPT_TDZ_FLAG_PREFIX))
+        })
     }
 
-    pub(super) fn resolve_upvalue_at(&mut self, frame_idx: usize, name: &str) -> Option<u16> {
-        if frame_idx == 0 {
-            return self
-                .funcs
-                .first()
-                .and_then(|s| s.prebound_upvalues.iter().position(|n| n == name))
-                .and_then(|pos| u16::try_from(pos).ok());
-        }
-        let parent_idx = frame_idx - 1;
-        if let Some((reg, _)) = self.resolve_local_at(parent_idx, name) {
-            if let Some(parent) = self.funcs.get_mut(parent_idx) {
-                for local in parent.locals.iter_mut().rev() {
-                    if local.reg == reg {
-                        local.is_captured = true;
-                        break;
-                    }
-                }
-            }
-            return self.add_upvalue(frame_idx, UpvalueDesc::Local(reg));
-        }
-
-        let parent_uv = self.resolve_upvalue_at(parent_idx, name)?;
-        self.add_upvalue(frame_idx, UpvalueDesc::Upvalue(parent_uv))
+    pub(super) fn resolve_local_at(&self, frame_idx: usize, name: &str) -> Option<(u16, bool)> {
+        let pos = self.find_local_pos(frame_idx, name)?;
+        let local = self.funcs.get(frame_idx)?.locals.get(pos)?;
+        Some((local.reg, local.is_const))
     }
 
-    fn add_upvalue(&mut self, frame_idx: usize, desc: UpvalueDesc) -> Option<u16> {
-        let state = self.funcs.get_mut(frame_idx)?;
-        if let Some(pos) = state.upvalues.iter().position(|d| *d == desc) {
-            return Some(pos as u16);
+    /// Resolves `name` in an enclosing function of frame `frame_idx` (or a lazy capture).
+    ///
+    /// A register binding found in an enclosing frame is recorded as captured, and that
+    /// frame recompiles; the returned location is then a placeholder for the discarded pass.
+    pub(super) fn resolve_outer_binding(&mut self, frame_idx: usize, name: &str) -> Option<CtxRef> {
+        let depth = self.funcs.get(frame_idx)?.active_ctx_count();
+        self.resolve_ctx_from(frame_idx.checked_sub(1), depth, name)
+    }
+
+    /// Resolves `name` for a closure created in frame `frame_idx`.
+    ///
+    /// The location is relative to the context the closure captures.
+    pub(super) fn resolve_closure_capture(
+        &mut self,
+        frame_idx: usize,
+        name: &str,
+    ) -> Option<CtxRef> {
+        self.resolve_ctx_from(Some(frame_idx), 0, name)
+    }
+
+    /// Walks frames `start..=0`, then the root frame's lazy captures, accumulating `depth`.
+    fn resolve_ctx_from(
+        &mut self,
+        start: Option<usize>,
+        mut depth: u32,
+        name: &str,
+    ) -> Option<CtxRef> {
+        let mut next = start;
+        while let Some(j) = next {
+            if let Some(pos) = self.find_local_pos(j, name) {
+                let state = self.funcs.get_mut(j)?;
+                let local = state.locals.get(pos)?;
+                let (is_const, tdz, decl_id, local_depth) =
+                    (local.is_const, local.lexical, local.decl_id, local.depth);
+                let Some(slot) = local.ctx_slot else {
+                    state.discovered_captures.insert(decl_id);
+                    return Some(CtxRef {
+                        depth: 0,
+                        slot: 0,
+                        is_const,
+                        tdz,
+                    });
+                };
+                depth += state.ctx_scopes_above(local_depth);
+                return Some(CtxRef {
+                    depth: u16::try_from(depth).ok()?,
+                    slot,
+                    is_const,
+                    tdz,
+                });
+            }
+            depth += self.funcs.get(j)?.active_ctx_count();
+            next = j.checked_sub(1);
         }
-        let idx = u16::try_from(state.upvalues.len()).ok()?;
-        state.upvalues.push(desc);
-        Some(idx)
+        let cap = self.funcs.first()?.prebound.iter().find(|c| c.name == name)?;
+        Some(CtxRef {
+            depth: u16::try_from(depth + u32::from(cap.depth)).ok()?,
+            slot: cap.slot,
+            is_const: cap.is_const,
+            tdz: cap.tdz,
+        })
     }
 
     pub(super) fn alloc_temp(&mut self) -> EcmaResult<u16> {
         self.cur_mut()?.alloc_reg()
-    }
-
-    pub(super) fn emit_box_local(&mut self, reg: u16) -> EcmaResult<()> {
-        let state = self.cur_mut()?;
-        for local in state.locals.iter_mut().rev() {
-            if local.reg == reg {
-                local.is_boxed = true;
-                break;
-            }
-        }
-        state.mark_boxed_reg(reg);
-        state.emit(OpCode::BoxLocal { reg });
-        Ok(())
     }
 
     pub(super) fn with_saved_regs<F, T>(&mut self, f: F) -> EcmaResult<T>

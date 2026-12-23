@@ -391,7 +391,8 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
         | OpCode::JumpIfNullish { .. }
         | OpCode::JumpIfUndef { .. }
         | OpCode::SetGlobal { .. }
-        | OpCode::SetUpvalue { .. }
+        | OpCode::StoreCtx { .. }
+        | OpCode::StoreCtxChecked { .. }
         | OpCode::SetPropIc { .. }
         | OpCode::DefineOwnPropIc { .. }
         | OpCode::SetIndex { .. } => None,
@@ -433,7 +434,8 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
         | OpCode::GetPropIc { dst, .. }
         | OpCode::GetIndex { dst, .. }
         | OpCode::GetGlobal { dst, .. }
-        | OpCode::GetUpvalue { dst, .. }
+        | OpCode::LoadCtx { dst, .. }
+        | OpCode::LoadCtxChecked { dst, .. }
         | OpCode::NewObject { dst }
         | OpCode::NewArray { dst, .. }
         | OpCode::In { dst, .. }
@@ -498,8 +500,11 @@ fn is_disallowed_loop_op(op: OpCode, proto: &FunctionProto) -> bool {
             | OpCode::NewSpread { .. }
             | OpCode::PushTry { .. }
             | OpCode::EndFinally { .. }
-            | OpCode::BoxLocal { .. }
-            | OpCode::CloseLocal { .. }
+            | OpCode::PushContext { .. }
+            | OpCode::PopContext
+            | OpCode::CopyContext
+            | OpCode::LoadCtxChecked { .. }
+            | OpCode::StoreCtxChecked { .. }
     )
 }
 
@@ -684,7 +689,8 @@ fn find_virtual_allocs(
                         | OpCode::DefineOwnPropIc { .. }
                         | OpCode::SetIndex { .. }
                         | OpCode::SetGlobal { .. }
-                        | OpCode::SetUpvalue { .. }
+                        | OpCode::StoreCtx { .. }
+                        | OpCode::StoreCtxChecked { .. }
                         | OpCode::JumpIfFalse { .. }
                         | OpCode::JumpIfTrue { .. }
                         | OpCode::JumpIfNullish { .. }
@@ -1588,7 +1594,8 @@ pub fn analyze(
                         }
                         OpCode::Return { src }
                         | OpCode::SetGlobal { src, .. }
-                        | OpCode::SetUpvalue { src, .. } => {
+                        | OpCode::StoreCtx { src, .. }
+                        | OpCode::StoreCtxChecked { src, .. } => {
                             ta_other_use |= reg_bit(src);
                         }
                         _ => {
@@ -1804,7 +1811,8 @@ pub fn analyze(
                 }
                 OpCode::Return { src }
                 | OpCode::SetGlobal { src, .. }
-                | OpCode::SetUpvalue { src, .. } => {
+                | OpCode::StoreCtx { src, .. }
+                | OpCode::StoreCtxChecked { src, .. } => {
                     reads_other_ctx |= reg_bit(src);
                 }
                 other => {
@@ -2228,7 +2236,6 @@ mod tests {
             code: std::sync::Arc::new(code),
             constants: std::sync::Arc::new(constants),
             const_keys: std::sync::Arc::from(Vec::new()),
-            upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),
             call_ics: Vec::new(),

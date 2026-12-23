@@ -62,8 +62,10 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
         | OpCode::NewObject { dst }
         | OpCode::GetGlobal { dst, .. }
         | OpCode::SetGlobal { src: dst, .. }
-        | OpCode::GetUpvalue { dst, .. }
-        | OpCode::SetUpvalue { src: dst, .. }
+        | OpCode::LoadCtx { dst, .. }
+        | OpCode::LoadCtxChecked { dst, .. }
+        | OpCode::StoreCtx { src: dst, .. }
+        | OpCode::StoreCtxChecked { src: dst, .. }
         | OpCode::IncLocal { dst }
         | OpCode::Return { src: dst }
         | OpCode::JumpIfFalse { cond: dst, .. }
@@ -201,8 +203,7 @@ mod x86_64_impl {
     const OFF_HELPERS: i32 = offset_of!(JitContext, helpers) as i32;
     const OFF_FAST_STATUS: i32 = offset_of!(JitContext, fast_status) as i32;
     const OFF_PROTO_ID: i32 = offset_of!(JitContext, proto_id) as i32;
-    const OFF_UPVALUES_PTR: i32 = offset_of!(JitContext, upvalues_ptr) as i32;
-    const OFF_UPVALUES_LEN: i32 = offset_of!(JitContext, upvalues_len) as i32;
+    const OFF_CONTEXT_BITS: i32 = offset_of!(JitContext, context_bits) as i32;
     const OFF_REG_BASE: i32 = offset_of!(JitContext, reg_base) as i32;
     const OFF_REG_COUNT: i32 = offset_of!(JitContext, reg_count) as i32;
     const OFF_REG_STACK_BASE_PTR: i32 = offset_of!(JitContext, reg_stack_base_ptr) as i32;
@@ -236,8 +237,8 @@ mod x86_64_impl {
     const OFF_MATH_COS: i32 = offset_of!(JitHelpers, math_cos) as i32;
     const OFF_EXEC_SINGLE_OP: i32 = offset_of!(JitHelpers, exec_single_op) as i32;
     const OFF_IS_TRUTHY: i32 = offset_of!(JitHelpers, is_truthy) as i32;
-    const OFF_GET_UPVALUE: i32 = offset_of!(JitHelpers, get_upvalue) as i32;
-    const OFF_SET_UPVALUE: i32 = offset_of!(JitHelpers, set_upvalue) as i32;
+    const OFF_LOAD_CTX: i32 = offset_of!(JitHelpers, load_ctx) as i32;
+    const OFF_STORE_CTX: i32 = offset_of!(JitHelpers, store_ctx) as i32;
     const OFF_LOAD_CONST_STR: i32 = offset_of!(JitHelpers, load_const_str) as i32;
     const OFF_GET_GLOBAL: i32 = offset_of!(JitHelpers, get_global) as i32;
     const OFF_SET_GLOBAL: i32 = offset_of!(JitHelpers, set_global) as i32;
@@ -415,24 +416,26 @@ mod x86_64_impl {
             self.single_op_patches.push(call_off);
         }
 
-        fn emit_get_upvalue(&mut self, dst: u16, idx: u16) {
+        fn emit_load_ctx(&mut self, dst: u16, depth: u16, slot: u16) {
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_ri32(Reg::Rsi, u32::from(idx));
+            self.a.mov_ri32(Reg::Rsi, u32::from(depth));
+            self.a.mov_ri32(Reg::Rdx, u32::from(slot));
             self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_GET_UPVALUE);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_LOAD_CTX);
             self.a.call_r(Reg::Rax);
             reload_cached_ptrs(&mut self.a);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
-        fn emit_set_upvalue(&mut self, pc: u32, idx: u16, src: u16) {
+        fn emit_store_ctx(&mut self, pc: u32, depth: u16, slot: u16, src: u16) {
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
-            self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(src));
             self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_ri32(Reg::Rsi, u32::from(idx));
+            self.a.mov_ri32(Reg::Rsi, u32::from(depth));
+            self.a.mov_ri32(Reg::Rdx, u32::from(slot));
             self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_SET_UPVALUE);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_STORE_CTX);
             self.a.call_r(Reg::Rax);
             reload_cached_ptrs(&mut self.a);
             self.emit_check_i32_error(pc);
@@ -1504,10 +1507,8 @@ mod x86_64_impl {
                 // Save caller's JitContext fields.
                 self.a.mov_rm32(Reg::R10, CTX, OFF_PROTO_ID);
                 self.a.mov_mr(Reg::Rsp, 0, Reg::R10);
-                self.a.mov_rm(Reg::R10, CTX, OFF_UPVALUES_PTR);
+                self.a.mov_rm(Reg::R10, CTX, OFF_CONTEXT_BITS);
                 self.a.mov_mr(Reg::Rsp, 8, Reg::R10);
-                self.a.mov_rm(Reg::R10, CTX, OFF_UPVALUES_LEN);
-                self.a.mov_mr(Reg::Rsp, 16, Reg::R10);
                 self.a.mov_rm(Reg::R10, CTX, OFF_REG_BASE);
                 self.a.mov_mr(Reg::Rsp, 24, Reg::R10);
                 self.a.mov_rm(Reg::R10, CTX, OFF_FRAME_IDX);
@@ -1614,10 +1615,8 @@ mod x86_64_impl {
                 self.a.mov_mr(CTX, OFF_OSR_BUDGET, Reg::Rax);
                 self.a.mov_ri32(Reg::Rax, target_proto_id);
                 self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::Rax);
-                self.a.mov_rm(Reg::Rax, Reg::Rdx, OFF_FM_DATA_PTR);
-                self.a.mov_mr(CTX, OFF_UPVALUES_PTR, Reg::Rax);
-                self.a.mov_rm32(Reg::Rax, Reg::Rdx, OFF_FM_PROTO_INDEX);
-                self.a.mov_mr(CTX, OFF_UPVALUES_LEN, Reg::Rax);
+                self.a.mov_ri64(Reg::Rax, 0);
+                self.a.mov_mr(CTX, OFF_CONTEXT_BITS, Reg::Rax);
                 self.a.mov_rm(Reg::Rax, Reg::Rsp, 96); // caller_top
                 self.a.mov_mr(CTX, OFF_REG_BASE, Reg::Rax);
                 self.a.mov_mr(CTX, OFF_REGS_PTR, Reg::R10);
@@ -1654,9 +1653,7 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 0);
                 self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::R10);
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 8);
-                self.a.mov_mr(CTX, OFF_UPVALUES_PTR, Reg::R10);
-                self.a.mov_rm(Reg::R10, Reg::Rsp, 16);
-                self.a.mov_mr(CTX, OFF_UPVALUES_LEN, Reg::R10);
+                self.a.mov_mr(CTX, OFF_CONTEXT_BITS, Reg::R10);
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 24); // caller reg_base
                 self.a.mov_mr(CTX, OFF_REG_BASE, Reg::R10);
                 // Recompute caller's `regs_ptr = reg_stack_base_ptr + reg_base * 8`
@@ -1687,7 +1684,7 @@ mod x86_64_impl {
                 // Slow path: child returned non-OK (bailout / error / fuel exhausted).
                 // Keep `jit_frames_len` and `reg_top` elevated while `jit_resume_child_in_place`
                 // finishes the child so `resume_direct_child_bailout` sees the child's shadow
-                // JitFrame (including its captured upvalues) at `jit_frames[jit_frames_len - 1]`.
+                // JitFrame (including its captured context) at `jit_frames[jit_frames_len - 1]`.
                 let non_ok_pos = self.a.pos();
                 self.a.patch_rel32(j_non_ok, non_ok_pos);
 
@@ -1703,9 +1700,7 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 0);
                 self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::R10);
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 8);
-                self.a.mov_mr(CTX, OFF_UPVALUES_PTR, Reg::R10);
-                self.a.mov_rm(Reg::R10, Reg::Rsp, 16);
-                self.a.mov_mr(CTX, OFF_UPVALUES_LEN, Reg::R10);
+                self.a.mov_mr(CTX, OFF_CONTEXT_BITS, Reg::R10);
                 self.a.mov_rm(Reg::R10, Reg::Rsp, 24);
                 self.a.mov_mr(CTX, OFF_REG_BASE, Reg::R10);
                 self.a.shl_ri8(Reg::R10, 3);
@@ -2590,8 +2585,8 @@ mod x86_64_impl {
                         call_ic_idx,
                     );
                 }
-                OpCode::GetUpvalue { dst, idx } => e.emit_get_upvalue(dst, idx),
-                OpCode::SetUpvalue { idx, src } => e.emit_set_upvalue(pc, idx, src),
+                OpCode::LoadCtx { dst, depth, slot } => e.emit_load_ctx(dst, depth, slot),
+                OpCode::StoreCtx { depth, slot, src } => e.emit_store_ctx(pc, depth, slot, src),
                 OpCode::Jump { target } => {
                     let j = e.a.jmp_rel32();
                     e.pc_patches.push((j, target));

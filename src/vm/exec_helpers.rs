@@ -6,7 +6,6 @@ use super::state::{
     OsrCacheEntry,
 };
 use crate::atom::PropertyKey;
-use crate::bytecode::UpvalueDesc;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
     CellMut, CellRef, FnView, GeneratorState, HeapObject, JsClosure, PrivateEntry,
@@ -148,20 +147,90 @@ impl Vm {
         Ok(())
     }
 
-    /// Executes `OpCode::BoxLocal`, always allocating a fresh upvalue cell.
-    pub(crate) fn exec_box_local(&mut self, frame_idx: usize, reg: u16) -> EcmaResult<()> {
-        let val = self.read_reg(frame_idx, reg);
-        let uv = self.heap.alloc_upvalue(val)?;
+    /// Executes `OpCode::PushContext`: allocates a context under the frame's current one.
+    pub(crate) fn exec_push_context(&mut self, frame_idx: usize, slots: u16) -> EcmaResult<()> {
+        let parent = self.frames.get(frame_idx).and_then(|f| f.context);
+        let ctx = self.heap.alloc_context(parent, usize::from(slots))?;
         if let Some(f) = self.frames.get_mut(frame_idx) {
-            if f.boxed.len() <= reg as usize {
-                f.boxed.resize(reg as usize + 1, None);
-            }
-            if let Some(slot) = f.boxed.get_mut(reg as usize) {
-                *slot = Some(uv);
-            }
-            f.has_boxed = true;
+            f.context = Some(ctx);
         }
         Ok(())
+    }
+
+    /// Executes `OpCode::PopContext`: restores the parent of the frame's current context.
+    pub(crate) fn exec_pop_context(&mut self, frame_idx: usize) {
+        let parent = self
+            .frames
+            .get(frame_idx)
+            .and_then(|f| f.context)
+            .and_then(|c| self.heap.context_parent(c));
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            f.context = parent;
+        }
+    }
+
+    /// Executes `OpCode::CopyContext`: swaps in a shallow copy of the frame's current context.
+    pub(crate) fn exec_copy_context(&mut self, frame_idx: usize) -> EcmaResult<()> {
+        let Some(cur) = self.frames.get(frame_idx).and_then(|f| f.context) else {
+            return Err(EcmaError::TypeError(
+                "CopyContext without an active context".into(),
+            ));
+        };
+        let copy = self.heap.copy_context(cur)?;
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            f.context = Some(copy);
+        }
+        Ok(())
+    }
+
+    /// Resolves the context `depth` parent links above the frame's current context.
+    fn frame_context_at(&self, frame_idx: usize, depth: u16) -> EcmaResult<crate::value::Handle> {
+        let cur = self.frames.get(frame_idx).and_then(|f| f.context);
+        self.heap.context_at(cur, depth).ok_or_else(|| {
+            EcmaError::TypeError(format!(
+                "Context chain is shorter than depth {depth}: compiler and frame disagree"
+            ))
+        })
+    }
+
+    /// Reads a context slot, returning the raw value (the hole marks an uninitialized binding).
+    pub(crate) fn load_ctx_slot(
+        &self,
+        frame_idx: usize,
+        depth: u16,
+        slot: u16,
+    ) -> EcmaResult<JsValue> {
+        let ctx = self.frame_context_at(frame_idx, depth)?;
+        self.heap.context_slot(ctx, slot).ok_or_else(|| {
+            EcmaError::TypeError(format!("Context slot {slot} is out of range at depth {depth}"))
+        })
+    }
+
+    /// Writes a context slot through the heap write barrier.
+    pub(crate) fn store_ctx_slot(
+        &mut self,
+        frame_idx: usize,
+        depth: u16,
+        slot: u16,
+        val: JsValue,
+    ) -> EcmaResult<()> {
+        let ctx = self.frame_context_at(frame_idx, depth)?;
+        if self.heap.set_context_slot(ctx, slot, val) {
+            Ok(())
+        } else {
+            Err(EcmaError::TypeError(format!(
+                "Context slot {slot} is out of range at depth {depth}"
+            )))
+        }
+    }
+
+    /// Builds the TDZ `ReferenceError` for the binding named by constant `name_idx`.
+    pub(crate) fn ctx_tdz_error(&self, proto_id: u32, name_idx: u16) -> EcmaError {
+        let name = self
+            .read_const_str_arc(proto_id, name_idx)
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        EcmaError::ReferenceError(format!("Cannot access '{name}' before initialization"))
     }
 
     fn resolve_class_target(
@@ -1142,6 +1211,7 @@ impl Vm {
             HeapKind::FinalizationRegistry => self.finalization_registry_proto,
             HeapKind::BigInt => self.bigint_proto,
             HeapKind::Iterator => self.iterator_proto,
+            HeapKind::Context => return false,
             HeapKind::TypedArray => {
                 if let Some(n) = super::ops::canonical_numeric_index_string(key) {
                     return super::ops::typed_array_valid_index(&self.heap, handle, n).is_some();
@@ -1519,58 +1589,11 @@ impl Vm {
         dst: u16,
         child_id: u32,
     ) -> EcmaResult<()> {
-        let (upvalue_len, is_async, is_generator, is_arrow) =
-            match self.protos.get(child_id as usize) {
-                Some(p) => (p.upvalues.len(), p.is_async, p.is_generator, p.is_arrow),
-                None => return Err(EcmaError::TypeError("Missing child prototype".into())),
-            };
-        let mut captured = Vec::with_capacity(upvalue_len);
-        for uv_i in 0..upvalue_len {
-            let desc = match self
-                .protos
-                .get(child_id as usize)
-                .and_then(|p| p.upvalues.get(uv_i))
-                .copied()
-            {
-                Some(d) => d,
-                None => break,
-            };
-            match desc {
-                UpvalueDesc::Local(reg) => {
-                    let existing = self
-                        .frames
-                        .get(frame_idx)
-                        .and_then(|f| f.boxed.get(reg as usize).copied().flatten());
-                    let uv = match existing {
-                        Some(uv) => uv,
-                        None => {
-                            let val = self.read_reg(frame_idx, reg);
-                            let uv = self.heap.alloc_upvalue(val)?;
-                            if let Some(f) = self.frames.get_mut(frame_idx) {
-                                if f.boxed.len() <= reg as usize {
-                                    f.boxed.resize(reg as usize + 1, None);
-                                }
-                                if let Some(slot) = f.boxed.get_mut(reg as usize) {
-                                    *slot = Some(uv);
-                                }
-                                f.has_boxed = true;
-                            }
-                            uv
-                        }
-                    };
-                    captured.push(uv);
-                }
-                UpvalueDesc::Upvalue(uv_idx) => {
-                    if let Some(uv) = self
-                        .frames
-                        .get(frame_idx)
-                        .and_then(|f| f.upvalues.as_deref()?.get(uv_idx as usize).copied())
-                    {
-                        captured.push(uv);
-                    }
-                }
-            }
-        }
+        let (is_async, is_generator, is_arrow) = match self.protos.get(child_id as usize) {
+            Some(p) => (p.is_async, p.is_generator, p.is_arrow),
+            None => return Err(EcmaError::TypeError("Missing child prototype".into())),
+        };
+        let context = self.frames.get(frame_idx).and_then(|f| f.context);
         let bound_this = if is_arrow {
             self.frames.get(frame_idx).map(|f| f.this_val)
         } else {
@@ -1588,11 +1611,7 @@ impl Vm {
             .map(|f| Box::new(f.with_stack.clone()));
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
             proto_id: child_id,
-            upvalues: if captured.is_empty() {
-                None
-            } else {
-                Some(std::rc::Rc::from(captured))
-            },
+            context,
             is_async,
             is_generator,
             has_lazy_proto: !is_arrow && !(is_async && !is_generator),
@@ -1934,8 +1953,7 @@ impl Vm {
         if let Some(g) = self.heap.generator_mut(gen_h) {
             g.state = GeneratorState::Completed;
             g.regs.clear();
-            g.boxed.clear();
-            g.has_boxed = false;
+            g.context = None;
             g.try_stack.clear();
             g.pending_throws.clear();
         }
@@ -1951,15 +1969,14 @@ impl Vm {
         if let Some(g) = self.heap.generator_mut(gen_h) {
             g.ip = frame.ip;
             g.regs = regs;
-            g.boxed = frame.boxed;
-            g.has_boxed = frame.has_boxed;
+            g.context = frame.context;
             g.try_stack = if frame.try_stack.is_empty() {
                 Vec::new()
             } else {
                 frame
                     .try_stack
                     .into_iter()
-                    .map(|h| (h.catch_target, h.catch_reg, h.finally_target))
+                    .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
                     .collect()
             };
             g.pending_throws = frame.pending_throws;
@@ -2317,9 +2334,7 @@ impl Vm {
                 proto_id,
                 ip,
                 mut regs_buf,
-                boxed,
-                has_boxed,
-                upvalues,
+                context,
                 this_val,
                 try_stack_raw,
                 pending_throws,
@@ -2363,9 +2378,7 @@ impl Vm {
                             g.proto_id,
                             g.ip,
                             std::mem::take(&mut g.regs),
-                            std::mem::take(&mut g.boxed),
-                            g.has_boxed,
-                            g.upvalues.clone(),
+                            g.context,
                             g.this_val,
                             std::mem::take(&mut g.try_stack),
                             std::mem::take(&mut g.pending_throws),
@@ -2378,20 +2391,19 @@ impl Vm {
                 _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
             };
 
-            let mut frame = CallFrame::new(proto_id, 0, regs_buf.len(), upvalues, this_val);
+            let mut frame = CallFrame::new(proto_id, 0, regs_buf.len(), context, this_val);
             frame.ip = ip;
-            frame.boxed = boxed;
-            frame.has_boxed = has_boxed;
             frame.try_stack = if try_stack_raw.is_empty() {
                 Vec::new()
             } else {
                 try_stack_raw
                     .into_iter()
-                    .map(|(catch_target, catch_reg, finally_target)| TryHandler {
+                    .map(|(catch_target, catch_reg, finally_target, context)| TryHandler {
                         catch_target,
                         catch_reg,
                         finally_target,
                         with_depth: 0,
+                        context,
                     })
                     .collect()
             };
@@ -3518,31 +3530,13 @@ impl Vm {
         ) {
             return OsrOutcome::Skip;
         }
-        let Some((has_try, has_boxed)) = self
-            .frames
-            .get(frame_idx)
-            .map(|f| (!f.try_stack.is_empty(), f.has_boxed))
-        else {
+        let Some(has_try) = self.frames.get(frame_idx).map(|f| !f.try_stack.is_empty()) else {
             return OsrOutcome::Skip;
         };
         if has_try {
             return OsrOutcome::Skip;
         }
-        let boxed_key: Option<Box<[u16]>> = if has_boxed {
-            let Some(f) = self.frames.get(frame_idx) else {
-                return OsrOutcome::Skip;
-            };
-            Some(
-                f.boxed
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, slot)| slot.as_ref().map(|_| i as u16))
-                    .collect::<Vec<u16>>()
-                    .into_boxed_slice(),
-            )
-        } else {
-            None
-        };
+        let boxed_key: Option<Box<[u16]>> = None;
         let Some((proto_ic_epoch, is_large_fn)) = self
             .protos
             .get(proto_id as usize)
@@ -4211,8 +4205,7 @@ impl Vm {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: self.frames.len() as u32,
-            upvalues_ptr: std::ptr::null(),
-            upvalues_len: 0,
+            context_bits: 0,
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
@@ -4348,25 +4341,8 @@ impl Vm {
         }
     }
 
-    pub(super) fn collect_captured_local_regs(&self, proto_id: u32) -> Vec<u16> {
-        let Some(proto) = self.protos.get(proto_id as usize) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for op in proto.code.iter() {
-            if let crate::bytecode::OpCode::MakeClosure {
-                proto_id: child_id, ..
-            } = *op
-                && let Some(child) = self.protos.get(child_id as usize)
-            {
-                for desc in &child.upvalues {
-                    if let UpvalueDesc::Local(reg) = *desc {
-                        out.push(reg);
-                    }
-                }
-            }
-        }
-        out
+    pub(super) fn collect_captured_local_regs(&self, _proto_id: u32) -> Vec<u16> {
+        Vec::new()
     }
 
     pub(crate) fn is_virtual_alloc_proto_clean(&self) -> bool {
@@ -4813,17 +4789,17 @@ impl Vm {
         }
         // Replace the child's shadow JitFrame with a real CallFrame at the same reg_base,
         // preserving all register values the child already wrote in `self.reg_stack`.
-        let upvalues = self
+        let context = self
             .jit_frames_len
             .checked_sub(1)
             .and_then(|i| self.jit_frames.get(i))
             .and_then(|jf| JsValue::from_bits(jf.callee_bits).as_handle())
             .and_then(|h| match self.heap.func(h) {
-                Some(f) => f.upvalues().cloned(),
+                Some(f) => f.context(),
                 _ => None,
             });
         let frame_idx = self.frames.len();
-        let mut frame = CallFrame::new(proto_id, reg_base, reg_count, upvalues, this_val);
+        let mut frame = CallFrame::new(proto_id, reg_base, reg_count, context, this_val);
         frame.ip = resume_pc as usize;
         self.frames.push(frame);
         self.jit_frames_len = self.jit_frames_len.saturating_sub(1);
@@ -4842,7 +4818,7 @@ impl Vm {
         proto_id: u32,
         args: &[JsValue],
         this_val: JsValue,
-        upvalues: Option<&std::rc::Rc<[crate::heap::UpvalueId]>>,
+        context: Option<Handle>,
     ) -> Option<EcmaResult<JsValue>> {
         if !self.sync_jit {
             self.poll_bg_compilations();
@@ -4911,7 +4887,7 @@ impl Vm {
         } else {
             None
         };
-        let frame = CallFrame::new(proto_id, 0, reg_count as usize, upvalues.cloned(), this_val);
+        let frame = CallFrame::new(proto_id, 0, reg_count as usize, context, this_val);
 
         let typeof_bits = self.ensure_typeof_bits()?;
         let frame_idx = match self.push_frame(frame) {
@@ -4990,8 +4966,7 @@ impl Vm {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: self.frames.len() as u32,
-            upvalues_ptr: std::ptr::null(),
-            upvalues_len: 0,
+            context_bits: context.map_or(0, |h| JsValue::from_handle(h).to_bits()),
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
@@ -5094,7 +5069,7 @@ impl Vm {
         }
         let h = cmp_fn.as_handle()?;
         let (proto_id, bound_this) = match self.heap.cell(h)? {
-            CellRef::Function(f) if f.upvalues().is_none() && f.bound_new_target().is_none() => {
+            CellRef::Function(f) if f.context().is_none() && f.bound_new_target().is_none() => {
                 (f.proto_id(), f.bound_this())
             }
             _ => return None,
@@ -5171,8 +5146,9 @@ impl Vm {
                     || p.code.iter().any(|op| {
                         matches!(
                             op,
-                            crate::bytecode::OpCode::BoxLocal { .. }
-                                | crate::bytecode::OpCode::CloseLocal { .. }
+                            crate::bytecode::OpCode::PushContext { .. }
+                                | crate::bytecode::OpCode::PopContext
+                                | crate::bytecode::OpCode::CopyContext
                                 | crate::bytecode::OpCode::MakeClosure { .. }
                                 | crate::bytecode::OpCode::LoadNewTarget { .. }
                         )
@@ -5277,8 +5253,7 @@ impl Vm {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: self.frames.len() as u32,
-            upvalues_ptr: std::ptr::null(),
-            upvalues_len: 0,
+            context_bits: 0,
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,

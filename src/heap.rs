@@ -7,7 +7,7 @@
 //!
 //! - **Cycle collection via reachability tracing:** Every heap allocation
 //!   (ordinary objects, arrays, closures, generators, promises, collections,
-//!   typed arrays, proxies, and mutable upvalue cells) is stored in a flat
+//!   typed arrays, proxies, and captured-variable contexts) is stored in a flat
 //!   slot vector with an accompanying mark bit. Tracing begins from the VM's
 //!   root set (globals, active register frames, saved root stack, microtask
 //!   queue, and cached prototype handles). Unreachable reference cycles are
@@ -269,11 +269,6 @@ pub(crate) struct NativeGcTables<'a> {
     pub(crate) async_continuations: &'a FxHashMap<u64, crate::vm::AsyncContinuation>,
     pub(crate) regexp_match_slots: &'a [Option<crate::vm::RegExpMatchMeta>],
 }
-
-/// Identifier referencing a heap-tracked mutable upvalue cell.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UpvalueId(pub u32);
 
 /// Maximum number of own properties in shape mode before converting to dictionary mode.
 pub const DICT_MODE_THRESHOLD: usize = 64;
@@ -656,13 +651,13 @@ fn convert_object_to_dict(
     o.dict = Some(dict);
 }
 
-/// ECMAScript closure referencing a compiled bytecode prototype and upvalue cells.
+/// ECMAScript closure referencing a compiled bytecode prototype and its captured context.
 #[derive(Debug, Clone)]
 pub struct JsClosure {
     /// Index into the VM's function prototype table.
     pub proto_id: u32,
-    /// Captured upvalue cell identifiers (`None` when 0 upvalues are captured).
-    pub upvalues: Option<std::rc::Rc<[UpvalueId]>>,
+    /// Context that was current when the closure was created (`None` at top level).
+    pub context: Option<Handle>,
     /// Whether this function is declared `async`.
     pub is_async: bool,
     /// Whether this function is declared as a generator (`function*`).
@@ -683,6 +678,18 @@ pub struct JsClosure {
     pub bound_new_target: Option<JsValue>,
     /// Captured `with` scope objects active when this closure was created.
     pub captured_with_stack: Option<Box<Vec<JsValue>>>,
+}
+
+/// Heap context holding the captured variables of one scope.
+///
+/// Contexts form a chain through `parent`. Closures and frames hold the innermost context.
+/// A slot holding [`JsValue::empty`] is an uninitialized (TDZ) binding.
+#[derive(Debug, Clone)]
+pub struct JsContext {
+    /// Enclosing context (`None` for the outermost captured scope).
+    pub parent: Option<Handle>,
+    /// Captured variable slots.
+    pub slots: Box<[JsValue]>,
 }
 
 /// Lifecycle state of an ECMAScript `Promise`.
@@ -737,16 +744,12 @@ pub struct JsGenerator {
     pub ip: usize,
     /// Register file snapshot.
     pub regs: Vec<JsValue>,
-    /// Boxed local upvalue cell table snapshot.
-    pub boxed: Vec<Option<UpvalueId>>,
-    /// Whether any local in `boxed` is captured.
-    pub has_boxed: bool,
-    /// Captured upvalues from enclosing scopes (`None` when 0 upvalues are captured).
-    pub upvalues: Option<std::rc::Rc<[UpvalueId]>>,
+    /// Frame context current at the suspension point.
+    pub context: Option<Handle>,
     /// Bound `this` value.
     pub this_val: JsValue,
-    /// Saved exception handler stack: `(catch_target, catch_reg, finally_target)`.
-    pub try_stack: Vec<(u32, u16, u32)>,
+    /// Saved exception handler stack: `(catch_target, catch_reg, finally_target, context)`.
+    pub try_stack: Vec<(u32, u16, u32, Option<Handle>)>,
     /// Saved pending `finally` rethrows across `yield`: `(finally_target, err, pending_exception)`.
     pub pending_throws: Vec<(u32, EcmaError, Option<JsValue>)>,
     /// Destination register that receives the argument passed to `.next(val)`.
@@ -1497,6 +1500,8 @@ pub enum HeapObject {
     SharedArrayBuffer(Vec<u8>),
     /// ECMAScript `Iterator` helper object.
     Iterator(JsIterator),
+    /// Engine-internal captured-variable context.
+    Context(JsContext),
 }
 
 impl HeapObject {
@@ -1525,6 +1530,7 @@ impl HeapObject {
             Self::DataView(_) => HeapKind::DataView,
             Self::SharedArrayBuffer(_) => HeapKind::SharedArrayBuffer,
             Self::Iterator(_) => HeapKind::Iterator,
+            Self::Context(_) => HeapKind::Context,
         }
     }
 
@@ -1545,10 +1551,7 @@ impl HeapObject {
                         .saturating_mul(VALUE_BYTES)
                 }
                 Self::Array(a) => a.len().saturating_mul(VALUE_BYTES),
-                Self::Function(f) => f
-                    .upvalues
-                    .as_deref()
-                    .map_or(0, |uvs| uvs.len().saturating_mul(8)),
+                Self::Function(_) => 8,
                 Self::NativeFn(_) => 8,
                 Self::Promise(p) => p.reactions.len().saturating_mul(24),
                 Self::Map(m) => m.entries.len().saturating_mul(VALUE_BYTES * 2),
@@ -1567,6 +1570,7 @@ impl HeapObject {
                 Self::DataView(_) => 24,
                 Self::SharedArrayBuffer(buf) => buf.len(),
                 Self::Iterator(_) => 32,
+                Self::Context(c) => 8 + c.slots.len().saturating_mul(VALUE_BYTES),
             }
     }
 }
@@ -1591,12 +1595,22 @@ pub(crate) const FAST_META_NO_PROTO: u32 = 0x7FFF_FFFF;
 /// writers (`SetPropIc`) check `proto_index >= 0` (signed) so prototype writes take the slow path.
 pub(crate) const FAST_META_IS_PROTOTYPE_BIT: u32 = 0x8000_0000;
 
-/// Sentinel `len` tag marking a plain JS function with no upvalues or bound `this`/`new.target`.
-/// When `len == FAST_META_DIRECT_FN_TAG`, `shape_or_tag` holds `f.proto_id`.
+/// Sentinel `len` tag marking a plain JS function with no bound `this`/`new.target`.
+/// When `len == FAST_META_DIRECT_FN_TAG`, `shape_or_tag` holds `f.proto_id` and
+/// `proto_index` holds the closure's context index ([`FAST_META_NO_CONTEXT`] when none).
 pub const FAST_META_DIRECT_FN_TAG: u32 = u32::MAX - 2;
 
 /// Sentinel `shape_or_tag` meaning a JS string with cached UTF-16 length in `len`.
 pub const FAST_META_STRING: u32 = u32::MAX - 3;
+
+/// Sentinel `shape_or_tag` meaning a captured-variable context.
+///
+/// `len` holds the slot count, `proto_index` the parent context index
+/// ([`FAST_META_NO_CONTEXT`] when none), and `data_ptr` the slot array.
+pub const FAST_META_CONTEXT: u32 = u32::MAX - 4;
+
+/// Context index meaning "no context" in `FastSlotMeta` and `JitContext`.
+pub const FAST_META_NO_CONTEXT: u32 = u32::MAX;
 
 /// Sentinel `shape_or_tag` for a `Float32Array` view with direct backing pointer in `data_ptr`.
 pub const FAST_META_TA_F32: u32 = u32::MAX - 4;
@@ -1649,7 +1663,7 @@ pub(crate) const GEN_OLD: u8 = 1;
 /// Generation tag for old slots recorded in `Heap::remembered_set`.
 pub(crate) const GEN_REMEMBERED: u8 = 3;
 
-/// Bounded generational mark-sweep heap for ECMAScript objects and mutable upvalue cells.
+/// Bounded generational mark-sweep heap for ECMAScript objects and captured-variable contexts.
 #[derive(Debug)]
 pub struct Heap {
     slots: Vec<Option<HeapObject>>,
@@ -1670,9 +1684,6 @@ pub struct Heap {
     free_array_vecs: Vec<Vec<JsValue>>,
     native_fn_roots: FxHashMap<u32, Box<[JsValue]>>,
     sab_max_byte_lengths: FxHashMap<u32, usize>,
-    upvalues: Vec<Option<JsValue>>,
-    upvalue_marks: Vec<bool>,
-    upvalue_free_list: Vec<u32>,
     live_bytes: usize,
     max_heap_bytes: usize,
     /// Live-byte level at which the next full GC runs. Always `<= max_heap_bytes`.
@@ -1709,9 +1720,6 @@ impl Heap {
             free_array_vecs: Vec::new(),
             native_fn_roots: FxHashMap::default(),
             sab_max_byte_lengths: FxHashMap::default(),
-            upvalues: Vec::new(),
-            upvalue_marks: Vec::new(),
-            upvalue_free_list: Vec::new(),
             live_bytes: 0,
             max_heap_bytes,
             next_full_trigger: Self::trigger_after_full_gc(0, 0, 0, max_heap_bytes),
@@ -1806,20 +1814,22 @@ impl Heap {
                     && f.bound_new_target.is_none()
                     && f.captured_with_stack.is_none() =>
             {
-                let (uv_ptr, uv_len) = match f.upvalues.as_deref() {
-                    Some(uvs) => {
-                        let Ok(uv_len) = u32::try_from(uvs.len()) else {
-                            return FastSlotMeta::default();
-                        };
-                        (uvs.as_ptr().cast::<u64>().cast_mut(), uv_len)
-                    }
-                    None => (std::ptr::null_mut(), 0),
-                };
                 FastSlotMeta {
                     shape_or_tag: f.proto_id,
                     len: FAST_META_DIRECT_FN_TAG,
-                    proto_index: uv_len,
-                    data_ptr: uv_ptr,
+                    proto_index: f.context.map_or(FAST_META_NO_CONTEXT, |c| c.index()),
+                    data_ptr: std::ptr::null_mut(),
+                }
+            }
+            HeapObject::Context(c) => {
+                let Ok(len) = u32::try_from(c.slots.len()) else {
+                    return FastSlotMeta::default();
+                };
+                FastSlotMeta {
+                    shape_or_tag: FAST_META_CONTEXT,
+                    len,
+                    proto_index: c.parent.map_or(FAST_META_NO_CONTEXT, |p| p.index()),
+                    data_ptr: c.slots.as_mut_ptr().cast::<u64>(),
                 }
             }
             HeapObject::String(s) => {
@@ -2325,42 +2335,72 @@ impl Heap {
         Ok(Handle::new(kind, index))
     }
 
-    /// Allocates a heap-tracked mutable upvalue cell initialized to `value`.
-    pub fn alloc_upvalue(&mut self, value: JsValue) -> EcmaResult<UpvalueId> {
-        self.check_budget(VALUE_BYTES)?;
-        let idx = if let Some(free) = self.upvalue_free_list.pop() {
-            if let Some(slot) = self.upvalues.get_mut(free as usize) {
-                *slot = Some(value);
-            }
-            if let Some(mark) = self.upvalue_marks.get_mut(free as usize) {
-                *mark = false;
-            }
-            free
-        } else {
-            let idx = u32::try_from(self.upvalues.len()).map_err(|_| EcmaError::OutOfMemory)?;
-            self.upvalues.push(Some(value));
-            self.upvalue_marks.push(false);
-            idx
+    /// Allocates a context with `slots` uninitialized slots under `parent`.
+    pub fn alloc_context(&mut self, parent: Option<Handle>, slots: usize) -> EcmaResult<Handle> {
+        self.alloc(HeapObject::Context(JsContext {
+            parent,
+            slots: vec![JsValue::empty(); slots].into_boxed_slice(),
+        }))
+    }
+
+    /// Allocates a shallow copy of context `ctx` with the same parent and slot values.
+    pub fn copy_context(&mut self, ctx: Handle) -> EcmaResult<Handle> {
+        let copy = match self.get(ctx) {
+            Some(HeapObject::Context(c)) => c.clone(),
+            _ => return Err(EcmaError::TypeError("Invalid context".into())),
         };
-        self.live_bytes = self.live_bytes.saturating_add(VALUE_BYTES);
-        Ok(UpvalueId(idx))
+        self.alloc(HeapObject::Context(copy))
     }
 
-    /// Reads the value stored in an upvalue cell.
+    /// Returns the parent of context `ctx`.
     #[inline]
-    pub fn get_upvalue(&self, id: UpvalueId) -> JsValue {
-        self.upvalues
-            .get(id.0 as usize)
-            .and_then(|v| *v)
-            .unwrap_or_else(JsValue::undefined)
-    }
-
-    /// Updates the value stored in an upvalue cell.
-    #[inline]
-    pub fn set_upvalue(&mut self, id: UpvalueId, value: JsValue) {
-        if let Some(slot) = self.upvalues.get_mut(id.0 as usize) {
-            *slot = Some(value);
+    pub fn context_parent(&self, ctx: Handle) -> Option<Handle> {
+        match self.get(ctx) {
+            Some(HeapObject::Context(c)) => c.parent,
+            _ => None,
         }
+    }
+
+    /// Walks `depth` parent links up from `ctx`.
+    #[inline]
+    pub fn context_at(&self, ctx: Option<Handle>, depth: u16) -> Option<Handle> {
+        let mut cur = ctx?;
+        for _ in 0..depth {
+            cur = self.context_parent(cur)?;
+        }
+        Some(cur)
+    }
+
+    /// Reads slot `slot` of context `ctx`.
+    #[inline]
+    pub fn context_slot(&self, ctx: Handle, slot: u16) -> Option<JsValue> {
+        match self.get(ctx) {
+            Some(HeapObject::Context(c)) => c.slots.get(slot as usize).copied(),
+            _ => None,
+        }
+    }
+
+    /// Writes slot `slot` of context `ctx` and runs the write barrier.
+    ///
+    /// The slot array never moves, so the context's `fast_meta` entry stays valid.
+    /// Returns `false` when `ctx` is not a context or `slot` is out of range.
+    #[inline]
+    pub fn set_context_slot(&mut self, ctx: Handle, slot: u16, val: JsValue) -> bool {
+        let idx = ctx.index() as usize;
+        let stored = match self.slots.get_mut(idx).and_then(Option::as_mut) {
+            Some(HeapObject::Context(c)) => match c.slots.get_mut(slot as usize) {
+                Some(cell) => {
+                    *cell = val;
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        if stored && val.as_handle().is_some() {
+            self.write_barrier(idx);
+        }
+        stored
     }
 
     /// Allocates a string object, storing strings up to [`INLINE_STR_MAX_BYTES`] inline.
@@ -4100,7 +4140,7 @@ impl Heap {
     ///
     /// Returns the number of heap bytes reclaimed.
     pub fn collect_garbage(&mut self, roots: &[JsValue]) -> usize {
-        self.collect_garbage_with_finalizers(roots, &[], &FxHashMap::default())
+        self.collect_garbage_with_finalizers(roots, &FxHashMap::default())
             .0
     }
 
@@ -4109,7 +4149,6 @@ impl Heap {
     pub(crate) fn collect_garbage_with_finalizers(
         &mut self,
         roots: &[JsValue],
-        root_upvalues: &[UpvalueId],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
     ) -> (usize, Vec<(JsValue, JsValue)>) {
         let empty_props = FxHashMap::default();
@@ -4125,7 +4164,6 @@ impl Heap {
         };
         self.collect_garbage_with_proto_roots(
             roots,
-            root_upvalues,
             array_props,
             &empty_natives,
             &mut live_continuations,
@@ -4139,7 +4177,6 @@ impl Heap {
     pub(crate) fn collect_garbage_with_proto_roots<F>(
         &mut self,
         roots: &[JsValue],
-        root_upvalues: &[UpvalueId],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
         native_tables: &NativeGcTables<'_>,
         live_continuations: &mut FxHashSet<u64>,
@@ -4149,12 +4186,6 @@ impl Heap {
         F: FnOnce(&[Option<HeapObject>], &[bool], &mut Vec<Handle>, &FxHashSet<u64>),
     {
         self.marks.fill(false);
-        self.upvalue_marks.fill(false);
-        for uv in root_upvalues {
-            if let Some(m) = self.upvalue_marks.get_mut(uv.0 as usize) {
-                *m = true;
-            }
-        }
         let mut worklist = Vec::new();
         let mut weak_maps = Vec::new();
         let mut weak_sets = Vec::new();
@@ -4380,19 +4411,6 @@ impl Heap {
             }
         }
 
-        for idx in 0..self.upvalues.len() {
-            let is_marked = self.upvalue_marks.get(idx).copied().unwrap_or(false);
-            if !is_marked
-                && let Some(slot) = self.upvalues.get_mut(idx)
-                && slot.take().is_some()
-            {
-                reclaimed = reclaimed.saturating_add(VALUE_BYTES);
-                if let Ok(i) = u32::try_from(idx) {
-                    self.upvalue_free_list.push(i);
-                }
-            }
-        }
-
         self.has_weak_or_finalizer = has_weak_or_fin;
         self.young_slots.clear();
         self.young_bytes = 0;
@@ -4408,7 +4426,7 @@ impl Heap {
         (reclaimed, pending_finalizations)
     }
 
-    /// Runs a young-generation minor collection starting from `roots`, all live upvalues,
+    /// Runs a young-generation minor collection starting from `roots`
     /// and `remembered_set`. Survivors are promoted to `GEN_OLD` and dead young slots reclaimed.
     ///
     /// Returns the number of heap bytes reclaimed.
@@ -4439,27 +4457,13 @@ impl Heap {
             }
         }
 
-        // Seed from all upvalues so old closures referencing young values never dangle.
-        for uv in self.upvalues.iter().flatten() {
-            if let Some(h) = uv.as_handle() {
-                let i = h.index() as usize;
-                if self.slot_gen.get(i) == Some(&GEN_YOUNG)
-                    && let Some(m) = self.marks.get_mut(i)
-                    && !*m
-                {
-                    *m = true;
-                    worklist.push(i);
-                }
-            }
-        }
-
         // Seed from every old slot in the remembered set.
         for &old_idx_u32 in &self.remembered_set {
             let old_idx = old_idx_u32 as usize;
             if let Some(obj) = self.slots.get(old_idx).and_then(Option::as_ref) {
                 let inline_row = self.inline_slots.get(old_idx);
                 trace_buf.clear();
-                Self::trace_object(obj, inline_row, &self.upvalues, &mut [], &mut trace_buf);
+                Self::trace_object(obj, inline_row, &mut trace_buf);
                 if !self.native_fn_roots.is_empty()
                     && let Some(roots) = self.native_fn_roots.get(&old_idx_u32)
                 {
@@ -4504,7 +4508,7 @@ impl Heap {
             if let Some(obj) = self.slots.get(idx).and_then(Option::as_ref) {
                 let inline_row = self.inline_slots.get(idx);
                 trace_buf.clear();
-                Self::trace_object(obj, inline_row, &self.upvalues, &mut [], &mut trace_buf);
+                Self::trace_object(obj, inline_row, &mut trace_buf);
                 if let HeapObject::NativeFn(id) = obj {
                     if !self.native_fn_roots.is_empty()
                         && let Some(roots) = self.native_fn_roots.get(&(idx as u32))
@@ -4693,13 +4697,7 @@ impl Heap {
                     HeapObject::WeakRef(_) => weak_refs.push(handle),
                     HeapObject::FinalizationRegistry(_) => {
                         finalizers.push(handle);
-                        Self::trace_object(
-                            obj,
-                            inline_row,
-                            &self.upvalues,
-                            &mut self.upvalue_marks,
-                            worklist,
-                        );
+                        Self::trace_object(obj, inline_row, worklist);
                     }
                     HeapObject::NativeFn(id) => {
                         if !self.native_fn_roots.is_empty()
@@ -4799,42 +4797,21 @@ impl Heap {
                                             worklist.push(h);
                                         }
                                     }
-                                    for uv in
-                                        cont.frame.boxed.iter().flatten().chain(
-                                            cont.frame.upvalues.as_deref().unwrap_or(&[]).iter(),
-                                        )
-                                    {
-                                        if let Some(m) = self.upvalue_marks.get_mut(uv.0 as usize)
-                                            && !*m
-                                        {
-                                            *m = true;
-                                            if let Some(Some(val)) =
-                                                self.upvalues.get(uv.0 as usize)
-                                                && let Some(h) = val.as_handle()
-                                            {
-                                                worklist.push(h);
-                                            }
+                                    if let Some(ctx) = cont.frame.context {
+                                        worklist.push(ctx);
+                                    }
+                                    for h in &cont.frame.try_stack {
+                                        if let Some(ctx) = h.context {
+                                            worklist.push(ctx);
                                         }
                                     }
                                 }
                             }
                         }
-                        Self::trace_object(
-                            obj,
-                            inline_row,
-                            &self.upvalues,
-                            &mut self.upvalue_marks,
-                            worklist,
-                        );
+                        Self::trace_object(obj, inline_row, worklist);
                     }
                     _ => {
-                        Self::trace_object(
-                            obj,
-                            inline_row,
-                            &self.upvalues,
-                            &mut self.upvalue_marks,
-                            worklist,
-                        );
+                        Self::trace_object(obj, inline_row, worklist);
                     }
                 }
                 if !array_props.is_empty()
@@ -4870,8 +4847,6 @@ impl Heap {
     fn trace_object(
         obj: &HeapObject,
         inline_row: Option<&[JsValue; INLINE_PROP_SLOTS]>,
-        upvalues: &[Option<JsValue>],
-        upvalue_marks: &mut [bool],
         worklist: &mut Vec<Handle>,
     ) {
         match obj {
@@ -5067,16 +5042,17 @@ impl Heap {
                         }
                     }
                 }
-                for uv in f.upvalues.as_deref().unwrap_or(&[]) {
-                    if let Some(m) = upvalue_marks.get_mut(uv.0 as usize)
-                        && !*m
-                    {
-                        *m = true;
-                        if let Some(Some(val)) = upvalues.get(uv.0 as usize)
-                            && let Some(h) = val.as_handle()
-                        {
-                            worklist.push(h);
-                        }
+                if let Some(ctx) = f.context {
+                    worklist.push(ctx);
+                }
+            }
+            HeapObject::Context(c) => {
+                if let Some(parent) = c.parent {
+                    worklist.push(parent);
+                }
+                for v in c.slots.iter() {
+                    if let Some(h) = v.as_handle() {
+                        worklist.push(h);
                     }
                 }
             }
@@ -5124,21 +5100,12 @@ impl Heap {
                 if let Some(h) = g.this_val.as_handle() {
                     worklist.push(h);
                 }
-                for uv in g
-                    .boxed
-                    .iter()
-                    .flatten()
-                    .chain(g.upvalues.as_deref().unwrap_or(&[]).iter())
-                {
-                    if let Some(m) = upvalue_marks.get_mut(uv.0 as usize)
-                        && !*m
-                    {
-                        *m = true;
-                        if let Some(Some(val)) = upvalues.get(uv.0 as usize)
-                            && let Some(h) = val.as_handle()
-                        {
-                            worklist.push(h);
-                        }
+                if let Some(ctx) = g.context {
+                    worklist.push(ctx);
+                }
+                for (_, _, _, ctx) in &g.try_stack {
+                    if let Some(ctx) = ctx {
+                        worklist.push(*ctx);
                     }
                 }
             }
@@ -5869,5 +5836,65 @@ mod tests {
             heap.get_private(obj, field, &shapes),
             Some(PrivateEntry::Field(v)) if v.as_int() == Some(3)
         ));
+    }
+
+    #[test]
+    fn context_depth_walk_and_copy_isolation() -> EcmaResult<()> {
+        let mut heap = Heap::default();
+        let root = heap.alloc_context(None, 2)?;
+        let mid = heap.alloc_context(Some(root), 1)?;
+        let leaf = heap.alloc_context(Some(mid), 2)?;
+
+        assert!(heap.context_slot(root, 0).is_some_and(JsValue::is_empty));
+        assert!(heap.set_context_slot(root, 0, JsValue::from_int(10)));
+        assert!(heap.set_context_slot(root, 1, JsValue::from_int(20)));
+        assert!(heap.set_context_slot(mid, 0, JsValue::from_int(30)));
+        assert!(heap.set_context_slot(leaf, 0, JsValue::from_int(40)));
+        assert!(heap.set_context_slot(leaf, 1, JsValue::from_int(50)));
+        assert!(!heap.set_context_slot(mid, 1, JsValue::from_int(99)));
+        assert_eq!(heap.context_slot(mid, 1), None);
+
+        assert_eq!(heap.context_at(None, 0), None);
+        assert_eq!(heap.context_at(Some(leaf), 0), Some(leaf));
+        assert_eq!(heap.context_at(Some(leaf), 1), Some(mid));
+        assert_eq!(heap.context_at(Some(leaf), 2), Some(root));
+        assert_eq!(heap.context_at(Some(leaf), 3), None);
+        assert_eq!(heap.context_parent(root), None);
+        assert_eq!(heap.context_parent(mid), Some(root));
+        assert_eq!(heap.context_parent(leaf), Some(mid));
+
+        assert_eq!(
+            heap.context_at(Some(leaf), 2)
+                .and_then(|c| heap.context_slot(c, 1))
+                .and_then(|v| v.as_int()),
+            Some(20)
+        );
+        assert_eq!(
+            heap.context_at(Some(leaf), 1)
+                .and_then(|c| heap.context_slot(c, 0))
+                .and_then(|v| v.as_int()),
+            Some(30)
+        );
+
+        let copied = heap.copy_context(leaf)?;
+        assert_eq!(heap.context_parent(copied), Some(mid));
+        assert_eq!(
+            heap.context_slot(copied, 0).and_then(|v| v.as_int()),
+            Some(40)
+        );
+        assert!(heap.set_context_slot(copied, 0, JsValue::from_int(400)));
+        assert_eq!(
+            heap.context_slot(leaf, 0).and_then(|v| v.as_int()),
+            Some(40)
+        );
+        assert_eq!(
+            heap.context_slot(copied, 0).and_then(|v| v.as_int()),
+            Some(400)
+        );
+        assert_eq!(
+            heap.context_slot(copied, 1).and_then(|v| v.as_int()),
+            Some(50)
+        );
+        Ok(())
     }
 }

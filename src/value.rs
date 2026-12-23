@@ -46,7 +46,7 @@ pub enum HeapKind {
     Object = 1,
     /// Dense array object.
     Array = 2,
-    /// ECMAScript closure (bytecode function + captured upvalues).
+    /// ECMAScript closure (bytecode function + captured context).
     Function = 3,
     /// Native Rust or host-registered function.
     NativeFn = 4,
@@ -84,6 +84,8 @@ pub enum HeapKind {
     SharedArrayBuffer = 20,
     /// ECMAScript `Iterator` helper object.
     Iterator = 21,
+    /// Engine-internal context holding captured variables (never exposed to JS code).
+    Context = 22,
 }
 
 impl HeapKind {
@@ -112,6 +114,7 @@ impl HeapKind {
             19 => Some(Self::DataView),
             20 => Some(Self::SharedArrayBuffer),
             21 => Some(Self::Iterator),
+            22 => Some(Self::Context),
             _ => None,
         }
     }

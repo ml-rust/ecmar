@@ -415,7 +415,7 @@ impl JitCompiler {
 
     /// Compiles an on-stack-replacement (OSR) native entry point starting at loop header `entry_pc`.
     ///
-    /// `initial_boxed` lists registers already backed by heap upvalue cells in the active frame.
+    /// `initial_boxed` is retained for signature compatibility and ignored under heap contexts.
     #[allow(clippy::too_many_arguments)]
     pub fn compile_osr(
         &mut self,
@@ -629,7 +629,9 @@ fn is_single_op_fallback(op: OpCode) -> bool {
             | OpCode::HasPrivate { .. }
             | OpCode::GetIterator { .. }
             | OpCode::IteratorNext { .. }
-            | OpCode::CloseLocal { .. }
+            | OpCode::PushContext { .. }
+            | OpCode::PopContext
+            | OpCode::CopyContext
             | OpCode::ArrayPush { .. }
             | OpCode::ArraySpread { .. }
             | OpCode::ObjectSpread { .. }
@@ -670,14 +672,15 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::NewObject { dst }
         | OpCode::IncLocal { dst }
         | OpCode::GetGlobal { dst, .. }
-        | OpCode::GetUpvalue { dst, .. }
+        | OpCode::LoadCtx { dst, .. }
+        | OpCode::LoadCtxChecked { dst, .. }
         | OpCode::Return { src: dst } => valid_reg(dst),
         OpCode::NewArray { dst, start, count } => {
             valid_reg(dst) && (usize::from(start) + usize::from(count) <= reg_count)
         }
         OpCode::SetGlobal { src, .. }
-        | OpCode::SetUpvalue { src, .. }
-        | OpCode::BoxLocal { reg: src } => valid_reg(src),
+        | OpCode::StoreCtx { src, .. }
+        | OpCode::StoreCtxChecked { src, .. } => valid_reg(src),
         OpCode::Move { dst, src }
         | OpCode::Neg { dst, src }
         | OpCode::Pos { dst, src }
@@ -807,8 +810,8 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::NewRegExp { dst, .. }
         | OpCode::LoadNewTarget { dst }
         | OpCode::GetTemplateObject { dst, .. }
-        | OpCode::CloseLocal { reg: dst }
         | OpCode::Throw { src: dst } => valid_reg(dst),
+        OpCode::PushContext { .. } | OpCode::PopContext | OpCode::CopyContext => true,
         OpCode::ThrowTypeError { .. } => true,
         OpCode::PrepareIndexKey { obj, key } => valid_reg(obj) && valid_reg(key),
         OpCode::ArrayPush { arr, val }
@@ -849,16 +852,8 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
     }
 }
 
-pub(crate) fn collect_boxed_regs(proto: &FunctionProto, initial_boxed: &[u16]) -> Vec<u16> {
-    let mut set: HashSet<u16> = initial_boxed.iter().copied().collect();
-    for op in proto.code.iter() {
-        if let OpCode::BoxLocal { reg } = *op {
-            set.insert(reg);
-        }
-    }
-    let mut list: Vec<u16> = set.into_iter().collect();
-    list.sort_unstable();
-    list
+pub(crate) fn collect_boxed_regs(_proto: &FunctionProto, _initial_boxed: &[u16]) -> Vec<u16> {
+    Vec::new()
 }
 
 fn max_call_argc(code: &[OpCode]) -> usize {
@@ -892,11 +887,8 @@ struct HelperSigs {
     call_host_method: SigRef,
     call_fast_host: SigRef,
     call_fast_getter: SigRef,
-    get_boxed: SigRef,
-    set_boxed: SigRef,
-    get_upvalue: SigRef,
-    set_upvalue: SigRef,
-    box_local: SigRef,
+    load_ctx: SigRef,
+    store_ctx: SigRef,
     load_const_str: SigRef,
     typeof_val: SigRef,
     new_object: SigRef,
@@ -988,12 +980,12 @@ impl HelperSigs {
             )),
             call_fast_getter: builder
                 .import_signature(mk(&[ptr_ty, types::I32, types::I64], types::I64)),
-            get_boxed: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
-            set_boxed: builder.import_signature(mk(&[ptr_ty, types::I32, types::I64], types::I32)),
-            get_upvalue: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
-            set_upvalue: builder
-                .import_signature(mk(&[ptr_ty, types::I32, types::I64], types::I32)),
-            box_local: builder.import_signature(mk(&[ptr_ty, types::I32], types::I32)),
+            load_ctx: builder
+                .import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I64)),
+            store_ctx: builder.import_signature(mk(
+                &[ptr_ty, types::I32, types::I32, types::I64],
+                types::I32,
+            )),
             load_const_str: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             typeof_val: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             new_object: builder.import_signature(mk(&[ptr_ty], types::I64)),
@@ -1467,19 +1459,12 @@ impl<'a> IrState<'a> {
         self.clear_all_local_const_smis();
     }
 
-    fn read_reg(&self, builder: &mut FunctionBuilder<'_>, reg: u16, pc: u32) -> Option<Value> {
+    fn read_reg(&self, builder: &mut FunctionBuilder<'_>, reg: u16, _pc: u32) -> Option<Value> {
         let idx = reg as usize;
-        if *self.boxed_mask.get(idx)? {
-            let fn_ptr = self.load_helper_fn(builder, offset_of!(JitHelpers, get_boxed));
-            let reg_v = builder.ins().iconst(types::I32, i64::from(reg));
-            let inst =
-                builder
-                    .ins()
-                    .call_indirect(self.sigs.get_boxed, fn_ptr, &[self.ctx_ptr, reg_v]);
-            let val = *builder.inst_results(inst).first()?;
-            self.check_helper_error(builder, pc);
-            Some(val)
-        } else if let Some(i32_var) = self.active_i32_var(reg) {
+        if idx >= self.boxed_mask.len() {
+            return None;
+        }
+        if let Some(i32_var) = self.active_i32_var(reg) {
             let iv = builder.use_var(i32_var);
             Some(self.box_i32(builder, iv))
         } else if let Some(f64_var) = self.active_f64_var(reg) {
@@ -1519,16 +1504,10 @@ impl<'a> IrState<'a> {
         self.clear_local_const_smi(reg);
         self.invalidate_local_ta_reg(reg);
         let idx = reg as usize;
-        if *self.boxed_mask.get(idx)? {
-            let fn_ptr = self.load_helper_fn(builder, offset_of!(JitHelpers, set_boxed));
-            let reg_v = builder.ins().iconst(types::I32, i64::from(reg));
-            let _ = builder.ins().call_indirect(
-                self.sigs.set_boxed,
-                fn_ptr,
-                &[self.ctx_ptr, reg_v, val],
-            );
-            self.check_helper_error(builder, pc);
-        } else if let Some(i32_var) = self.active_i32_var(reg) {
+        if idx >= self.boxed_mask.len() {
+            return None;
+        }
+        if let Some(i32_var) = self.active_i32_var(reg) {
             let is_i = self.is_int(builder, val);
             let ok_blk = builder.create_block();
             let deopt_here = builder.create_block();
@@ -2032,7 +2011,8 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         | OpCode::LoadThis { dst }
         | OpCode::LoadNewTarget { dst }
         | OpCode::GetGlobal { dst, .. }
-        | OpCode::GetUpvalue { dst, .. }
+        | OpCode::LoadCtx { dst, .. }
+        | OpCode::LoadCtxChecked { dst, .. }
         | OpCode::NewObject { dst }
         | OpCode::GetTemplateObject { dst, .. }
         | OpCode::NewRegExp { dst, .. }
@@ -2040,13 +2020,12 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         | OpCode::ImportMeta { dst } => (0, reg_bit(dst)),
 
         OpCode::SetGlobal { src, .. }
-        | OpCode::SetUpvalue { src, .. }
+        | OpCode::StoreCtx { src, .. }
+        | OpCode::StoreCtxChecked { src, .. }
         | OpCode::BindSuperThis { src }
         | OpCode::Return { src }
         | OpCode::Throw { src }
-        | OpCode::PushWith { obj: src }
-        | OpCode::BoxLocal { reg: src }
-        | OpCode::CloseLocal { reg: src } => (reg_bit(src), 0),
+        | OpCode::PushWith { obj: src } => (reg_bit(src), 0),
 
         OpCode::JumpIfFalse { cond, .. } | OpCode::JumpIfTrue { cond, .. } => (reg_bit(cond), 0),
         OpCode::JumpIfNullish { val, .. } | OpCode::JumpIfUndef { val, .. } => (reg_bit(val), 0),
@@ -3420,9 +3399,14 @@ fn emit_op(
         }
         OpCode::GetGlobal { dst, name_idx } => emit_get_global(builder, state, pc, dst, name_idx),
         OpCode::SetGlobal { name_idx, src } => emit_set_global(builder, state, pc, name_idx, src),
-        OpCode::GetUpvalue { dst, idx } => emit_get_upvalue(builder, state, pc, dst, idx),
-        OpCode::SetUpvalue { idx, src } => emit_set_upvalue(builder, state, pc, idx, src),
-        OpCode::BoxLocal { reg } => emit_box_local(builder, state, pc, reg),
+        OpCode::LoadCtx { dst, depth, slot } => emit_load_ctx(builder, state, pc, dst, depth, slot),
+        OpCode::StoreCtx { depth, slot, src } => {
+            emit_store_ctx(builder, state, pc, depth, slot, src)
+        }
+        OpCode::LoadCtxChecked { dst, .. } => {
+            emit_single_op_fallback(builder, state, pc, Some(dst))
+        }
+        OpCode::StoreCtxChecked { .. } => emit_single_op_fallback(builder, state, pc, None),
         OpCode::GetPropIc {
             dst,
             obj,
@@ -3658,7 +3642,9 @@ fn emit_op(
         | OpCode::IteratorNext { dst, .. } => {
             emit_single_op_fallback(builder, state, pc, Some(dst))
         }
-        OpCode::CloseLocal { .. }
+        OpCode::PushContext { .. }
+        | OpCode::PopContext
+        | OpCode::CopyContext
         | OpCode::ArrayPush { .. }
         | OpCode::ArraySpread { .. }
         | OpCode::ObjectSpread { .. }
@@ -4263,56 +4249,46 @@ fn emit_set_global(
     Some(false)
 }
 
-fn emit_get_upvalue(
+fn emit_load_ctx(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
     pc: u32,
     dst: u16,
-    idx: u16,
+    depth: u16,
+    slot: u16,
 ) -> Option<bool> {
-    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_upvalue));
-    let idx_v = builder.ins().iconst(types::I32, i64::from(idx));
-    let inst = builder
-        .ins()
-        .call_indirect(state.sigs.get_upvalue, fn_ptr, &[state.ctx_ptr, idx_v]);
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, load_ctx));
+    let depth_v = builder.ins().iconst(types::I32, i64::from(depth));
+    let slot_v = builder.ins().iconst(types::I32, i64::from(slot));
+    let inst = builder.ins().call_indirect(
+        state.sigs.load_ctx,
+        fn_ptr,
+        &[state.ctx_ptr, depth_v, slot_v],
+    );
     let val = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
     state.write_reg(builder, dst, val, pc + 1)?;
     Some(false)
 }
 
-fn emit_set_upvalue(
+fn emit_store_ctx(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
     pc: u32,
-    idx: u16,
+    depth: u16,
+    slot: u16,
     src: u16,
 ) -> Option<bool> {
     let val = state.read_reg(builder, src, pc)?;
-    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_upvalue));
-    let idx_v = builder.ins().iconst(types::I32, i64::from(idx));
-    let _ =
-        builder
-            .ins()
-            .call_indirect(state.sigs.set_upvalue, fn_ptr, &[state.ctx_ptr, idx_v, val]);
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, store_ctx));
+    let depth_v = builder.ins().iconst(types::I32, i64::from(depth));
+    let slot_v = builder.ins().iconst(types::I32, i64::from(slot));
+    let _ = builder.ins().call_indirect(
+        state.sigs.store_ctx,
+        fn_ptr,
+        &[state.ctx_ptr, depth_v, slot_v, val],
+    );
     state.check_helper_error(builder, pc + 1);
-    Some(false)
-}
-
-fn emit_box_local(
-    builder: &mut FunctionBuilder<'_>,
-    state: &IrState<'_>,
-    pc: u32,
-    reg: u16,
-) -> Option<bool> {
-    state.emit_flush_regs(builder, state.live_mask(pc));
-    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, box_local));
-    let reg_v = builder.ins().iconst(types::I32, i64::from(reg));
-    let _ = builder
-        .ins()
-        .call_indirect(state.sigs.box_local, fn_ptr, &[state.ctx_ptr, reg_v]);
-    state.check_helper_error(builder, pc + 1);
-    state.reload_fast_meta(builder);
     Some(false)
 }
 
@@ -4469,7 +4445,6 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
         || proto.is_async
         || proto.has_rest
         || proto.arguments_reg.is_some()
-        || !proto.upvalues.is_empty()
         || proto.code.is_empty()
         || proto.code.len() > 80
         || proto.reg_count > 24
@@ -9778,29 +9753,12 @@ fn emit_call(
             child_ctx_ptr,
             offset_of!(JitContext, direct_targets_len) as i32,
         );
-        let uv_ptr = builder.ins().load(
-            state.ptr_ty,
-            MemFlagsData::trusted(),
-            meta_entry,
-            offset_of!(FastSlotMeta, data_ptr) as i32,
-        );
-        let uv_len = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            meta_entry,
-            offset_of!(FastSlotMeta, proto_index) as i32,
-        );
+        let zero_ctx = builder.ins().iconst(types::I64, 0);
         builder.ins().store(
             MemFlagsData::trusted(),
-            uv_ptr,
+            zero_ctx,
             child_ctx_ptr,
-            offset_of!(JitContext, upvalues_ptr) as i32,
-        );
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            uv_len,
-            child_ctx_ptr,
-            offset_of!(JitContext, upvalues_len) as i32,
+            offset_of!(JitContext, context_bits) as i32,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -11732,7 +11690,6 @@ mod tests {
             code: std::sync::Arc::new(code),
             constants: std::sync::Arc::new(constants),
             const_keys: std::sync::Arc::from(Vec::new()),
-            upvalues: Vec::new(),
             ics: Vec::new(),
             live_proto_ics: Box::new([]),
             call_ics: Vec::new(),
@@ -11823,8 +11780,7 @@ mod tests {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: vm.frames.len() as u32,
-            upvalues_ptr: std::ptr::null(),
-            upvalues_len: 0,
+            context_bits: 0,
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
@@ -12263,8 +12219,7 @@ mod tests {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: vm.frames.len() as u32,
-            upvalues_ptr: std::ptr::null(),
-            upvalues_len: 0,
+            context_bits: 0,
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,

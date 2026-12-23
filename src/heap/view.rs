@@ -12,13 +12,12 @@
 //! Every handle store into a cell goes through a mutable view.
 
 use std::ops::{Deref, DerefMut, RangeBounds};
-use std::rc::Rc;
 
 use super::{
-    DictProperties, HeapObject, INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsDataView,
-    JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsObject, JsPromise, JsProxy,
-    JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet,
-    NativeFnId, UpvalueId, read_object_slot_parts, write_object_slot_parts,
+    DictProperties, HeapObject, INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsContext,
+    JsDataView, JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsObject, JsPromise,
+    JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet,
+    NativeFnId, read_object_slot_parts, write_object_slot_parts,
 };
 use crate::fxhash::FxHashMap;
 use crate::property::{AccessorPair, HostData};
@@ -457,10 +456,10 @@ impl<'a> FnView<'a> {
         self.f.proto_id
     }
 
-    /// Returns the captured upvalue cells.
+    /// Returns the captured heap context handle.
     #[inline]
-    pub fn upvalues(self) -> Option<&'a Rc<[UpvalueId]>> {
-        self.f.upvalues.as_ref()
+    pub fn context(self) -> Option<Handle> {
+        self.f.context
     }
 
     /// Returns `true` for an `async` function.
@@ -650,10 +649,10 @@ impl FnViewMut<'_> {
         self.f.captured_with_stack = stack.map(Box::new);
     }
 
-    /// Sets the captured upvalue cells.
+    /// Sets the captured heap context handle.
     #[inline]
-    pub fn set_upvalues(&mut self, upvalues: Option<Rc<[UpvalueId]>>) {
-        self.f.upvalues = upvalues;
+    pub fn set_context(&mut self, context: Option<Handle>) {
+        self.f.context = context;
     }
 }
 
@@ -704,6 +703,8 @@ pub enum CellRef<'a> {
     SharedArrayBuffer(&'a Vec<u8>),
     /// Iterator helper payload.
     Iterator(&'a JsIterator),
+    /// Heap context payload.
+    Context(&'a JsContext),
 }
 
 impl CellRef<'_> {
@@ -732,6 +733,7 @@ impl CellRef<'_> {
             Self::DataView(_) => HeapKind::DataView,
             Self::SharedArrayBuffer(_) => HeapKind::SharedArrayBuffer,
             Self::Iterator(_) => HeapKind::Iterator,
+            Self::Context(_) => HeapKind::Context,
         }
     }
 }
@@ -782,6 +784,8 @@ pub enum CellMut<'a> {
     SharedArrayBuffer(&'a mut Vec<u8>),
     /// Iterator helper payload.
     Iterator(&'a mut JsIterator),
+    /// Heap context payload.
+    Context(&'a mut JsContext),
 }
 
 /// Generates a read accessor and a mutable accessor for a payload kind.
@@ -837,6 +841,7 @@ payload_accessors! {
     DataView => data_view, data_view_mut, JsDataView;
     SharedArrayBuffer => shared_buffer, shared_buffer_mut, Vec<u8>;
     Iterator => iterator, iterator_mut, JsIterator;
+    Context => context, context_mut, JsContext;
 }
 
 impl super::Heap {
@@ -893,6 +898,7 @@ impl super::Heap {
             HeapObject::DataView(d) => CellRef::DataView(d),
             HeapObject::SharedArrayBuffer(b) => CellRef::SharedArrayBuffer(b),
             HeapObject::Iterator(i) => CellRef::Iterator(i),
+            HeapObject::Context(c) => CellRef::Context(c),
         })
     }
 
@@ -926,6 +932,7 @@ impl super::Heap {
             HeapObject::DataView(d) => CellMut::DataView(d),
             HeapObject::SharedArrayBuffer(b) => CellMut::SharedArrayBuffer(b),
             HeapObject::Iterator(i) => CellMut::Iterator(i),
+            HeapObject::Context(c) => CellMut::Context(c),
         })
     }
 
