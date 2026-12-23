@@ -68,6 +68,17 @@ pub enum PropertyKind {
     },
 }
 
+/// Getter/setter pair of an accessor property.
+///
+/// `None` and `Some(undefined)` both mean the half is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccessorPair {
+    /// Optional getter function.
+    pub getter: Option<JsValue>,
+    /// Optional setter function.
+    pub setter: Option<JsValue>,
+}
+
 /// Full metadata descriptor for a property slot on a [`JsObject`](crate::heap::JsObject).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PropertyDescriptor {

@@ -288,6 +288,7 @@ impl FuncState {
             arguments_reg: self.arguments_reg,
             code: std::sync::Arc::new(self.code),
             constants: std::sync::Arc::new(self.constants),
+            const_keys: std::sync::Arc::from(Vec::new()),
             upvalues: self.upvalues,
             live_proto_ics: if self.ics.is_empty() {
                 Box::new([])
@@ -739,10 +740,12 @@ impl Compiler {
         self.with_saved_regs(|c| {
             let obj_brand = c.alloc_temp()?;
             let slot_idx = c.cur_mut()?.add_string_const(brand_slot)?;
+            let ic_idx = c.cur_mut()?.add_ic()?;
             c.cur_mut()?.emit(OpCode::GetPrivate {
                 dst: obj_brand,
                 obj,
                 name_idx: slot_idx,
+                ic_idx,
             });
             let cur_brand = c.alloc_temp()?;
             c.emit_read_ident(brand_binding, cur_brand)?;
@@ -772,12 +775,22 @@ impl Compiler {
                 self.emit_check_private_brand(obj, &brand_binding, &brand_slot, name)?;
             }
             let name_idx = self.cur_mut()?.add_string_const(&mangled)?;
-            self.cur_mut()?
-                .emit(OpCode::GetPrivate { dst, obj, name_idx });
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetPrivate {
+                dst,
+                obj,
+                name_idx,
+                ic_idx,
+            });
         } else {
             let name_idx = self.cur_mut()?.add_string_const(name)?;
-            self.cur_mut()?
-                .emit(OpCode::GetPrivate { dst, obj, name_idx });
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetPrivate {
+                dst,
+                obj,
+                name_idx,
+                ic_idx,
+            });
         }
         Ok(())
     }
@@ -788,12 +801,22 @@ impl Compiler {
                 self.emit_check_private_brand(obj, &brand_binding, &brand_slot, name)?;
             }
             let name_idx = self.cur_mut()?.add_string_const(&mangled)?;
-            self.cur_mut()?
-                .emit(OpCode::SetPrivate { obj, name_idx, val });
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::SetPrivate {
+                obj,
+                name_idx,
+                val,
+                ic_idx,
+            });
         } else {
             let name_idx = self.cur_mut()?.add_string_const(name)?;
-            self.cur_mut()?
-                .emit(OpCode::SetPrivate { obj, name_idx, val });
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::SetPrivate {
+                obj,
+                name_idx,
+                val,
+                ic_idx,
+            });
         }
         Ok(())
     }
@@ -813,10 +836,12 @@ impl Compiler {
                         target: 0,
                     });
                     let obj_brand = c.alloc_temp()?;
+                    let ic_idx = c.cur_mut()?.add_ic()?;
                     c.cur_mut()?.emit(OpCode::GetPrivate {
                         dst: obj_brand,
                         obj,
                         name_idx: slot_idx,
+                        ic_idx,
                     });
                     let cur_brand = c.alloc_temp()?;
                     c.emit_read_ident(&brand_binding, cur_brand)?;

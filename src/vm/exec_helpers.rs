@@ -5,6 +5,7 @@ use super::state::{
     JitCodeTier, JitTableEntry, MAX_JIT_DEOPTS, MAX_JIT_RECOMPILES, MAX_OSR_CACHE_ENTRIES,
     OsrCacheEntry,
 };
+use crate::atom::PropertyKey;
 use crate::bytecode::UpvalueDesc;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
@@ -425,32 +426,45 @@ impl Vm {
         }
     }
 
+    /// Returns the private key for constant `name_idx` of `proto_id`.
+    ///
+    /// Uses the prototype's pre-resolved constant keys, so no string is hashed.
+    pub(super) fn const_private_key(&mut self, proto_id: u32, name_idx: u16) -> PropertyKey {
+        if let Some(k) = self.const_key(proto_id, name_idx).to_private() {
+            return k;
+        }
+        let name = self.read_const_str_arc(proto_id, name_idx);
+        self.shapes.atoms.private_key(name.as_deref().unwrap_or(""))
+    }
+
     /// Initializes a private member slot (`#name`) on an object or class constructor.
+    ///
+    /// `name` carries a `\0get:`, `\0set:` or `\0meth:` prefix for accessors and methods.
     pub(super) fn exec_init_private(
         &mut self,
         obj: JsValue,
         name: &str,
         val: JsValue,
     ) -> EcmaResult<()> {
+        let (kind, display) = if let Some(k) = name.strip_prefix("\0get:") {
+            (1u8, k)
+        } else if let Some(k) = name.strip_prefix("\0set:") {
+            (2u8, k)
+        } else if let Some(k) = name.strip_prefix("\0meth:") {
+            (3u8, k)
+        } else {
+            (0u8, name)
+        };
         let Some(bag) = self.private_bag_handle(obj, true)? else {
-            let display = name
-                .strip_prefix("\0get:")
-                .or_else(|| name.strip_prefix("\0set:"))
-                .or_else(|| name.strip_prefix("\0meth:"))
-                .unwrap_or(name);
             return Err(EcmaError::TypeError(format!(
                 "Cannot initialize private member '{display}' on non-object"
             )));
         };
+        let key = self.shapes.atoms.private_key(display);
         if !self.heap.is_extensible(bag) {
-            let display = name
-                .strip_prefix("\0get:")
-                .or_else(|| name.strip_prefix("\0set:"))
-                .or_else(|| name.strip_prefix("\0meth:"))
-                .unwrap_or(name);
-            let is_existing_accessor = (name.starts_with("\0get:") || name.starts_with("\0set:"))
+            let is_existing_accessor = (kind == 1 || kind == 2)
                 && matches!(
-                    self.heap.get_private(bag, display),
+                    self.heap.get_private(bag, key, &self.shapes),
                     Some(PrivateEntry::Accessor { .. })
                 );
             if !is_existing_accessor {
@@ -459,88 +473,198 @@ impl Vm {
                 )));
             }
         }
-        if let Some(key) = name.strip_prefix("\0get:") {
-            self.heap.init_private_getter(bag, key, val)
-        } else if let Some(key) = name.strip_prefix("\0set:") {
-            self.heap.init_private_setter(bag, key, val)
-        } else if let Some(key) = name.strip_prefix("\0meth:") {
-            self.heap.init_private_method(bag, key, val)
-        } else {
-            self.heap.init_private(bag, name, val)
+        match kind {
+            1 => self
+                .heap
+                .init_private_getter(bag, key, val, &mut self.shapes),
+            2 => self
+                .heap
+                .init_private_setter(bag, key, val, &mut self.shapes),
+            3 => self
+                .heap
+                .init_private_method(bag, key, val, &mut self.shapes),
+            _ => self.heap.init_private(bag, key, val, &mut self.shapes),
         }
     }
 
     /// Reads a private member (`#name`) with brand checking.
-    pub(super) fn exec_get_private(&mut self, obj: JsValue, name: &str) -> EcmaResult<JsValue> {
-        let Some(bag) = self.private_bag_handle(obj, false)? else {
+    ///
+    /// Data members (fields and methods) on shape-mode objects hit the inline cache at
+    /// `(proto_id, ic_idx)`. Pass `u16::MAX` as `ic_idx` to skip caching.
+    pub(super) fn exec_get_private(
+        &mut self,
+        obj: JsValue,
+        key: PropertyKey,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> EcmaResult<JsValue> {
+        let bag = self.private_bag_handle(obj, false)?;
+        if let Some(bag) = bag
+            && let Some((shape, slot, attrs)) = self.heap.private_slot(bag, key, &self.shapes)
+            && !attrs.is_accessor()
+        {
+            if let Some(v) = self.heap.get_object_slot(bag, slot) {
+                if let Some(proto) = self.protos.get_mut(proto_id as usize)
+                    && proto
+                        .ics
+                        .get_mut(ic_idx as usize)
+                        .is_some_and(|ic| ic.record(shape, slot))
+                {
+                    proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                }
+                return Ok(v);
+            }
+        }
+        let entry = bag.and_then(|b| self.heap.get_private(b, key, &self.shapes));
+        let Some(entry) = entry else {
             return Err(EcmaError::TypeError(format!(
-                "Cannot read private member '{name}' from an object whose class did not declare it"
-            )));
-        };
-        let Some(entry) = self.heap.get_private(bag, name) else {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot read private member '{name}' from an object whose class did not declare it"
+                "Cannot read private member '{}' from an object whose class did not declare it",
+                self.shapes.key_name(key)
             )));
         };
         match entry {
             PrivateEntry::Field(v) | PrivateEntry::Method(v) => Ok(v),
             PrivateEntry::Accessor { get: Some(g), .. } => self.call_value(g, obj, &[]),
             PrivateEntry::Accessor { get: None, .. } => Err(EcmaError::TypeError(format!(
-                "Private accessor '{name}' has no getter"
+                "Private accessor '{}' has no getter",
+                self.shapes.key_name(key)
             ))),
         }
     }
 
+    /// Reads a private data member through the inline cache only.
+    ///
+    /// Returns `None` on a cache miss. A hit implies the brand check passed.
+    #[inline]
+    pub(super) fn try_get_private_ic(
+        &mut self,
+        obj: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> Option<JsValue> {
+        let bag = self.private_bag_peek(obj)?;
+        let shape = match self.heap.get(bag) {
+            Some(HeapObject::Object(o)) if o.dict.is_none() => o.shape,
+            _ => return None,
+        };
+        let slot = self
+            .protos
+            .get_mut(proto_id as usize)
+            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+            .and_then(|ic| ic.lookup(shape))?;
+        let v = self.heap.get_object_slot(bag, slot)?;
+        self.stats.ic_hits += 1;
+        Some(v)
+    }
+
+    /// Writes a private field through the inline cache only.
+    ///
+    /// Returns `false` on a cache miss. The cache records writable private fields only.
+    #[inline]
+    pub(super) fn try_set_private_ic(
+        &mut self,
+        obj: JsValue,
+        val: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> bool {
+        let Some(bag) = self.private_bag_peek(obj) else {
+            return false;
+        };
+        let shape = match self.heap.get(bag) {
+            Some(HeapObject::Object(o)) if o.dict.is_none() => o.shape,
+            _ => return false,
+        };
+        let Some(slot) = self
+            .protos
+            .get_mut(proto_id as usize)
+            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+            .and_then(|ic| ic.lookup(shape))
+        else {
+            return false;
+        };
+        if !self.heap.set_object_slot_in_place(bag, slot, val) {
+            return false;
+        }
+        self.stats.ic_hits += 1;
+        true
+    }
+
+    /// Returns the private member holder of `obj` without allocating one.
+    #[inline]
+    fn private_bag_peek(&self, obj: JsValue) -> Option<crate::value::Handle> {
+        let h = obj.as_handle()?;
+        match h.kind() {
+            HeapKind::Object => Some(h),
+            HeapKind::Function => match self.heap.get(h) {
+                Some(HeapObject::Function(f)) => f.props,
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Writes a private member (`#name`) with brand checking.
+    ///
+    /// Writable private fields on shape-mode objects hit the inline cache at
+    /// `(proto_id, ic_idx)`. Pass `u16::MAX` as `ic_idx` to skip caching.
     pub(super) fn exec_set_private(
         &mut self,
         obj: JsValue,
-        name: &str,
+        key: PropertyKey,
         val: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
     ) -> EcmaResult<()> {
-        let Some(bag) = self.private_bag_handle(obj, false)? else {
+        let bag = self.private_bag_handle(obj, false)?;
+        if let Some(bag) = bag
+            && let Some((shape, slot, attrs)) = self.heap.private_slot(bag, key, &self.shapes)
+            && attrs.is_writable_data()
+            && self.heap.set_object_slot_in_place(bag, slot, val)
+        {
+            if let Some(proto) = self.protos.get_mut(proto_id as usize)
+                && proto
+                    .ics
+                    .get_mut(ic_idx as usize)
+                    .is_some_and(|ic| ic.record(shape, slot))
+            {
+                proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            }
+            return Ok(());
+        }
+        let entry = bag.and_then(|b| self.heap.get_private(b, key, &self.shapes));
+        let Some(entry) = entry else {
             return Err(EcmaError::TypeError(format!(
-                "Cannot write private member '{name}' to an object whose class did not declare it"
-            )));
-        };
-        let Some(entry) = self.heap.get_private(bag, name) else {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot write private member '{name}' to an object whose class did not declare it"
+                "Cannot write private member '{}' to an object whose class did not declare it",
+                self.shapes.key_name(key)
             )));
         };
         match entry {
             PrivateEntry::Field(_) => {
-                let _ = self.heap.set_private(bag, name, val);
+                if let Some(b) = bag {
+                    let _ = self.heap.set_private(b, key, val, &self.shapes);
+                }
                 Ok(())
             }
             PrivateEntry::Method(_) => Err(EcmaError::TypeError(format!(
-                "Cannot assign to private method '{name}'"
+                "Cannot assign to private method '{}'",
+                self.shapes.key_name(key)
             ))),
             PrivateEntry::Accessor { set: Some(s), .. } => {
                 self.call_value(s, obj, &[val])?;
                 Ok(())
             }
             PrivateEntry::Accessor { set: None, .. } => Err(EcmaError::TypeError(format!(
-                "Private accessor '{name}' has no setter"
+                "Private accessor '{}' has no setter",
+                self.shapes.key_name(key)
             ))),
         }
     }
 
     /// Checks whether private member (`#name`) exists on an object or class constructor.
-    pub(super) fn exec_has_private(&self, obj: JsValue, name: &str) -> bool {
-        let Some(handle) = obj.as_handle() else {
-            return false;
-        };
-        match handle.kind() {
-            HeapKind::Object => self.heap.has_private(handle, name),
-            HeapKind::Function => match self.heap.get(handle) {
-                Some(HeapObject::Function(f)) => {
-                    f.props.is_some_and(|p| self.heap.has_private(p, name))
-                }
-                _ => false,
-            },
-            _ => false,
-        }
+    pub(super) fn exec_has_private(&self, obj: JsValue, key: PropertyKey) -> bool {
+        self.private_bag_peek(obj)
+            .is_some_and(|bag| self.heap.has_private(bag, key, &self.shapes))
     }
 
     /// Returns `true` if `val` satisfies ES2024 `IsConstructor`.
@@ -2156,11 +2280,7 @@ impl Vm {
         let Some(slot) = self.shapes.lookup(o.shape, "next") else {
             return false;
         };
-        if let Some(descs) = o.descriptors.as_ref()
-            && descs
-                .get(&slot)
-                .is_some_and(|d| !matches!(d.kind, crate::property::PropertyKind::Data))
-        {
+        if self.shapes.slot_attrs(o.shape, slot).is_accessor() {
             return false;
         }
         let Some(next_val) = self.heap.get_object_slot(gen_proto, slot) else {
@@ -4242,7 +4362,8 @@ impl Vm {
                 if let Some(dict) = o.dict.as_ref() {
                     dict.entries.iter().all(|(k, v, desc)| {
                         v.is_empty()
-                            || k == "__proto__"
+                            || k.is_private()
+                            || self.shapes.key_name(*k) == "__proto__"
                             || desc.is_none_or(|d| {
                                 matches!(d.kind, crate::property::PropertyKind::Data)
                                     && d.attrs.writable
@@ -4250,13 +4371,16 @@ impl Vm {
                     })
                 } else {
                     let proto_slot = self.shapes.slot_of(o.shape, "__proto__");
-                    o.descriptors.as_ref().is_none_or(|d| {
-                        d.iter().all(|(&slot, desc)| {
-                            Some(slot) == proto_slot
-                                || (matches!(desc.kind, crate::property::PropertyKind::Data)
-                                    && desc.attrs.writable)
+                    self.shapes
+                        .keys(o.shape)
+                        .iter()
+                        .zip(self.shapes.attrs(o.shape))
+                        .enumerate()
+                        .all(|(slot, (k, a))| {
+                            Some(slot as u32) == proto_slot
+                                || k.is_private()
+                                || a.is_writable_data()
                         })
-                    })
                 }
             }
             _ => true,
@@ -4266,22 +4390,19 @@ impl Vm {
                 if let Some(dict) = o.dict.as_ref() {
                     dict.entries.iter().all(|(k, v, desc)| {
                         v.is_empty()
-                            || crate::vm::state::Vm::is_symbol_key(k)
+                            || k.is_symbol()
+                            || k.is_private()
                             || desc.is_none_or(|d| {
                                 matches!(d.kind, crate::property::PropertyKind::Data)
                                     && d.attrs.writable
                             })
                     })
                 } else {
-                    let keys = self.shapes.keys(o.shape);
-                    o.descriptors.as_ref().is_none_or(|d| {
-                        d.iter().all(|(&slot, desc)| {
-                            keys.get(slot as usize)
-                                .is_some_and(|k| crate::vm::state::Vm::is_symbol_key(k))
-                                || (matches!(desc.kind, crate::property::PropertyKind::Data)
-                                    && desc.attrs.writable)
-                        })
-                    })
+                    self.shapes
+                        .keys(o.shape)
+                        .iter()
+                        .zip(self.shapes.attrs(o.shape))
+                        .all(|(k, a)| k.is_symbol() || k.is_private() || a.is_writable_data())
                 }
             }
             _ => true,

@@ -1203,19 +1203,14 @@ fn own_enumerable_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
     {
         if let Some(dict) = o.dict.as_ref() {
             for (k, _, desc) in &dict.entries {
-                if Vm::is_symbol_key(k) && desc.is_none_or(|d| d.attrs.enumerable) {
-                    keys.push(k.clone());
+                if k.is_symbol() && desc.is_none_or(|d| d.attrs.enumerable) {
+                    keys.push(vm.shapes.key_name(*k).into_owned());
                 }
             }
         } else {
-            for (idx, k) in vm.shapes.keys(o.shape).iter().enumerate() {
-                if Vm::is_symbol_key(k)
-                    && o.descriptors
-                        .as_ref()
-                        .and_then(|d| d.get(&(idx as u32)))
-                        .is_none_or(|desc| desc.attrs.enumerable)
-                {
-                    keys.push(k.to_string());
+            for (k, a) in vm.shapes.keys(o.shape).iter().zip(vm.shapes.attrs(o.shape)) {
+                if k.is_symbol() && a.enumerable() {
+                    keys.push(vm.shapes.key_name(*k).into_owned());
                 }
             }
         }

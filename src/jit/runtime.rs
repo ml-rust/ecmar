@@ -431,12 +431,13 @@ pub extern "C" fn jit_get_private(ctx: *mut JitContext, obj_bits: u64, name_idx:
                 _ => None,
             };
             if let Some(bag) = bag
-                && let Some(crate::bytecode::Constant::String(name)) = vm
+                && let Some(key) = vm
                     .protos
                     .get(proto_id as usize)
-                    .and_then(|p| p.constants.get(name_idx as usize))
+                    .and_then(|p| p.const_keys.get(name_idx as usize).copied().flatten())
+                    .and_then(crate::atom::PropertyKey::to_private)
                 && let Some(PrivateEntry::Field(v) | PrivateEntry::Method(v)) =
-                    vm.heap.get_private(bag, name.as_ref())
+                    vm.heap.get_private(bag, key, &vm.shapes)
             {
                 return v.to_bits();
             }
@@ -456,6 +457,7 @@ pub extern "C" fn jit_get_private(ctx: *mut JitContext, obj_bits: u64, name_idx:
                     dst: 0,
                     obj: 1,
                     name_idx: name_idx as u16,
+                    ic_idx: u16::MAX,
                 },
             )?;
             Ok(res.to_bits())
@@ -488,13 +490,14 @@ pub extern "C" fn jit_set_private(
                 _ => None,
             };
             if let Some(bag) = bag
-                && let Some(crate::bytecode::Constant::String(name)) = vm
+                && let Some(key) = vm
                     .protos
                     .get(proto_id as usize)
-                    .and_then(|p| p.constants.get(name_idx as usize))
+                    .and_then(|p| p.const_keys.get(name_idx as usize).copied().flatten())
+                    .and_then(crate::atom::PropertyKey::to_private)
                 && vm
                     .heap
-                    .set_private(bag, name.as_ref(), JsValue::from_bits(val_bits))
+                    .set_private(bag, key, JsValue::from_bits(val_bits), &vm.shapes)
             {
                 return 0;
             }
@@ -511,6 +514,7 @@ pub extern "C" fn jit_set_private(
                 obj: 0,
                 name_idx: name_idx as u16,
                 val: 1,
+                ic_idx: u16::MAX,
             },
         )?;
         Ok(0)
@@ -805,7 +809,8 @@ pub extern "C" fn jit_get_prop(
                 }
                 let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
                 let name = name_arc.as_deref().unwrap_or("");
-                let val = vm.get_prop_ic(obj, name, proto_id, ic_idx as u16)?;
+                let key = vm.const_key(proto_id, name_idx as u16);
+                let val = vm.get_prop_ic_keyed(obj, name, Some(key), proto_id, ic_idx as u16)?;
                 if let Some(h) = obj.as_handle()
                     && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
                 {
@@ -834,7 +839,8 @@ pub extern "C" fn jit_set_prop(
             }
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
-            vm.set_prop_ic(obj, name, val, proto_id, ic_idx as u16)?;
+            let key = vm.const_key(proto_id, name_idx as u16);
+            vm.set_prop_ic_keyed(obj, name, Some(key), val, proto_id, ic_idx as u16)?;
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {
@@ -863,7 +869,8 @@ pub extern "C" fn jit_define_own_prop(
             }
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
-            vm.define_own_prop_ic(obj, name, val, proto_id, ic_idx as u16)?;
+            let key = vm.const_key(proto_id, name_idx as u16);
+            vm.define_own_prop_ic_keyed(obj, name, Some(key), val, proto_id, ic_idx as u16)?;
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {
@@ -2292,7 +2299,7 @@ pub extern "C" fn jit_object_assign_one(
             if o.shape == crate::shape::ShapeId::ROOT
                 && o.slot_len == 0
                 && o.dict.is_none()
-                && o.descriptors.is_none()
+                && o.shape.is_plain()
                 && !o.frozen
                 && o.extensible
                 && !o.is_prototype
@@ -2304,7 +2311,7 @@ pub extern "C" fn jit_object_assign_one(
     let src_shape = match vm.heap.get(src_h) {
         Some(HeapObject::Object(s))
             if s.dict.is_none()
-                && s.descriptors.is_none()
+                && s.shape.is_plain_public()
                 && s.overflow.is_none()
                 && s.slot_len <= crate::heap::INLINE_PROP_SLOTS as u32 =>
         {

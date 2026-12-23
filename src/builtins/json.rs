@@ -149,7 +149,7 @@ fn json_raw_json(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let _ = vm
         .heap
         .define_property(obj, "rawJSON", raw_val, desc, &mut vm.shapes)?;
-    vm.heap.freeze_object(obj, &vm.shapes)?;
+    vm.heap.freeze_object(obj, &mut vm.shapes)?;
     Ok(JsValue::from_handle(obj))
 }
 

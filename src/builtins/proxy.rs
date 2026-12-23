@@ -266,9 +266,7 @@ pub(crate) fn get_proxy_trap(
         && let Some(HeapObject::Object(o)) = vm.heap.get(h)
         && o.dict.is_none()
         && let Some(slot) = vm.shapes.lookup(o.shape, trap_name)
-        && o.descriptors
-            .as_ref()
-            .is_none_or(|d| !d.contains_key(&slot))
+        && vm.shapes.slot_attrs(o.shape, slot) == crate::shape::SlotAttrs::DEFAULT
     {
         let trap = vm
             .heap
@@ -317,10 +315,7 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
             return false;
         }
         if let Some(slot) = vm.shapes.lookup(o.shape, trap_name) {
-            if o.descriptors
-                .as_ref()
-                .is_some_and(|d| d.contains_key(&slot))
-            {
+            if vm.shapes.slot_attrs(o.shape, slot) != crate::shape::SlotAttrs::DEFAULT {
                 return false;
             }
             let val = vm
@@ -348,9 +343,7 @@ fn lookup_writable_own_slot(vm: &Vm, obj_h: Handle, name: &str) -> Result<Option
     let Some(slot) = vm.shapes.lookup(o.shape, name) else {
         return Ok(None);
     };
-    if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
-        && (matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable)
-    {
+    if !vm.shapes.slot_attrs(o.shape, slot).is_writable_data() {
         return Err(());
     }
     Ok(Some(slot))
@@ -574,14 +567,14 @@ fn target_own_descriptor(
     match vm.heap.get(h)? {
         HeapObject::Object(o) => {
             if let Some(dict) = o.dict.as_ref() {
-                return dict.get(key);
+                return dict.get_str(&vm.shapes.atoms, key);
             }
             let slot = vm.shapes.lookup(o.shape, key)?;
             let val = vm
                 .heap
                 .get_object_slot(h, slot)
                 .unwrap_or_else(JsValue::undefined);
-            let desc = o.descriptors.as_ref().and_then(|d| d.get(&slot)).copied();
+            let desc = o.slot_desc(&vm.shapes, slot);
             Some((val, desc))
         }
         HeapObject::Array(a) => {
@@ -840,16 +833,17 @@ fn collect_obj_all_own_keys(vm: &Vm, h: Handle) -> Vec<String> {
         return dict
             .entries
             .iter()
-            .map(|(k, _, _)| k)
+            .filter(|(k, _, _)| !k.is_private())
+            .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
             .filter(|k| is_user_own_key(k))
-            .cloned()
             .collect();
     }
     vm.shapes
         .keys(o.shape)
         .iter()
+        .filter(|k| !k.is_private())
+        .map(|k| vm.shapes.key_name(*k).into_owned())
         .filter(|k| is_user_own_key(k))
-        .map(|k| k.to_string())
         .collect()
 }
 
@@ -1446,7 +1440,7 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
             Some(HeapObject::Proxy(_)) => return PropLookup::Proxy(h),
             Some(HeapObject::Object(o)) => {
                 if let Some(dict) = o.dict.as_ref() {
-                    if let Some((val, desc_opt)) = dict.get(name) {
+                    if let Some((val, desc_opt)) = dict.get_str(&vm.shapes.atoms, name) {
                         if let Some(desc) = desc_opt
                             && let PropertyKind::Accessor { getter, setter } = desc.kind
                         {
@@ -1459,7 +1453,7 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                         };
                     }
                 } else if let Some(slot) = vm.shapes.lookup(o.shape, name) {
-                    let desc_opt = o.descriptors.as_ref().and_then(|d| d.get(&slot)).copied();
+                    let desc_opt = o.slot_desc(&vm.shapes, slot);
                     if let Some(desc) = desc_opt
                         && let PropertyKind::Accessor { getter, setter } = desc.kind
                     {

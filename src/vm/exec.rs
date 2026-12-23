@@ -983,6 +983,23 @@ impl Vm {
         )
     }
 
+    /// Returns the realm property key for name constant `idx` of `proto_id`.
+    ///
+    /// Reads the key resolved at load time. Falls back to interning the constant text
+    /// for prototypes that were not loaded through the VM.
+    #[inline]
+    pub(crate) fn const_key(&mut self, proto_id: u32, idx: u16) -> crate::atom::PropertyKey {
+        if let Some(Some(k)) = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.const_keys.get(idx as usize))
+        {
+            return *k;
+        }
+        let name = self.read_const_str_arc(proto_id, idx);
+        self.shapes.atoms.key(name.as_deref().unwrap_or(""))
+    }
+
     pub(crate) fn read_const_str_arc(
         &self,
         proto_id: u32,
@@ -2157,7 +2174,7 @@ impl Vm {
                 JsValue::from_handle(raw_h),
                 &mut self.shapes,
             )?;
-            self.heap.freeze_object(bag, &self.shapes)?;
+            self.heap.freeze_object(bag, &mut self.shapes)?;
             self.template_cache.insert(site.site_id, cooked_h);
             Ok(JsValue::from_handle(cooked_h))
         })();
@@ -3090,7 +3107,8 @@ impl Vm {
                 } else {
                     let name_arc = self.read_const_str_arc(proto_id, name_idx);
                     let name = name_arc.as_deref().unwrap_or("");
-                    self.get_prop_ic(receiver, name, proto_id, ic_idx)?
+                    let key = self.const_key(proto_id, name_idx);
+                    self.get_prop_ic_keyed(receiver, name, Some(key), proto_id, ic_idx)?
                 };
                 self.write_reg(frame_idx, dst, val);
             }
@@ -3120,7 +3138,7 @@ impl Vm {
                         matches!(
                             self.heap.get(h),
                             Some(HeapObject::Object(o))
-                                if o.descriptors.is_some() || o.frozen || !o.extensible
+                                if !o.shape.is_plain() || o.frozen || !o.extensible
                         )
                     })
                 {
@@ -3129,7 +3147,8 @@ impl Vm {
                 } else {
                     let name_arc = self.read_const_str_arc(proto_id, name_idx);
                     let name = name_arc.as_deref().unwrap_or("");
-                    self.set_prop_ic(receiver, name, v, proto_id, ic_idx)?;
+                    let key = self.const_key(proto_id, name_idx);
+                    self.set_prop_ic_keyed(receiver, name, Some(key), v, proto_id, ic_idx)?;
                 }
             }
             OpCode::DefineOwnPropIc {
@@ -3142,7 +3161,8 @@ impl Vm {
                 let v = self.read_reg(frame_idx, val);
                 let name_arc = self.read_const_str_arc(proto_id, name_idx);
                 let name = name_arc.as_deref().unwrap_or("");
-                self.define_own_prop_ic(receiver, name, v, proto_id, ic_idx)?;
+                let key = self.const_key(proto_id, name_idx);
+                self.define_own_prop_ic_keyed(receiver, name, Some(key), v, proto_id, ic_idx)?;
             }
             OpCode::GetIndex { dst, obj, key } => {
                 let o = self.read_reg(frame_idx, obj);
@@ -3277,11 +3297,11 @@ impl Vm {
                         match (self.heap.get(sh), self.heap.get(dh)) {
                             (Some(HeapObject::Object(src_o)), Some(HeapObject::Object(dst_o)))
                                 if src_o.dict.is_none()
-                                    && src_o.descriptors.is_none()
+                                    && src_o.shape.is_plain_public()
                                     && !dst_o.frozen
                                     && dst_o.extensible
                                     && dst_o.dict.is_none()
-                                    && dst_o.descriptors.is_none() =>
+                                    && dst_o.shape.is_plain() =>
                             {
                                 Some((src_o.shape, src_o.slot_len))
                             }
@@ -3294,7 +3314,7 @@ impl Vm {
                         && (src_slot_len as usize) <= 8
                     {
                         const STACK_OBJ_CAP: usize = 8;
-                        let mut stack_entries: [Option<(std::sync::Arc<str>, JsValue)>;
+                        let mut stack_entries: [Option<(crate::atom::PropertyKey, JsValue)>;
                             STACK_OBJ_CAP] = Default::default();
                         let mut count = 0usize;
                         let mut needs_ordered = false;
@@ -3304,14 +3324,22 @@ impl Vm {
                                 if idx >= src_slot_len as usize {
                                     break;
                                 }
-                                if Self::is_symbol_key(k)
-                                    || k.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                                {
+                                let digit_start = match *k {
+                                    crate::atom::PropertyKey::String(a) => self
+                                        .shapes
+                                        .atoms
+                                        .str(a)
+                                        .as_bytes()
+                                        .first()
+                                        .is_some_and(u8::is_ascii_digit),
+                                    _ => true,
+                                };
+                                if digit_start {
                                     needs_ordered = true;
                                     break;
                                 }
                                 if let Some(v) = self.heap.get_object_slot(sh, idx as u32) {
-                                    stack_entries[count] = Some((std::sync::Arc::clone(k), v));
+                                    stack_entries[count] = Some((*k, v));
                                     count += 1;
                                 }
                             }
@@ -3320,7 +3348,8 @@ impl Vm {
                             self.copy_data_properties(dh, s, &[])?;
                         } else {
                             for (k, v) in stack_entries.iter().take(count).flatten() {
-                                let _ = self.heap.set_property(dh, k, *v, &mut self.shapes)?;
+                                let _ =
+                                    self.heap.set_property_key(dh, *k, *v, &mut self.shapes)?;
                             }
                         }
                     } else {
@@ -3374,17 +3403,34 @@ impl Vm {
                 )?;
                 self.write_reg(frame_idx, dst, re_val);
             }
-            OpCode::GetPrivate { dst, obj, name_idx } => {
+            OpCode::GetPrivate {
+                dst,
+                obj,
+                name_idx,
+                ic_idx,
+            } => {
                 let o = self.read_reg(frame_idx, obj);
-                let name_arc = self.read_const_str_arc(proto_id, name_idx);
-                let val = self.exec_get_private(o, name_arc.as_deref().unwrap_or(""))?;
+                let val = match self.try_get_private_ic(o, proto_id, ic_idx) {
+                    Some(v) => v,
+                    None => {
+                        let key = self.const_private_key(proto_id, name_idx);
+                        self.exec_get_private(o, key, proto_id, ic_idx)?
+                    }
+                };
                 self.write_reg(frame_idx, dst, val);
             }
-            OpCode::SetPrivate { obj, name_idx, val } => {
+            OpCode::SetPrivate {
+                obj,
+                name_idx,
+                val,
+                ic_idx,
+            } => {
                 let o = self.read_reg(frame_idx, obj);
                 let v = self.read_reg(frame_idx, val);
-                let name_arc = self.read_const_str_arc(proto_id, name_idx);
-                self.exec_set_private(o, name_arc.as_deref().unwrap_or(""), v)?;
+                if !self.try_set_private_ic(o, v, proto_id, ic_idx) {
+                    let key = self.const_private_key(proto_id, name_idx);
+                    self.exec_set_private(o, key, v, proto_id, ic_idx)?;
+                }
             }
             OpCode::InitPrivate { obj, name_idx, val } => {
                 let o = self.read_reg(frame_idx, obj);
@@ -3394,8 +3440,8 @@ impl Vm {
             }
             OpCode::HasPrivate { dst, obj, name_idx } => {
                 let o = self.read_reg(frame_idx, obj);
-                let name_arc = self.read_const_str_arc(proto_id, name_idx);
-                let has = self.exec_has_private(o, name_arc.as_deref().unwrap_or(""));
+                let key = self.const_private_key(proto_id, name_idx);
+                let has = self.exec_has_private(o, key);
                 self.write_reg(frame_idx, dst, JsValue::from_bool(has));
             }
             OpCode::AttachAccessor {
@@ -4210,9 +4256,7 @@ impl Vm {
         let Some(slot) = self.shapes.lookup(o.shape, "toString") else {
             return false;
         };
-        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
-            && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
-        {
+        if self.shapes.slot_attrs(o.shape, slot).is_accessor() {
             return false;
         }
         self.heap.get_object_slot(op, slot) == Some(method)
