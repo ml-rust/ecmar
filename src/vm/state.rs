@@ -791,6 +791,9 @@ pub struct Vm {
     /// Set of in-flight background JIT job keys for deduplication.
     #[cfg(feature = "jit")]
     pub(crate) pending_bg_jobs: crate::fxhash::FxHashSet<crate::jit::bg::BgJobKey>,
+    /// Number of background JIT compile jobs currently in flight for this realm.
+    #[cfg(feature = "jit")]
+    pub(crate) bg_in_flight: usize,
 }
 
 impl Drop for Vm {
@@ -1063,6 +1066,8 @@ impl Vm {
             bg_completed: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(feature = "jit")]
             pending_bg_jobs: crate::fxhash::FxHashSet::default(),
+            #[cfg(feature = "jit")]
+            bg_in_flight: 0,
         }
     }
 
@@ -1074,8 +1079,7 @@ impl Vm {
         #[cfg(feature = "jit")]
         {
             if enabled {
-                self.bg_cancel
-                    .store(false, std::sync::atomic::Ordering::Release);
+                self.bg_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 if self.jit_compiler.is_none() && crate::jit::probe_wx_support() {
                     self.jit_compiler = crate::jit::JitCompiler::new().ok();
                 }
@@ -1085,6 +1089,7 @@ impl Vm {
                     .store(true, std::sync::atomic::Ordering::Release);
                 crate::jit::bg::cancel_realm(self.realm_id);
                 self.pending_bg_jobs.clear();
+                self.bg_in_flight = 0;
                 self.bg_has_completed
                     .store(false, std::sync::atomic::Ordering::Release);
                 if let Ok(mut guard) = self.bg_completed.lock() {
