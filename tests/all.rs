@@ -2391,6 +2391,47 @@ fn jit_mul_preserves_negative_zero() -> EcmaResult<()> {
 }
 
 #[test]
+fn var_initializer_can_read_the_variable_it_declares() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let result = realm.eval(
+        r#"
+            [
+                (function () { var p = { a: 0, c: 6 }; var p = p.a || p.c; return p; })(),
+                (function () { var p = { a: null, c: 6 }; var p = p.a ?? p.c; return p; })(),
+                (function () { var p = { a: 1 }; var p = { b: p.a }; return p.b; })(),
+                (function () { var p = { a: 1, c: 6 }; var p = `${p.a}-${p.c}`; return p; })(),
+                (function () { var i = { a: 7 }; var p = ((p = i).a, p.a); return p; })(),
+                (function () { var p = 1; function g() { return p; } var p = (5, g()); return p; })(),
+                (function () {
+                    var p = 1;
+                    function fail() { throw 0; }
+                    try { var p = (2, fail()); } catch {}
+                    return p;
+                })(),
+                (function () {
+                    var p = 1;
+                    function g() { return p; }
+                    var p = p + 1;
+                    return g();
+                })(),
+                (function () {
+                    var p = "k", o = { a: 0 };
+                    var p = o.a || class { static [p]() { return 8; } };
+                    return p.k();
+                })(),
+                (function () {
+                    var o = { a: 0, get b() { throw 0; } };
+                    for (var i = 0, p = 5; i < 2; i++) try { var p = o.a || o.b; } catch {}
+                    return p;
+                })(),
+            ].join();
+        "#,
+    )?;
+    assert_eq!(realm.format_value(result), "6,6,1,1-6,7,1,1,2,8,5");
+    Ok(())
+}
+
+#[test]
 fn string_and_number_prototype_methods() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let out = realm.eval(

@@ -8,8 +8,8 @@ use crate::ast::{
 use crate::bytecode::{LazyCapture, OpCode};
 use crate::compiler::scope::{
     CapturePlan, Compiler, FuncState, LoopCtx, MAX_CAPTURE_PASSES, PrivateNameInfo, PrivateScope,
-    TryCtx, capture_hint_key, next_super_name, params_mention_ident, pattern_binds_name,
-    stmts_mention_ident,
+    TryCtx, capture_hint_key, expr_mentions_ident, next_super_name, params_mention_ident,
+    pattern_binds_name, stmts_mention_ident,
 };
 use crate::error::{EcmaError, EcmaResult};
 
@@ -739,6 +739,22 @@ fn node_has_outer_new_target(expr: &Expr) -> bool {
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_outer_new_target),
         Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_outer_new_target(e),
     }
+}
+
+/// Whether compiling `expr` writes its destination only once, with the final value.
+fn expr_writes_dst_once(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::String(_)
+            | Expr::RegExp { .. }
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::This
+            | Expr::Ident(_)
+            | Expr::Function(_)
+    )
 }
 
 fn scan_using_decls(stmt: &Stmt, has_using: &mut bool, has_await_using: &mut bool) {
@@ -1745,6 +1761,19 @@ impl Compiler {
                         let end_pc = c.cur()?.code.len() as u32;
                         c.cur_mut()?.patch_jump(j_end, end_pc);
                         Ok(())
+                    })?;
+                } else if kind == VarKind::Var
+                    && !expr_writes_dst_once(e)
+                    && (!self.cur()?.try_stack.is_empty() || expr_mentions_ident(e, name))
+                {
+                    // The variable's old value is still needed, so intermediate results
+                    // must not go into its register. Closures read it from its context slot,
+                    // which changes only once the initializer is done.
+                    self.with_saved_regs(|c| {
+                        let tmp = c.alloc_temp()?;
+                        c.compile_expr_named(e, tmp, name)?;
+                        c.cur_mut()?.emit(OpCode::Move { dst: reg, src: tmp });
+                        c.emit_sync_local(reg)
                     })?;
                 } else {
                     self.compile_expr_named(e, reg, name)?;
