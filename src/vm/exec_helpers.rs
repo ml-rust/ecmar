@@ -2081,7 +2081,7 @@ impl Vm {
                     Some(crate::vm::NativeCallable::Builtin(f, _))
                         if std::ptr::fn_addr_eq(
                             *f,
-                            crate::builtins::generator::gen_next as crate::vm::BuiltinFn,
+                            crate::builtins::gen_next as crate::vm::BuiltinFn,
                         )
                 )
         )
