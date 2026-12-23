@@ -1,0 +1,299 @@
+//! The collector object: arena, block space, allocation cursors, remembered set and policy.
+
+use super::arena::Arena;
+use super::block::BlockMeta;
+use super::error::GcError;
+use super::header::{
+    CellFlags, CellState, Header, word0_flags, word0_kind, word0_shape, word0_with_flags,
+    word0_with_shape, word1_proto, word1_storage,
+};
+use super::policy::{DEFAULT_NURSERY_BYTES, GcPolicy};
+use super::size_class::{NUM_SIZE_CLASSES, SizeClass};
+use super::space::Space;
+use super::stats::GcStats;
+
+/// Collector construction parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcConfig {
+    /// Heap limit in bytes. Sizes the arena and caps usable blocks.
+    pub max_heap_bytes: u64,
+    /// Requested nursery budget in bytes, clamped to `max_heap_bytes / 8`.
+    pub nursery_bytes: u64,
+    /// Run a full GC at every collecting allocation.
+    pub gc_stress: bool,
+}
+
+impl GcConfig {
+    /// Returns a config with the default 1 MiB nursery and stress mode off.
+    pub const fn new(max_heap_bytes: u64) -> Self {
+        Self {
+            max_heap_bytes,
+            nursery_bytes: DEFAULT_NURSERY_BYTES,
+            gc_stress: false,
+        }
+    }
+}
+
+/// Header fields of a new cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CellInit {
+    /// Cell kind byte.
+    pub kind: u8,
+    /// Shape id or kind-specific tag.
+    pub shape: u32,
+    /// Initial flags.
+    pub flags: CellFlags,
+    /// Proto handle (0 = null).
+    pub proto: u32,
+}
+
+impl CellInit {
+    /// Returns an init with only the kind set.
+    pub const fn new(kind: u8) -> Self {
+        Self {
+            kind,
+            shape: 0,
+            flags: CellFlags::NONE,
+            proto: 0,
+        }
+    }
+
+    /// Returns `self` with the shape set.
+    pub const fn with_shape(mut self, shape: u32) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    /// Returns `self` with the flags set.
+    pub const fn with_flags(mut self, flags: CellFlags) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    /// Returns `self` with the proto handle set.
+    pub const fn with_proto(mut self, proto: u32) -> Self {
+        self.proto = proto;
+        self
+    }
+}
+
+/// Bump window of one size class: cells are handed out from `cursor` up to `end`.
+///
+/// JIT code can bump `cursor` inline by the class size while
+/// `cursor + words <= end`. It must write the cursor back with
+/// [`Gc::sync_alloc_cursor`] before any call that can allocate or collect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AllocCursor {
+    /// Word offset of the next free cell.
+    pub cursor: u32,
+    /// Word offset one past the current free run.
+    pub end: u32,
+}
+
+/// Non-moving, size-class, sticky-mark generational collector over a word arena.
+#[derive(Debug)]
+pub struct Gc {
+    pub(super) arena: Arena,
+    pub(super) space: Space,
+    pub(super) cursors: [AllocCursor; NUM_SIZE_CLASSES],
+    pub(super) remembered: Vec<u32>,
+    pub(super) gray: Vec<u32>,
+    pub(super) pending: Vec<u32>,
+    pub(super) policy: GcPolicy,
+    pub(super) live_bytes: u64,
+    pub(super) allocated_since_gc: u64,
+    pub(super) marked_bytes: u64,
+    pub(super) newly_marked: u64,
+    pub(super) stats: GcStats,
+    pub(super) stress: bool,
+}
+
+impl Gc {
+    /// Creates a collector with a zeroed arena sized for `config.max_heap_bytes`.
+    pub fn new(config: GcConfig) -> Result<Self, GcError> {
+        let arena = Arena::new(config.max_heap_bytes)?;
+        let space = Space::new(&arena, config.max_heap_bytes);
+        Ok(Self {
+            arena,
+            space,
+            cursors: [AllocCursor::default(); NUM_SIZE_CLASSES],
+            remembered: Vec::new(),
+            gray: Vec::new(),
+            pending: Vec::new(),
+            policy: GcPolicy::new(config.max_heap_bytes, config.nursery_bytes),
+            live_bytes: 0,
+            allocated_since_gc: 0,
+            marked_bytes: 0,
+            newly_marked: 0,
+            stats: GcStats::default(),
+            stress: config.gc_stress,
+        })
+    }
+
+    /// Returns the arena for reads.
+    #[inline]
+    pub fn arena(&self) -> &Arena {
+        &self.arena
+    }
+
+    /// Returns the arena base address for JIT code.
+    #[inline]
+    pub fn base_ptr(&self) -> *const u64 {
+        self.arena.base_ptr()
+    }
+
+    /// Returns the arena index mask for JIT code.
+    #[inline]
+    pub fn mask(&self) -> u32 {
+        self.arena.mask()
+    }
+
+    /// Returns bytes held by allocated cells, counted by size class.
+    ///
+    /// Cells handed out from a bump window count once the window is retired.
+    /// Dead cells stop counting at the collection that finds them.
+    #[inline]
+    pub fn live_bytes(&self) -> u64 {
+        self.live_bytes
+    }
+
+    /// Returns bytes handed out since the last collection.
+    #[inline]
+    pub fn allocated_since_gc(&self) -> u64 {
+        self.allocated_since_gc
+    }
+
+    /// Returns the collection policy.
+    #[inline]
+    pub fn policy(&self) -> &GcPolicy {
+        &self.policy
+    }
+
+    /// Returns the running counters.
+    #[inline]
+    pub fn stats(&self) -> &GcStats {
+        &self.stats
+    }
+
+    /// Returns `true` if stress mode runs a full GC at every collecting allocation.
+    #[inline]
+    pub fn gc_stress(&self) -> bool {
+        self.stress
+    }
+
+    /// Turns stress mode on or off.
+    pub fn set_gc_stress(&mut self, on: bool) {
+        self.stress = on;
+    }
+
+    /// Returns the remembered set: `Old` cells written with a handle since the last GC.
+    pub fn remembered(&self) -> &[u32] {
+        &self.remembered
+    }
+
+    /// Returns the metadata of block `block`.
+    pub fn block_meta(&self, block: u32) -> Option<&BlockMeta> {
+        self.space.meta(block)
+    }
+
+    /// Returns `true` if `cell` is the header of an allocated cell.
+    ///
+    /// A dead cell that the lazy sweeper has not reached yet still counts.
+    pub fn is_allocated(&self, cell: u32) -> bool {
+        self.space.cell_info(&self.arena, cell).is_some()
+    }
+
+    /// Returns the size of the cell in words (its size class or large run).
+    pub fn cell_words(&self, cell: u32) -> Option<u32> {
+        self.space
+            .cell_info(&self.arena, cell)
+            .map(|info| (info.bytes / 8) as u32)
+    }
+
+    /// Returns the decoded header of `cell`.
+    pub fn header(&self, cell: u32) -> Option<Header> {
+        Header::decode(self.arena.read(cell, 0), self.arena.read(cell, 1))
+    }
+
+    /// Returns the GC state of `cell`.
+    #[inline]
+    pub fn state(&self, cell: u32) -> Option<CellState> {
+        self.arena.state(cell)
+    }
+
+    /// Returns the kind byte of `cell`.
+    #[inline]
+    pub fn kind(&self, cell: u32) -> u8 {
+        word0_kind(self.arena.read(cell, 0))
+    }
+
+    /// Returns the shape id of `cell`.
+    #[inline]
+    pub fn shape(&self, cell: u32) -> u32 {
+        word0_shape(self.arena.read(cell, 0))
+    }
+
+    /// Sets the shape id of `cell`. Shape ids are not handles, so no barrier runs.
+    #[inline]
+    pub fn set_shape(&mut self, cell: u32, shape: u32) {
+        let w0 = self.arena.read(cell, 0);
+        self.arena.write(cell, 0, word0_with_shape(w0, shape));
+    }
+
+    /// Returns the flags of `cell`.
+    #[inline]
+    pub fn flags(&self, cell: u32) -> CellFlags {
+        word0_flags(self.arena.read(cell, 0))
+    }
+
+    /// Sets the flags of `cell`.
+    #[inline]
+    pub fn set_flags(&mut self, cell: u32, flags: CellFlags) {
+        let w0 = self.arena.read(cell, 0);
+        self.arena.write(cell, 0, word0_with_flags(w0, flags));
+    }
+
+    /// Returns the proto handle of `cell`.
+    #[inline]
+    pub fn proto(&self, cell: u32) -> u32 {
+        word1_proto(self.arena.read(cell, 1))
+    }
+
+    /// Returns the out-of-line storage handle of `cell`.
+    #[inline]
+    pub fn storage(&self, cell: u32) -> u32 {
+        word1_storage(self.arena.read(cell, 1))
+    }
+
+    /// Reads word `off` of `cell`.
+    #[inline]
+    pub fn read(&self, cell: u32, off: u32) -> u64 {
+        self.arena.read(cell, off)
+    }
+
+    /// Reads the low 32 bits of word `off` of `cell` as a handle.
+    #[inline]
+    pub fn read_handle(&self, cell: u32, off: u32) -> u32 {
+        self.arena.read_handle(cell, off)
+    }
+
+    /// Returns the bump window of `class`.
+    #[inline]
+    pub fn alloc_cursor(&self, class: SizeClass) -> AllocCursor {
+        self.cursors[class.index() as usize]
+    }
+
+    /// Writes back a cursor that JIT code advanced inline.
+    ///
+    /// The new cursor must lie in the current window, on a cell boundary.
+    /// Returns `false` and changes nothing otherwise.
+    pub fn sync_alloc_cursor(&mut self, class: SizeClass, cursor: u32) -> bool {
+        let window = &mut self.cursors[class.index() as usize];
+        let ok = (window.cursor..=window.end).contains(&cursor)
+            && (cursor - window.cursor) % class.words() == 0;
+        if ok {
+            window.cursor = cursor;
+        }
+        ok
+    }
+}
