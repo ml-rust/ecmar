@@ -2593,6 +2593,7 @@ mod tests {
             eval_allow_new_target: false,
             eval_in_class_field_init: false,
             eval_param_names: Vec::new(),
+            eval_class_env: None,
         };
 
         let compiled = compile_baseline_arm64_bytes(&proto, &[1]);

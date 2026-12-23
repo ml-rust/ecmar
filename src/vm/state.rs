@@ -441,6 +441,20 @@ pub(crate) struct TryHandler {
     pub(crate) context: Option<Handle>,
 }
 
+/// Calling function's context for a direct `eval`.
+pub(crate) struct DirectEvalCtx {
+    pub(crate) strict: bool,
+    pub(crate) allow_super_property: bool,
+    pub(crate) allow_new_target: bool,
+    pub(crate) in_class_field_init: bool,
+    pub(crate) param_names: Vec<String>,
+    pub(crate) class_env: Option<std::sync::Arc<crate::bytecode::EvalClassEnv>>,
+    pub(crate) this_val: JsValue,
+    pub(crate) new_target: JsValue,
+    /// Calling function, whose closure context `class_env.captures` refer to.
+    pub(crate) callee: JsValue,
+}
+
 /// Cached byte offsets from the most recent successful `RegExp` match, backing
 /// lazy legacy static getters (`RegExp.lastMatch`, `RegExp.leftContext`, `RegExp.$1`..`$9`, etc.).
 #[derive(Debug, Clone)]
@@ -1696,18 +1710,27 @@ impl Vm {
     }
 
     /// Executes a compiled script prototype using `this_val` as the frame receiver.
+    /// A function in `callee` makes the script start in that function's closure context.
     pub(crate) fn run_script_with_this(
         &mut self,
         entry_id: u32,
         this_val: JsValue,
         new_target: JsValue,
+        callee: JsValue,
     ) -> EcmaResult<JsValue> {
         self.pending_exception = None;
         let reg_count = self
             .protos
             .get(entry_id as usize)
             .map_or(1, |p| p.reg_count);
-        let frame = Frame::new(entry_id, 0, reg_count as usize, this_val);
+        let mut frame = Frame::new(entry_id, 0, reg_count as usize, this_val);
+        frame.callee = callee;
+        frame.set_context(
+            callee
+                .as_handle()
+                .and_then(|h| self.heap.func(h))
+                .and_then(|f| f.context()),
+        );
         let frame_idx = self.push_frame(frame)?;
         if !new_target.is_undefined()
             && let Some(extras) = self.frames.extras_or_alloc(frame_idx)
@@ -1724,17 +1747,14 @@ impl Vm {
         }
     }
 
-    /// Parses, compiles, and evaluates an ECMAScript script source string,
-    /// optionally forcing strict mode (used by direct and indirect `eval`).
-    /// A direct `eval` passes the caller's `(this, new.target)` in `caller`, and
-    /// `allow_new_target` when the calling code can name `new.target`.
+    /// Parses, compiles, and evaluates an ECMAScript script source string for `eval`,
+    /// using the caller's context when the call is a direct `eval`.
     pub(crate) fn eval_source_with_strict(
         &mut self,
         source: &str,
-        strict: bool,
-        caller: Option<(JsValue, JsValue)>,
-        allow_new_target: bool,
+        direct: Option<DirectEvalCtx>,
     ) -> EcmaResult<JsValue> {
+        let strict = direct.as_ref().is_some_and(|c| c.strict);
         let strict_source;
         let eval_src = if !strict {
             source
@@ -1747,14 +1767,17 @@ impl Vm {
             &strict_source
         };
         self.pending_exception = None;
+        let c = direct.as_ref();
         let mut program = Parser::parse_direct_eval_source(
             eval_src,
+            strict,
+            c.is_some_and(|c| c.allow_super_property),
             false,
-            false,
-            false,
-            allow_new_target,
-            false,
-            &[],
+            c.is_some_and(|c| c.allow_new_target),
+            c.is_some_and(|c| c.in_class_field_init),
+            c.map_or(&[], |c| c.param_names.as_slice()),
+            c.and_then(|c| c.class_env.as_deref())
+                .map_or(&[], |env| env.private_names.as_slice()),
         )?;
         if strict && !program.body.is_empty() {
             program.body.insert(1, Self::void_zero_stmt());
@@ -1775,13 +1798,19 @@ impl Vm {
             let block_body = program.body.split_off(split);
             program.body.push(crate::ast::Stmt::Block(block_body));
         }
-        let (mut new_protos, entry_id) = Compiler::compile(&program)?;
+        let class_env = direct.as_ref().and_then(|c| c.class_env.as_deref());
+        let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, class_env)?;
         let base_id = self.rebase_and_load_protos(&mut new_protos);
         if !program.is_module && !is_strict_eval {
             self.predeclare_script_vars(&program, false)?;
         }
-        if let Some((this_val, new_target)) = caller {
-            self.run_script_with_this(base_id + entry_id, this_val, new_target)
+        if let Some(c) = direct {
+            let callee = if c.class_env.is_some() {
+                c.callee
+            } else {
+                JsValue::undefined()
+            };
+            self.run_script_with_this(base_id + entry_id, c.this_val, c.new_target, callee)
         } else {
             self.run_script(base_id + entry_id)
         }

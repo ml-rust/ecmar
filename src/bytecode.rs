@@ -1024,6 +1024,31 @@ pub struct LazyFunctionBody {
     pub captures: Vec<LazyCapture>,
 }
 
+/// Private name visible to direct `eval`.
+#[derive(Debug, Clone)]
+pub struct EvalPrivateName {
+    /// Source name including the leading `#`.
+    pub name: String,
+    /// Private slot key unique to the declaring class.
+    pub mangled: String,
+    /// Binding holding the declaring class's brand token, if any.
+    pub brand_binding: Option<String>,
+    /// Private slot holding the brand token.
+    pub brand_slot: String,
+}
+
+/// `super` and private-name environment of a function that calls direct `eval`.
+#[derive(Debug, Clone)]
+pub struct EvalClassEnv {
+    /// Binding used to resolve `super` and whether it is a static/home-object binding.
+    pub super_ctx: Option<(String, bool)>,
+    /// Private names in scope, innermost declaration only.
+    pub private_names: Vec<EvalPrivateName>,
+    /// Internal bindings used by the fields above, relative to the function's closure context.
+    /// Bindings missing here are script globals.
+    pub captures: Vec<LazyCapture>,
+}
+
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]
 pub struct FunctionProto {
@@ -1089,6 +1114,8 @@ pub struct FunctionProto {
     pub eval_in_class_field_init: bool,
     /// Non-simple parameter names declared by this function for direct-eval conflict checks.
     pub eval_param_names: Vec<String>,
+    /// Class or object-literal environment visible to direct `eval` inside this function.
+    pub eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
 }
 
 pub(crate) static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCode>>> =
@@ -1157,5 +1184,6 @@ impl FunctionProto {
         self.index_feedback = Vec::new();
         self.lazy_body = None;
         self.eval_param_names = Vec::new();
+        self.eval_class_env = None;
     }
 }

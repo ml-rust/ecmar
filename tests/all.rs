@@ -3997,6 +3997,7 @@ fn baseline_jit_compile_speed_under_50us() {
         eval_allow_new_target: false,
         eval_in_class_field_init: false,
         eval_param_names: Vec::new(),
+        eval_class_env: None,
     };
 
     // Compile latency is benchmarked in single-process `perf_bench --profile`;
@@ -5203,5 +5204,80 @@ fn typed_array_all_nine_kinds_hot_loop_semantics() -> ecmar::EcmaResult<()> {
         ]
         .join("\n")
     );
+    Ok(())
+}
+
+/// Direct `eval` sees the `super` binding and private names of the calling method.
+#[test]
+fn direct_eval_uses_caller_class_environment() -> ecmar::EcmaResult<()> {
+    for (src, expected) in [
+        (
+            "var o = { __proto__: { x: 5 }, m() { return eval('super.x') + ',' + eval('this === o'); } };
+             o.m();",
+            "5,true",
+        ),
+        (
+            "function f() {
+                 class A { x() { return 6; } }
+                 class B extends A { #p = 3; m() { return eval('super.x() + this.#p'); } }
+                 return new B().m();
+             }
+             f();",
+            "9",
+        ),
+        (
+            "function f() {
+                 class A { x() { return 1; } }
+                 class B extends A {
+                     #p = 2;
+                     m() { return eval('super.x() + this.#p'); }
+                     *g() { for (let i = 0; i < 2; i++) { let k = i; yield (() => k)() + eval('this.m()'); } }
+                 }
+                 const b = new B();
+                 let sum = 0;
+                 for (let i = 0; i < 3000; i++) { sum += b.m(); }
+                 return sum + ',' + [...b.g()];
+             }
+             f();",
+            "9000,3,4",
+        ),
+        (
+            "class A { x() { return 'A'; } }
+             class B extends A { x() { return 'B'; } m() { return eval('super.x()'); } }
+             class C extends B { x() { return 'C'; } }
+             new C().m() + new B().m.call({});",
+            "AA",
+        ),
+        (
+            "class A { x = eval('super.toString === Object.prototype.toString'); } new A().x;",
+            "true",
+        ),
+        (
+            "class A { #p = 4; m() { return eval(\"eval('() => this.#p')\")(); } } new A().m();",
+            "4",
+        ),
+        (
+            "function make() { return class { #p = 1; read(o) { return eval('o => o.#p')(o); } }; }
+             var A = make(), B = make(), r = [new A().read(new A())];
+             try { new A().read(new B()); r.push('no error'); } catch (e) { r.push(e.name); }
+             r.join();",
+            "1,TypeError",
+        ),
+        (
+            "class A {
+                 #p = 4;
+                 indirect() { return (0, eval)('this.#p'); }
+                 unknown() { return eval('this.#q'); }
+             }
+             ['indirect', 'unknown'].map(k => {
+                 try { return new A()[k](); } catch (e) { return e.name; }
+             }).join();",
+            "SyntaxError,SyntaxError",
+        ),
+    ] {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(src)?;
+        assert_eq!(realm.format_value(val), expected, "{src}");
+    }
     Ok(())
 }

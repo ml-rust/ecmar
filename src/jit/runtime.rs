@@ -1653,8 +1653,8 @@ fn call_compiled(
         return None;
     }
     let mut buf = [JsValue::undefined(); MAX_FORWARD_ARGS];
-    let (closure, forwarded_argc, fuel) = match compiled_closure(vm, callee, this_val) {
-        Some(c) => (c, None, 1),
+    let (closure, target, forwarded_argc, fuel) = match compiled_closure(vm, callee, this_val) {
+        Some(c) => (c, callee, None, 1),
         None => {
             let fwd = forwarded_call(vm, callee, this_val, args, &mut buf)?;
             let c = compiled_closure(vm, fwd.target, fwd.this_val)?;
@@ -1663,7 +1663,7 @@ fn call_compiled(
             for &v in buf.get(..fwd.argc)? {
                 vm.push_root(v);
             }
-            (c, Some(fwd.argc), fwd.fuel)
+            (c, fwd.target, Some(fwd.argc), fwd.fuel)
         }
     };
     let call_args = match forwarded_argc {
@@ -1679,6 +1679,7 @@ fn call_compiled(
         return Some(Err(err));
     }
     let res = vm.try_exec_native_jit(
+        target,
         closure.proto_id,
         call_args,
         closure.this_val,

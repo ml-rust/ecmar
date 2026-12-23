@@ -453,6 +453,7 @@ impl GcHost for HeapGcHost<'_> {
                         }
                     }
                     Self::trace_js_value(tracer, g.this_val);
+                    Self::trace_js_value(tracer, g.callee);
                     if let Some(ctx) = g.context {
                         Self::trace_handle(tracer, ctx);
                     }
