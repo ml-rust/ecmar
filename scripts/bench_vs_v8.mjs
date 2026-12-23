@@ -1252,9 +1252,12 @@ function parseArgs(argv) {
   if (noLumen) {
     lumenBin = null;
   } else if (lumenBin === null) {
-    const candidate = path.join(path.dirname(bin), "..", "lumen-cli");
-    if (fs.existsSync(candidate)) {
-      lumenBin = candidate;
+    for (const name of ["lumen", "lumen-cli"]) {
+      const candidate = path.join(path.dirname(bin), "..", name);
+      if (fs.existsSync(candidate)) {
+        lumenBin = candidate;
+        break;
+      }
     }
   }
 
@@ -1453,9 +1456,10 @@ function runLumenFresh(lumenBin, source) {
 
   try {
     for (let i = 0; i < WARMUP_RUNS + MEASURED_RUNS; i++) {
-      const stdout = execFileSync(lumenBin, ["--tier=jit", "-e", wrappedSource], {
+      const stdout = execFileSync(lumenBin, ["--tier=jit"], {
         encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
+        input: wrappedSource,
+        stdio: ["pipe", "pipe", "pipe"],
       });
       const match = stdout.match(/LUMEN_FRESH\s+([0-9.eE+-]+)\s+([^\r\n]+)/);
       if (!match) {
@@ -1505,9 +1509,10 @@ function runLumenWarm(lumenBin, source) {
   ].join("\n");
 
   try {
-    const stdout = execFileSync(lumenBin, ["--tier=jit", "-e", warmScript], {
+    const stdout = execFileSync(lumenBin, ["--tier=jit"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
+      input: warmScript,
+      stdio: ["pipe", "pipe", "pipe"],
     });
     const match = stdout.match(/LUMEN_WARM\s+([0-9.eE+-]+)\s+([^\r\n]+)/);
     if (!match) {
