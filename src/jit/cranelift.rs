@@ -918,6 +918,7 @@ struct HelperSigs {
     regexp_test: SigRef,
     regexp_exec: SigRef,
     string_replace: SigRef,
+    #[allow(dead_code)]
     write_barrier: SigRef,
     barrier_cell: SigRef,
     set_prop_transition: SigRef,
@@ -4500,6 +4501,7 @@ fn emit_store_ctx(
     Some(false)
 }
 
+#[allow(dead_code)]
 fn emit_obj_idx_from_val(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,

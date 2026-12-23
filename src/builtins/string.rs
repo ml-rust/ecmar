@@ -652,6 +652,7 @@ pub(crate) enum LiteralReplace {
     /// The needle does not occur.
     Unchanged,
     /// Result bytes, length, and whether both sources are ASCII.
+    #[allow(dead_code)]
     Inline([u8; INLINE], usize, bool),
 }
 

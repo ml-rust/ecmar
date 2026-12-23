@@ -528,10 +528,10 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 }
 
 fn attach_proto_and_ctor(vm: &mut Vm, ctor: JsValue, proto: Handle) -> EcmaResult<()> {
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.native_fn(h) {
-        Some(id) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(nid) = ctor
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
     }
     let non_enum = crate::property::PropertyDescriptor::data(

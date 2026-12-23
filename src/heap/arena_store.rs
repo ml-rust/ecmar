@@ -217,6 +217,7 @@ impl<T> Default for SlotTable<T> {
 
 impl<T> SlotTable<T> {
     /// Creates an empty slot table.
+    #[allow(dead_code)]
     #[inline]
     pub fn new() -> Self {
         Self::default()
@@ -257,18 +258,21 @@ impl<T> SlotTable<T> {
     }
 
     /// Returns the total slot capacity (including freed slots).
+    #[allow(dead_code)]
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Returns `true` if no slots have ever been allocated.
+    #[allow(dead_code)]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Clears all entries and the freelist.
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.entries.clear();
         self.free.clear();
@@ -388,6 +392,7 @@ impl SideTables {
     }
 
     /// Takes a recycled array element vector if available, or returns an empty `Vec`.
+    #[allow(dead_code)]
     #[inline]
     pub fn take_array_vec(&mut self) -> Vec<JsValue> {
         self.free_array_vecs.pop().unwrap_or_default()

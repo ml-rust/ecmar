@@ -106,7 +106,8 @@ impl BlockMeta {
     #[inline]
     pub(super) fn is_start(&self, rel: u32) -> bool {
         let g = (rel & (BLOCK_WORDS - 1)) / GRANULE_WORDS;
-        rel % GRANULE_WORDS == 0 && self.starts[(g / 64) as usize] & (1u64 << (g % 64)) != 0
+        rel.is_multiple_of(GRANULE_WORDS)
+            && self.starts[(g / 64) as usize] & (1u64 << (g % 64)) != 0
     }
 
     /// Returns the mark bit for the cell at block-relative word `rel`.

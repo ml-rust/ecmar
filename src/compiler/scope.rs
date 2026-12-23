@@ -2148,6 +2148,7 @@ fn node_mentions_ident(expr: &Expr, name: &str) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn stmt_has_closure(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Function(_) | Stmt::Class(_) => true,
@@ -2226,11 +2227,13 @@ pub(super) fn stmt_has_closure(stmt: &Stmt) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn expr_has_closure(expr: &Expr) -> bool {
     expr.any_along_spine(node_has_closure)
 }
 
 /// Checks one node of a chain, without its chain child.
+#[allow(dead_code)]
 fn node_has_closure(expr: &Expr) -> bool {
     match expr {
         Expr::Function(_) | Expr::Class(_) => true,
@@ -2835,6 +2838,7 @@ fn collect_pattern_free_idents<'a>(
     }
 }
 
+#[allow(dead_code)]
 fn pattern_has_closure(pattern: &crate::ast::Pattern) -> bool {
     match pattern {
         crate::ast::Pattern::Ident(_) => false,

@@ -671,10 +671,7 @@ fn obj_proto_property_is_enumerable(
             } else {
                 key.parse::<usize>()
                     .ok()
-                    .zip(match vm.heap.array(h) {
-                        Some(a) => Some(a.len()),
-                        _ => None,
-                    })
+                    .zip(vm.heap.array(h).map(|a| a.len()))
                     .is_some_and(|(idx, len)| idx < len)
             }
         }
@@ -1558,9 +1555,7 @@ fn plain_object_fast_shape(vm: &Vm, h: Handle) -> Option<(crate::shape::ShapeId,
     if h.kind() != HeapKind::Object {
         return None;
     }
-    let Some(o) = vm.heap.obj(h) else {
-        return None;
-    };
+    let o = vm.heap.obj(h)?;
     if o.is_dict() || !o.shape().is_plain_public() {
         return None;
     }
@@ -3551,10 +3546,7 @@ fn get_own_descriptor_for(
             }
         }
         HeapKind::NativeFn => {
-            let Some(nid) = (match vm.heap.native_fn(target_h) {
-                Some(id) => Some(id.0),
-                _ => None,
-            }) else {
+            let Some(nid) = vm.heap.native_fn(target_h).map(|id| id.0) else {
                 return Ok(None);
             };
             if key == "prototype"

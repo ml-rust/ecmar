@@ -474,6 +474,7 @@ impl JsBigInt {
     }
 
     /// Creates a `JsBigInt` from an `i128`.
+    #[allow(dead_code)]
     pub(crate) const fn from_i128(v: i128) -> Self {
         Self::Small(v)
     }
@@ -491,11 +492,13 @@ impl JsBigInt {
     }
 
     /// Creates a `JsBigInt` from an `i64`.
+    #[allow(dead_code)]
     pub(crate) const fn from_i64(v: i64) -> Self {
         Self::Small(v as i128)
     }
 
     /// Creates a `JsBigInt` from a `u64`.
+    #[allow(dead_code)]
     pub(crate) const fn from_u64(v: u64) -> Self {
         Self::Small(v as i128)
     }
@@ -696,6 +699,7 @@ impl JsBigInt {
     }
 
     /// Returns the inline `i128` value if it fits in `i128::MIN..=i128::MAX`.
+    #[allow(dead_code)]
     pub(crate) const fn as_i128(&self) -> Option<i128> {
         match self {
             Self::Small(v) => Some(*v),

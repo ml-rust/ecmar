@@ -336,7 +336,7 @@ impl Gc {
     pub fn sync_alloc_cursor(&mut self, class: SizeClass, cursor: u32) -> bool {
         let window = &mut self.cursors[class.index() as usize];
         let ok = (window.cursor..=window.end).contains(&cursor)
-            && (cursor - window.cursor) % class.words() == 0;
+            && (cursor - window.cursor).is_multiple_of(class.words());
         if ok {
             let bytes = u64::from(cursor - window.cursor) * 8;
             self.live_bytes += bytes;

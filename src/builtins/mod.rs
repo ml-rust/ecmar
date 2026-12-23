@@ -45,9 +45,9 @@ pub(crate) use iterator::{
     is_builtin_source_iterator, iterator_instance_proto, make_builtin_iterator,
 };
 pub(crate) use json::parse_json_str;
-pub(crate) use object_math::{
-    ArgumentsData, fn_apply, fn_call, get_proto_handle, is_extensible_value,
-};
+pub(crate) use object_math::{ArgumentsData, get_proto_handle, is_extensible_value};
+#[cfg(feature = "jit")]
+pub(crate) use object_math::{fn_apply, fn_call};
 pub(crate) use proxy::{
     proxy_apply, proxy_construct, proxy_define_property, proxy_delete_property,
     proxy_enumerable_own_keys, proxy_get, proxy_get_own_descriptor, proxy_get_prototype_of,

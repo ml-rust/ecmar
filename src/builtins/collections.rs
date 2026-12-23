@@ -1902,10 +1902,10 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             &mut vm.shapes,
         )?;
     }
-    if let Some(nid) = ctor.as_handle().and_then(|h| match vm.heap.native_fn(h) {
-        Some(id) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(nid) = ctor
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         let group_by_fn = vm.alloc_builtin(map_group_by)?;
         set_fn_meta(vm, group_by_fn, "groupBy", 2)?;
         vm.set_native_prop(nid, "groupBy", group_by_fn)?;

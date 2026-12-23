@@ -2052,9 +2052,7 @@ impl Vm {
         handle: Handle,
         name: &str,
     ) -> Option<Option<Option<JsValue>>> {
-        let Some(o) = self.heap.obj(handle) else {
-            return None;
-        };
+        let o = self.heap.obj(handle)?;
         if let Some(dict) = o.dict() {
             if let Some((_, desc_opt)) = dict.get_str(&self.shapes.atoms, name) {
                 if let Some(desc) = desc_opt
@@ -2240,6 +2238,7 @@ impl Vm {
 
     /// Defines an own writable/enumerable/configurable data property (`CreateDataPropertyOrThrow`)
     /// using the inline cache at `(proto_id, ic_idx)`. Never invokes prototype setters.
+    #[allow(dead_code)]
     pub(crate) fn define_own_prop_ic(
         &mut self,
         obj: JsValue,
@@ -3864,7 +3863,7 @@ impl Vm {
             }
             _ => Vec::new(),
         };
-        indices.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        indices.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         for (idx, configurable) in indices {
             if !configurable {
                 return Ok(Some(idx + 1));

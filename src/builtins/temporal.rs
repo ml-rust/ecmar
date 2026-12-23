@@ -4799,7 +4799,7 @@ fn difference_zdt_with_tz(
             })?;
             let den = (ns2 - ns1).unsigned_abs();
             let rem = (bz.epoch_ns - ns1).unsigned_abs();
-            let quot = (r1.unsigned_abs() / inc.unsigned_abs()) as u128;
+            let quot = r1.unsigned_abs() / inc.unsigned_abs();
             let rounded_days = if rem > 0
                 && den > 0
                 && round_progress_up(

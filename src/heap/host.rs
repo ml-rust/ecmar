@@ -20,6 +20,10 @@ use crate::value::{Handle, HeapKind, JsValue};
 /// Estimated byte footprint charged per `FinalizationRegistry` entry.
 const FINALIZATION_ENTRY_BYTES: usize = 24;
 
+/// Post-mark callback invoked before ephemeron convergence and weak sweeping.
+pub type ExtraRootsHook<'a> =
+    &'a mut (dyn FnMut(&[u32], &[u32], &mut Vec<Handle>, &FxHashSet<u64>) + 'a);
+
 /// Host adapter passed to [`crate::gc::Gc::collect_minor`] and
 /// [`crate::gc::Gc::collect_full`].
 pub struct HeapGcHost<'a> {
@@ -37,7 +41,7 @@ pub struct HeapGcHost<'a> {
     pub pending_finalizations: Vec<(JsValue, JsValue)>,
     /// Estimated bytes reclaimed from dead weak entries during [`GcHost::sweep_weak`].
     pub weak_reclaimed_bytes: usize,
-    extra_roots: Option<&'a mut dyn FnMut(&[u32], &[u32], &mut Vec<Handle>, &FxHashSet<u64>)>,
+    extra_roots: Option<ExtraRootsHook<'a>>,
     extra_roots_started: bool,
     live_fn_protos: Vec<u32>,
     live_native_ids: Vec<u32>,
@@ -80,10 +84,7 @@ impl<'a> HeapGcHost<'a> {
     }
 
     /// Attaches a post-mark callback invoked before ephemeron convergence and weak sweeping.
-    pub fn with_extra_roots(
-        mut self,
-        hook: &'a mut dyn FnMut(&[u32], &[u32], &mut Vec<Handle>, &FxHashSet<u64>),
-    ) -> Self {
+    pub fn with_extra_roots(mut self, hook: ExtraRootsHook<'a>) -> Self {
         self.extra_roots = Some(hook);
         self
     }

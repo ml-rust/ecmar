@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn shape_id_flags_never_touch_reserved_bits() {
         assert_eq!(ShapeId::FLAG_MASK & ShapeId::INDEX_MASK, 0);
-        assert!(ShapeId::FLAG_MASK < (1 << 30));
+        const { assert!(ShapeId::FLAG_MASK < (1 << 30)) };
         assert!(MAX_SHAPES as u32 <= ShapeId::INDEX_MASK);
     }
 

@@ -712,15 +712,15 @@ pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResul
     let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
     spans.clear();
     let stride = collect(vm, rx, &pat, s_val, &mut spans)?;
-    let result = if stride == 0 {
-        JsValue::null()
-    } else {
-        let mut items = vm.heap.take_reusable_array_vec(spans.len() / stride);
+    let result = if let Some(count) = spans.len().checked_div(stride) {
+        let mut items = vm.heap.take_reusable_array_vec(count);
         for caps in spans.chunks_exact(stride) {
             let (a, b) = caps.first().copied().flatten().unwrap_or_default();
             items.push(alloc_substring(vm, s_val, a, b)?);
         }
         JsValue::from_handle(vm.heap.alloc_array(items)?)
+    } else {
+        JsValue::null()
     };
     vm.regexp_fast.spans = spans;
     Ok(Some(result))

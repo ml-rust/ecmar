@@ -322,6 +322,7 @@ impl FrameStack {
     }
 
     /// Returns the top frame mutably.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn last_mut(&mut self) -> Option<&mut Frame> {
         self.as_mut_slice().last_mut()

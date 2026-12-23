@@ -265,8 +265,10 @@ mod tests {
         let mut bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
         sort(&mut bytes, TypedArrayKind::Float64);
         let out: Vec<f64> = bytes
-            .chunks_exact(8)
-            .filter_map(|c| c.first_chunk().map(|r| f64::from_le_bytes(*r)))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|r| f64::from_le_bytes(*r))
             .collect();
         assert_eq!(out[0], -1.0);
         assert!(out[1].is_sign_negative() && out[1] == 0.0);

@@ -3667,9 +3667,7 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 
     // Fast path: dense array with no own prop overrides and no holes.
     let fast_elems = dense_array_handle(vm, this).and_then(|h| {
-        let Some(a) = vm.heap.array(h) else {
-            return None;
-        };
+        let a = vm.heap.array(h)?;
         if a.len() != len || a.iter().any(|v| v.is_empty()) {
             return None;
         }
