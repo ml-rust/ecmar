@@ -3959,7 +3959,7 @@ impl Heap {
                     }
                 }
                 if !array_props.is_empty()
-                    && matches!(obj, HeapObject::Array(_) | HeapObject::Promise(_))
+                    && Self::supports_array_props(obj)
                     && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
                         array_props.get(&Handle::new(obj.kind(), old_idx_u32))
                 {
@@ -4024,7 +4024,7 @@ impl Heap {
                     }
                 }
                 if !array_props.is_empty()
-                    && matches!(obj, HeapObject::Array(_) | HeapObject::Promise(_))
+                    && Self::supports_array_props(obj)
                     && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
                         array_props.get(&Handle::new(obj.kind(), idx as u32))
                 {
@@ -4215,12 +4215,6 @@ impl Heap {
                         }
                     }
                     HeapObject::Array(_) | HeapObject::Promise(_) => {
-                        if !array_props.is_empty()
-                            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
-                                array_props.get(&handle)
-                        {
-                            worklist.push(bag);
-                        }
                         if matches!(obj, HeapObject::Array(_))
                             && let Some(m) =
                                 native_tables.regexp_match_slots.get(idx).copied().flatten()
@@ -4296,8 +4290,35 @@ impl Heap {
                         );
                     }
                 }
+                if !array_props.is_empty()
+                    && Self::supports_array_props(obj)
+                    && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = array_props.get(&handle)
+                {
+                    worklist.push(bag);
+                }
             }
         }
+    }
+
+    #[inline]
+    fn supports_array_props(obj: &HeapObject) -> bool {
+        matches!(
+            obj,
+            HeapObject::Array(_)
+                | HeapObject::Promise(_)
+                | HeapObject::RegExp(_)
+                | HeapObject::TypedArray(_)
+                | HeapObject::Map(_)
+                | HeapObject::Set(_)
+                | HeapObject::WeakMap(_)
+                | HeapObject::WeakSet(_)
+                | HeapObject::ArrayBuffer(_)
+                | HeapObject::SharedArrayBuffer(_)
+                | HeapObject::DataView(_)
+                | HeapObject::WeakRef(_)
+                | HeapObject::FinalizationRegistry(_)
+                | HeapObject::Date(_)
+        )
     }
 
     fn trace_object(

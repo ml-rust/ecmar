@@ -5484,4 +5484,68 @@ mod tests {
             .expect("eval");
         assert_eq!(ok.as_bool(), Some(true));
     }
+
+    #[test]
+    fn intern_map_array_props_survive_minor_and_major_gc() {
+        let mut realm = Realm::new().expect("realm");
+        let ok = realm
+            .eval(
+                r#"
+                class InternMap extends Map {
+                    constructor(entries, key = (x) => x) {
+                        super();
+                        Object.defineProperties(this, {
+                            _intern: { value: new Map() },
+                            _key: { value: key },
+                        });
+                        if (entries != null) {
+                            for (const [k, v] of entries) this.set(k, v);
+                        }
+                    }
+                    get(k) {
+                        return super.get(this._key(k));
+                    }
+                    set(k, v) {
+                        const ik = this._key(k);
+                        if (!this._intern.has(ik)) {
+                            this._intern.set(ik, k);
+                        }
+                        return super.set(ik, v);
+                    }
+                }
+                const im = new InternMap([[{ id: 1 }, "one"]], (o) => o.id);
+                const oldMap = new Map();
+                // Churn young allocations to trigger multiple Minor GCs (promoting im and oldMap).
+                for (let i = 0; i < 6000; i++) {
+                    const tmp = { a: i, b: "churn-" + i };
+                    if (tmp.a < 0) break;
+                }
+                // Attach a fresh young array_props bag onto now-old oldMap (tests write barrier).
+                Object.defineProperties(oldMap, { _tag: { value: () => "alive" } });
+                for (let i = 0; i < 6000; i++) {
+                    const tmp = { a: i, b: "churn2-" + i };
+                    if (tmp.a < 0) break;
+                }
+                typeof im._key === "function"
+                    && im.get({ id: 1 }) === "one"
+                    && im._intern.size === 1
+                    && typeof oldMap._tag === "function"
+                    && oldMap._tag() === "alive";
+                "#,
+            )
+            .expect("eval");
+        assert_eq!(ok.as_bool(), Some(true));
+        realm.vm_mut().collect_garbage();
+        let after_major = realm
+            .eval(
+                r#"
+                typeof im._key === "function"
+                    && im.get({ id: 1 }) === "one"
+                    && typeof oldMap._tag === "function"
+                    && oldMap._tag() === "alive";
+                "#,
+            )
+            .expect("eval after major gc");
+        assert_eq!(after_major.as_bool(), Some(true));
+    }
 }
