@@ -767,6 +767,12 @@ pub struct Vm {
     /// Retired native JIT code objects kept alive until no direct JIT frames remain on the stack.
     #[cfg(feature = "jit")]
     pub(crate) jit_retired_code: Vec<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+    /// Persistent heap-allocated `JitContext` reused across native JIT and OSR entries.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_ctx: Option<Box<crate::jit::JitContext>>,
+    /// Current nesting depth of active native JIT / OSR entries sharing `jit_ctx`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_ctx_depth: u32,
     /// Zero-alloc cache mapping `(proto_id, loop_header_pc)` to OSR entries with no boxed regs.
     #[cfg(feature = "jit")]
     pub(crate) osr_unboxed_cache: FxHashMap<(u32, u32), OsrCacheEntry>,
@@ -1043,6 +1049,10 @@ impl Vm {
             jit_direct_targets: Vec::new(),
             #[cfg(feature = "jit")]
             jit_retired_code: Vec::new(),
+            #[cfg(feature = "jit")]
+            jit_ctx: None,
+            #[cfg(feature = "jit")]
+            jit_ctx_depth: 0,
             #[cfg(feature = "jit")]
             osr_unboxed_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
@@ -2147,7 +2157,12 @@ impl Vm {
             && let Some(NativeCallable::Builtin(_, slot)) = self.natives.get_mut(id.0 as usize)
         {
             *slot = Some(tag);
-            self.builtin_fn_bits[tag.index()] = fn_val.to_bits();
+            let bits = fn_val.to_bits();
+            self.builtin_fn_bits[tag.index()] = bits;
+            #[cfg(feature = "jit")]
+            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                ctx.builtin_fn_bits[tag.index()] = bits;
+            }
         }
     }
 

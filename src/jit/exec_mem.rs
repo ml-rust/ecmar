@@ -366,6 +366,22 @@ impl ExecMem {
         // `ctx.vm`, `ctx.regs_ptr`, and `ctx.helpers` remain valid throughout execution.
         unsafe { entry(ptr::from_mut(ctx)) }
     }
+
+    /// Invokes the compiled entry point with the supplied raw [`JitContext`](crate::jit::JitContext) pointer.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must point to a valid, aligned `JitContext` whose `vm`, `regs_ptr`, and
+    /// `helpers` remain valid throughout execution. No conflicting Rust `&JitContext`
+    /// or `&mut JitContext` reference may be held across this call.
+    pub unsafe fn call_raw(&self, ctx: *mut crate::jit::JitContext) -> i32 {
+        // SAFETY: `self` can only be constructed by the trusted Cranelift compiler with a
+        // valid native `JitEntryFn` at offset 0.
+        let entry: JitEntryFn =
+            unsafe { std::mem::transmute::<*const u8, JitEntryFn>(self.as_ptr()) };
+        // SAFETY: Guaranteed by caller.
+        unsafe { entry(ctx) }
+    }
 }
 
 impl Drop for ExecMem {
