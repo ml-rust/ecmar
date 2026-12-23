@@ -53,7 +53,7 @@ pub mod value;
 pub mod vm;
 
 pub use error::{EcmaError, EcmaResult, EvalPhase};
-pub use heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId, UpvalueId};
+pub use heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId};
 pub use ic::{IcEntry, IcState, IcStats, PropertyIc};
 pub use modules::ModuleLoader;
 pub use property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};

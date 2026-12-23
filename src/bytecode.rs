@@ -35,13 +35,19 @@ pub struct TemplateSite {
     pub raw: Vec<String>,
 }
 
-/// Describes how a closure captures a variable from an enclosing scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpvalueDesc {
-    /// Captures a local register in the immediate enclosing frame.
-    Local(u16),
-    /// Captures an upvalue already captured by the immediate enclosing frame.
-    Upvalue(u16),
+/// Outer binding that a lazily compiled function reaches through its closure context chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LazyCapture {
+    /// Binding name as written in source (or a compiler-internal name).
+    pub name: String,
+    /// Parent links to walk from the closure's captured context.
+    pub depth: u16,
+    /// Slot index inside the target context.
+    pub slot: u16,
+    /// Whether the binding is `const` (assignment throws `TypeError`).
+    pub is_const: bool,
+    /// Whether reads must check for the uninitialized hole (TDZ).
+    pub tdz: bool,
 }
 
 /// Compact register-machine instruction.
@@ -114,34 +120,62 @@ pub enum OpCode {
         /// Source register.
         src: u16,
     },
-    /// Reads a captured upvalue cell into `dst`.
-    GetUpvalue {
+    /// Pushes a fresh context with `slots` uninitialized slots.
+    ///
+    /// The new context's parent is the frame's current context.
+    PushContext {
+        /// Number of slots in the new context.
+        slots: u16,
+    },
+    /// Pops the frame's current context and restores its parent.
+    PopContext,
+    /// Replaces the frame's current context with a shallow copy.
+    ///
+    /// Gives each loop iteration fresh `let` bindings that closures capture.
+    CopyContext,
+    /// Reads slot `slot` of the context `depth` parent links above the current one.
+    ///
+    /// An uninitialized slot reads as `undefined`.
+    LoadCtx {
         /// Destination register.
         dst: u16,
-        /// Upvalue table index.
-        idx: u16,
+        /// Parent links to walk from the current context.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
     },
-    /// Writes `src` into a captured upvalue cell.
-    SetUpvalue {
-        /// Upvalue table index.
-        idx: u16,
+    /// Reads a context slot and throws `ReferenceError` when it is uninitialized (TDZ).
+    LoadCtxChecked {
+        /// Destination register.
+        dst: u16,
+        /// Parent links to walk from the current context.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
+        /// Binding name constant index for the error message.
+        name_idx: u16,
+    },
+    /// Writes `src` into slot `slot` of the context `depth` parent links above the current one.
+    StoreCtx {
+        /// Parent links to walk from the current context.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
         /// Source register.
         src: u16,
     },
-    /// Boxes a local register into a fresh upvalue cell (if not yet boxed).
-    BoxLocal {
-        /// Register index to ensure is backed by a shared cell.
-        reg: u16,
+    /// Writes a context slot and throws `ReferenceError` when it is still uninitialized (TDZ).
+    StoreCtxChecked {
+        /// Parent links to walk from the current context.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
+        /// Source register.
+        src: u16,
+        /// Binding name constant index for the error message.
+        name_idx: u16,
     },
-    /// Detaches any boxed upvalue cell from local register `reg` on scope exit.
-    ///
-    /// Existing closures retain their heap upvalue cell; subsequent writes to
-    /// `reg` only update the frame register.
-    CloseLocal {
-        /// Register index to detach from its boxed upvalue slot.
-        reg: u16,
-    },
-    /// Creates a closure from `proto_id` capturing current scope upvalues.
+    /// Creates a closure from `proto_id` that captures the frame's current context.
     MakeClosure {
         /// Destination register.
         dst: u16,
@@ -943,8 +977,8 @@ pub struct LazyFunctionBody {
     pub is_arrow: bool,
     /// Whether this function executes in ECMAScript strict mode.
     pub is_strict: bool,
-    /// Captured outer binding names matching `FunctionProto::upvalues` index-for-index.
-    pub upvalue_names: Vec<String>,
+    /// Outer bindings reachable through the closure's captured context chain.
+    pub captures: Vec<LazyCapture>,
 }
 
 /// Compiled bytecode prototype for a script or function.
@@ -974,8 +1008,6 @@ pub struct FunctionProto {
     pub code: std::sync::Arc<Vec<OpCode>>,
     /// Constant pool.
     pub constants: std::sync::Arc<Vec<Constant>>,
-    /// Upvalue capture descriptors.
-    pub upvalues: Vec<UpvalueDesc>,
     /// Inline property caches indexed by `ic_idx`.
     pub ics: Vec<PropertyIc>,
     /// Pointer-stable live mirrors of prototype IC entries, indexed by `ic_idx`.
@@ -1041,7 +1073,6 @@ impl FunctionProto {
             && self.lazy_body.is_none()
             && self.ics.is_empty()
             && self.template_sites.is_empty()
-            && self.upvalues.is_empty()
     }
 
     /// Releases bytecode, constants, ICs, template sites, and deferred AST owned by an
@@ -1050,7 +1081,6 @@ impl FunctionProto {
         self.name = None;
         self.code = std::sync::Arc::clone(&EMPTY_PROTO_CODE);
         self.constants = std::sync::Arc::clone(&EMPTY_PROTO_CONSTANTS);
-        self.upvalues = Vec::new();
         self.ics = Vec::new();
         self.live_proto_ics = Box::new([]);
         self.call_ics = Vec::new();

@@ -3976,7 +3976,6 @@ fn baseline_jit_compile_speed_under_50us() {
         arguments_reg: None,
         code: std::sync::Arc::new(code),
         constants: std::sync::Arc::new(Vec::new()),
-        upvalues: Vec::new(),
         ics: Vec::new(),
         live_proto_ics: Box::new([]),
         call_ics: Vec::new(),

@@ -7,7 +7,7 @@ use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::fxhash::FxHashMap;
-use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, UpvalueId};
+use crate::heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject};
 use crate::modules::ModuleLoader;
 use crate::parser::Parser;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
@@ -391,6 +391,8 @@ pub(crate) struct TryHandler {
     pub(crate) catch_reg: u16,
     pub(crate) finally_target: u32,
     pub(crate) with_depth: usize,
+    /// Frame context at `try` entry, restored when the handler runs.
+    pub(crate) context: Option<Handle>,
 }
 
 /// Active bytecode call frame.
@@ -400,9 +402,8 @@ pub(crate) struct CallFrame {
     pub(crate) ip: usize,
     pub(crate) reg_base: usize,
     pub(crate) reg_count: usize,
-    pub(crate) boxed: Vec<Option<UpvalueId>>,
-    pub(crate) has_boxed: bool,
-    pub(crate) upvalues: Option<std::rc::Rc<[UpvalueId]>>,
+    /// Innermost context holding captured variables (`None` when no scope has captures).
+    pub(crate) context: Option<Handle>,
     pub(crate) this_val: JsValue,
     pub(crate) new_target: JsValue,
     pub(crate) try_stack: Vec<TryHandler>,
@@ -421,7 +422,7 @@ impl CallFrame {
         proto_id: u32,
         reg_base: usize,
         reg_count: usize,
-        upvalues: Option<std::rc::Rc<[UpvalueId]>>,
+        context: Option<Handle>,
         this_val: JsValue,
     ) -> Self {
         Self {
@@ -429,9 +430,7 @@ impl CallFrame {
             ip: 0,
             reg_base,
             reg_count,
-            boxed: Vec::new(),
-            has_boxed: false,
-            upvalues,
+            context,
             this_val,
             new_target: JsValue::undefined(),
             try_stack: Vec::new(),
@@ -785,8 +784,6 @@ pub struct Vm {
     pub(crate) unhandled_rejections: Vec<(Handle, String)>,
     /// Reusable scratch buffer for GC root values.
     pub(crate) gc_roots_scratch: Vec<JsValue>,
-    /// Reusable scratch buffer for GC root upvalue identifiers.
-    pub(crate) gc_upvalues_scratch: Vec<UpvalueId>,
     /// Registered V8-style fast host methods indexed by `fast_id`.
     pub(crate) fast_hosts: Vec<FastHostSpec>,
     /// Registered V8-style fast host getters indexed by `fast_getter_id`.
@@ -1072,7 +1069,6 @@ impl Vm {
             current_module_url: None,
             unhandled_rejections: Vec::new(),
             gc_roots_scratch: Vec::new(),
-            gc_upvalues_scratch: Vec::new(),
             fast_hosts: Vec::new(),
             fast_getters: Vec::new(),
             #[cfg(feature = "jit")]
@@ -2706,8 +2702,9 @@ impl Vm {
             && !proto.code.iter().any(|op| {
                 matches!(
                     op,
-                    OpCode::BoxLocal { .. }
-                        | OpCode::CloseLocal { .. }
+                    OpCode::PushContext { .. }
+                        | OpCode::PopContext
+                        | OpCode::CopyContext
                         | OpCode::MakeClosure { .. }
                         | OpCode::LoadNewTarget { .. }
                         | OpCode::PushTry { .. }
@@ -2880,12 +2877,19 @@ impl Vm {
         res
     }
 
-    fn push_async_continuation_roots(
-        &self,
-        cont: &AsyncContinuation,
-        roots: &mut Vec<JsValue>,
-        root_upvalues: &mut Option<&mut Vec<UpvalueId>>,
-    ) {
+    /// Pushes the context handles held by `frame` (current context and `try` handlers).
+    fn push_frame_context_roots(frame: &CallFrame, roots: &mut Vec<JsValue>) {
+        if let Some(ctx) = frame.context {
+            roots.push(JsValue::from_handle(ctx));
+        }
+        for h in &frame.try_stack {
+            if let Some(ctx) = h.context {
+                roots.push(JsValue::from_handle(ctx));
+            }
+        }
+    }
+
+    fn push_async_continuation_roots(cont: &AsyncContinuation, roots: &mut Vec<JsValue>) {
         roots.push(JsValue::from_handle(cont.result_promise));
         if let Some(gen_h) = cont.generator {
             roots.push(JsValue::from_handle(gen_h));
@@ -2894,18 +2898,7 @@ impl Vm {
         roots.extend(cont.frame.with_stack.iter().copied());
         roots.push(cont.frame.this_val);
         roots.push(cont.frame.new_target);
-        for uv in cont
-            .frame
-            .boxed
-            .iter()
-            .flatten()
-            .chain(cont.frame.upvalues.as_deref().unwrap_or(&[]).iter())
-        {
-            if let Some(uvs) = root_upvalues.as_deref_mut() {
-                uvs.push(*uv);
-            }
-            roots.push(self.heap.get_upvalue(*uv));
-        }
+        Self::push_frame_context_roots(&cont.frame, roots);
         for (_, _, exc) in &cont.frame.pending_throws {
             if let Some(v) = exc {
                 roots.push(*v);
@@ -2913,12 +2906,7 @@ impl Vm {
         }
     }
 
-    fn gather_gc_roots(
-        &self,
-        roots: &mut Vec<JsValue>,
-        mut root_upvalues: Option<&mut Vec<UpvalueId>>,
-        include_proto_caches: bool,
-    ) {
+    fn gather_gc_roots(&self, roots: &mut Vec<JsValue>, include_proto_caches: bool) {
         roots.clear();
         roots.extend(self.globals.values().copied());
         if self.global_this.as_handle().is_some() {
@@ -2928,9 +2916,6 @@ impl Vm {
             && nt.as_handle().is_some()
         {
             roots.push(nt);
-        }
-        if let Some(uvs) = root_upvalues.as_deref_mut() {
-            uvs.clear();
         }
         roots.extend(self.temp_roots.iter().copied());
         let active_top = self.reg_top.min(self.reg_stack.len());
@@ -2955,18 +2940,7 @@ impl Vm {
                     roots.push(*v);
                 }
             }
-            for uv in frame.boxed.iter().flatten() {
-                if let Some(uvs) = root_upvalues.as_deref_mut() {
-                    uvs.push(*uv);
-                }
-                roots.push(self.heap.get_upvalue(*uv));
-            }
-            for uv in frame.upvalues.as_deref().unwrap_or(&[]) {
-                if let Some(uvs) = root_upvalues.as_deref_mut() {
-                    uvs.push(*uv);
-                }
-                roots.push(self.heap.get_upvalue(*uv));
-            }
+            Self::push_frame_context_roots(frame, roots);
         }
         for task in &self.microtasks {
             match task {
@@ -2994,7 +2968,7 @@ impl Vm {
                     if !include_proto_caches
                         && let Some(cont) = self.async_continuations.get(continuation_id)
                     {
-                        self.push_async_continuation_roots(cont, roots, &mut root_upvalues);
+                        Self::push_async_continuation_roots(cont, roots);
                     }
                 }
                 Microtask::RunFinalizer {
@@ -3019,7 +2993,7 @@ impl Vm {
             // Minor GC: keep suspended async frames rooted so young refs inside them
             // are traced without write barriers on `async_continuations`.
             for cont in self.async_continuations.values() {
-                self.push_async_continuation_roots(cont, roots, &mut root_upvalues);
+                Self::push_async_continuation_roots(cont, roots);
             }
         }
         for ns in self.modules.values() {
@@ -3463,8 +3437,7 @@ impl Vm {
     /// and dead `NativeCallable` / `native_props` / `native_protos` entries.
     pub fn collect_garbage(&mut self) -> usize {
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
-        let mut root_upvalues = std::mem::take(&mut self.gc_upvalues_scratch);
-        self.gather_gc_roots(&mut roots, Some(&mut root_upvalues), false);
+        self.gather_gc_roots(&mut roots, false);
         let mut live_protos = vec![false; self.protos.len()];
         let mut live_natives = vec![false; self.natives.len()];
         let mut live_continuations = crate::fxhash::FxHashSet::default();
@@ -3490,7 +3463,6 @@ impl Vm {
         };
         let (reclaimed, pending_finalizers) = self.heap.collect_garbage_with_proto_roots(
             &roots,
-            &root_upvalues,
             &self.array_props,
             &native_tables,
             &mut live_continuations,
@@ -3566,9 +3538,7 @@ impl Vm {
             },
         );
         roots.clear();
-        root_upvalues.clear();
         self.gc_roots_scratch = roots;
-        self.gc_upvalues_scratch = root_upvalues;
         self.async_continuations
             .retain(|cid, _| live_continuations.contains(cid));
         self.reclaim_dead_protos(&live_protos);
@@ -3581,7 +3551,7 @@ impl Vm {
     pub(crate) fn collect_garbage_auto(&mut self) -> usize {
         if self.heap.can_minor_collect() {
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
-            self.gather_gc_roots(&mut roots, None, true);
+            self.gather_gc_roots(&mut roots, true);
             let reclaimed = self.heap.collect_minor_garbage(
                 &roots,
                 &self.array_props,
@@ -3638,16 +3608,11 @@ impl Vm {
         Ok(handle)
     }
 
-    /// Reads a register from the active frame, dereferencing any boxed upvalue cell.
+    /// Reads a register from the active frame.
     #[inline]
     pub(crate) fn read_reg(&self, frame_idx: usize, reg: u16) -> JsValue {
-        let Some(frame) = self.frames.get(frame_idx) else {
+        if frame_idx >= self.frames.len() {
             return JsValue::undefined();
-        };
-        if frame.has_boxed
-            && let Some(Some(uv)) = frame.boxed.get(reg as usize)
-        {
-            return self.heap.get_upvalue(*uv);
         }
         self.frame_regs(frame_idx)
             .get(reg as usize)
@@ -3655,17 +3620,9 @@ impl Vm {
             .unwrap_or_else(JsValue::undefined)
     }
 
-    /// Writes a register in the active frame, updating any boxed upvalue cell.
+    /// Writes a register in the active frame.
     #[inline]
     pub(crate) fn write_reg(&mut self, frame_idx: usize, reg: u16, val: JsValue) {
-        let boxed_uv = self
-            .frames
-            .get(frame_idx)
-            .filter(|f| f.has_boxed)
-            .and_then(|f| f.boxed.get(reg as usize).copied().flatten());
-        if let Some(uv) = boxed_uv {
-            self.heap.set_upvalue(uv, val);
-        }
         if let Some(slot) = self.frame_regs_mut(frame_idx).get_mut(reg as usize) {
             *slot = val;
         }

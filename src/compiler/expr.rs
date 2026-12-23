@@ -326,7 +326,9 @@ impl Compiler {
             if self.is_local_tdz(frame_idx, reg) {
                 return self.emit_throw_tdz(name);
             }
-            if reg != dst {
+            if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                self.cur_mut()?.emit(OpCode::LoadCtx { dst, depth, slot });
+            } else if reg != dst {
                 self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
             }
             return Ok(());
@@ -334,10 +336,8 @@ impl Compiler {
         if self.is_script_tdz(name) {
             return self.emit_throw_tdz(name);
         }
-        if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
-            self.cur_mut()?
-                .emit(OpCode::GetUpvalue { dst, idx: uv_idx });
-            return Ok(());
+        if let Some(b) = self.resolve_outer_binding(frame_idx, name) {
+            return self.emit_load_ctx_ref(b, dst, name);
         }
         if let Some((ns_global, exported)) = self.imported_bindings.get(name).cloned() {
             let ns_reg = self.alloc_temp()?;
@@ -567,17 +567,6 @@ impl Compiler {
         self.emit_assign_ident_lexical(name, src)
     }
 
-    fn is_upvalue_const(&self, frame_idx: usize, name: &str) -> bool {
-        let mut idx = frame_idx;
-        while idx > 0 {
-            idx -= 1;
-            if let Some((_, is_const)) = self.resolve_local_at(idx, name) {
-                return is_const;
-            }
-        }
-        false
-    }
-
     fn emit_assign_ident_lexical(&mut self, name: &str, src: u16) -> EcmaResult<()> {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, is_const)) = self.resolve_local_at(frame_idx, name) {
@@ -591,7 +580,10 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
                 return Ok(());
             }
-            if reg != src {
+            if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                self.cur_mut()?
+                    .emit(OpCode::StoreCtx { depth, slot, src });
+            } else if reg != src {
                 self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
             }
             if frame_idx == 0 {
@@ -602,16 +594,15 @@ impl Compiler {
         if self.is_script_tdz(name) {
             return self.emit_throw_tdz(name);
         }
-        if let Some(uv_idx) = self.resolve_upvalue_at(frame_idx, name) {
-            if self.is_upvalue_const(frame_idx, name) {
+        if let Some(b) = self.resolve_outer_binding(frame_idx, name) {
+            if b.is_const {
                 let msg_idx = self
                     .cur_mut()?
                     .add_string_const(&format!("Assignment to constant variable '{name}'"))?;
                 self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
                 return Ok(());
             }
-            self.cur_mut()?
-                .emit(OpCode::SetUpvalue { idx: uv_idx, src });
+            self.emit_store_ctx_ref(b, src, name)?;
             self.sync_module_export_if_needed(name, src)?;
             return Ok(());
         }
@@ -762,6 +753,7 @@ impl Compiler {
                     dst: hreg,
                     src: dst,
                 });
+                self.emit_sync_local(hreg)?;
             }
             Some((home_name, true))
         } else {
@@ -970,7 +962,7 @@ impl Compiler {
             }
             let frame_idx = self.funcs.len() - 1;
             if self.resolve_local_at(frame_idx, name).is_none()
-                && self.resolve_upvalue_at(frame_idx, name).is_none()
+                && self.resolve_outer_binding(frame_idx, name).is_none()
             {
                 if self.is_script_tdz(name) {
                     return self.emit_throw_tdz(name);
@@ -1098,7 +1090,7 @@ impl Compiler {
     fn is_ident_non_deletable(&mut self, name: &str) -> bool {
         let frame_idx = self.funcs.len() - 1;
         self.resolve_local_at(frame_idx, name).is_some()
-            || self.resolve_upvalue_at(frame_idx, name).is_some()
+            || self.resolve_outer_binding(frame_idx, name).is_some()
             || self.is_script_non_deletable(name)
             || (name == "arguments" && !self.cur().is_ok_and(|s| s.is_script))
     }
@@ -2487,6 +2479,7 @@ impl Compiler {
             && let Some((reg, is_const)) = self.resolve_local_at(self.funcs.len() - 1, name)
             && !is_const
             && !self.is_local_tdz(self.funcs.len() - 1, reg)
+            && self.local_ctx_loc(reg).is_none()
         {
             let tmp = self.alloc_temp()?;
             self.cur_mut()?.emit(OpCode::LoadSmi { dst: tmp, val: 1 });

@@ -5,10 +5,11 @@ use crate::ast::{
     FuncDecl, MethodKind, ObjectPatProp, ObjectProp, Param, Pattern, Stmt, SwitchCase, TryStmt,
     VarKind,
 };
-use crate::bytecode::{OpCode, UpvalueDesc};
+use crate::bytecode::{LazyCapture, OpCode};
 use crate::compiler::scope::{
-    Compiler, FuncState, LoopCtx, PrivateNameInfo, PrivateScope, TryCtx, next_super_name,
-    params_mention_ident, pattern_binds_name, stmt_has_closure, stmts_mention_ident,
+    CapturePlan, Compiler, FuncState, LoopCtx, MAX_CAPTURE_PASSES, PrivateNameInfo, PrivateScope,
+    TryCtx, capture_hint_key, next_super_name, params_mention_ident, pattern_binds_name,
+    stmts_mention_ident,
 };
 use crate::error::{EcmaError, EcmaResult};
 
@@ -759,7 +760,7 @@ impl Compiler {
                 };
                 let target_depth = self.cur()?.loops[target_idx].scope_depth;
                 self.emit_finally_unwind(target_idx + 1)?;
-                self.emit_close_locals_above(target_depth)?;
+                self.emit_pop_contexts_above(target_depth)?;
                 let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 if let Some(loop_ctx) = self.cur_mut()?.loops.get_mut(target_idx) {
                     loop_ctx.break_jumps.push(j);
@@ -782,7 +783,7 @@ impl Compiler {
                 };
                 let target_depth = self.cur()?.loops[target_idx].scope_depth;
                 self.emit_finally_unwind(target_idx + 1)?;
-                self.emit_close_locals_above(target_depth)?;
+                self.emit_pop_contexts_above(target_depth)?;
                 let j = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 if let Some(loop_ctx) = self.cur_mut()?.loops.get_mut(target_idx) {
                     loop_ctx.continue_jumps.push(j);
@@ -834,6 +835,7 @@ impl Compiler {
                         && self.exported_bindings.get(name).map(String::as_str) != Some("default")
                         && let Some((reg, _)) = self.lookup_local_in_scope(name)
                     {
+                        self.emit_load_local(reg)?;
                         self.emit_set_module_export(&ns_global, "default", reg)?;
                     }
                     Ok(())
@@ -845,6 +847,7 @@ impl Compiler {
                         None => self.declare_local(&class_name, false)?,
                     };
                     self.compile_class_value_with_binding(c, reg, None, None)?;
+                    self.emit_sync_local(reg)?;
                     self.set_local_tdz(reg, false);
                     if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
                         self.sync_module_export_if_needed(&class_name, reg)?;
@@ -1195,9 +1198,6 @@ impl Compiler {
                                 );
                                 let reg = self.declare_local(name, is_const)?;
                                 self.set_local_tdz(reg, true);
-                                if self.cur()?.closure_loop_depth > 0 {
-                                    self.emit_box_local(reg)?;
-                                }
                                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                             }
                         }
@@ -1210,9 +1210,6 @@ impl Compiler {
                             {
                                 let reg = self.declare_local(name, false)?;
                                 self.set_local_tdz(reg, true);
-                                if self.cur()?.closure_loop_depth > 0 {
-                                    self.emit_box_local(reg)?;
-                                }
                                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                             }
                         }
@@ -1221,9 +1218,6 @@ impl Compiler {
                                 && self.lookup_local_in_scope(name).is_none()
                             {
                                 let reg = self.declare_local(name, false)?;
-                                if self.cur()?.closure_loop_depth > 0 {
-                                    self.emit_box_local(reg)?;
-                                }
                                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                             }
                         }
@@ -1258,9 +1252,6 @@ impl Compiler {
                     {
                         let reg = self.declare_local(name, false)?;
                         self.set_local_tdz(reg, true);
-                        if self.cur()?.closure_loop_depth > 0 {
-                            self.emit_box_local(reg)?;
-                        }
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
                 }
@@ -1269,9 +1260,6 @@ impl Compiler {
                         && self.lookup_local_in_scope(name).is_none()
                     {
                         let reg = self.declare_local(name, false)?;
-                        if self.cur()?.closure_loop_depth > 0 {
-                            self.emit_box_local(reg)?;
-                        }
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
                 }
@@ -1296,6 +1284,7 @@ impl Compiler {
                 && let Some((reg, _)) = self.lookup_local_in_scope(name)
             {
                 self.compile_func_value(func, reg)?;
+                self.emit_sync_local(reg)?;
             }
         }
         Ok(())
@@ -1313,9 +1302,6 @@ impl Compiler {
                     let reg = self.declare_local(name, is_const)?;
                     if is_tdz {
                         self.set_local_tdz(reg, true);
-                    }
-                    if self.cur()?.closure_loop_depth > 0 {
-                        self.emit_box_local(reg)?;
                     }
                     self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
@@ -1340,9 +1326,6 @@ impl Compiler {
                                 let reg = self.declare_local(name, is_const)?;
                                 if is_tdz {
                                     self.set_local_tdz(reg, true);
-                                }
-                                if self.cur()?.closure_loop_depth > 0 {
-                                    self.emit_box_local(reg)?;
                                 }
                                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                             }
@@ -1468,14 +1451,10 @@ impl Compiler {
                     ),
                 }
             };
-            if self.cur()?.closure_loop_depth > 0
-                && matches!(
-                    kind,
-                    VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
-                )
-            {
-                self.emit_box_local(reg)?;
-            }
+            let is_lexical_kind = matches!(
+                kind,
+                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+            );
             if let Some(e) = init {
                 if kind == VarKind::Var && self.cur()?.with_depth > self.cur()?.outer_with_depth {
                     if !existed {
@@ -1509,15 +1488,18 @@ impl Compiler {
                         if reg != tmp {
                             c.cur_mut()?.emit(OpCode::Move { dst: reg, src: tmp });
                         }
+                        c.emit_sync_local(reg)?;
                         let end_pc = c.cur()?.code.len() as u32;
                         c.cur_mut()?.patch_jump(j_end, end_pc);
                         Ok(())
                     })?;
                 } else {
                     self.compile_expr_named(e, reg, name)?;
+                    self.emit_sync_local(reg)?;
                 }
-            } else if !existed {
+            } else if !existed || is_lexical_kind {
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                self.emit_sync_local(reg)?;
             }
             if matches!(
                 kind,
@@ -1563,6 +1545,7 @@ impl Compiler {
                 None => self.declare_local(&name, false)?,
             };
             self.compile_func_value(func, reg)?;
+            self.emit_sync_local(reg)?;
             return Ok(());
         }
         if self.cur()?.is_script && self.cur()?.scope_depth > 0 && !self.cur()?.is_strict {
@@ -1573,10 +1556,12 @@ impl Compiler {
                 None => {
                     let r = self.declare_local(&name, false)?;
                     self.compile_func_value(func, r)?;
+                    self.emit_sync_local(r)?;
                     r
                 }
             };
             if is_annex_b {
+                self.emit_load_local(block_reg)?;
                 let name_idx = self.cur_mut()?.add_string_const(&name)?;
                 self.cur_mut()?.emit(OpCode::SetGlobal {
                     name_idx,
@@ -1609,6 +1594,7 @@ impl Compiler {
                 None => {
                     let r = self.declare_local(&name, false)?;
                     self.compile_func_value(func, r)?;
+                    self.emit_sync_local(r)?;
                     r
                 }
             };
@@ -1620,10 +1606,12 @@ impl Compiler {
                         .map(|l| l.reg)
                 })
             {
+                self.emit_load_local(block_reg)?;
                 self.cur_mut()?.emit(OpCode::Move {
                     dst: outer_reg,
                     src: block_reg,
                 });
+                self.emit_sync_local(outer_reg)?;
             }
             Ok(())
         } else {
@@ -1632,6 +1620,7 @@ impl Compiler {
                 None => self.declare_local(&name, false)?,
             };
             self.compile_func_value(func, reg)?;
+            self.emit_sync_local(reg)?;
             if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
                 self.sync_module_export_if_needed(&name, reg)?;
             }
@@ -1997,29 +1986,19 @@ impl Compiler {
                 super::scope::collect_free_identifiers(&func.params, &func.body)
         {
             let parent_idx = self.funcs.len() - 1;
-            let mut upvalues = Vec::new();
-            let mut upvalue_names = Vec::new();
+            let mut captures: Vec<LazyCapture> = Vec::new();
             for name in candidate_names {
-                let desc = if let Some((reg, _)) = self.resolve_local_at(parent_idx, name) {
-                    if let Some(parent) = self.funcs.get_mut(parent_idx) {
-                        for local in parent.locals.iter_mut().rev() {
-                            if local.reg == reg {
-                                local.is_captured = true;
-                                break;
-                            }
-                        }
-                        parent.mark_boxed_reg(reg);
-                    }
-                    Some(UpvalueDesc::Local(reg))
-                } else {
-                    self.resolve_upvalue_at(parent_idx, name)
-                        .map(UpvalueDesc::Upvalue)
-                };
-                if let Some(d) = desc
-                    && !upvalues.contains(&d)
-                {
-                    upvalues.push(d);
-                    upvalue_names.push(name.to_owned());
+                if captures.iter().any(|c| c.name == name) {
+                    continue;
+                }
+                if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
+                    captures.push(LazyCapture {
+                        name: name.to_owned(),
+                        depth: b.depth,
+                        slot: b.slot,
+                        is_const: b.is_const,
+                        tdz: b.tdz,
+                    });
                 }
             }
             let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
@@ -2037,7 +2016,6 @@ impl Compiler {
                 arguments_reg: None,
                 code: std::sync::Arc::new(Vec::new()),
                 constants: std::sync::Arc::new(Vec::new()),
-                upvalues,
                 ics: Vec::new(),
                 live_proto_ics: Box::new([]),
                 call_ics: Vec::new(),
@@ -2053,7 +2031,7 @@ impl Compiler {
                     body: func.body.clone(),
                     is_arrow: func.is_arrow,
                     is_strict,
-                    upvalue_names,
+                    captures,
                 })),
                 eval_allow_super_property,
                 eval_allow_super_call,
@@ -2075,29 +2053,100 @@ impl Compiler {
             return Ok(());
         }
 
-        let mut state = FuncState::new(
-            func.name.clone(),
-            false,
-            func.is_async,
-            func.is_generator,
-            func.is_arrow,
-            is_strict,
-        );
-        state.super_ctx = effective_super;
-        state.is_derived_ctor = is_derived_ctor_return;
-        state.uses_derived_this_box = uses_derived_this_box;
-        state.eval_allow_super_property = eval_allow_super_property;
-        state.eval_allow_super_call = eval_allow_super_call;
-        state.eval_allow_new_target = eval_allow_new_target;
-        state.eval_in_class_field_init = eval_in_class_field_init;
-        state.eval_param_names = eval_param_names;
         let outer_with = self.cur().map_or(0, |s| s.with_depth);
-        state.with_depth = outer_with;
-        state.outer_with_depth = outer_with;
-        state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
-        state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
-        self.funcs.push(state);
+        let hint_key = capture_hint_key(func);
+        let finished_mark = self.finished.len();
+        let private_mark = self.private_scopes.len();
+        let mut plan = self
+            .capture_hints
+            .get(&hint_key)
+            .cloned()
+            .unwrap_or_default();
+        let mut converged: Option<FuncState> = None;
+        for _ in 0..MAX_CAPTURE_PASSES {
+            self.finished.truncate(finished_mark);
+            self.private_scopes.truncate(private_mark);
+            let mut state = FuncState::new(
+                func.name.clone(),
+                false,
+                func.is_async,
+                func.is_generator,
+                func.is_arrow,
+                is_strict,
+            );
+            state.super_ctx = effective_super.clone();
+            state.is_derived_ctor = is_derived_ctor_return;
+            state.uses_derived_this_box = uses_derived_this_box;
+            state.eval_allow_super_property = eval_allow_super_property;
+            state.eval_allow_super_call = eval_allow_super_call;
+            state.eval_allow_new_target = eval_allow_new_target;
+            state.eval_in_class_field_init = eval_in_class_field_init;
+            state.eval_param_names = eval_param_names.clone();
+            state.with_depth = outer_with;
+            state.outer_with_depth = outer_with;
+            state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
+            state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
+            state.capture_plan = plan;
+            state.open_root_context();
+            self.funcs.push(state);
+            let body_res = self.compile_function_body(
+                func,
+                fields,
+                private_methods,
+                extra_stmts,
+                bind_this_as,
+                is_derived_ctor,
+                is_derived_ctor_return,
+                is_strict,
+            );
+            let Some(state) = self.funcs.pop() else {
+                return Err(EcmaError::SyntaxError("Missing function compiler frame".into()));
+            };
+            body_res?;
+            match state.next_capture_plan() {
+                Some(next) => plan = next,
+                None => {
+                    converged = Some(state);
+                    break;
+                }
+            }
+        }
+        let Some(finished_state) = converged else {
+            return Err(EcmaError::SyntaxError(
+                "Internal compiler error: captured-variable analysis did not converge".into(),
+            ));
+        };
+        self.capture_hints
+            .insert(hint_key, finished_state.final_capture_plan());
+        let proto_id = self.finished.len() as u32;
+        self.finished.push(finished_state.finish());
 
+        let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
+        let expected_arg_count = func
+            .params
+            .iter()
+            .take_while(|p| !p.is_rest && p.default.is_none())
+            .count() as u16;
+        self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
+        if expected_arg_count != param_count {
+            self.emit_define_fn_length(dst, expected_arg_count)?;
+        }
+        Ok(())
+    }
+
+    /// Compiles parameters and body of `func` into the frame already pushed on `self.funcs`.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_function_body(
+        &mut self,
+        func: &FuncDecl,
+        fields: &[ClassField],
+        private_methods: &[&ClassMethod],
+        extra_stmts: &[Vec<Stmt>],
+        bind_this_as: Option<&str>,
+        is_derived_ctor: bool,
+        is_derived_ctor_return: bool,
+        is_strict: bool,
+    ) -> EcmaResult<()> {
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         let mut has_param_inits = false;
@@ -2111,6 +2160,7 @@ impl Compiler {
                     (r, Some(pat), None)
                 }
             };
+            self.emit_sync_local(reg)?;
             if param.default.is_some() || destruct.is_some() {
                 has_param_inits = true;
             }
@@ -2123,10 +2173,12 @@ impl Compiler {
                 dst: init_flag_reg,
                 val: false,
             });
+            self.emit_sync_local(init_flag_reg)?;
             let derived_this_reg = self.declare_local("__ecmar_derived_this", false)?;
             self.cur_mut()?.emit(OpCode::LoadUndef {
                 dst: derived_this_reg,
             });
+            self.emit_sync_local(derived_this_reg)?;
         }
         let param_shadows_arguments = func
             .params
@@ -2139,6 +2191,7 @@ impl Compiler {
         {
             let args_reg = self.declare_local("arguments", false)?;
             self.cur_mut()?.arguments_reg = Some(args_reg);
+            self.emit_sync_local(args_reg)?;
         }
 
         if has_param_inits {
@@ -2148,6 +2201,7 @@ impl Compiler {
             for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
                 if let Some(default_expr) = default_expr {
                     self.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+                    self.emit_sync_local(reg)?;
                 }
                 if let Some(pat) = destruct_pat {
                     self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
@@ -2168,6 +2222,7 @@ impl Compiler {
         if let Some(self_name) = bind_this_as {
             let self_reg = self.declare_local(self_name, true)?;
             self.cur_mut()?.emit(OpCode::LoadThis { dst: self_reg });
+            self.emit_sync_local(self_reg)?;
         }
 
         if !fields.is_empty() || !private_methods.is_empty() {
@@ -2207,10 +2262,12 @@ impl Compiler {
             && stmts_have_hoisted_var_name(body_stmts, "arguments")
         {
             let body_args_reg = self.declare_local("arguments", false)?;
+            self.emit_load_local(param_args_reg)?;
             self.cur_mut()?.emit(OpCode::Move {
                 dst: body_args_reg,
                 src: param_args_reg,
             });
+            self.emit_sync_local(body_args_reg)?;
         }
         self.predeclare_hoisted_vars(body_stmts)?;
         self.predeclare_bindings(body_stmts)?;
@@ -2246,28 +2303,6 @@ impl Compiler {
         }
         self.cur_mut()?.emit(OpCode::Return { src: ret_reg });
 
-        let Some(finished_state) = self.funcs.pop() else {
-            return Ok(());
-        };
-        let upvalue_descs = finished_state.upvalues.clone();
-        let proto_id = self.finished.len() as u32;
-        self.finished.push(finished_state.finish());
-
-        for desc in upvalue_descs {
-            if let UpvalueDesc::Local(reg) = desc {
-                self.cur_mut()?.mark_boxed_reg(reg);
-            }
-        }
-        let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
-        let expected_arg_count = func
-            .params
-            .iter()
-            .take_while(|p| !p.is_rest && p.default.is_none())
-            .count() as u16;
-        self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
-        if expected_arg_count != param_count {
-            self.emit_define_fn_length(dst, expected_arg_count)?;
-        }
         Ok(())
     }
 
@@ -2564,36 +2599,61 @@ impl Compiler {
             imported_bindings: std::collections::HashMap::new(),
             exported_bindings: std::collections::HashMap::new(),
             private_scopes: Vec::new(),
+            capture_hints: std::collections::HashMap::new(),
         };
-        let mut state = FuncState::new(
-            lazy.name.clone(),
-            false,
-            false,
-            false,
-            lazy.is_arrow,
-            lazy.is_strict,
-        );
-        state.param_count = lazy.params.iter().filter(|p| !p.is_rest).count() as u16;
-        state.has_rest = lazy.params.last().is_some_and(|p| p.is_rest);
-        state.prebound_upvalues = lazy.upvalue_names.clone();
-        state.upvalues = vec![UpvalueDesc::Upvalue(0); lazy.upvalue_names.len()];
-        compiler.funcs.push(state);
+        let mut plan = CapturePlan::default();
+        for _ in 0..MAX_CAPTURE_PASSES {
+            compiler.funcs.clear();
+            compiler.finished.clear();
+            compiler.private_scopes.clear();
+            let mut state = FuncState::new(
+                lazy.name.clone(),
+                false,
+                false,
+                false,
+                lazy.is_arrow,
+                lazy.is_strict,
+            );
+            state.param_count = lazy.params.iter().filter(|p| !p.is_rest).count() as u16;
+            state.has_rest = lazy.params.last().is_some_and(|p| p.is_rest);
+            state.prebound = lazy.captures.clone();
+            state.capture_plan = plan;
+            state.open_root_context();
+            compiler.funcs.push(state);
+            compiler.compile_lazy_pass(lazy)?;
+            let compiled_state = compiler
+                .funcs
+                .pop()
+                .ok_or_else(|| EcmaError::SyntaxError("Missing lazy compiler frame".into()))?;
+            if let Some(next) = compiled_state.next_capture_plan() {
+                plan = next;
+                continue;
+            }
+            return Ok((compiled_state.finish(), compiler.finished));
+        }
+        Err(EcmaError::SyntaxError(
+            "Internal compiler error: captured-variable analysis did not converge".into(),
+        ))
+    }
 
+    /// Compiles one pass of a lazily deferred function body into the pushed root frame.
+    fn compile_lazy_pass(&mut self, lazy: &crate::bytecode::LazyFunctionBody) -> EcmaResult<()> {
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         let mut has_param_inits = false;
         for (i, param) in lazy.params.iter().enumerate() {
             let (reg, destruct, inferred_name) = match &param.pattern {
                 Pattern::Ident(name) => (
-                    compiler.declare_local(name, false)?,
+                    self.declare_local(name, false)?,
                     None,
                     Some(name.as_str()),
                 ),
                 pat => {
-                    let r = compiler.declare_local(&format!("__param_{i}"), false)?;
+                    let r = self.declare_local(&format!("__param_{i}"), false)?;
                     (r, Some(pat), None)
                 }
             };
+            self.emit_sync_local(reg)?;
             if param.default.is_some() || destruct.is_some() {
                 has_param_inits = true;
             }
@@ -2608,84 +2668,84 @@ impl Compiler {
             && (params_mention_ident(&lazy.params, "arguments")
                 || stmts_mention_ident(&lazy.body, "arguments"))
         {
-            let args_reg = compiler.declare_local("arguments", false)?;
-            compiler.cur_mut()?.arguments_reg = Some(args_reg);
+            let args_reg = self.declare_local("arguments", false)?;
+            self.cur_mut()?.arguments_reg = Some(args_reg);
+            self.emit_sync_local(args_reg)?;
         }
 
         if has_param_inits {
             for &(reg, _, _, _) in &param_inits {
-                compiler.set_local_tdz(reg, true);
+                self.set_local_tdz(reg, true);
             }
             for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
                 if let Some(default_expr) = default_expr {
-                    compiler.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+                    self.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+                    self.emit_sync_local(reg)?;
                 }
                 if let Some(pat) = destruct_pat {
-                    compiler.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
+                    self.emit_bind_pattern(pat, reg, Some(VarKind::Let))?;
                 }
-                compiler.set_local_tdz(reg, false);
+                self.set_local_tdz(reg, false);
             }
         }
 
         let desugared_body = desugar_using_stmts(&lazy.body);
         let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&lazy.body);
-        if !lazy.is_strict && !compiler.is_module {
+        if !lazy.is_strict && !self.is_module {
             let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for p in &lazy.params {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
             }
             let (ptrs, names) = super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names);
-            if let Some(st) = compiler.funcs.last_mut() {
+            if let Some(st) = self.funcs.last_mut() {
                 st.annex_b_fn_ptrs = ptrs;
                 st.annex_b_hoisted_names = names;
             }
         }
         if has_param_inits
             && !lazy.is_arrow
-            && let Some(param_args_reg) = compiler.cur()?.arguments_reg
+            && let Some(param_args_reg) = self.cur()?.arguments_reg
             && stmts_have_hoisted_var_name(body_stmts, "arguments")
         {
-            let body_args_reg = compiler.declare_local("arguments", false)?;
-            compiler.cur_mut()?.emit(OpCode::Move {
+            let body_args_reg = self.declare_local("arguments", false)?;
+            self.emit_load_local(param_args_reg)?;
+            self.cur_mut()?.emit(OpCode::Move {
                 dst: body_args_reg,
                 src: param_args_reg,
             });
+            self.emit_sync_local(body_args_reg)?;
         }
-        compiler.predeclare_hoisted_vars(body_stmts)?;
-        compiler.predeclare_bindings(body_stmts)?;
-        if !lazy.is_strict && !compiler.is_module {
-            let annex_b_names = compiler
+        self.predeclare_hoisted_vars(body_stmts)?;
+        self.predeclare_bindings(body_stmts)?;
+        if !lazy.is_strict && !self.is_module {
+            let annex_b_names = self
                 .funcs
                 .last()
                 .map(|s| s.annex_b_hoisted_names.clone())
                 .unwrap_or_default();
             for name in annex_b_names {
-                if compiler.lookup_local_in_scope(&name).is_none() {
-                    let reg = compiler.declare_local(&name, false)?;
-                    compiler.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                if self.lookup_local_in_scope(&name).is_none() {
+                    let reg = self.declare_local(&name, false)?;
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
             }
         }
         for stmt in body_stmts {
             if let Stmt::Function(f) = stmt {
-                compiler.compile_func_stmt(f)?;
+                self.compile_func_stmt(f)?;
             }
         }
         for stmt in body_stmts {
             if !matches!(stmt, Stmt::Function(_)) {
-                compiler.compile_stmt(stmt)?;
+                self.compile_stmt(stmt)?;
             }
         }
 
-        let ret_reg = compiler.alloc_temp()?;
-        compiler.cur_mut()?.emit(OpCode::LoadUndef { dst: ret_reg });
-        compiler.cur_mut()?.emit(OpCode::Return { src: ret_reg });
+        let ret_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadUndef { dst: ret_reg });
+        self.cur_mut()?.emit(OpCode::Return { src: ret_reg });
 
-        let compiled_state = compiler
-            .funcs
-            .pop()
-            .ok_or_else(|| EcmaError::SyntaxError("Missing lazy compiler frame".into()))?;
-        Ok((compiled_state.finish(), compiler.finished))
+        Ok(())
     }
 
     fn compile_class_stmt(&mut self, class: &ClassDecl) -> EcmaResult<()> {
@@ -2705,6 +2765,7 @@ impl Compiler {
                 None => self.declare_local(&name, false)?,
             };
             self.compile_class_value_with_binding(class, reg, None, None)?;
+            self.emit_sync_local(reg)?;
             self.set_local_tdz(reg, false);
             if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
                 self.sync_module_export_if_needed(&name, reg)?;
@@ -2779,6 +2840,7 @@ impl Compiler {
                     pushed_super_scope = true;
                     let sreg = self.declare_local(&super_name, true)?;
                     self.compile_expr(super_expr, sreg)?;
+                    self.emit_sync_local(sreg)?;
                     Some((super_name, Some(sreg)))
                 }
             } else {
@@ -2944,6 +3006,7 @@ impl Compiler {
                             obj: dummy,
                             key: kreg,
                         });
+                        c.emit_sync_local(kreg)?;
                         Ok(())
                     })?;
                 }
@@ -2964,6 +3027,7 @@ impl Compiler {
                 let bname = format!("\0cb_{class_id}");
                 let breg = self.declare_local(&bname, true)?;
                 self.cur_mut()?.emit(OpCode::NewObject { dst: breg });
+                self.emit_sync_local(breg)?;
                 Some(bname)
             } else {
                 None
@@ -3052,6 +3116,7 @@ impl Compiler {
                 }
                 let pm_reg = self.declare_local(&pm_name, true)?;
                 self.compile_func_value_with_super(&pm.func, pm_reg, inst_super_ctx.clone())?;
+                self.emit_sync_local(pm_reg)?;
             }
             let mut stub = pm.clone();
             stub.func.body = vec![Stmt::Expr(Expr::Ident(pm_name))];
@@ -3112,6 +3177,7 @@ impl Compiler {
                         dst: *hreg,
                         src: proto_reg,
                     });
+                    c.emit_sync_local(*hreg)?;
                 } else {
                     let g_idx = c.cur_mut()?.add_string_const(home_name)?;
                     c.cur_mut()?.emit(OpCode::SetGlobal {
@@ -3128,6 +3194,7 @@ impl Compiler {
                     dst: *hreg,
                     src: dst,
                 });
+                self.emit_sync_local(*hreg)?;
             } else {
                 let g_idx = self.cur_mut()?.add_string_const(home_name)?;
                 self.cur_mut()?.emit(OpCode::SetGlobal {
@@ -3265,6 +3332,7 @@ impl Compiler {
                 dst: inner_reg,
                 src: dst,
             });
+            self.emit_sync_local(inner_reg)?;
             self.set_local_tdz(inner_reg, false);
         }
 
@@ -3422,21 +3490,10 @@ impl Compiler {
             cond: cond_reg,
             target: 0,
         });
-        let has_cl = stmt_has_closure(body);
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.next_reg = state.max_reg;
-            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
-            state.closure_loop_depth += 1;
-        }
         let body_res = match result_reg {
             Some(r) => self.compile_script_stmt(body, r),
             None => self.compile_stmt(body),
         };
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
-        }
         body_res?;
         self.cur_mut()?
             .emit(OpCode::LoopBack { target: loop_start });
@@ -3478,21 +3535,10 @@ impl Compiler {
             scope_depth,
         });
 
-        let has_cl = stmt_has_closure(body);
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.next_reg = state.max_reg;
-            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
-            state.closure_loop_depth += 1;
-        }
         let body_res = match result_reg {
             Some(r) => self.compile_script_stmt(body, r),
             None => self.compile_stmt(body),
         };
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
-        }
         body_res?;
         let cond_start = self.cur()?.code.len() as u32;
         let cond_reg = self.alloc_temp()?;
@@ -3572,23 +3618,13 @@ impl Compiler {
             None => {}
         }
 
-        let loop_let_regs: Vec<u16> = if matches!(
-            init,
-            Some(ForInit::Vars(
-                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
-                _
-            ))
-        ) {
-            let depth = self.cur()?.scope_depth;
-            self.cur()?
-                .locals
-                .iter()
-                .filter(|l| l.depth == depth)
-                .map(|l| l.reg)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Per-iteration `let` bindings (CreatePerIterationEnvironment): when closures capture
+        // them, the head scope owns a context that each iteration copies.
+        let copy_per_iteration = matches!(init, Some(ForInit::Vars(VarKind::Let, _)))
+            && self.cur()?.current_scope_has_context();
+        if copy_per_iteration {
+            self.cur_mut()?.emit(OpCode::CopyContext);
+        }
 
         if let Some(r) = result_reg {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
@@ -3614,34 +3650,14 @@ impl Compiler {
             None
         };
 
-        let has_cl = stmt_has_closure(body);
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.next_reg = state.max_reg;
-            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
-            state.closure_loop_depth += 1;
-        }
         let body_res = match result_reg {
             Some(r) => self.compile_script_stmt(body, r),
             None => self.compile_stmt(body),
         };
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
-        }
         body_res?;
         let update_start = self.cur()?.code.len() as u32;
-        if !loop_let_regs.is_empty() {
-            let captured: Vec<u16> = self
-                .cur()?
-                .locals
-                .iter()
-                .filter(|l| l.is_captured && loop_let_regs.contains(&l.reg))
-                .map(|l| l.reg)
-                .collect();
-            for reg in captured {
-                self.emit_box_local(reg)?;
-            }
+        if copy_per_iteration {
+            self.cur_mut()?.emit(OpCode::CopyContext);
         }
         if let Some(u) = update {
             self.with_saved_regs(|c| {
@@ -3864,16 +3880,12 @@ impl Compiler {
             target: 0,
         });
 
+        // Fresh bindings per iteration: copy the head context when closures capture them.
+        if is_lexical && self.cur()?.current_scope_has_context() {
+            self.cur_mut()?.emit(OpCode::CopyContext);
+        }
         let val_reg = match item_reg {
-            Some(r) => {
-                if matches!(
-                    kind,
-                    Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
-                ) {
-                    self.emit_box_local(r)?;
-                }
-                r
-            }
+            Some(r) => r,
             None => self.alloc_temp()?,
         };
         self.cur_mut()?.emit(OpCode::GetPropIc {
@@ -3882,6 +3894,9 @@ impl Compiler {
             name_idx: val_name,
             ic_idx: val_ic,
         });
+        if item_reg.is_some() {
+            self.emit_sync_local(val_reg)?;
+        }
         self.cur_mut()?.emit(OpCode::LoadBool {
             dst: iter_in_body_reg,
             val: true,
@@ -3894,11 +3909,6 @@ impl Compiler {
             is_with: false,
         });
         if item_reg.is_none() {
-            if is_lexical {
-                for &r in &tdz_regs {
-                    self.emit_box_local(r)?;
-                }
-            }
             let flip_script = is_lexical && self.cur()?.is_script && self.cur()?.scope_depth > 0;
             if flip_script {
                 self.cur_mut()?.is_script = false;
@@ -3910,21 +3920,10 @@ impl Compiler {
             bind_res?;
         }
 
-        let has_cl = stmt_has_closure(body);
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.next_reg = state.max_reg;
-            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
-            state.closure_loop_depth += 1;
-        }
         let body_res = match result_reg {
             Some(r) => self.compile_script_stmt(body, r),
             None => self.compile_stmt(body),
         };
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
-        }
         self.cur_mut()?.try_stack.pop();
         body_res?;
 
@@ -4175,16 +4174,16 @@ impl Compiler {
             target: 0,
         });
 
+        let is_lexical = matches!(
+            kind,
+            Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+        );
+        // Fresh bindings per iteration: copy the head context when closures capture them.
+        if is_lexical && self.cur()?.current_scope_has_context() {
+            self.cur_mut()?.emit(OpCode::CopyContext);
+        }
         let val_reg = match item_reg {
-            Some(r) => {
-                if matches!(
-                    kind,
-                    Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
-                ) {
-                    self.emit_box_local(r)?;
-                }
-                r
-            }
+            Some(r) => r,
             None => self.alloc_temp()?,
         };
         self.cur_mut()?.emit(OpCode::GetIndex {
@@ -4192,25 +4191,17 @@ impl Compiler {
             obj: arr_reg,
             key: idx_reg,
         });
+        if item_reg.is_some() {
+            self.emit_sync_local(val_reg)?;
+        }
         if item_reg.is_none() {
             self.emit_bind_pattern(pattern, val_reg, kind)?;
         }
 
-        let has_cl = stmt_has_closure(body);
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.next_reg = state.max_reg;
-            state.boxed_reg_watermark = state.boxed_reg_watermark.max(state.max_reg);
-            state.closure_loop_depth += 1;
-        }
         let body_res = match result_reg {
             Some(r) => self.compile_script_stmt(body, r),
             None => self.compile_stmt(body),
         };
-        if has_cl {
-            let state = self.cur_mut()?;
-            state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
-        }
         body_res?;
         let update_start = self.cur()?.code.len() as u32;
         let one = self.alloc_temp()?;
@@ -4355,6 +4346,7 @@ impl Compiler {
                     dst: local_reg,
                     src: catch_reg,
                 });
+                self.emit_sync_local(local_reg)?;
             }
             for s in catch_body {
                 if let Some(r) = result_reg {

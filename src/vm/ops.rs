@@ -568,7 +568,8 @@ impl Vm {
                 | HeapKind::WeakSet
                 | HeapKind::WeakRef
                 | HeapKind::FinalizationRegistry
-                | HeapKind::Iterator => (7, "object"),
+                | HeapKind::Iterator
+                | HeapKind::Context => (7, "object"),
             }
         } else {
             (0, "undefined")
@@ -768,7 +769,7 @@ impl Vm {
             .and_then(|h| self.heap.get(h))
         {
             Some(HeapObject::Function(f))
-                if f.upvalues.is_none()
+                if f.context.is_none()
                     && f.bound_this.is_none()
                     && f.bound_new_target.is_none() =>
             {
@@ -1411,6 +1412,7 @@ impl Vm {
                 let proto = crate::builtins::iterator_instance_proto(self, handle);
                 self.get_proto_property(proto, obj, name)
             }
+            HeapKind::Context => Ok(JsValue::undefined()),
             HeapKind::RegExp => {
                 let own_bag = (self.array_props_len > 0)
                     .then(|| self.array_props.get(&handle).copied())

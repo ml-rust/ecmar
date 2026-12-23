@@ -406,7 +406,8 @@ pub(crate) fn obj_proto_to_string(
             | HeapKind::FinalizationRegistry
             | HeapKind::Generator
             | HeapKind::Proxy
-            | HeapKind::Iterator => "Object",
+            | HeapKind::Iterator
+            | HeapKind::Context => "Object",
         }
     };
     if h.kind() == HeapKind::Iterator
@@ -1059,6 +1060,7 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::FinalizationRegistry => vm.finalization_registry_proto,
         HeapKind::BigInt => vm.bigint_proto,
         HeapKind::Iterator => crate::builtins::iterator::iterator_instance_proto(vm, h),
+        HeapKind::Context => None,
         HeapKind::Function => match vm.heap.get(h) {
             Some(HeapObject::Function(f)) => f
                 .proto
@@ -4211,6 +4213,7 @@ pub(crate) fn is_extensible_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool>
             Ok(existing_prop_bag(vm, h).is_none_or(|bag| vm.heap.is_extensible(bag)))
         }
         HeapKind::Generator | HeapKind::Iterator => Ok(true),
+        HeapKind::Context => Ok(false),
     }
 }
 
@@ -5017,7 +5020,7 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                 false
             }
         }
-        HeapKind::BigInt | HeapKind::Iterator => false,
+        HeapKind::BigInt | HeapKind::Iterator | HeapKind::Context => false,
     };
     Ok(JsValue::from_bool(has))
 }
