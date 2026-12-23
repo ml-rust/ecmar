@@ -274,6 +274,18 @@ impl ObjViewMut<'_> {
         }
     }
 
+    /// Returns `true` if any slot carries a non-default descriptor.
+    #[inline]
+    pub fn has_descriptors(&self) -> bool {
+        self.o.descriptors.is_some()
+    }
+
+    /// Returns the private member table.
+    #[inline]
+    pub fn private_fields(&self) -> Option<&FxHashMap<String, PrivateEntry>> {
+        self.o.private_fields.as_deref()
+    }
+
     /// Returns the private member table for modification, creating it if absent.
     #[inline]
     pub fn private_fields_mut(&mut self) -> &mut FxHashMap<String, PrivateEntry> {
@@ -560,6 +572,30 @@ impl FnViewMut<'_> {
     #[inline]
     pub fn proto_id(&self) -> u32 {
         self.f.proto_id
+    }
+
+    /// Returns `true` for an `async` function.
+    #[inline]
+    pub fn is_async(&self) -> bool {
+        self.f.is_async
+    }
+
+    /// Returns `true` for a generator function.
+    #[inline]
+    pub fn is_generator(&self) -> bool {
+        self.f.is_generator
+    }
+
+    /// Returns the bound `this` of an arrow function.
+    #[inline]
+    pub fn bound_this(&self) -> Option<JsValue> {
+        self.f.bound_this
+    }
+
+    /// Returns the bound `new.target` of an arrow function.
+    #[inline]
+    pub fn bound_new_target(&self) -> Option<JsValue> {
+        self.f.bound_new_target
     }
 
     /// Returns `true` if `prototype` is created on first access.
