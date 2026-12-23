@@ -202,8 +202,8 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::NativeFn => {
-                let id = match self.heap.get(handle) {
-                    Some(HeapObject::NativeFn(id)) => id.0 as usize,
+                let id = match self.heap.native_fn(handle) {
+                    Some(id) => id.0 as usize,
                     _ => return Err(EcmaError::TypeError("Invalid native function".into())),
                 };
                 if id >= self.natives.len() {
@@ -374,11 +374,9 @@ impl Vm {
                                     | HeapKind::Promise
                             )
                         {
-                            let is_pending = matches!(
-                                self.heap.get(p),
-                                Some(HeapObject::Promise(pr))
-                                    if matches!(pr.state, crate::heap::PromiseState::Pending)
-                            );
+                            let is_pending = self.heap.promise(p).is_some_and(|pr| {
+                                matches!(pr.state, crate::heap::PromiseState::Pending)
+                            });
                             if is_pending {
                                 let root_mark = self.save_roots();
                                 self.push_root(JsValue::from_handle(p));
@@ -440,10 +438,9 @@ impl Vm {
                         let should_fulfill = if !already {
                             let val = args.first().copied().unwrap_or_else(JsValue::undefined);
                             let mut wrote = false;
-                            if let Some(HeapObject::Array(elems)) = self.heap.get_mut(res_h)
-                                && let Some(slot) = elems.get_mut(idx)
+                            if let Some(mut elems) = self.heap.array_mut(res_h)
+                                && elems.set(idx, val)
                             {
-                                *slot = val;
                                 wrote = true;
                             }
                             if wrote && val.as_handle().is_some() {
@@ -565,18 +562,17 @@ impl Vm {
             bound_new_target,
             is_derived_ctor,
             captured_with_stack,
-        ) = match self.heap.get(handle) {
-            Some(HeapObject::Function(f)) => (
-                f.proto_id,
-                f.upvalues.clone(),
-                f.is_async,
-                f.is_generator,
-                f.bound_this,
-                f.bound_new_target,
-                f.super_ctor.is_some(),
-                f.captured_with_stack
-                    .as_deref()
-                    .cloned()
+        ) = match self.heap.func(handle) {
+            Some(f) => (
+                f.proto_id(),
+                f.upvalues().cloned(),
+                f.is_async(),
+                f.is_generator(),
+                f.bound_this(),
+                f.bound_new_target(),
+                f.super_ctor().is_some(),
+                f.captured_with_stack()
+                    .map(<[JsValue]>::to_vec)
                     .unwrap_or_default(),
             ),
             _ => return Err(EcmaError::TypeError("Invalid function".into())),
@@ -676,7 +672,7 @@ impl Vm {
                 && let Ok(iter_sym) = self.get_property(sym_ctor, "iterator")
                 && iter_sym
                     .as_handle()
-                    .is_some_and(|sh| matches!(self.heap.get(sh), Some(HeapObject::Symbol(_))))
+                    .is_some_and(|sh| self.heap.symbol(sh).is_some())
             {
                 let iter_key = self.to_property_key(iter_sym).into_owned();
                 if let Ok(arr_iter) = self.get_property(JsValue::from_handle(arr_proto), &iter_key)
@@ -1001,8 +997,8 @@ impl Vm {
         let bit = if let Some(oh) = obj.as_handle() {
             match oh.kind() {
                 HeapKind::Array => crate::bytecode::IDX_FB_ARRAY,
-                HeapKind::TypedArray => match self.heap.get(oh) {
-                    Some(HeapObject::TypedArray(ta)) => match ta.kind {
+                HeapKind::TypedArray => match self.heap.typed_array(oh) {
+                    Some(ta) => match ta.kind {
                         crate::heap::TypedArrayKind::Float32 => crate::bytecode::IDX_FB_TA_F32,
                         crate::heap::TypedArrayKind::Int32 => crate::bytecode::IDX_FB_TA_I32,
                         crate::heap::TypedArrayKind::Float64 => crate::bytecode::IDX_FB_TA_F64,
@@ -1503,7 +1499,7 @@ impl Vm {
                         && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
                         && let Some(idx_i32) = k.as_int()
                         && idx_i32 >= 0
-                        && let Some(HeapObject::Array(a)) = self.heap.get(oh)
+                        && let Some(a) = self.heap.array(oh)
                         && let Some(slot) = a.get(idx_i32 as usize)
                         && !slot.is_empty()
                     {
@@ -1564,7 +1560,7 @@ impl Vm {
                         && self.effective_builtin_proto(oh, self.array_proto) == self.array_proto
                         && let Some(idx_i32) = k.as_int()
                         && idx_i32 >= 0
-                        && let Some(HeapObject::Array(a)) = self.heap.get_mut(oh)
+                        && let Some(mut a) = self.heap.array_mut(oh)
                         && let Some(slot) = a.get_mut(idx_i32 as usize)
                         && !slot.is_empty()
                     {
@@ -2203,8 +2199,8 @@ impl Vm {
         self.push_root(JsValue::from_handle(gen_h));
         self.push_root(return_val);
         let body_res = (|| -> EcmaResult<JsValue> {
-            let snapshot = match self.heap.get_mut(gen_h) {
-                Some(HeapObject::Generator(g)) => match g.state {
+            let snapshot = match self.heap.generator_mut(gen_h) {
+                Some(g) => match g.state {
                     GeneratorState::Executing => {
                         return Err(EcmaError::TypeError("Generator is already running".into()));
                     }
@@ -2278,7 +2274,7 @@ impl Vm {
             if !handled {
                 let val = self.pending_exception.take().unwrap_or(return_val);
                 self.pop_frame();
-                if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                if let Some(g) = self.heap.generator_mut(gen_h) {
                     g.state = GeneratorState::Completed;
                     g.regs.clear();
                     g.boxed.clear();
@@ -2304,7 +2300,7 @@ impl Vm {
             match res {
                 Ok(FrameExit::SuspendedYield { value, dst }) => {
                     if let Some(f) = saved
-                        && let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h)
+                        && let Some(g) = self.heap.generator_mut(gen_h)
                     {
                         g.ip = f.ip;
                         g.regs = saved_regs;
@@ -2328,7 +2324,7 @@ impl Vm {
                     }
                 }
                 Ok(FrameExit::Return(val)) => {
-                    if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                    if let Some(g) = self.heap.generator_mut(gen_h) {
                         g.state = GeneratorState::Completed;
                         g.regs.clear();
                         g.boxed.clear();
@@ -2345,13 +2341,13 @@ impl Vm {
                     }
                 }
                 Ok(FrameExit::SuspendedAsync(p)) => {
-                    if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                    if let Some(g) = self.heap.generator_mut(gen_h) {
                         g.state = GeneratorState::SuspendedYield;
                     }
                     Ok(JsValue::from_handle(p))
                 }
                 Err(err) => {
-                    if let Some(HeapObject::Generator(g)) = self.heap.get_mut(gen_h) {
+                    if let Some(g) = self.heap.generator_mut(gen_h) {
                         g.state = GeneratorState::Completed;
                         g.regs.clear();
                         g.boxed.clear();
@@ -2576,15 +2572,15 @@ impl Vm {
                                 break;
                             }
                             guard += 1;
-                            if let Some(HeapObject::Function(func)) = self.heap.get(h) {
-                                if func.proto_id == self.frames[frame_idx].proto_id {
+                            if let Some(func) = self.heap.func(h) {
+                                if func.proto_id() == self.frames[frame_idx].proto_id {
                                     return Some(
-                                        func.proto
+                                        func.proto()
                                             .map(JsValue::from_handle)
                                             .unwrap_or_else(JsValue::null),
                                     );
                                 }
-                                cur = func.proto;
+                                cur = func.proto();
                             } else {
                                 break;
                             }
@@ -2594,8 +2590,8 @@ impl Vm {
                     .unwrap_or_else(|| self.read_reg(frame_idx, callee));
                 let is_native_builtin = f
                     .as_handle()
-                    .and_then(|h| match self.heap.get(h) {
-                        Some(HeapObject::NativeFn(id)) => Some(matches!(
+                    .and_then(|h| match self.heap.native_fn(h) {
+                        Some(id) => Some(matches!(
                             self.natives.get(id.0 as usize),
                             Some(NativeCallable::Builtin(..))
                         )),
@@ -2625,10 +2621,10 @@ impl Vm {
                         .ok()
                         .and_then(|v| v.as_handle())
                         .filter(|h| h.kind() == HeapKind::Object)
-                    && let Some(HeapObject::Object(no)) = self.heap.get_mut(new_h)
-                    && no.proto != Some(op)
+                    && let Some(mut no) = self.heap.obj_mut(new_h)
+                    && no.proto() != Some(op)
                 {
-                    no.proto = Some(op);
+                    no.set_proto(Some(op));
                     self.heap.mark_as_prototype(op);
                 }
                 self.write_reg(frame_idx, dst, out);
@@ -2664,14 +2660,14 @@ impl Vm {
                 let f = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
                 let mut buf = [JsValue::undefined(); 8];
-                let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                let out = match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
+                    Some(vec) if vec.len() <= 8 => {
                         let len = vec.len();
-                        buf[..len].copy_from_slice(vec);
+                        buf[..len].copy_from_slice(vec.as_slice());
                         self.call_value(f, JsValue::undefined(), &buf[..len])?
                     }
-                    Some(HeapObject::Array(vec)) => {
-                        let args = vec.clone();
+                    Some(vec) => {
+                        let args = vec.to_vec();
                         self.call_value(f, JsValue::undefined(), &args)?
                     }
                     _ => self.call_value(f, JsValue::undefined(), &[])?,
@@ -2687,14 +2683,14 @@ impl Vm {
                 let arr_v = self.read_reg(frame_idx, args_arr);
                 let mut buf = [JsValue::undefined(); 8];
                 self.direct_eval_call = true;
-                let res = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                let res = match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
+                    Some(vec) if vec.len() <= 8 => {
                         let len = vec.len();
-                        buf[..len].copy_from_slice(vec);
+                        buf[..len].copy_from_slice(vec.as_slice());
                         self.call_value(f, JsValue::undefined(), &buf[..len])
                     }
-                    Some(HeapObject::Array(vec)) => {
-                        let args = vec.clone();
+                    Some(vec) => {
+                        let args = vec.to_vec();
                         self.call_value(f, JsValue::undefined(), &args)
                     }
                     _ => self.call_value(f, JsValue::undefined(), &[]),
@@ -2712,14 +2708,14 @@ impl Vm {
                 let f = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
                 let mut buf = [JsValue::undefined(); 8];
-                let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                let out = match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
+                    Some(vec) if vec.len() <= 8 => {
                         let len = vec.len();
-                        buf[..len].copy_from_slice(vec);
+                        buf[..len].copy_from_slice(vec.as_slice());
                         self.call_value(f, this_val, &buf[..len])?
                     }
-                    Some(HeapObject::Array(vec)) => {
-                        let args = vec.clone();
+                    Some(vec) => {
+                        let args = vec.to_vec();
                         self.call_value(f, this_val, &args)?
                     }
                     _ => self.call_value(f, this_val, &[])?,
@@ -2757,15 +2753,15 @@ impl Vm {
                                 break;
                             }
                             guard += 1;
-                            if let Some(HeapObject::Function(func)) = self.heap.get(h) {
-                                if func.proto_id == self.frames[frame_idx].proto_id {
+                            if let Some(func) = self.heap.func(h) {
+                                if func.proto_id() == self.frames[frame_idx].proto_id {
                                     return Some(
-                                        func.proto
+                                        func.proto()
                                             .map(JsValue::from_handle)
                                             .unwrap_or_else(JsValue::null),
                                     );
                                 }
-                                cur = func.proto;
+                                cur = func.proto();
                             } else {
                                 break;
                             }
@@ -2775,8 +2771,8 @@ impl Vm {
                     .unwrap_or_else(|| self.read_reg(frame_idx, callee));
                 let is_native_builtin = f
                     .as_handle()
-                    .and_then(|h| match self.heap.get(h) {
-                        Some(HeapObject::NativeFn(id)) => Some(matches!(
+                    .and_then(|h| match self.heap.native_fn(h) {
+                        Some(id) => Some(matches!(
                             self.natives.get(id.0 as usize),
                             Some(NativeCallable::Builtin(..))
                         )),
@@ -2785,14 +2781,14 @@ impl Vm {
                     .unwrap_or(false);
                 let arr_v = self.read_reg(frame_idx, args_arr);
                 let mut buf = [JsValue::undefined(); 8];
-                let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                let out = match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
+                    Some(vec) if vec.len() <= 8 => {
                         let len = vec.len();
-                        buf[..len].copy_from_slice(vec);
+                        buf[..len].copy_from_slice(vec.as_slice());
                         self.exec_new_with_target(f, &buf[..len], Some(nt))?
                     }
-                    Some(HeapObject::Array(vec)) => {
-                        let args = vec.clone();
+                    Some(vec) => {
+                        let args = vec.to_vec();
                         self.exec_new_with_target(f, &args, Some(nt))?
                     }
                     _ => self.exec_new_with_target(f, &[], Some(nt))?,
@@ -2806,10 +2802,10 @@ impl Vm {
                         .ok()
                         .and_then(|v| v.as_handle())
                         .filter(|h| h.kind() == HeapKind::Object)
-                    && let Some(HeapObject::Object(no)) = self.heap.get_mut(new_h)
-                    && no.proto != Some(op)
+                    && let Some(mut no) = self.heap.obj_mut(new_h)
+                    && no.proto() != Some(op)
                 {
-                    no.proto = Some(op);
+                    no.set_proto(Some(op));
                     self.heap.mark_as_prototype(op);
                 }
                 self.write_reg(frame_idx, dst, out);
@@ -2822,14 +2818,14 @@ impl Vm {
                 let ctor = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
                 let mut buf = [JsValue::undefined(); 8];
-                let out = match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) if vec.len() <= 8 => {
+                let out = match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
+                    Some(vec) if vec.len() <= 8 => {
                         let len = vec.len();
-                        buf[..len].copy_from_slice(vec);
+                        buf[..len].copy_from_slice(vec.as_slice());
                         self.exec_new(ctor, &buf[..len])?
                     }
-                    Some(HeapObject::Array(vec)) => {
-                        let args = vec.clone();
+                    Some(vec) => {
+                        let args = vec.to_vec();
                         self.exec_new(ctor, &args)?
                     }
                     _ => self.exec_new(ctor, &[])?,
@@ -3117,11 +3113,9 @@ impl Vm {
                     .get(proto_id as usize)
                     .is_some_and(|p| p.is_strict)
                     && receiver.as_handle().is_some_and(|h| {
-                        matches!(
-                            self.heap.get(h),
-                            Some(HeapObject::Object(o))
-                                if o.descriptors.is_some() || o.frozen || !o.extensible
-                        )
+                        self.heap.obj(h).is_some_and(|o| {
+                            o.has_descriptors() || o.frozen() || !o.extensible()
+                        })
                     })
                 {
                     let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
@@ -3185,7 +3179,7 @@ impl Vm {
                 let v = self.read_reg(frame_idx, val);
                 if let Some(h) = a.as_handle() {
                     self.heap.grow_accounting(8)?;
-                    if let Some(HeapObject::Array(vec)) = self.heap.get_mut(h) {
+                    if let Some(mut vec) = self.heap.array_mut(h) {
                         vec.push(v);
                     }
                 }
@@ -3200,13 +3194,13 @@ impl Vm {
                 {
                     const STACK_SPREAD_CAP: usize = 16;
                     let mut stack_buf = [JsValue::undefined(); STACK_SPREAD_CAP];
-                    let inline_len = match self.heap.get(sh) {
-                        Some(HeapObject::Array(vec))
+                    let inline_len = match self.heap.array(sh) {
+                        Some(vec)
                             if vec.len() <= STACK_SPREAD_CAP
                                 && !vec.iter().any(|v| v.is_empty()) =>
                         {
                             let len = vec.len();
-                            stack_buf[..len].copy_from_slice(vec);
+                            stack_buf[..len].copy_from_slice(vec.as_slice());
                             Some(len)
                         }
                         _ => None,
@@ -3214,7 +3208,7 @@ impl Vm {
                     if let Some(len) = inline_len {
                         if len > 0 {
                             self.heap.grow_accounting(len.saturating_mul(8))?;
-                            if let Some(HeapObject::Array(vec)) = self.heap.get_mut(h) {
+                            if let Some(mut vec) = self.heap.array_mut(h) {
                                 vec.extend_from_slice(&stack_buf[..len]);
                             }
                         }
@@ -3228,21 +3222,21 @@ impl Vm {
                                 if (self.array_props_len == 0
                                     || !self.array_props.contains_key(&sh)) =>
                             {
-                                match self.heap.get(sh) {
-                                    Some(HeapObject::Array(vec))
+                                match self.heap.array(sh) {
+                                    Some(vec)
                                         if !vec.iter().any(|v| v.is_empty()) =>
                                     {
-                                        vec.clone()
+                                        vec.to_vec()
                                     }
-                                    Some(HeapObject::Array(_)) => {
+                                    Some(_) => {
                                         crate::builtins::collect_iterable(self, s)?
                                     }
                                     _ => Vec::new(),
                                 }
                             }
                             HeapKind::TypedArray => {
-                                let len = match self.heap.get(sh) {
-                                    Some(HeapObject::TypedArray(ta)) => ta.length,
+                                let len = match self.heap.typed_array(sh) {
+                                    Some(ta) => ta.length,
                                     _ => 0,
                                 };
                                 let mut out = Vec::with_capacity(len);
@@ -3263,7 +3257,7 @@ impl Vm {
                         && !items.is_empty()
                     {
                         self.heap.grow_accounting(items.len().saturating_mul(8))?;
-                        if let Some(HeapObject::Array(vec)) = self.heap.get_mut(h) {
+                        if let Some(mut vec) = self.heap.array_mut(h) {
                             vec.extend(items);
                         }
                     }
@@ -3274,16 +3268,16 @@ impl Vm {
                 let s = self.read_reg(frame_idx, src);
                 if let (Some(dh), Some(sh)) = (d.as_handle(), s.as_handle()) {
                     let plain_pair = if dh != sh {
-                        match (self.heap.get(sh), self.heap.get(dh)) {
-                            (Some(HeapObject::Object(src_o)), Some(HeapObject::Object(dst_o)))
-                                if src_o.dict.is_none()
-                                    && src_o.descriptors.is_none()
-                                    && !dst_o.frozen
-                                    && dst_o.extensible
-                                    && dst_o.dict.is_none()
-                                    && dst_o.descriptors.is_none() =>
+                        match (self.heap.obj(sh), self.heap.obj(dh)) {
+                            (Some(src_o), Some(dst_o))
+                                if !src_o.is_dict()
+                                    && !src_o.has_descriptors()
+                                    && !dst_o.frozen()
+                                    && dst_o.extensible()
+                                    && !dst_o.is_dict()
+                                    && !dst_o.has_descriptors() =>
                             {
-                                Some((src_o.shape, src_o.slot_len))
+                                Some((src_o.shape(), src_o.slot_len()))
                             }
                             _ => None,
                         }
@@ -3330,8 +3324,8 @@ impl Vm {
             }
             OpCode::ArraySlice { dst, arr, start } => {
                 let a = self.read_reg(frame_idx, arr);
-                let slice = match a.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) => {
+                let slice = match a.as_handle().and_then(|h| self.heap.array(h)) {
+                    Some(vec) => {
                         let s = (start as usize).min(vec.len());
                         vec[s..].to_vec()
                     }
@@ -3348,8 +3342,8 @@ impl Vm {
                 let s = self.read_reg(frame_idx, src);
                 let excl_val = self.read_reg(frame_idx, exclude_arr);
                 let excluded: Vec<String> =
-                    match excl_val.as_handle().and_then(|h| self.heap.get(h)) {
-                        Some(HeapObject::Array(vec)) => {
+                    match excl_val.as_handle().and_then(|h| self.heap.array(h)) {
+                        Some(vec) => {
                             vec.iter().map(|v| self.format_value(*v)).collect()
                         }
                         _ => Vec::new(),
@@ -4204,13 +4198,13 @@ impl Vm {
         let Some(op) = self.object_proto else {
             return false;
         };
-        let Some(HeapObject::Object(o)) = self.heap.get(op) else {
+        let Some(o) = self.heap.obj(op) else {
             return false;
         };
-        let Some(slot) = self.shapes.lookup(o.shape, "toString") else {
+        let Some(slot) = self.shapes.lookup(o.shape(), "toString") else {
             return false;
         };
-        if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+        if let Some(desc) = o.descriptor(slot)
             && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
         {
             return false;
