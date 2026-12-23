@@ -2770,47 +2770,17 @@ impl Compiler {
                     name_idx,
                     ic_idx,
                 });
-                let j_hit_null = if optional {
-                    Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                        val: fn_reg,
-                        target: 0,
-                    }))
-                } else {
-                    None
-                };
-                if has_spread {
-                    let args_arr = self.alloc_temp()?;
-                    self.compile_call_args_array(args, args_arr)?;
-                    self.cur_mut()?.emit(OpCode::CallMethodSpread {
-                        dst,
-                        this_reg,
-                        callee: fn_reg,
-                        args_arr,
-                    });
-                } else {
-                    let base = self.cur()?.next_reg;
-                    for arg in args {
-                        let r = self.alloc_temp()?;
-                        if let CallArg::Value(expr) = arg {
-                            self.compile_expr(expr, r)?;
-                        }
-                    }
-                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-                    self.cur_mut()?.emit(OpCode::CallMethod {
-                        dst,
-                        this_reg,
-                        callee: fn_reg,
-                        base,
-                        argc: args.len() as u16,
-                        call_ic_idx,
-                    });
-                    self.cur_mut()?.restore_regs(base);
-                }
-                let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                let j_resolved = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let miss_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_miss, miss_pc);
                 self.emit_read_ident_lexical(name, fn_reg)?;
-                let j_miss_null = if optional {
+                self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
+                let resolved_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_resolved, resolved_pc);
+
+                // Both lookups share one copy of the arguments. Compiling them once per
+                // lookup would double the bytecode for every level of nested calls.
+                let j_null = if optional {
                     Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
                         val: fn_reg,
                         target: 0,
@@ -2822,66 +2792,71 @@ impl Compiler {
                 if is_direct_eval {
                     self.record_eval_class_env()?;
                 }
-                if has_spread {
+                let base = self.cur()?.next_reg;
+                let (call, eval_call) = if has_spread {
                     let args_arr = self.alloc_temp()?;
                     self.compile_call_args_array(args, args_arr)?;
-                    let op = if is_direct_eval {
+                    (
+                        OpCode::CallMethodSpread {
+                            dst,
+                            this_reg,
+                            callee: fn_reg,
+                            args_arr,
+                        },
                         OpCode::DirectCallSpread {
                             dst,
                             callee: fn_reg,
                             args_arr,
-                        }
-                    } else {
-                        OpCode::CallSpread {
-                            dst,
-                            callee: fn_reg,
-                            args_arr,
-                        }
-                    };
-                    self.cur_mut()?.emit(op);
+                        },
+                    )
                 } else {
-                    let base = self.cur()?.next_reg;
                     for arg in args {
                         let r = self.alloc_temp()?;
                         if let CallArg::Value(expr) = arg {
                             self.compile_expr(expr, r)?;
                         }
                     }
+                    let argc = args.len() as u16;
                     let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-                    let op = if is_direct_eval {
+                    (
+                        OpCode::CallMethod {
+                            dst,
+                            this_reg,
+                            callee: fn_reg,
+                            base,
+                            argc,
+                            call_ic_idx,
+                        },
                         OpCode::DirectCall {
                             dst,
                             callee: fn_reg,
                             base,
-                            argc: args.len() as u16,
+                            argc,
                             call_ic_idx,
-                        }
-                    } else {
-                        OpCode::Call {
-                            dst,
-                            callee: fn_reg,
-                            base,
-                            argc: args.len() as u16,
-                            call_ic_idx,
-                        }
-                    };
-                    self.cur_mut()?.emit(op);
-                    self.cur_mut()?.restore_regs(base);
-                }
-                if j_hit_null.is_some() || j_miss_null.is_some() {
-                    let j_done = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
-                    let null_pc = self.cur()?.code.len() as u32;
-                    if let Some(j) = j_hit_null {
-                        self.cur_mut()?.patch_jump(j, null_pc);
-                    }
-                    if let Some(j) = j_miss_null {
-                        self.cur_mut()?.patch_jump(j, null_pc);
-                    }
-                    self.cur_mut()?.emit(OpCode::LoadUndef { dst });
+                        },
+                    )
+                };
+                if is_direct_eval {
+                    let j_eval = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                        cond: hit_reg,
+                        target: 0,
+                    });
+                    self.cur_mut()?.emit(call);
+                    let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                    let eval_pc = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j_eval, eval_pc);
+                    self.cur_mut()?.emit(eval_call);
                     let end_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_end, end_pc);
-                    self.cur_mut()?.patch_jump(j_done, end_pc);
                 } else {
+                    self.cur_mut()?.emit(call);
+                }
+                self.cur_mut()?.restore_regs(base);
+                if let Some(j) = j_null {
+                    let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                    let null_pc = self.cur()?.code.len() as u32;
+                    self.cur_mut()?.patch_jump(j, null_pc);
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst });
                     let end_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_end, end_pc);
                 }

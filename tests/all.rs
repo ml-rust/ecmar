@@ -4679,6 +4679,54 @@ fn baseline_jit_fast_getter_new_obj_arr_typeof_and_str_eq() -> ecmar::EcmaResult
 }
 
 #[test]
+fn nested_calls_inside_with_compile_arguments_once() -> EcmaResult<()> {
+    // Vue 2 templates compile to deeply nested calls inside `with (this)`.
+    let nested = |callee: &str, arg: &str| {
+        format!(
+            "{}0{}",
+            format!("{callee}(").repeat(30),
+            format!("{arg})").repeat(30)
+        )
+    };
+    let hit = nested("f", "");
+    let miss = nested("g", "");
+    let spread = format!("{}0{}", "f(...[".repeat(30), "])".repeat(30));
+    let optional = format!("{}0{}", "f?.(".repeat(30), ")".repeat(30));
+    let src = format!(
+        r#"
+        var calls = 0, evaluated = 0;
+        function g(v) {{ calls++; return v + 1; }}
+        function sloppyThis() {{ return this === globalThis; }}
+        function strictThis() {{ "use strict"; return this === undefined; }}
+        function next() {{ return ++evaluated; }}
+        var obj = {{
+            tag: "obj",
+            none: null,
+            f: function (v) {{ calls++; return v + 1; }},
+            who: function () {{ return this.tag; }}
+        }};
+        var out = [];
+        with (obj) {{
+            out.push({hit}, {miss}, {spread}, {optional}, calls);
+            out.push(who(), sloppyThis(), strictThis());
+            out.push(f(next()), g(next()), f(...[next()]), g(...[next()]), evaluated);
+            out.push(none?.(next()), evaluated);
+        }}
+        with ({{ other: 5 }}) {{ out.push(eval("5 + 7")); }}
+        with ({{ eval: function (s) {{ return "own:" + s; }} }}) {{ out.push(eval("local")); }}
+        out.join()
+        "#
+    );
+    let mut realm = Realm::new()?;
+    let out = realm.eval(&src)?;
+    assert_eq!(
+        realm.format_value(out),
+        "30,30,30,30,120,obj,true,true,2,3,4,5,4,,4,12,own:local"
+    );
+    Ok(())
+}
+
+#[test]
 fn paren_assign_target_member_and_errors() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let out = realm.eval(
