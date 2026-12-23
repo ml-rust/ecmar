@@ -39,9 +39,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::atom::{AtomTable, PropertyKey};
 use crate::error::{EcmaError, EcmaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::atom::{AtomTable, PropertyKey};
 use crate::property::{
     AccessorPair, HostData, PropertyAttributes, PropertyDescriptor, PropertyKind,
 };
@@ -3817,7 +3817,12 @@ impl Heap {
         };
         let (is_dict, shape, slot_count, existing) = match self.get(handle) {
             Some(HeapObject::Object(o)) => match o.dict.as_ref() {
-                Some(dict) => (true, o.shape, dict.len(), dict.get_index(key).map(|i| i as u32)),
+                Some(dict) => (
+                    true,
+                    o.shape,
+                    dict.len(),
+                    dict.get_index(key).map(|i| i as u32),
+                ),
                 None => (
                     false,
                     o.shape,
@@ -4416,12 +4421,8 @@ impl Heap {
         self.young_bytes = 0;
         self.remembered_set.clear();
         self.live_bytes = before.saturating_sub(reclaimed);
-        self.next_full_trigger = Self::trigger_after_full_gc(
-            self.live_bytes,
-            reclaimed,
-            before,
-            self.max_heap_bytes,
-        );
+        self.next_full_trigger =
+            Self::trigger_after_full_gc(self.live_bytes, reclaimed, before, self.max_heap_bytes);
         self.gc_runs = self.gc_runs.saturating_add(1);
         (reclaimed, pending_finalizations)
     }
@@ -4783,11 +4784,8 @@ impl Heap {
                                         worklist.push(gen_h);
                                     }
                                     let extras = cont.frame.extras_or_default();
-                                    for v in cont
-                                        .regs
-                                        .iter()
-                                        .chain(extras.with_stack.iter())
-                                        .chain([
+                                    for v in
+                                        cont.regs.iter().chain(extras.with_stack.iter()).chain([
                                             &cont.frame.frame.this_val,
                                             &cont.frame.frame.callee,
                                             &extras.new_target,
@@ -5681,7 +5679,8 @@ mod tests {
         heap.set_property(a, "x", JsValue::from_int(9), &mut shapes)
             .expect("set x again");
         assert_eq!(
-            heap.get_own_property(a, "x", &shapes).and_then(|v| v.as_int()),
+            heap.get_own_property(a, "x", &shapes)
+                .and_then(|v| v.as_int()),
             Some(5)
         );
         // Same redefinition on `b` reaches the same shape.
@@ -5744,7 +5743,10 @@ mod tests {
         // Removing a property rebuilds slots and keeps remaining accessors.
         heap.define_property(obj, "g", JsValue::undefined(), desc, &mut shapes)
             .expect("define g");
-        assert!(heap.remove_property(obj, "acc", &mut shapes).expect("remove"));
+        assert!(
+            heap.remove_property(obj, "acc", &mut shapes)
+                .expect("remove")
+        );
         let g = shapes.atoms.key("g");
         assert_eq!(
             heap.accessor_pair(obj, g, &shapes).and_then(|p| p.getter),
@@ -5826,8 +5828,13 @@ mod tests {
         heap.init_private(obj, field, JsValue::from_int(1), &mut shapes)
             .expect("init");
         for i in 0..(DICT_MODE_THRESHOLD + 2) {
-            heap.set_property(obj, &format!("p{i}"), JsValue::from_int(i as i32), &mut shapes)
-                .expect("set");
+            heap.set_property(
+                obj,
+                &format!("p{i}"),
+                JsValue::from_int(i as i32),
+                &mut shapes,
+            )
+            .expect("set");
         }
         assert!(matches!(heap.get(obj), Some(HeapObject::Object(o)) if o.dict.is_some()));
         assert!(matches!(

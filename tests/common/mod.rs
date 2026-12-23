@@ -52,7 +52,11 @@ pub struct Rng(u64);
 impl Rng {
     /// Creates a generator. A zero seed is replaced by a fixed constant.
     pub fn new(seed: u64) -> Self {
-        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
     }
 
     /// Returns the next 64-bit value.

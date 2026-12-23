@@ -35,7 +35,9 @@ struct Model {
 
 impl Model {
     fn obj(&self, id: u64) -> Result<&Obj, String> {
-        self.objs.get(&id).ok_or_else(|| format!("model has no object {id}"))
+        self.objs
+            .get(&id)
+            .ok_or_else(|| format!("model has no object {id}"))
     }
 
     fn cell(&self, id: u64) -> Result<u32, String> {
@@ -118,9 +120,7 @@ impl Model {
         let mut ids: Vec<u64> = self
             .reachable()
             .into_iter()
-            .filter(|id| {
-                !with_slots || self.objs.get(id).is_some_and(|o| !o.slots.is_empty())
-            })
+            .filter(|id| !with_slots || self.objs.get(id).is_some_and(|o| !o.slots.is_empty()))
             .collect();
         ids.sort_unstable();
         if ids.is_empty() {

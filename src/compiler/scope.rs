@@ -582,7 +582,11 @@ impl Compiler {
     /// Compiles one pass of a script or module body into the pushed root frame.
     ///
     /// Returns the popped root frame state.
-    fn compile_program_pass(&mut self, program: &Program, is_strict: bool) -> EcmaResult<FuncState> {
+    fn compile_program_pass(
+        &mut self,
+        program: &Program,
+        is_strict: bool,
+    ) -> EcmaResult<FuncState> {
         let compiler = self;
         let result_reg = compiler.cur_mut()?.alloc_reg()?;
         compiler
@@ -1544,8 +1548,7 @@ impl Compiler {
         let frame_idx = self.funcs.len() - 1;
         if let Some((reg, _)) = self.resolve_local_at(frame_idx, name) {
             if let Some((depth, slot)) = self.local_ctx_loc(reg) {
-                self.cur_mut()?
-                    .emit(OpCode::StoreCtx { depth, slot, src });
+                self.cur_mut()?.emit(OpCode::StoreCtx { depth, slot, src });
             } else if reg != src {
                 self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
             }
@@ -1700,7 +1703,12 @@ impl Compiler {
             depth += self.funcs.get(j)?.active_ctx_count();
             next = j.checked_sub(1);
         }
-        let cap = self.funcs.first()?.prebound.iter().find(|c| c.name == name)?;
+        let cap = self
+            .funcs
+            .first()?
+            .prebound
+            .iter()
+            .find(|c| c.name == name)?;
         Some(CtxRef {
             depth: u16::try_from(depth + u32::from(cap.depth)).ok()?,
             slot: cap.slot,

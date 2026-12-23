@@ -1,12 +1,12 @@
 //! Test host with node, value, weak and ephemeron cells.
 
+use super::arena::Arena;
 use super::block::BLOCK_BYTES;
 use super::collector::{CellInit, Gc, GcConfig};
 use super::error::GcError;
 use super::header::word0_shape;
 use super::policy::Collection;
 use super::trace::{GcHost, Tracer, WeakSweep, WeakView};
-use super::arena::Arena;
 
 /// `shape` = slot count. Words 2.. hold raw `u32` handles.
 pub const KIND_NODE: u8 = 1;

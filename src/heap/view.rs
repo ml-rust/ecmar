@@ -14,10 +14,10 @@
 use std::ops::{Deref, DerefMut, RangeBounds};
 
 use super::{
-    DictProperties, HeapObject, INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsContext,
-    JsDataView, JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsObject, JsPromise,
-    JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet,
-    NativeFnId, read_object_slot_parts, write_object_slot_parts,
+    DictProperties, HeapObject, INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsContext, JsDataView,
+    JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsObject, JsPromise, JsProxy, JsRegExp,
+    JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
+    read_object_slot_parts, write_object_slot_parts,
 };
 use crate::fxhash::FxHashMap;
 use crate::property::{AccessorPair, HostData};
@@ -101,7 +101,10 @@ impl<'a> ObjView<'a> {
     /// Returns the accessor pair of shape slot `slot`, if present.
     #[inline]
     pub fn accessor(self, slot: u32) -> Option<AccessorPair> {
-        self.o.accessors.as_ref().and_then(|a| a.get(&slot).copied())
+        self.o
+            .accessors
+            .as_ref()
+            .and_then(|a| a.get(&slot).copied())
     }
 
     /// Returns the table of accessor slot pairs.
@@ -244,7 +247,10 @@ impl ObjViewMut<'_> {
     /// Returns the accessor pair of shape slot `slot`, if present.
     #[inline]
     pub fn accessor(&self, slot: u32) -> Option<AccessorPair> {
-        self.o.accessors.as_ref().and_then(|a| a.get(&slot).copied())
+        self.o
+            .accessors
+            .as_ref()
+            .and_then(|a| a.get(&slot).copied())
     }
 
     /// Returns the table of accessor slot pairs.
@@ -1169,7 +1175,10 @@ mod tests {
             *g = crate::heap::GEN_OLD;
         }
         let _ = heap.obj_mut(h);
-        assert_eq!(heap.slot_gen.get(idx).copied(), Some(crate::heap::GEN_REMEMBERED));
+        assert_eq!(
+            heap.slot_gen.get(idx).copied(),
+            Some(crate::heap::GEN_REMEMBERED)
+        );
         assert!(heap.remembered_set.contains(&(idx as u32)));
         Ok(())
     }

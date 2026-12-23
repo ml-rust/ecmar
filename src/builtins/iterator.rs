@@ -2915,8 +2915,7 @@ fn sort_own_property_keys(keys: Vec<String>) -> Vec<String> {
 fn zip_keyed_visible_key(k: &str) -> bool {
     !k.starts_with('\0')
         && (!k.starts_with("\u{0001}__sym_")
-            || k
-                .strip_prefix("\u{0001}__sym_")
+            || k.strip_prefix("\u{0001}__sym_")
                 .is_some_and(|rest| rest.parse::<u64>().is_ok()))
 }
 

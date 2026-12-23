@@ -37,11 +37,7 @@ pub fn record(start: usize, size: usize, name: Option<&str>, proto_id: u32, tier
     };
     if guard.is_none() {
         let path = format!("/tmp/perf-{}.map", std::process::id());
-        *guard = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok();
+        *guard = OpenOptions::new().create(true).append(true).open(path).ok();
     }
     if let Some(file) = guard.as_mut() {
         let _ = file.write_all(line.as_bytes());

@@ -1139,9 +1139,7 @@ impl Vm {
             .iter()
             .map(|c| match c {
                 crate::bytecode::Constant::String(s) => Some(self.shapes.atoms.key(s)),
-                crate::bytecode::Constant::Number(_) | crate::bytecode::Constant::BigInt(_) => {
-                    None
-                }
+                crate::bytecode::Constant::Number(_) | crate::bytecode::Constant::BigInt(_) => None,
             })
             .collect()
     }
@@ -3108,8 +3106,7 @@ impl Vm {
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
         self.regex_exec_cache = None;
         self.last_regexp_hit = None;
-        self.array_props
-            .retain(|arr, _| self.heap.is_live(*arr));
+        self.array_props.retain(|arr, _| self.heap.is_live(*arr));
         self.array_props_len = self.array_props.len() as u64;
         if !self.regexp_match_handles.is_empty() {
             let heap = &self.heap;
@@ -3125,8 +3122,7 @@ impl Vm {
                 }
             });
         }
-        self.instance_protos
-            .retain(|h, _| self.heap.is_live(*h));
+        self.instance_protos.retain(|h, _| self.heap.is_live(*h));
         let mut cleared_proto_ic = false;
         #[cfg(feature = "jit")]
         let jit_active = self.frames.has_jit_frames();
@@ -3134,9 +3130,8 @@ impl Vm {
             for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
                 if let Some(entry) = ic.proto_entry() {
                     let holder_dead = !self.heap.is_live(entry.holder_handle);
-                    let expected_proto_dead = entry
-                        .expected_proto
-                        .is_some_and(|h| !self.heap.is_live(h));
+                    let expected_proto_dead =
+                        entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
                     let getter_dead = entry
                         .getter
                         .and_then(JsValue::as_handle)
@@ -3297,8 +3292,7 @@ impl Vm {
                 }
             }
         }
-        self.template_cache
-            .retain(|_, h| self.heap.is_live(*h));
+        self.template_cache.retain(|_, h| self.heap.is_live(*h));
         #[cfg(feature = "jit")]
         {
             if reclaimed_any {
@@ -3740,6 +3734,7 @@ impl Vm {
                 Some(CellRef::DataView(_)) => "[object DataView]".into(),
                 Some(CellRef::SharedArrayBuffer(_)) => "[object SharedArrayBuffer]".into(),
                 Some(CellRef::Iterator(_)) => "[object Iterator]".into(),
+                Some(CellRef::Context(_)) => "[object Context]".into(),
                 None => "undefined".into(),
             };
         }

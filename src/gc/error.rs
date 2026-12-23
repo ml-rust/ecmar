@@ -42,7 +42,10 @@ mod tests {
 
     #[test]
     fn maps_to_out_of_memory() {
-        assert_eq!(EcmaError::from(GcError::OutOfMemory), EcmaError::OutOfMemory);
+        assert_eq!(
+            EcmaError::from(GcError::OutOfMemory),
+            EcmaError::OutOfMemory
+        );
         let big = GcError::ArenaTooLarge {
             requested_bytes: 1 << 40,
         };

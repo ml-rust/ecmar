@@ -6,8 +6,8 @@ use crate::heap::{GeneratorState, HeapObject};
 use crate::tier1::optimize_proto;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{
-    FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExit, NativeCallable,
-    TryHandler, Vm,
+    FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExit, NativeCallable, TryHandler,
+    Vm,
 };
 
 fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
@@ -640,13 +640,9 @@ impl Vm {
             crate::property::PropertyAttributes::new(true, true, true),
         );
         for (i, arg) in args.iter().copied().enumerate() {
-            let _ = self.heap.define_property(
-                ah,
-                &i.to_string(),
-                arg,
-                index_desc,
-                &mut self.shapes,
-            )?;
+            let _ =
+                self.heap
+                    .define_property(ah, &i.to_string(), arg, index_desc, &mut self.shapes)?;
         }
         let non_enum_wc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(true, false, true),
@@ -803,8 +799,12 @@ impl Vm {
                 "Class constructor cannot be invoked without 'new'".into(),
             ));
         }
-        let effective_this =
-            self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, is_arrow, layout);
+        let effective_this = self.call_this_value(
+            bound_this.unwrap_or(this_val),
+            is_derived_ctor,
+            is_arrow,
+            layout,
+        );
         #[cfg(feature = "jit")]
         self.poll_bg_compilations();
         self.maybe_promote_tier1(proto_id);
@@ -971,8 +971,12 @@ impl Vm {
                 "Class constructor cannot be invoked without 'new'".into(),
             ));
         }
-        let effective_this =
-            self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, is_arrow, layout);
+        let effective_this = self.call_this_value(
+            bound_this.unwrap_or(this_val),
+            is_derived_ctor,
+            is_arrow,
+            layout,
+        );
         let arg_objects = self.build_call_arg_objects(handle, args, layout)?;
         let frame_idx = self.push_call_frame(
             handle,
@@ -1023,20 +1027,18 @@ impl Vm {
                     is_async,
                 }
             }
-            FrameExit::Return(_) | FrameExit::SuspendedAsync(_) => {
-                crate::heap::JsGenerator {
-                    proto_id,
-                    ip: 0,
-                    regs: Vec::new(),
-                    context: None,
-                    this_val: effective_this,
-                    try_stack: Vec::new(),
-                    pending_throws: Vec::new(),
-                    yield_dst: 0,
-                    state: crate::heap::GeneratorState::Completed,
-                    is_async,
-                }
-            }
+            FrameExit::Return(_) | FrameExit::SuspendedAsync(_) => crate::heap::JsGenerator {
+                proto_id,
+                ip: 0,
+                regs: Vec::new(),
+                context: None,
+                this_val: effective_this,
+                try_stack: Vec::new(),
+                pending_throws: Vec::new(),
+                yield_dst: 0,
+                state: crate::heap::GeneratorState::Completed,
+                is_async,
+            },
         };
         let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
         Ok(JsValue::from_handle(gh))
@@ -1773,8 +1775,7 @@ impl Vm {
                             Some(n) => JsValue::from_int(n),
                             None => JsValue::from_f64(f64::from(i) + 1.0),
                         };
-                        if let Some(slot) =
-                            self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
                         {
                             *slot = res;
                         }
@@ -2098,10 +2099,16 @@ impl Vm {
                     r
                 }
                 OpCode::LoadCtx { dst, depth, slot } => {
-                    let ctx = self.heap.context_at(self.frames[frame_idx].context, depth);
+                    let ctx = self
+                        .heap
+                        .context_at(self.frames[frame_idx].context(), depth);
                     match ctx.and_then(|c| self.heap.context_slot(c, slot)) {
                         Some(v) => {
-                            let v = if v.is_empty() { JsValue::undefined() } else { v };
+                            let v = if v.is_empty() {
+                                JsValue::undefined()
+                            } else {
+                                v
+                            };
                             if let Some(s) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
                             {
                                 *s = v;
@@ -2121,7 +2128,9 @@ impl Vm {
                         .get(src as usize)
                         .copied()
                         .unwrap_or_else(JsValue::undefined);
-                    let ctx = self.heap.context_at(self.frames[frame_idx].context, depth);
+                    let ctx = self
+                        .heap
+                        .context_at(self.frames[frame_idx].context(), depth);
                     if ctx.is_some_and(|c| self.heap.set_context_slot(c, slot, v)) {
                         Ok(None)
                     } else {
@@ -2166,7 +2175,8 @@ impl Vm {
                         continue;
                     }
                     self.frames[frame_idx].ip = ip;
-                    frame_idx = self.unwind_to_handler(entry_idx, frame_idx, &EcmaError::OutOfMemory)?;
+                    frame_idx =
+                        self.unwind_to_handler(entry_idx, frame_idx, &EcmaError::OutOfMemory)?;
                     match self.frame_cursor(frame_idx) {
                         Some(c) => (proto_id, ip, reg_base, reg_end) = c,
                         None => return Err(EcmaError::OutOfMemory),
@@ -2321,12 +2331,8 @@ impl Vm {
                 _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
             };
 
-            let mut frame = Frame::new(
-                snapshot.proto_id,
-                0,
-                snapshot.regs.len(),
-                snapshot.this_val,
-            );
+            let mut frame =
+                Frame::new(snapshot.proto_id, 0, snapshot.regs.len(), snapshot.this_val);
             frame.ip = snapshot.ip;
             frame.set_context(snapshot.context);
             frame.flags = FRAME_GENERATOR;
@@ -2634,17 +2640,23 @@ impl Vm {
                 this_reg,
                 callee,
                 args_arr,
-            } => (dst, callee, Some(this_reg), ArgSource::Array(args_arr), None),
+            } => (
+                dst,
+                callee,
+                Some(this_reg),
+                ArgSource::Array(args_arr),
+                None,
+            ),
             _ => return Ok(FlatCall::Fallback),
         };
         let f = self.read_reg(frame_idx, callee_reg);
         let Some(handle) = f.as_handle().filter(|h| h.kind() == HeapKind::Function) else {
             return Ok(FlatCall::Fallback);
         };
-        let eligible = matches!(
-            self.heap.get(handle),
-            Some(HeapObject::Function(func)) if !func.is_async && !func.is_generator
-        );
+        let eligible = self
+            .heap
+            .func(handle)
+            .is_some_and(|func| !func.is_async() && !func.is_generator());
         if !eligible {
             return Ok(FlatCall::Fallback);
         }
@@ -2662,14 +2674,14 @@ impl Vm {
             }
             ArgSource::Array(reg) => {
                 let arr_v = self.read_reg(frame_idx, reg);
-                match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
-                    Some(HeapObject::Array(vec)) if vec.len() <= INLINE_ARGS_CAP => {
+                match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
+                    Some(vec) if vec.len() <= INLINE_ARGS_CAP => {
                         let len = vec.len();
-                        buf[..len].copy_from_slice(vec);
+                        buf[..len].copy_from_slice(vec.as_slice());
                         len
                     }
-                    Some(HeapObject::Array(_)) => return Ok(FlatCall::Fallback),
-                    _ => 0,
+                    Some(_) => return Ok(FlatCall::Fallback),
+                    None => 0,
                 }
             }
         };
@@ -3365,9 +3377,9 @@ impl Vm {
                     .get(proto_id as usize)
                     .is_some_and(|p| p.is_strict)
                     && receiver.as_handle().is_some_and(|h| {
-                        self.heap.obj(h).is_some_and(|o| {
-                            !o.shape().is_plain() || o.frozen() || !o.extensible()
-                        })
+                        self.heap
+                            .obj(h)
+                            .is_some_and(|o| !o.shape().is_plain() || o.frozen() || !o.extensible())
                     })
                 {
                     let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
@@ -3477,14 +3489,8 @@ impl Vm {
                                     || !self.array_props.contains_key(&sh)) =>
                             {
                                 match self.heap.array(sh) {
-                                    Some(vec)
-                                        if !vec.iter().any(|v| v.is_empty()) =>
-                                    {
-                                        vec.to_vec()
-                                    }
-                                    Some(_) => {
-                                        crate::builtins::collect_iterable(self, s)?
-                                    }
+                                    Some(vec) if !vec.iter().any(|v| v.is_empty()) => vec.to_vec(),
+                                    Some(_) => crate::builtins::collect_iterable(self, s)?,
                                     _ => Vec::new(),
                                 }
                             }
@@ -3576,8 +3582,7 @@ impl Vm {
                             self.copy_data_properties(dh, s, &[])?;
                         } else {
                             for (k, v) in stack_entries.iter().take(count).flatten() {
-                                let _ =
-                                    self.heap.set_property_key(dh, *k, *v, &mut self.shapes)?;
+                                let _ = self.heap.set_property_key(dh, *k, *v, &mut self.shapes)?;
                             }
                         }
                     } else {
@@ -3606,9 +3611,7 @@ impl Vm {
                 let excl_val = self.read_reg(frame_idx, exclude_arr);
                 let excluded: Vec<String> =
                     match excl_val.as_handle().and_then(|h| self.heap.array(h)) {
-                        Some(vec) => {
-                            vec.iter().map(|v| self.format_value(*v)).collect()
-                        }
+                        Some(vec) => vec.iter().map(|v| self.format_value(*v)).collect(),
                         _ => Vec::new(),
                     };
                 let out_h = self.heap.alloc_object(self.object_proto)?;

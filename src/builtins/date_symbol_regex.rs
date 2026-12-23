@@ -809,10 +809,7 @@ fn is_regexp_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
             return Ok(vm.is_truthy(matcher));
         }
     }
-    Ok(val
-        .as_handle()
-        .and_then(|h| vm.heap.regexp(h))
-        .is_some())
+    Ok(val.as_handle().and_then(|h| vm.heap.regexp(h)).is_some())
 }
 
 fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -889,10 +886,7 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 }
 
 fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = this
-        .as_handle()
-        .filter(|h| vm.heap.regexp(*h).is_some())
-    else {
+    let Some(h) = this.as_handle().filter(|h| vm.heap.regexp(*h).is_some()) else {
         return Err(EcmaError::TypeError(
             "RegExp.prototype.compile called on incompatible receiver".into(),
         ));

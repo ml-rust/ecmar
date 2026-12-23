@@ -234,9 +234,7 @@ fn sab_get_growable(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         ));
     };
     match vm.heap.shared_buffer(h) {
-        Some(_) => {
-            Ok(JsValue::from_bool(vm.heap.sab_max_byte_length(h).is_some()))
-        }
+        Some(_) => Ok(JsValue::from_bool(vm.heap.sab_max_byte_length(h).is_some())),
         _ => Err(EcmaError::TypeError(
             "Expected SharedArrayBuffer receiver".into(),
         )),

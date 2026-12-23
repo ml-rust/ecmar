@@ -186,9 +186,7 @@ pub(crate) fn proxy_parts(vm: &Vm, handle: Handle) -> EcmaResult<(JsValue, JsVal
 
 /// Runs `f` while enforcing `max_call_depth` on recursive `Proxy` trap dispatch.
 fn with_proxy_guard<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> EcmaResult<T>) -> EcmaResult<T> {
-    if vm.proxy_depth >= vm.max_call_depth
-        || vm.frames.len() >= vm.max_call_depth
-    {
+    if vm.proxy_depth >= vm.max_call_depth || vm.frames.len() >= vm.max_call_depth {
         return Err(EcmaError::RangeError(
             "Maximum call stack size exceeded".into(),
         ));
@@ -321,7 +319,7 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
                 .unwrap_or_else(JsValue::undefined);
             return val.is_nullish();
         }
-        cur = o.proto;
+        cur = o.proto();
     }
     true
 }
@@ -596,8 +594,7 @@ fn target_own_descriptor(
             } else {
                 None
             };
-            let frozen = bag
-                .is_some_and(|b| vm.heap.obj(b).is_some_and(|o| o.frozen()));
+            let frozen = bag.is_some_and(|b| vm.heap.obj(b).is_some_and(|o| o.frozen()));
             if key == "length" {
                 let len = vm.array_logical_len(h);
                 let val = i32::try_from(len)

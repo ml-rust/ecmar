@@ -110,8 +110,14 @@ mod tests {
 
     #[test]
     fn nursery_budget_clamps_to_an_eighth() {
-        assert_eq!(GcPolicy::new(16 * MIB, DEFAULT_NURSERY_BYTES).nursery_budget(), MIB);
-        assert_eq!(GcPolicy::new(4 * MIB, DEFAULT_NURSERY_BYTES).nursery_budget(), MIB / 2);
+        assert_eq!(
+            GcPolicy::new(16 * MIB, DEFAULT_NURSERY_BYTES).nursery_budget(),
+            MIB
+        );
+        assert_eq!(
+            GcPolicy::new(4 * MIB, DEFAULT_NURSERY_BYTES).nursery_budget(),
+            MIB / 2
+        );
         assert_eq!(GcPolicy::new(64 * MIB, 3 * MIB).nursery_budget(), 3 * MIB);
         assert_eq!(GcPolicy::new(0, DEFAULT_NURSERY_BYTES).nursery_budget(), 1);
     }

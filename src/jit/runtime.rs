@@ -352,11 +352,15 @@ fn exec_temp_op<const N: usize>(
         crate::vm::Frame::new(proto_id, temp_base, N, JsValue::from_bits(this_bits));
     // A shadow context runs on the top JIT frame. The temporary record replaces it,
     // so stack traces list the function once; keep `callee` and `context` rooted across GC.
-    let shadow_saved = if is_shadow
-        && let Some(top) = vm.frames.last().filter(|f| f.is_jit())
-    {
+    let shadow_saved = if is_shadow && let Some(top) = vm.frames.last().filter(|f| f.is_jit()) {
+        let ctx_handle = top.context().or_else(|| {
+            top.callee
+                .as_handle()
+                .and_then(|h| vm.heap.func(h))
+                .and_then(|f| f.context())
+        });
         temp_frame.callee = top.callee;
-        temp_frame.context = top.context;
+        temp_frame.set_context(ctx_handle);
         vm.frames.replace_top(temp_frame)
     } else {
         None
@@ -551,11 +555,7 @@ pub extern "C" fn jit_instanceof(ctx: *mut JitContext, lhs_bits: u64, rhs_bits: 
                     JsValue::from_bits(lhs_bits),
                     JsValue::from_bits(rhs_bits),
                 ],
-                crate::bytecode::OpCode::Instanceof {
-                    dst: 0,
-                    a: 1,
-                    b: 2,
-                },
+                crate::bytecode::OpCode::Instanceof { dst: 0, a: 1, b: 2 },
             )?;
             Ok(res.to_bits())
         },
@@ -1318,12 +1318,7 @@ pub extern "C" fn jit_load_ctx(ctx: *mut JitContext, depth: u32, slot: u32) -> u
 }
 
 /// Writes a captured variable slot in the active frame's context chain.
-pub extern "C" fn jit_store_ctx(
-    ctx: *mut JitContext,
-    depth: u32,
-    slot: u32,
-    val_bits: u64,
-) -> i32 {
+pub extern "C" fn jit_store_ctx(ctx: *mut JitContext, depth: u32, slot: u32, val_bits: u64) -> i32 {
     with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
         vm.store_ctx_slot(
             frame_idx,
@@ -1551,12 +1546,7 @@ fn eval_bigint_binop(op: u32, ba: i128, bb: i128) -> Result<i128, EcmaError> {
 /// 8 = Shl, 9 = Shr`. Returns `TAG_EMPTY` when either operand is not a `BigInt` handle so the
 /// caller can fall back to the interpreter or deopt path.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn jit_bigint_binop(
-    ctx: *mut JitContext,
-    op: u32,
-    a_bits: u64,
-    b_bits: u64,
-) -> u64 {
+pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b_bits: u64) -> u64 {
     const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
     let va = JsValue::from_bits(a_bits);
     let vb = JsValue::from_bits(b_bits);
@@ -2425,7 +2415,8 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     if re_h.kind() != HeapKind::RegExp || arg_h.kind() != HeapKind::String {
         return fallback;
     }
-    let cache_hit = if let (Some(re), Some(s_obj)) = (vm.heap.regexp(re_h), vm.heap.js_string(arg_h))
+    let cache_hit = if let (Some(re), Some(s_obj)) =
+        (vm.heap.regexp(re_h), vm.heap.js_string(arg_h))
         && !re.global
         && !re.sticky
         && let Some(s) = s_obj.as_flat_str()
@@ -2447,9 +2438,9 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
             _ => (false, 0, [None; 8]),
         };
         let need_arc = !vm.last_regexp_match.as_ref().is_some_and(|m| {
-            m.pending_regex
-                .as_ref()
-                .is_some_and(|(r, sb)| std::ptr::from_ref(r.as_ref()) as usize == regex_ptr && *sb == 0)
+            m.pending_regex.as_ref().is_some_and(|(r, sb)| {
+                std::ptr::from_ref(r.as_ref()) as usize == regex_ptr && *sb == 0
+            })
         });
         let re_arc = if need_arc {
             Some(std::sync::Arc::clone(&re.regex))
@@ -2461,15 +2452,7 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
         None
     };
     if let Some((regex_ptr, has_spans, spans_len, raw_spans, re_arc)) = cache_hit {
-        vm.store_last_regexp_hit_raw(
-            regex_ptr,
-            arg_h,
-            0,
-            true,
-            has_spans,
-            spans_len,
-            raw_spans,
-        );
+        vm.store_last_regexp_hit_raw(regex_ptr, arg_h, 0, true, has_spans, spans_len, raw_spans);
         if let Some(arc) = re_arc {
             vm.record_regexp_match_lazy(arg_h, arc, 0);
         } else if let Some(m) = vm.last_regexp_match.as_mut() {
@@ -2811,86 +2794,85 @@ pub extern "C" fn jit_string_replace(
                     && rep.is_ascii()
                     && let Some((m0_start, m0_end)) = hit.spans[0]
                 {
-                        let s_bytes = s.as_bytes();
-                        let r_bytes = rep.as_bytes();
-                        if m0_start <= m0_end && m0_end <= s_bytes.len() {
-                            let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-                            let mut out_len = 0usize;
-                            let mut ok = m0_start <= buf.len();
-                            if ok {
-                                buf[..m0_start].copy_from_slice(&s_bytes[..m0_start]);
-                                out_len = m0_start;
-                            }
-                            let mut ri = 0usize;
-                            while ok && ri < r_bytes.len() {
-                                let b = r_bytes[ri];
-                                if b == b'$' {
-                                    if ri + 1 >= r_bytes.len() {
-                                        ok = false;
-                                        break;
-                                    }
-                                    let d = r_bytes[ri + 1];
-                                    if (b'1'..=b'9').contains(&d)
-                                        && (ri + 2 >= r_bytes.len()
-                                            || !r_bytes[ri + 2].is_ascii_digit())
+                    let s_bytes = s.as_bytes();
+                    let r_bytes = rep.as_bytes();
+                    if m0_start <= m0_end && m0_end <= s_bytes.len() {
+                        let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                        let mut out_len = 0usize;
+                        let mut ok = m0_start <= buf.len();
+                        if ok {
+                            buf[..m0_start].copy_from_slice(&s_bytes[..m0_start]);
+                            out_len = m0_start;
+                        }
+                        let mut ri = 0usize;
+                        while ok && ri < r_bytes.len() {
+                            let b = r_bytes[ri];
+                            if b == b'$' {
+                                if ri + 1 >= r_bytes.len() {
+                                    ok = false;
+                                    break;
+                                }
+                                let d = r_bytes[ri + 1];
+                                if (b'1'..=b'9').contains(&d)
+                                    && (ri + 2 >= r_bytes.len()
+                                        || !r_bytes[ri + 2].is_ascii_digit())
+                                {
+                                    let idx = (d - b'0') as usize;
+                                    if idx < hit.spans_len as usize
+                                        && let Some((sp_s, sp_e)) = hit.spans[idx]
                                     {
-                                        let idx = (d - b'0') as usize;
-                                        if idx < hit.spans_len as usize
-                                            && let Some((sp_s, sp_e)) = hit.spans[idx]
-                                        {
-                                            if sp_s <= sp_e && sp_e <= s_bytes.len() {
-                                                let len = sp_e - sp_s;
-                                                if out_len + len <= buf.len() {
-                                                    buf[out_len..out_len + len]
-                                                        .copy_from_slice(&s_bytes[sp_s..sp_e]);
-                                                    out_len += len;
-                                                } else {
-                                                    ok = false;
-                                                }
+                                        if sp_s <= sp_e && sp_e <= s_bytes.len() {
+                                            let len = sp_e - sp_s;
+                                            if out_len + len <= buf.len() {
+                                                buf[out_len..out_len + len]
+                                                    .copy_from_slice(&s_bytes[sp_s..sp_e]);
+                                                out_len += len;
                                             } else {
                                                 ok = false;
                                             }
+                                        } else {
+                                            ok = false;
                                         }
-                                        ri += 2;
-                                    } else {
-                                        ok = false;
                                     }
-                                } else if out_len < buf.len() {
-                                    buf[out_len] = b;
-                                    out_len += 1;
-                                    ri += 1;
+                                    ri += 2;
                                 } else {
                                     ok = false;
                                 }
+                            } else if out_len < buf.len() {
+                                buf[out_len] = b;
+                                out_len += 1;
+                                ri += 1;
+                            } else {
+                                ok = false;
                             }
-                            let tail_len = s_bytes.len() - m0_end;
-                            if ok && out_len + tail_len <= buf.len() {
-                                buf[out_len..out_len + tail_len]
-                                    .copy_from_slice(&s_bytes[m0_end..]);
-                                out_len += tail_len;
-                                {
-                                    let (old_fm_ptr, old_fm_len) =
-                                        unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
-                                    if let Ok(out_h) = vm.heap.alloc_inline_ascii(&buf[..out_len]) {
-                                        let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
-                                        if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
-                                            let inline_slots_ptr = vm.heap.inline_slots_raw();
-                                            let slot_gen_ptr = vm.heap.slot_gen_raw();
-                                            unsafe {
-                                                (*ctx).fast_meta_ptr = fm_ptr;
-                                                (*ctx).fast_meta_len = fm_len;
-                                                (*ctx).inline_slots_ptr = inline_slots_ptr;
-                                                (*ctx).slot_gen_ptr = slot_gen_ptr;
-                                            }
+                        }
+                        let tail_len = s_bytes.len() - m0_end;
+                        if ok && out_len + tail_len <= buf.len() {
+                            buf[out_len..out_len + tail_len].copy_from_slice(&s_bytes[m0_end..]);
+                            out_len += tail_len;
+                            {
+                                let (old_fm_ptr, old_fm_len) =
+                                    unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
+                                if let Ok(out_h) = vm.heap.alloc_inline_ascii(&buf[..out_len]) {
+                                    let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                                    if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
+                                        let inline_slots_ptr = vm.heap.inline_slots_raw();
+                                        let slot_gen_ptr = vm.heap.slot_gen_raw();
+                                        unsafe {
+                                            (*ctx).fast_meta_ptr = fm_ptr;
+                                            (*ctx).fast_meta_len = fm_len;
+                                            (*ctx).inline_slots_ptr = inline_slots_ptr;
+                                            (*ctx).slot_gen_ptr = slot_gen_ptr;
                                         }
-                                        return JsValue::from_handle(out_h).to_bits();
                                     }
+                                    return JsValue::from_handle(out_h).to_bits();
                                 }
                             }
                         }
                     }
                 }
             }
+        }
         if crate::builtins::lookup_symbol_replace(vm, search_val).is_some() {
             return fallback;
         }
@@ -2986,8 +2968,14 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
             // The temporary record replaces the top JIT frame, so traces list the function once;
             // keep `callee` and `context` rooted across GC.
             let saved = if let Some(top) = vm.frames.last().filter(|f| f.is_jit()) {
+                let ctx_handle = top.context().or_else(|| {
+                    top.callee
+                        .as_handle()
+                        .and_then(|h| vm.heap.func(h))
+                        .and_then(|f| f.context())
+                });
                 temp.callee = top.callee;
-                temp.context = top.context;
+                temp.set_context(ctx_handle);
                 vm.frames.replace_top(temp)
             } else {
                 None

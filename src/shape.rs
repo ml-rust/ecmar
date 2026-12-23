@@ -553,7 +553,8 @@ impl ShapeTable {
 
         let flags = (shape.0 & ShapeId::FLAG_MASK) | slot_flags(key, attrs);
         let next_id = ShapeId(self.shapes.len() as u32 | flags);
-        let is_proto_key = matches!(key, PropertyKey::String(a) if self.atoms.str(a) == "__proto__");
+        let is_proto_key =
+            matches!(key, PropertyKey::String(a) if self.atoms.str(a) == "__proto__");
         let child = Shape {
             id: next_id,
             parent: Some(shape),
@@ -764,7 +765,10 @@ mod tests {
         for i in 0..LINEAR_KEY_THRESHOLD {
             assert_eq!(table.slot_of(cur, &format!("k{i}")), Some(i as u32));
         }
-        assert_eq!(table.slot_of(cur, "extra"), Some(LINEAR_KEY_THRESHOLD as u32));
+        assert_eq!(
+            table.slot_of(cur, "extra"),
+            Some(LINEAR_KEY_THRESHOLD as u32)
+        );
         assert_eq!(table.slot_of(cur, "missing"), None);
         // A forked array past the threshold builds its own index.
         let _tip = table.transition(cur, "more").0;
@@ -773,9 +777,11 @@ mod tests {
         assert_eq!(table.descriptors.len(), 2);
         assert_eq!(table.slot_of(fork, "more"), None);
         assert_eq!(table.slot_of(fork, "k3"), Some(3));
-        assert!(table.descriptors[table.shapes[fork.index()].desc_id as usize]
-            .index
-            .is_some());
+        assert!(
+            table.descriptors[table.shapes[fork.index()].desc_id as usize]
+                .index
+                .is_some()
+        );
     }
 
     #[test]
@@ -784,9 +790,15 @@ mod tests {
         let a = key(&mut t, "a");
         let b = key(&mut t, "b");
         let c = key(&mut t, "c");
-        let (s1, _, _) = t.try_transition_key(ShapeId::ROOT, a, SlotAttrs::DEFAULT).unwrap_or_default();
-        let (s2, _, _) = t.try_transition_key(s1, b, SlotAttrs::DEFAULT).unwrap_or_default();
-        let (s3, _, _) = t.try_transition_key(s2, c, SlotAttrs::DEFAULT).unwrap_or_default();
+        let (s1, _, _) = t
+            .try_transition_key(ShapeId::ROOT, a, SlotAttrs::DEFAULT)
+            .unwrap_or_default();
+        let (s2, _, _) = t
+            .try_transition_key(s1, b, SlotAttrs::DEFAULT)
+            .unwrap_or_default();
+        let (s3, _, _) = t
+            .try_transition_key(s2, c, SlotAttrs::DEFAULT)
+            .unwrap_or_default();
         assert!(s3.is_plain());
 
         let ro = SlotAttrs(SlotAttrs::ENUMERABLE | SlotAttrs::CONFIGURABLE);
@@ -807,10 +819,15 @@ mod tests {
         // Same reconfiguration reuses the cached shape.
         assert_eq!(t.try_reconfigure(s3, 1, ro).unwrap_or(s3), r);
         // Same attributes return the same shape.
-        assert_eq!(t.try_reconfigure(s3, 1, SlotAttrs::DEFAULT).unwrap_or(r), s3);
+        assert_eq!(
+            t.try_reconfigure(s3, 1, SlotAttrs::DEFAULT).unwrap_or(r),
+            s3
+        );
 
         // Freeze all slots.
-        let frozen = t.try_reconfigure_with(s3, |_, old| old.sealed(true)).unwrap_or(s3);
+        let frozen = t
+            .try_reconfigure_with(s3, |_, old| old.sealed(true))
+            .unwrap_or(s3);
         for slot in 0..3 {
             let attrs = t.slot_attrs(frozen, slot);
             assert!(!attrs.writable());
@@ -835,7 +852,9 @@ mod tests {
         let mut t = ShapeTable::new();
         let x = key(&mut t, "x");
         let px = t.atoms.private_key("#x\u{0}1");
-        let (s1, _, _) = t.try_transition_key(ShapeId::ROOT, x, SlotAttrs::DEFAULT).unwrap_or_default();
+        let (s1, _, _) = t
+            .try_transition_key(ShapeId::ROOT, x, SlotAttrs::DEFAULT)
+            .unwrap_or_default();
         let (s2, slot, _) = t
             .try_transition_key(s1, px, SlotAttrs::PRIVATE_FIELD)
             .unwrap_or_default();

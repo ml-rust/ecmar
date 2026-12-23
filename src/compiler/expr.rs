@@ -101,6 +101,7 @@ impl Compiler {
                     let sreg = self.declare_local(name, true)?;
                     self.cur_mut()?.emit(OpCode::LoadUndef { dst: sreg });
                     self.compile_func_value(func, sreg)?;
+                    self.emit_sync_local(sreg)?;
                     if sreg != dst {
                         self.cur_mut()?.emit(OpCode::Move { dst, src: sreg });
                     }
@@ -581,8 +582,7 @@ impl Compiler {
                 return Ok(());
             }
             if let Some((depth, slot)) = self.local_ctx_loc(reg) {
-                self.cur_mut()?
-                    .emit(OpCode::StoreCtx { depth, slot, src });
+                self.cur_mut()?.emit(OpCode::StoreCtx { depth, slot, src });
             } else if reg != src {
                 self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
             }

@@ -31,9 +31,7 @@ use crate::jit::ir::{
     self, ObjectLiteralInitAction, ObjectLiteralInitPlan, VirtualAccess, VirtualAllocKind,
     VirtualAllocPlan, WrappingFusion, WrappingOp,
 };
-use crate::jit::runtime::{
-    JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_RETURN,
-};
+use crate::jit::runtime::{JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_RETURN};
 use crate::value::JsValue;
 use crate::vm::GlobalIcEntry;
 
@@ -307,7 +305,11 @@ fn build_host_isa(triple: &Triple, opt_level: &str) -> Result<Arc<dyn TargetIsa>
     flag_builder
         .set(
             "enable_verifier",
-            if cfg!(debug_assertions) { "true" } else { "false" },
+            if cfg!(debug_assertions) {
+                "true"
+            } else {
+                "false"
+            },
         )
         .map_err(|err| format!("failed to configure Cranelift enable_verifier: {err}"))?;
     let flags = settings::Flags::new(flag_builder);
@@ -980,8 +982,7 @@ impl HelperSigs {
             )),
             call_fast_getter: builder
                 .import_signature(mk(&[ptr_ty, types::I32, types::I64], types::I64)),
-            load_ctx: builder
-                .import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I64)),
+            load_ctx: builder.import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I64)),
             store_ctx: builder.import_signature(mk(
                 &[ptr_ty, types::I32, types::I32, types::I64],
                 types::I32,
@@ -1036,7 +1037,8 @@ impl HelperSigs {
                 ],
                 types::I8,
             )),
-            get_private: builder.import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
+            get_private: builder
+                .import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
             set_private: builder.import_signature(mk(
                 &[ptr_ty, types::I64, types::I32, types::I64],
                 types::I32,
@@ -2214,9 +2216,12 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             reg_bit(dst),
         ),
 
-        OpCode::PushTry { .. } | OpCode::EndFinally { .. } | OpCode::HasWithProp { .. } => {
-            (all_mask, 0)
-        }
+        OpCode::PushTry { .. }
+        | OpCode::EndFinally { .. }
+        | OpCode::HasWithProp { .. }
+        | OpCode::PushContext { .. }
+        | OpCode::PopContext
+        | OpCode::CopyContext => (all_mask, 0),
     }
 }
 
@@ -3652,9 +3657,7 @@ fn emit_op(
             let is_shadow = builder.ins().icmp_imm_s(IntCC::Equal, frame_idx_v, -1);
             let shadow_bb = builder.create_block();
             let real_bb = builder.create_block();
-            builder
-                .ins()
-                .brif(is_shadow, shadow_bb, &[], real_bb, &[]);
+            builder.ins().brif(is_shadow, shadow_bb, &[], real_bb, &[]);
             builder.switch_to_block(shadow_bb);
             builder.seal_block(shadow_bb);
             state.jump_deopt(builder, pc);
@@ -3741,9 +3744,10 @@ fn emit_single_op_fallback(
     state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, exec_single_op));
     let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
-    let inst = builder
-        .ins()
-        .call_indirect(state.sigs.exec_single_op, fn_ptr, &[state.ctx_ptr, pc_v]);
+    let inst =
+        builder
+            .ins()
+            .call_indirect(state.sigs.exec_single_op, fn_ptr, &[state.ctx_ptr, pc_v]);
     let status = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
 
@@ -3752,9 +3756,7 @@ fn emit_single_op_fallback(
         .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_BAILOUT));
     let bail_bb = builder.create_block();
     let check_ret_bb = builder.create_block();
-    builder
-        .ins()
-        .brif(is_bail, bail_bb, &[], check_ret_bb, &[]);
+    builder.ins().brif(is_bail, bail_bb, &[], check_ret_bb, &[]);
 
     builder.switch_to_block(bail_bb);
     builder.seal_block(bail_bb);
@@ -9428,7 +9430,7 @@ fn emit_call(
         let done_blk = builder.create_block();
 
         // 1. Guard callee is a plain Function handle matching `target_proto_id`.
-        let (meta_entry, actual_proto_id, actual_len) =
+        let (_meta_entry, actual_proto_id, actual_len) =
             emit_load_fast_meta_entry(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, slow_blk);
         let tag_ok = builder.ins().icmp_imm_s(
             IntCC::Equal,
@@ -9499,7 +9501,7 @@ fn emit_call(
         );
         let jf_len_ptr = builder
             .ins()
-            .iadd_imm(frame_stack, offset_of!(FrameStackRaw, len) as i64);
+            .iadd_imm_s(frame_stack, offset_of!(FrameStackRaw, len) as i64);
         let old_jf_len = builder
             .ins()
             .load(state.ptr_ty, MemFlagsData::trusted(), jf_len_ptr, 0);
@@ -10754,16 +10756,7 @@ fn emit_arith(
             .brif(both_bi, bi_add_blk, &[], add_slow_fallback_blk, &[]);
 
         builder.switch_to_block(bi_add_blk);
-        emit_bigint_binop_call(
-            builder,
-            state,
-            pc,
-            0,
-            a,
-            b,
-            add_slow_fallback_blk,
-            done_blk,
-        )?;
+        emit_bigint_binop_call(builder, state, pc, 0, a, b, add_slow_fallback_blk, done_blk)?;
 
         builder.switch_to_block(add_slow_fallback_blk);
         state.emit_flush_regs(builder, state.live_mask(pc));
@@ -10817,16 +10810,7 @@ fn emit_arith(
             .brif(both_bi, bi_arith_blk, &[], deopt_arith_blk, &[]);
 
         builder.switch_to_block(bi_arith_blk);
-        emit_bigint_binop_call(
-            builder,
-            state,
-            pc,
-            op_id,
-            a,
-            b,
-            deopt_arith_blk,
-            done_blk,
-        )?;
+        emit_bigint_binop_call(builder, state, pc, op_id, a, b, deopt_arith_blk, done_blk)?;
 
         builder.switch_to_block(deopt_arith_blk);
         state.jump_deopt(builder, pc);
@@ -10968,9 +10952,7 @@ fn emit_bigint_binop_call(
     state.reload_fast_meta(builder);
     let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, res, TAG_EMPTY);
     let ok_blk = builder.create_block();
-    builder
-        .ins()
-        .brif(is_empty, fallback_blk, &[], ok_blk, &[]);
+    builder.ins().brif(is_empty, fallback_blk, &[], ok_blk, &[]);
     builder.switch_to_block(ok_blk);
     builder.def_var(state.tmp_i64, res);
     builder.ins().jump(done_blk, &[]);
@@ -12316,7 +12298,9 @@ mod tests {
         );
 
         // Frozen object invalidates fast meta and falls back to slow path.
-        vm.heap.freeze_object(o1_h, &mut vm.shapes).expect("freeze o1");
+        vm.heap
+            .freeze_object(o1_h, &mut vm.shapes)
+            .expect("freeze o1");
         vm.heap.refresh_fast_meta(o1_h);
         assert_eq!(
             exec_on_vm(&mut vm, &get_fn, get_id, 2, &[o1]),

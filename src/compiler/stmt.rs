@@ -2101,7 +2101,9 @@ impl Compiler {
                 is_strict,
             );
             let Some(state) = self.funcs.pop() else {
-                return Err(EcmaError::SyntaxError("Missing function compiler frame".into()));
+                return Err(EcmaError::SyntaxError(
+                    "Missing function compiler frame".into(),
+                ));
             };
             body_res?;
             match state.next_capture_plan() {
@@ -2644,11 +2646,9 @@ impl Compiler {
         let mut has_param_inits = false;
         for (i, param) in lazy.params.iter().enumerate() {
             let (reg, destruct, inferred_name) = match &param.pattern {
-                Pattern::Ident(name) => (
-                    self.declare_local(name, false)?,
-                    None,
-                    Some(name.as_str()),
-                ),
+                Pattern::Ident(name) => {
+                    (self.declare_local(name, false)?, None, Some(name.as_str()))
+                }
                 pat => {
                     let r = self.declare_local(&format!("__param_{i}"), false)?;
                     (r, Some(pat), None)

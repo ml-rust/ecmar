@@ -8,8 +8,8 @@ use super::state::{
 use crate::atom::PropertyKey;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
-    CellMut, CellRef, FnView, GeneratorState, HeapObject, JsClosure, PrivateEntry,
-    PromiseReaction, PromiseState,
+    CellMut, CellRef, FnView, GeneratorState, HeapObject, JsClosure, PrivateEntry, PromiseReaction,
+    PromiseState,
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{
@@ -156,7 +156,6 @@ impl Vm {
             f.set_context(Some(ctx));
         }
         Ok(())
-        }
     }
 
     /// Executes `OpCode::PopContext`: restores the parent of the frame's current context.
@@ -187,7 +186,18 @@ impl Vm {
 
     /// Resolves the context `depth` parent links above the frame's current context.
     fn frame_context_at(&self, frame_idx: usize, depth: u16) -> EcmaResult<crate::value::Handle> {
-        let cur = self.frames.get(frame_idx).and_then(|f| f.context());
+        let cur = if frame_idx == usize::MAX {
+            self.frames.last().filter(|f| f.is_jit()).and_then(|f| {
+                f.context().or_else(|| {
+                    f.callee
+                        .as_handle()
+                        .and_then(|h| self.heap.func(h))
+                        .and_then(|fn_obj| fn_obj.context())
+                })
+            })
+        } else {
+            self.frames.get(frame_idx).and_then(|f| f.context())
+        };
         self.heap.context_at(cur, depth).ok_or_else(|| {
             EcmaError::TypeError(format!(
                 "Context chain is shorter than depth {depth}: compiler and frame disagree"
@@ -204,7 +214,9 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let ctx = self.frame_context_at(frame_idx, depth)?;
         self.heap.context_slot(ctx, slot).ok_or_else(|| {
-            EcmaError::TypeError(format!("Context slot {slot} is out of range at depth {depth}"))
+            EcmaError::TypeError(format!(
+                "Context slot {slot} is out of range at depth {depth}"
+            ))
         })
     }
 
@@ -615,8 +627,8 @@ impl Vm {
         ic_idx: u16,
     ) -> Option<JsValue> {
         let bag = self.private_bag_peek(obj)?;
-        let shape = match self.heap.get(bag) {
-            Some(HeapObject::Object(o)) if o.dict.is_none() => o.shape,
+        let shape = match self.heap.obj(bag) {
+            Some(o) if !o.is_dict() => o.shape(),
             _ => return None,
         };
         let slot = self
@@ -643,8 +655,8 @@ impl Vm {
         let Some(bag) = self.private_bag_peek(obj) else {
             return false;
         };
-        let shape = match self.heap.get(bag) {
-            Some(HeapObject::Object(o)) if o.dict.is_none() => o.shape,
+        let shape = match self.heap.obj(bag) {
+            Some(o) if !o.is_dict() => o.shape(),
             _ => return false,
         };
         let Some(slot) = self
@@ -668,10 +680,7 @@ impl Vm {
         let h = obj.as_handle()?;
         match h.kind() {
             HeapKind::Object => Some(h),
-            HeapKind::Function => match self.heap.get(h) {
-                Some(HeapObject::Function(f)) => f.props,
-                _ => None,
-            },
+            HeapKind::Function => self.heap.func(h).and_then(|f| f.props()),
             _ => None,
         }
     }
@@ -1021,9 +1030,7 @@ impl Vm {
                     return None;
                 }
                 match self.heap.func(start) {
-                    Some(f) => {
-                        f.proto().or(self.function_proto).or(self.object_proto)
-                    }
+                    Some(f) => f.proto().or(self.function_proto).or(self.object_proto),
                     _ => self.function_proto.or(self.object_proto),
                 }
             }
@@ -1172,9 +1179,7 @@ impl Vm {
                     return true;
                 }
                 match self.heap.func(handle) {
-                    Some(f) => {
-                        f.proto().or(self.function_proto).or(self.object_proto)
-                    }
+                    Some(f) => f.proto().or(self.function_proto).or(self.object_proto),
                     _ => self.function_proto.or(self.object_proto),
                 }
             }
@@ -1478,9 +1483,7 @@ impl Vm {
                 Some(CellRef::Map(_)) => self.effective_builtin_proto(ih, self.map_proto),
                 Some(CellRef::Set(_)) => self.effective_builtin_proto(ih, self.set_proto),
                 Some(CellRef::RegExp(_)) => self.effective_builtin_proto(ih, self.regexp_proto),
-                Some(CellRef::Promise(_)) => {
-                    self.effective_builtin_proto(ih, self.promise_proto)
-                }
+                Some(CellRef::Promise(_)) => self.effective_builtin_proto(ih, self.promise_proto),
                 Some(CellRef::ArrayBuffer(_)) => {
                     self.effective_builtin_proto(ih, self.array_buffer_proto)
                 }
@@ -3392,7 +3395,10 @@ impl Vm {
                     (true, false) => "osr-fast",
                     (true, true) => "osr-speed",
                 };
-                let name = self.protos.get(pid as usize).and_then(|p| p.name.as_deref());
+                let name = self
+                    .protos
+                    .get(pid as usize)
+                    .and_then(|p| p.name.as_deref());
                 f.note_perf_map(name, pid, tier);
             }
             if installed.is_some() {
@@ -4620,9 +4626,7 @@ impl Vm {
                 && (self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
                     || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id));
             let use_sync_tier2 = self.sync_jit
-                || (has_osr
-                    && self.frames.len() <= 1
-                    && self.can_spend_sync_tier2_budget());
+                || (has_osr && self.frames.len() <= 1 && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
                 let priority = if is_baseline && optimize {

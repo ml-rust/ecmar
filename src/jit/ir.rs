@@ -1744,8 +1744,7 @@ pub fn analyze(
                         reads_other_ctx |= reg_bit(obj) | reg_bit(key);
                     }
                 }
-                OpCode::SetPropIc { obj, val, .. }
-                | OpCode::DefineOwnPropIc { obj, val, .. } => {
+                OpCode::SetPropIc { obj, val, .. } | OpCode::DefineOwnPropIc { obj, val, .. } => {
                     reads_other_ctx |= reg_bit(obj) | reg_bit(val);
                 }
                 OpCode::SetIndex { obj, key, val } => {

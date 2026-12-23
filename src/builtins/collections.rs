@@ -311,14 +311,12 @@ fn is_builtin_promise_ctor(vm: &Vm, val: JsValue) -> bool {
 }
 
 /// Formats a well-known `Symbol.<name>` property key into `buf` without heap allocation.
-fn well_known_symbol_key_in_buf<'a>(
-    vm: &Vm,
-    name: &str,
-    buf: &'a mut [u8; 32],
-) -> Option<&'a str> {
+fn well_known_symbol_key_in_buf<'a>(vm: &Vm, name: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
     let sym_ctor_h = vm.globals.get("Symbol").copied()?.as_handle()?;
     let crate::vm::ArrayPropBag::Obj(sym_bag) = vm.array_props.get(&sym_ctor_h)?;
-    let (sym_val, desc) = vm.heap.get_property_descriptor(*sym_bag, name, &vm.shapes)?;
+    let (sym_val, desc) = vm
+        .heap
+        .get_property_descriptor(*sym_bag, name, &vm.shapes)?;
     if !matches!(desc.kind, crate::property::PropertyKind::Data) {
         return None;
     }
@@ -424,8 +422,7 @@ fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
     if !matches!(iter_desc.kind, crate::property::PropertyKind::Data) {
         return false;
     }
-    let Some((values_val, values_desc)) =
-        vm.heap.get_property_descriptor(ap, "values", &vm.shapes)
+    let Some((values_val, values_desc)) = vm.heap.get_property_descriptor(ap, "values", &vm.shapes)
     else {
         return false;
     };
@@ -1205,7 +1202,12 @@ fn own_enumerable_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                 }
             }
         } else {
-            for (k, a) in vm.shapes.keys(o.shape()).iter().zip(vm.shapes.attrs(o.shape())) {
+            for (k, a) in vm
+                .shapes
+                .keys(o.shape())
+                .iter()
+                .zip(vm.shapes.attrs(o.shape()))
+            {
                 if k.is_symbol() && a.enumerable() {
                     keys.push(vm.shapes.key_name(*k).into_owned());
                 }
@@ -1567,7 +1569,7 @@ fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             }
         };
         let already_called = std::rc::Rc::new(std::cell::Cell::new(false));
-        let ac_f= std::rc::Rc::clone(&already_called);
+        let ac_f = std::rc::Rc::clone(&already_called);
         let rem_f = std::rc::Rc::clone(&remaining);
         let cap_resolve_f = cap.resolve;
         let idx = index;
@@ -2224,10 +2226,7 @@ fn map_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
 fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cb = args.first().copied().unwrap_or_else(JsValue::undefined);
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let Some(map_h) = this
-        .as_handle()
-        .filter(|h| vm.heap.map(*h).is_some())
-    else {
+    let Some(map_h) = this.as_handle().filter(|h| vm.heap.map(*h).is_some()) else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
     if !Vm::is_callable_value(cb) {
@@ -2329,10 +2328,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         .heap
         .get_own_property(iter_h, ITERATED_MAP_SLOT, &vm.shapes)
         .unwrap_or_else(JsValue::undefined);
-    let Some(map_h) = map_val
-        .as_handle()
-        .filter(|h| vm.heap.map(*h).is_some())
-    else {
+    let Some(map_h) = map_val.as_handle().filter(|h| vm.heap.map(*h).is_some()) else {
         if let Some(s) = vm.heap.host_data_mut::<MapIterState>(iter_h) {
             s.exhausted = true;
             s.last_key_bits = None;
@@ -2393,10 +2389,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
 }
 
 fn make_live_map_iterator(vm: &mut Vm, this: JsValue, kind: MapIterKind) -> EcmaResult<JsValue> {
-    if !this
-        .as_handle()
-        .is_some_and(|h| vm.heap.map(h).is_some())
-    {
+    if !this.as_handle().is_some_and(|h| vm.heap.map(h).is_some()) {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     }
     let proto = crate::builtins::iterator::map_iter_proto(vm).or(vm.iterator_proto);
@@ -2835,10 +2828,7 @@ fn set_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 
 fn set_symmetric_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     require_set_receiver(vm, this)?;
-    let Some(this_h) = this
-        .as_handle()
-        .filter(|h| vm.heap.js_set(*h).is_some())
-    else {
+    let Some(this_h) = this.as_handle().filter(|h| vm.heap.js_set(*h).is_some()) else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -2880,10 +2870,7 @@ fn set_symmetric_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 
 fn set_is_subset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     require_set_receiver(vm, this)?;
-    let Some(this_h) = this
-        .as_handle()
-        .filter(|h| vm.heap.js_set(*h).is_some())
-    else {
+    let Some(this_h) = this.as_handle().filter(|h| vm.heap.js_set(*h).is_some()) else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -2979,10 +2966,7 @@ fn set_is_superset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 
 fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     require_set_receiver(vm, this)?;
-    let Some(this_h) = this
-        .as_handle()
-        .filter(|h| vm.heap.js_set(*h).is_some())
-    else {
+    let Some(this_h) = this.as_handle().filter(|h| vm.heap.js_set(*h).is_some()) else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let other_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
@@ -3169,10 +3153,7 @@ fn set_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
 fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cb = args.first().copied().unwrap_or_else(JsValue::undefined);
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let Some(set_h) = this
-        .as_handle()
-        .filter(|h| vm.heap.js_set(*h).is_some())
-    else {
+    let Some(set_h) = this.as_handle().filter(|h| vm.heap.js_set(*h).is_some()) else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     if !Vm::is_callable_value(cb) {
@@ -3269,10 +3250,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         .heap
         .get_own_property(iter_h, ITERATED_SET_SLOT, &vm.shapes)
         .unwrap_or_else(JsValue::undefined);
-    let Some(set_h) = set_val
-        .as_handle()
-        .filter(|h| vm.heap.js_set(*h).is_some())
-    else {
+    let Some(set_h) = set_val.as_handle().filter(|h| vm.heap.js_set(*h).is_some()) else {
         if let Some(s) = vm.heap.host_data_mut::<SetIterState>(iter_h) {
             s.exhausted = true;
             s.last_val_bits = None;

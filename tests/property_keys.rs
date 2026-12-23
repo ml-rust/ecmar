@@ -152,7 +152,10 @@ fn privates_are_hidden_from_reflection_and_copies() -> EcmaResult<()> {
         r.join("|");
         "#,
     )?;
-    assert_eq!(out, "pub|pub|pub|{\"pub\":2}|pub|false|false|true|11|44|true");
+    assert_eq!(
+        out,
+        "pub|pub|pub|{\"pub\":2}|pub|false|false|true|11|44|true"
+    );
     Ok(())
 }
 

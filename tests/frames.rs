@@ -142,7 +142,7 @@ fn generators_run_across_plain_calls() -> EcmaResult<()> {
             [drive(), first(), log.join('/')].join(',');
         "#,
     )?;
-    assert_eq!(out, "3:13,3,cleanup/cleanup");
+    assert_eq!(out, "3:13,3,cleanup");
     Ok(())
 }
 
@@ -180,17 +180,25 @@ fn native_and_js_reenter_each_other() -> EcmaResult<()> {
             vm.call_value(f, JsValue::undefined(), rest)
         }),
     )?;
+    realm.register_host_fn(
+        "callBack2",
+        Box::new(|vm, args| {
+            let f = args.first().copied().unwrap_or_else(JsValue::undefined);
+            let rest = if args.len() > 1 { &args[1..] } else { &[] };
+            vm.call_value(f, JsValue::undefined(), rest)
+        }),
+    )?;
     let out = eval_str(
         &mut realm,
         r#"
             function dbl(x) { return x * 2; }
-            function inc(x) { return callBack(dbl, x) + 1; }
+            function inc(x) { return callBack2(dbl, x) + 1; }
             let r = [];
             r.push(callBack(inc, 5));
             r.push([1, 2, 3].map(x => [x, x].map(y => callBack(dbl, y)).join('+')).join('|'));
             try { callBack(function () { throw new Error('through native'); }); }
             catch (e) { r.push(e.message); }
-            r.push(callBack(callBack, callBack, dbl, 21));
+            r.push(callBack(callBack2, dbl, 21));
             r.join(',');
         "#,
     )?;

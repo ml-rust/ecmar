@@ -677,7 +677,11 @@ impl Vm {
         if !self.match_proto_ic_receiver(&entry, handle) {
             return None;
         }
-        if !self.heap.obj(entry.holder_handle).is_some_and(|h| !h.is_dict()) {
+        if !self
+            .heap
+            .obj(entry.holder_handle)
+            .is_some_and(|h| !h.is_dict())
+        {
             return None;
         }
         self.stats.ic_hits += 1;
@@ -1268,8 +1272,10 @@ impl Vm {
                     match name {
                         "buffer" => return Ok(JsValue::from_handle(dv.buffer)),
                         "byteOffset" => {
-                            let detached =
-                                self.heap.array_buffer(dv.buffer).is_some_and(|b| b.detached);
+                            let detached = self
+                                .heap
+                                .array_buffer(dv.buffer)
+                                .is_some_and(|b| b.detached);
                             let buf_len = self.heap.buffer_bytes(dv.buffer).map_or(0, <[u8]>::len);
                             let out_of_bounds = if dv.auto_length {
                                 dv.byte_offset > buf_len
@@ -1286,8 +1292,10 @@ impl Vm {
                             return Ok(Self::number_to_value(off as f64));
                         }
                         "byteLength" => {
-                            let detached =
-                                self.heap.array_buffer(dv.buffer).is_some_and(|b| b.detached);
+                            let detached = self
+                                .heap
+                                .array_buffer(dv.buffer)
+                                .is_some_and(|b| b.detached);
                             let buf_len = self.heap.buffer_bytes(dv.buffer).map_or(0, <[u8]>::len);
                             let len = if detached {
                                 0
@@ -1647,7 +1655,8 @@ impl Vm {
         let slot = match self.heap.obj(bag) {
             Some(o) => {
                 if let Some(dict) = o.dict() {
-                    dict.get_index_str(&self.shapes.atoms, name).map(|i| i as u32)
+                    dict.get_index_str(&self.shapes.atoms, name)
+                        .map(|i| i as u32)
                 } else {
                     self.shapes.lookup(o.shape(), name)
                 }
@@ -2163,9 +2172,9 @@ impl Vm {
                     Some(k) => k,
                     None => self.shapes.atoms.key(name),
                 };
-                let slot = self
-                    .heap
-                    .define_property_key(handle, key, val, desc, &mut self.shapes)?;
+                let slot =
+                    self.heap
+                        .define_property_key(handle, key, val, desc, &mut self.shapes)?;
                 self.sync_global_this_write(handle, name, val);
                 let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
                     match self.heap.obj(handle) {
@@ -3021,7 +3030,8 @@ impl Vm {
                 let (own_slot, proto) = match self.heap.obj(handle) {
                     Some(o) => {
                         let slot = if let Some(dict) = o.dict() {
-                            dict.get_index_str(&self.shapes.atoms, &name).map(|i| i as u32)
+                            dict.get_index_str(&self.shapes.atoms, &name)
+                                .map(|i| i as u32)
                         } else {
                             self.shapes.lookup(o.shape(), &name)
                         };
@@ -4122,26 +4132,43 @@ impl Vm {
         let Some(o) = self.heap.obj(handle) else {
             return Vec::new();
         };
+        let mut indices: Vec<(u32, bool)> = Vec::new();
+        let mut strings: Vec<(String, bool)> = Vec::new();
         if let Some(dict) = o.dict() {
-            dict.entries
-                .iter()
-                .filter(|(k, _, _)| !k.is_symbol() && !k.is_private())
-                .map(|(k, _, desc)| {
-                    (
-                        self.shapes.key_name(*k).into_owned(),
-                        desc.is_none_or(|d| d.attrs.enumerable),
-                    )
-                })
-                .collect()
+            for (k, _, desc) in &dict.entries {
+                let enumerable = desc.is_none_or(|d| d.attrs.enumerable);
+                match *k {
+                    PropertyKey::Index(i) => indices.push((i, enumerable)),
+                    PropertyKey::String(_) => {
+                        strings.push((self.shapes.key_name(*k).into_owned(), enumerable));
+                    }
+                    PropertyKey::Symbol(_) | PropertyKey::Private(_) => {}
+                }
+            }
         } else {
-            self.shapes
+            for (k, a) in self
+                .shapes
                 .keys(o.shape())
                 .iter()
                 .zip(self.shapes.attrs(o.shape()))
-                .filter(|(k, _)| !k.is_symbol() && !k.is_private())
-                .map(|(k, a)| (self.shapes.key_name(*k).into_owned(), a.enumerable()))
-                .collect()
+            {
+                let enumerable = a.enumerable();
+                match *k {
+                    PropertyKey::Index(i) => indices.push((i, enumerable)),
+                    PropertyKey::String(_) => {
+                        strings.push((self.shapes.key_name(*k).into_owned(), enumerable));
+                    }
+                    PropertyKey::Symbol(_) | PropertyKey::Private(_) => {}
+                }
+            }
         }
+        indices.sort_unstable_by_key(|(i, _)| *i);
+        let mut out = Vec::with_capacity(indices.len() + strings.len());
+        for (i, enumerable) in indices {
+            out.push((i.to_string(), enumerable));
+        }
+        out.extend(strings);
+        out
     }
 
     /// Returns the immediate prototype handle of a non-proxy object handle for `for..in`.
@@ -4165,9 +4192,7 @@ impl Vm {
                     .flatten()
                     .or(self.typed_array_proto),
             ),
-            Some(CellRef::Promise(_)) => {
-                self.effective_builtin_proto(handle, self.promise_proto)
-            }
+            Some(CellRef::Promise(_)) => self.effective_builtin_proto(handle, self.promise_proto),
             Some(CellRef::Map(_)) => self.effective_builtin_proto(handle, self.map_proto),
             Some(CellRef::Set(_)) => self.effective_builtin_proto(handle, self.set_proto),
             Some(CellRef::RegExp(_)) => self.effective_builtin_proto(handle, self.regexp_proto),
@@ -4690,9 +4715,7 @@ impl Vm {
                 }
                 if let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&h).copied() {
                     let deleted = self.heap.remove_property(bag, &name, &mut self.shapes)?;
-                    if deleted
-                        && self.heap.obj(bag).is_some_and(|o| o.is_prototype())
-                    {
+                    if deleted && self.heap.obj(bag).is_some_and(|o| o.is_prototype()) {
                         self.bump_proto_epoch();
                     }
                     return Ok(deleted);
@@ -4806,9 +4829,7 @@ impl Vm {
                         )?;
                         return Ok(true);
                     }
-                    if deleted
-                        && self.heap.obj(bag).is_some_and(|o| o.is_prototype())
-                    {
+                    if deleted && self.heap.obj(bag).is_some_and(|o| o.is_prototype()) {
                         self.bump_proto_epoch();
                     }
                     return Ok(deleted);
@@ -4855,9 +4876,7 @@ impl Vm {
                         )?;
                         return Ok(true);
                     }
-                    if deleted
-                        && self.heap.obj(bag).is_some_and(|o| o.is_prototype())
-                    {
+                    if deleted && self.heap.obj(bag).is_some_and(|o| o.is_prototype()) {
                         self.bump_proto_epoch();
                     }
                     return Ok(deleted);

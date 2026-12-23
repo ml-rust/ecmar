@@ -5,9 +5,7 @@
 //! set. Every handle store into a cell must go through these functions.
 
 use super::collector::Gc;
-use super::header::{
-    CellState, STATE_SHIFT, word1_with_proto, word1_with_storage,
-};
+use super::header::{CellState, STATE_SHIFT, word1_with_proto, word1_with_storage};
 use super::value_bits::is_handle_value;
 
 impl Gc {

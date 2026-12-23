@@ -1344,7 +1344,7 @@ impl Parser {
             self.loop_depth = 0;
             self.switch_depth = 0;
             self.active_labels.clear();
-            let m_res = (|| {
+            let m_res: EcmaResult<_> = (|| {
                 let params = self.parse_params()?;
                 self.in_async_params = false;
                 let body = self.parse_function_body()?;

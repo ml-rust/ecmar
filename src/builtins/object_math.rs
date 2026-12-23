@@ -424,9 +424,7 @@ pub(crate) fn obj_proto_to_string(
     };
     if fn_handle.kind() == HeapKind::Function {
         let fn_proto = match vm.heap.func(fn_handle) {
-            Some(f) if f.is_async() && f.is_generator() => {
-                vm.async_generator_fn_proto
-            }
+            Some(f) if f.is_async() && f.is_generator() => vm.async_generator_fn_proto,
             Some(f) if f.is_generator() => vm.generator_fn_proto,
             Some(f) if f.is_async() => vm.async_fn_proto,
             _ => None,
@@ -1543,7 +1541,14 @@ fn plain_object_fast_shape(vm: &Vm, h: Handle) -> Option<(crate::shape::ShapeId,
         let crate::atom::PropertyKey::String(a) = *k else {
             return None;
         };
-        if vm.shapes.atoms.str(a).as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        if vm
+            .shapes
+            .atoms
+            .str(a)
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+        {
             return None;
         }
     }
@@ -1876,9 +1881,15 @@ fn own_enumerable_keys_with_symbols(vm: &Vm, src_val: JsValue, src_h: Handle) ->
                 }
             }
         } else {
-            for (k, a) in vm.shapes.keys(o.shape()).iter().zip(vm.shapes.attrs(o.shape())) {
+            for (k, a) in vm
+                .shapes
+                .keys(o.shape())
+                .iter()
+                .zip(vm.shapes.attrs(o.shape()))
+            {
                 if k.is_symbol() && a.enumerable() {
                     keys.push(vm.shapes.key_name(*k).into_owned());
+                }
             }
         }
     }
@@ -1952,9 +1963,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     vm.is_virtual_alloc_proto_clean()
                         || op.is_some_and(|p| {
                             vm.heap.obj(p).is_some_and(|pobj| {
-                                pobj.shape().is_plain()
-                                    && !pobj.is_dict()
-                                    && pobj.proto().is_none()
+                                pobj.shape().is_plain() && !pobj.is_dict() && pobj.proto().is_none()
                             })
                         })
                 }
@@ -1963,9 +1972,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         };
         if target_is_plain
             && let Some((src_shape, src_len)) = match vm.heap.obj(src_h) {
-                Some(sobj)
-                    if !sobj.is_dict() && sobj.shape().is_plain_public() =>
-                {
+                Some(sobj) if !sobj.is_dict() && sobj.shape().is_plain_public() => {
                     Some((sobj.shape(), sobj.slot_len() as usize))
                 }
                 _ => None,
@@ -2710,7 +2717,7 @@ fn apply_array_set_length(vm: &mut Vm, array_h: Handle, desc_val: JsValue) -> Ec
                             crate::atom::PropertyKey::Index(i) if i >= new_len => {
                                 Some((i, i.to_string()))
                             }
-                            _ => None
+                            _ => None,
                         })
                         .collect()
                 }
@@ -4439,9 +4446,7 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                     .iter()
                     .zip(vm.shapes.attrs(o.shape()))
                     .filter(|(k, _)| !k.is_private())
-                    .all(|(_, a)| {
-                        !a.configurable() && (a.is_accessor() || !a.writable())
-                })
+                    .all(|(_, a)| !a.configurable() && (a.is_accessor() || !a.writable()))
             }
         }
         _ => false,

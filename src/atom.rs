@@ -252,13 +252,13 @@ mod tests {
     #[test]
     fn private_keys_do_not_alias_string_keys() {
         let mut t = AtomTable::new();
-        let s = t.key("#x\0001");
-        let p = t.private_key("#x\0001");
+        let s = t.key("#x\x00001");
+        let p = t.private_key("#x\x00001");
         assert_ne!(s, p);
         assert!(p.is_private());
         assert_eq!(s.to_private(), Some(p));
-        assert_eq!(t.lookup_private_key("#x\0001"), Some(p));
-        assert_eq!(t.name(p), "#x\0001");
+        assert_eq!(t.lookup_private_key("#x\x00001"), Some(p));
+        assert_eq!(t.name(p), "#x\x00001");
         assert_eq!(PropertyKey::Index(1).to_private(), None);
     }
 

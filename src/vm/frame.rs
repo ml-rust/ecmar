@@ -618,7 +618,9 @@ mod tests {
         s.pop();
         let b = s.push(frame(1));
         assert!(s.extras(b).is_none());
-        let rec = s.extras_or_alloc(b).map(|e| (e.is_empty(), e.try_stack.capacity()));
+        let rec = s
+            .extras_or_alloc(b)
+            .map(|e| (e.is_empty(), e.try_stack.capacity()));
         assert_eq!(rec.map(|r| r.0), Some(true));
         assert!(rec.is_some_and(|r| r.1 >= 1));
         assert_eq!(s.extras_pool_len(), 1);

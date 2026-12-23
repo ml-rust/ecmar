@@ -747,10 +747,7 @@ mod tests {
                 JsValue::from_bool(true)
             );
             assert_eq!(wm_get(&mut vm, wm, &[k]).expect("live wm get"), v);
-            assert!(
-                vm.heap.is_live(vh),
-                "ephemeron value must remain alive"
-            );
+            assert!(vm.heap.is_live(vh), "ephemeron value must remain alive");
             assert_eq!(
                 ws_has(&mut vm, ws, &[k]).expect("live ws has"),
                 JsValue::from_bool(true)

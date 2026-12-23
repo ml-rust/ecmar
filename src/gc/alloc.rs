@@ -14,9 +14,7 @@
 use super::block::{BLOCK_BYTES, BLOCK_WORDS, BlockUse, SweepState, block_start};
 use super::collector::{AllocCursor, CellInit, Gc};
 use super::error::GcError;
-use super::header::{
-    CellState, HEADER_WORDS, LARGE_SIZE_CLASS, encode_word0, encode_word1,
-};
+use super::header::{CellState, HEADER_WORDS, LARGE_SIZE_CLASS, encode_word0, encode_word1};
 use super::policy::Collection;
 use super::size_class::{NUM_SIZE_CLASSES, SizeClass};
 use super::trace::GcHost;
@@ -109,10 +107,17 @@ impl Gc {
         self.arena.write(
             cell,
             0,
-            encode_word0(init.shape, init.kind, CellState::New, class.index(), init.flags),
+            encode_word0(
+                init.shape,
+                init.kind,
+                CellState::New,
+                class.index(),
+                init.flags,
+            ),
         );
         self.arena.write(cell, 1, encode_word1(init.proto, 0));
-        self.arena.zero(cell, HEADER_WORDS, class.words() - HEADER_WORDS);
+        self.arena
+            .zero(cell, HEADER_WORDS, class.words() - HEADER_WORDS);
     }
 
     /// Steps 2 and 3: installs a new free run for `class`. Returns `false` when none exists.
@@ -188,7 +193,8 @@ impl Gc {
         let Some(scan) = self.space.meta(b).map(|m| u32::from(m.scan)) else {
             return false;
         };
-        let is_free = |gc: &Self, i: u32| gc.arena.state_bits(start + i * w) == CellState::Free.bits();
+        let is_free =
+            |gc: &Self, i: u32| gc.arena.state_bits(start + i * w) == CellState::Free.bits();
         let mut i = scan;
         while i < cells && !is_free(self, i) {
             i += 1;
@@ -265,7 +271,13 @@ impl Gc {
         self.arena.write(
             cell,
             0,
-            encode_word0(init.shape, init.kind, CellState::New, LARGE_SIZE_CLASS, init.flags),
+            encode_word0(
+                init.shape,
+                init.kind,
+                CellState::New,
+                LARGE_SIZE_CLASS,
+                init.flags,
+            ),
         );
         self.arena.write(cell, 1, encode_word1(init.proto, 0));
         self.arena.zero(cell, HEADER_WORDS, words - HEADER_WORDS);
@@ -313,7 +325,10 @@ mod tests {
             .with_flags(crate::gc::header::CellFlags::EXTENSIBLE);
         let a = gc.alloc(&mut host, 10, init)?;
         let h = gc.header(a).ok_or("header")?;
-        assert_eq!((h.kind, h.shape, h.proto, h.storage), (9, 77, BLOCK_WORDS, 0));
+        assert_eq!(
+            (h.kind, h.shape, h.proto, h.storage),
+            (9, 77, BLOCK_WORDS, 0)
+        );
         assert!(h.flags.contains(crate::gc::header::CellFlags::EXTENSIBLE));
         for off in 2..10 {
             assert_eq!(gc.read(a, off), 0);
@@ -377,7 +392,10 @@ mod tests {
         // Nothing is freed until the allocator reaches the block.
         assert!(host.freed.is_empty());
         let x = gc.alloc(&mut host, 4, node(0))?;
-        assert_eq!(gc.block_meta(b).map(BlockMeta::sweep_state), Some(SweepState::Swept));
+        assert_eq!(
+            gc.block_meta(b).map(BlockMeta::sweep_state),
+            Some(SweepState::Swept)
+        );
         assert_eq!(x, cells[1]);
         let class = SizeClass::for_words(4).ok_or("class")?;
         // The first run is cells 1..3.
@@ -389,7 +407,10 @@ mod tests {
         assert_eq!(z, cells[5]);
         let mut freed: Vec<u32> = host.freed.iter().map(|&(c, _)| c).collect();
         freed.sort_unstable();
-        assert_eq!(freed, vec![cells[1], cells[2], cells[5], cells[6], cells[7]]);
+        assert_eq!(
+            freed,
+            vec![cells[1], cells[2], cells[5], cells[6], cells[7]]
+        );
         Ok(())
     }
 
@@ -400,7 +421,10 @@ mod tests {
         let a = gc.alloc(&mut host, 4, node(0))?;
         gc.collect(&mut host, Collection::Full);
         gc.finish_sweeping(&mut host);
-        assert_eq!(gc.block_meta(a >> 11).map(BlockMeta::usage), Some(BlockUse::Empty));
+        assert_eq!(
+            gc.block_meta(a >> 11).map(BlockMeta::usage),
+            Some(BlockUse::Empty)
+        );
         assert_eq!(host.freed, vec![(a, crate::gc::test_host::KIND_NODE)]);
         // The released block serves another size class.
         let b = gc.alloc(&mut host, 6, node(0))?;

@@ -2002,11 +2002,7 @@ pub(crate) fn str_replace_plain(
     if owned_needle.is_none()
         && owned_rep.is_none()
         && let (Some(sh), Some(rh)) = (search.as_handle(), rep_arg.as_handle())
-        && let (
-            Some(js_s),
-            Some(js_needle),
-            Some(js_rep),
-        ) = (
+        && let (Some(js_s), Some(js_needle), Some(js_rep)) = (
             vm.heap.js_string(receiver_handle),
             vm.heap.js_string(sh),
             vm.heap.js_string(rh),

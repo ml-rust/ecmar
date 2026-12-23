@@ -3,7 +3,8 @@
 use super::block::BLOCK_WORDS;
 
 /// Cell sizes in words, header included, ascending.
-pub const SIZE_CLASS_WORDS: [u32; 15] = [4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128, 192, 256];
+pub const SIZE_CLASS_WORDS: [u32; 15] =
+    [4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128, 192, 256];
 
 /// Number of small size classes.
 pub const NUM_SIZE_CLASSES: usize = SIZE_CLASS_WORDS.len();
@@ -114,8 +115,17 @@ mod tests {
             assert_eq!(class.bytes(), u64::from(class.words()) * 8);
         }
         assert_eq!(SizeClass::from_index(15), None);
-        assert_eq!(SizeClass::for_words(4).map(SizeClass::cells_per_block), Some(512));
-        assert_eq!(SizeClass::for_words(6).map(SizeClass::cells_per_block), Some(341));
-        assert_eq!(SizeClass::for_words(256).map(SizeClass::cells_per_block), Some(8));
+        assert_eq!(
+            SizeClass::for_words(4).map(SizeClass::cells_per_block),
+            Some(512)
+        );
+        assert_eq!(
+            SizeClass::for_words(6).map(SizeClass::cells_per_block),
+            Some(341)
+        );
+        assert_eq!(
+            SizeClass::for_words(256).map(SizeClass::cells_per_block),
+            Some(8)
+        );
     }
 }
