@@ -3621,16 +3621,22 @@ impl Vm {
         if self.jit_code_has_room(estimate) {
             return true;
         }
-        self.code_cache_full = true;
-        self.stats.jit_compiles_skipped_no_room =
-            self.stats.jit_compiles_skipped_no_room.saturating_add(1);
+        self.mark_code_cache_full();
+        let skipped = self.stats.jit_compiles_skipped_no_room.saturating_add(1);
+        self.stats.jit_compiles_skipped_no_room = skipped;
+        if (skipped & crate::vm::state::CODE_RECLAIM_CHECK_MASK) == 0 {
+            let now_ms = self.jit_clock_now_ms();
+            if now_ms.saturating_sub(self.last_code_reclaim_ms) >= self.code_reclaim_wait_ms {
+                self.code_reclaim_due = true;
+            }
+        }
         false
     }
 
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn note_jit_no_room(&mut self) {
-        self.code_cache_full = true;
+        self.mark_code_cache_full();
         self.stats.jit_compiles_failed_no_room =
             self.stats.jit_compiles_failed_no_room.saturating_add(1);
     }
@@ -10292,6 +10298,372 @@ mod code_cache_limit_tests {
                 || realm2.vm().stats.jit_compiles_skipped_no_room > 0
                 || realm2.vm().stats.jit_compiles_failed_no_room > 0,
             "realm 2 should observe the exhausted process-wide JIT limit"
+        );
+        Ok(())
+    }
+
+    thread_local! {
+        static FAKE_CLOCK_MS: Cell<u64> = const { Cell::new(0) };
+        static FAKE_CLOCK_READS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn fake_clock_now_ms() -> u64 {
+        FAKE_CLOCK_READS.with(|r| r.set(r.get().saturating_add(1)));
+        FAKE_CLOCK_MS.with(Cell::get)
+    }
+
+    fn reset_fake_clock(ms: u64) {
+        FAKE_CLOCK_MS.with(|t| t.set(ms));
+        FAKE_CLOCK_READS.with(|r| r.set(0));
+    }
+
+    fn set_fake_clock(ms: u64) {
+        FAKE_CLOCK_MS.with(|t| t.set(ms));
+    }
+
+    fn fake_clock_reads() -> u64 {
+        FAKE_CLOCK_READS.with(Cell::get)
+    }
+
+    #[test]
+    fn timer_reclaim_evicts_cold_code_without_full_gc_and_compiles_new_hot_fn() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(512 * 1024))?;
+        reset_fake_clock(0);
+        realm.vm_mut().jit_clock_fn = fake_clock_now_ms;
+
+        realm.eval("globalThis.__coldA = [];")?;
+        for i in 0..300 {
+            let max_bytes = realm.vm().code_arena.max_bytes();
+            let alloc = realm.vm().code_arena.allocated_bytes();
+            if realm.vm().code_cache_full || alloc.saturating_mul(4) > max_bytes.saturating_mul(3) {
+                break;
+            }
+            let name = format!("coldA_{i}");
+            let src = format!(
+                "{}\nglobalThis.__coldA.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                define_hot_fn_src(&name, i)
+            );
+            let _ = realm.eval(&src)?;
+        }
+        assert!(compiled_fn_count(realm.vm()) > 0);
+
+        // Initial clean-up clears `used = false` and records current full_gc_runs.
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+
+        // Keep cache marked full with no full GC pending.
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().code_reclaim_due = false;
+        realm.vm_mut().code_reclaim_wait_ms = crate::vm::state::CODE_RECLAIM_INITIAL_WAIT_MS;
+        let full_gc_before = realm.vm().heap.full_gc_runs();
+        let cleanups_before = realm.vm().stats.jit_code_cleanups;
+        let evicted_before = realm.vm().stats.jit_code_evicted_fns;
+        realm.vm_mut().stats.jit_compiles_skipped_no_room = 0;
+
+        // Advance fake clock past 500 ms and issue exactly 4,096 refusals.
+        set_fake_clock(realm.vm().last_code_reclaim_ms + 500);
+        for _ in 0..4_095 {
+            assert!(!realm.vm_mut().check_jit_code_room(1024));
+            assert!(!realm.vm().code_reclaim_due);
+        }
+        assert!(!realm.vm_mut().check_jit_code_room(1024));
+        assert!(realm.vm().code_reclaim_due);
+
+        realm.vm_mut().gc_safepoint()?;
+
+        assert_eq!(realm.vm().stats.jit_code_cleanups, cleanups_before + 1);
+        assert_eq!(realm.vm().heap.full_gc_runs(), full_gc_before);
+        assert!(
+            realm.vm().stats.jit_code_evicted_fns > evicted_before,
+            "timer clean-up should evict cold functions"
+        );
+        assert!(!realm.vm().code_reclaim_due);
+
+        let new_hot_src = format!(
+            "{}\nfor (let r = 0; r < 8; r++) {{ timerNewHot(r); }}",
+            define_hot_fn_src("timerNewHot", 9999)
+        );
+        let _ = realm.eval(&new_hot_src)?;
+        let Some(new_pid) = find_proto_id(realm.vm(), "timerNewHot") else {
+            return Err(EcmaError::TypeError("missing timerNewHot proto".into()));
+        };
+        assert!(
+            realm
+                .vm()
+                .jit_table
+                .get(new_pid)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.compiled.is_some()),
+            "new hot function should compile after timer clean-up frees room"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timer_reclaim_all_hot_backs_off_to_8s_cap() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(512 * 1024))?;
+        reset_fake_clock(0);
+        realm.vm_mut().jit_clock_fn = fake_clock_now_ms;
+
+        realm.eval("globalThis.__allHot = [];")?;
+        for i in 0..300 {
+            let max_bytes = realm.vm().code_arena.max_bytes();
+            let alloc = realm.vm().code_arena.allocated_bytes();
+            if realm.vm().code_cache_full || alloc.saturating_mul(4) > max_bytes.saturating_mul(3) {
+                break;
+            }
+            let name = format!("allHot_{i}");
+            let src = format!(
+                "{}\nglobalThis.__allHot.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                define_hot_fn_src(&name, i)
+            );
+            let _ = realm.eval(&src)?;
+        }
+        assert!(compiled_fn_count(realm.vm()) > 0);
+
+        let full_gc_before = realm.vm().heap.full_gc_runs();
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().code_reclaim_ran_for_full_gc = Some(full_gc_before);
+        realm.vm_mut().code_reclaim_due = false;
+        realm.vm_mut().last_code_reclaim_ms = 0;
+        realm.vm_mut().code_reclaim_wait_ms = crate::vm::state::CODE_RECLAIM_INITIAL_WAIT_MS;
+        realm.vm_mut().stats.jit_compiles_skipped_no_room = 0;
+        let evicted_before = realm.vm().stats.jit_code_evicted_fns;
+
+        let expected_waits = [500_u64, 1_000, 2_000, 4_000, 8_000, 8_000];
+        for &wait_ms in &expected_waits {
+            // Mark every compiled entry hot so nothing is evicted.
+            for entry in realm.vm_mut().jit_table.iter_mut().flatten() {
+                if entry.compiled.is_some() {
+                    entry.used = true;
+                }
+            }
+            for entry in realm.vm_mut().osr_unboxed_cache.values_mut() {
+                if entry.compiled.is_some() {
+                    entry.used = true;
+                }
+            }
+            for entry in realm.vm_mut().osr_boxed_cache.values_mut() {
+                if entry.compiled.is_some() {
+                    entry.used = true;
+                }
+            }
+
+            assert_eq!(realm.vm().code_reclaim_wait_ms, wait_ms);
+            let base_ms = realm.vm().last_code_reclaim_ms;
+
+            // Just before wait expires, 4,096 refusals must not schedule a clean-up.
+            set_fake_clock(base_ms + wait_ms - 1);
+            for _ in 0..4_096 {
+                assert!(!realm.vm_mut().check_jit_code_room(1024));
+            }
+            assert!(!realm.vm().code_reclaim_due);
+
+            // At the wait boundary, 4,096 refusals schedule a timer clean-up.
+            set_fake_clock(base_ms + wait_ms);
+            for _ in 0..4_096 {
+                assert!(!realm.vm_mut().check_jit_code_room(1024));
+            }
+            assert!(realm.vm().code_reclaim_due);
+
+            realm.vm_mut().gc_safepoint()?;
+            assert!(!realm.vm().code_reclaim_due);
+            assert!(realm.vm().code_cache_full);
+        }
+
+        assert_eq!(realm.vm().code_reclaim_wait_ms, 8_000);
+        assert_eq!(realm.vm().stats.jit_code_evicted_fns, evicted_before);
+        assert_eq!(realm.vm().heap.full_gc_runs(), full_gc_before);
+        Ok(())
+    }
+
+    #[test]
+    fn timer_reclaim_does_not_change_full_gc_runs() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(512 * 1024))?;
+        reset_fake_clock(0);
+        realm.vm_mut().jit_clock_fn = fake_clock_now_ms;
+
+        fill_until_full(realm.vm_mut(), "noGcFill", 400)?;
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+
+        let full_gc_before = realm.vm().heap.full_gc_runs();
+        let cleanups_before = realm.vm().stats.jit_code_cleanups;
+
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().code_reclaim_due = false;
+        realm.vm_mut().stats.jit_compiles_skipped_no_room = 0;
+        set_fake_clock(realm.vm().last_code_reclaim_ms + 1_000);
+        for _ in 0..4_096 {
+            assert!(!realm.vm_mut().check_jit_code_room(1024));
+        }
+        assert!(realm.vm().code_reclaim_due);
+
+        realm.vm_mut().gc_safepoint()?;
+
+        assert_eq!(realm.vm().stats.jit_code_cleanups, cleanups_before + 1);
+        assert_eq!(realm.vm().heap.full_gc_runs(), full_gc_before);
+        Ok(())
+    }
+
+    #[test]
+    fn timer_reclaim_while_jit_on_stack_defers_release() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(512 * 1024))?;
+        reset_fake_clock(0);
+        realm.vm_mut().jit_clock_fn = fake_clock_now_ms;
+
+        let saw_active = Rc::new(Cell::new(false));
+        let full_gc_delta = Rc::new(Cell::new(0_u64));
+        let active_ref = Rc::clone(&saw_active);
+        let gc_ref = Rc::clone(&full_gc_delta);
+
+        realm.register_host_fn(
+            "__timerReclaimNow",
+            Box::new(move |vm, _args| {
+                if vm.jit_code_active() {
+                    active_ref.set(true);
+                }
+                let gc_before = vm.heap.full_gc_runs();
+                vm.code_cache_full = true;
+                vm.code_reclaim_ran_for_full_gc = Some(gc_before);
+                vm.code_reclaim_due = true;
+                vm.gc_safepoint()?;
+                gc_ref.set(vm.heap.full_gc_runs().saturating_sub(gc_before));
+                Ok(JsValue::undefined())
+            }),
+        )?;
+
+        let src = r#"
+            function activeTarget(n, fire) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = (s + i) | 0;
+                    if (fire && i === n - 1) __timerReclaimNow();
+                }
+                return s;
+            }
+            for (let i = 0; i < 8; i++) activeTarget(10, false);
+            activeTarget(500, true);
+        "#;
+        // Fill enough cold code above 3/4 so the timer clean-up retires compiled code while active.
+        realm.eval("globalThis.__deferCold = [];")?;
+        for i in 0..300 {
+            let max_bytes = realm.vm().code_arena.max_bytes();
+            let alloc = realm.vm().code_arena.allocated_bytes();
+            if realm.vm().code_cache_full || alloc.saturating_mul(4) > max_bytes.saturating_mul(3) {
+                break;
+            }
+            let name = format!("deferCold_{i}");
+            let fill_src = format!(
+                "{}\nglobalThis.__deferCold.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                define_hot_fn_src(&name, 2000 + i)
+            );
+            let _ = realm.eval(&fill_src)?;
+        }
+
+        // First clean-up clears `used = false` so cold entries are eligible for timer eviction.
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+
+        let res = realm.eval(src)?;
+        let expected = (0_i64..500).sum::<i64>() as f64;
+        assert_eq!(res.as_number(), Some(expected));
+        assert!(
+            saw_active.get(),
+            "expected timer clean-up to run while jit_code_active() was true"
+        );
+        assert_eq!(full_gc_delta.get(), 0);
+        assert!(!realm.vm().jit_code_active());
+
+        realm.vm_mut().clear_retired_jit_if_idle();
+        assert!(realm.vm().jit_retired_code.is_empty());
+        if !realm.vm().code_cache_full {
+            assert_eq!(
+                realm.vm().code_reclaim_wait_ms,
+                crate::vm::state::CODE_RECLAIM_INITIAL_WAIT_MS
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_refused_compile_never_reads_clock() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(16 * 1024 * 1024))?;
+        reset_fake_clock(1_234);
+        realm.vm_mut().jit_clock_fn = fake_clock_now_ms;
+
+        let src = r#"
+            function roomy(x) {
+                let s = x;
+                for (let i = 0; i < 8; i++) s = (s + i * 3) | 0;
+                return s;
+            }
+            let total = 0;
+            for (let i = 0; i < 50; i++) total += roomy(i);
+            total;
+        "#;
+        let _ = realm.eval(src)?;
+
+        assert_eq!(realm.vm().stats.jit_compiles_skipped_no_room, 0);
+        assert_eq!(
+            fake_clock_reads(),
+            0,
+            "clock must never be read when no compile is refused"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_gc_reclaim_above_three_quarters_does_not_run_second_full_gc() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(512 * 1024))?;
+        realm.eval("globalThis.__hotKeep = [];")?;
+        for i in 0..300 {
+            let max_bytes = realm.vm().code_arena.max_bytes();
+            let alloc = realm.vm().code_arena.allocated_bytes();
+            if realm.vm().code_cache_full || alloc.saturating_mul(4) >= max_bytes.saturating_mul(3)
+            {
+                break;
+            }
+            let name = format!("hotKeep_{i}");
+            let src = format!(
+                "{}\nglobalThis.__hotKeep.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                define_hot_fn_src(&name, 3000 + i)
+            );
+            let _ = realm.eval(&src)?;
+        }
+        let max_bytes = realm.vm().code_arena.max_bytes();
+        let alloc = realm.vm().code_arena.allocated_bytes();
+        assert!(
+            alloc.saturating_mul(4) >= max_bytes.saturating_mul(3),
+            "expected cache at or above 3/4 before test GC"
+        );
+
+        // Mark all compiled entries hot so clean-up releases nothing.
+        for entry in realm.vm_mut().jit_table.iter_mut().flatten() {
+            if entry.compiled.is_some() {
+                entry.used = true;
+            }
+        }
+        realm.vm_mut().code_cache_full = false;
+        realm.vm_mut().code_reclaim_first_full_pending = false;
+        realm.vm_mut().code_reclaim_due = false;
+        realm.vm_mut().code_reclaim_ran_for_full_gc = Some(realm.vm().heap.full_gc_runs());
+
+        let full_gc_before = realm.vm().heap.full_gc_runs();
+        let cleanups_before = realm.vm().stats.jit_code_cleanups;
+
+        // One normal full GC followed by a safepoint should trigger exactly one clean-up
+        // without causing a second full GC.
+        realm.vm_mut().collect_garbage();
+        realm.vm_mut().gc_safepoint()?;
+
+        assert_eq!(realm.vm().heap.full_gc_runs(), full_gc_before + 1);
+        assert_eq!(realm.vm().stats.jit_code_cleanups, cleanups_before + 1);
+        assert_eq!(
+            realm.vm().code_reclaim_ran_for_full_gc,
+            Some(full_gc_before + 1)
         );
         Ok(())
     }

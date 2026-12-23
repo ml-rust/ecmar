@@ -615,6 +615,23 @@ pub struct GlobalIcEntry {
     pub value: JsValue,
 }
 
+/// Initial wait in milliseconds before retrying code cache clean-up while full.
+#[cfg(feature = "jit")]
+pub(crate) const CODE_RECLAIM_INITIAL_WAIT_MS: u64 = 500;
+/// Maximum backed-off wait in milliseconds between timer-triggered code clean-ups.
+#[cfg(feature = "jit")]
+pub(crate) const CODE_RECLAIM_MAX_WAIT_MS: u64 = 8_000;
+/// Bitmask for checking the clock every 4,096 refused compiles while `code_cache_full` is set.
+#[cfg(feature = "jit")]
+pub(crate) const CODE_RECLAIM_CHECK_MASK: u64 = 4_095;
+
+#[cfg(feature = "jit")]
+pub(crate) fn default_jit_clock_ms() -> u64 {
+    static START: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Core ECMAScript execution engine.
 pub struct Vm {
     /// Bounded mark-sweep heap.
@@ -885,6 +902,22 @@ pub struct Vm {
     /// `heap.full_gc_runs()` value recorded after the most recent `reclaim_code` pass.
     #[cfg(feature = "jit")]
     pub(crate) code_reclaim_ran_for_full_gc: Option<u64>,
+    /// Monotonic millisecond clock hook used for timer-triggered code cache clean-up retries.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_clock_fn: fn() -> u64,
+    /// Set when `code_cache_full` transitions from `false` to `true`, so the first clean-up
+    /// after filling runs a full GC even if a prior 3/4 clean-up ran for the same GC count.
+    #[cfg(feature = "jit")]
+    pub(crate) code_reclaim_first_full_pending: bool,
+    /// Set by `check_jit_code_room` once the retry wait has elapsed while `code_cache_full` is set.
+    #[cfg(feature = "jit")]
+    pub(crate) code_reclaim_due: bool,
+    /// Timestamp (in ms from `jit_clock_fn`) of the most recent `reclaim_code` pass.
+    #[cfg(feature = "jit")]
+    pub(crate) last_code_reclaim_ms: u64,
+    /// Current wait interval in ms before a timer-triggered `reclaim_code` retry.
+    #[cfg(feature = "jit")]
+    pub(crate) code_reclaim_wait_ms: u64,
     /// Cumulative `(ops, bytes)` observed for baseline compiles (for room estimation).
     #[cfg(feature = "jit")]
     pub(crate) baseline_code_size_acc: (u64, u64),
@@ -1219,6 +1252,16 @@ impl Vm {
             #[cfg(feature = "jit")]
             code_reclaim_ran_for_full_gc: None,
             #[cfg(feature = "jit")]
+            jit_clock_fn: default_jit_clock_ms,
+            #[cfg(feature = "jit")]
+            code_reclaim_first_full_pending: false,
+            #[cfg(feature = "jit")]
+            code_reclaim_due: false,
+            #[cfg(feature = "jit")]
+            last_code_reclaim_ms: 0,
+            #[cfg(feature = "jit")]
+            code_reclaim_wait_ms: CODE_RECLAIM_INITIAL_WAIT_MS,
+            #[cfg(feature = "jit")]
             baseline_code_size_acc: (0, 0),
             #[cfg(feature = "jit")]
             cranelift_code_size_acc: (0, 0),
@@ -1356,6 +1399,25 @@ impl Vm {
         }
     }
 
+    /// Returns the current monotonic timestamp in milliseconds for JIT code cache retry timing.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_clock_now_ms(&self) -> u64 {
+        (self.jit_clock_fn)()
+    }
+
+    /// Marks the JIT code cache as full, scheduling the first-full clean-up and resetting
+    /// the retry wait to 500 ms on the `false -> true` transition.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn mark_code_cache_full(&mut self) {
+        if !self.code_cache_full {
+            self.code_cache_full = true;
+            self.code_reclaim_first_full_pending = true;
+            self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+        }
+    }
+
     /// Releases retired JIT code objects once no native JIT frame or entry remains active.
     #[cfg(feature = "jit")]
     #[inline]
@@ -1372,8 +1434,10 @@ impl Vm {
                 .jit_code_slabs_released
                 .saturating_add(slabs_before.saturating_sub(slabs_after) as u64);
             self.stats.jit_code_bytes_in_use = bytes_after;
-            if bytes_after < bytes_before {
+            if bytes_after < bytes_before || slabs_after < slabs_before {
                 self.code_cache_full = false;
+                self.code_reclaim_first_full_pending = false;
+                self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
             }
         }
     }
@@ -4732,9 +4796,11 @@ impl Vm {
 
     /// Reclaims dead and cold executable JIT code when the code cache is full or above 3/4.
     ///
-    /// Never runs recursively during its own full GC. When all live code is hot and nothing
-    /// is released, keeps `code_cache_full` set and waits until the next full GC before
-    /// trying again.
+    /// Never runs recursively during its own full GC. Triggered either on the first clean-up
+    /// after `code_cache_full` / after an external full GC (which runs one full GC in step 2),
+    /// or by the retry timer via `code_reclaim_due` (which only evicts cold code). When all
+    /// live code is hot and nothing is released, keeps `code_cache_full` set and doubles the
+    /// timer wait up to 8 seconds.
     #[cfg(feature = "jit")]
     pub(crate) fn reclaim_code(&mut self) {
         if self.reclaiming_code {
@@ -4744,29 +4810,43 @@ impl Vm {
         let alloc_before = self.code_arena.allocated_bytes();
         let over_three_quarters =
             max_bytes > 0 && alloc_before.saturating_mul(4) >= max_bytes.saturating_mul(3);
-        if !self.code_cache_full && !over_three_quarters {
+        if !self.code_reclaim_first_full_pending
+            && !self.code_reclaim_due
+            && !self.code_cache_full
+            && !over_three_quarters
+        {
             return;
         }
-        if self.code_reclaim_ran_for_full_gc == Some(self.heap.full_gc_runs()) {
+        let first_full_trigger = self.code_reclaim_first_full_pending;
+        let full_gc_trigger = self.code_reclaim_ran_for_full_gc != Some(self.heap.full_gc_runs());
+        let timer_trigger = self.code_reclaim_due;
+        if !first_full_trigger && !full_gc_trigger && !timer_trigger {
             return;
         }
+        self.code_reclaim_first_full_pending = false;
+        self.code_reclaim_due = false;
+        let run_full_gc = first_full_trigger;
 
         self.reclaiming_code = true;
         self.stats.jit_code_cleanups = self.stats.jit_code_cleanups.saturating_add(1);
         let slabs_before = self.code_arena.slab_count();
 
-        // Step 2: run one full GC so dead functions release their code via reclaim_dead_protos.
-        self.collect_garbage();
+        // Step 2: run one full GC only for the first-full trigger; post-GC and timer clean-ups skip GC.
+        if run_full_gc {
+            self.collect_garbage();
+        }
         self.code_reclaim_ran_for_full_gc = Some(self.heap.full_gc_runs());
         self.clear_retired_jit_if_idle_raw();
         self.code_arena.release_unused_slab();
 
         let jit_active = self.jit_code_active();
 
-        // Step 3: if still above 3/4, evict cold (!used) entries slab-by-slab (fewest used bytes first)
-        // until at or below 1/2 or no cold entries remain.
+        // Step 3: if still full or at/above 3/4, evict cold (!used) entries slab-by-slab
+        // (fewest used bytes first) until at or below 1/2 or no cold entries remain.
         if max_bytes > 0
-            && self.code_arena.allocated_bytes().saturating_mul(4) > max_bytes.saturating_mul(3)
+            && (self.code_cache_full
+                || self.code_arena.allocated_bytes().saturating_mul(4)
+                    >= max_bytes.saturating_mul(3))
         {
             enum ColdRef {
                 WholeFn(usize),
@@ -4959,8 +5039,18 @@ impl Vm {
             .saturating_add(slabs_before.saturating_sub(slabs_after) as u64);
         self.stats.jit_code_bytes_in_use = alloc_after;
 
-        if alloc_after < alloc_before {
+        self.last_code_reclaim_ms = self.jit_clock_now_ms();
+        if alloc_after < alloc_before || slabs_after < slabs_before {
             self.code_cache_full = false;
+            self.code_reclaim_first_full_pending = false;
+            self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+        } else if first_full_trigger {
+            self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+        } else {
+            self.code_reclaim_wait_ms = self
+                .code_reclaim_wait_ms
+                .saturating_mul(2)
+                .min(CODE_RECLAIM_MAX_WAIT_MS);
         }
         self.reclaiming_code = false;
     }
@@ -4969,7 +5059,9 @@ impl Vm {
     pub(crate) fn gc_safepoint(&mut self) -> EcmaResult<()> {
         #[cfg(feature = "jit")]
         if !self.reclaiming_code
-            && (self.code_cache_full
+            && (self.code_reclaim_first_full_pending
+                || self.code_reclaim_due
+                || self.code_cache_full
                 || self.code_arena.max_bytes() > 0
                     && self.code_arena.allocated_bytes().saturating_mul(4)
                         >= self.code_arena.max_bytes().saturating_mul(3))

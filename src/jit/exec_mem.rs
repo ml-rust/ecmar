@@ -598,7 +598,12 @@ impl CodeArena {
         } else {
             self.next_slab_cap
         };
-        let next_cap = base_cap.max(estimate);
+        let remaining = self
+            .max_bytes
+            .saturating_sub(arena_used)
+            .min(MAX_TOTAL_JIT_CODE_BYTES.saturating_sub(total_used));
+        let clamped_base = base_cap.min(remaining & !(page_size - 1));
+        let next_cap = clamped_base.max(estimate);
         let Ok(alloc_cap) = align_up(next_cap, page_size) else {
             return false;
         };
@@ -639,10 +644,21 @@ impl CodeArena {
         }
 
         let current_bytes = self.allocated_bytes();
+        let total_used = total_jit_code_bytes();
         if current_bytes == 0 {
             self.next_slab_cap = MIN_SLAB_BYTES;
         }
-        let next_cap = self.next_slab_cap.max(len);
+        let page_size = if self.page_size > 0 {
+            self.page_size
+        } else {
+            os_page_size().map_err(AllocError::Other)?
+        };
+        let remaining = self
+            .max_bytes
+            .saturating_sub(current_bytes)
+            .min(MAX_TOTAL_JIT_CODE_BYTES.saturating_sub(total_used));
+        let clamped_base = self.next_slab_cap.min(remaining & !(page_size - 1));
+        let next_cap = clamped_base.max(len);
         if current_bytes
             .checked_add(next_cap)
             .is_none_or(|n| n > self.max_bytes)
