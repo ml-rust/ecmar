@@ -491,7 +491,7 @@ pub struct JitHelpers {
     pub has_private: extern "C" fn(*mut JitContext, u64, u32, u32, u32) -> u64,
     /// Loads a private accessor's getter/setter closure: `(obj, slot, is_setter)`.
     pub load_private_accessor: extern "C" fn(*mut JitContext, u64, u32, u32) -> u64,
-    /// Runs a [`RuntimeOp`]: `(op, imm, a, b, pc)`.
+    /// Runs a `RuntimeOp`: `(op, imm, a, b, pc)`.
     pub runtime_op: extern "C" fn(*mut JitContext, u32, u32, u64, u64, u32) -> u64,
     /// Evaluates `new`: `(callee, args_ptr, argc, pc)`.
     pub construct: extern "C" fn(*mut JitContext, u64, *const u64, u32, u32) -> u64,
@@ -1022,7 +1022,7 @@ pub extern "C" fn jit_instanceof(
     )
 }
 
-/// Runs the [`RuntimeOp`] with discriminant `op` on operands `a` and `b`.
+/// Runs the `RuntimeOp` with discriminant `op` on operands `a` and `b`.
 pub extern "C" fn jit_runtime_op(
     ctx: *mut JitContext,
     op: u32,
