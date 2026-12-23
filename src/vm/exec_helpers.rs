@@ -614,18 +614,17 @@ impl Vm {
         if let Some(bag) = bag
             && let Some((shape, slot, attrs)) = self.heap.private_slot(bag, key, &self.shapes)
             && !attrs.is_accessor()
+            && let Some(v) = self.heap.get_object_slot(bag, slot)
         {
-            if let Some(v) = self.heap.get_object_slot(bag, slot) {
-                if let Some(proto) = self.protos.get_mut(proto_id as usize)
-                    && proto
-                        .ics
-                        .get_mut(ic_idx as usize)
-                        .is_some_and(|ic| ic.record(shape, slot))
-                {
-                    proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-                }
-                return Ok(v);
+            if let Some(proto) = self.protos.get_mut(proto_id as usize)
+                && proto
+                    .ics
+                    .get_mut(ic_idx as usize)
+                    .is_some_and(|ic| ic.record(shape, slot))
+            {
+                proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
             }
+            return Ok(v);
         }
         let entry = bag.and_then(|b| self.heap.get_private(b, key, &self.shapes));
         let Some(entry) = entry else {
@@ -3048,36 +3047,34 @@ impl Vm {
                 Err(EcmaError::TypeError("Object is not iterable".into()))
             }
             HeapKind::Array | HeapKind::String | HeapKind::TypedArray => {
-                if h.kind() == HeapKind::Array {
-                    if !self.array_has_default_iterator(h)
-                        && let Some(key) = self.symbol_iterator_name()
-                    {
-                        let method =
-                            if self.array_props_len > 0 && self.array_props.contains_key(&h) {
-                                self.get_prop_ic(val, &key, u32::MAX, 0)?
-                            } else {
-                                self.get_proto_property(self.array_proto, val, &key)?
-                            };
-                        if method.is_nullish() {
-                            return Err(EcmaError::TypeError("Object is not iterable".into()));
+                if h.kind() == HeapKind::Array
+                    && !self.array_has_default_iterator(h)
+                    && let Some(key) = self.symbol_iterator_name()
+                {
+                    let method = if self.array_props_len > 0 && self.array_props.contains_key(&h) {
+                        self.get_prop_ic(val, &key, u32::MAX, 0)?
+                    } else {
+                        self.get_proto_property(self.array_proto, val, &key)?
+                    };
+                    if method.is_nullish() {
+                        return Err(EcmaError::TypeError("Object is not iterable".into()));
+                    }
+                    let is_default = self
+                        .array_values_method()
+                        .is_some_and(|v| v.to_bits() == method.to_bits());
+                    if !is_default {
+                        if !Self::is_callable_value(method) {
+                            return Err(EcmaError::TypeError(
+                                "Symbol.iterator is not a function".into(),
+                            ));
                         }
-                        let is_default = self
-                            .array_values_method()
-                            .is_some_and(|v| v.to_bits() == method.to_bits());
-                        if !is_default {
-                            if !Self::is_callable_value(method) {
-                                return Err(EcmaError::TypeError(
-                                    "Symbol.iterator is not a function".into(),
-                                ));
-                            }
-                            let iter = self.call_value(method, val, &[])?;
-                            let iter = if is_ys {
-                                self.wrap_yield_star_iter(iter)?
-                            } else {
-                                iter
-                            };
-                            return Ok(iter);
-                        }
+                        let iter = self.call_value(method, val, &[])?;
+                        let iter = if is_ys {
+                            self.wrap_yield_star_iter(iter)?
+                        } else {
+                            iter
+                        };
+                        return Ok(iter);
                     }
                 }
                 // Default iteration: an internal iterator, never visible to user code
@@ -3831,6 +3828,9 @@ impl Vm {
         proto_id: u32,
         target: u32,
     ) -> OsrOutcome {
+        if self.jit_compiler.is_none() {
+            return OsrOutcome::Skip;
+        }
         if !self.sync_jit {
             self.poll_bg_compilations();
         }
@@ -4764,6 +4764,9 @@ impl Vm {
 
     #[cfg(feature = "jit")]
     pub(super) fn maybe_compile_baseline_jit(&mut self, proto_id: u32) {
+        if self.jit_compiler.is_none() {
+            return;
+        }
         let idx = proto_id as usize;
         if self.jit_table.get(idx).and_then(Option::as_ref).is_some() {
             return;

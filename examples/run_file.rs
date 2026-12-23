@@ -20,12 +20,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Ok(v) = env::var("HOT") {
         cfg.hot_threshold = v.parse()?;
     }
-    if env::var_os("NOJIT").is_some() {
-        cfg.max_jit_code_bytes = 0;
-        cfg.hot_threshold = u32::MAX;
-        cfg.baseline_threshold = u32::MAX;
-    }
     let mut realm = Realm::with_config(cfg)?;
+    if env::var_os("NOJIT").is_some() {
+        realm.set_jit_enabled(false);
+    }
     let result = realm.eval(&source).map(|value| realm.format_value(value));
     let outcome = result.and_then(|value| {
         realm.drain_microtasks()?;

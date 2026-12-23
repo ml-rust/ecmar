@@ -136,9 +136,7 @@ fn execute_in_realm(
         Err(err) => return classify_error(&err),
     };
 
-    if opts.jit {
-        realm.set_jit_enabled(true);
-    }
+    realm.set_jit_enabled(opts.jit);
 
     let parent_dir = full_path
         .parent()
