@@ -4942,17 +4942,18 @@ mod jit_deopt_tests {
 
     #[test]
     fn jit_baseline_direct_call_child_bailout_does_not_reexecute_side_effects() -> EcmaResult<()> {
-        let mut vm = Vm::new(VmConfig {
+        let mut realm = crate::Realm::with_config(VmConfig {
             sync_jit: true,
             sync_tier2_budget_ns_per_sec: u64::MAX,
+            hot_threshold: 8,
             baseline_threshold: 4,
+            jit_loop_free_threshold: 8,
             ..VmConfig::default()
-        });
-        if vm.jit_compiler.is_none() {
+        })?;
+        if realm.vm().jit_compiler.is_none() {
             return Ok(());
         }
-        let val = run_script(
-            &mut vm,
+        let val = realm.eval(
             "let calls = 0;
              function parseRow(n) {
                  calls = calls + 1;
@@ -4961,24 +4962,30 @@ mod jit_deopt_tests {
                  } else {
                      throw new Error('double execution');
                  }
-                 // Trigger mid-body bailout via dynamic eval after mutating n.date.
-                 eval('0');
-                 return n;
+                 // Trigger a real mid-body bailout after n.date is mutated when
+                 // n.extra changes from Smi to an object with valueOf.
+                 const v = n.extra + 1;
+                 return v > 0 ? n : null;
              }
              function run(rows) {
                  let out = 0;
                  for (let i = 0; i < rows.length; i++) {
                      const r = parseRow(rows[i]);
-                     if (r.date && r.date.raw === 'd' + i) out++;
+                     if (r && r.date && r.date.raw === 'd' + i) out++;
                  }
                  return out;
              }
              const rows = [];
-             for (let i = 0; i < 20; i++) rows.push({ date: 'd' + i });
+             for (let i = 0; i < 40; i++) {
+                 rows.push({
+                     date: 'd' + i,
+                     extra: i < 25 ? 1 : { valueOf() { return 2; } },
+                 });
+             }
              const ok = run(rows);
              calls * 1000 + ok;",
         )?;
-        assert_eq!(val.as_number(), Some(20_020.0));
+        assert_eq!(val.as_number(), Some(40_040.0));
         Ok(())
     }
 
