@@ -3553,6 +3553,89 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    const INITIAL_BASELINE_BYTES_PER_OP: usize = 160;
+    #[cfg(feature = "jit")]
+    const INITIAL_CRANELIFT_BYTES_PER_OP: usize = 120;
+    #[cfg(feature = "jit")]
+    const MIN_CODE_ESTIMATE_BYTES: usize = 256;
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn estimate_baseline_code_bytes(&self, op_count: usize) -> usize {
+        let (ops, bytes) = self.baseline_code_size_acc;
+        let avg = bytes
+            .checked_div(ops)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(Self::INITIAL_BASELINE_BYTES_PER_OP);
+        let raw = op_count.max(1).saturating_mul(avg);
+        (raw.saturating_mul(5) / 4).max(Self::MIN_CODE_ESTIMATE_BYTES)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn estimate_cranelift_code_bytes(&self, op_count: usize) -> usize {
+        let (ops, bytes) = self.cranelift_code_size_acc;
+        let avg = bytes
+            .checked_div(ops)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(Self::INITIAL_CRANELIFT_BYTES_PER_OP);
+        let raw = op_count.max(1).saturating_mul(avg);
+        (raw.saturating_mul(5) / 4).max(Self::MIN_CODE_ESTIMATE_BYTES)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_baseline_code_size(&mut self, op_count: usize, code_bytes: usize) {
+        self.baseline_code_size_acc.0 = self
+            .baseline_code_size_acc
+            .0
+            .saturating_add(op_count.max(1) as u64);
+        self.baseline_code_size_acc.1 = self
+            .baseline_code_size_acc
+            .1
+            .saturating_add(code_bytes as u64);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_cranelift_code_size(&mut self, op_count: usize, code_bytes: usize) {
+        self.cranelift_code_size_acc.0 = self
+            .cranelift_code_size_acc
+            .0
+            .saturating_add(op_count.max(1) as u64);
+        self.cranelift_code_size_acc.1 = self
+            .cranelift_code_size_acc
+            .1
+            .saturating_add(code_bytes as u64);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_code_has_room(&self, estimate: usize) -> bool {
+        !self.code_cache_full && self.code_arena.has_room(estimate)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn check_jit_code_room(&mut self, estimate: usize) -> bool {
+        if self.jit_code_has_room(estimate) {
+            return true;
+        }
+        self.code_cache_full = true;
+        self.stats.jit_compiles_skipped_no_room =
+            self.stats.jit_compiles_skipped_no_room.saturating_add(1);
+        false
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn note_jit_no_room(&mut self) {
+        self.code_cache_full = true;
+        self.stats.jit_compiles_failed_no_room =
+            self.stats.jit_compiles_failed_no_room.saturating_add(1);
+    }
+
+    #[cfg(feature = "jit")]
     fn enqueue_bg_compile(
         &mut self,
         kind: crate::jit::bg::BgJobKind,
@@ -3572,6 +3655,14 @@ impl Vm {
             return;
         }
         let main_pid = kind.proto_id();
+        let Some(main_op_count) = self.protos.get(main_pid as usize).map(|p| p.code.len()) else {
+            return;
+        };
+        let estimate = self.estimate_cranelift_code_bytes(main_op_count);
+        let reserved = self.bg_pending_estimated_bytes.saturating_add(estimate);
+        if !self.check_jit_code_room(reserved) {
+            return;
+        }
         let Some(main_proto) = self.protos.get(main_pid as usize) else {
             return;
         };
@@ -3619,7 +3710,10 @@ impl Vm {
             if let crate::jit::bg::BgJobKind::WholeFn { proto_id } = key.0 {
                 self.update_direct_call_target(proto_id);
             }
-            self.pending_bg_jobs.insert(key);
+            self.pending_bg_jobs.insert(key.clone());
+            self.bg_pending_estimates.insert(key, estimate);
+            self.bg_pending_estimated_bytes =
+                self.bg_pending_estimated_bytes.saturating_add(estimate);
             self.bg_in_flight = self.bg_in_flight.saturating_add(1);
         }
     }
@@ -3638,6 +3732,10 @@ impl Vm {
         for res in results {
             let key = (res.kind.clone(), res.optimize);
             self.pending_bg_jobs.remove(&key);
+            if let Some(est) = self.bg_pending_estimates.remove(&key) {
+                self.bg_pending_estimated_bytes =
+                    self.bg_pending_estimated_bytes.saturating_sub(est);
+            }
             self.bg_in_flight = self.bg_in_flight.saturating_sub(1);
             self.set_bg_pending(&res.kind, false);
             self.stats.jit_bg_compile_ns =
@@ -3747,33 +3845,39 @@ impl Vm {
                 continue;
             }
             self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(res.compile_ns);
-            if self.code_arena.allocated_bytes().saturating_mul(8)
-                >= self.code_arena.max_bytes().saturating_mul(7)
-            {
-                let active_protos: crate::fxhash::FxHashSet<u32> =
-                    self.frames.iter().map(|f| f.proto_id).collect();
-                self.osr_unboxed_cache
-                    .retain(|(pid, _), _| active_protos.contains(pid));
-                self.osr_boxed_cache
-                    .retain(|(pid, _, _), _| active_protos.contains(pid));
-            }
             let slot_count = match res.kind {
                 crate::jit::bg::BgJobKind::WholeFn { .. } => param_count,
                 crate::jit::bg::BgJobKind::Osr { .. } => reg_count,
             };
-            let installed = res
-                .compiled
-                .and_then(|(code_bytes, boxed_regs, deopt_sites)| {
-                    crate::jit::CompiledNativeFn::from_bytes_with_deopt(
-                        &code_bytes,
-                        slot_count,
-                        boxed_regs,
-                        deopt_sites,
-                        Some(&mut self.code_arena),
-                    )
-                    .map(std::sync::Arc::new)
-                });
+            let install_outcome = match res.compiled {
+                Some((code_bytes, boxed_regs, deopt_sites)) => {
+                    if self.code_cache_full || !self.code_arena.has_room(code_bytes.len()) {
+                        crate::jit::CompileOutcome::NoRoom
+                    } else {
+                        crate::jit::CompiledNativeFn::from_bytes_with_deopt_checked(
+                            &code_bytes,
+                            slot_count,
+                            boxed_regs,
+                            deopt_sites,
+                            Some(&mut self.code_arena),
+                        )
+                        .map(std::sync::Arc::new)
+                    }
+                }
+                None => crate::jit::CompileOutcome::Unsupported,
+            };
+            let installed = match install_outcome {
+                crate::jit::CompileOutcome::Compiled(f) => Some(f),
+                crate::jit::CompileOutcome::NoRoom => {
+                    self.note_jit_no_room();
+                    self.stats.jit_bg_discarded += 1;
+                    continue;
+                }
+                crate::jit::CompileOutcome::Unsupported => None,
+            };
             if let Some(f) = &installed {
+                let op_count = self.protos.get(pid as usize).map_or(0, |p| p.code.len());
+                self.record_cranelift_code_size(op_count, f.code_size());
                 let is_osr = matches!(res.kind, crate::jit::bg::BgJobKind::Osr { .. });
                 let tier = match (is_osr, res.optimize) {
                     (false, false) => "cl-fast",
@@ -3839,6 +3943,7 @@ impl Vm {
                                 optimized: res.optimize,
                                 fast_execs: 0,
                                 bg_pending: false,
+                                used: true,
                             });
                         }
                     }
@@ -3880,6 +3985,7 @@ impl Vm {
                                     optimized: res.optimize,
                                     fast_execs: 0,
                                     bg_pending: false,
+                                    used: true,
                                 },
                             );
                         }
@@ -3914,6 +4020,7 @@ impl Vm {
                                     optimized: res.optimize,
                                     fast_execs: 0,
                                     bg_pending: false,
+                                    used: true,
                                 },
                             );
                         }
@@ -3993,40 +4100,58 @@ impl Vm {
                         && entry.recompile_count < 2
                 });
             if needs_baseline_respec {
-                let mut osr_boxed = boxed.to_vec();
-                osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-                let respec = self.protos.get(proto_id as usize).and_then(|proto| {
-                    let t0 = std::time::Instant::now();
-                    let f = crate::jit::baseline::compile_baseline_osr(
-                        proto,
-                        target as usize,
-                        &osr_boxed,
-                        Some(&mut self.code_arena),
-                    )
-                    .map(std::sync::Arc::new);
-                    if let Some(f) = &f {
-                        f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                let op_count = self
+                    .protos
+                    .get(proto_id as usize)
+                    .map_or(0, |p| p.code.len());
+                let estimate = self.estimate_baseline_code_bytes(op_count);
+                if self.check_jit_code_room(estimate) {
+                    let mut osr_boxed = boxed.to_vec();
+                    osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                    let respec = match self.protos.get(proto_id as usize) {
+                        Some(proto) => {
+                            let t0 = std::time::Instant::now();
+                            let outcome = crate::jit::baseline::compile_baseline_osr_checked(
+                                proto,
+                                target as usize,
+                                &osr_boxed,
+                                Some(&mut self.code_arena),
+                            )
+                            .map(std::sync::Arc::new);
+                            if let crate::jit::CompileOutcome::Compiled(f) = &outcome {
+                                f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                            }
+                            let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            self.stats.jit_compile_ns =
+                                self.stats.jit_compile_ns.saturating_add(fg_ns);
+                            self.stats.jit_fg_compile_ns =
+                                self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                            outcome
+                        }
+                        None => crate::jit::CompileOutcome::Unsupported,
+                    };
+                    match respec {
+                        crate::jit::CompileOutcome::Compiled(f) => {
+                            self.record_baseline_code_size(op_count, f.code_size());
+                            self.stats.native_jit_compilations += 1;
+                            self.stats.jit_baseline_compiles += 1;
+                            let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
+                            if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
+                                Self::replace_jit_compiled(
+                                    &mut entry.compiled,
+                                    Some(f),
+                                    jit_active,
+                                    &mut self.jit_retired_code,
+                                );
+                                entry.compiled_ic_epoch = proto_ic_epoch;
+                                entry.recompile_count = entry.recompile_count.saturating_add(1);
+                            }
+                        }
+                        crate::jit::CompileOutcome::NoRoom => {
+                            self.note_jit_no_room();
+                        }
+                        crate::jit::CompileOutcome::Unsupported => {}
                     }
-                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                    self.stats.jit_fg_compile_ns =
-                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                    if f.is_some() {
-                        self.stats.native_jit_compilations += 1;
-                        self.stats.jit_baseline_compiles += 1;
-                    }
-                    f
-                });
-                let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
-                if let (Some(f), Some(entry)) = (respec, self.osr_boxed_cache.get_mut(&key)) {
-                    Self::replace_jit_compiled(
-                        &mut entry.compiled,
-                        Some(f),
-                        jit_active,
-                        &mut self.jit_retired_code,
-                    );
-                    entry.compiled_ic_epoch = proto_ic_epoch;
-                    entry.recompile_count = entry.recompile_count.saturating_add(1);
                 }
             }
             if !self.osr_boxed_cache.contains_key(&key) {
@@ -4035,106 +4160,140 @@ impl Vm {
                 {
                     return OsrOutcome::Skip;
                 }
+                let op_count = self
+                    .protos
+                    .get(proto_id as usize)
+                    .map_or(0, |p| p.code.len());
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
                 let baseline_enabled =
                     self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
-                let baseline_compiled = if !self.sync_jit && baseline_enabled {
-                    self.protos.get(proto_id as usize).and_then(|proto| {
-                        let t0 = std::time::Instant::now();
-                        let f = crate::jit::baseline::compile_baseline_osr(
-                            proto,
-                            target as usize,
-                            &osr_boxed,
-                            Some(&mut self.code_arena),
-                        )
-                        .map(std::sync::Arc::new);
-                        if let Some(f) = &f {
-                            f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                let baseline_outcome = if !self.sync_jit && baseline_enabled {
+                    let estimate = self.estimate_baseline_code_bytes(op_count);
+                    if !self.check_jit_code_room(estimate) {
+                        return OsrOutcome::Skip;
+                    }
+                    match self.protos.get(proto_id as usize) {
+                        Some(proto) => {
+                            let t0 = std::time::Instant::now();
+                            let outcome = crate::jit::baseline::compile_baseline_osr_checked(
+                                proto,
+                                target as usize,
+                                &osr_boxed,
+                                Some(&mut self.code_arena),
+                            )
+                            .map(std::sync::Arc::new);
+                            if let crate::jit::CompileOutcome::Compiled(f) = &outcome {
+                                f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                            }
+                            let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            self.stats.jit_compile_ns =
+                                self.stats.jit_compile_ns.saturating_add(fg_ns);
+                            self.stats.jit_fg_compile_ns =
+                                self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                            outcome
                         }
+                        None => crate::jit::CompileOutcome::Unsupported,
+                    }
+                } else {
+                    crate::jit::CompileOutcome::Unsupported
+                };
+                match baseline_outcome {
+                    crate::jit::CompileOutcome::Compiled(f) => {
+                        self.record_baseline_code_size(op_count, f.code_size());
+                        self.stats.native_jit_compilations += 1;
+                        self.stats.jit_baseline_compiles += 1;
+                        self.heap.enable_fast_meta();
+                        self.osr_boxed_cache.insert(
+                            key.clone(),
+                            OsrCacheEntry {
+                                compiled: Some(f),
+                                deopt_count: 0,
+                                disabled: false,
+                                compiled_ic_epoch: proto_ic_epoch,
+                                recompile_count: 0,
+                                optimized: false,
+                                fast_execs: 0,
+                                bg_pending: false,
+                                used: true,
+                            },
+                        );
+                    }
+                    crate::jit::CompileOutcome::NoRoom => {
+                        self.note_jit_no_room();
+                        return OsrOutcome::Skip;
+                    }
+                    crate::jit::CompileOutcome::Unsupported => {
+                        if !self.sync_jit && is_large_fn {
+                            let kind = crate::jit::bg::BgJobKind::Osr {
+                                proto_id,
+                                entry_pc: target,
+                                boxed_key: Some(boxed.clone()),
+                            };
+                            if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
+                                self.enqueue_bg_compile(kind, 2, false, osr_boxed);
+                            }
+                            return OsrOutcome::Skip;
+                        }
+                        let estimate = self.estimate_cranelift_code_bytes(op_count);
+                        if !self.check_jit_code_room(estimate) {
+                            return OsrOutcome::Skip;
+                        }
+                        let Some(compiler) = self.jit_compiler.as_mut() else {
+                            return OsrOutcome::Skip;
+                        };
+                        let Some(proto) = self.protos.get(proto_id as usize) else {
+                            return OsrOutcome::Skip;
+                        };
+                        let t0 = std::time::Instant::now();
+                        let outcome = compiler
+                            .compile_osr_checked(
+                                proto,
+                                target,
+                                &osr_boxed,
+                                &self.protos,
+                                proto_epoch,
+                                virtual_alloc_clean,
+                                self.fuel != u64::MAX,
+                                false,
+                                Some(&mut self.code_arena),
+                            )
+                            .map(std::sync::Arc::new);
                         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                        if f.is_some() {
-                            self.stats.native_jit_compilations += 1;
-                            self.stats.jit_baseline_compiles += 1;
-                        }
-                        f
-                    })
-                } else {
-                    None
-                };
-                if let Some(f) = baseline_compiled {
-                    self.heap.enable_fast_meta();
-                    self.osr_boxed_cache.insert(
-                        key.clone(),
-                        OsrCacheEntry {
-                            compiled: Some(f),
-                            deopt_count: 0,
-                            disabled: false,
-                            compiled_ic_epoch: proto_ic_epoch,
-                            recompile_count: 0,
-                            optimized: false,
-                            fast_execs: 0,
-                            bg_pending: false,
-                        },
-                    );
-                } else {
-                    if !self.sync_jit && is_large_fn {
-                        let kind = crate::jit::bg::BgJobKind::Osr {
-                            proto_id,
-                            entry_pc: target,
-                            boxed_key: Some(boxed.clone()),
+                        let compiled = match outcome {
+                            crate::jit::CompileOutcome::Compiled(f) => {
+                                self.record_cranelift_code_size(op_count, f.code_size());
+                                self.stats.native_jit_compilations += 1;
+                                self.stats.jit_tier1_compiles += 1;
+                                Some(f)
+                            }
+                            crate::jit::CompileOutcome::NoRoom => {
+                                self.note_jit_no_room();
+                                return OsrOutcome::Skip;
+                            }
+                            crate::jit::CompileOutcome::Unsupported => {
+                                self.stats.jit_compile_failures += 1;
+                                None
+                            }
                         };
-                        if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
-                            self.enqueue_bg_compile(kind, 2, false, osr_boxed);
-                        }
-                        return OsrOutcome::Skip;
+                        self.osr_boxed_cache.insert(
+                            key.clone(),
+                            OsrCacheEntry {
+                                compiled,
+                                deopt_count: 0,
+                                disabled: false,
+                                compiled_ic_epoch: proto_ic_epoch,
+                                recompile_count: 0,
+                                optimized: false,
+                                fast_execs: 0,
+                                bg_pending: false,
+                                used: true,
+                            },
+                        );
                     }
-                    let Some(compiler) = self.jit_compiler.as_mut() else {
-                        return OsrOutcome::Skip;
-                    };
-                    let Some(proto) = self.protos.get(proto_id as usize) else {
-                        return OsrOutcome::Skip;
-                    };
-                    let t0 = std::time::Instant::now();
-                    let compiled = compiler
-                        .compile_osr(
-                            proto,
-                            target,
-                            &osr_boxed,
-                            &self.protos,
-                            proto_epoch,
-                            virtual_alloc_clean,
-                            self.fuel != u64::MAX,
-                            false,
-                            Some(&mut self.code_arena),
-                        )
-                        .map(std::sync::Arc::new);
-                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                    self.stats.jit_fg_compile_ns =
-                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                    if compiled.is_some() {
-                        self.stats.native_jit_compilations += 1;
-                        self.stats.jit_tier1_compiles += 1;
-                    } else {
-                        self.stats.jit_compile_failures += 1;
-                    }
-                    self.osr_boxed_cache.insert(
-                        key.clone(),
-                        OsrCacheEntry {
-                            compiled,
-                            deopt_count: 0,
-                            disabled: false,
-                            compiled_ic_epoch: proto_ic_epoch,
-                            recompile_count: 0,
-                            optimized: false,
-                            fast_execs: 0,
-                            bg_pending: false,
-                        },
-                    );
                 }
             } else if needs_tier_up {
                 let mut osr_boxed = boxed.to_vec();
@@ -4151,49 +4310,65 @@ impl Vm {
                         osr_boxed,
                     );
                 } else if self.can_spend_sync_tier2_budget() {
-                    let t0 = std::time::Instant::now();
-                    let recompiled = match (
-                        self.jit_compiler.as_mut(),
-                        self.protos.get(proto_id as usize),
-                    ) {
-                        (Some(compiler), Some(proto)) => compiler
-                            .compile_osr(
-                                proto,
-                                target,
-                                &osr_boxed,
-                                &self.protos,
-                                proto_epoch,
-                                virtual_alloc_clean,
-                                self.fuel != u64::MAX,
-                                true,
-                                Some(&mut self.code_arena),
-                            )
-                            .map(std::sync::Arc::new),
-                        _ => None,
-                    };
-                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                    self.stats.jit_fg_compile_ns =
-                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                    self.record_sync_tier2_ns(fg_ns);
-                    if recompiled.is_some() {
-                        self.stats.native_jit_compilations += 1;
-                        self.stats.jit_tier2_compiles += 1;
-                    } else {
-                        self.stats.jit_compile_failures += 1;
-                    }
-                    let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
-                    if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
-                        if let Some(new_fn) = recompiled {
-                            Self::replace_jit_compiled(
-                                &mut entry.compiled,
-                                Some(new_fn),
-                                jit_active,
-                                &mut self.jit_retired_code,
-                            );
-                            entry.compiled_ic_epoch = proto_ic_epoch;
+                    let op_count = self
+                        .protos
+                        .get(proto_id as usize)
+                        .map_or(0, |p| p.code.len());
+                    let estimate = self.estimate_cranelift_code_bytes(op_count);
+                    if self.check_jit_code_room(estimate) {
+                        let t0 = std::time::Instant::now();
+                        let outcome = match (
+                            self.jit_compiler.as_mut(),
+                            self.protos.get(proto_id as usize),
+                        ) {
+                            (Some(compiler), Some(proto)) => compiler
+                                .compile_osr_checked(
+                                    proto,
+                                    target,
+                                    &osr_boxed,
+                                    &self.protos,
+                                    proto_epoch,
+                                    virtual_alloc_clean,
+                                    self.fuel != u64::MAX,
+                                    true,
+                                    Some(&mut self.code_arena),
+                                )
+                                .map(std::sync::Arc::new),
+                            _ => crate::jit::CompileOutcome::Unsupported,
+                        };
+                        let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_compile_ns =
+                            self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        self.record_sync_tier2_ns(fg_ns);
+                        match outcome {
+                            crate::jit::CompileOutcome::Compiled(new_fn) => {
+                                self.record_cranelift_code_size(op_count, new_fn.code_size());
+                                self.stats.native_jit_compilations += 1;
+                                self.stats.jit_tier2_compiles += 1;
+                                let jit_active =
+                                    self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
+                                if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
+                                    Self::replace_jit_compiled(
+                                        &mut entry.compiled,
+                                        Some(new_fn),
+                                        jit_active,
+                                        &mut self.jit_retired_code,
+                                    );
+                                    entry.compiled_ic_epoch = proto_ic_epoch;
+                                    entry.optimized = true;
+                                }
+                            }
+                            crate::jit::CompileOutcome::NoRoom => {
+                                self.note_jit_no_room();
+                            }
+                            crate::jit::CompileOutcome::Unsupported => {
+                                self.stats.jit_compile_failures += 1;
+                                if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
+                                    entry.optimized = true;
+                                }
+                            }
                         }
-                        entry.optimized = true;
                     }
                 }
             } else if needs_recompile {
@@ -4212,52 +4387,69 @@ impl Vm {
                         osr_boxed,
                     );
                 } else {
-                    let t0 = std::time::Instant::now();
-                    let recompiled = match (
-                        self.jit_compiler.as_mut(),
-                        self.protos.get(proto_id as usize),
-                    ) {
-                        (Some(compiler), Some(proto)) => compiler
-                            .compile_osr(
-                                proto,
-                                target,
-                                &osr_boxed,
-                                &self.protos,
-                                proto_epoch,
-                                virtual_alloc_clean,
-                                self.fuel != u64::MAX,
-                                optimize,
-                                Some(&mut self.code_arena),
-                            )
-                            .map(std::sync::Arc::new),
-                        _ => None,
-                    };
-                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                    self.stats.jit_fg_compile_ns =
-                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                    if recompiled.is_some() {
-                        self.stats.native_jit_compilations += 1;
-                        if optimize {
-                            self.stats.jit_tier2_compiles += 1;
-                        } else {
-                            self.stats.jit_tier1_compiles += 1;
+                    let op_count = self
+                        .protos
+                        .get(proto_id as usize)
+                        .map_or(0, |p| p.code.len());
+                    let estimate = self.estimate_cranelift_code_bytes(op_count);
+                    if self.check_jit_code_room(estimate) {
+                        let t0 = std::time::Instant::now();
+                        let outcome = match (
+                            self.jit_compiler.as_mut(),
+                            self.protos.get(proto_id as usize),
+                        ) {
+                            (Some(compiler), Some(proto)) => compiler
+                                .compile_osr_checked(
+                                    proto,
+                                    target,
+                                    &osr_boxed,
+                                    &self.protos,
+                                    proto_epoch,
+                                    virtual_alloc_clean,
+                                    self.fuel != u64::MAX,
+                                    optimize,
+                                    Some(&mut self.code_arena),
+                                )
+                                .map(std::sync::Arc::new),
+                            _ => crate::jit::CompileOutcome::Unsupported,
+                        };
+                        let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_compile_ns =
+                            self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        match outcome {
+                            crate::jit::CompileOutcome::Compiled(new_fn) => {
+                                self.record_cranelift_code_size(op_count, new_fn.code_size());
+                                self.stats.native_jit_compilations += 1;
+                                if optimize {
+                                    self.stats.jit_tier2_compiles += 1;
+                                } else {
+                                    self.stats.jit_tier1_compiles += 1;
+                                }
+                                let jit_active =
+                                    self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
+                                if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
+                                    Self::replace_jit_compiled(
+                                        &mut entry.compiled,
+                                        Some(new_fn),
+                                        jit_active,
+                                        &mut self.jit_retired_code,
+                                    );
+                                    entry.compiled_ic_epoch = proto_ic_epoch;
+                                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                }
+                            }
+                            crate::jit::CompileOutcome::NoRoom => {
+                                self.note_jit_no_room();
+                            }
+                            crate::jit::CompileOutcome::Unsupported => {
+                                self.stats.jit_compile_failures += 1;
+                                if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
+                                    entry.compiled_ic_epoch = proto_ic_epoch;
+                                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                }
+                            }
                         }
-                    } else {
-                        self.stats.jit_compile_failures += 1;
-                    }
-                    let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
-                    if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
-                        if let Some(new_fn) = recompiled {
-                            Self::replace_jit_compiled(
-                                &mut entry.compiled,
-                                Some(new_fn),
-                                jit_active,
-                                &mut self.jit_retired_code,
-                            );
-                        }
-                        entry.compiled_ic_epoch = proto_ic_epoch;
-                        entry.recompile_count = entry.recompile_count.saturating_add(1);
                     }
                 }
             }
@@ -4270,6 +4462,7 @@ impl Vm {
             let Some(compiled) = entry.compiled.clone() else {
                 return OsrOutcome::Skip;
             };
+            entry.used = true;
             let is_unopt = !entry.optimized;
             if is_unopt {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
@@ -4303,39 +4496,57 @@ impl Vm {
                         && entry.recompile_count < 2
                 });
             if needs_baseline_respec {
-                let osr_boxed = self.collect_captured_local_regs(proto_id);
-                let respec = self.protos.get(proto_id as usize).and_then(|proto| {
-                    let t0 = std::time::Instant::now();
-                    let f = crate::jit::baseline::compile_baseline_osr(
-                        proto,
-                        target as usize,
-                        &osr_boxed,
-                        Some(&mut self.code_arena),
-                    )
-                    .map(std::sync::Arc::new);
-                    if let Some(f) = &f {
-                        f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                let op_count = self
+                    .protos
+                    .get(proto_id as usize)
+                    .map_or(0, |p| p.code.len());
+                let estimate = self.estimate_baseline_code_bytes(op_count);
+                if self.check_jit_code_room(estimate) {
+                    let osr_boxed = self.collect_captured_local_regs(proto_id);
+                    let respec = match self.protos.get(proto_id as usize) {
+                        Some(proto) => {
+                            let t0 = std::time::Instant::now();
+                            let outcome = crate::jit::baseline::compile_baseline_osr_checked(
+                                proto,
+                                target as usize,
+                                &osr_boxed,
+                                Some(&mut self.code_arena),
+                            )
+                            .map(std::sync::Arc::new);
+                            if let crate::jit::CompileOutcome::Compiled(f) = &outcome {
+                                f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                            }
+                            let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            self.stats.jit_compile_ns =
+                                self.stats.jit_compile_ns.saturating_add(fg_ns);
+                            self.stats.jit_fg_compile_ns =
+                                self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                            outcome
+                        }
+                        None => crate::jit::CompileOutcome::Unsupported,
+                    };
+                    match respec {
+                        crate::jit::CompileOutcome::Compiled(f) => {
+                            self.record_baseline_code_size(op_count, f.code_size());
+                            self.stats.native_jit_compilations += 1;
+                            self.stats.jit_baseline_compiles += 1;
+                            let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
+                            if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
+                                Self::replace_jit_compiled(
+                                    &mut entry.compiled,
+                                    Some(f),
+                                    jit_active,
+                                    &mut self.jit_retired_code,
+                                );
+                                entry.compiled_ic_epoch = proto_ic_epoch;
+                                entry.recompile_count = entry.recompile_count.saturating_add(1);
+                            }
+                        }
+                        crate::jit::CompileOutcome::NoRoom => {
+                            self.note_jit_no_room();
+                        }
+                        crate::jit::CompileOutcome::Unsupported => {}
                     }
-                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                    self.stats.jit_fg_compile_ns =
-                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                    if f.is_some() {
-                        self.stats.native_jit_compilations += 1;
-                        self.stats.jit_baseline_compiles += 1;
-                    }
-                    f
-                });
-                let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
-                if let (Some(f), Some(entry)) = (respec, self.osr_unboxed_cache.get_mut(&key)) {
-                    Self::replace_jit_compiled(
-                        &mut entry.compiled,
-                        Some(f),
-                        jit_active,
-                        &mut self.jit_retired_code,
-                    );
-                    entry.compiled_ic_epoch = proto_ic_epoch;
-                    entry.recompile_count = entry.recompile_count.saturating_add(1);
                 }
             }
             if !self.osr_unboxed_cache.contains_key(&key) {
@@ -4344,106 +4555,139 @@ impl Vm {
                 {
                     return OsrOutcome::Skip;
                 }
+                let op_count = self
+                    .protos
+                    .get(proto_id as usize)
+                    .map_or(0, |p| p.code.len());
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
                 let baseline_enabled =
                     self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
-                let baseline_compiled = if !self.sync_jit && baseline_enabled {
-                    self.protos.get(proto_id as usize).and_then(|proto| {
-                        let t0 = std::time::Instant::now();
-                        let f = crate::jit::baseline::compile_baseline_osr(
-                            proto,
-                            target as usize,
-                            &osr_boxed,
-                            Some(&mut self.code_arena),
-                        )
-                        .map(std::sync::Arc::new);
-                        if let Some(f) = &f {
-                            f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                let baseline_outcome = if !self.sync_jit && baseline_enabled {
+                    let estimate = self.estimate_baseline_code_bytes(op_count);
+                    if !self.check_jit_code_room(estimate) {
+                        return OsrOutcome::Skip;
+                    }
+                    match self.protos.get(proto_id as usize) {
+                        Some(proto) => {
+                            let t0 = std::time::Instant::now();
+                            let outcome = crate::jit::baseline::compile_baseline_osr_checked(
+                                proto,
+                                target as usize,
+                                &osr_boxed,
+                                Some(&mut self.code_arena),
+                            )
+                            .map(std::sync::Arc::new);
+                            if let crate::jit::CompileOutcome::Compiled(f) = &outcome {
+                                f.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+                            }
+                            let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            self.stats.jit_compile_ns =
+                                self.stats.jit_compile_ns.saturating_add(fg_ns);
+                            self.stats.jit_fg_compile_ns =
+                                self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                            outcome
                         }
+                        None => crate::jit::CompileOutcome::Unsupported,
+                    }
+                } else {
+                    crate::jit::CompileOutcome::Unsupported
+                };
+                match baseline_outcome {
+                    crate::jit::CompileOutcome::Compiled(f) => {
+                        self.record_baseline_code_size(op_count, f.code_size());
+                        self.stats.native_jit_compilations += 1;
+                        self.stats.jit_baseline_compiles += 1;
+                        self.heap.enable_fast_meta();
+                        self.osr_unboxed_cache.insert(
+                            key,
+                            OsrCacheEntry {
+                                compiled: Some(f),
+                                deopt_count: 0,
+                                disabled: false,
+                                compiled_ic_epoch: proto_ic_epoch,
+                                recompile_count: 0,
+                                optimized: false,
+                                fast_execs: 0,
+                                bg_pending: false,
+                                used: true,
+                            },
+                        );
+                    }
+                    crate::jit::CompileOutcome::NoRoom => {
+                        self.note_jit_no_room();
+                        return OsrOutcome::Skip;
+                    }
+                    crate::jit::CompileOutcome::Unsupported => {
+                        if !self.sync_jit && is_large_fn {
+                            let kind = crate::jit::bg::BgJobKind::Osr {
+                                proto_id,
+                                entry_pc: target,
+                                boxed_key: None,
+                            };
+                            if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
+                                self.enqueue_bg_compile(kind, 2, false, osr_boxed);
+                            }
+                            return OsrOutcome::Skip;
+                        }
+                        let estimate = self.estimate_cranelift_code_bytes(op_count);
+                        if !self.check_jit_code_room(estimate) {
+                            return OsrOutcome::Skip;
+                        }
+                        let Some(compiler) = self.jit_compiler.as_mut() else {
+                            return OsrOutcome::Skip;
+                        };
+                        let Some(proto) = self.protos.get(proto_id as usize) else {
+                            return OsrOutcome::Skip;
+                        };
+                        let t0 = std::time::Instant::now();
+                        let outcome = compiler
+                            .compile_osr_checked(
+                                proto,
+                                target,
+                                &osr_boxed,
+                                &self.protos,
+                                proto_epoch,
+                                virtual_alloc_clean,
+                                self.fuel != u64::MAX,
+                                false,
+                                Some(&mut self.code_arena),
+                            )
+                            .map(std::sync::Arc::new);
                         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                        if f.is_some() {
-                            self.stats.native_jit_compilations += 1;
-                            self.stats.jit_baseline_compiles += 1;
-                        }
-                        f
-                    })
-                } else {
-                    None
-                };
-                if let Some(f) = baseline_compiled {
-                    self.heap.enable_fast_meta();
-                    self.osr_unboxed_cache.insert(
-                        key,
-                        OsrCacheEntry {
-                            compiled: Some(f),
-                            deopt_count: 0,
-                            disabled: false,
-                            compiled_ic_epoch: proto_ic_epoch,
-                            recompile_count: 0,
-                            optimized: false,
-                            fast_execs: 0,
-                            bg_pending: false,
-                        },
-                    );
-                } else {
-                    if !self.sync_jit && is_large_fn {
-                        let kind = crate::jit::bg::BgJobKind::Osr {
-                            proto_id,
-                            entry_pc: target,
-                            boxed_key: None,
+                        let compiled = match outcome {
+                            crate::jit::CompileOutcome::Compiled(f) => {
+                                self.record_cranelift_code_size(op_count, f.code_size());
+                                self.stats.native_jit_compilations += 1;
+                                self.stats.jit_tier1_compiles += 1;
+                                Some(f)
+                            }
+                            crate::jit::CompileOutcome::NoRoom => {
+                                self.note_jit_no_room();
+                                return OsrOutcome::Skip;
+                            }
+                            crate::jit::CompileOutcome::Unsupported => {
+                                self.stats.jit_compile_failures += 1;
+                                None
+                            }
                         };
-                        if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
-                            self.enqueue_bg_compile(kind, 2, false, osr_boxed);
-                        }
-                        return OsrOutcome::Skip;
+                        self.osr_unboxed_cache.insert(
+                            key,
+                            OsrCacheEntry {
+                                compiled,
+                                deopt_count: 0,
+                                disabled: false,
+                                compiled_ic_epoch: proto_ic_epoch,
+                                recompile_count: 0,
+                                optimized: false,
+                                fast_execs: 0,
+                                bg_pending: false,
+                                used: true,
+                            },
+                        );
                     }
-                    let Some(compiler) = self.jit_compiler.as_mut() else {
-                        return OsrOutcome::Skip;
-                    };
-                    let Some(proto) = self.protos.get(proto_id as usize) else {
-                        return OsrOutcome::Skip;
-                    };
-                    let t0 = std::time::Instant::now();
-                    let compiled = compiler
-                        .compile_osr(
-                            proto,
-                            target,
-                            &osr_boxed,
-                            &self.protos,
-                            proto_epoch,
-                            virtual_alloc_clean,
-                            self.fuel != u64::MAX,
-                            false,
-                            Some(&mut self.code_arena),
-                        )
-                        .map(std::sync::Arc::new);
-                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                    self.stats.jit_fg_compile_ns =
-                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                    let compiled_ok = compiled.is_some();
-                    if compiled_ok {
-                        self.stats.native_jit_compilations += 1;
-                        self.stats.jit_tier1_compiles += 1;
-                    } else {
-                        self.stats.jit_compile_failures += 1;
-                    }
-                    self.osr_unboxed_cache.insert(
-                        key,
-                        OsrCacheEntry {
-                            compiled,
-                            deopt_count: 0,
-                            disabled: false,
-                            compiled_ic_epoch: proto_ic_epoch,
-                            recompile_count: 0,
-                            optimized: false,
-                            fast_execs: 0,
-                            bg_pending: false,
-                        },
-                    );
                 }
             } else if needs_tier_up {
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
@@ -4459,49 +4703,65 @@ impl Vm {
                         osr_boxed,
                     );
                 } else if self.can_spend_sync_tier2_budget() {
-                    let t0 = std::time::Instant::now();
-                    let recompiled = match (
-                        self.jit_compiler.as_mut(),
-                        self.protos.get(proto_id as usize),
-                    ) {
-                        (Some(compiler), Some(proto)) => compiler
-                            .compile_osr(
-                                proto,
-                                target,
-                                &osr_boxed,
-                                &self.protos,
-                                proto_epoch,
-                                virtual_alloc_clean,
-                                self.fuel != u64::MAX,
-                                true,
-                                Some(&mut self.code_arena),
-                            )
-                            .map(std::sync::Arc::new),
-                        _ => None,
-                    };
-                    let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
-                    self.stats.jit_fg_compile_ns =
-                        self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-                    self.record_sync_tier2_ns(fg_ns);
-                    if recompiled.is_some() {
-                        self.stats.native_jit_compilations += 1;
-                        self.stats.jit_tier2_compiles += 1;
-                    } else {
-                        self.stats.jit_compile_failures += 1;
-                    }
-                    let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
-                    if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
-                        if let Some(new_fn) = recompiled {
-                            Self::replace_jit_compiled(
-                                &mut entry.compiled,
-                                Some(new_fn),
-                                jit_active,
-                                &mut self.jit_retired_code,
-                            );
-                            entry.compiled_ic_epoch = proto_ic_epoch;
+                    let op_count = self
+                        .protos
+                        .get(proto_id as usize)
+                        .map_or(0, |p| p.code.len());
+                    let estimate = self.estimate_cranelift_code_bytes(op_count);
+                    if self.check_jit_code_room(estimate) {
+                        let t0 = std::time::Instant::now();
+                        let outcome = match (
+                            self.jit_compiler.as_mut(),
+                            self.protos.get(proto_id as usize),
+                        ) {
+                            (Some(compiler), Some(proto)) => compiler
+                                .compile_osr_checked(
+                                    proto,
+                                    target,
+                                    &osr_boxed,
+                                    &self.protos,
+                                    proto_epoch,
+                                    virtual_alloc_clean,
+                                    self.fuel != u64::MAX,
+                                    true,
+                                    Some(&mut self.code_arena),
+                                )
+                                .map(std::sync::Arc::new),
+                            _ => crate::jit::CompileOutcome::Unsupported,
+                        };
+                        let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_compile_ns =
+                            self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        self.record_sync_tier2_ns(fg_ns);
+                        match outcome {
+                            crate::jit::CompileOutcome::Compiled(new_fn) => {
+                                self.record_cranelift_code_size(op_count, new_fn.code_size());
+                                self.stats.native_jit_compilations += 1;
+                                self.stats.jit_tier2_compiles += 1;
+                                let jit_active =
+                                    self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
+                                if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
+                                    Self::replace_jit_compiled(
+                                        &mut entry.compiled,
+                                        Some(new_fn),
+                                        jit_active,
+                                        &mut self.jit_retired_code,
+                                    );
+                                    entry.compiled_ic_epoch = proto_ic_epoch;
+                                    entry.optimized = true;
+                                }
+                            }
+                            crate::jit::CompileOutcome::NoRoom => {
+                                self.note_jit_no_room();
+                            }
+                            crate::jit::CompileOutcome::Unsupported => {
+                                self.stats.jit_compile_failures += 1;
+                                if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
+                                    entry.optimized = true;
+                                }
+                            }
                         }
-                        entry.optimized = true;
                     }
                 }
             } else if needs_recompile {
@@ -4522,52 +4782,68 @@ impl Vm {
                         osr_boxed,
                     );
                 } else {
-                    let t0 = std::time::Instant::now();
-                    let recompiled = match (
-                        self.jit_compiler.as_mut(),
-                        self.protos.get(proto_id as usize),
-                    ) {
-                        (Some(compiler), Some(proto)) => compiler
-                            .compile_osr(
-                                proto,
-                                target,
-                                &osr_boxed,
-                                &self.protos,
-                                proto_epoch,
-                                virtual_alloc_clean,
-                                self.fuel != u64::MAX,
-                                optimize,
-                                Some(&mut self.code_arena),
-                            )
-                            .map(std::sync::Arc::new),
-                        _ => None,
-                    };
-                    self.stats.jit_compile_ns = self
-                        .stats
-                        .jit_compile_ns
-                        .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                    if recompiled.is_some() {
-                        self.stats.native_jit_compilations += 1;
-                        if optimize {
-                            self.stats.jit_tier2_compiles += 1;
-                        } else {
-                            self.stats.jit_tier1_compiles += 1;
+                    let op_count = self
+                        .protos
+                        .get(proto_id as usize)
+                        .map_or(0, |p| p.code.len());
+                    let estimate = self.estimate_cranelift_code_bytes(op_count);
+                    if self.check_jit_code_room(estimate) {
+                        let t0 = std::time::Instant::now();
+                        let outcome = match (
+                            self.jit_compiler.as_mut(),
+                            self.protos.get(proto_id as usize),
+                        ) {
+                            (Some(compiler), Some(proto)) => compiler
+                                .compile_osr_checked(
+                                    proto,
+                                    target,
+                                    &osr_boxed,
+                                    &self.protos,
+                                    proto_epoch,
+                                    virtual_alloc_clean,
+                                    self.fuel != u64::MAX,
+                                    optimize,
+                                    Some(&mut self.code_arena),
+                                )
+                                .map(std::sync::Arc::new),
+                            _ => crate::jit::CompileOutcome::Unsupported,
+                        };
+                        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                        match outcome {
+                            crate::jit::CompileOutcome::Compiled(new_fn) => {
+                                self.record_cranelift_code_size(op_count, new_fn.code_size());
+                                self.stats.native_jit_compilations += 1;
+                                if optimize {
+                                    self.stats.jit_tier2_compiles += 1;
+                                } else {
+                                    self.stats.jit_tier1_compiles += 1;
+                                }
+                                let jit_active =
+                                    self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
+                                if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
+                                    Self::replace_jit_compiled(
+                                        &mut entry.compiled,
+                                        Some(new_fn),
+                                        jit_active,
+                                        &mut self.jit_retired_code,
+                                    );
+                                    entry.compiled_ic_epoch = proto_ic_epoch;
+                                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                }
+                            }
+                            crate::jit::CompileOutcome::NoRoom => {
+                                self.note_jit_no_room();
+                            }
+                            crate::jit::CompileOutcome::Unsupported => {
+                                self.stats.jit_compile_failures += 1;
+                                if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
+                                    entry.compiled_ic_epoch = proto_ic_epoch;
+                                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                }
+                            }
                         }
-                    } else {
-                        self.stats.jit_compile_failures += 1;
-                    }
-                    let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
-                    if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
-                        if let Some(new_fn) = recompiled {
-                            Self::replace_jit_compiled(
-                                &mut entry.compiled,
-                                Some(new_fn),
-                                jit_active,
-                                &mut self.jit_retired_code,
-                            );
-                        }
-                        entry.compiled_ic_epoch = proto_ic_epoch;
-                        entry.recompile_count = entry.recompile_count.saturating_add(1);
                     }
                 }
             }
@@ -4580,6 +4856,7 @@ impl Vm {
             let Some(compiled) = entry.compiled.clone() else {
                 return OsrOutcome::Skip;
             };
+            entry.used = true;
             let is_unopt = !entry.optimized;
             if is_unopt {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
@@ -4939,25 +5216,50 @@ impl Vm {
             return;
         };
         let extra_boxed = self.collect_captured_local_regs(proto_id);
+        let Some(op_count) = self.protos.get(idx).map(|p| {
+            if p.has_rest || p.arguments_reg.is_some() {
+                usize::MAX
+            } else {
+                p.code.len()
+            }
+        }) else {
+            return;
+        };
+        if op_count == usize::MAX {
+            return;
+        }
+        let estimate = self.estimate_baseline_code_bytes(op_count);
+        if !self.check_jit_code_room(estimate) {
+            return;
+        }
         let Some(proto) = self.protos.get(idx) else {
             return;
         };
-        if proto.has_rest || proto.arguments_reg.is_some() {
-            return;
-        }
         let t0 = std::time::Instant::now();
-        let compiled =
-            crate::jit::compile_baseline(proto, &extra_boxed, Some(&mut self.code_arena))
-                .map(std::sync::Arc::new);
+        let outcome = crate::jit::baseline::compile_baseline_checked(
+            proto,
+            &extra_boxed,
+            Some(&mut self.code_arena),
+        )
+        .map(std::sync::Arc::new);
         self.stats.jit_compile_ns = self
             .stats
             .jit_compile_ns
             .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        let Some(compiled) = compiled else {
-            self.stats.jit_baseline_rejected += 1;
-            return;
+        let compiled = match outcome {
+            crate::jit::CompileOutcome::Compiled(c) => c,
+            crate::jit::CompileOutcome::NoRoom => {
+                self.note_jit_no_room();
+                return;
+            }
+            crate::jit::CompileOutcome::Unsupported => {
+                self.stats.jit_baseline_rejected += 1;
+                return;
+            }
         };
         compiled.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
+        let code_size = compiled.code_size();
+        self.record_baseline_code_size(op_count, code_size);
         self.heap.enable_fast_meta();
         self.stats.native_jit_compilations += 1;
         self.stats.jit_baseline_compiles += 1;
@@ -4975,6 +5277,7 @@ impl Vm {
                 optimized: false,
                 fast_execs: 0,
                 bg_pending: false,
+                used: true,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -5072,10 +5375,15 @@ impl Vm {
                 );
                 return;
             }
+            let op_count = self.protos.get(idx).map_or(0, |p| p.code.len());
+            let estimate = self.estimate_cranelift_code_bytes(op_count);
+            if !self.check_jit_code_room(estimate) {
+                return;
+            }
             let t0 = std::time::Instant::now();
-            let recompiled = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
+            let outcome = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => compiler
-                    .compile_with_boxed(
+                    .compile_with_boxed_checked(
                         proto,
                         &extra_boxed,
                         &self.protos,
@@ -5086,7 +5394,7 @@ impl Vm {
                         Some(&mut self.code_arena),
                     )
                     .map(std::sync::Arc::new),
-                _ => None,
+                _ => crate::jit::CompileOutcome::Unsupported,
             };
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(elapsed_ns);
@@ -5094,17 +5402,27 @@ impl Vm {
             if optimize {
                 self.record_sync_tier2_ns(elapsed_ns);
             }
-            if recompiled.is_some() {
-                self.heap.enable_fast_meta();
-                self.stats.native_jit_compilations += 1;
-                if optimize {
-                    self.stats.jit_tier2_compiles += 1;
-                } else {
-                    self.stats.jit_tier1_compiles += 1;
+            let recompiled = match outcome {
+                crate::jit::CompileOutcome::Compiled(new_fn) => {
+                    self.record_cranelift_code_size(op_count, new_fn.code_size());
+                    self.heap.enable_fast_meta();
+                    self.stats.native_jit_compilations += 1;
+                    if optimize {
+                        self.stats.jit_tier2_compiles += 1;
+                    } else {
+                        self.stats.jit_tier1_compiles += 1;
+                    }
+                    Some(new_fn)
                 }
-            } else {
-                self.stats.jit_compile_failures += 1;
-            }
+                crate::jit::CompileOutcome::NoRoom => {
+                    self.note_jit_no_room();
+                    return;
+                }
+                crate::jit::CompileOutcome::Unsupported => {
+                    self.stats.jit_compile_failures += 1;
+                    None
+                }
+            };
             let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
                 if let Some(new_fn) = recompiled {
@@ -5147,6 +5465,11 @@ impl Vm {
             );
             return;
         }
+        let op_count = self.protos.get(idx).map_or(0, |p| p.code.len());
+        let estimate = self.estimate_cranelift_code_bytes(op_count);
+        if !self.check_jit_code_room(estimate) {
+            return;
+        }
         let Some(compiler) = self.jit_compiler.as_mut() else {
             return;
         };
@@ -5155,8 +5478,8 @@ impl Vm {
         };
         let optimize = false;
         let t0 = std::time::Instant::now();
-        let compiled = compiler
-            .compile_with_boxed(
+        let outcome = compiler
+            .compile_with_boxed_checked(
                 proto,
                 &extra_boxed,
                 &self.protos,
@@ -5167,17 +5490,27 @@ impl Vm {
                 Some(&mut self.code_arena),
             )
             .map(std::sync::Arc::new);
-        let compiled_ok = compiled.is_some();
         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
         self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
-        if compiled_ok {
-            self.heap.enable_fast_meta();
-            self.stats.native_jit_compilations += 1;
-            self.stats.jit_tier1_compiles += 1;
-        } else {
-            self.stats.jit_compile_failures += 1;
-        }
+        let compiled = match outcome {
+            crate::jit::CompileOutcome::Compiled(c) => {
+                self.record_cranelift_code_size(op_count, c.code_size());
+                self.heap.enable_fast_meta();
+                self.stats.native_jit_compilations += 1;
+                self.stats.jit_tier1_compiles += 1;
+                Some(c)
+            }
+            crate::jit::CompileOutcome::NoRoom => {
+                self.note_jit_no_room();
+                return;
+            }
+            crate::jit::CompileOutcome::Unsupported => {
+                self.stats.jit_compile_failures += 1;
+                None
+            }
+        };
+        let compiled_ok = compiled.is_some();
         if self.jit_table.len() <= idx {
             self.jit_table.resize_with(idx + 1, || None);
         }
@@ -5196,6 +5529,7 @@ impl Vm {
                 optimized: false,
                 fast_execs: 0,
                 bg_pending: false,
+                used: true,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -5562,6 +5896,7 @@ impl Vm {
         if needs_recompile {
             self.maybe_compile_native_jit(proto_id);
         }
+        let mut was_used = true;
         let entry_tier = self
             .jit_table
             .get_mut(proto_id as usize)
@@ -5571,8 +5906,13 @@ impl Vm {
                 if !entry.optimized {
                     entry.fast_execs = entry.fast_execs.saturating_add(1);
                 }
+                was_used = entry.used;
+                entry.used = true;
                 entry.tier
             })?;
+        if !was_used {
+            self.update_direct_call_target(proto_id);
+        }
         let rest_val = if has_rest {
             let rest_slice = args.get(param_count..).unwrap_or(&[]);
             match self.heap.alloc_array(rest_slice.to_vec()) {
@@ -9359,6 +9699,600 @@ mod jit_deopt_tests {
         // Dropping the realm flips its `bg_cancel` flag so workers drop its jobs immediately.
         drop(realm);
         assert!(cancel_flag.load(Ordering::Acquire));
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod code_cache_limit_tests {
+    use super::*;
+    use crate::vm::VmConfig;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering;
+
+    fn find_proto_id(vm: &Vm, name: &str) -> Option<usize> {
+        vm.protos
+            .iter()
+            .position(|p| p.name.as_deref() == Some(name))
+    }
+
+    fn compiled_fn_count(vm: &Vm) -> usize {
+        vm.jit_table
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(|e| e.compiled.is_some()))
+            .count()
+    }
+
+    fn small_cache_cfg(max_jit_code_bytes: usize) -> VmConfig {
+        VmConfig {
+            sync_jit: true,
+            max_jit_code_bytes,
+            baseline_threshold: 1,
+            hot_threshold: 4,
+            jit_loop_free_threshold: 4,
+            ..VmConfig::default()
+        }
+    }
+
+    fn define_hot_fn_src(name: &str, seed: usize) -> String {
+        format!(
+            "function {name}(x) {{ \
+                let s = x + {seed}; \
+                for (let i = 0; i < 4; i++) {{ \
+                    s = (s + i * 3 + {seed}) | 0; \
+                    s = (s ^ (i + 1)) | 0; \
+                    s = (s + (x & 7)) | 0; \
+                }} \
+                return s; \
+            }}"
+        )
+    }
+
+    fn fill_until_full(vm: &mut Vm, prefix: &str, limit: usize) -> EcmaResult<()> {
+        for i in 0..limit {
+            if vm.code_cache_full {
+                break;
+            }
+            let src = format!(
+                "{}\nfor (let r = 0; r < 6; r++) {{ {prefix}_{i}(r); }}",
+                define_hot_fn_src(&format!("{prefix}_{i}"), i)
+            );
+            let _ = vm.eval_source(&src)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_cache_starts_no_compiles() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(256 * 1024))?;
+        fill_until_full(realm.vm_mut(), "fill", 400)?;
+        assert!(
+            realm.vm().code_cache_full,
+            "code cache should reach full with 256 KiB cap"
+        );
+
+        let baseline_before = realm.vm().stats.jit_baseline_compiles;
+        let tier1_before = realm.vm().stats.jit_tier1_compiles;
+        let tier2_before = realm.vm().stats.jit_tier2_compiles;
+        let failed_before = realm.vm().stats.jit_compiles_failed_no_room;
+        let skipped_before = realm.vm().stats.jit_compiles_skipped_no_room;
+
+        let extra_src = r#"
+            let total = 0;
+            for (let i = 0; i < 1000; i++) {
+                let fnObj = new Function("x", "let s = x; for (let j = 0; j < 4; j++) s += j; return s;");
+                for (let r = 0; r < 6; r++) {
+                    total += fnObj(i);
+                }
+            }
+            total;
+        "#;
+        let res = realm.eval(extra_src)?;
+        let expected = (0_i64..1000).map(|i| (i + 6) * 6).sum::<i64>() as f64;
+        assert_eq!(res.as_number(), Some(expected));
+
+        assert_eq!(realm.vm().stats.jit_baseline_compiles, baseline_before);
+        assert_eq!(realm.vm().stats.jit_tier1_compiles, tier1_before);
+        assert_eq!(realm.vm().stats.jit_tier2_compiles, tier2_before);
+        assert_eq!(realm.vm().stats.jit_compiles_failed_no_room, failed_before);
+        assert!(
+            realm.vm().stats.jit_compiles_skipped_no_room > skipped_before,
+            "expected skipped_no_room to increase while code_cache_full is true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn phase_change_evicts_cold_set_a_for_set_b() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(512 * 1024))?;
+
+        // Warm up set A and keep all A closures live so only code eviction removes them.
+        realm.eval("globalThis.__setA = []; globalThis.__setB = [];")?;
+        for i in 0..300 {
+            let max_bytes = realm.vm().code_arena.max_bytes();
+            let alloc = realm.vm().code_arena.allocated_bytes();
+            if realm.vm().code_cache_full || alloc.saturating_mul(4) >= max_bytes.saturating_mul(3)
+            {
+                break;
+            }
+            let name = format!("setA_{i}");
+            let src = format!(
+                "{}\nglobalThis.__setA.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                define_hot_fn_src(&name, i)
+            );
+            let _ = realm.eval(&src)?;
+        }
+
+        let a_pids: Vec<usize> = realm
+            .vm()
+            .jit_table
+            .iter()
+            .enumerate()
+            .filter_map(|(pid, slot)| slot.as_ref().and_then(|e| e.compiled.as_ref()).map(|_| pid))
+            .collect();
+        assert!(!a_pids.is_empty(), "set A should have compiled functions");
+
+        // First clean-up clears `used = false` and withdraws direct call targets.
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+
+        // Now run only set B and trigger clean-ups so cold set A gets evicted for B.
+        for i in 0..160 {
+            let name = format!("setB_{i}");
+            let src = format!(
+                "{}\nglobalThis.__setB.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                define_hot_fn_src(&name, 10_000 + i)
+            );
+            let _ = realm.eval(&src)?;
+            if i % 16 == 0 {
+                realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+                realm.vm_mut().reclaim_code();
+            }
+        }
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+
+        let evicted_a = a_pids
+            .iter()
+            .filter(|&&pid| {
+                realm
+                    .vm()
+                    .jit_table
+                    .get(pid)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| e.compiled.is_none())
+            })
+            .count();
+        let compiled_b = realm
+            .vm()
+            .jit_table
+            .iter()
+            .enumerate()
+            .filter(|(pid, slot)| {
+                !a_pids.contains(pid) && slot.as_ref().is_some_and(|e| e.compiled.is_some())
+            })
+            .count();
+
+        assert!(
+            realm.vm().stats.jit_code_evicted_fns > 0,
+            "expected cold set A functions to be evicted"
+        );
+        assert!(
+            evicted_a > 0,
+            "expected set A entries to lose compiled code"
+        );
+        assert!(
+            compiled_b > 0,
+            "expected set B entries to gain compiled code"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hot_function_keeps_code_through_cleanup() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(512 * 1024))?;
+
+        realm.eval("globalThis.__cold = [];")?;
+        let hot_src = format!(
+            "{}\nfor (let r = 0; r < 8; r++) {{ hotFn(r); }}",
+            define_hot_fn_src("hotFn", 7)
+        );
+        let _ = realm.eval(&hot_src)?;
+        let Some(hot_pid) = find_proto_id(realm.vm(), "hotFn") else {
+            return Err(EcmaError::TypeError("missing hotFn proto".into()));
+        };
+        assert!(
+            realm
+                .vm()
+                .jit_table
+                .get(hot_pid)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.compiled.is_some()),
+            "hotFn should be compiled before cold filler"
+        );
+
+        // Push the cache past 3/4 with cold live functions.
+        for i in 0..300 {
+            let max_bytes = realm.vm().code_arena.max_bytes();
+            let alloc = realm.vm().code_arena.allocated_bytes();
+            if realm.vm().code_cache_full || alloc.saturating_mul(4) > max_bytes.saturating_mul(3) {
+                break;
+            }
+            let name = format!("coldFn_{i}");
+            let src = format!(
+                "{}\nglobalThis.__cold.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                define_hot_fn_src(&name, 100 + i)
+            );
+            let _ = realm.eval(&src)?;
+        }
+        assert!(compiled_fn_count(realm.vm()) > 1);
+
+        // First clean-up clears `used = false` and withdraws direct call targets.
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+
+        // Call only hotFn so its `used` bit becomes `true` while coldFn_* stay cold.
+        let _ = realm.eval("hotFn(3);")?;
+        assert!(
+            realm
+                .vm()
+                .jit_table
+                .get(hot_pid)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.used),
+            "hotFn call should mark used = true after cleanup"
+        );
+
+        // Trigger a second clean-up with the cache flagged full / over 3/4.
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+
+        assert!(
+            realm
+                .vm()
+                .jit_table
+                .get(hot_pid)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.compiled.is_some()),
+            "hotFn must keep its compiled code through cleanup"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_while_native_frames_active_with_gc_stress() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(small_cache_cfg(512 * 1024))?;
+        realm.vm_mut().heap.set_gc_stress(true);
+
+        let reclaim_calls = Rc::new(Cell::new(0_usize));
+        let saw_active = Rc::new(Cell::new(0_usize));
+        let calls_ref = Rc::clone(&reclaim_calls);
+        let active_ref = Rc::clone(&saw_active);
+
+        realm.register_host_fn(
+            "__reclaimNow",
+            Box::new(move |vm, _args| {
+                calls_ref.set(calls_ref.get().saturating_add(1));
+                if vm.jit_code_active() {
+                    active_ref.set(active_ref.get().saturating_add(1));
+                }
+                vm.code_cache_full = true;
+                vm.code_reclaim_ran_for_full_gc = None;
+                vm.reclaim_code();
+                Ok(JsValue::undefined())
+            }),
+        )?;
+
+        let src = r#"
+            // (a) recursion through direct calls
+            function rec(n, fire) {
+                if (n === 0) {
+                    if (fire) __reclaimNow();
+                    return 1;
+                }
+                return rec(n - 1, fire) + 1;
+            }
+            for (let i = 0; i < 8; i++) rec(4, false);
+            let a = rec(6, true);
+
+            // (b) constructor
+            function Ctor(x, fire) {
+                this.x = x * 2;
+                if (fire) __reclaimNow();
+            }
+            for (let i = 0; i < 8; i++) new Ctor(i, false);
+            let b = new Ctor(21, true).x;
+
+            // (c) OSR loop
+            function osrLoop(n, fire) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += i;
+                    if (fire && i === n - 1) __reclaimNow();
+                }
+                return s;
+            }
+            let c = osrLoop(500, true);
+
+            // (d) callback from a builtin (Array.prototype.map)
+            let fireCb = false;
+            function cb(v) {
+                if (fireCb && v === 3) __reclaimNow();
+                return v + 10;
+            }
+            let arr = [1, 2, 3, 4];
+            for (let i = 0; i < 8; i++) arr.map(cb);
+            fireCb = true;
+            let mapped = arr.map(cb);
+            let d = mapped[0] + mapped[1] + mapped[2] + mapped[3];
+
+            a * 1000000 + b * 10000 + c + d;
+        "#;
+
+        let res = realm.eval(src)?;
+        let expected_c = (0_i64..500).sum::<i64>();
+        let expected_d = 11_i64 + 12 + 13 + 14;
+        let expected = 7_i64 * 1_000_000 + 42 * 10_000 + expected_c + expected_d;
+        assert_eq!(res.as_number(), Some(expected as f64));
+        assert!(reclaim_calls.get() >= 4);
+        assert!(
+            saw_active.get() > 0,
+            "expected at least one reclaim_code while jit_code_active() was true"
+        );
+
+        realm.vm_mut().heap.set_gc_stress(false);
+        assert!(!realm.vm().jit_code_active());
+        realm.vm_mut().clear_retired_jit_if_idle();
+        assert!(realm.vm().jit_retired_code.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn removed_function_keeps_deopt_and_recompile_limits() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(VmConfig {
+            sync_jit: true,
+            max_jit_code_bytes: 512 * 1024,
+            baseline_threshold: u32::MAX,
+            hot_threshold: 4,
+            jit_loop_free_threshold: 4,
+            ..VmConfig::default()
+        })?;
+
+        let src = r#"
+            function poly(x, y) {
+                let s = x + y;
+                for (let i = 0; i < 4; i++) {
+                    s = s + i;
+                }
+                return s;
+            }
+            for (let i = 0; i < 12; i++) {
+                poly(i, 1);
+            }
+        "#;
+        let _ = realm.eval(src)?;
+        let Some(pid) = find_proto_id(realm.vm(), "poly") else {
+            return Err(EcmaError::TypeError("missing poly proto".into()));
+        };
+
+        // Trigger a type-change deopt on `poly`.
+        let _ = realm.eval("poly('a', 'b');")?;
+
+        // Push cache above 3/4 so `reclaim_code` actually runs cold eviction.
+        realm.eval("globalThis.__filler = [];")?;
+        for i in 0..240 {
+            let max_bytes = realm.vm().code_arena.max_bytes();
+            let alloc = realm.vm().code_arena.allocated_bytes();
+            if realm.vm().code_cache_full || alloc.saturating_mul(4) > max_bytes.saturating_mul(3) {
+                break;
+            }
+            let name = format!("filler_{i}");
+            let filler_src = format!(
+                "{}\nglobalThis.__filler.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                define_hot_fn_src(&name, 500 + i)
+            );
+            let _ = realm.eval(&filler_src)?;
+        }
+
+        // Snapshot non-zero deopt/recompile state right before eviction (seeding deterministic
+        // limits only if the IC generalized before native entry).
+        let (deopt_before, recompile_before, disabled_before) = realm
+            .vm()
+            .jit_table
+            .get(pid)
+            .and_then(Option::as_ref)
+            .map_or((0, 0, false), |e| {
+                (e.deopt_count, e.recompile_count, e.disabled)
+            });
+        let (expect_deopt, expect_recompile, expect_disabled) =
+            if deopt_before > 0 || recompile_before > 0 {
+                (deopt_before, recompile_before, disabled_before)
+            } else {
+                if let Some(Some(entry)) = realm.vm_mut().jit_table.get_mut(pid) {
+                    entry.deopt_count = MAX_JIT_DEOPTS - 1;
+                    entry.recompile_count = MAX_JIT_RECOMPILES;
+                }
+                (MAX_JIT_DEOPTS - 1, MAX_JIT_RECOMPILES, false)
+            };
+
+        // First clean-up clears `used`, second evicts cold `poly` while keeping limits intact.
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+
+        let (deopt_after, recompile_after, disabled_after) = realm
+            .vm()
+            .jit_table
+            .get(pid)
+            .and_then(Option::as_ref)
+            .map_or((0, 0, false), |e| {
+                (e.deopt_count, e.recompile_count, e.disabled)
+            });
+        assert_eq!(deopt_after, expect_deopt);
+        assert_eq!(recompile_after, expect_recompile);
+        assert_eq!(disabled_after, expect_disabled);
+
+        // Once disabled at MAX_JIT_DEOPTS, eviction and subsequent calls (even with room in the
+        // cache) do not re-enable or recompile it.
+        if let Some(Some(entry)) = realm.vm_mut().jit_table.get_mut(pid) {
+            entry.deopt_count = MAX_JIT_DEOPTS;
+            entry.disabled = true;
+            entry.compiled = None;
+        }
+        realm.vm_mut().code_cache_full = false;
+        realm.vm_mut().code_reclaim_ran_for_full_gc = None;
+        realm.vm_mut().reclaim_code();
+        let _ = realm.eval("for (let i = 0; i < 20; i++) poly(i, 2);")?;
+        let still_disabled = realm
+            .vm()
+            .jit_table
+            .get(pid)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.disabled && e.deopt_count == MAX_JIT_DEOPTS && e.compiled.is_none());
+        assert!(still_disabled);
+        Ok(())
+    }
+
+    #[test]
+    fn bg_job_finishing_after_cache_full_does_not_install_or_repeat() -> EcmaResult<()> {
+        let mut realm = crate::Realm::with_config(VmConfig {
+            sync_jit: false,
+            max_jit_code_bytes: 512 * 1024,
+            baseline_threshold: u32::MAX,
+            hot_threshold: 4,
+            jit_loop_free_threshold: 4,
+            ..VmConfig::default()
+        })?;
+        let _ = realm.eval(
+            "function bgTarget(x) { let s = 0; for (let i = 0; i < 4; i++) s += x + i; return s; }",
+        )?;
+        let Some(pid) = find_proto_id(realm.vm(), "bgTarget") else {
+            return Err(EcmaError::TypeError("missing bgTarget proto".into()));
+        };
+        let kind = crate::jit::bg::BgJobKind::WholeFn {
+            proto_id: pid as u32,
+        };
+        let key = (kind.clone(), true);
+
+        if realm.vm().jit_table.len() <= pid {
+            realm.vm_mut().jit_table.resize_with(pid + 1, || None);
+        }
+        let slot = &mut realm.vm_mut().jit_table[pid];
+        let entry = slot.get_or_insert_with(|| JitTableEntry {
+            compiled: None,
+            tier: JitCodeTier::CraneliftFast,
+            deopt_count: 0,
+            disabled: false,
+            compiled_ic_epoch: 0,
+            recompile_count: 0,
+            optimized: false,
+            fast_execs: 0,
+            bg_pending: false,
+            used: false,
+        });
+        entry.bg_pending = true;
+        realm.vm_mut().pending_bg_jobs.insert(key.clone());
+        realm.vm_mut().bg_pending_estimates.insert(key, 1024);
+        realm.vm_mut().bg_pending_estimated_bytes = 1024;
+        realm.vm_mut().bg_in_flight = 1;
+
+        let res = crate::jit::bg::BgCompileResult {
+            kind,
+            optimize: true,
+            ic_epoch: 0,
+            proto_epoch: realm.vm().proto_epoch,
+            main_live_proto_ics_base: 0,
+            callee_live_bases: Vec::new(),
+            compiled: Some((vec![0xC3; 64], Vec::new(), Vec::new())),
+            compile_ns: 0,
+            evicted: false,
+        };
+        realm
+            .vm()
+            .bg_completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(res);
+        realm.vm().bg_has_completed.store(true, Ordering::Release);
+
+        // Cache fills before the background result drains.
+        realm.vm_mut().code_cache_full = true;
+        realm.vm_mut().drain_bg_compilations();
+
+        let entry_ok = realm
+            .vm()
+            .jit_table
+            .get(pid)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.compiled.is_none() && !e.bg_pending && e.recompile_count == 0);
+        assert!(
+            entry_ok,
+            "bg job must not install, keep bg_pending, or bump recompile_count"
+        );
+        assert!(realm.vm().stats.jit_compiles_failed_no_room >= 1);
+        assert_eq!(realm.vm().bg_in_flight, 0);
+        assert!(realm.vm().pending_bg_jobs.is_empty());
+
+        // Calling the function repeatedly while full must return exact results and not re-queue.
+        let r = realm.eval("let acc = 0; for (let i = 0; i < 50; i++) acc += bgTarget(2); acc;")?;
+        assert_eq!(r.as_number(), Some(50.0 * 14.0));
+        assert!(realm.vm().pending_bg_jobs.is_empty());
+        assert_eq!(realm.vm().bg_in_flight, 0);
+        assert!(
+            realm
+                .vm()
+                .jit_table
+                .get(pid)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| !e.bg_pending && e.compiled.is_none())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_realms_share_process_limit() -> EcmaResult<()> {
+        let Some(_guard) =
+            crate::jit::exec_mem::TestTotalJitBytesGuard::reserve_leaving(512 * 1024)
+        else {
+            return Err(EcmaError::RangeError(
+                "failed to reserve process JIT budget for test".into(),
+            ));
+        };
+
+        let mut realm1 = crate::Realm::with_config(small_cache_cfg(16 * 1024 * 1024))?;
+        let mut realm2 = crate::Realm::with_config(small_cache_cfg(16 * 1024 * 1024))?;
+
+        fill_until_full(realm1.vm_mut(), "r1", 500)?;
+        assert!(
+            realm1.vm().code_cache_full,
+            "realm 1 should hit process-wide MAX_TOTAL_JIT_CODE_BYTES"
+        );
+
+        let r2_res = realm2.eval(
+            r#"
+            let sum = 0;
+            for (let i = 0; i < 120; i++) {
+                let fnObj = new Function("x", "let s = x; for (let j = 0; j < 4; j++) s += j; return s;");
+                for (let r = 0; r < 6; r++) {
+                    sum += fnObj(i);
+                }
+            }
+            sum;
+            "#,
+        )?;
+        let expected = (0_i64..120).map(|i| (i + 6) * 6).sum::<i64>() as f64;
+        assert_eq!(r2_res.as_number(), Some(expected));
+        assert!(
+            realm2.vm().code_cache_full
+                || realm2.vm().stats.jit_compiles_skipped_no_room > 0
+                || realm2.vm().stats.jit_compiles_failed_no_room > 0,
+            "realm 2 should observe the exhausted process-wide JIT limit"
+        );
         Ok(())
     }
 }

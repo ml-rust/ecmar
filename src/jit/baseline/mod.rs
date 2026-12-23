@@ -5,4 +5,6 @@ pub mod compiler;
 #[cfg(target_arch = "x86_64")]
 pub mod x64;
 
-pub use compiler::{compile_baseline, compile_baseline_osr};
+pub use compiler::{
+    compile_baseline, compile_baseline_checked, compile_baseline_osr, compile_baseline_osr_checked,
+};

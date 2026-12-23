@@ -326,7 +326,16 @@ impl Realm {
     /// Returns accumulated VM execution telemetry.
     #[inline]
     pub fn stats(&self) -> VmStats {
-        self.vm.stats
+        #[cfg(feature = "jit")]
+        {
+            let mut stats = self.vm.stats;
+            stats.jit_code_bytes_in_use = self.vm.code_arena.allocated_bytes();
+            stats
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            self.vm.stats
+        }
     }
 
     /// Formats a [`JsValue`] into its human-readable ECMAScript string form.

@@ -20,6 +20,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Ok(v) = env::var("HOT") {
         cfg.hot_threshold = v.parse()?;
     }
+    if let Ok(v) = env::var("JITCODE") {
+        cfg.max_jit_code_bytes = v.parse()?;
+    }
     let mut realm = Realm::with_config(cfg)?;
     if env::var_os("NOJIT").is_some() {
         realm.set_jit_enabled(false);
@@ -29,6 +32,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         realm.drain_microtasks()?;
         Ok(value)
     });
+    if env::var_os("JITSTATS").is_some() {
+        let s = realm.stats();
+        let total = s
+            .jit_baseline_compiles
+            .saturating_add(s.jit_tier1_compiles)
+            .saturating_add(s.jit_tier2_compiles)
+            .saturating_add(s.jit_compile_failures)
+            .saturating_add(s.jit_compiles_failed_no_room);
+        eprintln!(
+            "jit_code_bytes_in_use={} jit_compiles_skipped_no_room={} jit_compiles_failed_no_room={} jit_code_cleanups={} jit_code_evicted_fns={} jit_code_slabs_released={} jit_baseline_compiles={} jit_tier1_compiles={} jit_tier2_compiles={} jit_compile_failures={} jit_total_compiles={}",
+            s.jit_code_bytes_in_use,
+            s.jit_compiles_skipped_no_room,
+            s.jit_compiles_failed_no_room,
+            s.jit_code_cleanups,
+            s.jit_code_evicted_fns,
+            s.jit_code_slabs_released,
+            s.jit_baseline_compiles,
+            s.jit_tier1_compiles,
+            s.jit_tier2_compiles,
+            s.jit_compile_failures,
+            total,
+        );
+    }
     for entry in realm.console_output() {
         println!("{}", entry.message);
     }

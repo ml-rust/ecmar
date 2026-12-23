@@ -2016,6 +2016,7 @@ pub struct Heap {
     /// Live-byte level at which the next full GC runs. Always `<= max_heap_bytes`.
     next_full_trigger: usize,
     gc_runs: u64,
+    full_gc_runs: u64,
     minor_gc_runs: u64,
     /// Tracked `(backing_buffer, cell)` entries for `TypedArray` arena cells so
     /// buffer detach/resize can sync inline headers in O(# live TypedArrays).
@@ -2047,6 +2048,7 @@ impl Heap {
             side_bytes: 0,
             next_full_trigger: Self::initial_full_trigger(0, max_heap_bytes),
             gc_runs: 0,
+            full_gc_runs: 0,
             minor_gc_runs: 0,
             ta_cells: Vec::new(),
             #[cfg(test)]
@@ -2372,6 +2374,12 @@ impl Heap {
     #[inline]
     pub const fn gc_runs(&self) -> u64 {
         self.gc_runs
+    }
+
+    /// Returns the number of completed full (major) GC cycles.
+    #[inline]
+    pub const fn full_gc_runs(&self) -> u64 {
+        self.full_gc_runs
     }
 
     /// Returns the number of completed minor (young-generation) GC cycles.
@@ -5221,6 +5229,7 @@ impl Heap {
             .saturating_add(weak_reclaimed)
             .saturating_add(freed_side);
         self.gc_runs = self.gc_runs.saturating_add(1);
+        self.full_gc_runs = self.full_gc_runs.saturating_add(1);
         self.next_full_trigger = Self::trigger_after_full_gc(
             self.live_bytes(),
             reclaimed,

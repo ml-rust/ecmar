@@ -143,6 +143,18 @@ pub struct VmStats {
     pub jit_bg_proto_epoch_discards: u64,
     /// Number of failed JIT compilation attempts.
     pub jit_compile_failures: u64,
+    /// Live executable JIT code bytes currently allocated in the VM's code arena.
+    pub jit_code_bytes_in_use: usize,
+    /// Number of compiles or background enqueues skipped before starting because the code cache had no room.
+    pub jit_compiles_skipped_no_room: u64,
+    /// Number of compiles that ran and failed at allocation or install because the code cache had no room.
+    pub jit_compiles_failed_no_room: u64,
+    /// Number of `reclaim_code` clean-up invocations.
+    pub jit_code_cleanups: u64,
+    /// Number of functions whose compiled code was evicted by clean-up.
+    pub jit_code_evicted_fns: u64,
+    /// Number of executable code slabs released back to the OS by clean-up.
+    pub jit_code_slabs_released: u64,
     /// Number of lazily deferred inner function prototypes materialized on first call.
     pub lazy_compilations: u64,
 }
@@ -239,7 +251,7 @@ impl Default for VmConfig {
             sync_tier2_budget_ns_per_sec: 20_000_000,
             sync_jit: false,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
-            max_jit_code_bytes: 16 * 1024 * 1024,
+            max_jit_code_bytes: 64 * 1024 * 1024,
             watchdog: None,
         }
     }
@@ -864,6 +876,21 @@ pub struct Vm {
     /// Per-VM one-way sealed W^X executable code arena backing JIT-compiled functions.
     #[cfg(feature = "jit")]
     pub(crate) code_arena: crate::jit::CodeArena,
+    /// Set when the code cache cannot fit a compile; cleared only when code is released.
+    #[cfg(feature = "jit")]
+    pub(crate) code_cache_full: bool,
+    /// Re-entrancy guard preventing recursive `reclaim_code` during its own full GC.
+    #[cfg(feature = "jit")]
+    pub(crate) reclaiming_code: bool,
+    /// `heap.full_gc_runs()` value recorded after the most recent `reclaim_code` pass.
+    #[cfg(feature = "jit")]
+    pub(crate) code_reclaim_ran_for_full_gc: Option<u64>,
+    /// Cumulative `(ops, bytes)` observed for baseline compiles (for room estimation).
+    #[cfg(feature = "jit")]
+    pub(crate) baseline_code_size_acc: (u64, u64),
+    /// Cumulative `(ops, bytes)` observed for Cranelift compiles (for room estimation).
+    #[cfg(feature = "jit")]
+    pub(crate) cranelift_code_size_acc: (u64, u64),
     /// Flat O(1) table mapping `proto_id` to compiled native code and deopt state.
     #[cfg(feature = "jit")]
     pub(crate) jit_table: Vec<Option<JitTableEntry>>,
@@ -909,6 +936,12 @@ pub struct Vm {
     /// Number of background JIT compile jobs currently in flight for this realm.
     #[cfg(feature = "jit")]
     pub(crate) bg_in_flight: usize,
+    /// Estimated code bytes reserved by currently queued/in-flight background JIT jobs.
+    #[cfg(feature = "jit")]
+    pub(crate) bg_pending_estimated_bytes: usize,
+    /// Per-job estimated code bytes reserved in `bg_pending_estimated_bytes`.
+    #[cfg(feature = "jit")]
+    pub(crate) bg_pending_estimates: FxHashMap<crate::jit::bg::BgJobKey, usize>,
 }
 
 impl Drop for Vm {
@@ -987,6 +1020,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) fast_execs: u32,
     /// `true` while a background compilation job for this function is in flight.
     pub(crate) bg_pending: bool,
+    /// `true` if entered since the last `reclaim_code` clean-up.
+    pub(crate) used: bool,
 }
 
 /// Entry in `Vm::osr_unboxed_cache` / `Vm::osr_boxed_cache`.
@@ -1008,6 +1043,8 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) fast_execs: u32,
     /// `true` while a background compilation job for this OSR entry is in flight.
     pub(crate) bg_pending: bool,
+    /// `true` if entered since the last `reclaim_code` clean-up.
+    pub(crate) used: bool,
 }
 
 impl std::fmt::Debug for Vm {
@@ -1176,6 +1213,16 @@ impl Vm {
             #[cfg(feature = "jit")]
             code_arena: crate::jit::CodeArena::new(config.max_jit_code_bytes),
             #[cfg(feature = "jit")]
+            code_cache_full: false,
+            #[cfg(feature = "jit")]
+            reclaiming_code: false,
+            #[cfg(feature = "jit")]
+            code_reclaim_ran_for_full_gc: None,
+            #[cfg(feature = "jit")]
+            baseline_code_size_acc: (0, 0),
+            #[cfg(feature = "jit")]
+            cranelift_code_size_acc: (0, 0),
+            #[cfg(feature = "jit")]
             jit_table: Vec::new(),
             #[cfg(feature = "jit")]
             proto_backedge_work: Vec::new(),
@@ -1209,6 +1256,10 @@ impl Vm {
             pending_bg_jobs: crate::fxhash::FxHashSet::default(),
             #[cfg(feature = "jit")]
             bg_in_flight: 0,
+            #[cfg(feature = "jit")]
+            bg_pending_estimated_bytes: 0,
+            #[cfg(feature = "jit")]
+            bg_pending_estimates: FxHashMap::default(),
         }
     }
 
@@ -1237,6 +1288,8 @@ impl Vm {
                 crate::jit::bg::cancel_realm(self.realm_id);
                 self.pending_bg_jobs.clear();
                 self.bg_in_flight = 0;
+                self.bg_pending_estimated_bytes = 0;
+                self.bg_pending_estimates.clear();
                 self.bg_has_completed
                     .store(false, std::sync::atomic::Ordering::Release);
                 if let Ok(mut guard) = self.bg_completed.lock() {
@@ -1307,6 +1360,27 @@ impl Vm {
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn clear_retired_jit_if_idle(&mut self) {
+        if !self.jit_code_active() && !self.jit_retired_code.is_empty() {
+            let bytes_before = self.code_arena.allocated_bytes();
+            let slabs_before = self.code_arena.slab_count();
+            self.jit_retired_code.clear();
+            self.code_arena.release_unused_slab();
+            let bytes_after = self.code_arena.allocated_bytes();
+            let slabs_after = self.code_arena.slab_count();
+            self.stats.jit_code_slabs_released = self
+                .stats
+                .jit_code_slabs_released
+                .saturating_add(slabs_before.saturating_sub(slabs_after) as u64);
+            self.stats.jit_code_bytes_in_use = bytes_after;
+            if bytes_after < bytes_before {
+                self.code_cache_full = false;
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn clear_retired_jit_if_idle_raw(&mut self) {
         if !self.jit_code_active() && !self.jit_retired_code.is_empty() {
             self.jit_retired_code.clear();
         }
@@ -4656,8 +4730,252 @@ impl Vm {
         }
     }
 
+    /// Reclaims dead and cold executable JIT code when the code cache is full or above 3/4.
+    ///
+    /// Never runs recursively during its own full GC. When all live code is hot and nothing
+    /// is released, keeps `code_cache_full` set and waits until the next full GC before
+    /// trying again.
+    #[cfg(feature = "jit")]
+    pub(crate) fn reclaim_code(&mut self) {
+        if self.reclaiming_code {
+            return;
+        }
+        let max_bytes = self.code_arena.max_bytes();
+        let alloc_before = self.code_arena.allocated_bytes();
+        let over_three_quarters =
+            max_bytes > 0 && alloc_before.saturating_mul(4) >= max_bytes.saturating_mul(3);
+        if !self.code_cache_full && !over_three_quarters {
+            return;
+        }
+        if self.code_reclaim_ran_for_full_gc == Some(self.heap.full_gc_runs()) {
+            return;
+        }
+
+        self.reclaiming_code = true;
+        self.stats.jit_code_cleanups = self.stats.jit_code_cleanups.saturating_add(1);
+        let slabs_before = self.code_arena.slab_count();
+
+        // Step 2: run one full GC so dead functions release their code via reclaim_dead_protos.
+        self.collect_garbage();
+        self.code_reclaim_ran_for_full_gc = Some(self.heap.full_gc_runs());
+        self.clear_retired_jit_if_idle_raw();
+        self.code_arena.release_unused_slab();
+
+        let jit_active = self.jit_code_active();
+
+        // Step 3: if still above 3/4, evict cold (!used) entries slab-by-slab (fewest used bytes first)
+        // until at or below 1/2 or no cold entries remain.
+        if max_bytes > 0
+            && self.code_arena.allocated_bytes().saturating_mul(4) > max_bytes.saturating_mul(3)
+        {
+            enum ColdRef {
+                WholeFn(usize),
+                OsrUnboxed((u32, u32)),
+                OsrBoxed((u32, u32, Box<[u16]>)),
+            }
+
+            let mut slabs: FxHashMap<usize, (usize, Vec<ColdRef>)> = FxHashMap::default();
+            for (pid, slot) in self.jit_table.iter().enumerate() {
+                if let Some(entry) = slot.as_ref()
+                    && let Some(compiled) = entry.compiled.as_ref()
+                {
+                    let slot_entry = slabs
+                        .entry(compiled.slab_id())
+                        .or_insert_with(|| (0, Vec::new()));
+                    if entry.used {
+                        slot_entry.0 = slot_entry.0.saturating_add(compiled.mapped_size());
+                    } else {
+                        slot_entry.1.push(ColdRef::WholeFn(pid));
+                    }
+                }
+            }
+            for (key, entry) in &self.osr_unboxed_cache {
+                if let Some(compiled) = entry.compiled.as_ref() {
+                    let slot_entry = slabs
+                        .entry(compiled.slab_id())
+                        .or_insert_with(|| (0, Vec::new()));
+                    if entry.used {
+                        slot_entry.0 = slot_entry.0.saturating_add(compiled.mapped_size());
+                    } else {
+                        slot_entry.1.push(ColdRef::OsrUnboxed(*key));
+                    }
+                }
+            }
+            for (key, entry) in &self.osr_boxed_cache {
+                if let Some(compiled) = entry.compiled.as_ref() {
+                    let slot_entry = slabs
+                        .entry(compiled.slab_id())
+                        .or_insert_with(|| (0, Vec::new()));
+                    if entry.used {
+                        slot_entry.0 = slot_entry.0.saturating_add(compiled.mapped_size());
+                    } else {
+                        slot_entry.1.push(ColdRef::OsrBoxed(key.clone()));
+                    }
+                }
+            }
+
+            let mut ordered: Vec<(usize, Vec<ColdRef>)> = slabs
+                .into_values()
+                .filter(|(_, cold)| !cold.is_empty())
+                .collect();
+            ordered.sort_by_key(|(used_bytes, _)| *used_bytes);
+
+            for (_, cold_entries) in ordered {
+                if self.code_arena.allocated_bytes().saturating_mul(2) <= max_bytes {
+                    break;
+                }
+                for item in cold_entries {
+                    match item {
+                        ColdRef::WholeFn(pid) => {
+                            let mut evicted = false;
+                            if let Some(Some(entry)) = self.jit_table.get_mut(pid)
+                                && entry.compiled.is_some()
+                            {
+                                Self::replace_jit_compiled(
+                                    &mut entry.compiled,
+                                    None,
+                                    jit_active,
+                                    &mut self.jit_retired_code,
+                                );
+                                entry.optimized = false;
+                                entry.fast_execs = 0;
+                                entry.used = false;
+                                evicted = true;
+                            }
+                            if let Some(target) = self.jit_direct_targets.get_mut(pid) {
+                                *target = crate::jit::runtime::DirectCallTarget::default();
+                            }
+                            if evicted {
+                                if let Some(proto) = self.protos.get_mut(pid) {
+                                    proto.hotness = 0;
+                                }
+                                self.stats.jit_code_evicted_fns =
+                                    self.stats.jit_code_evicted_fns.saturating_add(1);
+                            }
+                        }
+                        ColdRef::OsrUnboxed(key) => {
+                            let mut remove_empty = false;
+                            let mut evicted = false;
+                            if let Some(entry) = self.osr_unboxed_cache.get_mut(&key)
+                                && entry.compiled.is_some()
+                            {
+                                Self::replace_jit_compiled(
+                                    &mut entry.compiled,
+                                    None,
+                                    jit_active,
+                                    &mut self.jit_retired_code,
+                                );
+                                entry.optimized = false;
+                                entry.fast_execs = 0;
+                                entry.used = false;
+                                evicted = true;
+                                remove_empty = !entry.disabled
+                                    && entry.deopt_count == 0
+                                    && entry.recompile_count == 0
+                                    && !entry.bg_pending;
+                            }
+                            if remove_empty {
+                                self.osr_unboxed_cache.remove(&key);
+                            }
+                            if evicted {
+                                self.stats.jit_code_evicted_fns =
+                                    self.stats.jit_code_evicted_fns.saturating_add(1);
+                            }
+                        }
+                        ColdRef::OsrBoxed(key) => {
+                            let mut remove_empty = false;
+                            let mut evicted = false;
+                            if let Some(entry) = self.osr_boxed_cache.get_mut(&key)
+                                && entry.compiled.is_some()
+                            {
+                                Self::replace_jit_compiled(
+                                    &mut entry.compiled,
+                                    None,
+                                    jit_active,
+                                    &mut self.jit_retired_code,
+                                );
+                                entry.optimized = false;
+                                entry.fast_execs = 0;
+                                entry.used = false;
+                                evicted = true;
+                                remove_empty = !entry.disabled
+                                    && entry.deopt_count == 0
+                                    && entry.recompile_count == 0
+                                    && !entry.bg_pending;
+                            }
+                            if remove_empty {
+                                self.osr_boxed_cache.remove(&key);
+                            }
+                            if evicted {
+                                self.stats.jit_code_evicted_fns =
+                                    self.stats.jit_code_evicted_fns.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                self.code_arena.release_unused_slab();
+            }
+        }
+
+        // Step 4: withdraw all remaining direct call targets and reset `used = false`
+        // so the next call enters through Rust, sets `used = true`, and republishes.
+        for slot in &mut self.jit_direct_targets {
+            slot.fn_ptr = std::ptr::null();
+            slot.construct_fn_ptr = std::ptr::null();
+        }
+        for entry in self.jit_table.iter_mut().flatten() {
+            entry.used = false;
+        }
+        for entry in self.osr_unboxed_cache.values_mut() {
+            entry.used = false;
+        }
+        for entry in self.osr_boxed_cache.values_mut() {
+            entry.used = false;
+        }
+
+        // Step 5: reset hotness for uncompiled functions that crossed a threshold while full.
+        if self.code_cache_full {
+            for (pid, proto) in self.protos.iter_mut().enumerate() {
+                if !proto.is_dead() && proto.hotness > 0 {
+                    let has_code = self
+                        .jit_table
+                        .get(pid)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|e| e.compiled.is_some());
+                    if !has_code {
+                        proto.hotness = 0;
+                    }
+                }
+            }
+        }
+
+        self.clear_retired_jit_if_idle_raw();
+        self.code_arena.release_unused_slab();
+        let alloc_after = self.code_arena.allocated_bytes();
+        let slabs_after = self.code_arena.slab_count();
+        self.stats.jit_code_slabs_released = self
+            .stats
+            .jit_code_slabs_released
+            .saturating_add(slabs_before.saturating_sub(slabs_after) as u64);
+        self.stats.jit_code_bytes_in_use = alloc_after;
+
+        if alloc_after < alloc_before {
+            self.code_cache_full = false;
+        }
+        self.reclaiming_code = false;
+    }
+
     /// Runs a GC safepoint, collecting if needed and enforcing `max_heap_bytes`.
     pub(crate) fn gc_safepoint(&mut self) -> EcmaResult<()> {
+        #[cfg(feature = "jit")]
+        if !self.reclaiming_code
+            && (self.code_cache_full
+                || self.code_arena.max_bytes() > 0
+                    && self.code_arena.allocated_bytes().saturating_mul(4)
+                        >= self.code_arena.max_bytes().saturating_mul(3))
+        {
+            self.reclaim_code();
+        }
         if !self.heap.should_collect() {
             return Ok(());
         }

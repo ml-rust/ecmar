@@ -14,11 +14,13 @@ pub mod runtime;
 #[cfg(feature = "jit")]
 pub use baseline::compile_baseline;
 pub use cranelift::{
-    CompiledNativeFn, DeoptFrame, DeoptSite, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR,
+    CompileOutcome, CompiledNativeFn, DeoptFrame, DeoptSite, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR,
     JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_BOOL, JIT_STATUS_OK_INT, JIT_STATUS_OK_UNDEF,
     JitCompiler, JitOutcome,
 };
-pub use exec_mem::{CodeArena, ExecMem, MAX_JIT_CODE_BYTES, probe_wx_support};
+pub use exec_mem::{
+    AllocError, CodeArena, ExecMem, MAX_JIT_CODE_BYTES, probe_wx_support, total_jit_code_bytes,
+};
 pub use runtime::{
     DEFAULT_JIT_HELPERS, JitAllocState, JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_ERROR,
     SINGLE_OP_OK, SINGLE_OP_RETURN, SavedJitEntry,

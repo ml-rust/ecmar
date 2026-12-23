@@ -2,7 +2,7 @@
 
 use crate::bytecode::{FunctionProto, OpCode};
 use crate::jit::CodeArena;
-use crate::jit::cranelift::CompiledNativeFn;
+use crate::jit::cranelift::{CompileOutcome, CompiledNativeFn};
 
 /// Compiles `proto` with the fast single-pass baseline emitter, returning `None`
 /// on unsupported targets or ineligible prototypes.
@@ -11,20 +11,36 @@ pub fn compile_baseline(
     extra_boxed: &[u16],
     arena: Option<&mut CodeArena>,
 ) -> Option<CompiledNativeFn> {
+    compile_baseline_checked(proto, extra_boxed, arena).ok()
+}
+
+/// Compiles `proto` with the baseline emitter, distinguishing capacity exhaustion.
+pub fn compile_baseline_checked(
+    proto: &FunctionProto,
+    extra_boxed: &[u16],
+    arena: Option<&mut CodeArena>,
+) -> CompileOutcome<CompiledNativeFn> {
     #[cfg(target_arch = "x86_64")]
     {
         x86_64_impl::compile_baseline_x64(proto, extra_boxed, arena, None)
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let bytes = super::arm64::compile_baseline_arm64_bytes(proto, extra_boxed)?;
+        let Some(bytes) = super::arm64::compile_baseline_arm64_bytes(proto, extra_boxed) else {
+            return CompileOutcome::Unsupported;
+        };
         let boxed_regs = crate::jit::cranelift::collect_boxed_regs(proto, extra_boxed);
-        CompiledNativeFn::from_bytes(&bytes, usize::from(proto.param_count), boxed_regs, arena)
+        CompiledNativeFn::from_bytes_checked(
+            &bytes,
+            usize::from(proto.param_count),
+            boxed_regs,
+            arena,
+        )
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (proto, extra_boxed, arena);
-        None
+        CompileOutcome::Unsupported
     }
 }
 
@@ -36,6 +52,16 @@ pub fn compile_baseline_osr(
     extra_boxed: &[u16],
     arena: Option<&mut CodeArena>,
 ) -> Option<CompiledNativeFn> {
+    compile_baseline_osr_checked(proto, entry_pc, extra_boxed, arena).ok()
+}
+
+/// Compiles `proto` for OSR with the baseline emitter, distinguishing capacity exhaustion.
+pub fn compile_baseline_osr_checked(
+    proto: &FunctionProto,
+    entry_pc: usize,
+    extra_boxed: &[u16],
+    arena: Option<&mut CodeArena>,
+) -> CompileOutcome<CompiledNativeFn> {
     #[cfg(target_arch = "x86_64")]
     {
         x86_64_impl::compile_baseline_x64(proto, extra_boxed, arena, Some(entry_pc))
@@ -43,7 +69,7 @@ pub fn compile_baseline_osr(
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (proto, entry_pc, extra_boxed, arena);
-        None
+        CompileOutcome::Unsupported
     }
 }
 
@@ -164,8 +190,8 @@ mod x86_64_impl {
     use crate::jit::CodeArena;
     use crate::jit::baseline::x64::{Cond, Reg, X64Asm, Xmm};
     use crate::jit::cranelift::{
-        CompiledNativeFn, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED,
-        JIT_STATUS_OK_INT, JIT_STATUS_OK_UNDEF, collect_boxed_regs,
+        CompileOutcome, CompiledNativeFn, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR,
+        JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT, JIT_STATUS_OK_UNDEF, collect_boxed_regs,
     };
     use crate::jit::runtime::{
         DirectCallTarget, JitContext, JitFrame, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK,
@@ -2805,7 +2831,7 @@ mod x86_64_impl {
         extra_boxed: &[u16],
         arena: Option<&mut CodeArena>,
         osr_entry: Option<usize>,
-    ) -> Option<CompiledNativeFn> {
+    ) -> CompileOutcome<CompiledNativeFn> {
         if proto.is_async
             || proto.is_generator
             || proto.has_rest
@@ -2814,12 +2840,12 @@ mod x86_64_impl {
             || proto.reg_count == 0
             || proto.code.len() > MAX_BASELINE_CODE_LEN
         {
-            return None;
+            return CompileOutcome::Unsupported;
         }
         if let Some(epc) = osr_entry
             && epc >= proto.code.len()
         {
-            return None;
+            return CompileOutcome::Unsupported;
         }
         if proto.code.iter().any(|op| {
             matches!(
@@ -2827,7 +2853,7 @@ mod x86_64_impl {
                 OpCode::PushTry { .. } | OpCode::EndFinally { .. } | OpCode::HasWithProp { .. }
             )
         }) {
-            return None;
+            return CompileOutcome::Unsupported;
         }
 
         let boxed_regs = collect_boxed_regs(proto, extra_boxed);
@@ -3035,7 +3061,7 @@ mod x86_64_impl {
         // Reject functions dominated by `slow_single_op` fallbacks where the
         // C-ABI trampoline per opcode is slower than the bytecode interpreter.
         if slow_ops.saturating_mul(2) > proto.code.len() {
-            return None;
+            return CompileOutcome::Unsupported;
         }
         // Implicit fallthrough return `undefined`.
         pc_offsets.push(e.a.pos());
@@ -3044,7 +3070,9 @@ mod x86_64_impl {
         e.exit_ok_patches.push(j_fall);
 
         // Resolve all bytecode PC jump targets in O(jumps).
-        let end_fallback = *pc_offsets.get(proto.code.len())?;
+        let Some(&end_fallback) = pc_offsets.get(proto.code.len()) else {
+            return CompileOutcome::Unsupported;
+        };
         for (patch_off, target_pc) in e.pc_patches.drain(..) {
             let target_off = pc_offsets
                 .get(target_pc as usize)
@@ -3054,6 +3082,11 @@ mod x86_64_impl {
         }
 
         e.emit_exit_stubs();
-        CompiledNativeFn::from_bytes(&e.a.code, usize::from(proto.param_count), boxed_regs, arena)
+        CompiledNativeFn::from_bytes_checked(
+            &e.a.code,
+            usize::from(proto.param_count),
+            boxed_regs,
+            arena,
+        )
     }
 }

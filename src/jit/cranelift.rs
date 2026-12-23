@@ -102,6 +102,39 @@ fn builtin_proto_handle_prefix(kind: crate::value::HeapKind) -> Option<i64> {
     }
 }
 
+/// Result of attempting to compile or install native JIT machine code.
+#[derive(Debug)]
+pub enum CompileOutcome<T> {
+    /// Compilation and executable memory installation succeeded.
+    Compiled(T),
+    /// The prototype is ineligible, unsupported, or failed outside memory limits.
+    Unsupported,
+    /// Executable memory allocation failed due to arena or process-wide code limits.
+    NoRoom,
+}
+
+impl<T> CompileOutcome<T> {
+    /// Converts this outcome into an `Option`, discarding the distinction between
+    /// unsupported prototypes and capacity exhaustion.
+    #[inline]
+    pub fn ok(self) -> Option<T> {
+        match self {
+            Self::Compiled(v) => Some(v),
+            Self::Unsupported | Self::NoRoom => None,
+        }
+    }
+
+    /// Maps the compiled value while preserving `Unsupported` and `NoRoom`.
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> CompileOutcome<U> {
+        match self {
+            Self::Compiled(v) => CompileOutcome::Compiled(f(v)),
+            Self::Unsupported => CompileOutcome::Unsupported,
+            Self::NoRoom => CompileOutcome::NoRoom,
+        }
+    }
+}
+
 /// Outcome of executing a [`CompiledNativeFn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JitOutcome {
@@ -199,6 +232,16 @@ impl CompiledNativeFn {
         Self::from_bytes_with_deopt(code_bytes, slot_count, boxed_regs, Vec::new(), arena)
     }
 
+    /// Installs precompiled machine-code bytes, distinguishing capacity exhaustion.
+    pub fn from_bytes_checked(
+        code_bytes: &[u8],
+        slot_count: usize,
+        boxed_regs: Vec<u16>,
+        arena: Option<&mut crate::jit::CodeArena>,
+    ) -> CompileOutcome<Self> {
+        Self::from_bytes_with_deopt_checked(code_bytes, slot_count, boxed_regs, Vec::new(), arena)
+    }
+
     /// Installs precompiled machine-code bytes together with its multi-frame [`DeoptSite`] table.
     pub fn from_bytes_with_deopt(
         code_bytes: &[u8],
@@ -207,12 +250,29 @@ impl CompiledNativeFn {
         deopt_sites: Vec<DeoptSite>,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<Self> {
+        Self::from_bytes_with_deopt_checked(code_bytes, slot_count, boxed_regs, deopt_sites, arena)
+            .ok()
+    }
+
+    /// Installs precompiled machine-code bytes with deopt metadata, distinguishing capacity exhaustion.
+    pub fn from_bytes_with_deopt_checked(
+        code_bytes: &[u8],
+        slot_count: usize,
+        boxed_regs: Vec<u16>,
+        deopt_sites: Vec<DeoptSite>,
+        arena: Option<&mut crate::jit::CodeArena>,
+    ) -> CompileOutcome<Self> {
         let code_size = code_bytes.len();
-        let mem = match arena {
-            Some(arena) => arena.alloc(code_bytes, slot_count).ok()?,
-            None => ExecMem::from_code(code_bytes, slot_count).ok()?,
+        let res = match arena {
+            Some(arena) => arena.alloc_checked(code_bytes, slot_count),
+            None => ExecMem::from_code_checked(code_bytes, slot_count),
         };
-        Some(Self {
+        let mem = match res {
+            Ok(mem) => mem,
+            Err(crate::jit::exec_mem::AllocError::NoRoom(_)) => return CompileOutcome::NoRoom,
+            Err(crate::jit::exec_mem::AllocError::Other(_)) => return CompileOutcome::Unsupported,
+        };
+        CompileOutcome::Compiled(Self {
             mem,
             code_size,
             boxed_regs,
@@ -293,6 +353,12 @@ impl CompiledNativeFn {
     #[inline]
     pub fn mapped_size(&self) -> usize {
         self.mem.len()
+    }
+
+    /// Returns an identifier unique to this function's backing slab or dedicated mapping.
+    #[inline]
+    pub fn slab_id(&self) -> usize {
+        self.mem.slab_id()
     }
 
     /// Returns the number of parameters expected by the compiled function.
@@ -424,8 +490,34 @@ impl JitCompiler {
         optimize: bool,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
+        self.compile_with_boxed_checked(
+            proto,
+            extra_boxed,
+            protos,
+            cur_proto_epoch,
+            object_proto_clean,
+            has_fuel_limit,
+            optimize,
+            arena,
+        )
+        .ok()
+    }
+
+    /// Compiles `proto` with `extra_boxed`, distinguishing capacity exhaustion from unsupported code.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_with_boxed_checked(
+        &mut self,
+        proto: &FunctionProto,
+        extra_boxed: &[u16],
+        protos: &[FunctionProto],
+        cur_proto_epoch: u64,
+        object_proto_clean: bool,
+        has_fuel_limit: bool,
+        optimize: bool,
+        arena: Option<&mut crate::jit::CodeArena>,
+    ) -> CompileOutcome<CompiledNativeFn> {
         if !is_eligible(proto) {
-            return None;
+            return CompileOutcome::Unsupported;
         }
         let caller_proto_id = protos
             .iter()
@@ -433,7 +525,7 @@ impl JitCompiler {
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
         let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
-        let (code_bytes, boxed_regs, deopt_sites) = self.compile_bytes_with_view(
+        let Some((code_bytes, boxed_regs, deopt_sites)) = self.compile_bytes_with_view(
             ProtoView::from_live(proto),
             caller_proto_id,
             None,
@@ -443,20 +535,26 @@ impl JitCompiler {
             object_proto_clean,
             has_fuel_limit,
             optimize,
-        )?;
-        let compiled = CompiledNativeFn::from_bytes_with_deopt(
+        ) else {
+            return CompileOutcome::Unsupported;
+        };
+        let compiled = match CompiledNativeFn::from_bytes_with_deopt_checked(
             &code_bytes,
             proto.param_count as usize,
             boxed_regs,
             deopt_sites,
             arena,
-        )?;
+        ) {
+            CompileOutcome::Compiled(c) => c,
+            CompileOutcome::Unsupported => return CompileOutcome::Unsupported,
+            CompileOutcome::NoRoom => return CompileOutcome::NoRoom,
+        };
         compiled.note_perf_map(
             proto.name.as_deref(),
             caller_proto_id,
             if optimize { "cl-speed" } else { "cl-fast" },
         );
-        Some(compiled)
+        CompileOutcome::Compiled(compiled)
     }
 
     /// Compiles an on-stack-replacement (OSR) native entry point starting at loop header `entry_pc`.
@@ -475,13 +573,41 @@ impl JitCompiler {
         optimize: bool,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
+        self.compile_osr_checked(
+            proto,
+            entry_pc,
+            initial_boxed,
+            protos,
+            cur_proto_epoch,
+            object_proto_clean,
+            has_fuel_limit,
+            optimize,
+            arena,
+        )
+        .ok()
+    }
+
+    /// Compiles an OSR native entry point, distinguishing capacity exhaustion from unsupported code.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_osr_checked(
+        &mut self,
+        proto: &FunctionProto,
+        entry_pc: u32,
+        initial_boxed: &[u16],
+        protos: &[FunctionProto],
+        cur_proto_epoch: u64,
+        object_proto_clean: bool,
+        has_fuel_limit: bool,
+        optimize: bool,
+        arena: Option<&mut crate::jit::CodeArena>,
+    ) -> CompileOutcome<CompiledNativeFn> {
         let caller_proto_id = protos
             .iter()
             .position(|p| std::ptr::eq(p, proto))
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
         let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
-        let (code_bytes, boxed_regs, deopt_sites) = self.compile_bytes_with_view(
+        let Some((code_bytes, boxed_regs, deopt_sites)) = self.compile_bytes_with_view(
             ProtoView::from_live(proto),
             caller_proto_id,
             Some(entry_pc),
@@ -491,20 +617,26 @@ impl JitCompiler {
             object_proto_clean,
             has_fuel_limit,
             optimize,
-        )?;
-        let compiled = CompiledNativeFn::from_bytes_with_deopt(
+        ) else {
+            return CompileOutcome::Unsupported;
+        };
+        let compiled = match CompiledNativeFn::from_bytes_with_deopt_checked(
             &code_bytes,
             proto.reg_count as usize,
             boxed_regs,
             deopt_sites,
             arena,
-        )?;
+        ) {
+            CompileOutcome::Compiled(c) => c,
+            CompileOutcome::Unsupported => return CompileOutcome::Unsupported,
+            CompileOutcome::NoRoom => return CompileOutcome::NoRoom,
+        };
         compiled.note_perf_map(
             proto.name.as_deref(),
             caller_proto_id,
             if optimize { "osr-speed" } else { "osr-fast" },
         );
-        Some(compiled)
+        CompileOutcome::Compiled(compiled)
     }
 
     /// Compiles `main` to raw machine-code bytes, boxed-register metadata, and deopt table
