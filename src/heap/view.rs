@@ -298,6 +298,12 @@ impl ObjViewMut<'_> {
         self.o.host_data.is_some()
     }
 
+    /// Returns the attached embedder host data for modification.
+    #[inline]
+    pub fn host_data_mut(&mut self) -> Option<&mut (dyn HostData + 'static)> {
+        self.o.host_data.as_deref_mut()
+    }
+
     /// Replaces the attached host data and returns the previous value.
     #[inline]
     pub fn replace_host_data(
