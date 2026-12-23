@@ -2449,6 +2449,7 @@ impl Vm {
                                 .filter(|&f| {
                                     f.is_finite()
                                         && f >= 0.0
+                                        && !f.is_sign_negative()
                                         && f.fract() == 0.0
                                         && f <= (u32::MAX as f64)
                                 })
@@ -3828,6 +3829,140 @@ impl Vm {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Collects all own property keys (array indices ascending, then string keys in insertion
+    /// order, then symbol keys in insertion order) for an ordinary `Object` handle.
+    fn collect_object_own_keys_ordered(&self, handle: Handle) -> Vec<String> {
+        let Some(HeapObject::Object(o)) = self.heap.get(handle) else {
+            return Vec::new();
+        };
+        let mut indices: Vec<(u32, String)> = Vec::new();
+        let mut strings: Vec<String> = Vec::new();
+        let mut symbols: Vec<String> = Vec::new();
+        if let Some(dict) = o.dict.as_ref() {
+            for (k, _, _) in &dict.entries {
+                if k.starts_with(SYMBOL_KEY_PREFIX) {
+                    symbols.push(k.clone());
+                } else if let Some(idx) = parse_array_index(k) {
+                    indices.push((idx, k.clone()));
+                } else {
+                    strings.push(k.clone());
+                }
+            }
+        } else {
+            for (idx, k) in self.shapes.keys(o.shape).iter().enumerate() {
+                if idx >= o.slot_len as usize {
+                    break;
+                }
+                if k.starts_with(SYMBOL_KEY_PREFIX) {
+                    symbols.push(k.to_string());
+                } else if let Some(arr_idx) = parse_array_index(k) {
+                    indices.push((arr_idx, k.to_string()));
+                } else {
+                    strings.push(k.to_string());
+                }
+            }
+        }
+        indices.sort_by_key(|(i, _)| *i);
+        let mut out = Vec::with_capacity(indices.len() + strings.len() + symbols.len());
+        out.extend(indices.into_iter().map(|(_, k)| k));
+        out.extend(strings);
+        out.extend(symbols);
+        out
+    }
+
+    /// ES2024 `CopyDataProperties(target, source, excludedItems)` for object spread/rest.
+    pub(crate) fn copy_data_properties(
+        &mut self,
+        dst: Handle,
+        src: JsValue,
+        excluded: &[String],
+    ) -> EcmaResult<()> {
+        let Some(sh) = src.as_handle() else {
+            return Ok(());
+        };
+        match sh.kind() {
+            HeapKind::Proxy => {
+                for k in crate::builtins::proxy_own_keys(self, sh)? {
+                    if excluded.contains(&k) {
+                        continue;
+                    }
+                    let key_val = if Self::is_symbol_key(&k) {
+                        if let Ok(id) = k[SYMBOL_KEY_PREFIX.len()..].parse::<u64>() {
+                            let desc = self.symbol_description(id);
+                            let sym_h =
+                                self.heap.alloc(HeapObject::Symbol(crate::heap::JsSymbol {
+                                    id,
+                                    description: desc,
+                                }))?;
+                            JsValue::from_handle(sym_h)
+                        } else {
+                            self.heap.alloc_string(k.clone())?
+                        }
+                    } else {
+                        self.heap.alloc_string(k.clone())?
+                    };
+                    let desc = crate::builtins::proxy_get_own_descriptor(self, sh, key_val)?;
+                    if !desc.is_undefined() {
+                        let en = self.get_property(desc, "enumerable")?;
+                        if self.is_truthy(en) {
+                            let v = self.get_property(src, &k)?;
+                            let _ = self.heap.set_property(dst, &k, v, &mut self.shapes)?;
+                        }
+                    }
+                }
+            }
+            HeapKind::String => {
+                let Some(s) = self.heap.flatten_string(sh) else {
+                    return Ok(());
+                };
+                let units: Vec<u16> = s.encode_utf16().collect();
+                for (i, unit) in units.into_iter().enumerate() {
+                    let k = i.to_string();
+                    if excluded.contains(&k) {
+                        continue;
+                    }
+                    let v = self.heap.alloc_string(String::from_utf16_lossy(&[unit]))?;
+                    let _ = self.heap.set_property(dst, &k, v, &mut self.shapes)?;
+                }
+            }
+            HeapKind::Object => {
+                let keys = self.collect_object_own_keys_ordered(sh);
+                for k in keys {
+                    if excluded.contains(&k) {
+                        continue;
+                    }
+                    let Some((val, desc)) = self.heap.get_property_descriptor(sh, &k, &self.shapes)
+                    else {
+                        continue;
+                    };
+                    if !desc.attrs.enumerable {
+                        continue;
+                    }
+                    let prop_val = match desc.kind {
+                        PropertyKind::Data => val,
+                        PropertyKind::Accessor {
+                            getter: Some(g), ..
+                        } => self.call_value(g, src, &[])?,
+                        PropertyKind::Accessor { getter: None, .. } => JsValue::undefined(),
+                    };
+                    let _ = self
+                        .heap
+                        .set_property(dst, &k, prop_val, &mut self.shapes)?;
+                }
+            }
+            _ => {
+                for k in self.own_keys(src) {
+                    if excluded.contains(&k) {
+                        continue;
+                    }
+                    let v = self.get_property(src, &k)?;
+                    let _ = self.heap.set_property(dst, &k, v, &mut self.shapes)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Collects all own non-symbol string keys of an `Object` handle together with

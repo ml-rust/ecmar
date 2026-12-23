@@ -417,8 +417,21 @@ fn validate_strict_params(params: &str) -> EcmaResult<()> {
     Ok(())
 }
 
-/// Implements `Function(...params, body)` and `new Function(...params, body)`.
-fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DynamicFnKind {
+    Normal,
+    Generator,
+    Async,
+    AsyncGenerator,
+}
+
+/// Implements ES2024 `CreateDynamicFunction` for `Function`, `GeneratorFunction`,
+/// `AsyncFunction`, and `AsyncGeneratorFunction`.
+pub(crate) fn create_dynamic_function(
+    vm: &mut Vm,
+    kind: DynamicFnKind,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let (params, body) = if args.is_empty() {
         (String::new(), String::new())
     } else {
@@ -433,7 +446,13 @@ fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     if body_has_use_strict(&body) {
         validate_strict_params(&params)?;
     }
-    let source = format!("(function({params}\n) {{\n{body}\n}})");
+    let prefix = match kind {
+        DynamicFnKind::Normal => "function",
+        DynamicFnKind::Generator => "function*",
+        DynamicFnKind::Async => "async function",
+        DynamicFnKind::AsyncGenerator => "async function*",
+    };
+    let source = format!("({prefix}({params}\n) {{\n{body}\n}})");
     let func = vm.eval_source(&source)?;
     if let Some(fh) = func.as_handle() {
         let bag = vm.resolve_prop_target(fh)?;
@@ -442,6 +461,66 @@ fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         let _ = vm
             .heap
             .define_property(bag, "name", name_val, name_desc, &mut vm.shapes)?;
+        match kind {
+            DynamicFnKind::Generator | DynamicFnKind::AsyncGenerator => {
+                let proto_parent = if kind == DynamicFnKind::Generator {
+                    vm.generator_proto
+                } else {
+                    vm.async_generator_proto
+                };
+                let inst_proto = vm.heap.alloc_object(proto_parent)?;
+                let proto_desc =
+                    PropertyDescriptor::data(PropertyAttributes::new(true, false, false));
+                let _ = vm.heap.define_property(
+                    bag,
+                    "prototype",
+                    JsValue::from_handle(inst_proto),
+                    proto_desc,
+                    &mut vm.shapes,
+                )?;
+                if let Some(HeapObject::Function(f)) = vm.heap.get_mut(fh) {
+                    f.prototype = Some(inst_proto);
+                    f.has_lazy_proto = false;
+                }
+                vm.heap.write_barrier(fh.index() as usize);
+            }
+            DynamicFnKind::Async => {
+                if let Some(HeapObject::Function(f)) = vm.heap.get_mut(fh) {
+                    f.prototype = None;
+                    f.has_lazy_proto = false;
+                }
+            }
+            DynamicFnKind::Normal => {}
+        }
     }
     Ok(func)
+}
+
+/// Implements `Function(...params, body)` and `new Function(...params, body)`.
+fn function_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_dynamic_function(vm, DynamicFnKind::Normal, args)
+}
+
+/// Implements `GeneratorFunction(...params, body)` and `new GeneratorFunction(...params, body)`.
+pub(crate) fn generator_fn_ctor(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    create_dynamic_function(vm, DynamicFnKind::Generator, args)
+}
+
+/// Implements `AsyncFunction(...params, body)` and `new AsyncFunction(...params, body)`.
+#[allow(dead_code)]
+pub(crate) fn async_fn_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    create_dynamic_function(vm, DynamicFnKind::Async, args)
+}
+
+/// Implements `AsyncGeneratorFunction(...params, body)` and `new AsyncGeneratorFunction(...params, body)`.
+pub(crate) fn async_generator_fn_ctor(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    create_dynamic_function(vm, DynamicFnKind::AsyncGenerator, args)
 }

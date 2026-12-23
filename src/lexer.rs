@@ -276,6 +276,8 @@ pub struct Token {
     pub has_escape: bool,
     /// Whether a string or numeric literal used a legacy octal or non-octal decimal form.
     pub has_legacy_octal: bool,
+    /// Whether a string literal contained an unpaired UTF-16 surrogate escape.
+    pub has_lone_surrogate: bool,
 }
 
 /// Stateful UTF-8 ECMAScript lexer.
@@ -308,6 +310,8 @@ pub struct Lexer<'a> {
     is_module: bool,
     /// Whether the immediately preceding token was `.` or `?.`.
     after_dot: bool,
+    /// Whether the most recently parsed `\u` escape decoded to a lone surrogate.
+    last_lone_surrogate: bool,
     _src: &'a str,
 }
 
@@ -345,6 +349,7 @@ impl<'a> Lexer<'a> {
             line_start: true,
             is_module: false,
             after_dot: false,
+            last_lone_surrogate: false,
             _src: src,
         }
     }
@@ -413,7 +418,7 @@ impl<'a> Lexer<'a> {
             }
         }
         while let Some(ch) = self.peek() {
-            if ch.is_whitespace() {
+            if is_js_whitespace(ch) {
                 self.advance();
                 continue;
             }
@@ -475,7 +480,7 @@ impl<'a> Lexer<'a> {
     fn next_non_ws_char(&self) -> Option<char> {
         let mut i = self.pos;
         while let Some(&c) = self.chars.get(i) {
-            if c.is_whitespace() {
+            if is_js_whitespace(c) {
                 i += 1;
                 continue;
             }
@@ -513,6 +518,7 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape: false,
                 has_legacy_octal: false,
+                has_lone_surrogate: false,
             });
         };
         self.line_start = false;
@@ -529,6 +535,7 @@ impl<'a> Lexer<'a> {
                     span,
                     has_escape: false,
                     has_legacy_octal: false,
+                    has_lone_surrogate: false,
                 });
             }
             *depth -= 1;
@@ -540,6 +547,7 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape: false,
                 has_legacy_octal: false,
+                has_lone_surrogate: false,
             });
         }
 
@@ -555,6 +563,7 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape: false,
                 has_legacy_octal: false,
+                has_lone_surrogate: false,
             });
         }
 
@@ -567,11 +576,12 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape: false,
                 has_legacy_octal: false,
+                has_lone_surrogate: false,
             });
         }
 
         if ch == '\'' || ch == '"' {
-            let (s, has_escape, has_legacy_octal) = self.read_string(ch)?;
+            let (s, has_escape, has_legacy_octal, has_lone_surrogate) = self.read_string(ch)?;
             let kind = TokenKind::String(s);
             self.update_token_state(&kind);
             return Ok(Token {
@@ -579,6 +589,7 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape,
                 has_legacy_octal,
+                has_lone_surrogate,
             });
         }
 
@@ -590,6 +601,7 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape: false,
                 has_legacy_octal: false,
+                has_lone_surrogate: false,
             });
         }
 
@@ -631,6 +643,7 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape: false,
                 has_legacy_octal: false,
+                has_lone_surrogate: false,
             });
         }
 
@@ -643,6 +656,7 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape: false,
                 has_legacy_octal,
+                has_lone_surrogate: false,
             });
         }
 
@@ -654,6 +668,7 @@ impl<'a> Lexer<'a> {
                 span,
                 has_escape,
                 has_legacy_octal: false,
+                has_lone_surrogate: false,
             });
         }
 
@@ -664,6 +679,7 @@ impl<'a> Lexer<'a> {
             span,
             has_escape: false,
             has_legacy_octal: false,
+            has_lone_surrogate: false,
         })
     }
 
@@ -999,23 +1015,26 @@ impl<'a> Lexer<'a> {
                 self.line = saved_line;
                 self.col = saved_col;
             }
+            self.last_lone_surrogate = true;
             return Ok(char::REPLACEMENT_CHARACTER);
         }
         if (0xDC00..=0xDFFF).contains(&code) {
+            self.last_lone_surrogate = true;
             return Ok(char::REPLACEMENT_CHARACTER);
         }
         char::from_u32(code)
             .ok_or_else(|| EcmaError::SyntaxError(format!("Invalid code point: {code}")))
     }
 
-    fn read_string(&mut self, quote: char) -> EcmaResult<(String, bool, bool)> {
+    fn read_string(&mut self, quote: char) -> EcmaResult<(String, bool, bool, bool)> {
         self.advance();
         let mut out = String::new();
         let mut has_escape = false;
         let mut has_legacy_octal = false;
+        let mut has_lone_surrogate = false;
         while let Some(ch) = self.advance() {
             if ch == quote {
-                return Ok((out, has_escape, has_legacy_octal));
+                return Ok((out, has_escape, has_legacy_octal, has_lone_surrogate));
             }
             if matches!(ch, '\n' | '\r') {
                 return Err(EcmaError::SyntaxError("Unterminated string literal".into()));
@@ -1031,8 +1050,10 @@ impl<'a> Lexer<'a> {
                     }
                     continue;
                 }
+                self.last_lone_surrogate = false;
                 let (decoded, is_legacy) = self.read_escape()?;
                 has_legacy_octal |= is_legacy;
+                has_lone_surrogate |= self.last_lone_surrogate;
                 out.push(decoded);
             } else {
                 out.push(ch);
@@ -1904,6 +1925,11 @@ fn is_ident_start(ch: char) -> bool {
             ch,
             '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
         )
+}
+
+#[inline]
+fn is_js_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || ch == '\u{FEFF}'
 }
 
 fn is_ident_part(ch: char) -> bool {

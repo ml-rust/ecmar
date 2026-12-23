@@ -619,12 +619,11 @@ impl TzData {
         None
     }
 
-    fn local_to_epoch_ns(
+    fn possible_epoch_ns(
         &self,
         date: &TemporalPlainDateData,
         time: &TemporalPlainTimeData,
-        disambiguation: &str,
-    ) -> EcmaResult<i128> {
+    ) -> EcmaResult<Vec<i128>> {
         let local_ns = ymd_time_to_ns_unchecked(date, time)?;
         let before_off = self.offset_ns_at(local_ns.saturating_sub(NS_PER_DAY));
         let mid_off = self.offset_ns_at(local_ns);
@@ -643,6 +642,19 @@ impl TzData {
             }
         }
         matches.sort_unstable();
+        Ok(matches)
+    }
+
+    fn local_to_epoch_ns(
+        &self,
+        date: &TemporalPlainDateData,
+        time: &TemporalPlainTimeData,
+        disambiguation: &str,
+    ) -> EcmaResult<i128> {
+        let local_ns = ymd_time_to_ns_unchecked(date, time)?;
+        let before_off = self.offset_ns_at(local_ns.saturating_sub(NS_PER_DAY));
+        let after_off = self.offset_ns_at(local_ns.saturating_add(NS_PER_DAY));
+        let matches = self.possible_epoch_ns(date, time)?;
         let chosen = match matches.as_slice() {
             [one] => *one,
             [first, second, ..] => match disambiguation {
@@ -819,7 +831,44 @@ fn zdt_local_to_epoch_ns(
     ymd_time_to_epoch_ns(date, time, tz_off)
 }
 
-fn zdt_local_with_offset_opt(
+fn round_offset_ns_to_minute(off_ns: i128) -> i128 {
+    let sign = if off_ns < 0 { -1 } else { 1 };
+    let mag = off_ns.unsigned_abs();
+    let min_u = NS_PER_MIN as u128;
+    let rounded = ((mag + min_u / 2) / min_u) * min_u;
+    sign * (rounded as i128)
+}
+
+/// Returns `true` if a raw ISO UTC offset string specifies seconds (or fractional seconds).
+fn offset_str_has_seconds(off_s: &str) -> bool {
+    let rest = off_s
+        .strip_prefix('+')
+        .or_else(|| off_s.strip_prefix('-'))
+        .unwrap_or(off_s);
+    if rest.contains('.') || rest.contains(',') {
+        return true;
+    }
+    if rest.contains(':') {
+        rest.split(':').count() >= 3
+    } else {
+        rest.len() >= 6
+    }
+}
+
+/// Extracts the raw offset substring (e.g. `"-00:45"`, `"-00:44:30"`) from an ISO date-time string.
+fn extract_raw_offset_str(raw: &str) -> Option<&str> {
+    let (core, _, _) = strip_annotations(raw.trim()).ok()?;
+    let idx = core.find(['T', 't', ' '])?;
+    let to = &core[idx + 1..];
+    if to.ends_with(['Z', 'z']) {
+        return None;
+    }
+    let off_idx = to.rfind(['+', '-'])?;
+    Some(&to[off_idx..])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn zdt_local_with_offset_opt_inner(
     tz_id: &str,
     tz_off: i128,
     date: &TemporalPlainDateData,
@@ -827,6 +876,7 @@ fn zdt_local_with_offset_opt(
     parsed_offset: Option<(i128, &str)>,
     offset_opt: &str,
     disambiguation: &str,
+    match_minutes: bool,
 ) -> EcmaResult<i128> {
     if let Some((poff, off_s)) = parsed_offset {
         match offset_opt {
@@ -836,9 +886,19 @@ fn zdt_local_with_offset_opt(
             }
             "prefer" | "reject" => {
                 if let Some(tz) = load_tz_data(tz_id) {
-                    let cand = ymd_time_to_epoch_ns(date, time, poff)?;
-                    if tz.offset_ns_at(cand) == poff {
-                        return Ok(cand);
+                    if match_minutes {
+                        for cand in tz.possible_epoch_ns(date, time)? {
+                            if round_offset_ns_to_minute(tz.offset_ns_at(cand)) == poff
+                                && cand.abs() <= MAX_INSTANT_NS
+                            {
+                                return Ok(cand);
+                            }
+                        }
+                    } else {
+                        let cand = ymd_time_to_epoch_ns(date, time, poff)?;
+                        if tz.offset_ns_at(cand) == poff {
+                            return Ok(cand);
+                        }
                     }
                     if offset_opt == "reject" {
                         return Err(EcmaError::RangeError(format!(
@@ -858,6 +918,27 @@ fn zdt_local_with_offset_opt(
         }
     }
     zdt_local_to_epoch_ns(tz_id, tz_off, date, time, disambiguation)
+}
+
+fn zdt_local_with_offset_opt(
+    tz_id: &str,
+    tz_off: i128,
+    date: &TemporalPlainDateData,
+    time: &TemporalPlainTimeData,
+    parsed_offset: Option<(i128, &str)>,
+    offset_opt: &str,
+    disambiguation: &str,
+) -> EcmaResult<i128> {
+    zdt_local_with_offset_opt_inner(
+        tz_id,
+        tz_off,
+        date,
+        time,
+        parsed_offset,
+        offset_opt,
+        disambiguation,
+        false,
+    )
 }
 
 fn zdt_start_of_day_ns(tz_id: &str, date: &TemporalPlainDateData) -> EcmaResult<i128> {
@@ -6030,15 +6111,24 @@ fn to_relative_to_full(
                 EcmaError::RangeError("Invalid time zone annotation in relativeTo".into())
             })?;
             let (tz_id, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
-            let epoch_ns = if let Some(off) = offset_ns {
-                ymd_time_to_epoch_ns(&date, &time, off)?
-            } else if let Some(tz_data) = load_tz_data(&tz_id) {
-                tz_data.local_to_epoch_ns(&date, &time, "compatible")?
+            let epoch_ns = if has_utc_designator(core) {
+                ymd_time_to_epoch_ns(&date, &time, 0)?
             } else {
-                ymd_time_to_epoch_ns(&date, &time, tz_off)?
+                let raw_off_s = extract_raw_offset_str(&s);
+                let match_minutes = raw_off_s.is_some_and(|r| !offset_str_has_seconds(r));
+                let off_str = offset_ns.map(format_offset_ns);
+                let parsed_off = offset_ns.zip(off_str.as_deref());
+                zdt_local_with_offset_opt_inner(
+                    &tz_id,
+                    tz_off,
+                    &date,
+                    &time,
+                    parsed_off,
+                    "reject",
+                    "compatible",
+                    match_minutes,
+                )?
             };
-            let midnight = TemporalPlainTimeData::default();
-            let _start_of_day = ymd_time_to_epoch_ns(&date, &midnight, tz_off)?;
             let zdt = TemporalZonedDateTimeData {
                 epoch_ns,
                 time_zone: tz_id,
@@ -6136,7 +6226,7 @@ fn to_relative_to_full(
             "constrain",
         )?;
         let zdt = if let Some(tz) = tz_opt {
-            let (tz_id, tz_off) = canonicalize_bare_tz_id(&tz)?;
+            let (tz_id, tz_off) = canonicalize_tz_id(&tz)?;
             let time = TemporalPlainTimeData {
                 hour,
                 minute,
@@ -7034,20 +7124,23 @@ fn to_plain_month_day_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlai
     to_plain_month_day_data_with_overflow(vm, val, "constrain")
 }
 
-/// Converts a JS value to `TemporalZonedDateTimeData` with the given `offset` option.
-fn to_zoned_date_time_data_with_offset(
+/// Converts a JS value to `TemporalZonedDateTimeData`, reading `options` after item fields.
+fn to_zoned_date_time_data_with_opts(
     vm: &mut Vm,
     val: JsValue,
-    offset_opt: &str,
-    overflow: &str,
-    disambiguation: &str,
+    opts: Option<JsValue>,
 ) -> EcmaResult<TemporalZonedDateTimeData> {
     if let Some(h) = val.as_handle()
-        && let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h)
+        && let Some(z) = vm.host_data::<TemporalZonedDateTimeData>(h).cloned()
     {
-        return Ok(z.clone());
+        if let Some(o) = opts {
+            let _ = parse_disambiguation(vm, o)?;
+            let _ = parse_offset_option(vm, o)?;
+            let _ = parse_overflow(vm, o)?;
+        }
+        return Ok(z);
     }
-    if let Some(s) = vm.heap.as_str(val) {
+    if let Some(s) = vm.heap.as_str(val).as_deref().map(str::to_owned) {
         let (core, _, _) = strip_annotations(s.trim())?;
         let has_z = core.ends_with(['Z', 'z']);
         let (date, time, offset_ns, tz_ann) = parse_iso_datetime_full(&s)?;
@@ -7055,6 +7148,14 @@ fn to_zoned_date_time_data_with_offset(
             EcmaError::RangeError("ZonedDateTime string must include [TimeZone]".into())
         })?;
         let (time_zone, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
+        let (disambiguation, offset_opt, _overflow) = if let Some(o) = opts {
+            let d = parse_disambiguation(vm, o)?;
+            let off = parse_offset_option(vm, o)?;
+            let ov = parse_overflow(vm, o)?;
+            (d, off, ov)
+        } else {
+            ("compatible", "reject", "constrain")
+        };
         if matches!(offset_opt, "prefer" | "reject") {
             let ep = epoch_days_from_ymd(date.year, date.month, date.day);
             if !(-100_000_000..=100_000_000).contains(&ep) {
@@ -7069,9 +7170,11 @@ fn to_zoned_date_time_data_with_offset(
         let epoch_ns = if has_z {
             ymd_time_to_epoch_ns(&date, &time, 0)?
         } else {
+            let raw_off_s = extract_raw_offset_str(&s);
+            let match_minutes = raw_off_s.is_some_and(|r| !offset_str_has_seconds(r));
             let off_str = offset_ns.map(format_offset_ns);
             let parsed_off = offset_ns.zip(off_str.as_deref());
-            zdt_local_with_offset_opt(
+            zdt_local_with_offset_opt_inner(
                 &time_zone,
                 tz_off,
                 &date,
@@ -7079,6 +7182,7 @@ fn to_zoned_date_time_data_with_offset(
                 parsed_off,
                 offset_opt,
                 disambiguation,
+                match_minutes,
             )?
         };
         return Ok(TemporalZonedDateTimeData {
@@ -7115,12 +7219,20 @@ fn to_zoned_date_time_data_with_offset(
         None
     };
     let mut second = opt_prop_f64(vm, val, "second")?.unwrap_or(0.0).trunc() as u8;
-    if second == 60 && overflow != "reject" {
-        second = 59;
-    }
     let raw_tz = opt_prop_tz_str(vm, val, "timeZone")?
         .ok_or_else(|| EcmaError::TypeError("Missing timeZone property".into()))?;
     let year = resolve_year_from_bag(vm, val, &calendar)?;
+    let (disambiguation, offset_opt, overflow) = if let Some(o) = opts {
+        let d = parse_disambiguation(vm, o)?;
+        let off = parse_offset_option(vm, o)?;
+        let ov = parse_overflow(vm, o)?;
+        (d, off, ov)
+    } else {
+        ("compatible", "reject", "constrain")
+    };
+    if second == 60 && overflow != "reject" {
+        second = 59;
+    }
     let date = finalize_plain_date_fields(
         RawDateFields {
             calendar,
@@ -7159,7 +7271,7 @@ fn to_zoned_date_time_data_with_offset(
 
 /// Converts a JS value to `TemporalZonedDateTimeData`.
 fn to_zoned_date_time_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalZonedDateTimeData> {
-    to_zoned_date_time_data_with_offset(vm, val, "reject", "constrain", "compatible")
+    to_zoned_date_time_data_with_opts(vm, val, None)
 }
 
 fn register_temporal_ctor(
@@ -10847,9 +10959,11 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             let epoch_ns = if has_z {
                 ymd_time_to_epoch_ns(&date, &time, 0)?
             } else {
+                let raw_off_s = extract_raw_offset_str(&s);
+                let match_minutes = raw_off_s.is_some_and(|r| !offset_str_has_seconds(r));
                 let off_str = offset_ns.map(format_offset_ns);
                 let parsed_off = offset_ns.zip(off_str.as_deref());
-                zdt_local_with_offset_opt(
+                zdt_local_with_offset_opt_inner(
                     &time_zone,
                     tz_off,
                     &date,
@@ -10857,6 +10971,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                     parsed_off,
                     offset_opt,
                     disambiguation,
+                    match_minutes,
                 )?
             };
             TemporalZonedDateTimeData {
@@ -10867,10 +10982,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         } else if !is_js_object(item) {
             return Err(EcmaError::TypeError("Invalid ZonedDateTime value".into()));
         } else {
-            let disambiguation = parse_disambiguation(vm, opts)?;
-            let offset_opt = parse_offset_option(vm, opts)?;
-            let overflow = parse_overflow(vm, opts)?;
-            to_zoned_date_time_data_with_offset(vm, item, offset_opt, overflow, disambiguation)?
+            to_zoned_date_time_data_with_opts(vm, item, Some(opts))?
         };
         alloc_with_data(vm, "ZonedDateTime", z)
     })?;
@@ -11079,15 +11191,25 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         }
         reject_temporal_like_calendar_tz(vm, like)?;
         let opts = arg(args, 1);
+        // PrepareTemporalFields reads fields in alphabetical order before options.
+        let day_opt = opt_prop_f64(vm, like, "day")?;
+        let hour_opt = opt_prop_f64(vm, like, "hour")?;
+        let micro_opt = opt_prop_f64(vm, like, "microsecond")?;
+        let milli_opt = opt_prop_f64(vm, like, "millisecond")?;
+        let minute_opt = opt_prop_f64(vm, like, "minute")?;
+        let month_opt = opt_prop_f64(vm, like, "month")?;
+        let mc_opt = opt_prop_month_code(vm, like)?;
+        let nano_opt = opt_prop_f64(vm, like, "nanosecond")?;
+        let off_opt_str = opt_prop_strict_offset_str(vm, like)?;
+        let second_opt = opt_prop_f64(vm, like, "second")?;
+        let year_opt = opt_prop_f64(vm, like, "year")?;
         let bad_opts = !opts.is_undefined() && !is_js_object(opts);
-        let (disambiguation, offset_opt, overflow) = if bad_opts {
-            ("compatible", "reject", "constrain")
-        } else {
-            let dis = parse_disambiguation(vm, opts)?;
-            let off = parse_offset_option(vm, opts)?;
-            let ov = parse_overflow(vm, opts)?;
-            (dis, off, ov)
-        };
+        if bad_opts {
+            ensure_options_object(opts)?;
+        }
+        let disambiguation = parse_disambiguation(vm, opts)?;
+        let offset_opt = parse_offset_option(vm, opts)?;
+        let overflow = parse_overflow(vm, opts)?;
         let mut any_defined = false;
         if is_arithmetic_calendar(&d.calendar) {
             let (mut cy, mut cm, mut cd) = iso_to_cal_ymd(&d.calendar, d.year, d.month, d.day);
@@ -11095,12 +11217,10 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 any_defined = true;
                 cy = ey;
             }
-            if let Some(v) = opt_prop_f64(vm, like, "year")? {
+            if let Some(v) = year_opt {
                 any_defined = true;
                 cy = v.trunc() as i32;
             }
-            let month_opt = opt_prop_f64(vm, like, "month")?;
-            let mc_opt = opt_prop_month_code(vm, like)?;
             if month_opt.is_some() || mc_opt.is_some() {
                 any_defined = true;
             }
@@ -11131,7 +11251,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
                 (None, None) => {}
             }
-            if let Some(v) = opt_prop_f64(vm, like, "day")? {
+            if let Some(v) = day_opt {
                 any_defined = true;
                 let di = v.trunc() as i32;
                 if di < 1 {
@@ -11152,7 +11272,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             d.day = day;
         } else {
             let era_year = resolve_with_era_year(vm, like, &d.calendar, false)?;
-            if let Some(v) = opt_prop_f64(vm, like, "year")? {
+            if let Some(v) = year_opt {
                 any_defined = true;
                 let yi = iso_year_from_calendar_year(&d.calendar, v.trunc() as i32);
                 if let Some(ey) = era_year
@@ -11167,8 +11287,6 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 any_defined = true;
                 d.year = ey;
             }
-            let month_opt = opt_prop_f64(vm, like, "month")?;
-            let mc_opt = opt_prop_month_code(vm, like)?;
             if month_opt.is_some() || mc_opt.is_some() {
                 any_defined = true;
             }
@@ -11201,7 +11319,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 }
                 (None, None) => {}
             }
-            if let Some(v) = opt_prop_f64(vm, like, "day")? {
+            if let Some(v) = day_opt {
                 any_defined = true;
                 let di = v.trunc() as i32;
                 if di < 1 {
@@ -11217,37 +11335,39 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
                 d.day = max_d;
             }
         }
-        if let Some(v) = opt_prop_f64(vm, like, "hour")? {
+        if let Some(v) = hour_opt {
             any_defined = true;
             time.hour = v.trunc() as u8;
         }
-        if let Some(v) = opt_prop_f64(vm, like, "minute")? {
+        if let Some(v) = minute_opt {
             any_defined = true;
             time.minute = v.trunc() as u8;
         }
-        if let Some(v) = opt_prop_f64(vm, like, "second")? {
+        if let Some(v) = second_opt {
             any_defined = true;
             time.second = v.trunc() as u8;
         }
-        if let Some(v) = opt_prop_f64(vm, like, "millisecond")? {
+        if let Some(v) = milli_opt {
             any_defined = true;
             time.millisecond = v.trunc() as u16;
         }
-        if let Some(v) = opt_prop_f64(vm, like, "microsecond")? {
+        if let Some(v) = micro_opt {
             any_defined = true;
             time.microsecond = v.trunc() as u16;
         }
-        if let Some(v) = opt_prop_f64(vm, like, "nanosecond")? {
+        if let Some(v) = nano_opt {
             any_defined = true;
             time.nanosecond = v.trunc() as u16;
         }
         let mut explicit_offset: Option<(i128, String)> = None;
-        if let Some(off_s) = opt_prop_strict_offset_str(vm, like)? {
+        if let Some(off_s) = off_opt_str {
             any_defined = true;
             let parsed_off = parse_numeric_utc_offset_ns(&off_s, true)?;
             explicit_offset = Some((parsed_off, off_s));
         }
-        if opt_prop_str(vm, like, "era")?.is_some() || opt_prop_f64(vm, like, "eraYear")?.is_some()
+        if !any_defined
+            && (opt_prop_str(vm, like, "era")?.is_some()
+                || opt_prop_f64(vm, like, "eraYear")?.is_some())
         {
             any_defined = true;
         }
@@ -11727,12 +11847,83 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "toString", 0, |vm, this, args| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
-        let calendar_name = parse_calendar_name(vm, arg(args, 0))?;
-        let show_offset = parse_show_offset(vm, arg(args, 0))?;
-        let tz_name_opt = parse_time_zone_name(vm, arg(args, 0))?;
-        let opts = parse_to_string_options(vm, arg(args, 0))?;
+        let opt = arg(args, 0);
+        ensure_options_object(opt)?;
+        let calendar_name = parse_calendar_name(vm, opt)?;
+        let mut precision = ToStringPrecision::Auto;
+        let (show_offset, rounding_mode, smallest_unit_raw, tz_name_opt) = if opt.is_undefined() {
+            ("auto", "trunc", None, "auto")
+        } else {
+            let fsd_val = vm.get_property(opt, "fractionalSecondDigits")?;
+            if !fsd_val.is_undefined() {
+                if let Some(n) = fsd_val.as_number() {
+                    let floored = n.floor();
+                    if !floored.is_finite() || !(0.0..=9.0).contains(&floored) {
+                        return Err(EcmaError::RangeError(
+                            "fractionalSecondDigits must be between 0 and 9".into(),
+                        ));
+                    }
+                    precision = ToStringPrecision::Digits(floored as u8);
+                } else if fsd_val
+                    .as_handle()
+                    .is_some_and(|h| h.kind() == HeapKind::Symbol)
+                {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert a Symbol value to a string".into(),
+                    ));
+                } else {
+                    let s = vm.to_js_string(fsd_val)?;
+                    if s != "auto" {
+                        return Err(EcmaError::RangeError(format!(
+                            "Invalid fractionalSecondDigits: {s}"
+                        )));
+                    }
+                }
+            }
+            (
+                parse_show_offset(vm, opt)?,
+                parse_rounding_mode_default(vm, opt, "trunc")?,
+                opt_prop_str(vm, opt, "smallestUnit")?,
+                parse_time_zone_name(vm, opt)?,
+            )
+        };
+        let rounding_increment_ns = if let Some(su) = smallest_unit_raw {
+            match su.as_str() {
+                "minute" | "minutes" => {
+                    precision = ToStringPrecision::Minute;
+                    NS_PER_MIN
+                }
+                "second" | "seconds" => {
+                    precision = ToStringPrecision::Digits(0);
+                    NS_PER_SEC
+                }
+                "millisecond" | "milliseconds" => {
+                    precision = ToStringPrecision::Digits(3);
+                    NS_PER_MS
+                }
+                "microsecond" | "microseconds" => {
+                    precision = ToStringPrecision::Digits(6);
+                    NS_PER_US
+                }
+                "nanosecond" | "nanoseconds" => {
+                    precision = ToStringPrecision::Digits(9);
+                    1
+                }
+                _ => {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid smallestUnit for toString: {su}"
+                    )));
+                }
+            }
+        } else {
+            match precision {
+                ToStringPrecision::Auto => 1,
+                ToStringPrecision::Minute => NS_PER_MIN,
+                ToStringPrecision::Digits(d) => 10i128.pow(9 - u32::from(d)),
+            }
+        };
         let rounded_ns =
-            round_i128_as_if_positive(z.epoch_ns, opts.rounding_increment_ns, opts.rounding_mode);
+            round_i128_as_if_positive(z.epoch_ns, rounding_increment_ns, rounding_mode);
         let off = tz_offset_ns_at(&z.time_zone, rounded_ns)?;
         let (d, t) = epoch_ns_to_date_time(rounded_ns, off, &z.calendar);
         let offset_str = if show_offset == "never" {
@@ -11748,7 +11939,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         let base = format!(
             "{}T{}{}{}",
             format_iso_date(&d),
-            format_iso_time_with_precision(&t, opts.precision),
+            format_iso_time_with_precision(&t, precision),
             offset_str,
             tz_annotation
         );

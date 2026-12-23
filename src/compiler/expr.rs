@@ -1037,6 +1037,10 @@ impl Compiler {
                     property,
                     optional: _,
                 } => {
+                    if matches!(object.as_ref(), Expr::Super) {
+                        self.emit_throw_ref_error("Unsupported reference to 'super'")?;
+                        return Ok(());
+                    }
                     let obj_reg = self.alloc_temp()?;
                     self.compile_expr(object, obj_reg)?;
                     let key_reg = self.alloc_temp()?;
@@ -1057,6 +1061,12 @@ impl Compiler {
                     index,
                     optional: _,
                 } => {
+                    if matches!(object.as_ref(), Expr::Super) {
+                        let key_reg = self.alloc_temp()?;
+                        self.compile_expr(index, key_reg)?;
+                        self.emit_throw_ref_error("Unsupported reference to 'super'")?;
+                        return Ok(());
+                    }
                     let obj_reg = self.alloc_temp()?;
                     self.compile_expr(object, obj_reg)?;
                     let key_reg = self.alloc_temp()?;

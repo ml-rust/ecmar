@@ -104,13 +104,21 @@ fn parse_json_internal(
     Ok((val, node))
 }
 
-fn is_callable(val: JsValue) -> bool {
-    val.as_handle().is_some_and(|h| {
-        matches!(
-            h.kind(),
-            HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
-        )
-    })
+fn is_callable(vm: &Vm, mut val: JsValue) -> bool {
+    for _ in 0..64 {
+        let Some(h) = val.as_handle() else {
+            return false;
+        };
+        match h.kind() {
+            HeapKind::Function | HeapKind::NativeFn => return true,
+            HeapKind::Proxy => match vm.heap.get(h) {
+                Some(HeapObject::Proxy(px)) if !px.revoked => val = px.target,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn json_raw_json(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -172,7 +180,7 @@ enum ParsedSource {
 fn json_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let text = args.first().copied().unwrap_or_else(JsValue::undefined);
     let src = vm.to_js_string(text)?;
-    let reviver = args.get(1).copied().filter(|v| is_callable(*v));
+    let reviver = args.get(1).copied().filter(|v| is_callable(vm, *v));
     let (root_val, source_node) = parse_json_internal(vm, &src, reviver.is_some())?;
     if let Some(reviver) = reviver {
         let holder = vm.heap.alloc_object(vm.object_proto)?;
@@ -480,7 +488,7 @@ fn has_number_data(vm: &mut Vm, val: JsValue) -> bool {
     let Ok(vo) = vm.get_property(JsValue::from_handle(num_proto), "valueOf") else {
         return false;
     };
-    is_callable(vo) && vm.call_value(vo, val, &[]).is_ok()
+    is_callable(vm, vo) && vm.call_value(vo, val, &[]).is_ok()
 }
 
 fn has_string_data(vm: &mut Vm, val: JsValue) -> bool {
@@ -496,7 +504,7 @@ fn has_string_data(vm: &mut Vm, val: JsValue) -> bool {
     let Ok(vo) = vm.get_property(JsValue::from_handle(str_proto), "valueOf") else {
         return false;
     };
-    is_callable(vo) && vm.call_value(vo, val, &[]).is_ok()
+    is_callable(vm, vo) && vm.call_value(vo, val, &[]).is_ok()
 }
 
 fn unwrap_boolean_data(vm: &mut Vm, val: JsValue) -> Option<bool> {
@@ -511,7 +519,7 @@ fn unwrap_boolean_data(vm: &mut Vm, val: JsValue) -> Option<bool> {
     let vo = vm
         .get_property(JsValue::from_handle(bool_proto), "valueOf")
         .ok()?;
-    if !is_callable(vo) {
+    if !is_callable(vm, vo) {
         return None;
     }
     vm.call_value(vo, val, &[]).ok().and_then(|v| v.as_bool())
@@ -543,7 +551,7 @@ fn to_json_length(vm: &mut Vm, val: JsValue) -> EcmaResult<usize> {
 fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let replacer = match args.get(1).copied() {
-        Some(r) if is_callable(r) => Replacer::Func(r),
+        Some(r) if is_callable(vm, r) => Replacer::Func(r),
         Some(r) if unwrap_array_handle(vm, r)?.is_some() => {
             let len = to_json_length(vm, r)?;
             let mut list = Vec::new();
@@ -581,7 +589,7 @@ fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         || effective
             .as_handle()
             .is_some_and(|h| h.kind() == HeapKind::Symbol)
-        || is_callable(effective)
+        || is_callable(vm, effective)
     {
         return Ok(JsValue::undefined());
     }
@@ -605,7 +613,7 @@ fn apply_replacer(
         )
     {
         let to_json = vm.get_property(val, "toJSON")?;
-        if is_callable(to_json) {
+        if is_callable(vm, to_json) {
             let k = vm.heap.alloc_string(key)?;
             val = vm.call_value(to_json, val, &[k])?;
         }
@@ -694,29 +702,30 @@ fn stringify_value(
             HeapKind::Array => {
                 stringify_array(vm, val, h, depth, visited, replacer, indent, out)?;
             }
-            HeapKind::Proxy => {
-                if let Some(arr_h) = unwrap_array_handle(vm, val)? {
-                    stringify_array(vm, val, arr_h, depth, visited, replacer, indent, out)?;
-                } else {
-                    out.push_str("{}");
-                }
-            }
-            HeapKind::Object => {
-                if vm.heap.host_data::<RawJsonData>(h).is_some()
-                    && let Some(raw_v) = vm.heap.get_own_property(h, "rawJSON", &vm.shapes)
-                    && let Some(raw_s) = vm.heap.as_str(raw_v)
+            HeapKind::Proxy | HeapKind::Object => {
+                if h.kind() == HeapKind::Proxy
+                    && let Some(arr_h) = unwrap_array_handle(vm, val)?
                 {
-                    out.push_str(&raw_s);
+                    stringify_array(vm, val, arr_h, depth, visited, replacer, indent, out)?;
                     return Ok(());
                 }
-                if vm
-                    .heap
-                    .host_data::<crate::builtins::bigint::BigIntData>(h)
-                    .is_some()
-                {
-                    return Err(EcmaError::TypeError(
-                        "Do not know how to serialize a BigInt".into(),
-                    ));
+                if h.kind() == HeapKind::Object {
+                    if vm.heap.host_data::<RawJsonData>(h).is_some()
+                        && let Some(raw_v) = vm.heap.get_own_property(h, "rawJSON", &vm.shapes)
+                        && let Some(raw_s) = vm.heap.as_str(raw_v)
+                    {
+                        out.push_str(&raw_s);
+                        return Ok(());
+                    }
+                    if vm
+                        .heap
+                        .host_data::<crate::builtins::bigint::BigIntData>(h)
+                        .is_some()
+                    {
+                        return Err(EcmaError::TypeError(
+                            "Do not know how to serialize a BigInt".into(),
+                        ));
+                    }
                 }
                 if depth >= MAX_JSON_DEPTH {
                     return Err(EcmaError::RangeError(
@@ -729,8 +738,24 @@ fn stringify_value(
                     ));
                 }
                 visited.push(h);
+                let is_proxy = h.kind() == HeapKind::Proxy;
                 let keys = match replacer {
                     Replacer::AllowList(list) => list.clone(),
+                    _ if is_proxy => {
+                        let raw_keys = proxy_own_keys(vm, h)?;
+                        let mut enum_keys = Vec::with_capacity(raw_keys.len());
+                        for k in raw_keys {
+                            let key_val = vm.heap.alloc_string(k.as_str())?;
+                            let desc = proxy_get_own_descriptor(vm, h, key_val)?;
+                            if !desc.is_undefined() {
+                                let enumerable = vm.get_property(desc, "enumerable")?;
+                                if vm.is_truthy(enumerable) {
+                                    enum_keys.push(k);
+                                }
+                            }
+                        }
+                        enum_keys
+                    }
                     _ => {
                         let mut k = vm.own_keys(val);
                         sort_property_keys(&mut k);
@@ -742,7 +767,8 @@ fn stringify_value(
                 let cur_indent = indent.repeat(depth);
                 let mut first = true;
                 for k in keys {
-                    if matches!(replacer, Replacer::AllowList(_)) {
+                    if is_proxy || matches!(replacer, Replacer::AllowList(_)) {
+                        // Proxy keys are already filtered for enumerability via [[GetOwnProperty]];
                         // PropertyList keys are always read via [[Get]] (ES2026 §25.5.2.3).
                     } else if let Some((_, desc)) =
                         vm.heap.get_property_descriptor(h, &k, &vm.shapes)
@@ -754,7 +780,7 @@ fn stringify_value(
                     let v = apply_replacer(vm, replacer, val, &k, raw_v)?;
                     if v.is_undefined()
                         || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol)
-                        || is_callable(v)
+                        || is_callable(vm, v)
                     {
                         continue;
                     }
@@ -830,7 +856,7 @@ fn stringify_array(
                 || eff
                     .as_handle()
                     .is_some_and(|h| h.kind() == HeapKind::Symbol)
-                || is_callable(eff)
+                || is_callable(vm, eff)
             {
                 out.push_str("null");
             } else {

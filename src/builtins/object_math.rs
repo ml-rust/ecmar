@@ -770,6 +770,24 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
         &mut vm.shapes,
     )?;
     let throw_type_err = vm.alloc_builtin(throw_type_error)?;
+    if let Some(h) = throw_type_err.as_handle() {
+        let bag = vm.resolve_prop_target(h)?;
+        let ro_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
+        let empty = vm.heap.alloc_string(String::new())?;
+        let _ = vm.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_int(0),
+            ro_desc,
+            &mut vm.shapes,
+        )?;
+        let _ = vm
+            .heap
+            .define_property(bag, "name", empty, ro_desc, &mut vm.shapes)?;
+        if let Some(HeapObject::Object(o)) = vm.heap.get_mut(bag) {
+            o.extensible = false;
+        }
+    }
     vm.throw_type_error = throw_type_err.as_handle();
     let restricted_desc = PropertyDescriptor::accessor(
         Some(throw_type_err),

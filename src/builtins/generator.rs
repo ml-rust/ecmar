@@ -4,7 +4,7 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{GeneratorState, HeapObject, PromiseState};
 use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::Vm;
+use crate::vm::{NativeCallable, Vm};
 
 fn define_method(
     vm: &mut Vm,
@@ -76,7 +76,12 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         ro_desc,
         &mut vm.shapes,
     )?;
-    let gen_fn_ctor = vm.alloc_builtin(noop_gen_fn_ctor)?;
+    let gen_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(NativeCallable::BuiltinCtor {
+        ctor: crate::builtins::eval_fn::generator_fn_ctor,
+        prototype: gen_fn_proto,
+    });
+    let gen_fn_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(gen_fn_ctor_id))?);
     if let Some(ctor_h) = gen_fn_ctor.as_handle() {
         let ctor_bag = vm.resolve_prop_target(ctor_h)?;
         let _ = vm.heap.define_property(
@@ -84,6 +89,13 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
             "prototype",
             JsValue::from_handle(gen_fn_proto),
             PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
+            &mut vm.shapes,
+        )?;
+        let _ = vm.heap.define_property(
+            ctor_bag,
+            "length",
+            JsValue::from_int(1),
+            ro_desc,
             &mut vm.shapes,
         )?;
         let name_val = vm.heap.alloc_string("GeneratorFunction")?;
@@ -155,7 +167,13 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         ro_desc,
         &mut vm.shapes,
     )?;
-    let async_gen_fn_ctor = vm.alloc_builtin(noop_gen_fn_ctor)?;
+    let async_gen_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.natives.push(NativeCallable::BuiltinCtor {
+        ctor: crate::builtins::eval_fn::async_generator_fn_ctor,
+        prototype: async_gen_fn_proto,
+    });
+    let async_gen_fn_ctor =
+        JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(async_gen_fn_ctor_id))?);
     if let Some(ctor_h) = async_gen_fn_ctor.as_handle() {
         let ctor_bag = vm.resolve_prop_target(ctor_h)?;
         let _ = vm.heap.define_property(
@@ -163,6 +181,13 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
             "prototype",
             JsValue::from_handle(async_gen_fn_proto),
             PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
+            &mut vm.shapes,
+        )?;
+        let _ = vm.heap.define_property(
+            ctor_bag,
+            "length",
+            JsValue::from_int(1),
+            ro_desc,
             &mut vm.shapes,
         )?;
         let name_val = vm.heap.alloc_string("AsyncGeneratorFunction")?;
@@ -179,12 +204,6 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
     )?;
     set_to_string_tag(vm, async_gen_fn_proto, "AsyncGeneratorFunction")?;
     Ok(())
-}
-
-fn noop_gen_fn_ctor(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Err(EcmaError::TypeError(
-        "GeneratorFunction constructor is not supported".to_string(),
-    ))
 }
 
 fn async_iterator_this(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

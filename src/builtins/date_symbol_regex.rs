@@ -1952,6 +1952,32 @@ fn quantifier_brace_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+fn try_surrogate_pair_u_escape(chars: &[char], i: usize) -> Option<char> {
+    if i + 11 >= chars.len()
+        || chars[i] != '\\'
+        || chars[i + 1] != 'u'
+        || chars[i + 6] != '\\'
+        || chars[i + 7] != 'u'
+    {
+        return None;
+    }
+    let mut hi = 0u32;
+    for &c in &chars[i + 2..i + 6] {
+        hi = (hi << 4) | c.to_digit(16)?;
+    }
+    if !(0xD800..=0xDBFF).contains(&hi) {
+        return None;
+    }
+    let mut lo = 0u32;
+    for &c in &chars[i + 8..i + 12] {
+        lo = (lo << 4) | c.to_digit(16)?;
+    }
+    if !(0xDC00..=0xDFFF).contains(&lo) {
+        return None;
+    }
+    char::from_u32(0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00)))
+}
+
 fn try_surrogate_u_escape(chars: &[char], i: usize) -> bool {
     if i + 5 >= chars.len() || chars[i] != '\\' || chars[i + 1] != 'u' {
         return false;
@@ -2072,6 +2098,16 @@ fn translate_js_pattern(
                     expecting_range_end = false;
                     after_range = false;
                 }
+                '\\' if try_surrogate_pair_u_escape(&chars, i).is_some() => {
+                    if let Some(paired) = try_surrogate_pair_u_escape(&chars, i) {
+                        out.push_str(&format!("\\u{{{:X}}}", paired as u32));
+                    }
+                    at_class_start = false;
+                    after_shorthand = false;
+                    after_range = expecting_range_end;
+                    expecting_range_end = false;
+                    i += 12;
+                }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
                     out.push_str("\\u{FFFD}");
                     at_class_start = false;
@@ -2170,6 +2206,13 @@ fn translate_js_pattern(
                         out.push_str(rep);
                         i += len;
                     }
+                    can_quantify = true;
+                }
+                '\\' if try_surrogate_pair_u_escape(&chars, i).is_some() => {
+                    if let Some(paired) = try_surrogate_pair_u_escape(&chars, i) {
+                        out.push_str(&format!("\\u{{{:X}}}", paired as u32));
+                    }
+                    i += 12;
                     can_quantify = true;
                 }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
@@ -7643,18 +7686,29 @@ fn is_regexr_safe_group_name(name: &str) -> bool {
 }
 
 /// Rewrites JS named capturing groups and `\k<name>` backreferences for `regexr`:
-/// - Non-ASCII / `$` / `\u...`-escaped group names are mapped to safe ASCII names (`__ecmar_gN__`).
-/// - Forward or self-referencing `\k<name>` backreferences are replaced with `(?:)`.
+/// - Non-ASCII / `$` / `\u...`-escaped group names and ES2025 duplicate names in separate
+///   alternation branches are mapped to unique safe ASCII names (`__ecmar_gN__`).
+/// - Forward, self-referencing, or sibling-alternative `\k<name>` backreferences are replaced
+///   with `(?:)`.
+/// - `\k<name>` matching multiple visible duplicate groups in prior alternatives is rewritten
+///   to `(?:\c1|\c2|...)`.
 fn preprocess_named_groups(pattern: &str) -> Cow<'_, str> {
     if !pattern.contains("(?<") && !pattern.contains("\\k<") {
         return Cow::Borrowed(pattern);
     }
-    // Check quickly if any rewriting is needed.
+    struct Scope {
+        current_alt: std::collections::HashMap<String, Vec<(usize, String)>>,
+        group_union: std::collections::HashMap<String, Vec<(usize, String)>>,
+    }
     let bytes = pattern.as_bytes();
-    let mut name_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut next_synth = 0_usize;
-    let mut closed_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut open_groups: Vec<Option<String>> = Vec::new();
+    let mut next_cap_idx = 1_usize;
+    let mut stack = vec![Scope {
+        current_alt: std::collections::HashMap::new(),
+        group_union: std::collections::HashMap::new(),
+    }];
+    let mut open_groups: Vec<Option<(String, usize, String)>> = Vec::new();
     let mut changed = false;
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut in_class = false;
@@ -7690,17 +7744,39 @@ fn preprocess_named_groups(pattern: &str) -> Cow<'_, str> {
                 if let Some(rel_end) = pattern[name_start..].find('>') {
                     let raw_name = &pattern[name_start..name_start + rel_end];
                     let decoded = decode_reg_exp_group_name(raw_name);
-                    if !closed_names.contains(&decoded) {
-                        // Forward or self-referencing \k<name> always matches empty string in JS.
+                    let mut candidates: Vec<(usize, &str)> = Vec::new();
+                    for scope in &stack {
+                        if let Some(entries) = scope.current_alt.get(&decoded) {
+                            for (idx, safe) in entries {
+                                candidates.push((*idx, safe.as_str()));
+                            }
+                        }
+                    }
+                    if candidates.is_empty() {
+                        // Forward, self-referencing, or sibling-branch \k<name> matches empty string.
                         out.push_str("(?:)");
                         changed = true;
-                    } else if let Some(safe) = name_map.get(&decoded) {
-                        out.push_str("\\k<");
-                        out.push_str(safe);
-                        out.push('>');
-                        changed = true;
+                    } else if candidates.len() == 1 {
+                        let (_, safe) = candidates[0];
+                        if safe == raw_name {
+                            out.push_str(&pattern[i..name_start + rel_end + 1]);
+                        } else {
+                            out.push_str("\\k<");
+                            out.push_str(safe);
+                            out.push('>');
+                            changed = true;
+                        }
                     } else {
-                        out.push_str(&pattern[i..name_start + rel_end + 1]);
+                        out.push_str("(?:");
+                        for (pos, (idx, _)) in candidates.iter().enumerate() {
+                            if pos > 0 {
+                                out.push('|');
+                            }
+                            out.push('\\');
+                            out.push_str(&idx.to_string());
+                        }
+                        out.push(')');
+                        changed = true;
                     }
                     i = name_start + rel_end + 1;
                     continue;
@@ -7727,6 +7803,16 @@ fn preprocess_named_groups(pattern: &str) -> Cow<'_, str> {
             i += 1;
             continue;
         }
+        if b == b'|' {
+            if let Some(top) = stack.last_mut() {
+                for (name, entries) in top.current_alt.drain() {
+                    top.group_union.entry(name).or_default().extend(entries);
+                }
+            }
+            out.push('|');
+            i += 1;
+            continue;
+        }
         if b == b'(' {
             if bytes.get(i + 1) == Some(&b'?')
                 && bytes.get(i + 2) == Some(&b'<')
@@ -7736,34 +7822,64 @@ fn preprocess_named_groups(pattern: &str) -> Cow<'_, str> {
                 if let Some(rel_end) = pattern[name_start..].find('>') {
                     let raw_name = &pattern[name_start..name_start + rel_end];
                     let decoded = decode_reg_exp_group_name(raw_name);
-                    let safe_name = if let Some(existing) = name_map.get(&decoded) {
-                        changed = true;
-                        existing.clone()
-                    } else if is_regexr_safe_group_name(&decoded) && raw_name == decoded {
+                    let cap_idx = next_cap_idx;
+                    next_cap_idx += 1;
+                    let safe_name = if !seen_names.contains(&decoded)
+                        && is_regexr_safe_group_name(&decoded)
+                        && raw_name == decoded
+                    {
                         decoded.clone()
                     } else {
                         let synth = format!("__ecmar_g{next_synth}__");
                         next_synth += 1;
-                        name_map.insert(decoded.clone(), synth.clone());
                         changed = true;
                         synth
                     };
+                    seen_names.insert(decoded.clone());
                     out.push_str("(?<");
                     out.push_str(&safe_name);
                     out.push('>');
-                    open_groups.push(Some(decoded));
+                    open_groups.push(Some((decoded, cap_idx, safe_name)));
+                    stack.push(Scope {
+                        current_alt: std::collections::HashMap::new(),
+                        group_union: std::collections::HashMap::new(),
+                    });
                     i = name_start + rel_end + 1;
                     continue;
                 }
+            } else if bytes.get(i + 1) != Some(&b'?') {
+                next_cap_idx += 1;
             }
             open_groups.push(None);
+            stack.push(Scope {
+                current_alt: std::collections::HashMap::new(),
+                group_union: std::collections::HashMap::new(),
+            });
             out.push('(');
             i += 1;
             continue;
         }
         if b == b')' {
-            if let Some(Some(name)) = open_groups.pop() {
-                closed_names.insert(name);
+            if stack.len() > 1
+                && let Some(mut closed) = stack.pop()
+            {
+                for (name, entries) in closed.current_alt.drain() {
+                    closed.group_union.entry(name).or_default().extend(entries);
+                }
+                if let Some(parent) = stack.last_mut() {
+                    for (name, entries) in closed.group_union {
+                        parent.current_alt.entry(name).or_default().extend(entries);
+                    }
+                    if let Some(Some((name, cap_idx, safe_name))) = open_groups.pop() {
+                        parent
+                            .current_alt
+                            .entry(name)
+                            .or_default()
+                            .push((cap_idx, safe_name));
+                    }
+                }
+            } else {
+                let _ = open_groups.pop();
             }
             out.push(')');
             i += 1;

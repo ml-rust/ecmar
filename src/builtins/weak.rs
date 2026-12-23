@@ -215,11 +215,20 @@ fn wm_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let methods: [(&str, crate::vm::BuiltinFn); 3] =
-        [("add", ws_add), ("has", ws_has), ("delete", ws_delete)];
-    for (name, f) in methods {
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
+    let methods: [(&str, crate::vm::BuiltinFn, i32); 3] = [
+        ("add", ws_add, 1),
+        ("has", ws_has, 1),
+        ("delete", ws_delete, 1),
+    ];
+    for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
-        let _ = vm.heap.set_property(proto, name, val, &mut vm.shapes)?;
+        crate::builtins::intl::set_fn_meta(vm, val, name, len)?;
+        let _ = vm
+            .heap
+            .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
@@ -292,10 +301,14 @@ fn ws_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
     let deref = vm.alloc_builtin(wr_deref)?;
+    crate::builtins::intl::set_fn_meta(vm, deref, "deref", 0)?;
     let _ = vm
         .heap
-        .set_property(proto, "deref", deref, &mut vm.shapes)?;
+        .define_property(proto, "deref", deref, non_enum, &mut vm.shapes)?;
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, args| {
@@ -330,14 +343,19 @@ fn wr_deref(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
 }
 
 fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    let non_enum = crate::property::PropertyDescriptor::data(
+        crate::property::PropertyAttributes::new(true, false, true),
+    );
     let register = vm.alloc_builtin(fr_register)?;
+    crate::builtins::intl::set_fn_meta(vm, register, "register", 2)?;
     let unregister = vm.alloc_builtin(fr_unregister)?;
+    crate::builtins::intl::set_fn_meta(vm, unregister, "unregister", 1)?;
     let _ = vm
         .heap
-        .set_property(proto, "register", register, &mut vm.shapes)?;
+        .define_property(proto, "register", register, non_enum, &mut vm.shapes)?;
     let _ = vm
         .heap
-        .set_property(proto, "unregister", unregister, &mut vm.shapes)?;
+        .define_property(proto, "unregister", unregister, non_enum, &mut vm.shapes)?;
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, args| {

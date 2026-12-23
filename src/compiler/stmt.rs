@@ -340,6 +340,193 @@ pub(super) fn expr_has_super(expr: &Expr) -> bool {
     }
 }
 
+fn func_has_direct_eval(func: &FuncDecl) -> bool {
+    func.params.iter().any(|p| {
+        pattern_has_direct_eval(&p.pattern) || p.default.as_ref().is_some_and(expr_has_direct_eval)
+    }) || func.body.iter().any(stmt_has_direct_eval)
+}
+
+fn pattern_has_direct_eval(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Ident(_) => false,
+        Pattern::Array(elems) => elems.iter().any(|e| {
+            e.pattern.as_ref().is_some_and(pattern_has_direct_eval)
+                || e.default.as_ref().is_some_and(expr_has_direct_eval)
+        }),
+        Pattern::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectPatProp::Key {
+                key,
+                computed,
+                pattern,
+                default,
+            } => {
+                (*computed && expr_has_direct_eval(key))
+                    || pattern_has_direct_eval(pattern)
+                    || default.as_ref().is_some_and(expr_has_direct_eval)
+            }
+            crate::ast::ObjectPatProp::Rest(_) => false,
+        }),
+    }
+}
+
+fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Function(_) | Stmt::Class(_) => false,
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_direct_eval(e),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_direct_eval),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_direct_eval),
+        Stmt::VarDecl { pattern, init, .. } => {
+            pattern_has_direct_eval(pattern) || init.as_ref().is_some_and(expr_has_direct_eval)
+        }
+        Stmt::Labeled { body, .. } => stmt_has_direct_eval(body),
+        Stmt::Switch { discr, cases } => {
+            expr_has_direct_eval(discr)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_direct_eval)
+                        || c.body.iter().any(stmt_has_direct_eval)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_direct_eval(cond)
+                || stmt_has_direct_eval(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_has_direct_eval)
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_has_direct_eval(cond) || stmt_has_direct_eval(body)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            let init_has = match init {
+                Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(p, init)| {
+                    pattern_has_direct_eval(p) || init.as_ref().is_some_and(expr_has_direct_eval)
+                }),
+                Some(crate::ast::ForInit::Expr(e)) => expr_has_direct_eval(e),
+                None => false,
+            };
+            init_has
+                || cond.as_ref().is_some_and(expr_has_direct_eval)
+                || update.as_ref().is_some_and(expr_has_direct_eval)
+                || stmt_has_direct_eval(body)
+        }
+        Stmt::ForIn {
+            pattern,
+            object: rhs,
+            body,
+            ..
+        }
+        | Stmt::ForOf {
+            pattern,
+            iterable: rhs,
+            body,
+            ..
+        } => {
+            pattern_has_direct_eval(pattern)
+                || expr_has_direct_eval(rhs)
+                || stmt_has_direct_eval(body)
+        }
+        Stmt::Try(t) => {
+            t.block.iter().any(stmt_has_direct_eval)
+                || t.catch_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(stmt_has_direct_eval))
+                || t.finally_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(stmt_has_direct_eval))
+        }
+        Stmt::With { object, body } => expr_has_direct_eval(object) || stmt_has_direct_eval(body),
+        Stmt::Export(_) => false,
+    }
+}
+
+fn expr_has_direct_eval(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call {
+            callee,
+            args,
+            optional,
+        } => {
+            (!optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval"))
+                || expr_has_direct_eval(callee)
+                || args.iter().any(|a| match a {
+                    CallArg::Value(x) | CallArg::Spread(x) => expr_has_direct_eval(x),
+                })
+        }
+        Expr::New { callee, args } => {
+            expr_has_direct_eval(callee)
+                || args.iter().any(|a| match a {
+                    CallArg::Value(x) | CallArg::Spread(x) => expr_has_direct_eval(x),
+                })
+        }
+        Expr::Function(f) => f.is_arrow && func_has_direct_eval(f),
+        Expr::Class(_) => false,
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::Ident(_)
+        | Expr::TemplateObject { .. }
+        | Expr::ImportMeta => false,
+        Expr::Array(elems) => elems.iter().any(|e| match e {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+                expr_has_direct_eval(x)
+            }
+            crate::ast::ArrayElem::Hole => false,
+        }),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectProp::KeyValue {
+                key,
+                computed,
+                value,
+            } => (*computed && expr_has_direct_eval(key)) || expr_has_direct_eval(value),
+            crate::ast::ObjectProp::Accessor { key, computed, .. } => {
+                *computed && expr_has_direct_eval(key)
+            }
+            crate::ast::ObjectProp::Spread(x) => expr_has_direct_eval(x),
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+            exprs.iter().any(expr_has_direct_eval)
+        }
+        Expr::Unary { arg, .. } => expr_has_direct_eval(arg),
+        Expr::Update { target, .. } => expr_has_direct_eval(target),
+        Expr::Binary { left, right, .. } => {
+            expr_has_direct_eval(left) || expr_has_direct_eval(right)
+        }
+        Expr::HasPrivate { object, .. } => expr_has_direct_eval(object),
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_direct_eval(cond)
+                || expr_has_direct_eval(then_expr)
+                || expr_has_direct_eval(else_expr)
+        }
+        Expr::Assign { target, value, .. } => {
+            expr_has_direct_eval(target) || expr_has_direct_eval(value)
+        }
+        Expr::Member { object, .. } => expr_has_direct_eval(object),
+        Expr::Index { object, index, .. } => {
+            expr_has_direct_eval(object) || expr_has_direct_eval(index)
+        }
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_direct_eval),
+        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_direct_eval(e),
+    }
+}
+
 fn scan_using_decls(stmt: &Stmt, has_using: &mut bool, has_await_using: &mut bool) {
     match stmt {
         Stmt::VarDecl {
@@ -1607,7 +1794,29 @@ impl Compiler {
             for field in fields {
                 let val_reg = c.alloc_temp()?;
                 if let Some(init) = &field.init {
-                    c.compile_expr(init, val_reg)?;
+                    if expr_has_direct_eval(init) {
+                        let field_fn = FuncDecl {
+                            name: Some("<field_init>".into()),
+                            params: Vec::new(),
+                            body: vec![Stmt::Return(Some(init.clone()))],
+                            is_async: false,
+                            is_generator: false,
+                            is_arrow: false,
+                        };
+                        let fn_reg = c.alloc_temp()?;
+                        c.compile_func_value_with_super(&field_fn, fn_reg, super_ctx.clone())?;
+                        let call_ic_idx = c.cur_mut()?.alloc_call_ic();
+                        c.cur_mut()?.emit(OpCode::CallMethod {
+                            dst: val_reg,
+                            this_reg,
+                            callee: fn_reg,
+                            base: 0,
+                            argc: 0,
+                            call_ic_idx,
+                        });
+                    } else {
+                        c.compile_expr(init, val_reg)?;
+                    }
                 } else {
                     c.cur_mut()?.emit(OpCode::LoadUndef { dst: val_reg });
                 }
@@ -1693,11 +1902,12 @@ impl Compiler {
                 })
                 .unwrap_or((effective_super.is_some(), false, false, false))
         } else {
+            let is_field_init = func.name.as_deref() == Some("<field_init>");
             (
-                effective_super.is_some(),
-                is_derived_ctor_return,
+                effective_super.is_some() || is_field_init,
+                is_derived_ctor_return && !is_field_init,
                 true,
-                false,
+                is_field_init,
             )
         };
         let eval_has_non_simple_params = func
@@ -1974,7 +2184,7 @@ impl Compiler {
         }
 
         let ret_reg = self.alloc_temp()?;
-        if is_derived_ctor {
+        if is_derived_ctor_return {
             self.emit_load_this(ret_reg)?;
         } else {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: ret_reg });
@@ -2627,10 +2837,12 @@ impl Compiler {
                     }
                 }
             });
-        if class.name.as_deref().is_none_or(str::is_empty)
-            && let Some(name) = inferred_name
-        {
+        if let Some(cname) = class.name.as_deref().filter(|n| !n.is_empty()) {
+            ctor_decl.name = Some(cname.to_owned());
+        } else if let Some(name) = inferred_name {
             ctor_decl.name = Some(name.to_owned());
+        } else {
+            ctor_decl.name = None;
         }
         // ECMA-262 ClassDefinitionEvaluation: evaluate computed field keys and
         // coerce via ToPropertyKey once at class definition time, before field
@@ -2726,13 +2938,13 @@ impl Compiler {
             &[],
             None,
             inst_super_ctx.clone(),
-            inst_super_ctx.is_some(),
+            super_binding.is_some(),
         )?;
         if let Some(proto) = self.finished.last_mut() {
             proto.is_class_ctor = true;
             proto.eval_allow_super_property = true;
             proto.eval_allow_new_target = true;
-            if inst_super_ctx.is_some() {
+            if super_binding.is_some() {
                 proto.eval_allow_super_call = true;
             }
         }

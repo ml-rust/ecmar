@@ -107,6 +107,24 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     super::temporal::install(vm)?;
     uri::install(vm)?;
     eval_fn::install(vm)?;
+    if let Some(func_ctor_h) = vm
+        .globals
+        .get("Function")
+        .copied()
+        .and_then(JsValue::as_handle)
+    {
+        for fn_proto in [vm.generator_fn_proto, vm.async_generator_fn_proto]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(ctor_val) = vm.get_property(JsValue::from_handle(fn_proto), "constructor")
+                && let Some(ctor_h) = ctor_val.as_handle()
+                && let Some(HeapObject::NativeFn(id)) = vm.heap.get(ctor_h)
+            {
+                vm.native_protos.insert(id.0, func_ctor_h);
+            }
+        }
+    }
 
     vm.globals.insert("NaN".into(), JsValue::from_f64(f64::NAN));
     vm.globals

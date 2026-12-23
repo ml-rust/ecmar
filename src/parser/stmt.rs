@@ -11,7 +11,7 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Lexer, Token, TokenKind};
 
 /// Maximum nesting depth permitted by [`Parser`].
-const MAX_PARSE_DEPTH: usize = 128;
+const MAX_PARSE_DEPTH: usize = 256;
 
 pub(super) struct ParserCtx {
     is_strict: bool,
@@ -479,6 +479,8 @@ impl Parser {
         }
         if is_module {
             validate_module_exports(&body)?;
+        } else {
+            validate_script_redeclarations(&body)?;
         }
         let mut private_scopes = Vec::new();
         validate_private_names_stmts(&body, &mut private_scopes)?;
@@ -2026,6 +2028,20 @@ impl Parser {
         }))
     }
 
+    fn expect_module_export_name(&mut self) -> EcmaResult<String> {
+        if matches!(self.peek(), TokenKind::String(_))
+            && self
+                .tokens
+                .get(self.pos)
+                .is_some_and(|t| t.has_lone_surrogate)
+        {
+            return Err(EcmaError::SyntaxError(
+                "Module export name must be well-formed Unicode".into(),
+            ));
+        }
+        self.expect_property_name()
+    }
+
     fn parse_import_clause_tail(
         &mut self,
         namespace_binding: &mut Option<String>,
@@ -2040,7 +2056,7 @@ impl Parser {
         }
         self.expect(&TokenKind::LBrace)?;
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
-            let imported = self.expect_property_name()?;
+            let imported = self.expect_module_export_name()?;
             let local = if self.eat_contextual("as") {
                 self.expect_ident()?
             } else {
@@ -2081,7 +2097,7 @@ impl Parser {
         }
         if self.eat(&TokenKind::Star) {
             let namespace = if self.eat_contextual("as") {
-                Some(self.expect_property_name()?)
+                Some(self.expect_module_export_name()?)
             } else {
                 None
             };
@@ -2102,9 +2118,9 @@ impl Parser {
                 if matches!(self.peek(), TokenKind::String(_)) {
                     local_was_string = true;
                 }
-                let local = self.expect_property_name()?;
+                let local = self.expect_module_export_name()?;
                 let exported = if self.eat_contextual("as") {
-                    self.expect_property_name()?
+                    self.expect_module_export_name()?
                 } else {
                     local.clone()
                 };
@@ -2538,6 +2554,45 @@ fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) ->
     }
     for name in param_names {
         if lex_names.contains(name) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_script_redeclarations(stmts: &[Stmt]) -> EcmaResult<()> {
+    let mut lex_names = HashSet::new();
+    let mut buf = Vec::new();
+    for stmt in stmts {
+        buf.clear();
+        collect_top_level_lex_names(stmt, &mut buf);
+        for name in buf.drain(..) {
+            if !lex_names.insert(name.clone()) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
+        }
+    }
+    if lex_names.is_empty() {
+        return Ok(());
+    }
+    let mut var_names = Vec::new();
+    for stmt in stmts {
+        if let Stmt::Function(f) = stmt
+            && let Some(name) = &f.name
+            && lex_names.contains(name)
+        {
+            return Err(EcmaError::SyntaxError(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+        collect_var_declared_names(stmt, &mut var_names);
+    }
+    for name in var_names {
+        if lex_names.contains(&name) {
             return Err(EcmaError::SyntaxError(format!(
                 "Identifier '{name}' has already been declared"
             )));

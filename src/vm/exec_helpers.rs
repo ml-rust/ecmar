@@ -1547,7 +1547,7 @@ impl Vm {
             Some(HeapObject::Function(func)) => (
                 func.proto_id,
                 func.super_ctor.is_some(),
-                self.is_non_ctor_closure(func),
+                func.is_async || func.is_generator || self.is_non_ctor_closure(func),
             ),
             _ => {
                 return Err(EcmaError::TypeError(format!(
@@ -4630,13 +4630,14 @@ impl Vm {
                 }
                 Some((f, entry.tier))
             })?;
-        let (reg_count, param_count, has_rest) = self.protos.get(proto_id as usize).and_then(|p| {
-            if p.arguments_reg.is_some() {
-                None
-            } else {
-                Some((p.reg_count, p.param_count as usize, p.has_rest))
-            }
-        })?;
+        let (reg_count, param_count, has_rest) =
+            self.protos.get(proto_id as usize).and_then(|p| {
+                if p.arguments_reg.is_some() {
+                    None
+                } else {
+                    Some((p.reg_count, p.param_count as usize, p.has_rest))
+                }
+            })?;
         let rest_val = if has_rest {
             let rest_slice = args.get(param_count..).unwrap_or(&[]);
             match self.heap.alloc_array(rest_slice.to_vec()) {

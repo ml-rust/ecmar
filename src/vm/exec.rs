@@ -2941,8 +2941,9 @@ impl Vm {
                             )));
                         }
                     } else {
-                        if let Some(slot) = self.globals.get_mut(&name) {
+                        let is_new = if let Some(slot) = self.globals.get_mut(&name) {
                             *slot = val;
+                            false
                         } else if is_strict && frame_idx > 0 {
                             return Err(EcmaError::ReferenceError(format!(
                                 "{name} is not defined"
@@ -3245,25 +3246,13 @@ impl Vm {
                                     STACK_OBJ_CAP] = Default::default();
                                 let mut count = 0usize;
                                 {
-                                    let keys = self.shapes.keys(src_shape);
-                                    for (idx, k) in keys.iter().enumerate() {
-                                        if idx >= src_slot_len as usize {
-                                            break;
-                                        }
-                                        if Self::is_symbol_key(k) {
-                                            continue;
-                                        }
-                                        if let Some(v) = self.heap.get_object_slot(sh, idx as u32) {
-                                            stack_entries[count] =
-                                                Some((std::sync::Arc::clone(k), v));
-                                            count += 1;
-                                        }
-                                    }
+                                    needs_ordered = true;
+                                    break;
                                 }
-                                for (k, v) in stack_entries.iter().take(count).flatten() {
-                                    let _ = self.heap.set_property(dh, k, *v, &mut self.shapes)?;
+                                if let Some(v) = self.heap.get_object_slot(sh, idx as u32) {
+                                    stack_entries[count] = Some((std::sync::Arc::clone(k), v));
+                                    count += 1;
                                 }
-                                copied_inline = true;
                             }
                             if !copied_inline {
                                 let entries: Vec<(std::sync::Arc<str>, JsValue)> = {
