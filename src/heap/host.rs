@@ -6,13 +6,14 @@ use super::arena_store::{
     CTX_SLOTS_OFFSET, KIND_SLOTS, OBJ_INLINE_OFFSET, OBJ_SLOT_LEN_OFFSET, PAYLOAD_INDEX_OFFSET,
     SLOTS_DATA_OFFSET, SLOTS_LEN_OFFSET, SideTables, heap_kind_from_u8,
 };
+use super::fn_cell;
 use super::{
     INLINE_PROP_SLOTS, IteratorSource, JsString, NativeGcTables, PromiseReaction, PromiseState,
     WEAK_MAP_ENTRY_BYTES, WEAK_SET_ENTRY_BYTES,
 };
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::gc::header::{word1_proto, word1_storage};
-use crate::gc::{Arena, Collection, GcHost, Tracer, WeakSweep, WeakView};
+use crate::gc::header::{word0_shape, word1_proto, word1_storage};
+use crate::gc::{Arena, CellFlags, Collection, GcHost, Tracer, WeakSweep, WeakView};
 use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
 
@@ -104,6 +105,8 @@ impl<'a> HeapGcHost<'a> {
                 | HeapKind::DataView
                 | HeapKind::WeakRef
                 | HeapKind::FinalizationRegistry
+                | HeapKind::Generator
+                | HeapKind::Iterator
         )
     }
 
@@ -212,6 +215,30 @@ impl<'a> HeapGcHost<'a> {
                     if let Some(v) = on_rejected {
                         Self::trace_js_value(tracer, *v);
                     }
+                }
+                PromiseReaction::AsyncGen {
+                    result,
+                    generator,
+                    job,
+                } => {
+                    if let Some(result) = result {
+                        Self::trace_handle(tracer, *result);
+                    }
+                    Self::trace_handle(tracer, *generator);
+                    if let Some(target) = job.target() {
+                        Self::trace_handle(tracer, target);
+                    }
+                }
+                PromiseReaction::Forward { promise } => {
+                    Self::trace_handle(tracer, *promise);
+                }
+                PromiseReaction::AllElement {
+                    cap_promise,
+                    results,
+                    ..
+                } => {
+                    Self::trace_handle(tracer, *cap_promise);
+                    Self::trace_handle(tracer, *results);
                 }
                 PromiseReaction::Await { continuation_id } => {
                     if self.live_continuations.insert(*continuation_id)
@@ -339,39 +366,10 @@ impl GcHost for HeapGcHost<'_> {
                 self.trace_array_props(hk, cell, tracer);
             }
             HeapKind::Function => {
-                tracer.edge(proto);
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(f) = self.tables.functions.get(payload_idx) {
-                    if self.extra_roots.is_some() && tracer.collection() == Collection::Full {
-                        self.live_fn_protos.push(f.proto_id);
-                    }
-                    if let Some(h) = f.prototype {
-                        Self::trace_handle(tracer, h);
-                    }
-                    if let Some(h) = f.props {
-                        Self::trace_handle(tracer, h);
-                    }
-                    if let Some(h) = f.super_ctor {
-                        Self::trace_handle(tracer, h);
-                    }
-                    if let Some(h) = f.proto {
-                        Self::trace_handle(tracer, h);
-                    }
-                    if let Some(v) = f.bound_this {
-                        Self::trace_js_value(tracer, v);
-                    }
-                    if let Some(v) = f.bound_new_target {
-                        Self::trace_js_value(tracer, v);
-                    }
-                    if let Some(ws) = f.captured_with_stack.as_deref() {
-                        for &v in ws {
-                            Self::trace_js_value(tracer, v);
-                        }
-                    }
-                    if let Some(h) = f.context {
-                        Self::trace_handle(tracer, h);
-                    }
+                if self.extra_roots.is_some() && tracer.collection() == Collection::Full {
+                    self.live_fn_protos.push(word0_shape(arena.read(cell, 0)));
                 }
+                fn_cell::trace(arena, self.tables, cell, tracer);
             }
             HeapKind::String => {
                 let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
@@ -454,7 +452,12 @@ impl GcHost for HeapGcHost<'_> {
                             Self::trace_handle(tracer, *ctx);
                         }
                     }
+                    for (_, arg, out) in &g.requests {
+                        Self::trace_js_value(tracer, *arg);
+                        Self::trace_handle(tracer, *out);
+                    }
                 }
+                self.trace_array_props(hk, cell, tracer);
             }
             HeapKind::Proxy => {
                 let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
@@ -480,6 +483,10 @@ impl GcHost for HeapGcHost<'_> {
                             }
                         }
                         IteratorSource::String { .. } => {}
+                        IteratorSource::AsyncFromSync { sync, next } => {
+                            Self::trace_js_value(tracer, *sync);
+                            Self::trace_js_value(tracer, *next);
+                        }
                         IteratorSource::Map { map, .. } => Self::trace_handle(tracer, *map),
                         IteratorSource::Set { set, .. } => Self::trace_handle(tracer, *set),
                         IteratorSource::MapOp {
@@ -509,6 +516,7 @@ impl GcHost for HeapGcHost<'_> {
                         }
                     }
                 }
+                self.trace_array_props(hk, cell, tracer);
             }
             HeapKind::WeakMap => {
                 let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
@@ -703,6 +711,11 @@ impl GcHost for HeapGcHost<'_> {
         self.weak_reclaimed_bytes = reclaimed;
         self.processed_wms = 0;
         self.pending_ephemerons.clear();
+    }
+
+    #[inline]
+    fn needs_free_callback(&self, kind: u8, flags: CellFlags) -> bool {
+        self.tables.needs_release(kind, flags)
     }
 
     #[inline]

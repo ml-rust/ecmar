@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use crate::builtins::regexp_fast::{expand_replacement, unmodified};
 use crate::builtins::{alloc_regexp, ceil_char_boundary, extract_regexp, set_regexp_last_index};
 use crate::error::{EcmaError, EcmaResult};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -467,7 +468,10 @@ pub(crate) fn require_string_this(vm: &mut Vm, this: JsValue) -> EcmaResult<JsVa
     }
     if let Some(h) = this.as_handle() {
         match h.kind() {
-            HeapKind::String => return Ok(this),
+            HeapKind::String => {
+                flatten_rope(vm, h);
+                return Ok(this);
+            }
             HeapKind::Object => {
                 if let Some(sd) = vm.heap.host_data::<StringData>(h) {
                     return Ok(sd.0);
@@ -498,6 +502,191 @@ fn receiver_str_info(vm: &Vm, this: JsValue) -> EcmaResult<(Cow<'_, str>, bool)>
     vm.heap
         .as_str_info(this)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+}
+
+/// Flattens a rope in place so that later reads borrow its bytes instead of copying them.
+#[inline]
+fn flatten_rope(vm: &mut Vm, h: Handle) {
+    if matches!(
+        vm.heap.js_string(h),
+        Some(crate::heap::JsString::Cons { .. })
+    ) {
+        let _ = vm.heap.flatten_string(h);
+    }
+}
+
+/// Short-string capacity of the inline heap representation.
+const INLINE: usize = crate::heap::INLINE_STR_MAX_BYTES;
+
+/// A coerced string argument: a heap string used in place, or an owned conversion result.
+enum ArgStr {
+    Heap(Handle),
+    Owned(String),
+}
+
+/// `ToString` for a search or separator argument without copying string primitives.
+#[inline]
+fn arg_str(vm: &mut Vm, val: JsValue) -> EcmaResult<ArgStr> {
+    match val.as_handle() {
+        Some(h) if h.kind() == HeapKind::String => {
+            flatten_rope(vm, h);
+            Ok(ArgStr::Heap(h))
+        }
+        _ => to_string_checked(vm, val).map(ArgStr::Owned),
+    }
+}
+
+/// Returns the UTF-8 bytes of a heap string. Copies only for a rope.
+#[inline]
+fn heap_bytes(vm: &Vm, h: Handle) -> Option<(Cow<'_, [u8]>, bool)> {
+    let s = vm.heap.js_string(h)?;
+    let bytes = match s.as_flat_bytes() {
+        Some(b) => Cow::Borrowed(b),
+        None => Cow::Owned(vm.heap.collect_cons_string(h).into_bytes()),
+    };
+    Some((bytes, s.is_ascii()))
+}
+
+#[inline]
+fn receiver_bytes(vm: &Vm, this: JsValue) -> EcmaResult<(Cow<'_, [u8]>, bool)> {
+    this.as_handle()
+        .and_then(|h| heap_bytes(vm, h))
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+}
+
+#[inline]
+fn arg_bytes<'a>(vm: &'a Vm, arg: &'a ArgStr) -> Cow<'a, [u8]> {
+    match arg {
+        ArgStr::Heap(h) => heap_bytes(vm, *h).map_or(Cow::Borrowed(&[]), |(b, _)| b),
+        ArgStr::Owned(s) => Cow::Borrowed(s.as_bytes()),
+    }
+}
+
+/// First byte offset of `needle` in `hay`. Both must be valid UTF-8, so a byte match is a
+/// character match. Scans directly and hands adversarial inputs to the linear `str::find`.
+pub(crate) fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let Some((&first, rest)) = needle.split_first() else {
+        return Some(0);
+    };
+    let last = hay.len().checked_sub(needle.len())?;
+    let mut budget = hay.len().saturating_add(64);
+    let mut pos = 0usize;
+    while pos <= last {
+        pos += hay.get(pos..=last)?.iter().position(|&b| b == first)?;
+        if hay.get(pos + 1..pos + needle.len()) == Some(rest) {
+            return Some(pos);
+        }
+        match budget.checked_sub(needle.len()) {
+            Some(left) => budget = left,
+            None => {
+                let tail = std::str::from_utf8(hay.get(pos..)?).ok()?;
+                let needle = std::str::from_utf8(needle).ok()?;
+                return tail.find(needle).map(|i| pos + i);
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// UTF-16 code unit length of valid UTF-8 bytes.
+#[inline]
+fn utf16_len_bytes(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .map(|&b| usize::from((b & 0xC0) != 0x80) + usize::from(b >= 0xF0))
+        .sum()
+}
+
+/// Allocates a string of at most [`INLINE`] UTF-8 bytes from a stack copy.
+#[inline]
+fn alloc_short(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<JsValue> {
+    let h = if bytes.is_ascii() {
+        vm.heap.alloc_inline_ascii(bytes)?
+    } else {
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| EcmaError::RangeError("Invalid UTF-8 string".into()))?;
+        vm.heap.alloc_str(s)?
+    };
+    Ok(JsValue::from_handle(h))
+}
+
+/// Returns bytes `start..end` (character boundaries) of the heap string `this`.
+pub(super) fn alloc_substring(
+    vm: &mut Vm,
+    this: JsValue,
+    start: usize,
+    end: usize,
+) -> EcmaResult<JsValue> {
+    let h = this
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return vm.heap.alloc_str("").map(JsValue::from_handle);
+    }
+    flatten_rope(vm, h);
+    let (bytes, _) = receiver_bytes(vm, this)?;
+    if start == 0 && end == bytes.len() {
+        return Ok(this);
+    }
+    if len <= INLINE {
+        let mut buf = [0u8; INLINE];
+        let part = bytes
+            .get(start..end)
+            .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
+        buf[..len].copy_from_slice(part);
+        if len == 1 && buf[0].is_ascii() {
+            return vm.get_or_alloc_ascii_char(buf[0]);
+        }
+        return alloc_short(vm, &buf[..len]);
+    }
+    vm.heap
+        .alloc_sliced_string(h, start, end)
+        .map(JsValue::from_handle)
+}
+
+/// Inline result of a literal replacement.
+pub(crate) enum LiteralReplace {
+    /// The needle does not occur.
+    Unchanged,
+    /// Result bytes, length, and whether both sources are ASCII.
+    Inline([u8; INLINE], usize, bool),
+}
+
+/// Replaces the first occurrence of a string needle when the replacement has no `$` and the
+/// result fits inline. Returns `None` when the general path must run.
+pub(crate) fn replace_literal_inline(
+    heap: &crate::heap::Heap,
+    subject: Handle,
+    needle: Handle,
+    replacement: Handle,
+) -> Option<LiteralReplace> {
+    let subject = heap.js_string(subject)?;
+    let replacement = heap.js_string(replacement)?;
+    let s = subject.as_flat_bytes()?;
+    let needle = heap.js_string(needle)?.as_flat_bytes()?;
+    let rep = replacement.as_flat_bytes()?;
+    if rep.contains(&b'$') {
+        return None;
+    }
+    let Some(pos) = find_bytes(s, needle) else {
+        return Some(LiteralReplace::Unchanged);
+    };
+    let new_len = (s.len() - needle.len()).checked_add(rep.len())?;
+    if new_len > INLINE {
+        return None;
+    }
+    let mut out = [0u8; INLINE];
+    out[..pos].copy_from_slice(&s[..pos]);
+    out[pos..pos + rep.len()].copy_from_slice(rep);
+    out[pos + rep.len()..new_len].copy_from_slice(&s[pos + needle.len()..]);
+    Some(LiteralReplace::Inline(
+        out,
+        new_len,
+        subject.is_ascii() && replacement.is_ascii(),
+    ))
 }
 
 #[inline]
@@ -582,12 +771,9 @@ fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
         _ => None,
     };
-    let range = {
-        if let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::String) {
-            let _ = vm.heap.flatten_string_info(h);
-        }
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let len = utf16_len(&s, is_ascii);
+    let (start, end, is_ascii) = {
+        let h = string_handle(this)?;
+        let (len, is_ascii) = string_len(vm, h)?;
         let len_i = len as isize;
         let resolve = |val: Option<f64>, default: isize| -> usize {
             let Some(n) = val else {
@@ -604,35 +790,48 @@ fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             let idx = if n_i < 0 { len_i + n_i } else { n_i };
             idx.clamp(0, len_i) as usize
         };
-        let start = resolve(a0, 0);
-        let end = resolve(a1, len_i);
-        if start < end {
-            let (b_start, b_end) = if is_ascii {
-                (start, end)
-            } else {
-                (
-                    utf16_offset_to_byte(&s, start),
-                    utf16_offset_to_byte(&s, end),
-                )
-            };
-            (b_start, b_end)
-        } else {
-            (0, 0)
-        }
+        (resolve(a0, 0), resolve(a1, len_i), is_ascii)
     };
-    if let Some(h) = this.as_handle()
-        && h.kind() == HeapKind::String
-    {
-        let sliced = vm.heap.alloc_sliced_string(h, range.0, range.1)?;
-        return Ok(JsValue::from_handle(sliced));
+    substring_utf16(vm, this, start, end, is_ascii)
+}
+
+#[inline]
+fn string_handle(this: JsValue) -> EcmaResult<Handle> {
+    this.as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+}
+
+/// Returns `(utf16_len, is_ascii)` from the cached string header.
+#[inline]
+fn string_len(vm: &Vm, h: Handle) -> EcmaResult<(usize, bool)> {
+    vm.heap
+        .js_string(h)
+        .map(|s| (s.utf16_len(), s.is_ascii()))
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+}
+
+/// Returns the UTF-16 range `start..end` of the heap string `this`.
+fn substring_utf16(
+    vm: &mut Vm,
+    this: JsValue,
+    start: usize,
+    end: usize,
+    is_ascii: bool,
+) -> EcmaResult<JsValue> {
+    if start >= end {
+        return alloc_substring(vm, this, 0, 0);
     }
-    let out = if range.0 < range.1 {
-        let (s, _) = receiver_str_info(vm, this)?;
-        String::from(&s[range.0..range.1])
+    let (start, end) = if is_ascii {
+        (start, end)
     } else {
-        String::new()
+        let (s, _) = receiver_str_info(vm, this)?;
+        (
+            utf16_offset_to_byte(&s, start),
+            utf16_offset_to_byte(&s, end),
+        )
     };
-    vm.heap.alloc_string(out)
+    alloc_substring(vm, this, start, end)
 }
 
 fn to_string_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
@@ -774,6 +973,9 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     }
     let sep_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let limit_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if unmodified(vm, sep_arg).is_some() {
+        return super::date_symbol_regex::regexp_symbol_split(vm, sep_arg, &[this, limit_arg]);
+    }
     if !sep_arg.is_undefined()
         && !sep_arg.is_null()
         && let Some(splitter) = lookup_symbol_split(vm, sep_arg)?
@@ -791,108 +993,161 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             (n.trunc() as i64) as u32
         }
     };
-    let is_str_this = this
-        .as_handle()
-        .is_some_and(|h| h.kind() == HeapKind::String);
     if sep_arg.is_undefined() {
         let items = if lim == 0 { Vec::new() } else { vec![this] };
         let h = vm.heap.alloc_array(items)?;
         return Ok(JsValue::from_handle(h));
     }
-    let sep = to_string_no_symbol(vm, sep_arg)?;
+    let sep = arg_str(vm, sep_arg)?;
     if lim == 0 {
         let h = vm.heap.alloc_array(Vec::new())?;
         return Ok(JsValue::from_handle(h));
     }
     let lim_usize = lim as usize;
-    let spans: Vec<(usize, usize)> = {
-        let (s, _is_ascii) = receiver_str_info(vm, this)?;
-        if sep.is_empty() {
-            s.char_indices()
-                .take(lim_usize)
-                .map(|(i, c)| (i, i + c.len_utf8()))
-                .collect()
-        } else {
-            let base = s.as_ptr() as usize;
-            s.split(sep.as_str())
-                .take(lim_usize)
-                .map(|part| {
-                    let start = part.as_ptr() as usize - base;
-                    (start, start + part.len())
-                })
-                .collect()
-        }
-    };
-    let mut vals = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        if start == end {
-            vals.push(vm.heap.alloc_string(String::new())?);
-        } else if is_str_this {
-            let owned = vm.heap.as_str(this).as_deref().unwrap_or("")[start..end].to_owned();
-            vals.push(vm.heap.alloc_string(owned)?);
-        } else {
-            let owned = receiver_str_info(vm, this)?.0[start..end].to_owned();
-            vals.push(vm.heap.alloc_string(owned)?);
+    let sep_len = arg_bytes(vm, &sep).len();
+    let mut vals = vm.heap.take_reusable_array_vec(4);
+    let mut pos = 0usize;
+    while vals.len() < lim_usize {
+        // Borrow again on each turn: allocating a part can move string table entries.
+        let (end, next) = {
+            let (s, _) = receiver_bytes(vm, this)?;
+            if sep_len == 0 {
+                let Some(&lead) = s.get(pos) else {
+                    break;
+                };
+                let width = match lead {
+                    0..=0x7F => 1,
+                    0x80..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    _ => 4,
+                };
+                (pos + width, Some(pos + width))
+            } else {
+                let tail = s.get(pos..).unwrap_or_default();
+                match find_bytes(tail, &arg_bytes(vm, &sep)) {
+                    Some(i) => (pos + i, Some(pos + i + sep_len)),
+                    None => (s.len(), None),
+                }
+            }
+        };
+        vals.push(alloc_substring(vm, this, pos, end)?);
+        match next {
+            Some(n) => pos = n,
+            None => break,
         }
     }
     let h = vm.heap.alloc_array(vals)?;
     Ok(JsValue::from_handle(h))
 }
 
-#[inline]
-fn trim_range(s: &str, is_ascii: bool, start: bool, end: bool) -> (usize, usize) {
-    if is_ascii {
-        let bytes = s.as_bytes();
-        let mut lo = 0usize;
-        let mut hi = bytes.len();
-        if start {
-            while lo < hi && matches!(bytes[lo], 0x09..=0x0D | 0x20) {
-                lo += 1;
-            }
-        }
-        if end {
-            while hi > lo && matches!(bytes[hi - 1], 0x09..=0x0D | 0x20) {
-                hi -= 1;
-            }
-        }
-        (lo, hi)
-    } else {
-        let is_es_ws = |ch: char| ch.is_whitespace() || ch == '\u{FEFF}';
-        let t = match (start, end) {
-            (true, true) => s.trim_start_matches(is_es_ws).trim_end_matches(is_es_ws),
-            (true, false) => s.trim_start_matches(is_es_ws),
-            (false, true) => s.trim_end_matches(is_es_ws),
-            (false, false) => s,
-        };
-        let lo = t.as_ptr() as usize - s.as_ptr() as usize;
-        (lo, lo + t.len())
-    }
+/// Byte range of non-ASCII `s` after removing ECMAScript whitespace from the chosen ends.
+fn trim_range(s: &str, start: bool, end: bool) -> (usize, usize) {
+    // U+0085 has the Unicode White_Space property but is not ECMAScript whitespace.
+    let is_es_ws = |ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{FEFF}';
+    let t = match (start, end) {
+        (true, true) => s.trim_start_matches(is_es_ws).trim_end_matches(is_es_ws),
+        (true, false) => s.trim_start_matches(is_es_ws),
+        (false, true) => s.trim_end_matches(is_es_ws),
+        (false, false) => s,
+    };
+    let lo = t.as_ptr() as usize - s.as_ptr() as usize;
+    (lo, lo + t.len())
 }
 
 fn str_trim(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    trim_string(vm, this, true, true)
+}
+
+fn trim_string(vm: &mut Vm, this: JsValue, start: bool, end: bool) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let (lo, hi, unchanged) = {
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let (lo, hi) = trim_range(&s, is_ascii, true, true);
-        (lo, hi, lo == 0 && hi == s.len())
+    let (lo, hi) = {
+        let (bytes, is_ascii) = receiver_bytes(vm, this)?;
+        if is_ascii {
+            let ws = |b: &u8| matches!(*b, 0x09..=0x0D | 0x20);
+            let lo = if start {
+                bytes.iter().position(|b| !ws(b)).unwrap_or(bytes.len())
+            } else {
+                0
+            };
+            let hi = if end {
+                bytes.iter().rposition(|b| !ws(b)).map_or(lo, |i| i + 1)
+            } else {
+                bytes.len()
+            };
+            (lo, hi)
+        } else {
+            let (s, _) = receiver_str_info(vm, this)?;
+            trim_range(&s, start, end)
+        }
     };
-    if unchanged {
-        return Ok(this);
-    }
-    let out = receiver_str_info(vm, this)?.0[lo..hi].to_owned();
-    vm.heap.alloc_string(out)
+    alloc_substring(vm, this, lo, hi)
 }
 
 fn str_to_lower(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let this = require_string_this(vm, this)?;
-    let out = receiver_str_info(vm, this)?.0.to_lowercase();
-    vm.heap.alloc_string(out)
+    convert_case(vm, this, false)
 }
 
 fn str_to_upper(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    convert_case(vm, this, true)
+}
+
+fn convert_case(vm: &mut Vm, this: JsValue, upper: bool) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
-    let out = receiver_str_info(vm, this)?.0.to_uppercase();
-    vm.heap.alloc_string(out)
+    let (len, is_ascii) = {
+        let (bytes, is_ascii) = receiver_bytes(vm, this)?;
+        (bytes.len(), is_ascii)
+    };
+    if is_ascii && len <= INLINE {
+        let mut buf = [0u8; INLINE];
+        let changed = {
+            let (bytes, _) = receiver_bytes(vm, this)?;
+            buf[..len].copy_from_slice(&bytes);
+            if upper {
+                buf[..len].make_ascii_uppercase();
+            } else {
+                buf[..len].make_ascii_lowercase();
+            }
+            buf[..len] != *bytes
+        };
+        return if changed {
+            alloc_short(vm, &buf[..len])
+        } else {
+            Ok(this)
+        };
+    }
+    let out = {
+        let (s, _) = receiver_str_info(vm, this)?;
+        if is_ascii {
+            SmallStrBuf::Heap(if upper {
+                s.to_ascii_uppercase()
+            } else {
+                s.to_ascii_lowercase()
+            })
+        } else if len <= INLINE && (upper || !s.contains('\u{3A3}')) {
+            // Only capital sigma maps by context, so other text maps one character at a time.
+            let mut out = SmallStrBuf::new();
+            let mut enc = [0u8; 4];
+            for c in s.chars() {
+                if upper {
+                    for m in c.to_uppercase() {
+                        out.push_str(m.encode_utf8(&mut enc));
+                    }
+                } else {
+                    for m in c.to_lowercase() {
+                        out.push_str(m.encode_utf8(&mut enc));
+                    }
+                }
+            }
+            out
+        } else {
+            SmallStrBuf::Heap(if upper {
+                s.to_uppercase()
+            } else {
+                s.to_lowercase()
+            })
+        }
+    };
+    out.alloc_in(&mut vm.heap)
 }
 
 /// Buckets a character's Unicode `Canonical_Combining_Class` for SpecialCasing
@@ -1198,69 +1453,35 @@ fn str_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             "First argument to String.prototype.includes must not be a regular expression".into(),
         ));
     }
-    let needle = to_string_checked(vm, search)?;
+    let needle = arg_str(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         0.0
     } else {
         vm.to_number_checked(pos_arg)?
     };
-    let (s, is_ascii) = receiver_str_info(vm, this)?;
-    let s_len = utf16_len(&s, is_ascii);
-    let start_pos = clamp_to_len(raw_pos, s_len);
-    let b_start = if is_ascii {
-        start_pos
-    } else {
-        utf16_offset_to_byte_ceil(&s, start_pos)
-    };
-    Ok(JsValue::from_bool(s[b_start..].contains(&needle)))
+    let b_start = byte_position(vm, this, raw_pos)?;
+    let (s, _) = receiver_bytes(vm, this)?;
+    let tail = s.get(b_start..).unwrap_or_default();
+    Ok(JsValue::from_bool(
+        find_bytes(tail, &arg_bytes(vm, &needle)).is_some(),
+    ))
+}
+
+/// Clamps a UTF-16 search position and maps it up to a byte boundary.
+fn byte_position(vm: &Vm, this: JsValue, raw_pos: f64) -> EcmaResult<usize> {
+    let (len, is_ascii) = string_len(vm, string_handle(this)?)?;
+    let pos = clamp_to_len(raw_pos, len);
+    if is_ascii || pos == 0 {
+        return Ok(pos);
+    }
+    let (s, _) = receiver_str_info(vm, this)?;
+    Ok(utf16_offset_to_byte_ceil(&s, pos))
 }
 
 fn is_callable(val: JsValue) -> bool {
     val.as_handle()
         .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn))
-}
-
-enum CaptureSource<'c, 't> {
-    Regex(&'c regexr::Captures<'t>),
-    Spans(&'c [Option<(usize, usize)>]),
-}
-
-impl<'c, 't> CaptureSource<'c, 't> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Regex(c) => c.len(),
-            Self::Spans(s) => s.len(),
-        }
-    }
-
-    fn get_str(&self, idx: usize, input: &'t str) -> Option<&'t str> {
-        match self {
-            Self::Regex(c) => c.get(idx).map(|m| m.as_str()),
-            Self::Spans(s) => s
-                .get(idx)
-                .copied()
-                .flatten()
-                .and_then(|(a, b)| input.get(a..b)),
-        }
-    }
-}
-
-trait StrSink {
-    fn len(&self) -> usize;
-    fn push_str(&mut self, s: &str);
-}
-
-impl StrSink for String {
-    #[inline]
-    fn len(&self) -> usize {
-        String::len(self)
-    }
-
-    #[inline]
-    fn push_str(&mut self, s: &str) {
-        String::push_str(self, s);
-    }
 }
 
 enum SmallStrBuf {
@@ -1277,15 +1498,6 @@ impl SmallStrBuf {
         Self::Inline {
             buf: [0u8; crate::heap::INLINE_STR_MAX_BYTES],
             len: 0,
-        }
-    }
-
-    #[inline]
-    fn with_capacity(cap: usize) -> Self {
-        if cap > crate::heap::INLINE_STR_MAX_BYTES {
-            Self::Heap(String::with_capacity(cap))
-        } else {
-            Self::new()
         }
     }
 
@@ -1329,298 +1541,6 @@ impl SmallStrBuf {
     }
 }
 
-impl StrSink for SmallStrBuf {
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Inline { len, .. } => *len,
-            Self::Heap(s) => s.len(),
-        }
-    }
-
-    #[inline]
-    fn push_str(&mut self, s: &str) {
-        SmallStrBuf::push_str(self, s);
-    }
-}
-
-#[inline]
-fn checked_push_str<O: StrSink>(out: &mut O, s: &str, max_len: usize) -> EcmaResult<()> {
-    if out.len().saturating_add(s.len()) > max_len {
-        return Err(EcmaError::RangeError("Invalid string length".into()));
-    }
-    out.push_str(s);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expand_replacement_into<'t, O: StrSink>(
-    out: &mut O,
-    template: &str,
-    full_match: &str,
-    input: &'t str,
-    match_start: usize,
-    match_end: usize,
-    caps: Option<CaptureSource<'_, 't>>,
-    max_len: usize,
-) -> EcmaResult<()> {
-    let bytes = template.as_bytes();
-    let Some(first_dollar) = bytes.iter().position(|&b| b == b'$') else {
-        return checked_push_str(out, template, max_len);
-    };
-    let mut i = first_dollar;
-    let mut chunk_start = 0usize;
-    loop {
-        if i + 1 >= bytes.len() {
-            break;
-        }
-        if i > chunk_start {
-            checked_push_str(out, &template[chunk_start..i], max_len)?;
-        }
-        match bytes[i + 1] {
-            b'$' => {
-                checked_push_str(out, "$", max_len)?;
-                i += 2;
-            }
-            b'&' => {
-                checked_push_str(out, full_match, max_len)?;
-                i += 2;
-            }
-            b'`' => {
-                checked_push_str(out, &input[..match_start], max_len)?;
-                i += 2;
-            }
-            b'\'' => {
-                checked_push_str(out, &input[match_end..], max_len)?;
-                i += 2;
-            }
-            d @ b'0'..=b'9' => {
-                let first = (d - b'0') as usize;
-                if let Some(c) = &caps {
-                    let (idx, step) = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
-                        let two = first * 10 + (bytes[i + 2] - b'0') as usize;
-                        if two > 0 && two < c.len() {
-                            (two, 3usize)
-                        } else {
-                            (first, 2usize)
-                        }
-                    } else {
-                        (first, 2usize)
-                    };
-                    if idx == 0 || idx >= c.len() {
-                        checked_push_str(out, &template[i..i + 2], max_len)?;
-                        i += 2;
-                    } else {
-                        if let Some(m) = c.get_str(idx, input) {
-                            checked_push_str(out, m, max_len)?;
-                        }
-                        i += step;
-                    }
-                } else {
-                    checked_push_str(out, &template[i..i + 2], max_len)?;
-                    i += 2;
-                }
-            }
-            _ => {
-                checked_push_str(out, "$", max_len)?;
-                i += 1;
-            }
-        }
-        chunk_start = i;
-        match bytes[chunk_start..].iter().position(|&b| b == b'$') {
-            Some(rel) => i = chunk_start + rel,
-            None => break,
-        }
-    }
-    if chunk_start < bytes.len() {
-        checked_push_str(out, &template[chunk_start..], max_len)?;
-    }
-    Ok(())
-}
-
-type OptCaptureSpan = Option<(usize, usize)>;
-type PlainReplaceCacheUpdate = (bool, Option<Vec<OptCaptureSpan>>);
-
-#[allow(clippy::too_many_arguments)]
-fn replace_with_regex_plain(
-    s: &str,
-    regex: &regexr::Regex,
-    global: bool,
-    sticky: bool,
-    rep_str: &str,
-    cached_hit: Option<(bool, Option<&[OptCaptureSpan]>)>,
-    record_cache: bool,
-    max_len: usize,
-) -> EcmaResult<(Option<SmallStrBuf>, Option<PlainReplaceCacheUpdate>)> {
-    if !global
-        && !sticky
-        && let Some((matched, spans_opt)) = cached_hit
-    {
-        if !matched {
-            return Ok((None, None));
-        }
-        if let Some(spans) = spans_opt {
-            let Some((abs_start, abs_end)) = spans.first().copied().flatten() else {
-                return Ok((None, None));
-            };
-            let mut buf = SmallStrBuf::new();
-            buf.push_str(&s[..abs_start]);
-            expand_replacement_into(
-                &mut buf,
-                rep_str,
-                &s[abs_start..abs_end],
-                s,
-                abs_start,
-                abs_end,
-                Some(CaptureSource::Spans(spans)),
-                max_len,
-            )?;
-            buf.push_str(&s[abs_end..]);
-            return Ok((Some(buf), None));
-        }
-    }
-    let mut out: Option<SmallStrBuf> = None;
-    let mut cache_update: Option<PlainReplaceCacheUpdate> = None;
-    let mut pos = 0usize;
-    let mut replaced_any = false;
-    loop {
-        if replaced_any && !global {
-            break;
-        }
-        let slice = &s[pos..];
-        let caps = match regex.try_captures(slice) {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                if record_cache && !replaced_any {
-                    cache_update = Some((false, None));
-                }
-                break;
-            }
-            Err(_) => {
-                return Err(EcmaError::RangeError(
-                    "RegExp backtracking limit exceeded".into(),
-                ));
-            }
-        };
-        let Some(m0) = caps.get(0) else {
-            break;
-        };
-        let abs_start = pos + m0.start();
-        let abs_end = pos + m0.end();
-        if record_cache && !replaced_any {
-            let mut spans = Vec::with_capacity(caps.len());
-            for idx in 0..caps.len() {
-                spans.push(caps.get(idx).map(|m| (m.start(), m.end())));
-            }
-            cache_update = Some((true, Some(spans)));
-        }
-        let buf = out.get_or_insert_with(|| {
-            if global {
-                SmallStrBuf::with_capacity(s.len())
-            } else {
-                SmallStrBuf::new()
-            }
-        });
-        buf.push_str(&s[pos..abs_start]);
-        expand_replacement_into(
-            buf,
-            rep_str,
-            m0.as_str(),
-            s,
-            abs_start,
-            abs_end,
-            Some(CaptureSource::Regex(&caps)),
-            max_len,
-        )?;
-        replaced_any = true;
-        if abs_start == abs_end {
-            if abs_end >= s.len() {
-                pos = s.len();
-                break;
-            }
-            let next = ceil_char_boundary(s, abs_end.saturating_add(1));
-            buf.push_str(&s[abs_end..next]);
-            pos = next;
-        } else {
-            pos = abs_end;
-        }
-    }
-    if let Some(buf) = &mut out {
-        buf.push_str(&s[pos..]);
-    }
-    Ok((out, cache_update))
-}
-
-fn replace_with_regex_fn(
-    vm: &mut Vm,
-    s: &str,
-    is_ascii: bool,
-    regex: &regexr::Regex,
-    global: bool,
-    rep_arg: JsValue,
-) -> EcmaResult<JsValue> {
-    let mut out = String::with_capacity(s.len());
-    let mut pos = 0usize;
-    let mut replaced_any = false;
-    let mut last_char_byte = 0usize;
-    let mut last_char_idx = 0usize;
-    loop {
-        if replaced_any && !global {
-            break;
-        }
-        let slice = &s[pos..];
-        let caps = match regex.try_captures(slice) {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(_) => {
-                return Err(EcmaError::RangeError(
-                    "RegExp backtracking limit exceeded".into(),
-                ));
-            }
-        };
-        let Some(m0) = caps.get(0) else {
-            break;
-        };
-        let abs_start = pos + m0.start();
-        let abs_end = pos + m0.end();
-        out.push_str(&s[pos..abs_start]);
-        let mut call_args = Vec::with_capacity(caps.len() + 1);
-        for i in 0..caps.len() {
-            let v = match caps.get(i) {
-                Some(m) => vm.heap.alloc_string(m.as_str())?,
-                None => JsValue::undefined(),
-            };
-            call_args.push(v);
-        }
-        let char_idx = if is_ascii {
-            abs_start
-        } else {
-            last_char_idx += s[last_char_byte..abs_start].chars().count();
-            last_char_byte = abs_start;
-            last_char_idx
-        };
-        call_args.push(JsValue::from_int(char_idx as i32));
-        let res = vm.call_value(rep_arg, JsValue::undefined(), &call_args)?;
-        let rep_str = to_string_checked(vm, res)?;
-        out.push_str(&rep_str);
-        replaced_any = true;
-        if abs_start == abs_end {
-            if abs_end >= s.len() {
-                pos = s.len();
-                break;
-            }
-            let next = ceil_char_boundary(s, abs_end.saturating_add(1));
-            out.push_str(&s[abs_end..next]);
-            pos = next;
-        } else {
-            pos = abs_end;
-        }
-    }
-    out.push_str(&s[pos..]);
-    vm.heap.alloc_string(out)
-}
-
-#[allow(dead_code)]
 pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsValue> {
     let sh = search.as_handle()?;
     let kind = sh.kind();
@@ -1765,189 +1685,11 @@ pub(crate) fn str_replace_plain(
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    if let Some(handle) = search.as_handle().filter(|h| h.kind() == HeapKind::RegExp)
-        && let Some(re) = vm.heap.regexp(handle)
+    if search
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::RegExp)
     {
-        // The paths below do not pass named groups to `$<name>` or to a replacer function,
-        // slice `&s[pos..]` on global iterations which breaks left-context assertions,
-        // and do not honor/update `lastIndex` for sticky regexes.
-        if re.sticky
-            || re.regex.capture_names().next().is_some()
-            || (re.global
-                && crate::builtins::date_symbol_regex::has_left_context_assertion(
-                    re.regex.as_str(),
-                ))
-        {
-            return super::date_symbol_regex::regexp_symbol_replace(vm, search, &[this, rep_arg]);
-        }
-        let global = re.global;
-        let sticky = re.sticky;
-        if !global && !sticky && !is_callable(rep_arg) {
-            let rep_is_str = rep_arg
-                .as_handle()
-                .is_some_and(|h| h.kind() == HeapKind::String);
-            let owned_rep = if rep_is_str {
-                None
-            } else {
-                Some(to_string_checked(vm, rep_arg)?)
-            };
-            let max_len = vm.heap.max_heap_bytes();
-            let (out, cache_update) = {
-                let regex_arc = match vm.heap.regexp(handle) {
-                    Some(re) => &re.regex,
-                    _ => {
-                        return Err(EcmaError::TypeError("Expected RegExp search value".into()));
-                    }
-                };
-                let s_flat = match vm.heap.js_string(receiver_handle) {
-                    Some(js_s) => js_s.as_flat_str(),
-                    _ => None,
-                };
-                let s_cow =
-                    if s_flat.is_some() {
-                        None
-                    } else {
-                        Some(vm.heap.as_str(this).ok_or_else(|| {
-                            EcmaError::TypeError("Expected string receiver".into())
-                        })?)
-                    };
-                let s: &str = match (s_flat, s_cow.as_deref()) {
-                    (Some(f), _) => f,
-                    (None, Some(c)) => c,
-                    (None, None) => {
-                        return Err(EcmaError::TypeError("Expected string receiver".into()));
-                    }
-                };
-                let rep_flat = if owned_rep.is_none() {
-                    match rep_arg.as_handle().and_then(|rh| vm.heap.js_string(rh)) {
-                        Some(js_rep) => js_rep.as_flat_str(),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let rep_cow = if owned_rep.is_none() && rep_flat.is_none() {
-                    vm.heap.as_str(rep_arg)
-                } else {
-                    None
-                };
-                let rep_str: &str = owned_rep
-                    .as_deref()
-                    .or(rep_flat)
-                    .or(rep_cow.as_deref())
-                    .unwrap_or("");
-                if let Some((matched, spans_opt)) =
-                    vm.lookup_last_regexp_hit(regex_arc, receiver_handle, 0)
-                {
-                    if !matched {
-                        (None, None)
-                    } else if let Some(spans) = spans_opt {
-                        if let Some((abs_start, abs_end)) = spans.first().copied().flatten() {
-                            let est_len = s
-                                .len()
-                                .saturating_sub(abs_end - abs_start)
-                                .saturating_add(rep_str.len());
-                            let mut buf = SmallStrBuf::with_capacity(est_len);
-                            buf.push_str(&s[..abs_start]);
-                            expand_replacement_into(
-                                &mut buf,
-                                rep_str,
-                                &s[abs_start..abs_end],
-                                s,
-                                abs_start,
-                                abs_end,
-                                Some(CaptureSource::Spans(spans)),
-                                max_len,
-                            )?;
-                            buf.push_str(&s[abs_end..]);
-                            (Some(buf), None)
-                        } else {
-                            (None, None)
-                        }
-                    } else {
-                        let (out, upd) = replace_with_regex_plain(
-                            s,
-                            regex_arc,
-                            false,
-                            false,
-                            rep_str,
-                            Some((matched, None)),
-                            true,
-                            max_len,
-                        )?;
-                        let upd = upd.map(|u| (u, std::sync::Arc::clone(regex_arc)));
-                        (out, upd)
-                    }
-                } else {
-                    let cached_hit = vm
-                        .lookup_regex_exec_cache(regex_arc, receiver_handle, 0)
-                        .or_else(|| vm.lookup_regexp_results_cache(regex_arc, s, 0));
-                    let (out, upd) = replace_with_regex_plain(
-                        s, regex_arc, false, false, rep_str, cached_hit, true, max_len,
-                    )?;
-                    let upd = upd.map(|u| (u, std::sync::Arc::clone(regex_arc)));
-                    (out, upd)
-                }
-            };
-            if let Some(((matched, spans), regex_arc)) = cache_update {
-                if let Some(s) = vm
-                    .heap
-                    .flatten_string(receiver_handle)
-                    .filter(|s| s.len() <= 128)
-                    .map(str::to_owned)
-                {
-                    vm.store_regexp_results_cache(&regex_arc, &s, 0, matched, spans.clone());
-                }
-                vm.store_regex_exec_cache(regex_arc, receiver_handle, 0, matched, spans);
-            }
-            return match out {
-                Some(s) => s.alloc_in(&mut vm.heap),
-                None => Ok(this),
-            };
-        }
-        let regex = match vm.heap.regexp(handle) {
-            Some(re) => std::sync::Arc::clone(&re.regex),
-            _ => return Err(EcmaError::TypeError("Expected RegExp search value".into())),
-        };
-        if global {
-            set_regexp_last_index(vm, handle, 0);
-        }
-        if is_callable(rep_arg) {
-            let (s, is_ascii) = {
-                let (s, a) = receiver_str_info(vm, this)?;
-                (s.into_owned(), a)
-            };
-            return replace_with_regex_fn(vm, &s, is_ascii, &regex, global, rep_arg);
-        }
-        let rep_is_str = rep_arg
-            .as_handle()
-            .is_some_and(|h| h.kind() == HeapKind::String);
-        let owned_rep = if rep_is_str {
-            None
-        } else {
-            Some(to_string_checked(vm, rep_arg)?)
-        };
-        let max_len = vm.heap.max_heap_bytes();
-        let (out, cache_update) = {
-            let s = vm
-                .heap
-                .as_str(this)
-                .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-            let rep_cow = if owned_rep.is_none() {
-                vm.heap.as_str(rep_arg)
-            } else {
-                None
-            };
-            let rep_str: &str = owned_rep.as_deref().or(rep_cow.as_deref()).unwrap_or("");
-            replace_with_regex_plain(&s, &regex, global, sticky, rep_str, None, false, max_len)?
-        };
-        if let Some((matched, spans)) = cache_update {
-            vm.store_regex_exec_cache(regex, receiver_handle, 0, matched, spans);
-        }
-        return match out {
-            Some(s) => s.alloc_in(&mut vm.heap),
-            None => Ok(this),
-        };
+        return super::date_symbol_regex::regexp_symbol_replace(vm, search, &[this, rep_arg]);
     }
     if is_callable(rep_arg) {
         let needle = if let Some(s) = vm.heap.as_str(search) {
@@ -2002,42 +1744,11 @@ pub(crate) fn str_replace_plain(
     if owned_needle.is_none()
         && owned_rep.is_none()
         && let (Some(sh), Some(rh)) = (search.as_handle(), rep_arg.as_handle())
-        && let (Some(js_s), Some(js_needle), Some(js_rep)) = (
-            vm.heap.js_string(receiver_handle),
-            vm.heap.js_string(sh),
-            vm.heap.js_string(rh),
-        )
-        && let (Some(s), Some(needle), Some(rep)) = (
-            js_s.as_flat_str(),
-            js_needle.as_flat_str(),
-            js_rep.as_flat_str(),
-        )
-        && !rep.as_bytes().contains(&b'$')
     {
-        match s.find(needle) {
-            None => return Ok(this),
-            Some(pos) => {
-                let new_len = (s.len() - needle.len()).saturating_add(rep.len());
-                if new_len <= crate::heap::INLINE_STR_MAX_BYTES {
-                    let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-                    let after_start = pos + needle.len();
-                    out[..pos].copy_from_slice(&s.as_bytes()[..pos]);
-                    out[pos..pos + rep.len()].copy_from_slice(rep.as_bytes());
-                    out[pos + rep.len()..new_len].copy_from_slice(&s.as_bytes()[after_start..]);
-                    if let Ok(out_str) = std::str::from_utf8(&out[..new_len]) {
-                        return vm.heap.alloc_str(out_str).map(JsValue::from_handle);
-                    }
-                } else if new_len <= max_len {
-                    let mut out = String::with_capacity(new_len);
-                    let after_start = pos + needle.len();
-                    out.push_str(&s[..pos]);
-                    out.push_str(rep);
-                    out.push_str(&s[after_start..]);
-                    return vm.heap.alloc_string(out);
-                } else {
-                    return Err(EcmaError::RangeError("Invalid string length".into()));
-                }
-            }
+        match replace_literal_inline(&vm.heap, receiver_handle, sh, rh) {
+            Some(LiteralReplace::Unchanged) => return Ok(this),
+            Some(LiteralReplace::Inline(buf, len, _)) => return alloc_short(vm, &buf[..len]),
+            None => {}
         }
     }
     let out: EcmaResult<Option<SmallStrBuf>> = (|| {
@@ -2060,8 +1771,11 @@ pub(crate) fn str_replace_plain(
         match s.find(needle) {
             None => Ok(None),
             Some(pos) => {
-                let new_len = s.len() - needle.len() + replacement.len();
-                if new_len <= crate::heap::INLINE_STR_MAX_BYTES && !replacement.contains('$') {
+                let new_len = (s.len() - needle.len()).saturating_add(replacement.len());
+                if new_len > max_len && !replacement.contains('$') {
+                    Err(EcmaError::RangeError("Invalid string length".into()))
+                } else if new_len <= crate::heap::INLINE_STR_MAX_BYTES && !replacement.contains('$')
+                {
                     let mut buf = SmallStrBuf::new();
                     buf.push_str(&s[..pos]);
                     buf.push_str(replacement);
@@ -2070,13 +1784,11 @@ pub(crate) fn str_replace_plain(
                 } else {
                     let mut buf = String::with_capacity(new_len);
                     buf.push_str(&s[..pos]);
-                    expand_replacement_into(
+                    expand_replacement(
                         &mut buf,
                         replacement,
-                        needle,
                         &s,
-                        pos,
-                        pos + needle.len(),
+                        &[Some((pos, pos + needle.len()))],
                         None,
                         max_len,
                     )?;
@@ -2239,25 +1951,21 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                     .saturating_add(replacement.len().saturating_mul(s.len().saturating_add(1))),
             );
             for (byte_idx, ch) in s.char_indices() {
-                expand_replacement_into(
+                expand_replacement(
                     &mut buf,
                     &replacement,
-                    "",
                     &s,
-                    byte_idx,
-                    byte_idx,
+                    &[Some((byte_idx, byte_idx))],
                     None,
                     max_len,
                 )?;
                 buf.push(ch);
             }
-            expand_replacement_into(
+            expand_replacement(
                 &mut buf,
                 &replacement,
-                "",
                 &s,
-                s.len(),
-                s.len(),
+                &[Some((s.len(), s.len()))],
                 None,
                 max_len,
             )?;
@@ -2269,13 +1977,11 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 let abs = pos + rel;
                 let end = abs + needle.len();
                 buf.push_str(&s[pos..abs]);
-                expand_replacement_into(
+                expand_replacement(
                     &mut buf,
                     &replacement,
-                    &needle,
                     &s,
-                    abs,
-                    end,
+                    &[Some((abs, end))],
                     None,
                     max_len,
                 )?;
@@ -2295,6 +2001,9 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         ));
     }
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if unmodified(vm, arg).is_some() {
+        return super::date_symbol_regex::regexp_symbol_match(vm, arg, &[this]);
+    }
     if !arg.is_undefined()
         && !arg.is_null()
         && let Some(matcher) = lookup_symbol_method(vm, arg, "match")?
@@ -2452,6 +2161,9 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         ));
     }
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if unmodified(vm, arg).is_some() {
+        return super::date_symbol_regex::regexp_symbol_search(vm, arg, &[this]);
+    }
     if !arg.is_undefined()
         && !arg.is_null()
         && let Some(searcher) = lookup_symbol_method(vm, arg, "search")?
@@ -2499,28 +2211,29 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
     let search = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let needle = to_string_checked(vm, search)?;
+    let needle = arg_str(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         0.0
     } else {
         vm.to_number_checked(pos_arg)?
     };
-    let (s, is_ascii) = receiver_str_info(vm, this)?;
-    let s_len = utf16_len(&s, is_ascii);
-    let start_pos = clamp_to_len(raw_pos, s_len);
+    let needle = arg_bytes(vm, &needle);
     if needle.is_empty() {
-        return Ok(JsValue::from_int(start_pos as i32));
+        let (len, _) = string_len(vm, string_handle(this)?)?;
+        return Ok(JsValue::from_int(clamp_to_len(raw_pos, len) as i32));
     }
-    let b_start = if is_ascii {
-        start_pos
-    } else {
-        utf16_offset_to_byte_ceil(&s, start_pos)
-    };
-    let idx = s[b_start..]
-        .find(&needle)
-        .map(|rel| byte_to_utf16_offset(&s, is_ascii, b_start + rel) as i32)
-        .unwrap_or(-1);
+    let b_start = byte_position(vm, this, raw_pos)?;
+    let (s, is_ascii) = receiver_bytes(vm, this)?;
+    let tail = s.get(b_start..).unwrap_or_default();
+    let idx = find_bytes(tail, &needle).map_or(-1, |rel| {
+        let at = b_start + rel;
+        if is_ascii {
+            at as i32
+        } else {
+            utf16_len_bytes(s.get(..at).unwrap_or_default()) as i32
+        }
+    });
     Ok(JsValue::from_int(idx))
 }
 
@@ -2532,22 +2245,19 @@ fn str_starts_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "First argument to String.prototype.startsWith must not be a regular expression".into(),
         ));
     }
-    let needle = to_string_checked(vm, search)?;
+    let needle = arg_str(vm, search)?;
     let pos_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_pos = if pos_arg.is_undefined() {
         0.0
     } else {
         vm.to_number_checked(pos_arg)?
     };
-    let (s, is_ascii) = receiver_str_info(vm, this)?;
-    let s_len = utf16_len(&s, is_ascii);
-    let start_pos = clamp_to_len(raw_pos, s_len);
-    let b_start = if is_ascii {
-        start_pos
-    } else {
-        utf16_offset_to_byte_ceil(&s, start_pos)
-    };
-    Ok(JsValue::from_bool(s[b_start..].starts_with(&needle)))
+    let b_start = byte_position(vm, this, raw_pos)?;
+    let (s, _) = receiver_bytes(vm, this)?;
+    let tail = s.get(b_start..).unwrap_or_default();
+    Ok(JsValue::from_bool(
+        tail.starts_with(&arg_bytes(vm, &needle)),
+    ))
 }
 
 fn str_ends_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2558,25 +2268,26 @@ fn str_ends_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             "First argument to String.prototype.endsWith must not be a regular expression".into(),
         ));
     }
-    let needle = to_string_checked(vm, search)?;
+    let needle = arg_str(vm, search)?;
     let end_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let raw_end = if end_arg.is_undefined() {
         None
     } else {
         Some(vm.to_number_checked(end_arg)?)
     };
-    let (s, is_ascii) = receiver_str_info(vm, this)?;
-    let s_len = utf16_len(&s, is_ascii);
-    let end_pos = match raw_end {
-        None => s_len,
-        Some(n) => clamp_to_len(n, s_len),
-    };
-    let b_end = if is_ascii {
+    let (len, is_ascii) = string_len(vm, string_handle(this)?)?;
+    let end_pos = raw_end.map_or(len, |n| clamp_to_len(n, len));
+    let (s, _) = receiver_bytes(vm, this)?;
+    let b_end = if end_pos == len {
+        s.len()
+    } else if is_ascii {
         end_pos
     } else {
+        let (s, _) = receiver_str_info(vm, this)?;
         utf16_offset_to_byte(&s, end_pos)
     };
-    Ok(JsValue::from_bool(s[..b_end].ends_with(&needle)))
+    let head = s.get(..b_end).unwrap_or_default();
+    Ok(JsValue::from_bool(head.ends_with(&arg_bytes(vm, &needle))))
 }
 
 fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2594,52 +2305,32 @@ fn str_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         t as usize
     };
     let ch = {
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
+        let (bytes, is_ascii) = receiver_bytes(vm, this)?;
         if is_ascii {
-            s.as_bytes().get(idx).copied().map(Ok)
+            bytes.get(idx).copied().map(Ok)
         } else {
-            non_ascii_char_at_utf16(&s, idx).map(|c| Err(c.to_string()))
+            let (s, _) = receiver_str_info(vm, this)?;
+            non_ascii_char_at_utf16(&s, idx).map(Err)
         }
     };
     match ch {
         Some(Ok(byte)) => vm.get_or_alloc_ascii_char(byte),
-        Some(Err(out)) => vm.heap.alloc_string(out),
-        None => vm.heap.alloc_string(String::new()),
+        Some(Err(c)) => alloc_short(vm, c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+        None => vm.heap.alloc_str("").map(JsValue::from_handle),
     }
 }
 
 fn str_trim_start(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let this = require_string_this(vm, this)?;
-    let (lo, hi, unchanged) = {
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let (lo, hi) = trim_range(&s, is_ascii, true, false);
-        (lo, hi, lo == 0 && hi == s.len())
-    };
-    if unchanged {
-        return Ok(this);
-    }
-    let out = receiver_str_info(vm, this)?.0[lo..hi].to_owned();
-    vm.heap.alloc_string(out)
+    trim_string(vm, this, true, false)
 }
 
 fn str_trim_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let this = require_string_this(vm, this)?;
-    let (lo, hi, unchanged) = {
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let (lo, hi) = trim_range(&s, is_ascii, false, true);
-        (lo, hi, lo == 0 && hi == s.len())
-    };
-    if unchanged {
-        return Ok(this);
-    }
-    let out = receiver_str_info(vm, this)?.0[lo..hi].to_owned();
-    vm.heap.alloc_string(out)
+    trim_string(vm, this, false, true)
 }
 
 fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> EcmaResult<JsValue> {
     const MAX_PAD_CHARS: usize = 16 * 1024 * 1024;
     let this = require_string_this(vm, this)?;
-    let s = receiver_str(vm, this)?;
     let target_f = match args.first().copied() {
         Some(v) => vm.to_number_checked(v)?,
         None => 0.0,
@@ -2651,40 +2342,57 @@ fn str_pad(vm: &mut Vm, this: JsValue, args: &[JsValue], is_start: bool) -> Ecma
     } else {
         target_f.trunc() as usize
     };
-    let current_len = utf16_len(&s, s.is_ascii());
+    let (current_len, _) = string_len(vm, string_handle(this)?)?;
     if target_len <= current_len {
-        return vm.heap.alloc_string(s);
+        return Ok(this);
     }
-    let pad_str = match args.get(1).copied() {
-        None => " ".to_owned(),
-        Some(v) if v.is_undefined() => " ".to_owned(),
-        Some(v) => to_string_checked(vm, v)?,
+    let pad = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => arg_str(vm, v)?,
+        _ => ArgStr::Owned(" ".to_owned()),
     };
-    if pad_str.is_empty() {
-        return vm.heap.alloc_string(s);
-    }
     let fill_len = target_len - current_len;
-    let filler = if pad_str.is_ascii() {
-        let bytes = pad_str.as_bytes();
-        let mut buf = String::with_capacity(fill_len);
-        for i in 0..fill_len {
-            buf.push(bytes[i % bytes.len()] as char);
+    let (s, _) = receiver_bytes(vm, this)?;
+    let pad = arg_bytes(vm, &pad);
+    if pad.is_empty() {
+        return Ok(this);
+    }
+    if pad.is_ascii() {
+        let total = s.len() + fill_len;
+        let (fill_at, text_at) = if is_start {
+            (0, fill_len)
+        } else {
+            (s.len(), 0)
+        };
+        let write = |out: &mut [u8]| {
+            out[text_at..text_at + s.len()].copy_from_slice(&s);
+            for (dst, &b) in out[fill_at..fill_at + fill_len]
+                .iter_mut()
+                .zip(pad.iter().cycle())
+            {
+                *dst = b;
+            }
+        };
+        if total <= INLINE {
+            let mut out = [0u8; INLINE];
+            write(&mut out);
+            return alloc_short(vm, &out[..total]);
         }
-        buf
-    } else {
-        let pad_units: Vec<u16> = pad_str.encode_utf16().collect();
-        let mut fill_units = Vec::with_capacity(fill_len);
-        for i in 0..fill_len {
-            fill_units.push(pad_units[i % pad_units.len()]);
-        }
-        String::from_utf16_lossy(&fill_units)
-    };
+        let mut out = vec![0u8; total];
+        write(&mut out);
+        let out = String::from_utf8(out)
+            .map_err(|_| EcmaError::RangeError("Invalid UTF-8 string".into()))?;
+        return vm.heap.alloc_string(out);
+    }
+    let pad_units: Vec<u16> = String::from_utf8_lossy(&pad).encode_utf16().collect();
+    let fill_units: Vec<u16> = pad_units.iter().copied().cycle().take(fill_len).collect();
+    let filler = String::from_utf16_lossy(&fill_units);
+    let text = String::from_utf8_lossy(&s);
     let out = if is_start {
         let mut buf = filler;
-        buf.push_str(&s);
+        buf.push_str(&text);
         buf
     } else {
-        let mut buf = s;
+        let mut buf = text.into_owned();
         buf.push_str(&filler);
         buf
     };
@@ -2702,7 +2410,6 @@ fn str_pad_end(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
 fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     const MAX_REPEAT_BYTES: usize = 64 * 1024 * 1024;
     let this = require_string_this(vm, this)?;
-    let s = receiver_str(vm, this)?;
     let n = match args.first().copied() {
         Some(v) => vm.to_number_checked(v)?,
         None => 0.0,
@@ -2712,16 +2419,24 @@ fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return Err(EcmaError::RangeError("Invalid count value".into()));
     }
     let count = n.trunc() as usize;
-    if s.is_empty() || count == 0 {
-        return vm.heap.alloc_string(String::new());
+    let (bytes, _) = receiver_bytes(vm, this)?;
+    if bytes.is_empty() || count == 0 {
+        return vm.heap.alloc_str("").map(JsValue::from_handle);
     }
-    if s.len()
+    let total = bytes
+        .len()
         .checked_mul(count)
-        .is_none_or(|bytes| bytes > MAX_REPEAT_BYTES)
-    {
-        return Err(EcmaError::RangeError("Invalid string length".into()));
+        .filter(|&total| total <= MAX_REPEAT_BYTES)
+        .ok_or_else(|| EcmaError::RangeError("Invalid string length".into()))?;
+    if total <= INLINE {
+        let mut out = [0u8; INLINE];
+        for chunk in out[..total].chunks_exact_mut(bytes.len()) {
+            chunk.copy_from_slice(&bytes);
+        }
+        return alloc_short(vm, &out[..total]);
     }
-    vm.heap.alloc_string(s.repeat(count))
+    let out = receiver_str_info(vm, this)?.0.repeat(count);
+    vm.heap.alloc_string(out)
 }
 
 fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2734,56 +2449,14 @@ fn str_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
         _ => None,
     };
-    let range = {
-        if let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::String) {
-            let _ = vm.heap.flatten_string_info(h);
-        }
-        let (s, is_ascii) = receiver_str_info(vm, this)?;
-        let len = utf16_len(&s, is_ascii);
-        let clamp = |val: Option<f64>, default: usize| -> usize {
-            let Some(n) = val else {
-                return default;
-            };
-            if n.is_nan() || n <= 0.0 {
-                0
-            } else if n.is_infinite() || n >= len as f64 {
-                len
-            } else {
-                n.trunc() as usize
-            }
-        };
-        let mut start = clamp(a0, 0);
-        let mut end = clamp(a1, len);
-        if start > end {
-            std::mem::swap(&mut start, &mut end);
-        }
-        if start < end {
-            let (b_start, b_end) = if is_ascii {
-                (start, end)
-            } else {
-                (
-                    utf16_offset_to_byte(&s, start),
-                    utf16_offset_to_byte(&s, end),
-                )
-            };
-            (b_start, b_end)
-        } else {
-            (0, 0)
-        }
+    let h = string_handle(this)?;
+    let (len, is_ascii) = string_len(vm, h)?;
+    let clamp = |val: Option<f64>, default: usize| -> usize {
+        val.map_or(default, |n| clamp_to_len(n, len))
     };
-    if let Some(h) = this.as_handle()
-        && h.kind() == HeapKind::String
-    {
-        let sliced = vm.heap.alloc_sliced_string(h, range.0, range.1)?;
-        return Ok(JsValue::from_handle(sliced));
-    }
-    let out = if range.0 < range.1 {
-        let (s, _) = receiver_str_info(vm, this)?;
-        String::from(&s[range.0..range.1])
-    } else {
-        String::new()
-    };
-    vm.heap.alloc_string(out)
+    let start = clamp(a0, 0);
+    let end = clamp(a1, len);
+    substring_utf16(vm, this, start.min(end), start.max(end), is_ascii)
 }
 
 fn str_substr(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2858,13 +2531,14 @@ fn str_char_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     } else {
         t as usize
     };
-    let (s, is_ascii) = receiver_str_info(vm, this)?;
+    let (bytes, is_ascii) = receiver_bytes(vm, this)?;
     if is_ascii {
-        return match s.as_bytes().get(idx) {
+        return match bytes.get(idx) {
             Some(&b) => Ok(JsValue::from_int(i32::from(b))),
             None => Ok(JsValue::from_f64(f64::NAN)),
         };
     }
+    let (s, _) = receiver_str_info(vm, this)?;
     match s.encode_utf16().nth(idx) {
         Some(u) => Ok(JsValue::from_int(i32::from(u))),
         None => Ok(JsValue::from_f64(f64::NAN)),
@@ -4792,5 +4466,47 @@ mod tests {
             .exec_new_with_target(ctor_val, &[], Some(crate::value::JsValue::undefined()))
             .expect("construct with undefined new_target should succeed");
         assert!(res.as_handle().is_some());
+    }
+
+    #[test]
+    fn byte_kernels_match_str_semantics() {
+        use super::{find_bytes, utf16_len_bytes};
+        let hay = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+        for needle in [
+            "",
+            "a",
+            "aab",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+            "b",
+            "c",
+        ] {
+            assert_eq!(
+                find_bytes(hay.as_bytes(), needle.as_bytes()),
+                hay.find(needle),
+                "{needle}"
+            );
+        }
+        let text = "h\u{e9}\u{1F680}x";
+        assert_eq!(
+            utf16_len_bytes(text.as_bytes()),
+            text.encode_utf16().count()
+        );
+    }
+
+    #[test]
+    fn inline_and_heap_string_fast_paths() {
+        assert_eq!(
+            eval_str(
+                r#"var s = "  héllo🚀world  ".trim();
+                   var p = s.split("🚀");
+                   [s, p.join("-").toUpperCase(), p.join("-").indexOf("world"),
+                    "7".padStart(6, "0"), "ab".padEnd(5, "xy"), "ab".repeat(3),
+                    "abc".split(""), "a,b,".split(","), "".split(","), "".split("").length,
+                    "\u039f\u03a3".toLowerCase(), "abc".substring(2, 0), "abc".slice(-2),
+                    "\u0085x\u0085".trim().length].join("|")"#
+            ),
+            "h\u{e9}llo\u{1F680}world|H\u{c9}LLO-WORLD|6|000007|abxyx|ababab|a,b,c|a,b,||0|\
+             \u{3bf}\u{3c2}|ab|bc|3"
+        );
     }
 }

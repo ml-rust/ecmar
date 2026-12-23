@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::{
-    ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ImportPhase, ObjectProp, Param, Pattern,
-    Stmt, UnaryOp,
+    ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ImportPhase, Link, ObjectProp, Param,
+    Pattern, Stmt, UnaryOp,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Token, TokenKind};
@@ -160,6 +160,11 @@ impl Parser {
         if !self.eat(&TokenKind::Comma) {
             return Ok(first);
         }
+        self.parse_sequence_tail(first)
+    }
+
+    #[inline(never)]
+    fn parse_sequence_tail(&mut self, first: Expr) -> EcmaResult<Expr> {
         let mut exprs = vec![first];
         loop {
             exprs.push(self.parse_assign_expr()?);
@@ -183,8 +188,15 @@ impl Parser {
         }
         let lhs_start = self.pos;
         let left = self.parse_conditional()?;
-        let lhs_end = self.pos;
-        let op = match self.peek() {
+        // The rest lives in a helper so nested expressions keep a small stack frame.
+        match Self::assign_op(self.peek()) {
+            None => Ok(left),
+            Some(op) => self.finish_assign(op, left, lhs_start),
+        }
+    }
+
+    fn assign_op(kind: &TokenKind) -> Option<AssignOp> {
+        match kind {
             TokenKind::Eq => Some(AssignOp::Assign),
             TokenKind::PlusEq => Some(AssignOp::Add),
             TokenKind::MinusEq => Some(AssignOp::Sub),
@@ -202,41 +214,41 @@ impl Parser {
             TokenKind::OrOrEq => Some(AssignOp::Or),
             TokenKind::NullishEq => Some(AssignOp::Nullish),
             _ => None,
-        };
-        if let Some(assign_op) = op {
-            if matches!(&left, Expr::Object(_) | Expr::Array(_))
-                && matches!(
-                    self.tokens.get(lhs_start).map(|t| &t.kind),
-                    Some(TokenKind::LParen)
-                )
-            {
-                return Err(EcmaError::SyntaxError(
-                    "Invalid left-hand side in assignment".into(),
-                ));
-            }
-            self.validate_assign_target(&left)?;
-            Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
-            self.advance();
-            let value = self.parse_assign_expr()?;
-            return Ok(Expr::Assign {
-                op: assign_op,
-                target: Box::new(left),
-                value: Box::new(value),
-            });
         }
-        Ok(left)
     }
 
-    fn is_optional_chain(expr: &Expr) -> bool {
-        match expr {
-            Expr::Member { optional: true, .. }
-            | Expr::Index { optional: true, .. }
-            | Expr::Call { optional: true, .. } => true,
-            Expr::Member { object, .. } | Expr::Index { object, .. } => {
-                Self::is_optional_chain(object)
+    /// Parses the right side of an assignment whose target `left` starts at `lhs_start`.
+    /// The current token is the assignment operator.
+    #[inline(never)]
+    fn finish_assign(&mut self, op: AssignOp, left: Expr, lhs_start: usize) -> EcmaResult<Expr> {
+        if matches!(&left, Expr::Object(_) | Expr::Array(_))
+            && matches!(
+                self.tokens.get(lhs_start).map(|t| &t.kind),
+                Some(TokenKind::LParen)
+            )
+        {
+            return Err(EcmaError::SyntaxError(
+                "Invalid left-hand side in assignment".into(),
+            ));
+        }
+        self.validate_assign_target(&left)?;
+        Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..self.pos])?;
+        self.advance();
+        let target = Box::new(left);
+        let value = Box::new(self.parse_assign_expr()?);
+        Ok(Expr::Assign { op, target, value })
+    }
+
+    fn is_optional_chain(mut expr: &Expr) -> bool {
+        loop {
+            match expr {
+                Expr::Member { optional: true, .. }
+                | Expr::Index { optional: true, .. }
+                | Expr::Call { optional: true, .. } => return true,
+                Expr::Member { object, .. } | Expr::Index { object, .. } => expr = object,
+                Expr::Call { callee, .. } => expr = callee,
+                _ => return false,
             }
-            Expr::Call { callee, .. } => Self::is_optional_chain(callee),
-            _ => false,
         }
     }
 
@@ -408,6 +420,11 @@ impl Parser {
         if !self.eat(&TokenKind::Question) {
             return Ok(cond);
         }
+        self.finish_conditional(cond)
+    }
+
+    #[inline(never)]
+    fn finish_conditional(&mut self, cond: Expr) -> EcmaResult<Expr> {
         let then_expr = self.with_allow_in(true, |p| p.parse_assign_expr())?;
         self.expect(&TokenKind::Colon)?;
         let else_expr = self.parse_assign_expr()?;
@@ -461,21 +478,41 @@ impl Parser {
                 | TokenKind::Void
                 | TokenKind::Delete
         ) || (matches!(self.peek(), TokenKind::Await) && self.in_async);
-        let mut left = if min_bp <= 14
+        let left = if min_bp <= 14
             && self.allow_in
             && matches!(self.peek_at(1), TokenKind::In)
-            && let TokenKind::PrivateIdent(name) = self.peek().clone()
+            && matches!(self.peek(), TokenKind::PrivateIdent(_))
         {
-            self.advance();
-            self.advance();
-            let object = self.parse_binary(15)?;
-            Expr::HasPrivate {
-                name,
-                object: Box::new(object),
-            }
+            self.parse_has_private()?
         } else {
             self.parse_unary()?
         };
+        // Without an operator the operator loop stays off the stack.
+        match Self::binary_bp(self.peek()) {
+            Some((l_bp, _, _)) if l_bp >= min_bp => {
+                self.parse_binary_tail(left, min_bp, left_is_unary)
+            }
+            _ => Ok(left),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_has_private(&mut self) -> EcmaResult<Expr> {
+        let TokenKind::PrivateIdent(name) = self.advance() else {
+            return Err(EcmaError::SyntaxError("Expected private name".into()));
+        };
+        self.advance();
+        let object = Box::new(self.parse_binary(15)?);
+        Ok(Expr::HasPrivate { name, object })
+    }
+
+    #[inline(never)]
+    fn parse_binary_tail(
+        &mut self,
+        mut left: Expr,
+        min_bp: u8,
+        left_is_unary: bool,
+    ) -> EcmaResult<Expr> {
         let mut saw_logical = false;
         let mut saw_nullish = false;
         while let Some((l_bp, r_bp, op)) = Self::binary_bp(self.peek()) {
@@ -512,11 +549,16 @@ impl Parser {
                     saw_logical = true;
                 }
                 self.advance();
-                self.parse_binary(r_bp)?
+                if op == BinOp::Pow {
+                    // Right-associative: every `**` nests one level.
+                    self.with_depth(|p| p.parse_binary(r_bp))?
+                } else {
+                    self.parse_binary(r_bp)?
+                }
             };
             left = Expr::Binary {
                 op,
-                left: Box::new(left),
+                left: Link::new(left),
                 right: Box::new(right),
             };
         }
@@ -557,6 +599,28 @@ impl Parser {
     }
 
     fn parse_unary_inner(&mut self) -> EcmaResult<Expr> {
+        let is_prefix = match self.peek() {
+            TokenKind::Await => self.in_async,
+            TokenKind::PlusPlus
+            | TokenKind::MinusMinus
+            | TokenKind::Minus
+            | TokenKind::Plus
+            | TokenKind::Bang
+            | TokenKind::Tilde
+            | TokenKind::Typeof
+            | TokenKind::Void
+            | TokenKind::Delete => true,
+            _ => false,
+        };
+        if is_prefix {
+            self.parse_prefix_operator()
+        } else {
+            self.parse_postfix()
+        }
+    }
+
+    #[inline(never)]
+    fn parse_prefix_operator(&mut self) -> EcmaResult<Expr> {
         match self.peek() {
             TokenKind::Await if self.in_async => {
                 if self.in_async_params {
@@ -652,7 +716,17 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> EcmaResult<Expr> {
-        let mut expr = self.parse_left_hand_expr()?;
+        let expr = self.parse_left_hand_expr()?;
+        if self.current_line() == self.prev_line()
+            && matches!(self.peek(), TokenKind::PlusPlus | TokenKind::MinusMinus)
+        {
+            return self.finish_postfix(expr);
+        }
+        Ok(expr)
+    }
+
+    #[inline(never)]
+    fn finish_postfix(&mut self, mut expr: Expr) -> EcmaResult<Expr> {
         if self.current_line() == self.prev_line() {
             if self.eat(&TokenKind::PlusPlus) {
                 self.validate_assign_target(&expr)?;
@@ -703,14 +777,14 @@ impl Parser {
                     "Cannot use new with import()".into(),
                 ));
             }
-            let callee = self.parse_new_expr()?;
+            let callee = self.with_depth(|p| p.parse_new_expr())?;
             let args = if matches!(self.peek(), TokenKind::LParen) {
                 self.parse_arg_list()?
             } else {
                 Vec::new()
             };
             Ok(Expr::New {
-                callee: Box::new(callee),
+                callee: Link::new(callee),
                 args,
             })
         } else {
@@ -719,12 +793,28 @@ impl Parser {
     }
 
     pub(super) fn parse_left_hand_expr(&mut self) -> EcmaResult<Expr> {
-        let mut expr = if matches!(self.peek(), TokenKind::New) {
+        let expr = if matches!(self.peek(), TokenKind::New) {
             self.parse_new_expr()?
         } else {
             self.parse_primary()?
         };
+        if matches!(
+            self.peek(),
+            TokenKind::Dot
+                | TokenKind::LBracket
+                | TokenKind::LParen
+                | TokenKind::QuestionDot
+                | TokenKind::TemplateNoSub { .. }
+                | TokenKind::TemplateHead { .. }
+        ) {
+            return self.parse_suffixes(expr);
+        }
+        Ok(expr)
+    }
 
+    /// Parses a chain of suffixes in a loop: it does not count toward the depth limit.
+    #[inline(never)]
+    fn parse_suffixes(&mut self, mut expr: Expr) -> EcmaResult<Expr> {
         let mut is_optional = false;
         loop {
             match self.peek().clone() {
@@ -738,7 +828,7 @@ impl Parser {
                     let args =
                         Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
                     expr = Expr::Call {
-                        callee: Box::new(expr),
+                        callee: Link::new(expr),
                         args,
                         optional: false,
                     };
@@ -752,7 +842,7 @@ impl Parser {
                     let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
                     let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
                     expr = Expr::Call {
-                        callee: Box::new(expr),
+                        callee: Link::new(expr),
                         args,
                         optional: false,
                     };
@@ -772,7 +862,7 @@ impl Parser {
                         _ => self.expect_ident_name()?,
                     };
                     expr = Expr::Member {
-                        object: Box::new(expr),
+                        object: Link::new(expr),
                         property,
                         optional: false,
                     };
@@ -782,7 +872,7 @@ impl Parser {
                     let index = self.with_allow_in(true, |p| p.parse_expr())?;
                     self.expect(&TokenKind::RBracket)?;
                     expr = Expr::Index {
-                        object: Box::new(expr),
+                        object: Link::new(expr),
                         index: Box::new(index),
                         optional: false,
                     };
@@ -790,7 +880,7 @@ impl Parser {
                 TokenKind::LParen => {
                     let args = self.parse_arg_list()?;
                     expr = Expr::Call {
-                        callee: Box::new(expr),
+                        callee: Link::new(expr),
                         args,
                         optional: false,
                     };
@@ -803,14 +893,14 @@ impl Parser {
                         let index = self.with_allow_in(true, |p| p.parse_expr())?;
                         self.expect(&TokenKind::RBracket)?;
                         expr = Expr::Index {
-                            object: Box::new(expr),
+                            object: Link::new(expr),
                             index: Box::new(index),
                             optional: true,
                         };
                     } else if matches!(self.peek(), TokenKind::LParen) {
                         let args = self.parse_arg_list()?;
                         expr = Expr::Call {
-                            callee: Box::new(expr),
+                            callee: Link::new(expr),
                             args,
                             optional: true,
                         };
@@ -823,7 +913,7 @@ impl Parser {
                             _ => self.expect_ident_name()?,
                         };
                         expr = Expr::Member {
-                            object: Box::new(expr),
+                            object: Link::new(expr),
                             property,
                             optional: true,
                         };
@@ -836,7 +926,15 @@ impl Parser {
     }
 
     fn parse_member_base(&mut self) -> EcmaResult<Expr> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        if !matches!(self.peek(), TokenKind::Dot | TokenKind::LBracket) {
+            return Ok(expr);
+        }
+        self.parse_member_chain(expr)
+    }
+
+    #[inline(never)]
+    fn parse_member_chain(&mut self, mut expr: Expr) -> EcmaResult<Expr> {
         loop {
             match self.peek() {
                 TokenKind::Dot => {
@@ -854,7 +952,7 @@ impl Parser {
                         _ => self.expect_ident_name()?,
                     };
                     expr = Expr::Member {
-                        object: Box::new(expr),
+                        object: Link::new(expr),
                         property,
                         optional: false,
                     };
@@ -864,7 +962,7 @@ impl Parser {
                     let index = self.with_allow_in(true, |p| p.parse_expr())?;
                     self.expect(&TokenKind::RBracket)?;
                     expr = Expr::Index {
-                        object: Box::new(expr),
+                        object: Link::new(expr),
                         index: Box::new(index),
                         optional: false,
                     };
@@ -965,6 +1063,25 @@ impl Parser {
     }
 
     fn parse_primary_inner(&mut self) -> EcmaResult<Expr> {
+        // Only the nesting forms stay on the recursive path: every level keeps this frame.
+        match self.peek() {
+            TokenKind::LParen => self.parse_parenthesized(),
+            TokenKind::LBracket => self.parse_array_literal(),
+            TokenKind::LBrace => self.parse_object_literal(),
+            _ => self.parse_primary_token(),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_parenthesized(&mut self) -> EcmaResult<Expr> {
+        self.advance();
+        let expr = self.with_allow_in(true, |p| p.parse_expr())?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(expr)
+    }
+
+    #[inline(never)]
+    fn parse_primary_token(&mut self) -> EcmaResult<Expr> {
         match self.peek().clone() {
             TokenKind::Number(n) => {
                 self.advance();
@@ -1100,14 +1217,6 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Ident("let".into()))
             }
-            TokenKind::LParen => {
-                self.advance();
-                let expr = self.with_allow_in(true, |p| p.parse_expr())?;
-                self.expect(&TokenKind::RParen)?;
-                Ok(expr)
-            }
-            TokenKind::LBracket => self.parse_array_literal(),
-            TokenKind::LBrace => self.parse_object_literal(),
             TokenKind::Function => Ok(Expr::Function(self.parse_func_decl(false, false)?)),
             TokenKind::Async
                 if matches!(self.peek_at(1), TokenKind::Function)

@@ -79,10 +79,11 @@ impl CellInit {
 
 /// Bump window of one size class: cells are handed out from `cursor` up to `end`.
 ///
-/// JIT code can bump `cursor` inline by the class size while
-/// `cursor + words <= end`. It must write the cursor back with
-/// [`Gc::sync_alloc_cursor`] before any call that can allocate or collect.
+/// JIT code bumps `cursor` inline by the class size while
+/// `cursor + words <= end`, through [`Gc::inline_alloc_ptrs`]. Both sides
+/// share this window, so no sync step is needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
 pub struct AllocCursor {
     /// Word offset of the next free cell.
     pub cursor: u32,
@@ -211,11 +212,27 @@ impl Gc {
         self.space.meta(block)
     }
 
+    /// Sets the bytes the program can still allocate, which bounds the nursery.
+    pub fn set_heap_budget(&mut self, budget_bytes: u64) {
+        self.policy.set_heap_budget(budget_bytes);
+    }
+
+    /// Returns `true` if `cell` is allocated and the last collection did not
+    /// find it dead.
+    ///
+    /// Unlike [`Gc::is_allocated`], a dead cell that the lazy sweeper has not
+    /// reached yet is not live.
+    #[inline]
+    pub fn is_live(&self, cell: u32) -> bool {
+        self.is_allocated(cell) && !self.space.is_pending_dead(&self.arena, cell)
+    }
+
     /// Returns `true` if `cell` is the header of an allocated cell.
     ///
     /// A dead cell that the lazy sweeper has not reached yet still counts.
+    #[inline]
     pub fn is_allocated(&self, cell: u32) -> bool {
-        self.space.cell_info(&self.arena, cell).is_some()
+        self.space.is_allocated(&self.arena, cell)
     }
 
     /// Returns the size of the cell in words (its size class or large run).
@@ -298,7 +315,21 @@ impl Gc {
         self.cursors[class.index() as usize]
     }
 
-    /// Writes back a cursor that JIT code advanced inline.
+    /// Returns stable addresses of the state that an inline allocation updates.
+    ///
+    /// The order is: cursor window array (indexed by class), `live_bytes`,
+    /// `allocated_since_gc`, stress flag. The addresses stay valid while `self`
+    /// does not move.
+    pub fn inline_alloc_ptrs(&mut self) -> (*mut AllocCursor, *mut u64, *mut u64, *const bool) {
+        (
+            self.cursors.as_mut_ptr(),
+            std::ptr::addr_of_mut!(self.live_bytes),
+            std::ptr::addr_of_mut!(self.allocated_since_gc),
+            std::ptr::addr_of!(self.stress),
+        )
+    }
+
+    /// Writes back a cursor advanced outside the collector.
     ///
     /// The new cursor must lie in the current window, on a cell boundary.
     /// Returns `false` and changes nothing otherwise.

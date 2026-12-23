@@ -6,6 +6,9 @@ pub const DEFAULT_NURSERY_BYTES: u64 = 2 * 1024 * 1024;
 /// Floor of the full-GC trigger: 4 MiB.
 pub const MIN_FULL_TRIGGER_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Floor of a nursery budget derived from the remaining heap budget: 64 KiB.
+const MIN_NURSERY_BYTES: u64 = 64 * 1024;
+
 /// Kind of collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Collection {
@@ -20,6 +23,7 @@ pub enum Collection {
 pub struct GcPolicy {
     max_heap_bytes: u64,
     nursery_budget: u64,
+    nursery_request: u64,
     next_full_trigger: u64,
     thrash_guarded: bool,
 }
@@ -33,9 +37,21 @@ impl GcPolicy {
         Self {
             max_heap_bytes,
             nursery_budget,
+            nursery_request: nursery_bytes,
             next_full_trigger: full_trigger_for(0, max_heap_bytes),
             thrash_guarded: false,
         }
+    }
+
+    /// Clamps the requested nursery to an eighth of `budget_bytes`, the bytes
+    /// the program can still allocate under its limit.
+    ///
+    /// The budget stays at least [`MIN_NURSERY_BYTES`], or the request if smaller.
+    pub fn set_heap_budget(&mut self, budget_bytes: u64) {
+        self.nursery_budget = self
+            .nursery_request
+            .min((budget_bytes / 8).max(MIN_NURSERY_BYTES))
+            .max(1);
     }
 
     /// Returns the heap limit in bytes.
@@ -120,6 +136,18 @@ mod tests {
         );
         assert_eq!(GcPolicy::new(64 * MIB, 3 * MIB).nursery_budget(), 3 * MIB);
         assert_eq!(GcPolicy::new(0, DEFAULT_NURSERY_BYTES).nursery_budget(), 1);
+    }
+
+    #[test]
+    fn heap_budget_reclamps_the_nursery() {
+        let mut p = GcPolicy::new(64 * MIB, 2 * MIB);
+        assert_eq!(p.nursery_budget(), 2 * MIB);
+        p.set_heap_budget(2 * MIB);
+        assert_eq!(p.nursery_budget(), MIB / 4);
+        p.set_heap_budget(0);
+        assert_eq!(p.nursery_budget(), MIN_NURSERY_BYTES);
+        p.set_heap_budget(64 * MIB);
+        assert_eq!(p.nursery_budget(), 2 * MIB);
     }
 
     #[test]

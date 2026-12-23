@@ -342,6 +342,8 @@ pub enum OpCode {
         obj: u16,
         /// Private name constant index.
         name_idx: u16,
+        /// Inline cache slot index in `FunctionProto::ics`, or `u16::MAX` for none.
+        ic_idx: u16,
     },
     /// Attaches a getter or setter accessor to a class constructor or its `.prototype`.
     AttachAccessor {
@@ -1002,6 +1004,9 @@ pub struct FunctionProto {
     pub is_generator: bool,
     /// Whether this function uses lexical `this` (arrow function).
     pub is_arrow: bool,
+    /// Whether the body can read the enclosing `this` or `new.target`, computed once at
+    /// compile time. `true` while the body is not compiled yet. Only arrows use it.
+    pub observes_lexical_this: bool,
     /// Whether this function executes in ECMAScript strict mode.
     pub is_strict: bool,
     /// Whether this function is a class constructor (requires `new`).
@@ -1072,6 +1077,23 @@ impl FunctionProto {
             return true;
         }
         false
+    }
+
+    /// Computes [`FunctionProto::observes_lexical_this`] for a compiled body.
+    pub(crate) fn code_observes_lexical_this(code: &[OpCode]) -> bool {
+        code.iter().any(|op| {
+            matches!(
+                op,
+                OpCode::LoadThis { .. }
+                    | OpCode::LoadNewTarget { .. }
+                    | OpCode::BindSuperThis { .. }
+                    | OpCode::MakeClosure { .. }
+                    | OpCode::SuperCall { .. }
+                    | OpCode::SuperCallSpread { .. }
+                    | OpCode::DirectCall { .. }
+                    | OpCode::DirectCallSpread { .. }
+            )
+        })
     }
 
     /// Returns `true` when this prototype has been hollowed out by GC reclamation.

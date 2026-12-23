@@ -5,13 +5,20 @@ mod exec_helpers;
 mod frame;
 mod ops;
 mod promise;
+mod runtime_ops;
 mod state;
+mod wellknown;
 
 #[cfg(feature = "jit")]
 pub(crate) use exec::f64_to_i32;
 #[cfg(feature = "jit")]
 pub(crate) use exec_helpers::FastJsComparator;
+pub(crate) use exec_helpers::IterStep;
+#[cfg(feature = "jit")]
+pub(crate) use frame::NO_CONTEXT;
 pub use frame::{FRAME_JIT, Frame, FrameStackRaw};
+#[cfg(feature = "jit")]
+pub(crate) use runtime_ops::RuntimeOp;
 #[cfg(feature = "jit")]
 pub(crate) use state::FrameExit;
 

@@ -1,13 +1,18 @@
 //! `JSON.parse` (with reviver) and `JSON.stringify` (with replacer and space).
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use crate::atom::PropertyKey;
 use crate::builtins::{
     proxy_define_property, proxy_delete_property, proxy_get_own_descriptor, proxy_own_keys,
     unwrap_array_handle,
 };
 use crate::error::{EcmaError, EcmaResult};
+use crate::fxhash::FxHashMap;
+use crate::heap::{CellRef, DICT_MODE_THRESHOLD};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
+use crate::shape::{ShapeId, SlotAttrs};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -88,14 +93,16 @@ fn parse_json_internal(
     track_source: bool,
 ) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
     let mut parser = JsonParser {
-        chars: src.chars().collect(),
+        src,
         pos: 0,
         depth: 0,
         track_source,
+        values: Vec::new(),
+        edges: FxHashMap::default(),
     };
     let (val, node) = parser.parse_value(vm)?;
     parser.skip_ws();
-    if parser.pos < parser.chars.len() {
+    if parser.pos < src.len() {
         return Err(EcmaError::SyntaxError(
             "Unexpected trailing JSON input".into(),
         ));
@@ -471,57 +478,14 @@ enum Replacer {
     AllowList(Vec<String>),
 }
 
-fn has_number_data(vm: &mut Vm, val: JsValue) -> bool {
-    let Some(h) = val.as_handle() else {
-        return false;
-    };
-    if h.kind() != HeapKind::Object {
-        return false;
-    }
-    let Some(num_proto) = vm.number_proto else {
-        return false;
-    };
-    if num_proto == h {
-        return false;
-    }
-    let Ok(vo) = vm.get_property(JsValue::from_handle(num_proto), "valueOf") else {
-        return false;
-    };
-    is_callable(vm, vo) && vm.call_value(vo, val, &[]).is_ok()
+fn has_number_data(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| crate::builtins::number::has_number_data(vm, h))
 }
 
-fn has_string_data(vm: &mut Vm, val: JsValue) -> bool {
-    let Some(h) = val.as_handle() else {
-        return false;
-    };
-    if h.kind() != HeapKind::Object {
-        return false;
-    }
-    let Some(str_proto) = vm.string_proto else {
-        return false;
-    };
-    let Ok(vo) = vm.get_property(JsValue::from_handle(str_proto), "valueOf") else {
-        return false;
-    };
-    is_callable(vm, vo) && vm.call_value(vo, val, &[]).is_ok()
-}
-
-fn unwrap_boolean_data(vm: &mut Vm, val: JsValue) -> Option<bool> {
-    let h = val.as_handle()?;
-    if h.kind() != HeapKind::Object {
-        return None;
-    }
-    let bool_proto = vm.bool_proto?;
-    if bool_proto == h {
-        return None;
-    }
-    let vo = vm
-        .get_property(JsValue::from_handle(bool_proto), "valueOf")
-        .ok()?;
-    if !is_callable(vm, vo) {
-        return None;
-    }
-    vm.call_value(vo, val, &[]).ok().and_then(|v| v.as_bool())
+fn has_string_data(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| crate::builtins::string::has_string_data(vm, h))
 }
 
 fn clamp_space_number(n: f64) -> String {
@@ -581,9 +545,14 @@ fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         Some(s) if has_string_data(vm, s) => vm.to_js_string(s)?.chars().take(10).collect(),
         _ => String::new(),
     };
-    let holder = vm.heap.alloc_object(vm.object_proto)?;
-    let _ = vm.heap.set_property(holder, "", val, &mut vm.shapes)?;
-    let effective = apply_replacer(vm, &replacer, JsValue::from_handle(holder), "", val)?;
+    let holder = if matches!(replacer, Replacer::Func(_)) {
+        let holder = vm.heap.alloc_object(vm.object_proto)?;
+        let _ = vm.heap.set_property(holder, "", val, &mut vm.shapes)?;
+        JsValue::from_handle(holder)
+    } else {
+        JsValue::undefined()
+    };
+    let effective = apply_replacer(vm, &replacer, holder, "", val)?;
     if effective.is_undefined()
         || effective
             .as_handle()
@@ -610,6 +579,7 @@ fn apply_replacer(
             h.kind(),
             HeapKind::Object | HeapKind::Array | HeapKind::Proxy | HeapKind::BigInt
         )
+        && may_have_to_json(vm, h)
     {
         let to_json = vm.get_property(val, "toJSON")?;
         if is_callable(vm, to_json) {
@@ -621,9 +591,9 @@ fn apply_replacer(
         let k = vm.heap.alloc_string(key)?;
         val = vm.call_value(*f, holder, &[k, val])?;
     }
-    if val
-        .as_handle()
-        .is_some_and(|h| h.kind() == HeapKind::Object)
+    if let Some(h) = val.as_handle()
+        && h.kind() == HeapKind::Object
+        && vm.heap.obj(h).is_some_and(|o| o.has_host_data())
     {
         if has_number_data(vm, val) {
             let n = vm.to_number_checked(val)?;
@@ -631,30 +601,74 @@ fn apply_replacer(
         } else if has_string_data(vm, val) {
             let s = vm.to_js_string(val)?;
             val = vm.heap.alloc_string(s)?;
-        } else if let Some(b) = unwrap_boolean_data(vm, val) {
+        } else if let Some(b) = crate::builtins::object_math::boolean_data(vm, h) {
             val = JsValue::from_bool(b);
         }
     }
     Ok(val)
 }
 
+/// Returns `false` only when `Get(h, "toJSON")` on an object is certain to find nothing
+/// and to run no user code.
+fn may_have_to_json(vm: &Vm, h: Handle) -> bool {
+    if h.kind() != HeapKind::Object {
+        return true;
+    }
+    let Some(atom) = vm.shapes.atoms.lookup("toJSON") else {
+        return true;
+    };
+    let key = PropertyKey::String(atom);
+    let mut cur = Some(h);
+    for _ in 0..16 {
+        let Some(h) = cur else {
+            return false;
+        };
+        if h.kind() != HeapKind::Object {
+            return true;
+        }
+        let Some(obj) = vm.heap.obj(h) else {
+            return true;
+        };
+        if obj.has_host_data() {
+            return true;
+        }
+        let own = if obj.is_dict() {
+            obj.dict().is_some_and(|d| d.get_index(key).is_some())
+        } else {
+            vm.shapes.lookup_key(obj.shape(), key).is_some()
+        };
+        if own {
+            return true;
+        }
+        cur = obj.proto();
+    }
+    true
+}
+
 fn stringify_string(s: &str, out: &mut String) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    let mut done = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        // Every byte that needs an escape is ASCII, so `done..i` is on character boundaries.
+        out.push_str(&s[done..i]);
+        done = i + 1;
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let _ = write!(out, "\\u{b:04x}");
             }
-            c => out.push(c),
         }
     }
+    out.push_str(&s[done..]);
     out.push('"');
 }
 
@@ -672,11 +686,13 @@ fn stringify_value(
     } else if let Some(b) = val.as_bool() {
         out.push_str(if b { "true" } else { "false" });
     } else if let Some(i) = val.as_int() {
-        out.push_str(&i.to_string());
+        let _ = write!(out, "{i}");
     } else if let Some(f) = val.as_f64() {
         if f.is_finite() {
             if f == 0.0 {
                 out.push('0');
+            } else if (1e-6..1e21).contains(&f.abs()) {
+                let _ = write!(out, "{f}");
             } else {
                 out.push_str(&vm.format_value(val));
             }
@@ -737,6 +753,13 @@ fn stringify_value(
                     ));
                 }
                 visited.push(h);
+                if matches!(replacer, Replacer::None)
+                    && let Some(shape) = plain_shape(vm, h)
+                {
+                    stringify_shaped(vm, val, h, shape, depth, visited, replacer, indent, out)?;
+                    visited.pop();
+                    return Ok(());
+                }
                 let is_proxy = h.kind() == HeapKind::Proxy;
                 let keys = match replacer {
                     Replacer::AllowList(list) => list.clone(),
@@ -813,6 +836,102 @@ fn stringify_value(
     Ok(())
 }
 
+/// Returns the shape of a shape-mode object without host data or array-index keys, whose
+/// own keys therefore enumerate in slot order.
+fn plain_shape(vm: &Vm, h: Handle) -> Option<ShapeId> {
+    if h.kind() != HeapKind::Object {
+        return None;
+    }
+    let obj = vm.heap.obj(h)?;
+    if obj.is_dict() || obj.has_host_data() {
+        return None;
+    }
+    let shape = obj.shape();
+    (!vm.shapes.keys(shape).iter().any(|k| k.is_index())).then_some(shape)
+}
+
+/// Serializes an object from its snapshot `shape`. A slot is read directly while the object
+/// keeps that shape; an accessor or a mutated object goes through `[[Get]]`.
+#[allow(clippy::too_many_arguments)]
+fn stringify_shaped(
+    vm: &mut Vm,
+    val: JsValue,
+    h: Handle,
+    shape: ShapeId,
+    depth: usize,
+    visited: &mut Vec<Handle>,
+    replacer: &Replacer,
+    indent: &str,
+    out: &mut String,
+) -> EcmaResult<()> {
+    out.push('{');
+    let child_indent = indent.repeat(depth + 1);
+    let mut first = true;
+    for slot in 0..vm.shapes.keys(shape).len() {
+        let Some(PropertyKey::String(atom)) = vm.shapes.key_at(shape, slot as u32) else {
+            continue;
+        };
+        let attrs: SlotAttrs = vm.shapes.slot_attrs(shape, slot as u32);
+        if !attrs.enumerable() {
+            continue;
+        }
+        let direct = if attrs.is_accessor() {
+            None
+        } else {
+            vm.heap
+                .obj(h)
+                .filter(|o| !o.is_dict() && o.shape() == shape)
+                .and_then(|o| o.slot(slot as u32))
+        };
+        let mut v = match direct {
+            Some(v) => v,
+            None => {
+                let Some(key) = vm.shapes.atoms.arc_str(atom) else {
+                    continue;
+                };
+                vm.get_property(val, &key)?
+            }
+        };
+        if v.as_handle().is_some_and(|c| {
+            matches!(
+                c.kind(),
+                HeapKind::Object | HeapKind::Array | HeapKind::Proxy | HeapKind::BigInt
+            )
+        }) {
+            let Some(key) = vm.shapes.atoms.arc_str(atom) else {
+                continue;
+            };
+            v = apply_replacer(vm, replacer, val, &key, v)?;
+        }
+        if v.is_undefined()
+            || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol)
+            || is_callable(vm, v)
+        {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        if !indent.is_empty() {
+            out.push('\n');
+            out.push_str(&child_indent);
+        }
+        stringify_string(vm.shapes.atoms.str(atom), out);
+        out.push(':');
+        if !indent.is_empty() {
+            out.push(' ');
+        }
+        stringify_value(vm, v, depth + 1, visited, replacer, indent, out)?;
+    }
+    if !first && !indent.is_empty() {
+        out.push('\n');
+        out.push_str(&indent.repeat(depth));
+    }
+    out.push('}');
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stringify_array(
     vm: &mut Vm,
@@ -848,9 +967,34 @@ fn stringify_array(
                 out.push('\n');
                 out.push_str(&child_indent);
             }
-            let key = i.to_string();
-            let elem = vm.get_property(holder, &key)?;
-            let eff = apply_replacer(vm, replacer, holder, &key, elem)?;
+            // Elements of an array without a property bag are authoritative own data.
+            let direct = if holder.as_handle() == Some(h)
+                && h.kind() == HeapKind::Array
+                && (vm.array_props_len == 0 || !vm.array_props.contains_key(&h))
+            {
+                match vm.heap.cell(h) {
+                    Some(CellRef::Array(a)) => a.at(i).filter(|v| !v.is_empty()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let elem = match direct {
+                Some(v) => v,
+                None => vm.get_property(holder, &i.to_string())?,
+            };
+            let transforms = matches!(replacer, Replacer::Func(_))
+                || elem.as_handle().is_some_and(|c| {
+                    matches!(
+                        c.kind(),
+                        HeapKind::Object | HeapKind::Array | HeapKind::Proxy | HeapKind::BigInt
+                    )
+                });
+            let eff = if transforms {
+                apply_replacer(vm, replacer, holder, &i.to_string(), elem)?
+            } else {
+                elem
+            };
             if eff.is_undefined()
                 || eff
                     .as_handle()
@@ -872,93 +1016,87 @@ fn stringify_array(
     Ok(())
 }
 
-struct JsonParser {
-    chars: Vec<char>,
+/// A shape transition seen earlier in the same parse: the next key's text and its target.
+#[derive(Clone, Copy)]
+struct Edge<'a> {
+    key: &'a str,
+    prop: PropertyKey,
+    next: ShapeId,
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    /// Byte offset into `src`, always on a character boundary between tokens.
     pos: usize,
     depth: usize,
     track_source: bool,
+    /// Slot values of the objects under construction, innermost last.
+    values: Vec<JsValue>,
+    /// Last transition taken from each shape, keyed by shape id.
+    edges: FxHashMap<u32, Edge<'a>>,
 }
 
-impl JsonParser {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+impl<'a> JsonParser<'a> {
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
     }
 
-    fn advance(&mut self) -> Option<char> {
-        let ch = self.chars.get(self.pos).copied()?;
+    #[inline]
+    fn advance(&mut self) -> Option<u8> {
+        let b = self.peek()?;
         self.pos += 1;
-        Some(ch)
+        Some(b)
     }
 
+    #[inline]
     fn skip_ws(&mut self) {
-        while let Some(ch) = self.peek() {
-            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
-                self.advance();
-            } else {
-                break;
-            }
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
         }
     }
 
     fn slice_from(&self, start: usize) -> String {
-        self.chars[start..self.pos].iter().collect()
+        self.src.get(start..self.pos).unwrap_or_default().to_owned()
+    }
+
+    fn primitive(&self, val: JsValue, start: usize) -> (JsValue, Option<ParsedSource>) {
+        let node = self.track_source.then(|| ParsedSource::Primitive {
+            expected: val,
+            source: self.slice_from(start),
+        });
+        (val, node)
     }
 
     fn parse_value(&mut self, vm: &mut Vm) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
         self.skip_ws();
         let start = self.pos;
-        match self.peek() {
-            Some('"') => {
+        let val = match self.peek() {
+            Some(b'"') => {
                 let s = self.parse_string()?;
-                let val = vm.heap.alloc_string(s)?;
-                let node = self.track_source.then(|| ParsedSource::Primitive {
-                    expected: val,
-                    source: self.slice_from(start),
-                });
-                Ok((val, node))
+                match s.as_bytes() {
+                    &[b] if b.is_ascii() => vm.get_or_alloc_ascii_char(b)?,
+                    _ => JsValue::from_handle(vm.heap.alloc_str(&s)?),
+                }
             }
-            Some('[') => self.parse_array(vm),
-            Some('{') => self.parse_object(vm),
-            Some('t') => {
-                let val = self.expect_literal("true", JsValue::from_bool(true))?;
-                let node = self.track_source.then(|| ParsedSource::Primitive {
-                    expected: val,
-                    source: "true".into(),
-                });
-                Ok((val, node))
+            Some(b'[') => return self.parse_array(vm),
+            Some(b'{') => return self.parse_object(vm),
+            Some(b't') => self.expect_literal("true", JsValue::from_bool(true))?,
+            Some(b'f') => self.expect_literal("false", JsValue::from_bool(false))?,
+            Some(b'n') => self.expect_literal("null", JsValue::null())?,
+            Some(b'-' | b'0'..=b'9') => self.parse_number()?,
+            _ => {
+                let other = self.src.get(self.pos..).and_then(|s| s.chars().next());
+                return Err(EcmaError::SyntaxError(format!(
+                    "Invalid JSON token: {other:?}"
+                )));
             }
-            Some('f') => {
-                let val = self.expect_literal("false", JsValue::from_bool(false))?;
-                let node = self.track_source.then(|| ParsedSource::Primitive {
-                    expected: val,
-                    source: "false".into(),
-                });
-                Ok((val, node))
-            }
-            Some('n') => {
-                let val = self.expect_literal("null", JsValue::null())?;
-                let node = self.track_source.then(|| ParsedSource::Primitive {
-                    expected: val,
-                    source: "null".into(),
-                });
-                Ok((val, node))
-            }
-            Some(c) if c == '-' || c.is_ascii_digit() => {
-                let (val, raw) = self.parse_number()?;
-                let node = self.track_source.then_some(ParsedSource::Primitive {
-                    expected: val,
-                    source: raw,
-                });
-                Ok((val, node))
-            }
-            other => Err(EcmaError::SyntaxError(format!(
-                "Invalid JSON token: {other:?}"
-            ))),
-        }
+        };
+        Ok(self.primitive(val, start))
     }
 
     fn expect_literal(&mut self, lit: &str, val: JsValue) -> EcmaResult<JsValue> {
-        for expected in lit.chars() {
+        for &expected in lit.as_bytes() {
             if self.advance() != Some(expected) {
                 return Err(EcmaError::SyntaxError(format!("Expected '{lit}' in JSON")));
             }
@@ -969,10 +1107,10 @@ impl JsonParser {
     fn parse_hex4(&mut self) -> EcmaResult<u16> {
         let mut val: u16 = 0;
         for _ in 0..4 {
-            let ch = self
+            let b = self
                 .advance()
                 .ok_or_else(|| EcmaError::SyntaxError("Unterminated unicode escape".into()))?;
-            let digit = ch
+            let digit = char::from(b)
                 .to_digit(16)
                 .ok_or_else(|| EcmaError::SyntaxError("Invalid unicode escape in JSON".into()))?;
             val = (val << 4) | (digit as u16);
@@ -980,111 +1118,149 @@ impl JsonParser {
         Ok(val)
     }
 
-    fn parse_string(&mut self) -> EcmaResult<String> {
-        self.advance();
+    /// Parses a string token. Text without escapes borrows from the source.
+    fn parse_string(&mut self) -> EcmaResult<Cow<'a, str>> {
+        self.pos += 1;
+        let src: &'a str = self.src;
         let mut out = String::new();
-        while let Some(ch) = self.advance() {
-            if ch == '"' {
-                return Ok(out);
-            }
-            if (ch as u32) < 0x20 {
-                return Err(EcmaError::SyntaxError(
-                    "Unescaped control character in JSON string".into(),
-                ));
-            }
-            if ch == '\\' {
-                let esc = self
-                    .advance()
-                    .ok_or_else(|| EcmaError::SyntaxError("Unterminated JSON escape".into()))?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000c}'),
-                    'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code)
-                            && self.chars.get(self.pos) == Some(&'\\')
-                            && self.chars.get(self.pos + 1) == Some(&'u')
-                        {
-                            let saved = self.pos;
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if (0xDC00..=0xDFFF).contains(&low) {
-                                let cp = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                if let Some(c) = char::from_u32(cp) {
-                                    out.push(c);
-                                }
-                            } else {
-                                self.pos = saved;
-                                out.push('\u{FFFD}');
-                            }
-                        } else if let Some(c) = char::from_u32(code as u32) {
-                            out.push(c);
-                        } else {
-                            out.push('\u{FFFD}');
-                        }
-                    }
-                    _ => {
-                        return Err(EcmaError::SyntaxError(
-                            "Invalid escape character in JSON string".into(),
-                        ));
-                    }
+        let mut run = self.pos;
+        loop {
+            let rest = src.as_bytes().get(self.pos..).unwrap_or_default();
+            let Some(skip) = rest
+                .iter()
+                .position(|&b| b == b'"' || b == b'\\' || b < 0x20)
+            else {
+                return Err(EcmaError::SyntaxError("Unterminated JSON string".into()));
+            };
+            self.pos += skip;
+            let text = src.get(run..self.pos).unwrap_or_default();
+            match self.advance() {
+                Some(b'"') => {
+                    return Ok(if out.is_empty() {
+                        Cow::Borrowed(text)
+                    } else {
+                        out.push_str(text);
+                        Cow::Owned(out)
+                    });
                 }
-            } else {
-                out.push(ch);
+                Some(b'\\') => {
+                    out.push_str(text);
+                    self.parse_escape(&mut out)?;
+                    run = self.pos;
+                }
+                _ => {
+                    return Err(EcmaError::SyntaxError(
+                        "Unescaped control character in JSON string".into(),
+                    ));
+                }
             }
         }
-        Err(EcmaError::SyntaxError("Unterminated JSON string".into()))
     }
 
-    fn parse_number(&mut self) -> EcmaResult<(JsValue, String)> {
-        let start = self.pos;
-        if self.peek() == Some('-') {
-            self.advance();
-        }
-        match self.peek() {
-            Some('0') => {
-                self.advance();
-            }
-            Some(c) if ('1'..='9').contains(&c) => {
-                while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                    self.advance();
+    fn parse_escape(&mut self, out: &mut String) -> EcmaResult<()> {
+        let esc = self
+            .advance()
+            .ok_or_else(|| EcmaError::SyntaxError("Unterminated JSON escape".into()))?;
+        match esc {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000c}'),
+            b'u' => {
+                let code = self.parse_hex4()?;
+                if (0xD800..=0xDBFF).contains(&code)
+                    && self.src.as_bytes().get(self.pos..self.pos + 2) == Some(&b"\\u"[..])
+                {
+                    let saved = self.pos;
+                    self.pos += 2;
+                    let low = self.parse_hex4()?;
+                    if (0xDC00..=0xDFFF).contains(&low) {
+                        let cp = 0x10000
+                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        if let Some(c) = char::from_u32(cp) {
+                            out.push(c);
+                        }
+                    } else {
+                        self.pos = saved;
+                        out.push('\u{FFFD}');
+                    }
+                } else {
+                    out.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
                 }
             }
-            _ => return Err(EcmaError::SyntaxError("Invalid JSON number".into())),
-        }
-        if self.peek() == Some('.') {
-            self.advance();
-            if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                return Err(EcmaError::SyntaxError("Invalid JSON number".into()));
-            }
-            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                self.advance();
+            _ => {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid escape character in JSON string".into(),
+                ));
             }
         }
-        if matches!(self.peek(), Some('e' | 'E')) {
-            self.advance();
-            if matches!(self.peek(), Some('+' | '-')) {
-                self.advance();
+        Ok(())
+    }
+
+    fn skip_digits(&mut self) -> usize {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
+    fn parse_number(&mut self) -> EcmaResult<JsValue> {
+        let invalid = || EcmaError::SyntaxError("Invalid JSON number".into());
+        let start = self.pos;
+        let negative = self.peek() == Some(b'-');
+        if negative {
+            self.pos += 1;
+        }
+        let int_start = self.pos;
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.skip_digits();
             }
-            if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                return Err(EcmaError::SyntaxError("Invalid JSON number".into()));
-            }
-            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                self.advance();
+            _ => return Err(invalid()),
+        }
+        let int_end = self.pos;
+        let mut integral = true;
+        if self.peek() == Some(b'.') {
+            integral = false;
+            self.pos += 1;
+            if self.skip_digits() == 0 {
+                return Err(invalid());
             }
         }
-        let s = self.slice_from(start);
-        let n = s
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            integral = false;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if self.skip_digits() == 0 {
+                return Err(invalid());
+            }
+        }
+        // Fifteen digits stay exact in `f64`.
+        if integral && int_end - int_start <= 15 {
+            let digits = self
+                .src
+                .as_bytes()
+                .get(int_start..int_end)
+                .unwrap_or_default();
+            let n = digits
+                .iter()
+                .fold(0i64, |n, &d| n * 10 + i64::from(d - b'0'));
+            let n = n as f64;
+            return Ok(Vm::number_to_value(if negative { -n } else { n }));
+        }
+        let text = self.src.get(start..self.pos).unwrap_or_default();
+        let n = text
             .parse::<f64>()
-            .map_err(|_| EcmaError::SyntaxError(format!("Invalid JSON number: {s}")))?;
-        Ok((Vm::number_to_value(n), s))
+            .map_err(|_| EcmaError::SyntaxError(format!("Invalid JSON number: {text}")))?;
+        Ok(Vm::number_to_value(n))
     }
 
     fn parse_array(&mut self, vm: &mut Vm) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
@@ -1100,31 +1276,25 @@ impl JsonParser {
     }
 
     fn parse_array_inner(&mut self, vm: &mut Vm) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
-        self.advance();
-        let mut elems = Vec::new();
+        self.pos += 1;
+        let mut elems = vm.heap.take_reusable_array_vec(4);
         let mut src_elems = Vec::new();
         self.skip_ws();
-        if self.peek() == Some(']') {
-            self.advance();
-            let h = vm.heap.alloc_array(elems)?;
-            let val = JsValue::from_handle(h);
-            let node = self.track_source.then_some(ParsedSource::Array {
-                expected: val,
-                elements: src_elems,
-            });
-            return Ok((val, node));
-        }
-        loop {
-            let (elem, elem_node) = self.parse_value(vm)?;
-            elems.push(elem);
-            if let Some(n) = elem_node {
-                src_elems.push(n);
-            }
-            self.skip_ws();
-            match self.advance() {
-                Some(',') => {}
-                Some(']') => break,
-                _ => return Err(EcmaError::SyntaxError("Expected ',' or ']' in JSON".into())),
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+        } else {
+            loop {
+                let (elem, elem_node) = self.parse_value(vm)?;
+                elems.push(elem);
+                if let Some(n) = elem_node {
+                    src_elems.push(n);
+                }
+                self.skip_ws();
+                match self.advance() {
+                    Some(b',') => {}
+                    Some(b']') => break,
+                    _ => return Err(EcmaError::SyntaxError("Expected ',' or ']' in JSON".into())),
+                }
             }
         }
         let h = vm.heap.alloc_array(elems)?;
@@ -1143,52 +1313,189 @@ impl JsonParser {
             ));
         }
         self.depth += 1;
-        let res = self.parse_object_inner(vm);
+        let base = self.values.len();
+        let res = self.parse_object_inner(vm, base);
+        self.values.truncate(base);
         self.depth -= 1;
         res
     }
 
-    fn parse_object_inner(&mut self, vm: &mut Vm) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
-        self.advance();
-        let obj = vm.heap.alloc_object(vm.object_proto)?;
+    /// Consumes `"key"` when the source continues with the cached key text.
+    #[inline]
+    fn match_key(&mut self, key: &str) -> bool {
+        let end = self.pos + 1 + key.len();
+        let bytes = self.src.as_bytes();
+        let hit =
+            bytes.get(self.pos + 1..end) == Some(key.as_bytes()) && bytes.get(end) == Some(&b'"');
+        if hit {
+            self.pos = end + 1;
+        }
+        hit
+    }
+
+    fn parse_object_inner(
+        &mut self,
+        vm: &mut Vm,
+        base: usize,
+    ) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
+        self.pos += 1;
+        // Slots collect in `values` while the object stays in shape mode. It is allocated
+        // once at the end, or earlier when it must leave the transition tree.
+        let mut shape = ShapeId::ROOT;
+        let mut obj: Option<Handle> = None;
         let mut src_entries = Vec::new();
         self.skip_ws();
-        if self.peek() == Some('}') {
-            self.advance();
-            let val = JsValue::from_handle(obj);
-            let node = self.track_source.then_some(ParsedSource::Object {
-                expected: val,
-                entries: src_entries,
-            });
-            return Ok((val, node));
+        let mut more = self.peek() != Some(b'}');
+        if !more {
+            self.pos += 1;
         }
-        loop {
+        while more {
             self.skip_ws();
-            if self.peek() != Some('"') {
+            if self.peek() != Some(b'"') {
                 return Err(EcmaError::SyntaxError("Expected JSON string key".into()));
             }
-            let key = self.parse_string()?;
+            let cached = match self.edges.get(&shape.0).copied() {
+                Some(edge) if obj.is_none() && self.match_key(edge.key) => Some(edge),
+                _ => None,
+            };
+            let key = match cached {
+                Some(edge) => Cow::Borrowed(edge.key),
+                None => self.parse_string()?,
+            };
             self.skip_ws();
-            if self.advance() != Some(':') {
+            if self.advance() != Some(b':') {
                 return Err(EcmaError::SyntaxError("Expected ':' in JSON object".into()));
             }
             let (val, val_node) = self.parse_value(vm)?;
-            let _ = vm.heap.set_property(obj, &key, val, &mut vm.shapes)?;
+            if let Some(edge) = cached
+                && self.values.len() - base < DICT_MODE_THRESHOLD
+            {
+                self.values.push(val);
+                shape = edge.next;
+            } else {
+                let prop = cached.map_or_else(|| vm.shapes.atoms.key(&key), |e| e.prop);
+                let count = self.values.len() - base;
+                let step = if obj.is_none() && count < DICT_MODE_THRESHOLD {
+                    vm.shapes
+                        .try_transition_key(shape, prop, SlotAttrs::DEFAULT)
+                        .ok()
+                } else {
+                    None
+                };
+                match step {
+                    Some((next, _, true)) => {
+                        self.values.push(val);
+                        if let Cow::Borrowed(text) = key {
+                            self.edges.insert(
+                                shape.0,
+                                Edge {
+                                    key: text,
+                                    prop,
+                                    next,
+                                },
+                            );
+                        }
+                        shape = next;
+                    }
+                    // A duplicate key overwrites its slot.
+                    Some((_, slot, false)) => {
+                        if let Some(old) = self.values.get_mut(base + slot as usize) {
+                            *old = val;
+                        }
+                    }
+                    None => {
+                        let h = match obj {
+                            Some(h) => h,
+                            None => self.finish_object(vm, base, shape)?,
+                        };
+                        obj = Some(h);
+                        let _ = vm.heap.set_property_key(h, prop, val, &mut vm.shapes)?;
+                    }
+                }
+            }
             if let Some(n) = val_node {
-                src_entries.push((key, n));
+                src_entries.push((key.into_owned(), n));
             }
             self.skip_ws();
             match self.advance() {
-                Some(',') => {}
-                Some('}') => break,
+                Some(b',') => {}
+                Some(b'}') => more = false,
                 _ => return Err(EcmaError::SyntaxError("Expected ',' or '}' in JSON".into())),
             }
         }
-        let val = JsValue::from_handle(obj);
+        let h = match obj {
+            Some(h) => h,
+            None => self.finish_object(vm, base, shape)?,
+        };
+        let val = JsValue::from_handle(h);
         let node = self.track_source.then_some(ParsedSource::Object {
             expected: val,
             entries: src_entries,
         });
         Ok((val, node))
+    }
+
+    fn finish_object(&mut self, vm: &mut Vm, base: usize, shape: ShapeId) -> EcmaResult<Handle> {
+        let slots = self.values.get(base..).unwrap_or_default();
+        let h = vm
+            .heap
+            .alloc_object_with_slots(vm.object_proto, shape, slots)?;
+        self.values.truncate(base);
+        Ok(h)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::runtime::Realm;
+
+    fn eval(src: &str) -> String {
+        let mut realm = Realm::new().expect("realm init");
+        let val = realm.eval(src).expect("eval ok");
+        realm.format_value(val)
+    }
+
+    #[test]
+    fn parse_shape_cache_handles_repeats_duplicates_and_large_objects() {
+        assert_eq!(
+            eval(
+                r#"var a = JSON.parse('[{"a":1,"b":"x","c":3,"d":4,"e":5},{"a":6,"b":"y","c":7,"d":8,"e":9},{"a":1,"a":2},{"0":1,"__proto__":2},{}]');
+                   var big = "{" + Array.from({length: 80}, (_, i) => '"k' + i + '":' + i).join(",") + "}";
+                   var o = JSON.parse(big);
+                   [JSON.stringify(a), Object.keys(o).length, o.k79, JSON.parse("-0") === 0,
+                    1 / JSON.parse("-0"), JSON.parse("[1.5e2,12345678901234567]")[0]].join(";")"#
+            ),
+            "[{\"a\":1,\"b\":\"x\",\"c\":3,\"d\":4,\"e\":5},\
+             {\"a\":6,\"b\":\"y\",\"c\":7,\"d\":8,\"e\":9},{\"a\":2},\
+             {\"0\":1,\"__proto__\":2},{}];80;79;true;-Infinity;150"
+        );
+    }
+
+    #[test]
+    fn stringify_sees_a_to_json_installed_mid_walk() {
+        assert_eq!(
+            eval(
+                r#"var a = {x: {}, get y() {
+                       Object.prototype.toJSON = function () { return "T"; };
+                       return 1;
+                   }, z: {}};
+                   JSON.stringify(a)"#
+            ),
+            "{\"x\":{},\"y\":1,\"z\":\"T\"}"
+        );
+    }
+
+    #[test]
+    fn stringify_fast_path_keeps_getters_to_json_and_mutation() {
+        assert_eq!(
+            eval(
+                r#"var o = {a: {toJSON() { o.b = 9; delete o.c; return 1; }}, b: 2, c: 3,
+                            get d() { return "q\"\n"; }, e: undefined, f: new Boolean(false),
+                            g: new Number(4), h: [1, , "s"]};
+                   JSON.stringify(o)"#
+            ),
+            "{\"a\":1,\"b\":9,\"d\":\"q\\\"\\n\",\"f\":false,\"g\":4,\"h\":[1,null,\"s\"]}"
+        );
     }
 }

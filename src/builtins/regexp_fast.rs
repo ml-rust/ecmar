@@ -1,0 +1,963 @@
+//! Fast paths for unmodified `RegExp` objects.
+//!
+//! A regex qualifies when it has no own properties, no custom prototype, and
+//! `RegExp.prototype` still holds every value it held after installation. The
+//! algorithms then run on byte spans and create no match objects. Every guard is
+//! evaluated after argument coercion and before the first side effect.
+
+use std::sync::Arc;
+
+use crate::builtins::ceil_char_boundary;
+use crate::builtins::date_symbol_regex::{
+    MAX_INPUT_BYTES, captures_from_offset, find_from_offset, get_regexp_last_index,
+    set_regexp_last_index, set_regexp_last_index_strict, sticky_anchored,
+    utf16_offset_to_byte_floor,
+};
+use crate::builtins::string::{alloc_substring, byte_to_utf16_offset, utf16_offset_to_byte_ceil};
+use crate::error::{EcmaError, EcmaResult};
+use crate::heap::{NamedGroups, RegExpInfo};
+use crate::property::{AccessorPair, PropertyAttributes, PropertyDescriptor};
+use crate::shape::ShapeId;
+use crate::value::{Handle, HeapKind, JsValue};
+use crate::vm::{Vm, lookup_regexp_results_cache_slice};
+
+type Span = Option<(usize, usize)>;
+
+/// Per-realm state of the `RegExp` fast paths.
+#[derive(Debug, Default)]
+pub(crate) struct RegExpFast {
+    /// Shape of `RegExp.prototype` after installation.
+    shape: Option<ShapeId>,
+    /// Slot value and accessor pair of each `RegExp.prototype` slot after installation.
+    slots: Vec<(JsValue, Option<AccessorPair>)>,
+    /// The intrinsic `%RegExp%` constructor.
+    ctor: Option<JsValue>,
+    /// `(proto_epoch, unmodified)` of the last prototype comparison.
+    checked: Option<(u64, bool)>,
+    /// Reusable capture span buffer.
+    spans: Vec<Span>,
+}
+
+impl RegExpFast {
+    /// Takes the reusable span buffer, empty. A reentrant caller gets a fresh one.
+    pub(crate) fn take_spans(&mut self) -> Vec<Span> {
+        let mut spans = std::mem::take(&mut self.spans);
+        spans.clear();
+        spans
+    }
+
+    /// Returns the span buffer for reuse.
+    pub(crate) fn put_spans(&mut self, spans: Vec<Span>) {
+        self.spans = spans;
+    }
+
+    /// Values that must stay alive so that a freed cell is never mistaken for an original.
+    pub(crate) fn roots(&self) -> impl Iterator<Item = JsValue> + '_ {
+        self.slots
+            .iter()
+            .flat_map(|(v, a)| {
+                let a = a.unwrap_or_default();
+                [Some(*v), a.getter, a.setter]
+            })
+            .flatten()
+            .chain(self.ctor)
+    }
+}
+
+/// Records the original `RegExp.prototype`. Call once, after installation.
+pub(crate) fn capture_intrinsics(vm: &mut Vm) {
+    let Some(obj) = vm.regexp_proto.and_then(|p| vm.heap.obj(p)) else {
+        return;
+    };
+    if obj.is_dict() {
+        return;
+    }
+    let shape = obj.shape();
+    let slots = (0..obj.slot_len())
+        .map(|i| {
+            (
+                obj.slot(i).unwrap_or_else(JsValue::undefined),
+                obj.accessor(i),
+            )
+        })
+        .collect();
+    let ctor = vm.globals.get("RegExp").copied();
+    vm.regexp_fast.shape = Some(shape);
+    vm.regexp_fast.slots = slots;
+    vm.regexp_fast.ctor = ctor;
+}
+
+fn prototype_unmodified(vm: &mut Vm) -> bool {
+    let epoch = vm.proto_epoch;
+    if let Some((at, ok)) = vm.regexp_fast.checked
+        && at == epoch
+    {
+        return ok;
+    }
+    let ok = vm
+        .regexp_proto
+        .and_then(|p| vm.heap.obj(p))
+        .is_some_and(|obj| {
+            !obj.is_dict()
+                && Some(obj.shape()) == vm.regexp_fast.shape
+                && obj.slot_len() as usize == vm.regexp_fast.slots.len()
+                && (0u32..)
+                    .zip(&vm.regexp_fast.slots)
+                    .all(|(i, (v, a))| obj.slot(i) == Some(*v) && obj.accessor(i) == *a)
+        });
+    vm.regexp_fast.checked = Some((epoch, ok));
+    ok
+}
+
+/// Returns the handle of `rx` when it is a `RegExp` with unmodified behaviour.
+pub(crate) fn unmodified(vm: &mut Vm, rx: JsValue) -> Option<Handle> {
+    let h = rx.as_handle().filter(|h| h.kind() == HeapKind::RegExp)?;
+    let plain = !(vm.array_props_len > 0 && vm.array_props.contains_key(&h))
+        && vm.effective_builtin_proto(h, vm.regexp_proto) == vm.regexp_proto;
+    (plain && prototype_unmodified(vm)).then_some(h)
+}
+
+/// Returns `true` when `ctor` is the intrinsic `%RegExp%`.
+pub(crate) fn is_intrinsic_ctor(vm: &Vm, ctor: JsValue) -> bool {
+    vm.regexp_fast.ctor == Some(ctor)
+}
+
+/// Borrowed subject of a flat heap string.
+fn text(vm: &Vm, s_val: JsValue) -> EcmaResult<&str> {
+    s_val
+        .as_handle()
+        .and_then(|h| vm.heap.js_string(h))
+        .and_then(|s| s.as_flat_str())
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+}
+
+/// Searches `input` from byte offset `start` and appends one span per capture group,
+/// group 0 first, or only the group 0 span without `captures`. Appends nothing and returns
+/// `false` without a match. This is the one matcher behind every `RegExp` method.
+fn match_into(
+    regex: &regexr::Regex,
+    anchored: Option<&regexr::Regex>,
+    input: &str,
+    start: usize,
+    sticky: bool,
+    captures: bool,
+    spans: &mut Vec<Span>,
+) -> EcmaResult<bool> {
+    let limit = |_| EcmaError::RangeError("RegExp backtracking limit exceeded".into());
+    let suffix = || input.get(start..).unwrap_or_default();
+    let at_start = |from: usize| !sticky || from == start;
+    if !captures {
+        let found = match anchored {
+            Some(a) => a
+                .try_find(suffix())
+                .map(|opt| opt.map(|m| (start + m.start(), start + m.end())))
+                .map_err(|_| ()),
+            None => find_from_offset(regex, input, start, sticky),
+        }
+        .map_err(limit)?;
+        let found = found.filter(|m| at_start(m.0));
+        spans.extend(found.map(Some));
+        return Ok(found.is_some());
+    }
+    let found = match anchored {
+        Some(a) => a
+            .try_captures(suffix())
+            .map(|opt| opt.map(|c| (c, start)))
+            .map_err(|_| ()),
+        None => captures_from_offset(regex, input, start, sticky),
+    }
+    .map_err(limit)?;
+    let Some((caps, base)) = found else {
+        return Ok(false);
+    };
+    if !caps.get(0).is_some_and(|m| at_start(base + m.start())) {
+        return Ok(false);
+    }
+    spans.extend((0..caps.len()).map(|i| caps.get(i).map(|m| (base + m.start(), base + m.end()))));
+    Ok(true)
+}
+
+/// Updates the legacy `RegExp.$1` statics from one match.
+fn record_statics(vm: &mut Vm, s_val: JsValue, caps: &[Span]) {
+    let (Some(h), Some(&Some((start, end)))) = (s_val.as_handle(), caps.first()) else {
+        return;
+    };
+    let mut groups = [None; 10];
+    for (slot, span) in groups.iter_mut().zip(caps.iter().skip(1)) {
+        *slot = *span;
+    }
+    let last_paren = caps.get(1..).and_then(|c| c.last()).copied().flatten();
+    vm.record_regexp_match(h, start, end, groups, last_paren);
+}
+
+struct Pattern {
+    regex: Arc<regexr::Regex>,
+    info: Arc<RegExpInfo>,
+    global: bool,
+    sticky: bool,
+    unicode: bool,
+    last_index: usize,
+}
+
+fn pattern(vm: &Vm, rx: Handle) -> EcmaResult<Pattern> {
+    let re = vm
+        .heap
+        .regexp(rx)
+        .ok_or_else(|| EcmaError::TypeError("Expected RegExp receiver".into()))?;
+    Ok(Pattern {
+        regex: Arc::clone(&re.regex),
+        info: Arc::clone(&re.info),
+        global: re.global,
+        sticky: re.sticky,
+        unicode: re.flags.contains('u') || re.flags.contains('v'),
+        last_index: re.last_index,
+    })
+}
+
+impl Pattern {
+    fn anchored(&self) -> EcmaResult<Option<Arc<regexr::Regex>>> {
+        if self.sticky {
+            sticky_anchored(&self.regex, &self.info)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Looks up a stateless search at offset 0 in the last-hit slot, then by subject content.
+/// Fills `spans` and returns whether it matched. A hit without the spans `captures` needs
+/// is a miss.
+fn cached_match(
+    vm: &mut Vm,
+    regex: &Arc<regexr::Regex>,
+    subject: Handle,
+    captures: bool,
+    spans: &mut Vec<Span>,
+) -> Option<bool> {
+    let usable = |matched: bool, hit: Option<&[Span]>, spans: &mut Vec<Span>| {
+        if !matched {
+            return Some(false);
+        }
+        match hit {
+            Some(hit) if !hit.is_empty() => {
+                spans.extend_from_slice(hit);
+                Some(true)
+            }
+            _ => (!captures).then_some(true),
+        }
+    };
+    if let Some((matched, hit)) = vm.lookup_last_regexp_hit(regex, subject, 0)
+        && let Some(found) = usable(matched, hit, spans)
+    {
+        return Some(found);
+    }
+    let s = vm
+        .heap
+        .js_string(subject)
+        .and_then(crate::heap::JsString::as_flat_str)?;
+    let (matched, hit) = lookup_regexp_results_cache_slice(&vm.regexp_results_cache, regex, s, 0)?;
+    let found = usable(matched, hit, spans)?;
+    let has_spans = found && !spans.is_empty();
+    vm.store_last_regexp_hit(
+        regex,
+        subject,
+        0,
+        found,
+        has_spans.then_some(spans.as_slice()),
+    );
+    Some(found)
+}
+
+/// `RegExpBuiltinExec` on a flat subject: reads and writes `lastIndex`, records the legacy
+/// statics, and leaves the match in `spans`. Without `captures` the spans are unspecified
+/// and only the result is meaningful.
+pub(crate) fn builtin_exec(
+    vm: &mut Vm,
+    this: JsValue,
+    rx: Handle,
+    s_val: JsValue,
+    spans: &mut Vec<Span>,
+    captures: bool,
+) -> EcmaResult<bool> {
+    let raw = pattern(vm, rx)?.last_index;
+    // `lastIndex` coercion can run user code, including `compile`, so read the pattern after.
+    let last_index = get_regexp_last_index(vm, this, rx, raw)?;
+    let pat = pattern(vm, rx)?;
+    let subject = s_val
+        .as_handle()
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    let units = vm.heap.str_utf16_len(subject).unwrap_or(0);
+    let s = text(vm, s_val)?;
+    if s.len() > MAX_INPUT_BYTES {
+        return Err(EcmaError::RangeError(
+            "RegExp input exceeds maximum allowed length".into(),
+        ));
+    }
+    let ascii = s.is_ascii();
+    let stateful = pat.global || pat.sticky;
+    let start = if !stateful {
+        0
+    } else if last_index > units {
+        set_regexp_last_index_strict(vm, rx, 0)?;
+        return Ok(false);
+    } else if ascii {
+        last_index
+    } else if pat.unicode {
+        utf16_offset_to_byte_floor(s, last_index)
+    } else {
+        utf16_offset_to_byte_ceil(s, last_index)
+    };
+    let cached = if stateful {
+        None
+    } else {
+        cached_match(vm, &pat.regex, subject, captures, spans)
+    };
+    let matched = match cached {
+        Some(matched) => matched,
+        None => {
+            let anchored = pat.anchored()?;
+            let s = text(vm, s_val)?;
+            let found = match_into(
+                &pat.regex,
+                anchored.as_deref(),
+                s,
+                start,
+                pat.sticky,
+                captures,
+                spans,
+            );
+            let matched = match found {
+                Ok(matched) => matched,
+                Err(error) => {
+                    if stateful {
+                        set_regexp_last_index_strict(vm, rx, 0)?;
+                    }
+                    return Err(error);
+                }
+            };
+            if !stateful {
+                let kept = (captures || !matched).then_some(spans.as_slice());
+                vm.store_last_regexp_hit(&pat.regex, subject, 0, matched, kept);
+                vm.store_regexp_results_cache(&pat.regex, subject, 0, matched, kept);
+            }
+            matched
+        }
+    };
+    if stateful {
+        let next = match spans.first() {
+            Some(&Some((_, end))) if matched => byte_to_utf16_offset(text(vm, s_val)?, ascii, end),
+            _ => 0,
+        };
+        set_regexp_last_index_strict(vm, rx, next)?;
+    }
+    if matched {
+        if captures {
+            record_statics(vm, s_val, spans);
+        } else {
+            vm.record_regexp_match_lazy(subject, pat.regex, start);
+        }
+    }
+    Ok(matched)
+}
+
+/// Runs every `exec` that `replace` or global `match` performs, collects the spans, writes
+/// `lastIndex`, and records the statics. Returns the number of spans per match, or 0.
+fn collect(
+    vm: &mut Vm,
+    rx: Handle,
+    pat: &Pattern,
+    s_val: JsValue,
+    spans: &mut Vec<Span>,
+) -> EcmaResult<usize> {
+    let anchored = pat.anchored()?;
+    let subject = s_val
+        .as_handle()
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    let s = text(vm, s_val)?;
+    let (len, ascii) = (s.len(), s.is_ascii());
+    let mut pos = 0;
+    let mut in_range = true;
+    if pat.sticky && !pat.global {
+        in_range = pat.last_index <= byte_to_utf16_offset(s, ascii, len);
+        pos = if ascii {
+            pat.last_index.min(len)
+        } else {
+            utf16_offset_to_byte_ceil(s, pat.last_index)
+        };
+    }
+    let mut stride = 0;
+    let mut last_end = 0;
+    // A preceding `test` or `exec` on the same string leaves its spans here.
+    let cached = if pat.global || pat.sticky {
+        None
+    } else {
+        match vm.lookup_last_regexp_hit(&pat.regex, subject, 0) {
+            Some((false, _)) => Some(false),
+            Some((true, Some(hit))) if !hit.is_empty() => {
+                spans.extend_from_slice(hit);
+                Some(true)
+            }
+            _ => None,
+        }
+    };
+    if cached.is_some() {
+        stride = spans.len();
+    }
+    while cached.is_none() && in_range {
+        vm.consume_fuel()?;
+        vm.check_watchdog()?;
+        let before = spans.len();
+        let s = text(vm, s_val)?;
+        if !match_into(
+            &pat.regex,
+            anchored.as_deref(),
+            s,
+            pos,
+            pat.sticky,
+            true,
+            spans,
+        )? {
+            break;
+        }
+        stride = spans.len() - before;
+        if spans.len().saturating_mul(std::mem::size_of::<Span>()) > vm.heap.max_heap_bytes() {
+            return Err(EcmaError::OutOfMemory);
+        }
+        let Some(&Some((start, end))) = spans.get(before) else {
+            break;
+        };
+        last_end = end;
+        if !pat.global {
+            break;
+        }
+        pos = if start != end {
+            end
+        } else if end >= len {
+            break;
+        } else {
+            ceil_char_boundary(text(vm, s_val)?, end + 1)
+        };
+    }
+    if cached.is_none() && !pat.global && !pat.sticky {
+        vm.store_last_regexp_hit(
+            &pat.regex,
+            subject,
+            0,
+            !spans.is_empty(),
+            Some(spans.as_slice()),
+        );
+    }
+    if pat.global || pat.sticky {
+        let next = if pat.global || spans.is_empty() {
+            0
+        } else {
+            byte_to_utf16_offset(text(vm, s_val)?, ascii, last_end)
+        };
+        set_regexp_last_index(vm, rx, next);
+    }
+    if stride > 0 {
+        record_statics(vm, s_val, &spans[spans.len() - stride..]);
+    }
+    Ok(stride)
+}
+
+/// Appends `part`, keeping the result within `max_len` bytes.
+fn push(out: &mut String, part: &str, max_len: usize) -> EcmaResult<()> {
+    if out.len().saturating_add(part.len()) > max_len {
+        return Err(EcmaError::RangeError("Invalid string length".into()));
+    }
+    out.push_str(part);
+    Ok(())
+}
+
+/// Appends the expansion of a replacement template (`GetSubstitution`) for one match.
+/// `caps[0]` is the whole match and `groups` describes the named captures.
+pub(crate) fn expand_replacement(
+    out: &mut String,
+    template: &str,
+    input: &str,
+    caps: &[Span],
+    groups: Option<&NamedGroups>,
+    max_len: usize,
+) -> EcmaResult<()> {
+    let (start, end) = caps.first().copied().flatten().unwrap_or_default();
+    let group = |i: usize| {
+        caps.get(i)
+            .copied()
+            .flatten()
+            .and_then(|(a, b)| input.get(a..b))
+    };
+    let count = caps.len().saturating_sub(1);
+    let bytes = template.as_bytes();
+    let digit = |i: usize| {
+        bytes
+            .get(i)
+            .filter(|b| b.is_ascii_digit())
+            .map(|b| usize::from(b - b'0'))
+    };
+    let mut done = 0;
+    let mut i = 0;
+    while let Some(found) = bytes
+        .get(i..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'$'))
+    {
+        i += found;
+        let (value, width) = match bytes.get(i + 1) {
+            Some(b'$') => ("$", 2),
+            Some(b'&') => (group(0).unwrap_or_default(), 2),
+            Some(b'`') => (input.get(..start).unwrap_or_default(), 2),
+            Some(b'\'') => (input.get(end..).unwrap_or_default(), 2),
+            Some(b'<') if groups.is_some() => match template[i + 2..].find('>') {
+                Some(close) => {
+                    let name = &template[i + 2..i + 2 + close];
+                    let value = groups
+                        .and_then(|g| g.names.iter().find(|(n, _)| n == name))
+                        .and_then(|(_, indices)| indices.iter().find_map(|&idx| group(idx)));
+                    (value.unwrap_or_default(), close + 3)
+                }
+                None => ("$<", 2),
+            },
+            _ => {
+                let one = digit(i + 1);
+                let two = one.zip(digit(i + 2)).map(|(a, b)| a * 10 + b);
+                if let Some(n) = two.filter(|&n| n >= 1 && n <= count) {
+                    (group(n).unwrap_or_default(), 3)
+                } else if let Some(n) = one.filter(|&n| n >= 1 && n <= count) {
+                    (group(n).unwrap_or_default(), 2)
+                } else {
+                    // Not a substitution. The `$` stays with the text that follows.
+                    i += 1;
+                    continue;
+                }
+            }
+        };
+        push(out, &template[done..i], max_len)?;
+        push(out, value, max_len)?;
+        i += width;
+        done = i;
+    }
+    push(out, &template[done..], max_len)
+}
+
+/// Creates the null-prototype `groups` object from the capture values of one match. Of
+/// duplicate names, the participating capture supplies the value.
+pub(crate) fn groups_object(
+    vm: &mut Vm,
+    groups: &NamedGroups,
+    captures: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let value = |indices: &[usize]| {
+        indices
+            .iter()
+            .filter_map(|&i| captures.get(i).copied())
+            .find(|v| !v.is_undefined())
+            .unwrap_or_else(JsValue::undefined)
+    };
+    if let Some(shape) = groups.shape {
+        let slots: Vec<JsValue> = groups.names.iter().map(|(_, i)| value(i)).collect();
+        return vm
+            .heap
+            .alloc_object_with_slots(None, shape, &slots)
+            .map(JsValue::from_handle);
+    }
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, true));
+    let obj = vm.heap.alloc_object(None)?;
+    for (name, indices) in &groups.names {
+        let _ = vm
+            .heap
+            .define_property(obj, name, value(indices), desc, &mut vm.shapes)?;
+    }
+    Ok(JsValue::from_handle(obj))
+}
+
+/// `RegExp.prototype[Symbol.replace]` for an [`unmodified`] regex. `s_val` is a flat string
+/// and `replacement` is a flat string or a function. Returns `None` for an oversized subject.
+pub(crate) fn replace(
+    vm: &mut Vm,
+    rx: Handle,
+    s_val: JsValue,
+    replacement: JsValue,
+    functional: bool,
+) -> EcmaResult<Option<JsValue>> {
+    if text(vm, s_val)?.len() > MAX_INPUT_BYTES {
+        return Ok(None);
+    }
+    let pat = pattern(vm, rx)?;
+    let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
+    spans.clear();
+    let stride = collect(vm, rx, &pat, s_val, &mut spans)?;
+    if stride == 0 {
+        vm.regexp_fast.spans = spans;
+        return Ok(Some(s_val));
+    }
+    let max_len = vm.heap.max_heap_bytes();
+    let out = if functional {
+        let roots = [s_val, replacement, JsValue::from_handle(rx)];
+        vm.with_temp_roots(&roots, |vm| {
+            replace_with_function(
+                vm,
+                pat.info.groups.as_ref(),
+                s_val,
+                replacement,
+                &spans,
+                stride,
+            )
+        })?
+    } else {
+        let s = text(vm, s_val)?;
+        let template = text(vm, replacement)?;
+        let mut out = String::with_capacity(s.len());
+        let mut copied = 0;
+        for caps in spans.chunks_exact(stride) {
+            let Some((start, end)) = caps.first().copied().flatten() else {
+                continue;
+            };
+            if start >= copied {
+                push(&mut out, &s[copied..start], max_len)?;
+                expand_replacement(
+                    &mut out,
+                    template,
+                    s,
+                    caps,
+                    pat.info.groups.as_ref(),
+                    max_len,
+                )?;
+                copied = end;
+            }
+        }
+        push(&mut out, &s[copied..], max_len)?;
+        out
+    };
+    vm.regexp_fast.spans = spans;
+    vm.heap.alloc_string(out).map(Some)
+}
+
+fn replace_with_function(
+    vm: &mut Vm,
+    names: Option<&NamedGroups>,
+    s_val: JsValue,
+    function: JsValue,
+    spans: &[Span],
+    stride: usize,
+) -> EcmaResult<String> {
+    let max_len = vm.heap.max_heap_bytes();
+    let ascii = text(vm, s_val)?.is_ascii();
+    let mut out = String::new();
+    let mut copied = 0;
+    // Byte offset and its UTF-16 offset, advanced match by match.
+    let (mut byte, mut unit) = (0, 0);
+    let mut args = Vec::with_capacity(stride + 3);
+    for caps in spans.chunks_exact(stride) {
+        let Some((start, end)) = caps.first().copied().flatten() else {
+            continue;
+        };
+        args.clear();
+        for span in caps {
+            args.push(match *span {
+                Some((a, b)) => alloc_substring(vm, s_val, a, b)?,
+                None => JsValue::undefined(),
+            });
+        }
+        let s = text(vm, s_val)?;
+        unit += byte_to_utf16_offset(&s[byte..], ascii, start - byte);
+        byte = start;
+        let groups = match names {
+            Some(named) => Some(groups_object(vm, named, &args)?),
+            None => None,
+        };
+        args.push(Vm::number_to_value(unit as f64));
+        args.push(s_val);
+        args.extend(groups);
+        let result = vm.call_value(function, JsValue::undefined(), &args)?;
+        let result = vm.to_js_string(result)?;
+        if start >= copied {
+            push(&mut out, &text(vm, s_val)?[copied..start], max_len)?;
+            push(&mut out, &result, max_len)?;
+            copied = end;
+        }
+    }
+    push(&mut out, &text(vm, s_val)?[copied..], max_len)?;
+    Ok(out)
+}
+
+/// Global `RegExp.prototype[Symbol.match]` for an [`unmodified`] regex.
+pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Option<JsValue>> {
+    if text(vm, s_val)?.len() > MAX_INPUT_BYTES {
+        return Ok(None);
+    }
+    let pat = pattern(vm, rx)?;
+    let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
+    spans.clear();
+    let stride = collect(vm, rx, &pat, s_val, &mut spans)?;
+    let result = if stride == 0 {
+        JsValue::null()
+    } else {
+        let mut items = vm.heap.take_reusable_array_vec(spans.len() / stride);
+        for caps in spans.chunks_exact(stride) {
+            let (a, b) = caps.first().copied().flatten().unwrap_or_default();
+            items.push(alloc_substring(vm, s_val, a, b)?);
+        }
+        JsValue::from_handle(vm.heap.alloc_array(items)?)
+    };
+    vm.regexp_fast.spans = spans;
+    Ok(Some(result))
+}
+
+/// `RegExp.prototype[Symbol.search]` for an [`unmodified`] regex. `lastIndex` is restored by
+/// the algorithm, so it is neither read nor written.
+pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Option<JsValue>> {
+    if text(vm, s_val)?.len() > MAX_INPUT_BYTES {
+        return Ok(None);
+    }
+    let pat = pattern(vm, rx)?;
+    let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
+    spans.clear();
+    let s = text(vm, s_val)?;
+    let index = if match_into(&pat.regex, None, s, 0, pat.sticky, true, &mut spans)? {
+        let at = spans.first().copied().flatten().map_or(0, |m| m.0);
+        byte_to_utf16_offset(s, s.is_ascii(), at) as f64
+    } else {
+        -1.0
+    };
+    record_statics(vm, s_val, &spans);
+    vm.regexp_fast.spans = spans;
+    Ok(Some(Vm::number_to_value(index)))
+}
+
+/// `RegExp.prototype[Symbol.split]` for an [`unmodified`] regex with the intrinsic species.
+/// The sticky splitter matches exactly where a forward search finds its next match.
+pub(crate) fn split(
+    vm: &mut Vm,
+    rx: Handle,
+    s_val: JsValue,
+    limit: u32,
+) -> EcmaResult<Option<JsValue>> {
+    let size = text(vm, s_val)?.len();
+    if size > MAX_INPUT_BYTES {
+        return Ok(None);
+    }
+    let regex = pattern(vm, rx)?.regex;
+    let limit = limit as usize;
+    let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
+    spans.clear();
+    let mut parts: Vec<Span> = Vec::new();
+    let (mut p, mut q) = (0, 0);
+    while q < size && parts.len() < limit {
+        vm.consume_fuel()?;
+        vm.check_watchdog()?;
+        spans.clear();
+        let s = text(vm, s_val)?;
+        if !match_into(&regex, None, s, q, false, true, &mut spans)? {
+            break;
+        }
+        let Some(&Some((start, end))) = spans.first() else {
+            break;
+        };
+        if start >= size {
+            break;
+        }
+        let next = ceil_char_boundary(s, start + 1);
+        record_statics(vm, s_val, &spans);
+        if end == p {
+            q = next;
+            continue;
+        }
+        parts.push(Some((p, start)));
+        parts.extend(spans.iter().skip(1));
+        p = end;
+        q = p;
+        if parts.len().saturating_mul(std::mem::size_of::<Span>()) > vm.heap.max_heap_bytes() {
+            return Err(EcmaError::OutOfMemory);
+        }
+    }
+    let empty_subject_matches = size == 0 && {
+        spans.clear();
+        let matched = match_into(&regex, None, text(vm, s_val)?, 0, false, true, &mut spans)?;
+        record_statics(vm, s_val, &spans);
+        matched
+    };
+    if !empty_subject_matches && parts.len() < limit {
+        parts.push(Some((p, size)));
+    }
+    parts.truncate(limit);
+    let mut items = vm.heap.take_reusable_array_vec(parts.len());
+    for part in parts {
+        items.push(match part {
+            Some((a, b)) => alloc_substring(vm, s_val, a, b)?,
+            None => JsValue::undefined(),
+        });
+    }
+    vm.regexp_fast.spans = spans;
+    vm.heap
+        .alloc_array(items)
+        .map(|h| Some(JsValue::from_handle(h)))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::Realm;
+
+    fn eval(src: &str) -> String {
+        let mut realm = Realm::new().expect("realm init");
+        let val = realm.eval(src).expect("eval ok");
+        realm.format_value(val)
+    }
+
+    #[test]
+    fn prototype_starts_unmodified_and_detects_changes() {
+        let mut realm = Realm::new().expect("realm init");
+        let rx = realm.eval("var r = /a/; r").expect("eval ok");
+        assert!(super::unmodified(realm.vm_mut(), rx).is_some());
+        realm
+            .eval("RegExp.prototype.exec = function () { return null; }")
+            .expect("eval ok");
+        assert!(super::unmodified(realm.vm_mut(), rx).is_none());
+    }
+
+    #[test]
+    fn replace_match_split_search_without_match_objects() {
+        assert_eq!(
+            eval(
+                r#"var re = /([a-z]+)-(\d+)/;
+                   [re.test("item-7"), "item-7".replace(re, "$2:$1:$&:$$:$3:$0"),
+                    "a1b2".replace(/\d/g, (m, i) => "<" + m + i + ">"),
+                    "ab".replace(/x*/g, "-"),
+                    "k=v".replace(/(?<k>\w)=(?<v>\w)/, "$<v>=$<k>$<none>"),
+                    "a1b22c".match(/\d+/g), "abc".match(/z/g),
+                    "a1b2c".split(/(\d)/), "a1b2c".split(/\d/, 2), "abc".split(/x*/),
+                    "".split(/x/).length, "".split(/x*/).length,
+                    "\u00e9\u00e9a".search(/a/), RegExp.$1].join("|")"#
+            ),
+            "true|7:item:item-7:$:$3:$0|a<11>b<23>|-a-b-|v=k|1,22||a,1,b,2,c|a,b|a,b,c|1|0|2|"
+        );
+    }
+
+    #[test]
+    fn last_index_and_bail_outs_keep_semantics() {
+        assert_eq!(
+            eval(
+                r#"var g = /a/g; g.lastIndex = 5; var out = ["aaa".replace(g, "b"), g.lastIndex];
+                   var y = /a/y; y.lastIndex = 1; out.push("baa".replace(y, "c"), y.lastIndex);
+                   var own = /a/; own.exec = function () { return null; };
+                   out.push("aaa".replace(own, "b"));
+                   var f = Object.freeze(/a/g);
+                   try { "a".replace(f, "b"); out.push("no"); } catch (e) { out.push(e.name); }
+                   var c = /a/g;
+                   out.push("aa".replace(c, () => { c.compile("z"); return "x"; }));
+                   var t = /a/;
+                   out.push("a".replace(t, { toString() { t.compile("b"); return "n"; } }));
+                   out.join("|")"#
+            ),
+            "bbb|0|bca|2|aaa|TypeError|xx|a"
+        );
+    }
+
+    #[test]
+    fn named_groups_keep_order_null_prototype_and_duplicates() {
+        assert_eq!(
+            eval(
+                r#"var re = /(?:(?<y>\d{4})-(?<m>\d\d)|(?<m>\d\d)\/(?<y>\d{4}))/d;
+                   var a = re.exec("05/2024"), b = re.exec("2023-07");
+                   [Object.keys(a.groups), a.groups.y, a.groups.m, b.groups.y, b.groups.m,
+                    Object.getPrototypeOf(a.groups), a.indices.groups.m.join("-"),
+                    "2023-07".replace(re, "$<m>.$<y>")].join("|")"#
+            ),
+            "y,m|2024|05|2023|07||0-2|07.2023"
+        );
+    }
+
+    #[test]
+    fn sticky_tokenizer_and_global_exec_use_last_index() {
+        assert_eq!(
+            eval(
+                r#"var t = /(\d+)|([a-z]+)|(\s+)/y, s = "ab 12 cd", out = [], m;
+                   while ((m = t.exec(s)) !== null) out.push(m[0].trim() + "@" + m.index);
+                   out.push(t.lastIndex);
+                   var g = /x*/g; out.push(g.test("a"), g.lastIndex);
+                   var u = /\u00e9/g; out.push(u.exec("a\u00e9\u00e9").index, u.lastIndex);
+                   out.join("|")"#
+            ),
+            "ab@0|@2|12@3|@5|cd@6|0|true|0|1|2"
+        );
+    }
+
+    #[test]
+    fn frozen_and_read_only_last_index_throw() {
+        assert_eq!(
+            eval(
+                r#"var out = [];
+                   function t(f) { try { out.push(String(f())); } catch (e) { out.push(e.name); } }
+                   var a = /a/; a.lastIndex = 3; Object.freeze(a);
+                   t(() => "ba".search(a));
+                   var b = /a/; b.lastIndex = 3;
+                   Object.defineProperty(b, "lastIndex", { writable: false });
+                   t(() => "ba".search(b));
+                   var c = Object.freeze(/a/);
+                   t(() => "ba".search(c)); t(() => c.test("ba"));
+                   var d = Object.freeze(/a/y);
+                   t(() => d.exec("a")); t(() => d.test("a"));
+                   out.join("|")"#
+            ),
+            "TypeError|TypeError|1|true|TypeError|TypeError"
+        );
+    }
+
+    #[test]
+    fn match_all_clones_last_index_and_advances_empty_matches() {
+        assert_eq!(
+            eval(
+                r#"var re = /a/g; re.lastIndex = 2;
+                   var it = "aaaa".matchAll(re); re.lastIndex = 0;
+                   var out = [Array.from(it, m => m.index).join(), re.lastIndex];
+                   out.push(Array.from("ab".matchAll(/x*/g), m => m.index).join());
+                   out.push(Array.from("k1 k2".matchAll(/k(?<n>\d)/g), m => m.groups.n).join());
+                   out.join("|")"#
+            ),
+            "2,3|0|0,1,2|1,2"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[allow(clippy::expect_used)]
+mod jit_helper_tests {
+    use crate::Realm;
+
+    fn eval(src: &str) -> String {
+        let mut realm = Realm::new().expect("realm init");
+        let val = realm.eval(src).expect("eval ok");
+        realm.format_value(val)
+    }
+
+    #[test]
+    fn compiled_test_runs_a_throwing_exec_once() {
+        assert_eq!(
+            eval(
+                r#"var calls = 0;
+                   var re = /a/;
+                   function hot(r, s) { return r.test(s); }
+                   for (var i = 0; i < 5000; i++) hot(re, "a");
+                   re.exec = function () { calls++; throw new Error("x"); };
+                   try { hot(re, "a"); } catch (e) {}
+                   calls"#
+            ),
+            "1"
+        );
+    }
+
+    #[test]
+    fn compiled_replace_keeps_unknown_groups_and_sees_exec() {
+        assert_eq!(
+            eval(
+                r#"var re = /(a)/;
+                   function hot(s, r, t) { return s.replace(r, t); }
+                   var out = "";
+                   for (var i = 0; i < 5000; i++) { re.test("ab"); out = hot("ab", re, "$1$3"); }
+                   RegExp.prototype.exec = function () { return null; };
+                   out + "|" + hot("ab", re, "x")"#
+            ),
+            "a$3b|ab"
+        );
+    }
+}

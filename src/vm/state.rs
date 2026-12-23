@@ -367,6 +367,44 @@ pub enum Microtask {
         /// Callable `then` method retrieved from `thenable`.
         then_fn: JsValue,
     },
+    /// Settles `promise` like the native promise it adopted. Stands for the pair of
+    /// resolving functions a `PromiseResolveThenableJob` would register.
+    ForwardPromise {
+        /// Pending promise to settle.
+        promise: Handle,
+        /// Fulfillment value or rejection reason of the adopted promise.
+        value: JsValue,
+        /// `true` if settling from a fulfillment, `false` from rejection.
+        is_fulfill: bool,
+    },
+    /// Runs an internal async generator reaction.
+    AsyncGen {
+        /// Derived promise settled by the job's outcome, if anything observes it.
+        result: Option<Handle>,
+        /// Generator the job continues.
+        generator: Handle,
+        /// What to do with the settlement.
+        job: crate::heap::AsyncGenJob,
+        /// Fulfillment value or rejection reason.
+        value: JsValue,
+        /// `true` if settling from a fulfillment, `false` from rejection.
+        is_fulfill: bool,
+    },
+    /// Stores one fulfilled element of the built-in `Promise.all`.
+    AllElement {
+        /// Capability promise of the `Promise.all` call.
+        cap_promise: Handle,
+        /// Result array.
+        results: Handle,
+        /// Element index in `results`.
+        index: u32,
+        /// Count of elements not yet fulfilled.
+        remaining: std::rc::Rc<std::cell::Cell<usize>>,
+        /// Fulfillment value or rejection reason of the element.
+        value: JsValue,
+        /// `true` for a fulfilled element, `false` for a rejected one.
+        is_fulfill: bool,
+    },
 }
 
 /// Outcome returned when a call frame exits the dispatch loop.
@@ -416,19 +454,6 @@ pub(crate) struct LastRegExpMatch {
 
 /// Byte-span pair for a regex capture group (`None` if unmatched).
 pub(crate) type OptCaptureSpan = Option<(usize, usize)>;
-
-/// Single-entry weak cache of the most recent regex match/capture result,
-/// avoiding redundant `regexr` runs across `re.test(s)` → `re.exec(s)` → `s.replace(re, ...)`.
-/// Cleared on every GC cycle (Minor and Major) so `input` is never dangling.
-#[derive(Debug, Clone)]
-pub(crate) struct RegexExecCache {
-    pub(crate) regex: std::sync::Arc<regexr::Regex>,
-    pub(crate) input: Handle,
-    pub(crate) start_byte: usize,
-    pub(crate) matched: bool,
-    /// `Some(spans)` when captures were computed (`exec`/`replace`), `None` when only `is_match` was computed (`test`).
-    pub(crate) spans: Option<Vec<OptCaptureSpan>>,
-}
 
 /// Single-slot zero-alloc cache of the most recent regex hit keyed by `(regex_ptr, input, start_byte)`.
 /// Cleared on every GC cycle (Minor and Major) so `input` is never dangling.
@@ -539,6 +564,12 @@ pub struct Vm {
     pub heap: Heap,
     /// Hidden-class transition table.
     pub shapes: ShapeTable,
+    /// Keys of well-known names, interned in `shapes.atoms`.
+    pub(crate) wk: crate::vm::wellknown::WellKnown,
+    /// Reusable buffer for a `Map` or `Set` string key while the collection is borrowed.
+    pub(crate) key_scratch: String,
+    /// Emptied register buffers of resumed `async` frames, reused by the next `await`.
+    pub(crate) reg_pool: Vec<Vec<JsValue>>,
     /// Compiled function prototypes.
     pub(crate) protos: Vec<FunctionProto>,
     /// Global environment bindings.
@@ -619,7 +650,7 @@ pub struct Vm {
     pub(crate) ascii_chars: [Option<Handle>; 128],
     /// Raw NaN-boxed `JsValue` bits of tagged native builtins, indexed by `BuiltinId::index()`.
     pub(crate) builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
-    /// GC-rooted `Constant::String` handle cache indexed by `[proto_id][const_idx]`.
+    /// GC-rooted heap-constant (`String` and `BigInt`) handle cache indexed by `[proto_id][const_idx]`.
     pub(crate) proto_str_cache: Vec<Vec<Option<Handle>>>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
     pub(crate) temp_roots: Vec<JsValue>,
@@ -651,6 +682,8 @@ pub struct Vm {
     pub(crate) typed_array_protos: [Option<Handle>; 12],
     /// Cached `RegExp.prototype` handle.
     pub(crate) regexp_proto: Option<Handle>,
+    /// State of the unmodified-`RegExp` fast paths.
+    pub(crate) regexp_fast: crate::builtins::regexp_fast::RegExpFast,
     /// Cached `Error.prototype` handle.
     pub(crate) error_proto: Option<Handle>,
     /// Cached `Generator.prototype` handle.
@@ -720,9 +753,13 @@ pub struct Vm {
     /// Cached hidden class for `{ value, done }` iterator result objects.
     pub(crate) iter_result_shape: Option<ShapeId>,
     /// Cache of compiled `regexr::Regex` instances keyed by `(pattern, canonical_flags)`.
-    pub(crate) regex_cache: FxHashMap<(String, String), std::sync::Arc<regexr::Regex>>,
-    /// Single-entry weak cache of the most recent regex match/capture result (cleared on GC).
-    pub(crate) regex_exec_cache: Option<RegexExecCache>,
+    pub(crate) regex_cache: FxHashMap<
+        (String, String),
+        (
+            std::sync::Arc<regexr::Regex>,
+            std::sync::Arc<crate::heap::RegExpInfo>,
+        ),
+    >,
     /// Single-slot zero-alloc cache of the most recent regex hit keyed by `(regex_ptr, input, start_byte)` (cleared on GC).
     pub(crate) last_regexp_hit: Option<LastRegexpHit>,
     /// Lazy 256-slot content-keyed `RegExpResultsCache` (V8-style; empty until first insert).
@@ -915,9 +952,14 @@ impl std::fmt::Debug for Vm {
 impl Vm {
     /// Creates a new VM with the supplied configuration.
     pub fn new(config: VmConfig) -> Self {
+        let mut shapes = ShapeTable::new();
+        let wk = crate::vm::wellknown::WellKnown::new(&mut shapes.atoms);
         Self {
             heap: Heap::new(config.max_heap_bytes),
-            shapes: ShapeTable::new(),
+            shapes,
+            wk,
+            key_scratch: String::new(),
+            reg_pool: Vec::new(),
             protos: Vec::new(),
             globals: FxHashMap::default(),
             global_consts: crate::fxhash::FxHashSet::default(),
@@ -927,6 +969,7 @@ impl Vm {
             active_new_target: None,
             global_epoch: 1,
             proto_epoch: 0,
+            regexp_fast: Default::default(),
             symbol_replace_key: None,
             regexp_proto_replace_epoch: u64::MAX,
             regexp_proto_has_custom_replace: false,
@@ -1022,7 +1065,6 @@ impl Vm {
             regexp_match_bag_shape: None,
             iter_result_shape: None,
             regex_cache: FxHashMap::default(),
-            regex_exec_cache: None,
             last_regexp_hit: None,
             regexp_results_cache: Vec::new(),
             pending_exception: None,
@@ -1219,6 +1261,7 @@ impl Vm {
             slot.call_ics = compiled.call_ics;
             slot.template_sites = compiled.template_sites;
             slot.has_loop = compiled.has_loop;
+            slot.observes_lexical_this = compiled.observes_lexical_this;
             slot.lazy_body = None;
         }
         self.stats.lazy_compilations += 1;
@@ -1560,6 +1603,7 @@ impl Vm {
         &mut self,
         entry_id: u32,
         this_val: JsValue,
+        new_target: JsValue,
     ) -> EcmaResult<JsValue> {
         self.pending_exception = None;
         let reg_count = self
@@ -1568,6 +1612,11 @@ impl Vm {
             .map_or(1, |p| p.reg_count);
         let frame = Frame::new(entry_id, 0, reg_count as usize, this_val);
         let frame_idx = self.push_frame(frame)?;
+        if !new_target.is_undefined()
+            && let Some(extras) = self.frames.extras_or_alloc(frame_idx)
+        {
+            extras.new_target = new_target;
+        }
         let res = self.run_frame_loop(frame_idx);
         let _ = self.pop_frame();
         match res {
@@ -1579,13 +1628,15 @@ impl Vm {
     }
 
     /// Parses, compiles, and evaluates an ECMAScript script source string,
-    /// optionally forcing strict mode and overriding `this` (used by direct
-    /// and indirect `eval`).
+    /// optionally forcing strict mode (used by direct and indirect `eval`).
+    /// A direct `eval` passes the caller's `(this, new.target)` in `caller`, and
+    /// `allow_new_target` when the calling code can name `new.target`.
     pub(crate) fn eval_source_with_strict(
         &mut self,
         source: &str,
         strict: bool,
-        this_val: Option<JsValue>,
+        caller: Option<(JsValue, JsValue)>,
+        allow_new_target: bool,
     ) -> EcmaResult<JsValue> {
         let strict_source;
         let eval_src = if !strict {
@@ -1599,7 +1650,15 @@ impl Vm {
             &strict_source
         };
         self.pending_exception = None;
-        let mut program = Parser::parse_source(eval_src)?;
+        let mut program = Parser::parse_direct_eval_source(
+            eval_src,
+            false,
+            false,
+            false,
+            allow_new_target,
+            false,
+            &[],
+        )?;
         if strict && !program.body.is_empty() {
             program.body.insert(1, Self::void_zero_stmt());
         }
@@ -1624,8 +1683,8 @@ impl Vm {
         if !program.is_module && !is_strict_eval {
             self.predeclare_script_vars(&program, false)?;
         }
-        if let Some(tv) = this_val {
-            self.run_script_with_this(base_id + entry_id, tv)
+        if let Some((this_val, new_target)) = caller {
+            self.run_script_with_this(base_id + entry_id, this_val, new_target)
         } else {
             self.run_script(base_id + entry_id)
         }
@@ -2240,97 +2299,25 @@ impl Vm {
         );
     }
 
-    /// Looks up the single-entry regex match/capture cache for `(regex, input, start_byte)`.
-    #[inline]
-    pub(crate) fn lookup_regex_exec_cache(
-        &self,
-        regex: &std::sync::Arc<regexr::Regex>,
-        input: Handle,
-        start_byte: usize,
-    ) -> Option<(bool, Option<&[OptCaptureSpan]>)> {
-        let c = self.regex_exec_cache.as_ref()?;
-        if std::sync::Arc::ptr_eq(&c.regex, regex) && c.input == input && c.start_byte == start_byte
-        {
-            Some((c.matched, c.spans.as_deref()))
-        } else {
-            None
-        }
-    }
-
-    /// Returns `(start_byte, matched, spans)` if the cache entry matches `(regex, input)`.
-    #[inline]
-    pub(crate) fn lookup_regex_exec_cache_entry(
-        &self,
-        regex: &std::sync::Arc<regexr::Regex>,
-        input: Handle,
-    ) -> Option<(usize, bool, Option<&[OptCaptureSpan]>)> {
-        let c = self.regex_exec_cache.as_ref()?;
-        if std::sync::Arc::ptr_eq(&c.regex, regex) && c.input == input {
-            Some((c.start_byte, c.matched, c.spans.as_deref()))
-        } else {
-            None
-        }
-    }
-
-    /// Updates the single-entry regex match/capture cache (cleared on every GC cycle).
-    /// Never downgrades an existing `Some(spans)` entry to `None` for the same key.
-    #[inline]
-    pub(crate) fn store_regex_exec_cache(
-        &mut self,
-        regex: std::sync::Arc<regexr::Regex>,
-        input: Handle,
-        start_byte: usize,
-        matched: bool,
-        spans: Option<Vec<Option<(usize, usize)>>>,
-    ) {
-        let spans = match spans {
-            Some(s) => Some(s),
-            None => match self.regex_exec_cache.take() {
-                Some(prev)
-                    if prev.input == input
-                        && prev.start_byte == start_byte
-                        && std::sync::Arc::ptr_eq(&prev.regex, &regex)
-                        && prev.spans.is_some() =>
-                {
-                    prev.spans
-                }
-                _ => None,
-            },
-        };
-        self.regex_exec_cache = Some(RegexExecCache {
-            regex,
-            input,
-            start_byte,
-            matched,
-            spans,
-        });
-    }
-
-    /// Looks up the 256-slot content-keyed `RegExpResultsCache` for `(regex, input, start_byte)`.
-    #[inline]
-    pub(crate) fn lookup_regexp_results_cache(
-        &self,
-        regex: &std::sync::Arc<regexr::Regex>,
-        input: &str,
-        start_byte: usize,
-    ) -> Option<(bool, Option<&[OptCaptureSpan]>)> {
-        lookup_regexp_results_cache_slice(&self.regexp_results_cache, regex, input, start_byte)
-    }
-
     /// Inserts or updates a slot in the lazy 256-slot content-keyed `RegExpResultsCache`.
     /// Never downgrades an existing `Some(spans)` entry to `None` for the same key.
     #[inline]
     pub(crate) fn store_regexp_results_cache(
         &mut self,
         regex: &std::sync::Arc<regexr::Regex>,
-        input: &str,
+        subject: Handle,
         start_byte: usize,
         matched: bool,
-        spans: Option<Vec<OptCaptureSpan>>,
+        spans: Option<&[OptCaptureSpan]>,
     ) {
-        if input.len() > 128 {
+        let Some(input) = self
+            .heap
+            .js_string(subject)
+            .and_then(crate::heap::JsString::as_flat_str)
+            .filter(|s| s.len() <= 128)
+        else {
             return;
-        }
+        };
         if self.regexp_results_cache.is_empty() {
             self.regexp_results_cache.resize_with(256, || None);
         }
@@ -2355,10 +2342,10 @@ impl Vm {
             None => (false, 0u8, [None; 8], None),
             Some(v) if v.len() <= 8 => {
                 let mut arr = [None; 8];
-                arr[..v.len()].copy_from_slice(&v);
+                arr[..v.len()].copy_from_slice(v);
                 (true, v.len() as u8, arr, None)
             }
-            Some(v) => (true, 0u8, [None; 8], Some(v.into_boxed_slice())),
+            Some(v) => (true, 0u8, [None; 8], Some(v.into())),
         };
         if let Some(cell) = self.regexp_results_cache.get_mut(slot) {
             if let Some(entry) = cell.as_mut() {
@@ -2719,7 +2706,10 @@ impl Vm {
             | crate::value::HeapKind::SharedArrayBuffer
             | crate::value::HeapKind::DataView
             | crate::value::HeapKind::WeakRef
-            | crate::value::HeapKind::FinalizationRegistry => {
+            | crate::value::HeapKind::FinalizationRegistry
+            | crate::value::HeapKind::Promise
+            | crate::value::HeapKind::Generator
+            | crate::value::HeapKind::Iterator => {
                 if let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&obj).copied() {
                     return Ok(bag);
                 }
@@ -2934,6 +2924,11 @@ impl Vm {
     /// Installs or clears the optional wall-clock watchdog callback.
     pub fn set_watchdog(&mut self, watchdog: Option<Box<dyn Fn() -> bool>>) {
         self.watchdog = watchdog;
+        // Direct native calls skip the watchdog, so publish or withdraw them here.
+        #[cfg(feature = "jit")]
+        for proto_id in 0..self.jit_direct_targets.len() {
+            self.update_direct_call_target(proto_id as u32);
+        }
     }
 
     /// Checks the optional wall-clock watchdog, returning [`EcmaError::Timeout`] if triggered.
@@ -2983,22 +2978,25 @@ impl Vm {
             *slot = DirectCallTarget::default();
             return;
         };
-        let eligible = !proto.is_generator
+        // A direct call pushes a plain `FRAME_JIT` record: no rest array, no `arguments`
+        // object, no suspension, and no `FrameExtras` (`try`/`with` state), which the
+        // native return path would leak. Class constructors must throw without `new`.
+        // Arrows that capture `this` never carry `FN_FLAG_DIRECT`, so the caller guard
+        // rejects them. Native code cannot run the watchdog closure on a call.
+        let eligible = self.watchdog.is_none()
+            && !proto.is_generator
             && !proto.is_async
             && !proto.has_rest
-            && !proto.is_arrow
+            && !proto.is_class_ctor
             && proto.arguments_reg.is_none()
             && !proto.code.iter().any(|op| {
                 matches!(
                     op,
-                    OpCode::PushContext { .. }
-                        | OpCode::PopContext
-                        | OpCode::CopyContext
-                        | OpCode::MakeClosure { .. }
-                        | OpCode::LoadNewTarget { .. }
-                        | OpCode::PushTry { .. }
+                    OpCode::PushTry { .. }
                         | OpCode::PopTry
                         | OpCode::EndFinally { .. }
+                        | OpCode::PushWith { .. }
+                        | OpCode::PopWith
                 )
             });
         let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
@@ -3022,7 +3020,7 @@ impl Vm {
             fn_ptr,
             reg_count: u32::from(proto.reg_count),
             param_count: u32::from(proto.param_count),
-            is_strict: u32::from(proto.is_strict),
+            is_strict: u32::from(proto.is_strict || proto.is_arrow),
             global_ics_ptr,
             global_ics_len,
         };
@@ -3197,6 +3195,7 @@ impl Vm {
             roots.push(nt);
         }
         roots.extend(self.temp_roots.iter().copied());
+        roots.extend(self.regexp_fast.roots());
         let active_top = self.reg_top.min(self.reg_stack.len());
         roots.extend(self.reg_stack[..active_top].iter().copied());
         self.frames.push_roots(roots);
@@ -3244,6 +3243,36 @@ impl Vm {
                     roots.push(JsValue::from_handle(*promise));
                     roots.push(*thenable);
                     roots.push(*then_fn);
+                }
+                Microtask::AsyncGen {
+                    result,
+                    generator,
+                    job,
+                    value,
+                    ..
+                } => {
+                    if let Some(result) = result {
+                        roots.push(JsValue::from_handle(*result));
+                    }
+                    roots.push(JsValue::from_handle(*generator));
+                    if let Some(target) = job.target() {
+                        roots.push(JsValue::from_handle(target));
+                    }
+                    roots.push(*value);
+                }
+                Microtask::ForwardPromise { promise, value, .. } => {
+                    roots.push(JsValue::from_handle(*promise));
+                    roots.push(*value);
+                }
+                Microtask::AllElement {
+                    cap_promise,
+                    results,
+                    value,
+                    ..
+                } => {
+                    roots.push(JsValue::from_handle(*cap_promise));
+                    roots.push(JsValue::from_handle(*results));
+                    roots.push(*value);
                 }
             }
         }
@@ -3413,7 +3442,6 @@ impl Vm {
     }
 
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
-        self.regex_exec_cache = None;
         self.last_regexp_hit = None;
         self.array_props.retain(|arr, _| self.heap.is_live(*arr));
         self.array_props_len = self.array_props.len() as u64;
@@ -3809,7 +3837,7 @@ impl Vm {
         }
     }
 
-    /// Returns the GC-rooted string handle for `(proto_id, idx)`, allocating and caching it once.
+    /// Returns the GC-rooted handle for the string or BigInt constant `(proto_id, idx)`, caching it.
     #[inline]
     pub(crate) fn get_or_alloc_const_string(
         &mut self,
@@ -3827,14 +3855,17 @@ impl Vm {
         {
             return Ok(h);
         }
-        let s = match self.protos.get(p_idx).and_then(|p| p.constants.get(c_idx)) {
-            Some(Constant::String(s)) => s.to_string(),
-            _ => String::new(),
+        let val = match self.protos.get(p_idx).and_then(|p| p.constants.get(c_idx)) {
+            Some(&Constant::BigInt(n)) => self.heap.alloc_bigint(n)?,
+            Some(Constant::String(s)) => {
+                let s = s.to_string();
+                self.heap.alloc_string(s)?
+            }
+            _ => self.heap.alloc_string(String::new())?,
         };
-        let val = self.heap.alloc_string(s)?;
         let handle = val
             .as_handle()
-            .ok_or_else(|| EcmaError::TypeError("Expected string handle".into()))?;
+            .ok_or_else(|| EcmaError::TypeError("Expected heap constant handle".into()))?;
         if self.proto_str_cache.len() <= p_idx {
             self.proto_str_cache.resize_with(p_idx + 1, Vec::new);
         }
@@ -4585,7 +4616,11 @@ mod tests {
             })();
             "#,
         )?;
+        // The script stays below the nursery budget: stress mode asks for the minor GC.
+        // It is off during `eval`, so the dead objects are still young.
+        realm.vm_mut().heap.set_gc_stress(true);
         let reclaimed = realm.vm_mut().collect_garbage_auto();
+        realm.vm_mut().heap.set_gc_stress(false);
         assert!(
             realm.vm().heap.minor_gc_runs() > before_minor,
             "expected minor GC to run"

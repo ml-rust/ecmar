@@ -160,30 +160,7 @@ const fn typed_array_proto_ic_tag(kind: crate::heap::TypedArrayKind) -> Option<u
     }
 }
 
-/// Computes the current valid element length of a `TypedArray`, handling
-/// `auto_length`, detached buffers, and shrunk out-of-bounds views.
-pub(crate) fn typed_array_current_length(
-    heap: &crate::heap::Heap,
-    ta: crate::heap::JsTypedArray,
-) -> Option<usize> {
-    if heap.array_buffer(ta.buffer).is_some_and(|b| b.detached) {
-        return None;
-    }
-    let buf_len = heap.buffer_bytes(ta.buffer).map(<[u8]>::len)?;
-    let width = ta.kind.byte_width();
-    if ta.auto_length {
-        if ta.byte_offset > buf_len {
-            return None;
-        }
-        return Some((buf_len - ta.byte_offset) / width);
-    }
-    let byte_len = ta.length.checked_mul(width)?;
-    let end = ta.byte_offset.checked_add(byte_len)?;
-    if end > buf_len {
-        return None;
-    }
-    Some(ta.length)
-}
+pub(crate) use crate::builtins::typed_array_current_length;
 
 /// Returns `true` if a `TypedArray`'s backing `ArrayBuffer` is immutable.
 pub(crate) fn typed_array_is_immutable(heap: &crate::heap::Heap, handle: Handle) -> bool {
@@ -1475,7 +1452,8 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(self.weak_map_proto, obj, name)
+                let proto = self.effective_builtin_proto(handle, self.weak_map_proto);
+                self.get_proto_property(proto, obj, name)
             }
             HeapKind::WeakSet => {
                 if self.array_props_len > 0
@@ -1484,7 +1462,8 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(self.weak_set_proto, obj, name)
+                let proto = self.effective_builtin_proto(handle, self.weak_set_proto);
+                self.get_proto_property(proto, obj, name)
             }
             HeapKind::WeakRef => {
                 if self.array_props_len > 0
@@ -1493,7 +1472,8 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(self.weak_ref_proto, obj, name)
+                let proto = self.effective_builtin_proto(handle, self.weak_ref_proto);
+                self.get_proto_property(proto, obj, name)
             }
             HeapKind::FinalizationRegistry => {
                 if self.array_props_len > 0
@@ -1502,10 +1482,17 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                self.get_proto_property(self.finalization_registry_proto, obj, name)
+                let proto = self.effective_builtin_proto(handle, self.finalization_registry_proto);
+                self.get_proto_property(proto, obj, name)
             }
             HeapKind::BigInt => self.get_proto_property(self.bigint_proto, obj, name),
             HeapKind::Iterator => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 let proto = crate::builtins::iterator_instance_proto(self, handle);
                 self.get_proto_property(proto, obj, name)
             }
@@ -1565,6 +1552,12 @@ impl Vm {
                 self.get_proto_property(re_proto, obj, name)
             }
             HeapKind::Generator => {
+                if self.array_props_len > 0
+                    && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                    && let Some(val) = self.read_bag_property(bag, name, obj)?
+                {
+                    return Ok(val);
+                }
                 let is_async = match self.heap.generator(handle) {
                     Some(g) => g.is_async,
                     _ => false,
@@ -2720,12 +2713,6 @@ impl Vm {
                 }
                 Ok(())
             }
-            HeapKind::Promise => {
-                let bag = self.ensure_promise_prop_bag(handle)?;
-                let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
-                Ok(())
-            }
-            HeapKind::Generator => Ok(()),
             HeapKind::Function => {
                 if name == "prototype" {
                     if let Some(ph) = val.as_handle() {
@@ -2938,7 +2925,10 @@ impl Vm {
             | HeapKind::SharedArrayBuffer
             | HeapKind::DataView
             | HeapKind::WeakRef
-            | HeapKind::FinalizationRegistry => {
+            | HeapKind::FinalizationRegistry
+            | HeapKind::Promise
+            | HeapKind::Generator
+            | HeapKind::Iterator => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
                 {
@@ -3636,13 +3626,19 @@ impl Vm {
                 let prop = self.to_property_key(key).into_owned();
                 self.set_prop_ic(obj, &prop, val, u32::MAX, 0)
             }
-            HeapKind::Promise => {
-                let name = self.to_property_key(key).into_owned();
-                let bag = self.ensure_promise_prop_bag(handle)?;
-                let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
-                Ok(())
-            }
-            HeapKind::RegExp => {
+            HeapKind::RegExp
+            | HeapKind::Promise
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::Generator
+            | HeapKind::Iterator => {
                 let name = self.to_property_key(key).into_owned();
                 self.set_prop_ic(obj, &name, val, u32::MAX, 0)
             }
@@ -4092,7 +4088,11 @@ impl Vm {
                 | CellRef::SharedArrayBuffer(_)
                 | CellRef::DataView(_)
                 | CellRef::WeakRef(_)
-                | CellRef::FinalizationRegistry(_),
+                | CellRef::FinalizationRegistry(_)
+                | CellRef::Promise(_)
+                | CellRef::RegExp(_)
+                | CellRef::Generator(_)
+                | CellRef::Iterator(_),
             ) => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
@@ -4314,7 +4314,7 @@ impl Vm {
             Some(CellRef::DataView(_)) => {
                 self.effective_builtin_proto(handle, self.data_view_proto.or(self.object_proto))
             }
-            _ => None,
+            _ => crate::builtins::get_proto_handle(self, handle),
         }
     }
 
@@ -4549,6 +4549,16 @@ impl Vm {
         let Some(handle) = obj.as_handle() else {
             return false;
         };
+        // Own properties of built-in instances live in a side bag.
+        if self.array_props_len > 0
+            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+            && self
+                .heap
+                .get_own_property(bag, &key_str, &self.shapes)
+                .is_some()
+        {
+            return true;
+        }
         if handle.kind() == HeapKind::Object {
             if self
                 .heap
@@ -4693,7 +4703,7 @@ impl Vm {
                     .or(self.function_proto)
                     .or(self.object_proto)
             }
-            _ => self.object_proto,
+            _ => crate::builtins::get_proto_handle(self, handle),
         };
         let mut guard = 0usize;
         while let Some(h) = cur {
@@ -4863,6 +4873,8 @@ impl Vm {
                 Ok(true)
             }
             HeapKind::Promise
+            | HeapKind::Generator
+            | HeapKind::Iterator
             | HeapKind::Map
             | HeapKind::Set
             | HeapKind::WeakMap

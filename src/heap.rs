@@ -50,6 +50,15 @@ use crate::shape::{ShapeId, ShapeTable, SlotAttrs};
 use crate::value::{Handle, HeapKind, JsValue};
 
 mod arena_store;
+/// Arena words of an ordinary object cell, read by JIT inline allocation.
+#[cfg(feature = "jit")]
+pub(crate) const OBJ_CELL_WORDS: u32 = arena_store::OBJ_CELL_WORDS;
+mod fn_cell;
+#[cfg(feature = "jit")]
+pub(crate) use fn_cell::{
+    FN_BOUND_NEW_TARGET_OFFSET, FN_BOUND_THIS_OFFSET, FN_STATE_ARROW_MASK, FN_STATE_BOUND_THIS,
+    FN_STATE_OFFSET,
+};
 mod host;
 mod view;
 
@@ -225,6 +234,26 @@ impl JsString {
             | Self::Shared { is_ascii, .. }
             | Self::Sliced { is_ascii, .. }
             | Self::Cons { is_ascii, .. } => *is_ascii,
+        }
+    }
+
+    /// Returns the UTF-8 bytes of a flat string without UTF-8 validation, or `None` for a rope.
+    #[inline]
+    pub fn as_flat_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Inline { buf, len, .. } => buf.get(..*len as usize),
+            Self::Flat { text, .. } => Some(text.as_bytes()),
+            Self::Shared { text, .. } => Some(text.as_bytes()),
+            Self::Sliced {
+                parent,
+                byte_start,
+                byte_len,
+                ..
+            } => {
+                let start = *byte_start as usize;
+                parent.as_bytes().get(start..start + *byte_len as usize)
+            }
+            Self::Cons { .. } => None,
         }
     }
 
@@ -715,6 +744,60 @@ pub enum PromiseState {
     Rejected(JsValue),
 }
 
+/// Internal reaction of an async generator or async-from-sync iterator, in place of a
+/// pair of native closures.
+#[derive(Debug, Clone, Copy)]
+pub enum AsyncGenJob {
+    /// Settle the promise returned by `next`, `return` or `throw`, then run the next
+    /// request. Runs as soon as the step promise settles, with no job of its own.
+    Settle {
+        /// Request promise.
+        out: Handle,
+    },
+    /// Settle `to` like the step promise that replaced it. Runs with no job of its own.
+    Chain {
+        /// Step promise waiting for the next step.
+        to: Handle,
+    },
+    /// Continue a `return` whose value was awaited at a `yield`.
+    ResumeReturn,
+    /// Complete a delegated `return` whose value was awaited a second time.
+    FinishReturn,
+    /// Complete a `return` on a generator that is not running its body.
+    AwaitReturn,
+    /// Build the iterator result of an async-from-sync iterator from the awaited value.
+    /// The reaction's `generator` is the sync iterator.
+    FromSync {
+        /// `done` of the sync step.
+        done: bool,
+        /// Close the sync iterator when the value rejects.
+        close: bool,
+    },
+    /// Continue after the awaited result of a delegated `return`.
+    ReturnDelegate,
+    /// Continue after the awaited result of a delegated `throw`.
+    ThrowDelegate {
+        /// Register receiving the delegated iterator result.
+        step_reg: u16,
+        /// Instruction after the `yield*` loop.
+        done_pc: u32,
+    },
+    /// Throw after closing a delegated iterator that has no `throw` method.
+    CloseThenThrow,
+}
+
+impl AsyncGenJob {
+    /// Returns the promise this job settles directly, for GC tracing.
+    #[inline]
+    pub(crate) fn target(self) -> Option<Handle> {
+        match self {
+            Self::Settle { out } => Some(out),
+            Self::Chain { to } => Some(to),
+            _ => None,
+        }
+    }
+}
+
 /// Handler registered on a `Promise` for `then`/`catch` or suspended `await`.
 #[derive(Debug, Clone)]
 pub enum PromiseReaction {
@@ -731,6 +814,31 @@ pub enum PromiseReaction {
     Await {
         /// Continuation identifier stored in the VM.
         continuation_id: u64,
+    },
+    /// A pending promise that adopted this native promise.
+    Forward {
+        /// Promise to settle the same way.
+        promise: Handle,
+    },
+    /// Next step of an async generator.
+    AsyncGen {
+        /// Derived promise settled by the job's outcome, if anything observes it.
+        result: Option<Handle>,
+        /// Generator the job continues.
+        generator: Handle,
+        /// What to do with the settlement.
+        job: AsyncGenJob,
+    },
+    /// Element of a built-in `Promise.all` over a native promise.
+    AllElement {
+        /// Capability promise of the `Promise.all` call.
+        cap_promise: Handle,
+        /// Result array.
+        results: Handle,
+        /// Element index in `results`.
+        index: u32,
+        /// Count of elements not yet fulfilled.
+        remaining: std::rc::Rc<std::cell::Cell<usize>>,
     },
 }
 
@@ -770,6 +878,10 @@ pub struct JsGenerator {
     pub state: GeneratorState,
     /// Whether this generator is an `async function*`.
     pub is_async: bool,
+    /// An async generator request is running.
+    pub busy: bool,
+    /// Async generator requests waiting to run: `(kind, argument, request promise)`.
+    pub requests: std::collections::VecDeque<(u8, JsValue, Handle)>,
 }
 
 /// ECMAScript `Promise` object.
@@ -794,10 +906,21 @@ fn canonical_number_bits(n: f64) -> u64 {
     }
 }
 
+/// Spreads the entropy of canonical number bits into the low bits.
+///
+/// Small integers differ only in the high bits of their IEEE-754 form, and `FxHasher`
+/// carries no high bit downward, so unmixed keys share one hash bucket. The mix is a
+/// bijection, so equality of mixed keys equals equality of the canonical bits.
+#[inline]
+const fn mix_number_bits(bits: u64) -> u64 {
+    let x = (bits ^ (bits >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^ (x >> 33)
+}
+
 /// Borrowed canonical `SameValueZero` lookup key (zero heap allocation).
 #[derive(Debug, Clone)]
 pub(crate) enum CollectionKeyRef<'a> {
-    /// Canonical IEEE-754 number bits (`-0.0` -> `+0.0`, all `NaN` -> canonical `NaN`).
+    /// Mixed canonical IEEE-754 number bits (`-0.0` -> `+0.0`, all `NaN` -> canonical `NaN`).
     Number(u64),
     /// UTF-8 string content compared by value, never handle identity.
     String(Cow<'a, str>),
@@ -812,7 +935,7 @@ impl<'a> CollectionKeyRef<'a> {
     #[inline]
     pub(crate) fn from_value(heap: &'a Heap, val: JsValue) -> Self {
         if let Some(n) = val.as_number() {
-            Self::Number(canonical_number_bits(n))
+            Self::Number(mix_number_bits(canonical_number_bits(n)))
         } else if let Some(s) = heap.as_str(val) {
             Self::String(s)
         } else if let Some(b) = heap.as_bigint(val) {
@@ -889,12 +1012,12 @@ impl CollectionIndex {
     }
 
     #[inline]
-    fn remove(&mut self, key: &OwnedCollectionKey) -> Option<usize> {
+    fn remove_ref(&mut self, key: &CollectionKeyRef<'_>) -> Option<usize> {
         match key {
-            OwnedCollectionKey::String(s) => self.strings.remove(s.as_str()),
-            OwnedCollectionKey::Number(bits) => self.numbers.remove(bits),
-            OwnedCollectionKey::BigInt(b) => self.bigints.remove(b),
-            OwnedCollectionKey::Bits(bits) => self.bits.remove(bits),
+            CollectionKeyRef::String(s) => self.strings.remove(s.as_ref()),
+            CollectionKeyRef::Number(bits) => self.numbers.remove(bits),
+            CollectionKeyRef::BigInt(b) => self.bigints.remove(b),
+            CollectionKeyRef::Bits(bits) => self.bits.remove(bits),
         }
     }
 
@@ -938,6 +1061,11 @@ impl CollectionIndex {
 pub struct CollectionEntries<T> {
     slots: Vec<Option<T>>,
     live_len: usize,
+    /// Insertion sequence number of each slot, ascending. An iterator stores the next
+    /// sequence number to visit, so compaction and `clear` never move its position.
+    seqs: Vec<usize>,
+    /// Sequence number of the next inserted entry. Never reset.
+    next_seq: usize,
 }
 
 impl<T> Default for CollectionEntries<T> {
@@ -945,6 +1073,8 @@ impl<T> Default for CollectionEntries<T> {
         Self {
             slots: Vec::new(),
             live_len: 0,
+            seqs: Vec::new(),
+            next_seq: 0,
         }
     }
 }
@@ -974,6 +1104,30 @@ impl<T> CollectionEntries<T> {
         self.slots.iter().flatten().nth(index)
     }
 
+    /// Returns the first live entry at or after the iteration position `from`, with the
+    /// position that follows it. A new iteration starts at position `0`.
+    #[inline]
+    pub fn next_from(&self, from: usize) -> Option<(usize, &T)> {
+        let start = self.seqs.partition_point(|&seq| seq < from);
+        let tail = self.slots.get(start..)?;
+        let (offset, entry) = tail
+            .iter()
+            .enumerate()
+            .find_map(|(i, slot)| slot.as_ref().map(|e| (i, e)))?;
+        let seq = *self.seqs.get(start + offset)?;
+        Some((seq + 1, entry))
+    }
+
+    #[inline]
+    fn push(&mut self, entry: T) -> usize {
+        let slot = self.slots.len();
+        self.slots.push(Some(entry));
+        self.seqs.push(self.next_seq);
+        self.next_seq += 1;
+        self.live_len += 1;
+        slot
+    }
+
     /// Iterates over all live entries in insertion order, skipping tombstones.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = &T> {
@@ -984,6 +1138,7 @@ impl<T> CollectionEntries<T> {
     #[inline]
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.seqs.clear();
         self.live_len = 0;
     }
 
@@ -997,16 +1152,19 @@ impl<T> CollectionEntries<T> {
     fn compact(&mut self, index: &mut CollectionIndex) {
         let mut new_slots = Vec::with_capacity(self.live_len);
         let mut remap = vec![usize::MAX; self.slots.len()];
-        for (old_idx, slot) in self.slots.drain(..).enumerate() {
+        let mut new_seqs = Vec::with_capacity(self.live_len);
+        for (old_idx, (slot, seq)) in self.slots.drain(..).zip(self.seqs.drain(..)).enumerate() {
             if let Some(entry) = slot {
                 let new_idx = new_slots.len();
                 new_slots.push(Some(entry));
+                new_seqs.push(seq);
                 if let Some(mapped) = remap.get_mut(old_idx) {
                     *mapped = new_idx;
                 }
             }
         }
         self.slots = new_slots;
+        self.seqs = new_seqs;
         index.remap(&remap);
     }
 }
@@ -1055,16 +1213,14 @@ impl JsMap {
         key: JsValue,
         value: JsValue,
     ) {
-        let slot = self.entries.slots.len();
-        self.entries.slots.push(Some((key, value)));
-        self.entries.live_len += 1;
+        let slot = self.entries.push((key, value));
         self.index.insert(owned_key, slot);
     }
 
-    /// Removes the entry identified by `owned_key`, leaving a tombstone and compacting if sparse.
+    /// Removes the entry identified by `key`, leaving a tombstone and compacting if sparse.
     #[inline]
-    pub(crate) fn remove_by_owned_key(&mut self, owned_key: &OwnedCollectionKey) -> bool {
-        let Some(slot) = self.index.remove(owned_key) else {
+    pub(crate) fn remove_by_key(&mut self, key: &CollectionKeyRef<'_>) -> bool {
+        let Some(slot) = self.index.remove_ref(key) else {
             return false;
         };
         if let Some(entry) = self.entries.slots.get_mut(slot)
@@ -1104,16 +1260,14 @@ impl JsSet {
     /// Appends a new unique `value` and registers `owned_key` in the hash index.
     #[inline]
     pub(crate) fn insert_new_with_key(&mut self, owned_key: OwnedCollectionKey, value: JsValue) {
-        let slot = self.entries.slots.len();
-        self.entries.slots.push(Some(value));
-        self.entries.live_len += 1;
+        let slot = self.entries.push(value);
         self.index.insert(owned_key, slot);
     }
 
-    /// Removes the entry identified by `owned_key`, leaving a tombstone and compacting if sparse.
+    /// Removes the entry identified by `key`, leaving a tombstone and compacting if sparse.
     #[inline]
-    pub(crate) fn remove_by_owned_key(&mut self, owned_key: &OwnedCollectionKey) -> bool {
-        let Some(slot) = self.index.remove(owned_key) else {
+    pub(crate) fn remove_by_key(&mut self, key: &CollectionKeyRef<'_>) -> bool {
+        let Some(slot) = self.index.remove_ref(key) else {
             return false;
         };
         if let Some(entry) = self.entries.slots.get_mut(slot)
@@ -1371,21 +1525,21 @@ pub enum IteratorSource {
     String {
         /// Source string text.
         text: String,
-        /// Next character index.
+        /// Byte offset of the next character in `text`.
         index: usize,
     },
     /// Iterates `[key, value]` entries of a `Map`.
     Map {
         /// Backing map handle.
         map: Handle,
-        /// Next entry index.
+        /// Next iteration position (see [`CollectionEntries::next_from`]).
         index: usize,
     },
     /// Iterates values of a `Set`.
     Set {
         /// Backing set handle.
         set: Handle,
-        /// Next entry index.
+        /// Next iteration position (see [`CollectionEntries::next_from`]).
         index: usize,
     },
     /// Lazily maps each element yielded by `source`.
@@ -1431,6 +1585,13 @@ pub enum IteratorSource {
         /// Currently active inner iterator, if any.
         inner: Option<JsValue>,
     },
+    /// `CreateAsyncFromSyncIterator`: awaits the values of a sync iterator.
+    AsyncFromSync {
+        /// Sync iterator object.
+        sync: JsValue,
+        /// Captured `next` method, or `undefined` when the engine steps `sync` itself.
+        next: JsValue,
+    },
 }
 
 /// ECMAScript `Iterator` helper object.
@@ -1461,8 +1622,27 @@ pub struct JsRegExp {
     pub last_index: usize,
     /// Compiled `regexr` matcher.
     pub regex: std::sync::Arc<regexr::Regex>,
-    /// Whether the pattern declares any named capture groups.
-    pub has_named_groups: bool,
+    /// Data derived from the compiled pattern, shared by every object that compiled it.
+    pub info: std::sync::Arc<RegExpInfo>,
+}
+
+/// Data derived once from a compiled `RegExp` pattern.
+#[derive(Debug, Default)]
+pub struct RegExpInfo {
+    /// Named capture groups, or `None` when the pattern declares none.
+    pub groups: Option<NamedGroups>,
+    /// Start-anchored matcher for sticky use, built on first use. Holds `None` when the
+    /// pattern reads text before the match start and so cannot run on a suffix.
+    pub anchored: std::sync::OnceLock<Option<std::sync::Arc<regexr::Regex>>>,
+}
+
+/// The named capture groups of a pattern.
+#[derive(Debug)]
+pub struct NamedGroups {
+    /// Each distinct name with its capture indices, in order of first occurrence.
+    pub names: Box<[(String, Box<[usize]>)]>,
+    /// Shape of the `groups` object, or `None` when it must be built property by property.
+    pub shape: Option<ShapeId>,
 }
 
 /// Heap-allocated object variants managed by [`Heap`].
@@ -1563,7 +1743,10 @@ impl HeapObject {
                         .saturating_mul(VALUE_BYTES)
                 }
                 Self::Array(a) => a.len().saturating_mul(VALUE_BYTES),
-                Self::Function(_) => 8,
+                Self::Function(f) => f
+                    .captured_with_stack
+                    .as_ref()
+                    .map_or(0, |ws| ws.len().saturating_mul(VALUE_BYTES)),
                 Self::NativeFn(_) => 8,
                 Self::Promise(p) => p.reactions.len().saturating_mul(24),
                 Self::Map(m) => m.entries.len().saturating_mul(VALUE_BYTES * 2),
@@ -1715,21 +1898,45 @@ impl Heap {
     }
 
     /// Sets the embedder internal slot at heap index `idx`.
+    ///
+    /// Ignored when `idx` is not an allocated cell, so a stale handle cannot
+    /// attach a value to the next object at that offset.
     #[inline]
     pub(crate) fn set_embedder_slot(&mut self, idx: u32, val: u64) {
-        self.tables.embedder_slots.insert(idx, val);
+        if !self.gc.is_allocated(idx) {
+            return;
+        }
+        let words = self.arena_words();
+        if let Some(slot) = self.tables.embedder_slots_mut(words).get_mut(idx as usize) {
+            *slot = val;
+        }
+    }
+
+    /// Returns the arena length in words, the number of embedder slots.
+    fn arena_words(&self) -> usize {
+        self.gc.mask() as usize + 1
     }
 
     /// Reads the embedder internal slot at heap index `idx`, returning `0` if unset.
     #[inline]
     pub(crate) fn get_embedder_slot(&self, idx: u32) -> u64 {
-        self.tables.embedder_slots.get(&idx).copied().unwrap_or(0)
+        self.tables
+            .embedder_slots
+            .as_ref()
+            .and_then(|slots| slots.get(idx as usize))
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Stubbed raw embedder slots pointer (sparse in `SideTables::embedder_slots`).
+    /// Returns the base and length of the embedder slots, indexed by
+    /// [`Handle::index`], for fast host functions.
+    ///
+    /// The base stays valid for the life of the heap.
     #[inline]
     pub(crate) fn embedder_slots_raw(&mut self) -> (*mut u64, usize) {
-        (std::ptr::null_mut(), 0)
+        let words = self.arena_words();
+        let slots = self.tables.embedder_slots_mut(words);
+        (slots.as_mut_ptr(), slots.len())
     }
 
     /// Sets the `[[ArrayBufferMaxByteLength]]` internal slot for a growable `SharedArrayBuffer`.
@@ -1797,12 +2004,7 @@ impl Heap {
                     arena_store::sync_array_cell(&mut self.gc, cell, elems);
                 }
             }
-            Some(HeapKind::Function) => {
-                let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(f) = self.tables.functions.get(idx) {
-                    arena_store::sync_fn_cell(&mut self.gc, cell, f);
-                }
-            }
+            Some(HeapKind::Function) => fn_cell::sync_direct_flag(&mut self.gc, cell),
             Some(HeapKind::TypedArray) => {
                 arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
             }
@@ -1905,6 +2107,26 @@ impl Heap {
         std::ptr::null_mut()
     }
 
+    /// Returns the addresses that JIT inline object allocation reads and updates.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_alloc_state(
+        &mut self,
+        object_proto: Option<Handle>,
+    ) -> crate::jit::JitAllocState {
+        let nursery_budget = self.gc.policy().nursery_budget();
+        let (cursors, live_bytes, allocated_since_gc, gc_stress) = self.gc.inline_alloc_ptrs();
+        crate::jit::JitAllocState {
+            cursors,
+            live_bytes,
+            allocated_since_gc,
+            gc_stress,
+            side_bytes: std::ptr::addr_of!(self.side_bytes),
+            next_full_trigger: std::ptr::addr_of!(self.next_full_trigger),
+            nursery_budget,
+            object_proto: u64::from(object_proto.map_or(0, Handle::index)),
+        }
+    }
+
     /// Returns the number of bytes currently considered live on the heap.
     #[inline]
     pub fn live_bytes(&self) -> usize {
@@ -1923,6 +2145,8 @@ impl Heap {
         self.max_heap_bytes = max_heap_bytes;
         let live = self.live_bytes();
         self.next_full_trigger = Self::trigger_after_full_gc(live, 0, live, max_heap_bytes);
+        self.gc
+            .set_heap_budget(max_heap_bytes.saturating_sub(live) as u64);
     }
 
     /// Returns the number of completed mark-sweep GC cycles (major and minor combined).
@@ -1999,8 +2223,15 @@ impl Heap {
     #[inline]
     pub fn should_collect(&self) -> bool {
         self.max_heap_bytes > 0
-            && (self.gc.should_collect() == Some(Collection::Minor)
+            && (self.gc.gc_stress()
+                || self.gc.should_collect() == Some(Collection::Minor)
                 || self.live_bytes() >= self.next_full_trigger)
+    }
+
+    /// Turns stress mode on or off: every safepoint collects.
+    #[cfg(test)]
+    pub(crate) fn set_gc_stress(&mut self, on: bool) {
+        self.gc.set_gc_stress(on);
     }
 
     /// Checks whether adding `extra` bytes would exceed `max_heap_bytes`.
@@ -2127,6 +2358,9 @@ impl Heap {
                 if o.host_data.is_some() {
                     flags = flags.with(CellFlags::HAS_HOST_DATA);
                 }
+                if o.accessors.is_some() {
+                    flags = flags.with(CellFlags::HAS_SPARSE_DATA);
+                }
                 let init = CellInit::new(HeapKind::Object as u8)
                     .with_shape(o.shape.0)
                     .with_flags(flags)
@@ -2189,28 +2423,11 @@ impl Heap {
                 Ok(Handle::new(HeapKind::Array, cell))
             }
             HeapObject::Function(f) => {
-                let proto_id = f.proto_id;
-                let proto = f.proto.map_or(0, Handle::index);
-                let ctx = f.context.map_or(0, Handle::index);
-                let flags = if arena_store::fn_is_direct(&f) {
-                    arena_store::FN_FLAG_DIRECT
-                } else {
-                    CellFlags::NONE
-                };
-                let idx = self.tables.functions.alloc(f);
                 let init = CellInit::new(HeapKind::Function as u8)
-                    .with_shape(proto_id)
-                    .with_flags(flags)
-                    .with_proto(proto);
-                let cell = self
-                    .alloc_arena_cell(arena_store::FN_CELL_WORDS, init)
-                    .inspect_err(|_| {
-                        self.tables.functions.free(idx);
-                    })?;
-                self.gc
-                    .write_raw(cell, 1, crate::gc::header::encode_word1(proto, ctx));
-                self.gc
-                    .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                    .with_shape(f.proto_id)
+                    .with_proto(f.proto.map_or(0, Handle::index));
+                let cell = self.alloc_arena_cell(arena_store::FN_CELL_WORDS, init)?;
+                fn_cell::init(&mut self.gc, &mut self.tables, cell, f);
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 Ok(Handle::new(HeapKind::Function, cell))
             }
@@ -2451,7 +2668,6 @@ impl Heap {
     }
 
     /// Allocates an inline ASCII string without re-validating UTF-8 or ASCII.
-    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn alloc_inline_ascii(&mut self, bytes: &[u8]) -> EcmaResult<Handle> {
         debug_assert!(bytes.len() <= INLINE_STR_MAX_BYTES && bytes.is_ascii());
@@ -2788,6 +3004,28 @@ impl Heap {
         self.alloc_object_with_inline(proto, shape, &slots)
     }
 
+    /// Allocates an ordinary object with `shape` and every slot of that shape.
+    pub(crate) fn alloc_object_with_slots(
+        &mut self,
+        proto: Option<Handle>,
+        shape: ShapeId,
+        slots: &[JsValue],
+    ) -> EcmaResult<Handle> {
+        let handle = self.alloc_object_with_inline(proto, shape, slots)?;
+        for (slot, &val) in slots.iter().enumerate().skip(INLINE_PROP_SLOTS) {
+            self.grow_accounting(VALUE_BYTES)?;
+            arena_store::write_obj_slot(
+                &mut self.gc,
+                &mut self.tables,
+                handle.index(),
+                slot as u32,
+                val,
+            )
+            .map_err(|_| EcmaError::OutOfMemory)?;
+        }
+        Ok(handle)
+    }
+
     /// Marks an ordinary object as having been installed as a prototype.
     #[inline]
     pub(crate) fn mark_as_prototype(&mut self, handle: Handle) {
@@ -2888,6 +3126,8 @@ impl Heap {
         }
         elems.push(val);
         let new_len = elems.len();
+        // JIT code reads the length and element pointer cached in the cell.
+        arena_store::sync_array_cell(&mut self.gc, cell, elems);
         self.side_bytes = self.side_bytes.saturating_add(8);
         if val.as_handle().is_some() {
             self.gc.barrier(cell);
@@ -2912,6 +3152,7 @@ impl Heap {
             return None;
         }
         let popped = elems.pop()?;
+        arena_store::sync_array_cell(&mut self.gc, cell, elems);
         self.side_bytes = self.side_bytes.saturating_sub(8);
         Some(popped)
     }
@@ -3022,6 +3263,8 @@ impl Heap {
         if let Some(b) = self.array_buffer_mut(handle) {
             b.on_before_read = hook;
         }
+        // A hook can reallocate the store, so views drop their cached pointer.
+        self.sync_typed_arrays_for_buffer(handle);
     }
 
     /// Returns `true` if `cell` is an allocated `HeapKind::Object`.
@@ -3389,7 +3632,7 @@ impl Heap {
         arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, stored_val)
             .map_err(|_| EcmaError::OutOfMemory)?;
         self.tables
-            .put_accessor(cell, slot, desc_accessor_pair(&desc));
+            .put_accessor(&mut self.gc, cell, slot, desc_accessor_pair(&desc));
         self.gc.set_shape(cell, new_shape.0);
         self.gc.barrier(cell);
         Ok(slot)
@@ -3515,7 +3758,8 @@ impl Heap {
         } else {
             match shapes.find(ShapeId(self.gc.shape(cell)), key) {
                 Some((slot, attrs)) if attrs.is_accessor() => {
-                    self.tables.put_accessor(cell, slot, Some(pair));
+                    self.tables
+                        .put_accessor(&mut self.gc, cell, slot, Some(pair));
                     true
                 }
                 _ => false,
@@ -3661,6 +3905,7 @@ impl Heap {
         if new_pairs.is_empty() {
             self.tables.accessors.remove(&cell);
         } else {
+            arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_SPARSE_DATA, true);
             self.tables.accessors.insert(cell, Box::new(new_pairs));
         }
         self.gc.barrier(cell);
@@ -3850,8 +4095,12 @@ impl Heap {
         }
         arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, stored_val)
             .map_err(|_| EcmaError::OutOfMemory)?;
-        self.tables
-            .put_accessor(cell, slot, attrs.is_accessor().then_some(pair));
+        self.tables.put_accessor(
+            &mut self.gc,
+            cell,
+            slot,
+            attrs.is_accessor().then_some(pair),
+        );
         self.gc.set_shape(cell, new_shape.0);
         self.gc.barrier(cell);
         Ok(())
@@ -4336,6 +4585,8 @@ mod tests {
 
         let before = heap.live_bytes();
         let empty_re = FxHashMap::default();
+        // Two strings stay far below the nursery budget: stress mode asks for the minor GC.
+        heap.set_gc_stress(true);
         let reclaimed = heap.collect_minor_garbage(
             &[JsValue::from_handle(old_obj)],
             &FxHashMap::default(),

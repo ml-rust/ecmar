@@ -5,8 +5,58 @@ use crate::bytecode::{Constant, OpCode};
 use crate::compiler::scope::Compiler;
 use crate::error::{EcmaError, EcmaResult};
 
+/// Chain nodes compiled per recursive segment of a long chain.
+const CHAIN_SEGMENT: usize = 16;
+
 impl Compiler {
     pub(super) fn compile_expr(&mut self, expr: &Expr, dst: u16) -> EcmaResult<()> {
+        match self.precompiled {
+            Some((node, reg)) if node == std::ptr::from_ref(expr) as usize => {
+                self.precompiled = None;
+                self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
+                Ok(())
+            }
+            None if expr.spine_exceeds(2 * CHAIN_SEGMENT) => self.compile_long_chain(expr, dst),
+            _ => self.compile_expr_scoped(expr, dst),
+        }
+    }
+
+    /// Compiles a chain of any length with bounded recursion.
+    ///
+    /// The parser builds `a.b.c`, `a()()` and `a + b + c` in a loop, so they nest without
+    /// limit. This compiles inner segments first into one register, innermost outwards.
+    /// The chain child is always what a node evaluates first, so the order is unchanged.
+    #[inline(never)]
+    fn compile_long_chain(&mut self, expr: &Expr, dst: u16) -> EcmaResult<()> {
+        let mut cuts = Vec::new();
+        let mut parent = expr;
+        let mut length = 0usize;
+        while let Some(child) = parent.spine_child() {
+            length += 1;
+            // A call reads a member callee itself, so that node is never compiled alone.
+            let is_method = matches!(parent, Expr::Call { .. })
+                && matches!(child, Expr::Member { .. } | Expr::Index { .. });
+            if length >= CHAIN_SEGMENT && !is_method && child.spine_child().is_some() {
+                cuts.push(child);
+                length = 0;
+            }
+            parent = child;
+        }
+        let saved_regs = self.cur()?.next_reg;
+        let reg = self.alloc_temp()?;
+        let mut done = None;
+        while let Some(node) = cuts.pop() {
+            self.precompiled = done;
+            self.compile_expr_scoped(node, reg)?;
+            done = Some((std::ptr::from_ref(node) as usize, reg));
+        }
+        self.precompiled = done;
+        self.compile_expr_scoped(expr, dst)?;
+        self.cur_mut()?.restore_regs(saved_regs);
+        Ok(())
+    }
+
+    fn compile_expr_scoped(&mut self, expr: &Expr, dst: u16) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
         let res = self.compile_expr_inner(expr, dst);
         if let Ok(cur) = self.cur_mut() {
@@ -241,6 +291,10 @@ impl Compiler {
                         self.compile_expr(inner, tmp)?;
                     } else {
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
+                    }
+                    // AsyncGeneratorYield(? Await(value)).
+                    if self.cur()?.is_async {
+                        self.cur_mut()?.emit(OpCode::Await { dst: tmp, src: tmp });
                     }
                     self.cur_mut()?.emit(OpCode::Yield { dst, src: tmp });
                     Ok(())
@@ -1358,7 +1412,13 @@ impl Compiler {
         let b = self.alloc_temp()?;
         self.compile_expr(left, a)?;
         self.compile_expr(right, b)?;
-        let inst = match op {
+        self.cur_mut()?.emit(Self::binary_opcode(op, dst, a, b));
+        self.cur_mut()?.restore_regs(saved_regs);
+        Ok(())
+    }
+
+    fn binary_opcode(op: BinOp, dst: u16, a: u16, b: u16) -> OpCode {
+        match op {
             BinOp::Add => OpCode::Add { dst, a, b },
             BinOp::Sub => OpCode::Sub { dst, a, b },
             BinOp::Mul => OpCode::Mul { dst, a, b },
@@ -1382,10 +1442,7 @@ impl Compiler {
             BinOp::In => OpCode::In { dst, a, b },
             BinOp::Instanceof => OpCode::Instanceof { dst, a, b },
             BinOp::And | BinOp::Or | BinOp::Nullish => OpCode::Nop,
-        };
-        self.cur_mut()?.emit(inst);
-        self.cur_mut()?.restore_regs(saved_regs);
-        Ok(())
+        }
     }
 
     fn compile_simple_assign(&mut self, target: &Expr, value: &Expr, dst: u16) -> EcmaResult<()> {
@@ -1830,6 +1887,12 @@ impl Compiler {
             argc: 0,
             call_ic_idx,
         });
+        if self.cur()?.for_await_iters.contains(&iter_reg) {
+            self.cur_mut()?.emit(OpCode::Await {
+                dst: step_reg,
+                src: step_reg,
+            });
+        }
         let j_ret_nullish = self.cur_mut()?.emit(OpCode::JumpIfNullish {
             val: step_reg,
             target: 0,

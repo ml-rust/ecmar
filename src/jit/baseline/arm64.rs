@@ -2447,6 +2447,7 @@ mod tests {
             is_async: false,
             is_generator: false,
             is_arrow: false,
+            observes_lexical_this: false,
             is_strict: false,
             is_class_ctor: false,
             arguments_reg: None,

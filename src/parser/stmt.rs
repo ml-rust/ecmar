@@ -311,15 +311,24 @@ impl Parser {
         &mut self,
         f: impl FnOnce(&mut Self) -> EcmaResult<T>,
     ) -> EcmaResult<T> {
-        if self.depth >= MAX_PARSE_DEPTH {
-            return Err(EcmaError::SyntaxError(
-                "Maximum parser nesting depth exceeded".into(),
-            ));
-        }
-        self.depth += 1;
+        self.nest()?;
         let res = f(self);
         self.depth -= 1;
         res
+    }
+
+    /// Enters one level of syntax tree nesting. The caller restores `depth`.
+    pub(super) fn nest(&mut self) -> EcmaResult<()> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(Self::depth_error());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn depth_error() -> EcmaError {
+        EcmaError::SyntaxError("Maximum parser nesting depth exceeded".into())
     }
 
     /// Lexes and parses an ECMAScript source string into a [`Program`].
@@ -2792,6 +2801,10 @@ fn call_args_contain(args: &[CallArg], check: InitCheck) -> bool {
 }
 
 fn expr_contains(expr: &Expr, check: InitCheck) -> bool {
+    expr.any_along_spine(|node| node_contains(node, check))
+}
+
+fn node_contains(expr: &Expr, check: InitCheck) -> bool {
     match expr {
         Expr::Ident(name) => matches!(check, InitCheck::Arguments) && name == "arguments",
         Expr::Array(elems) => elems.iter().any(|e| match e {
@@ -2828,20 +2841,13 @@ fn expr_contains(expr: &Expr, check: InitCheck) -> bool {
             matches!(check, InitCheck::YieldExpr)
                 || arg.as_ref().is_some_and(|a| expr_contains(a, check))
         }
-        Expr::Binary { left, right, .. }
-        | Expr::Assign {
-            target: left,
-            value: right,
-            ..
+        // Chain children are visited by the caller.
+        Expr::Binary { right, .. } => expr_contains(right, check),
+        Expr::Index { index, .. } => expr_contains(index, check),
+        Expr::Assign { target, value, .. } => {
+            expr_contains(target, check) || expr_contains(value, check)
         }
-        | Expr::Index {
-            object: left,
-            index: right,
-            ..
-        } => expr_contains(left, check) || expr_contains(right, check),
-        Expr::HasPrivate { object, .. } | Expr::Member { object, .. } => {
-            expr_contains(object, check)
-        }
+        Expr::HasPrivate { object, .. } => expr_contains(object, check),
         Expr::Conditional {
             cond,
             then_expr,
@@ -2853,12 +2859,9 @@ fn expr_contains(expr: &Expr, check: InitCheck) -> bool {
         }
         Expr::Call { callee, args, .. } => {
             (matches!(check, InitCheck::SuperCall) && matches!(callee.as_ref(), Expr::Super))
-                || expr_contains(callee, check)
                 || call_args_contain(args, check)
         }
-        Expr::New { callee, args } => {
-            expr_contains(callee, check) || call_args_contain(args, check)
-        }
+        Expr::New { args, .. } => call_args_contain(args, check),
         Expr::Sequence(exprs) => exprs.iter().any(|e| expr_contains(e, check)),
         _ => false,
     }
@@ -3200,6 +3203,18 @@ fn validate_private_names_expr<'a>(
     expr: &'a Expr,
     scopes: &mut Vec<HashSet<&'a str>>,
 ) -> EcmaResult<()> {
+    let mut result = Ok(());
+    expr.all_along_spine(|node| {
+        result = validate_private_names_node(node, scopes);
+        result.is_ok()
+    });
+    result
+}
+
+fn validate_private_names_node<'a>(
+    expr: &'a Expr,
+    scopes: &mut Vec<HashSet<&'a str>>,
+) -> EcmaResult<()> {
     match expr {
         Expr::Number(_)
         | Expr::BigInt(_)
@@ -3268,28 +3283,18 @@ fn validate_private_names_expr<'a>(
             }
             Ok(())
         }
-        Expr::Binary { left, right, .. }
-        | Expr::Assign {
-            target: left,
-            value: right,
-            ..
-        }
-        | Expr::Index {
-            object: left,
-            index: right,
-            ..
-        } => {
-            validate_private_names_expr(left, scopes)?;
-            validate_private_names_expr(right, scopes)
+        // Chain children are visited by the caller.
+        Expr::Binary { right, .. } => validate_private_names_expr(right, scopes),
+        Expr::Index { index, .. } => validate_private_names_expr(index, scopes),
+        Expr::Assign { target, value, .. } => {
+            validate_private_names_expr(target, scopes)?;
+            validate_private_names_expr(value, scopes)
         }
         Expr::HasPrivate { name, object } => {
             validate_private_names_expr(object, scopes)?;
             check_private_name_in_scope(name, scopes)
         }
-        Expr::Member {
-            object, property, ..
-        } => {
-            validate_private_names_expr(object, scopes)?;
+        Expr::Member { property, .. } => {
             if property.starts_with('#') {
                 check_private_name_in_scope(property, scopes)?;
             }
@@ -3304,8 +3309,7 @@ fn validate_private_names_expr<'a>(
             validate_private_names_expr(then_expr, scopes)?;
             validate_private_names_expr(else_expr, scopes)
         }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            validate_private_names_expr(callee, scopes)?;
+        Expr::Call { args, .. } | Expr::New { args, .. } => {
             for a in args {
                 match a {
                     CallArg::Value(e) | CallArg::Spread(e) => {

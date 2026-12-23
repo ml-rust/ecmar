@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use regexr::RegexBuilder;
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{HeapObject, JsRegExp, JsSymbol};
+use crate::heap::{DICT_MODE_THRESHOLD, HeapObject, JsRegExp, JsSymbol, NamedGroups, RegExpInfo};
+use crate::shape::{ShapeId, SlotAttrs};
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
 
@@ -20,7 +21,7 @@ static NEXT_SYMBOL_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_PATTERN_BYTES: usize = 16 * 1024;
 
 /// Maximum allowed `RegExp` input haystack length in bytes.
-const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum expanded HIR node count passed to `regexr::RegexBuilder::size_limit`.
 const REGEX_SIZE_LIMIT: u32 = 65_536;
@@ -598,18 +599,21 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
     let global = parsed.global;
     let sticky = parsed.sticky;
     let cache_key = (source.to_owned(), flags.clone());
-    let regex = if let Some(cached) = vm.regex_cache.get(&cache_key) {
-        Arc::clone(cached)
+    let (regex, info) = if let Some((regex, info)) = vm.regex_cache.get(&cache_key) {
+        (Arc::clone(regex), Arc::clone(info))
     } else {
-        let compiled = compile_regex_pattern(source, &parsed)?;
-        let arc = Arc::new(compiled);
+        let regex = Arc::new(compile_regex_pattern(source, &parsed)?);
+        let info = Arc::new(RegExpInfo {
+            groups: named_groups(vm, source),
+            anchored: std::sync::OnceLock::new(),
+        });
         if vm.regex_cache.len() < REGEX_CACHE_LIMIT {
-            vm.regex_cache.insert(cache_key.clone(), Arc::clone(&arc));
+            vm.regex_cache
+                .insert(cache_key.clone(), (Arc::clone(&regex), Arc::clone(&info)));
         }
-        arc
+        (regex, info)
     };
 
-    let has_named_groups = regex.capture_names().next().is_some();
     Ok(JsRegExp {
         source: cache_key.0,
         flags,
@@ -619,8 +623,39 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
         global,
         sticky,
         last_index: 0,
-        has_named_groups,
+        info,
         regex,
+    })
+}
+
+/// Collects the named groups of `source` and interns the shape of their `groups` object.
+fn named_groups(vm: &mut Vm, source: &str) -> Option<NamedGroups> {
+    let mut names: Vec<(String, Vec<usize>)> = Vec::new();
+    for (name, index) in collect_named_group_indices(source) {
+        match names.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, indices)) => indices.push(index),
+            None => names.push((name, vec![index])),
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut shape = (names.len() < DICT_MODE_THRESHOLD).then_some(ShapeId::ROOT);
+    for (name, _) in &names {
+        shape = shape.and_then(|from| {
+            let key = vm.shapes.atoms.key(name);
+            match vm.shapes.try_transition_key(from, key, SlotAttrs::DEFAULT) {
+                Ok((next, _, true)) => Some(next),
+                _ => None,
+            }
+        });
+    }
+    Some(NamedGroups {
+        names: names
+            .into_iter()
+            .map(|(name, indices)| (name, indices.into_boxed_slice()))
+            .collect(),
+        shape,
     })
 }
 
@@ -677,23 +712,22 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
     compile_regex_with_limits(&effective)
 }
 
-fn get_or_compile_sticky_anchored(
-    vm: &mut Vm,
+/// Returns the start-anchored matcher of a sticky regex, or `None` when the pattern needs
+/// the text before the match start.
+pub(super) fn sticky_anchored(
     regex: &regexr::Regex,
-    canonical_flags: &str,
-) -> EcmaResult<Arc<regexr::Regex>> {
-    let raw = regex.as_str();
-    let cache_key = (format!("\0sticky:{raw}"), canonical_flags.to_owned());
-    if let Some(cached) = vm.regex_cache.get(&cache_key) {
-        return Ok(Arc::clone(cached));
+    info: &RegExpInfo,
+) -> EcmaResult<Option<Arc<regexr::Regex>>> {
+    if let Some(anchored) = info.anchored.get() {
+        return Ok(anchored.clone());
     }
-    let anchored = format!(r"\A(?:{raw})");
-    let compiled = compile_regex_with_limits(&anchored)?;
-    let arc = Arc::new(compiled);
-    if vm.regex_cache.len() < REGEX_CACHE_LIMIT {
-        vm.regex_cache.insert(cache_key, Arc::clone(&arc));
-    }
-    Ok(arc)
+    let anchored = if left_context_kind(regex.as_str()) == LeftContextKind::None {
+        let source = format!(r"\A(?:{})", regex.as_str());
+        Some(Arc::new(compile_regex_with_limits(&source)?))
+    } else {
+        None
+    };
+    Ok(info.anchored.get_or_init(|| anchored).clone())
 }
 
 /// Validates a RegExp literal pattern and flags at parse time.
@@ -1181,7 +1215,11 @@ fn set_last_index_strict(vm: &mut Vm, rx: JsValue, val: JsValue) -> EcmaResult<(
     vm.set_property(rx, "lastIndex", val)
 }
 
-fn set_regexp_last_index_strict(vm: &mut Vm, handle: Handle, next: usize) -> EcmaResult<()> {
+pub(super) fn set_regexp_last_index_strict(
+    vm: &mut Vm,
+    handle: Handle,
+    next: usize,
+) -> EcmaResult<()> {
     let next_val = Vm::number_to_value(next as f64);
     if vm.array_props_len > 0
         && let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&handle).copied()
@@ -1228,7 +1266,7 @@ fn get_regexp_last_index_value(vm: &mut Vm, rx: JsValue) -> EcmaResult<JsValue> 
     vm.get_property(rx, "lastIndex")
 }
 
-fn get_regexp_last_index(
+pub(super) fn get_regexp_last_index(
     vm: &mut Vm,
     this: JsValue,
     handle: Handle,
@@ -1308,6 +1346,18 @@ fn species_constructor(
     }
 }
 
+/// `ToString(val)` as a flat heap string. A string primitive is used in place.
+fn subject_string(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
+    if let Some(h) = val.as_handle()
+        && h.kind() == crate::value::HeapKind::String
+    {
+        let _ = vm.heap.flatten_string(h);
+        return Ok(val);
+    }
+    let s = to_string_checked(vm, val)?;
+    vm.heap.alloc_string(s)
+}
+
 fn regexp_exec_abstract(vm: &mut Vm, rx: JsValue, s_val: JsValue) -> EcmaResult<JsValue> {
     let exec = vm.get_property(rx, "exec")?;
     if Vm::is_callable_value(exec) {
@@ -1322,15 +1372,27 @@ fn regexp_exec_abstract(vm: &mut Vm, rx: JsValue, s_val: JsValue) -> EcmaResult<
     regexp_exec(vm, rx, &[s_val])
 }
 
-fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn regexp_symbol_match(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if !is_object_value(this) {
         return Err(EcmaError::TypeError(
             "RegExp.prototype[Symbol.match] called on non-object".into(),
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = to_string_checked(vm, s_raw)?;
-    let s_val = vm.heap.alloc_string(&s)?;
+    let s_val = subject_string(vm, s_raw)?;
+    if let Some(h) = crate::builtins::regexp_fast::unmodified(vm, this) {
+        if !vm.heap.regexp(h).is_some_and(|re| re.global) {
+            return regexp_exec(vm, this, &[s_val]);
+        }
+        if let Some(result) = crate::builtins::regexp_fast::match_global(vm, h, s_val)? {
+            return Ok(result);
+        }
+    }
+    let s = vm.format_value(s_val);
 
     let flags_val = get_regexp_flags(vm, this)?;
     let flags = to_string_checked(vm, flags_val)?;
@@ -1365,15 +1427,23 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     }
 }
 
-fn regexp_symbol_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn regexp_symbol_search(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if !is_object_value(this) {
         return Err(EcmaError::TypeError(
             "RegExp.prototype[Symbol.search] called on non-object".into(),
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = to_string_checked(vm, s_raw)?;
-    let s_val = vm.heap.alloc_string(&s)?;
+    let s_val = subject_string(vm, s_raw)?;
+    if let Some(h) = crate::builtins::regexp_fast::unmodified(vm, this)
+        && let Some(result) = crate::builtins::regexp_fast::search(vm, h, s_val)?
+    {
+        return Ok(result);
+    }
 
     let prev_last_index = get_regexp_last_index_value(vm, this)?;
     let zero = JsValue::from_int(0);
@@ -1514,17 +1584,25 @@ pub(super) fn regexp_symbol_replace(
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = to_string_checked(vm, s_raw)?;
-    let s_val = vm.heap.alloc_string(&s)?;
-    let length_s = s.encode_utf16().count();
+    let s_val = subject_string(vm, s_raw)?;
 
     let replace_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let functional_replace = Vm::is_callable_value(replace_arg);
-    let replace_template = if functional_replace {
-        None
+    let template_val = if functional_replace {
+        replace_arg
     } else {
-        Some(to_string_checked(vm, replace_arg)?)
+        subject_string(vm, replace_arg)?
     };
+    // Coercion above can run user code, so the guard comes after it.
+    if let Some(h) = crate::builtins::regexp_fast::unmodified(vm, this)
+        && let Some(result) =
+            crate::builtins::regexp_fast::replace(vm, h, s_val, template_val, functional_replace)?
+    {
+        return Ok(result);
+    }
+    let s = vm.format_value(s_val);
+    let length_s = s.encode_utf16().count();
+    let replace_template = (!functional_replace).then(|| vm.format_value(template_val));
 
     let flags_val = get_regexp_prop(vm, this, "flags")?;
     let flags_str = to_string_checked(vm, flags_val)?;
@@ -1680,7 +1758,15 @@ fn regexp_string_iterator_next(
         .as_bool()
         .unwrap_or(false);
 
-    let match_val = regexp_exec_abstract(vm, matcher, s_val)?;
+    // An unmodified matcher steps without reading anything back from the result array.
+    let fast = crate::builtins::regexp_fast::unmodified(vm, matcher);
+    let (match_val, empty) = match fast {
+        Some(h) => {
+            let _ = s_val.as_handle().and_then(|sh| vm.heap.flatten_string(sh));
+            exec_to_array(vm, matcher, h, s_val)?
+        }
+        None => (regexp_exec_abstract(vm, matcher, s_val)?, false),
+    };
     if match_val.is_null() {
         vm.set_property(this, REGEXP_ITER_DONE, JsValue::from_bool(true))?;
         return crate::builtins::make_iter_result(vm, JsValue::undefined(), true);
@@ -1689,9 +1775,13 @@ fn regexp_string_iterator_next(
         vm.set_property(this, REGEXP_ITER_DONE, JsValue::from_bool(true))?;
         return crate::builtins::make_iter_result(vm, match_val, false);
     }
-    let match_str_val = vm.get_property(match_val, "0")?;
-    let match_str = to_string_checked(vm, match_str_val)?;
-    if match_str.is_empty() {
+    let empty = if fast.is_some() {
+        empty
+    } else {
+        let match_str_val = vm.get_property(match_val, "0")?;
+        to_string_checked(vm, match_str_val)?.is_empty()
+    };
+    if empty {
         let li_val = get_regexp_last_index_value(vm, matcher)?;
         let this_index = to_length_checked(vm, li_val)?;
         let s_str = to_string_checked(vm, s_val)?;
@@ -1708,8 +1798,7 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = to_string_checked(vm, s_raw)?;
-    let s_val = vm.heap.alloc_string(&s)?;
+    let s_val = subject_string(vm, s_raw)?;
 
     let default_ctor = vm
         .globals
@@ -1776,15 +1865,18 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     Ok(JsValue::from_handle(iter))
 }
 
-fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn regexp_symbol_split(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     if !is_object_value(this) {
         return Err(EcmaError::TypeError(
             "RegExp.prototype[Symbol.split] called on non-object".into(),
         ));
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let s = to_string_checked(vm, s_raw)?;
-    let s_val = vm.heap.alloc_string(&s)?;
+    let s_val = subject_string(vm, s_raw)?;
 
     let default_ctor = vm
         .globals
@@ -1792,6 +1884,23 @@ fn regexp_symbol_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let ctor = species_constructor(vm, this, default_ctor, "RegExp.prototype[Symbol.split]")?;
+    // The intrinsic splitter is unobservable. A `limit` needing coercion can run user code
+    // between construction and matching, so it takes the generic path.
+    let limit_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if crate::builtins::regexp_fast::is_intrinsic_ctor(vm, ctor)
+        && (limit_arg.is_undefined() || limit_arg.is_number())
+        && let Some(h) = crate::builtins::regexp_fast::unmodified(vm, this)
+    {
+        let lim = if limit_arg.is_undefined() {
+            u32::MAX
+        } else {
+            to_uint32_checked(vm, limit_arg)?
+        };
+        if let Some(result) = crate::builtins::regexp_fast::split(vm, h, s_val, lim)? {
+            return Ok(result);
+        }
+    }
+    let s = vm.format_value(s_val);
 
     let flags_val = get_regexp_flags(vm, this)?;
     let flags = to_string_checked(vm, flags_val)?;
@@ -6610,7 +6719,7 @@ fn build_effective_pattern(
     prefix
 }
 
-fn utf16_offset_to_byte_floor(s: &str, target_u16: usize) -> usize {
+pub(super) fn utf16_offset_to_byte_floor(s: &str, target_u16: usize) -> usize {
     let mut u16_pos = 0_usize;
     for (byte_idx, ch) in s.char_indices() {
         let width = ch.len_utf16();
@@ -6635,7 +6744,7 @@ type CaptureGroupsResult = ([Option<CaptureSpan>; 10], Option<CaptureSpan>);
 
 /// How much prefix before `start` a regex pattern needs when matching at `start > 0`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LeftContextKind {
+pub(super) enum LeftContextKind {
     /// No left-context assertions (`^`, `\b`, `\B`, lookbehind): `&input[start..]` is exact.
     None,
     /// Uses `^`, `\b`, or `\B` (no lookbehind): 1 UTF-8 char before `start` is exact in O(1).
@@ -6644,7 +6753,7 @@ enum LeftContextKind {
     Full,
 }
 
-fn left_context_kind(pattern: &str) -> LeftContextKind {
+pub(super) fn left_context_kind(pattern: &str) -> LeftContextKind {
     if pattern.contains("(?<=") || pattern.contains("(?<!") {
         return LeftContextKind::Full;
     }
@@ -6675,10 +6784,6 @@ fn left_context_kind(pattern: &str) -> LeftContextKind {
     LeftContextKind::None
 }
 
-pub(crate) fn has_left_context_assertion(pattern: &str) -> bool {
-    left_context_kind(pattern) != LeftContextKind::None
-}
-
 #[inline]
 fn prev_char_boundary(input: &str, start: usize) -> usize {
     let mut i = start.saturating_sub(1);
@@ -6690,7 +6795,7 @@ fn prev_char_boundary(input: &str, start: usize) -> usize {
 
 /// Searches `regex` in `input` starting at byte offset `start`, preserving left-context
 /// assertions (`^`, `\b`, `\B`, lookbehind) without O(N²) full-input re-scanning.
-fn find_from_offset(
+pub(super) fn find_from_offset(
     regex: &regexr::Regex,
     input: &str,
     start: usize,
@@ -6727,7 +6832,7 @@ fn find_from_offset(
 
 /// Captures `regex` in `input` starting at byte offset `start`, returning `(captures, slice_base)`
 /// so caller computes absolute offsets as `base + m.start()` / `base + m.end()`.
-fn captures_from_offset<'t>(
+pub(super) fn captures_from_offset<'t>(
     regex: &regexr::Regex,
     input: &'t str,
     start: usize,
@@ -6783,1108 +6888,139 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             "RegExp.prototype.test called on non-object".into(),
         ));
     }
-    let Some(h) = this.as_handle() else {
-        return Err(EcmaError::TypeError(
-            "RegExp.prototype.test called on non-object".into(),
-        ));
+    let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let s_val = subject_string(vm, s_raw)?;
+    // `RegExpExec` reads `exec`, so only an unmodified regex skips the lookup.
+    let Some(h) = crate::builtins::regexp_fast::unmodified(vm, this) else {
+        let result = regexp_exec_abstract(vm, this, s_val)?;
+        return Ok(JsValue::from_bool(!result.is_null()));
     };
-    if h.kind() != crate::value::HeapKind::RegExp {
-        let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
-        let s = to_string_checked(vm, s_raw)?;
-        let s_val = vm.heap.alloc_string(&s)?;
-        let res = regexp_exec_abstract(vm, this, s_val)?;
-        return Ok(JsValue::from_bool(!res.is_null()));
-    }
-    if let Some(arg0) = args.first().copied()
-        && let Some(ih) = arg0
-            .as_handle()
-            .filter(|ah| ah.kind() == crate::value::HeapKind::String)
-        && let Some(re) = vm.heap.regexp(h)
-        && !re.global
-        && !re.sticky
-    {
-        let regex = &re.regex;
-        type ResultsHitTuple = (usize, bool, bool, u8, [Option<(usize, usize)>; 8]);
-        let mut results_hit: Option<ResultsHitTuple> = None;
-        let cached = vm
-            .lookup_regex_exec_cache_entry(regex, ih)
-            .and_then(|(sb, matched, _)| (sb == 0).then_some(matched))
-            .or_else(|| {
-                vm.heap
-                    .as_str(arg0)
-                    .filter(|s| s.len() <= MAX_INPUT_BYTES)
-                    .and_then(|s| {
-                        let (matched, spans) = crate::vm::lookup_regexp_results_cache_slice(
-                            &vm.regexp_results_cache,
-                            regex,
-                            &s,
-                            0,
-                        )?;
-                        let mut buf = [None; 8];
-                        let (has_spans, spans_len) = match spans {
-                            Some(sp) if sp.len() <= buf.len() => {
-                                buf[..sp.len()].copy_from_slice(sp);
-                                (true, sp.len() as u8)
-                            }
-                            Some(_) | None => (false, 0),
-                        };
-                        results_hit = Some((
-                            std::ptr::from_ref(regex.as_ref()) as usize,
-                            matched,
-                            has_spans,
-                            spans_len,
-                            buf,
-                        ));
-                        Some(matched)
-                    })
-            });
-        match cached {
-            Some(false) => {
-                if let Some((regex_ptr, matched, has_spans, spans_len, spans)) = results_hit {
-                    vm.store_last_regexp_hit_raw(
-                        regex_ptr, ih, 0, matched, has_spans, spans_len, spans,
-                    );
-                }
-                return Ok(JsValue::from_bool(false));
-            }
-            Some(true) => {
-                let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
-                let reused = if let Some(m) = vm.last_regexp_match.as_mut()
-                    && m.pending_regex.as_ref().is_some_and(|(r, sb)| {
-                        *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
-                    }) {
-                    m.input = ih;
-                    m.start = 0;
-                    m.end = 0;
-                    m.groups = [None; 10];
-                    m.last_paren = None;
-                    true
-                } else {
-                    false
-                };
-                if !reused {
-                    let regex_arc = Arc::clone(regex);
-                    vm.record_regexp_match_lazy(ih, regex_arc, 0);
-                }
-                if let Some((rp, matched, has_spans, spans_len, spans)) = results_hit {
-                    vm.store_last_regexp_hit_raw(rp, ih, 0, matched, has_spans, spans_len, spans);
-                }
-                return Ok(JsValue::from_bool(true));
-            }
-            None => {}
-        }
-    }
-    let raw_last_index = match vm.heap.regexp(h) {
-        Some(re) => re.last_index,
-        _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
-    };
-    let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let str_handle = arg0
-        .as_handle()
-        .filter(|ah| ah.kind() == crate::value::HeapKind::String);
-    let is_str_handle = str_handle.is_some();
-    let owned_input = if is_str_handle {
-        None
-    } else {
-        Some(to_string_checked(vm, arg0)?)
-    };
-    // ES2024 §22.2.7.2.2 step 2: Read ToLength(Get(R, "lastIndex")) before
-    // snapshotting internal slots so `compile()` side-effects are observed.
-    let last_index = get_regexp_last_index(vm, this, h, raw_last_index)?;
-    let (regex, global, sticky, full_unicode, flags) = match vm.heap.regexp(h) {
-        Some(re) => (
-            Arc::clone(&re.regex),
-            re.global,
-            re.sticky,
-            re.flags.contains('u') || re.flags.contains('v'),
-            if re.sticky {
-                re.flags.clone()
-            } else {
-                String::new()
-            },
-        ),
-        _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
-    };
-    let sticky_anchored = if sticky && left_context_kind(regex.as_str()) == LeftContextKind::None {
-        Some(get_or_compile_sticky_anchored(vm, &regex, &flags)?)
-    } else {
-        None
-    };
-
-    enum TestOutcome {
-        TooLong,
-        BacktrackLimit,
-        NoMatch {
-            reset_last_index: bool,
-            cache_update: Option<(usize, bool)>,
-        },
-        Match {
-            start_byte: usize,
-            next_last_index: Option<usize>,
-            cache_update: Option<(usize, bool)>,
-        },
-    }
-
-    let stateful = global || sticky;
-    let cached_test = if !stateful || !sticky {
-        str_handle.and_then(|ih| {
-            let (sb, matched, spans) = vm.lookup_regex_exec_cache_entry(&regex, ih)?;
-            Some((
-                sb,
-                matched,
-                spans.and_then(|s| s.first().copied().flatten()),
-            ))
-        })
-    } else {
-        None
-    };
-    let outcome = {
-        let input_str = if owned_input.is_some() {
-            None
-        } else {
-            str_handle.and_then(|ah| vm.heap.flatten_string(ah))
-        };
-        let input: &str = owned_input.as_deref().or(input_str).unwrap_or("");
-        let is_ascii = input.is_ascii();
-        let input_u16_len = if is_ascii {
-            input.len()
-        } else {
-            input.encode_utf16().count()
-        };
-        if input.len() > MAX_INPUT_BYTES {
-            TestOutcome::TooLong
-        } else if !stateful {
-            let cache_hit = cached_test
-                .and_then(|(sb, matched, _)| (sb == 0).then_some(matched))
-                .or_else(|| {
-                    crate::vm::lookup_regexp_results_cache_slice(
-                        &vm.regexp_results_cache,
-                        &regex,
-                        input,
-                        0,
-                    )
-                    .map(|(matched, _)| matched)
-                });
-            match cache_hit {
-                Some(true) => TestOutcome::Match {
-                    start_byte: 0,
-                    next_last_index: None,
-                    cache_update: None,
-                },
-                Some(false) => TestOutcome::NoMatch {
-                    reset_last_index: false,
-                    cache_update: None,
-                },
-                None => match regex.try_is_match(input) {
-                    Ok(true) => TestOutcome::Match {
-                        start_byte: 0,
-                        next_last_index: None,
-                        cache_update: str_handle.map(|_| (0, true)),
-                    },
-                    Ok(false) => TestOutcome::NoMatch {
-                        reset_last_index: false,
-                        cache_update: str_handle.map(|_| (0, false)),
-                    },
-                    Err(_) => TestOutcome::BacktrackLimit,
-                },
-            }
-        } else if last_index > input_u16_len {
-            TestOutcome::NoMatch {
-                reset_last_index: true,
-                cache_update: None,
-            }
-        } else {
-            let start = if is_ascii {
-                ceil_char_boundary(input, last_index)
-            } else if full_unicode {
-                utf16_offset_to_byte_floor(input, last_index)
-            } else {
-                crate::builtins::string::utf16_offset_to_byte_ceil(input, last_index)
-            };
-            let cache_hit = if !sticky {
-                cached_test.and_then(|(sb, matched, first_span)| {
-                    if sb != start {
-                        None
-                    } else if !matched {
-                        Some(None)
-                    } else {
-                        first_span.map(Some)
-                    }
-                })
-            } else {
-                None
-            };
-            let advance = |abs_start: usize, abs_end: usize| {
-                let next_byte = if abs_start == abs_end && global {
-                    if abs_end == input.len() {
-                        input.len().saturating_add(1)
-                    } else {
-                        ceil_char_boundary(input, abs_end.saturating_add(1))
-                    }
-                } else {
-                    abs_end
-                };
-                if is_ascii {
-                    next_byte
-                } else if next_byte > input.len() {
-                    input_u16_len.saturating_add(1)
-                } else {
-                    crate::builtins::string::byte_to_utf16_offset(input, false, next_byte)
-                }
-            };
-            match cache_hit {
-                Some(Some((abs_start, abs_end))) => TestOutcome::Match {
-                    start_byte: start,
-                    next_last_index: Some(advance(abs_start, abs_end)),
-                    cache_update: None,
-                },
-                Some(None) => TestOutcome::NoMatch {
-                    reset_last_index: true,
-                    cache_update: None,
-                },
-                None => {
-                    let found = if let Some(anchored) = &sticky_anchored {
-                        anchored
-                            .try_find(&input[start..])
-                            .map(|opt| opt.map(|m| (start + m.start(), start + m.end())))
-                            .map_err(|_| ())
-                    } else {
-                        find_from_offset(&regex, input, start, sticky)
-                    };
-                    match found {
-                        Ok(Some((abs_start, abs_end))) if !sticky || abs_start == start => {
-                            TestOutcome::Match {
-                                start_byte: start,
-                                next_last_index: Some(advance(abs_start, abs_end)),
-                                cache_update: if !sticky {
-                                    str_handle.map(|_| (start, true))
-                                } else {
-                                    None
-                                },
-                            }
-                        }
-                        Ok(_) => TestOutcome::NoMatch {
-                            reset_last_index: true,
-                            cache_update: if !sticky {
-                                str_handle.map(|_| (start, false))
-                            } else {
-                                None
-                            },
-                        },
-                        Err(_) => TestOutcome::BacktrackLimit,
-                    }
-                }
-            }
-        }
-    };
-
-    match outcome {
-        TestOutcome::TooLong => Err(EcmaError::RangeError(
-            "RegExp input exceeds maximum allowed length".into(),
-        )),
-        TestOutcome::BacktrackLimit => {
-            if stateful {
-                set_regexp_last_index_strict(vm, h, 0)?;
-            }
-            Err(EcmaError::RangeError(
-                "RegExp backtracking limit exceeded".into(),
-            ))
-        }
-        TestOutcome::NoMatch {
-            reset_last_index,
-            cache_update,
-        } => {
-            if let Some((start_byte, matched)) = cache_update
-                && let Some(ih) = str_handle
-            {
-                if let Some(s) = vm
-                    .heap
-                    .flatten_string(ih)
-                    .filter(|s| s.len() <= 128)
-                    .map(str::to_owned)
-                {
-                    vm.store_regexp_results_cache(&regex, &s, start_byte, matched, None);
-                }
-                vm.store_regex_exec_cache(regex, ih, start_byte, matched, None);
-            }
-            if reset_last_index {
-                set_regexp_last_index_strict(vm, h, 0)?;
-            }
-            Ok(JsValue::from_bool(false))
-        }
-        TestOutcome::Match {
-            start_byte,
-            next_last_index,
-            cache_update,
-        } => {
-            if let Some((cache_start, matched)) = cache_update
-                && let Some(ih) = str_handle
-            {
-                if let Some(s) = vm
-                    .heap
-                    .flatten_string(ih)
-                    .filter(|s| s.len() <= 128)
-                    .map(str::to_owned)
-                {
-                    vm.store_regexp_results_cache(&regex, &s, cache_start, matched, None);
-                }
-                vm.store_regex_exec_cache(Arc::clone(&regex), ih, cache_start, matched, None);
-            }
-            let input_val = if is_str_handle {
-                arg0
-            } else {
-                vm.heap.alloc_string(owned_input.as_deref().unwrap_or(""))?
-            };
-            if let Some(ih) = input_val.as_handle() {
-                vm.record_regexp_match_lazy(ih, regex, start_byte);
-            }
-            if let Some(next) = next_last_index {
-                set_regexp_last_index_strict(vm, h, next)?;
-            }
-            Ok(JsValue::from_bool(true))
-        }
-    }
+    let mut spans = vm.regexp_fast.take_spans();
+    let matched =
+        crate::builtins::regexp_fast::builtin_exec(vm, this, h, s_val, &mut spans, false)?;
+    vm.regexp_fast.put_spans(spans);
+    Ok(JsValue::from_bool(matched))
 }
 
 pub(crate) fn regexp_exec(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = this.as_handle() else {
+    let Some(h) = this.as_handle().filter(|h| vm.heap.regexp(*h).is_some()) else {
         return Err(EcmaError::TypeError("Expected RegExp receiver".into()));
     };
-    if let Some(arg0) = args.first().copied()
-        && let Some(ih) = arg0
-            .as_handle()
-            .filter(|ah| ah.kind() == crate::value::HeapKind::String)
-    {
-        let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&h);
-        let fast_hit = if !has_own_props
-            && let Some(re) = vm.heap.regexp(h)
-            && !re.global
-            && !re.sticky
-            && !re.flags.contains('d')
-        {
-            let regex = &re.regex;
-            if let Some(hit) = vm.last_regexp_hit
-                && hit.regex_ptr == std::ptr::from_ref(regex.as_ref()) as usize
-                && hit.input == ih
-                && hit.start_byte == 0
-            {
-                if !hit.matched {
-                    return Ok(JsValue::null());
-                }
-                if hit.has_spans
-                    && hit.spans_len > 0
-                    && !re.has_named_groups
-                    && let Some(js_s) = vm.heap.js_string(ih)
-                    && let Some(s) = js_s.as_flat_str().filter(|st| st.is_ascii())
-                    && let Some((m0_start, _m0_end)) = hit.spans[0]
-                {
-                    let input_byte_len = s.len();
-                    let spans_len = hit.spans_len as usize;
-                    let spans = hit.spans;
-                    let mut bufs = [[0u8; crate::heap::INLINE_STR_MAX_BYTES]; 8];
-                    let mut all_valid = true;
-                    for i in 0..spans_len {
-                        if let Some((start, end)) = spans[i] {
-                            if end > input_byte_len || start > end {
-                                all_valid = false;
-                                break;
-                            }
-                            if !(start == 0 && end == input_byte_len) {
-                                let len = end - start;
-                                if len <= crate::heap::INLINE_STR_MAX_BYTES {
-                                    bufs[i][..len].copy_from_slice(&s.as_bytes()[start..end]);
-                                }
-                            }
-                        }
-                    }
-                    if all_valid {
-                        let regex_ptr = hit.regex_ptr;
-                        let needs_lazy_match = !vm.last_regexp_match.as_ref().is_some_and(|m| {
-                            m.input == ih
-                                && m.pending_regex.as_ref().is_some_and(|(r, sb)| {
-                                    *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
-                                })
-                        });
-                        let regex_arc = if needs_lazy_match {
-                            Some(Arc::clone(regex))
-                        } else {
-                            None
-                        };
-                        Some((m0_start, input_byte_len, spans_len, spans, bufs, regex_arc))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some((m0_start, input_byte_len, spans_len, spans, bufs, regex_arc)) = fast_hit {
-            let mut items = vm.heap.take_reusable_array_vec(spans_len);
-            for i in 0..spans_len {
-                let val = match spans[i] {
-                    None => JsValue::undefined(),
-                    Some((start, end)) => {
-                        if start == 0 && end == input_byte_len {
-                            arg0
-                        } else {
-                            let len = end - start;
-                            if len == 1 {
-                                vm.get_or_alloc_ascii_char(bufs[i][0])?
-                            } else if len <= crate::heap::INLINE_STR_MAX_BYTES
-                                && let Ok(slice_str) = std::str::from_utf8(&bufs[i][..len])
-                            {
-                                JsValue::from_handle(vm.heap.alloc_str(slice_str)?)
-                            } else {
-                                JsValue::from_handle(vm.heap.alloc_sliced_string(ih, start, end)?)
-                            }
-                        }
-                    }
-                };
-                items.push(val);
-            }
-            let arr_h = vm.heap.alloc_array(items)?;
-            vm.set_regexp_match(
-                arr_h,
-                u32::try_from(m0_start).unwrap_or(u32::MAX),
-                arg0,
-                JsValue::undefined(),
-            );
-            if let Some(re_arc) = regex_arc {
-                vm.record_regexp_match_lazy(ih, re_arc, 0);
-            }
-            return Ok(JsValue::from_handle(arr_h));
-        }
-        if !has_own_props
-            && let Some(re) = vm.heap.regexp(h)
-            && !re.global
-            && !re.sticky
-            && !re.flags.contains('d')
-        {
-            let regex = &re.regex;
-            let cached_no_match = vm
-                .lookup_last_regexp_hit(regex, ih, 0)
-                .is_some_and(|(matched, _)| !matched)
-                || vm
-                    .lookup_regex_exec_cache_entry(regex, ih)
-                    .is_some_and(|(sb, matched, _)| sb == 0 && !matched)
-                || vm
-                    .heap
-                    .as_str(arg0)
-                    .filter(|s| s.len() <= MAX_INPUT_BYTES)
-                    .is_some_and(|s| {
-                        crate::vm::lookup_regexp_results_cache_slice(
-                            &vm.regexp_results_cache,
-                            regex,
-                            &s,
-                            0,
-                        )
-                        .is_some_and(|(matched, _)| !matched)
-                    });
-            if cached_no_match {
-                return Ok(JsValue::null());
-            }
-        }
+    let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let s_val = subject_string(vm, s_raw)?;
+    exec_to_array(vm, this, h, s_val).map(|(result, _)| result)
+}
+
+/// `RegExpBuiltinExec` on a flat subject. Returns the result array or `null`, and whether
+/// the match was empty.
+fn exec_to_array(
+    vm: &mut Vm,
+    this: JsValue,
+    h: Handle,
+    s_val: JsValue,
+) -> EcmaResult<(JsValue, bool)> {
+    let mut spans = vm.regexp_fast.take_spans();
+    if !crate::builtins::regexp_fast::builtin_exec(vm, this, h, s_val, &mut spans, true)? {
+        vm.regexp_fast.put_spans(spans);
+        return Ok((JsValue::null(), false));
     }
-    let raw_last_index = match vm.heap.regexp(h) {
-        Some(re) => re.last_index,
-        _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
+    let (info, has_indices) = match vm.heap.regexp(h) {
+        Some(re) => (Arc::clone(&re.info), re.flags.contains('d')),
+        None => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
-    let arg0 = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let str_handle = arg0
-        .as_handle()
-        .filter(|ah| ah.kind() == crate::value::HeapKind::String);
-    let is_str_handle = str_handle.is_some();
-    let owned_input = if is_str_handle {
-        None
-    } else {
-        Some(to_string_checked(vm, arg0)?)
-    };
-
-    type ExecStatics = (
-        usize,
-        usize,
-        [Option<(usize, usize)>; 10],
-        Option<(usize, usize)>,
-    );
-    type ExecCacheUpdate = (usize, bool, Option<Vec<Option<(usize, usize)>>>);
-    #[allow(clippy::large_enum_variant)]
-    enum ExecSpans {
-        Inline([Option<(usize, usize)>; 16], usize),
-        Heap(Vec<Option<(usize, usize)>>),
-    }
-
-    impl ExecSpans {
-        fn from_slice(s: &[Option<(usize, usize)>]) -> Self {
-            let n = s.len();
-            if n <= 16 {
-                let mut arr = [None; 16];
-                arr[..n].copy_from_slice(s);
-                Self::Inline(arr, n)
-            } else {
-                Self::Heap(s.to_vec())
-            }
-        }
-
-        fn len(&self) -> usize {
-            match self {
-                Self::Inline(_, n) => *n,
-                Self::Heap(v) => v.len(),
-            }
-        }
-
-        fn as_slice(&self) -> &[Option<(usize, usize)>] {
-            match self {
-                Self::Inline(arr, n) => &arr[..*n],
-                Self::Heap(v) => v.as_slice(),
-            }
-        }
-    }
-
-    fn collect_spans(caps: &regexr::Captures<'_>, base: usize) -> ExecSpans {
-        let n = caps.len();
-        if n <= 16 {
-            let mut arr = [None; 16];
-            for (idx, slot) in arr.iter_mut().take(n).enumerate() {
-                *slot = caps.get(idx).map(|m| (base + m.start(), base + m.end()));
-            }
-            ExecSpans::Inline(arr, n)
-        } else {
-            let mut v = Vec::with_capacity(n);
-            for idx in 0..n {
-                v.push(caps.get(idx).map(|m| (base + m.start(), base + m.end())));
-            }
-            ExecSpans::Heap(v)
-        }
-    }
-
-    fn capture_groups_from_spans(spans: &[Option<CaptureSpan>]) -> CaptureGroupsResult {
-        let mut groups = [None; 10];
-        for (slot, span) in groups.iter_mut().zip(spans.iter().skip(1)) {
-            *slot = *span;
-        }
-        let last_paren = if spans.len() > 1 {
-            spans[spans.len() - 1]
-        } else {
-            None
-        };
-        (groups, last_paren)
-    }
-
-    #[allow(clippy::large_enum_variant)]
-    enum ExecOutcome {
-        TooLong,
-        BacktrackLimit,
-        NoMatch {
-            cache_update: Option<ExecCacheUpdate>,
-        },
-        Match {
-            match_index_u16: usize,
-            input_byte_len: usize,
-            statics: Option<ExecStatics>,
-            spans: ExecSpans,
-            next_last_index: Option<usize>,
-            cache_update: Option<ExecCacheUpdate>,
-        },
-    }
-
-    // ES2024 §22.2.7.2.2 step 2: Read ToLength(Get(R, "lastIndex")) before
-    // snapshotting internal slots so `compile()` side-effects are observed.
-    let raw_li = get_regexp_last_index(vm, this, h, raw_last_index)?;
-    let (regex, global, sticky, has_indices, full_unicode, flags) = match vm.heap.regexp(h) {
-        Some(re) => (
-            Arc::clone(&re.regex),
-            re.global,
-            re.sticky,
-            re.flags.contains('d'),
-            re.flags.contains('u') || re.flags.contains('v'),
-            if re.sticky {
-                re.flags.clone()
-            } else {
-                String::new()
-            },
-        ),
-        _ => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
-    };
-    let sticky_anchored = if sticky && left_context_kind(regex.as_str()) == LeftContextKind::None {
-        Some(get_or_compile_sticky_anchored(vm, &regex, &flags)?)
-    } else {
-        None
-    };
-    let stateful = global || sticky;
-    let last_index = if stateful { raw_li } else { 0 };
-    let outcome = {
-        let input_str = if owned_input.is_some() {
-            None
-        } else {
-            str_handle.and_then(|ah| vm.heap.flatten_string(ah))
-        };
-        let input: &str = owned_input.as_deref().or(input_str).unwrap_or("");
-        let input_byte_len = input.len();
-        let is_ascii = input.is_ascii();
-        let input_u16_len = if is_ascii {
-            input_byte_len
-        } else {
-            input.encode_utf16().count()
-        };
-        if input_byte_len > MAX_INPUT_BYTES {
-            ExecOutcome::TooLong
-        } else if stateful && last_index > input_u16_len {
-            ExecOutcome::NoMatch { cache_update: None }
-        } else {
-            let start = if stateful {
-                if is_ascii {
-                    ceil_char_boundary(input, last_index)
-                } else if full_unicode {
-                    utf16_offset_to_byte_floor(input, last_index)
-                } else {
-                    crate::builtins::string::utf16_offset_to_byte_ceil(input, last_index)
-                }
-            } else {
-                0
-            };
-            let cache_hit = str_handle
-                .and_then(|ih| {
-                    if let Some(hit) = vm.last_regexp_hit.as_ref()
-                        && hit.regex_ptr == std::ptr::from_ref(regex.as_ref()) as usize
-                        && hit.input == ih
-                        && hit.start_byte == start
-                    {
-                        return if !hit.matched {
-                            Some(None)
-                        } else if hit.has_spans {
-                            Some(Some(ExecSpans::from_slice(
-                                &hit.spans[..hit.spans_len as usize],
-                            )))
-                        } else {
-                            None
-                        };
-                    }
-                    let c = vm.regex_exec_cache.as_ref()?;
-                    if std::sync::Arc::ptr_eq(&c.regex, &regex)
-                        && c.input == ih
-                        && c.start_byte == start
-                    {
-                        if !c.matched {
-                            Some(None)
-                        } else {
-                            c.spans.as_deref().map(|s| Some(ExecSpans::from_slice(s)))
-                        }
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    let (matched, spans) = crate::vm::lookup_regexp_results_cache_slice(
-                        &vm.regexp_results_cache,
-                        &regex,
-                        input,
-                        start,
-                    )?;
-                    if !matched {
-                        Some(None)
-                    } else {
-                        spans.map(|s| Some(ExecSpans::from_slice(s)))
-                    }
-                });
-            let advance = |_abs_start: usize, abs_end: usize| {
-                if is_ascii {
-                    abs_end
-                } else {
-                    crate::builtins::string::byte_to_utf16_offset(input, false, abs_end)
-                }
-            };
-            match cache_hit {
-                Some(None) => ExecOutcome::NoMatch { cache_update: None },
-                Some(Some(cached_spans)) => {
-                    if let Some((abs_start, abs_end)) =
-                        cached_spans.as_slice().first().copied().flatten()
-                    {
-                        if sticky && abs_start != start {
-                            ExecOutcome::NoMatch { cache_update: None }
-                        } else {
-                            let (groups, last_paren) =
-                                capture_groups_from_spans(cached_spans.as_slice());
-                            let match_index_u16 = if is_ascii {
-                                abs_start
-                            } else {
-                                crate::builtins::string::byte_to_utf16_offset(
-                                    input, false, abs_start,
-                                )
-                            };
-                            let next_last_index = if stateful {
-                                Some(advance(abs_start, abs_end))
-                            } else {
-                                None
-                            };
-                            ExecOutcome::Match {
-                                match_index_u16,
-                                input_byte_len,
-                                statics: Some((abs_start, abs_end, groups, last_paren)),
-                                spans: cached_spans,
-                                next_last_index,
-                                cache_update: None,
-                            }
-                        }
-                    } else {
-                        let match_index_u16 = if is_ascii {
-                            start
-                        } else {
-                            crate::builtins::string::byte_to_utf16_offset(input, false, start)
-                        };
-                        ExecOutcome::Match {
-                            match_index_u16,
-                            input_byte_len,
-                            statics: None,
-                            spans: cached_spans,
-                            next_last_index: None,
-                            cache_update: None,
-                        }
-                    }
-                }
-                None => {
-                    let found = if let Some(anchored) = &sticky_anchored {
-                        anchored
-                            .try_captures(&input[start..])
-                            .map(|opt| opt.map(|c| (c, start)))
-                            .map_err(|_| ())
-                    } else {
-                        captures_from_offset(&regex, input, start, sticky)
-                    };
-                    match found {
-                        Ok(Some((caps, base))) => {
-                            if let Some(m0) = caps.get(0) {
-                                let abs_start = base + m0.start();
-                                if sticky && abs_start != start {
-                                    ExecOutcome::NoMatch { cache_update: None }
-                                } else {
-                                    let abs_end = base + m0.end();
-                                    let (groups, last_paren) = capture_groups(&caps, base);
-                                    let spans = collect_spans(&caps, base);
-                                    let cache_update = if str_handle.is_some() {
-                                        Some((start, true, Some(spans.as_slice().to_vec())))
-                                    } else {
-                                        None
-                                    };
-                                    let match_index_u16 = if is_ascii {
-                                        abs_start
-                                    } else {
-                                        crate::builtins::string::byte_to_utf16_offset(
-                                            input, false, abs_start,
-                                        )
-                                    };
-                                    let next_last_index = if stateful {
-                                        Some(advance(abs_start, abs_end))
-                                    } else {
-                                        None
-                                    };
-                                    ExecOutcome::Match {
-                                        match_index_u16,
-                                        input_byte_len,
-                                        statics: Some((abs_start, abs_end, groups, last_paren)),
-                                        spans,
-                                        next_last_index,
-                                        cache_update,
-                                    }
-                                }
-                            } else {
-                                let spans = collect_spans(&caps, start);
-                                let cache_update = if str_handle.is_some() {
-                                    Some((start, true, Some(spans.as_slice().to_vec())))
-                                } else {
-                                    None
-                                };
-                                let match_index_u16 = if is_ascii {
-                                    start
-                                } else {
-                                    crate::builtins::string::byte_to_utf16_offset(
-                                        input, false, start,
-                                    )
-                                };
-                                ExecOutcome::Match {
-                                    match_index_u16,
-                                    input_byte_len,
-                                    statics: None,
-                                    spans,
-                                    next_last_index: None,
-                                    cache_update,
-                                }
-                            }
-                        }
-                        Ok(None) => ExecOutcome::NoMatch {
-                            cache_update: str_handle.map(|_| (start, false, None)),
-                        },
-                        Err(_) => ExecOutcome::BacktrackLimit,
-                    }
-                }
-            }
-        }
-    };
-
-    let (match_index_u16, input_byte_len, statics, spans, next_last_index) = match outcome {
-        ExecOutcome::TooLong => {
-            return Err(EcmaError::RangeError(
-                "RegExp input exceeds maximum allowed length".into(),
-            ));
-        }
-        ExecOutcome::NoMatch { cache_update } => {
-            if let Some((start_byte, matched, cached_spans)) = cache_update
-                && let Some(ih) = str_handle
-            {
-                if let Some(s) = vm
-                    .heap
-                    .flatten_string(ih)
-                    .filter(|s| s.len() <= 128)
-                    .map(str::to_owned)
-                {
-                    vm.store_regexp_results_cache(&regex, &s, start_byte, matched, None);
-                }
-                vm.store_regex_exec_cache(regex, ih, start_byte, matched, cached_spans);
-            }
-            if stateful {
-                set_regexp_last_index_strict(vm, h, 0)?;
-            }
-            return Ok(JsValue::null());
-        }
-        ExecOutcome::BacktrackLimit => {
-            if stateful {
-                set_regexp_last_index_strict(vm, h, 0)?;
-            }
-            return Err(EcmaError::RangeError(
-                "RegExp backtracking limit exceeded".into(),
-            ));
-        }
-        ExecOutcome::Match {
-            match_index_u16,
-            input_byte_len,
-            statics,
-            spans,
-            next_last_index,
-            cache_update,
-        } => {
-            if let Some((start_byte, matched, cached_spans)) = cache_update
-                && let Some(ih) = str_handle
-            {
-                if let Some(s) = vm
-                    .heap
-                    .flatten_string(ih)
-                    .filter(|s| s.len() <= 128)
-                    .map(str::to_owned)
-                {
-                    vm.store_regexp_results_cache(
-                        &regex,
-                        &s,
-                        start_byte,
-                        matched,
-                        cached_spans.clone(),
-                    );
-                }
-                vm.store_regex_exec_cache(
-                    Arc::clone(&regex),
-                    ih,
-                    start_byte,
-                    matched,
-                    cached_spans,
-                );
-            }
-            (
-                match_index_u16,
-                input_byte_len,
-                statics,
-                spans,
-                next_last_index,
-            )
-        }
-    };
-
-    if let Some(next) = next_last_index {
-        set_regexp_last_index_strict(vm, h, next)?;
-    }
-
-    let input_val = if is_str_handle {
-        arg0
-    } else {
-        vm.heap.alloc_string(owned_input.as_deref().unwrap_or(""))?
-    };
-
-    let mut items = Vec::with_capacity(spans.len());
-    let input_handle = if is_str_handle {
-        input_val.as_handle()
-    } else {
-        None
-    };
-    for g in spans.as_slice() {
-        let val = match g {
-            Some((s, e)) => {
-                if let Some(ih) = input_handle {
-                    if *s == 0 && *e == input_byte_len {
-                        input_val
-                    } else if *e - *s == 1 {
-                        let single_byte = vm
-                            .heap
-                            .flatten_string(ih)
-                            .and_then(|st| st.as_bytes().get(*s).copied());
-                        if let Some(b) = single_byte
-                            && b < 128
-                        {
-                            vm.get_or_alloc_ascii_char(b)?
-                        } else {
-                            let sh = vm.heap.alloc_sliced_string(ih, *s, *e)?;
-                            JsValue::from_handle(sh)
-                        }
-                    } else {
-                        let sh = vm.heap.alloc_sliced_string(ih, *s, *e)?;
-                        JsValue::from_handle(sh)
-                    }
-                } else {
-                    let slice_owned = owned_input.as_deref().unwrap_or("")[*s..*e].to_owned();
-                    vm.heap.alloc_string(slice_owned)?
-                }
-            }
+    let (start, end) = spans.first().copied().flatten().unwrap_or_default();
+    let mut items = vm.heap.take_reusable_array_vec(spans.len());
+    for span in &spans {
+        items.push(match *span {
+            Some((a, b)) => crate::builtins::string::alloc_substring(vm, s_val, a, b)?,
             None => JsValue::undefined(),
-        };
-        items.push(val);
+        });
     }
-    let named_indices = if let Some(re) = vm.heap.regexp(h)
-        && re.has_named_groups
-    {
-        collect_named_group_indices(&re.source)
+    let subject = s_val
+        .as_handle()
+        .and_then(|sh| vm.heap.js_string(sh))
+        .and_then(crate::heap::JsString::as_flat_str)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    let ascii = subject.is_ascii();
+    let index = crate::builtins::string::byte_to_utf16_offset(subject, ascii, start);
+    // UTF-16 offsets of every span, for the `d` flag.
+    let offsets: Vec<Option<(usize, usize)>> = if has_indices {
+        spans
+            .iter()
+            .map(|span| {
+                span.map(|(a, b)| {
+                    (
+                        crate::builtins::string::byte_to_utf16_offset(subject, ascii, a),
+                        crate::builtins::string::byte_to_utf16_offset(subject, ascii, b),
+                    )
+                })
+            })
+            .collect()
     } else {
         Vec::new()
     };
+    vm.regexp_fast.put_spans(spans);
+    let groups = match &info.groups {
+        Some(named) => crate::builtins::regexp_fast::groups_object(vm, named, &items)?,
+        None => JsValue::undefined(),
+    };
+    let arr = vm.heap.alloc_array(items)?;
+    if has_indices {
+        define_match_indices(vm, arr, &info, &offsets, index, s_val, groups)?;
+    } else {
+        vm.set_regexp_match(arr, u32::try_from(index).unwrap_or(u32::MAX), s_val, groups);
+    }
+    Ok((JsValue::from_handle(arr), start == end))
+}
+
+/// Defines `index`, `input`, `groups` and `indices` on a `d`-flag result array.
+fn define_match_indices(
+    vm: &mut Vm,
+    arr: Handle,
+    info: &RegExpInfo,
+    offsets: &[Option<(usize, usize)>],
+    index: usize,
+    input: JsValue,
+    groups: JsValue,
+) -> EcmaResult<()> {
     let data_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, true, true),
     );
-    let groups_val = if !named_indices.is_empty() {
-        let groups_obj = vm.heap.alloc_object(None)?;
-        for (name, cap_idx) in &named_indices {
-            let cap_val = items
-                .get(*cap_idx)
-                .copied()
-                .unwrap_or_else(JsValue::undefined);
-            let existing = vm
-                .heap
-                .get_property_descriptor(groups_obj, name, &vm.shapes);
-            if existing.is_none() || !cap_val.is_undefined() {
-                let _ = vm.heap.define_property(
-                    groups_obj,
-                    name,
-                    cap_val,
-                    data_desc,
-                    &mut vm.shapes,
-                )?;
-            }
-        }
-        JsValue::from_handle(groups_obj)
-    } else {
-        JsValue::undefined()
+    let mut pairs = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        pairs.push(match *offset {
+            Some((a, b)) => JsValue::from_handle(vm.heap.alloc_array(vec![
+                Vm::number_to_value(a as f64),
+                Vm::number_to_value(b as f64),
+            ])?),
+            None => JsValue::undefined(),
+        });
+    }
+    let pair_groups = match &info.groups {
+        Some(named) => crate::builtins::regexp_fast::groups_object(vm, named, &pairs)?,
+        None => JsValue::undefined(),
     };
-    let arr = vm.heap.alloc_array(items)?;
-    let arr_val = JsValue::from_handle(arr);
-    if has_indices {
-        let non_ascii_owned = if let Some(ih) = input_val.as_handle() {
-            vm.heap
-                .flatten_string(ih)
-                .filter(|s| !s.is_ascii())
-                .map(str::to_owned)
-        } else {
-            None
-        };
-        let mut indices_items = Vec::with_capacity(spans.len());
-        for g in spans.as_slice() {
-            let entry = match g {
-                Some((s, e)) => {
-                    let (s_u16, e_u16) = if let Some(text) = &non_ascii_owned {
-                        (
-                            crate::builtins::string::byte_to_utf16_offset(text, false, *s),
-                            crate::builtins::string::byte_to_utf16_offset(text, false, *e),
-                        )
-                    } else {
-                        (*s, *e)
-                    };
-                    let pair = vm.heap.alloc_array(vec![
-                        JsValue::from_f64(s_u16 as f64),
-                        JsValue::from_f64(e_u16 as f64),
-                    ])?;
-                    JsValue::from_handle(pair)
-                }
-                None => JsValue::undefined(),
-            };
-            indices_items.push(entry);
-        }
-        let indices_groups_val = if !named_indices.is_empty() {
-            let groups_obj = vm.heap.alloc_object(None)?;
-            for (name, cap_idx) in &named_indices {
-                let cap_val = indices_items
-                    .get(*cap_idx)
-                    .copied()
-                    .unwrap_or_else(JsValue::undefined);
-                let existing = vm
-                    .heap
-                    .get_property_descriptor(groups_obj, name, &vm.shapes);
-                if existing.is_none() || !cap_val.is_undefined() {
-                    let _ = vm.heap.define_property(
-                        groups_obj,
-                        name,
-                        cap_val,
-                        data_desc,
-                        &mut vm.shapes,
-                    )?;
-                }
-            }
-            JsValue::from_handle(groups_obj)
-        } else {
-            JsValue::undefined()
-        };
-        let indices_arr = vm.heap.alloc_array(indices_items)?;
-        let indices_bag = vm.resolve_prop_target(indices_arr)?;
-        let arr_bag = vm.resolve_prop_target(arr)?;
-        let _ = vm.heap.define_property(
-            indices_bag,
-            "groups",
-            indices_groups_val,
-            data_desc,
-            &mut vm.shapes,
-        )?;
-        let _ = vm.heap.define_property(
-            arr_bag,
-            "index",
-            JsValue::from_f64(match_index_u16 as f64),
-            data_desc,
-            &mut vm.shapes,
-        )?;
+    let indices = vm.heap.alloc_array(pairs)?;
+    let indices_bag = vm.resolve_prop_target(indices)?;
+    let arr_bag = vm.resolve_prop_target(arr)?;
+    let _ = vm.heap.define_property(
+        indices_bag,
+        "groups",
+        pair_groups,
+        data_desc,
+        &mut vm.shapes,
+    )?;
+    for (name, value) in [
+        ("index", Vm::number_to_value(index as f64)),
+        ("input", input),
+        ("groups", groups),
+        ("indices", JsValue::from_handle(indices)),
+    ] {
         let _ = vm
             .heap
-            .define_property(arr_bag, "input", input_val, data_desc, &mut vm.shapes)?;
-        let _ =
-            vm.heap
-                .define_property(arr_bag, "groups", groups_val, data_desc, &mut vm.shapes)?;
-        let _ = vm.heap.define_property(
-            arr_bag,
-            "indices",
-            JsValue::from_handle(indices_arr),
-            data_desc,
-            &mut vm.shapes,
-        )?;
+            .define_property(arr_bag, name, value, data_desc, &mut vm.shapes)?;
     }
-    if let Some((a_start, a_end, groups, last_paren)) = statics
-        && let Some(ih) = input_val.as_handle()
-    {
-        vm.record_regexp_match(ih, a_start, a_end, groups, last_paren);
-    }
-    if !has_indices {
-        vm.set_regexp_match(
-            arr,
-            u32::try_from(match_index_u16).unwrap_or(u32::MAX),
-            input_val,
-            groups_val,
-        );
-    }
-    Ok(arr_val)
+    Ok(())
 }
 
 fn decode_reg_exp_group_name(raw: &str) -> String {
@@ -8230,15 +7366,15 @@ fn ensure_regexp_match_materialized(vm: &mut Vm) {
     let Some(input) = vm.heap.flatten_string(input_h) else {
         return;
     };
-    let Some(slice) = input.get(start..) else {
+    if start > input.len() {
         return;
-    };
-    if let Ok(Some(caps)) = re.try_captures(slice)
+    }
+    if let Ok(Some((caps, base))) = captures_from_offset(&re, input, start, false)
         && let Some(m0) = caps.get(0)
     {
-        let (groups, last_paren) = capture_groups(&caps, start);
-        let abs_start = start + m0.start();
-        let abs_end = start + m0.end();
+        let (groups, last_paren) = capture_groups(&caps, base);
+        let abs_start = base + m0.start();
+        let abs_end = base + m0.end();
         if let Some(m) = vm.last_regexp_match.as_mut() {
             m.start = abs_start;
             m.end = abs_end;
@@ -8590,11 +7726,12 @@ mod tests {
             .eval(
                 r#"
                 for (let i = 0; i < 64; i++) { const tmp = { k: i, v: "gc" + i }; }
-                const re = /(\w+)-(\d+)/;
+                // Scripts of one realm share lexical scope, so the names must be new.
+                const re2 = /(\w+)-(\d+)/;
                 const s = "baz-789";
-                re.test(s) === true &&
-                    re.exec(s)[1] === "baz" &&
-                    s.replace(re, "$1:$2") === "baz:789";
+                re2.test(s) === true &&
+                    re2.exec(s)[1] === "baz" &&
+                    s.replace(re2, "$1:$2") === "baz:789";
                 "#,
             )
             .expect("eval after gc");
@@ -8750,9 +7887,11 @@ mod tests {
                     && /{foo}/.test("{foo}")
                     && /\${([^}]+)}/.exec("${bar}")[1] === "bar"
                     && /\{([^}]+)}/.exec("{baz}")[1] === "baz"
-                    && /{1}/.test("{1}")
-                    && /(?:{2})/.test("{2}")
-                    && /a|{1}/.test("{1}")
+                    // A brace quantifier with no atom is "Nothing to repeat", even in Annex B.
+                    && ["{1}", "(?:{2})", "a|{1}"].every((source) => {
+                        try { new RegExp(source); return false; }
+                        catch (e) { return e instanceof SyntaxError; }
+                    })
                     && /a{1,2}/.exec("aaa")[0] === "aa"
                     && /a{1,2}?/.exec("aaa")[0] === "a"
                     && (() => {

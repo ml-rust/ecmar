@@ -1,0 +1,1294 @@
+//! Lowering for allocation, private members and the typed runtime helpers.
+//!
+//! Every helper call that can collect goes through [`call_helper`]: live
+//! registers are flushed to the frame (the GC root set), scalar-replaced values
+//! are rooted, fuel is handed over and back, and a pending error leaves the
+//! function or replays the window. Inline fast paths cannot collect and flush
+//! nothing.
+
+use std::mem::offset_of;
+
+use cranelift_codegen::ir::{
+    Block, InstBuilder, MemFlagsData, SigRef, StackSlotData, StackSlotKind, Value,
+    condcodes::IntCC, types,
+};
+use cranelift_frontend::FunctionBuilder;
+
+use super::{
+    INLINE_PROP_SLOTS, IrState, OBJECT_HANDLE_PREFIX, STRING_HANDLE_PREFIX, TAG_EMPTY,
+    TAG_UNDEFINED, emit_arena_object_hdr, emit_arena_slot_addr, emit_arena_write_barrier,
+    emit_cond_branch_with_loop_edges,
+};
+use crate::bytecode::OpCode;
+use crate::gc::header::{CellFlags, CellState, encode_word0};
+use crate::gc::size_class::SizeClass;
+use crate::jit::ir::{ObjectLiteralInitAction, VirtualAllocKind};
+use crate::jit::runtime::{
+    ITER_STEP_DONE, ITER_STEP_OBJECT, JitAllocState, JitContext, JitHelpers, SPREAD_CALL,
+    SPREAD_DIRECT_EVAL, SPREAD_NEW,
+};
+use crate::value::HeapKind;
+use crate::vm::{RuntimeOp, Vm};
+
+/// Values of scalar-replaced objects live across `pc`. They exist only in SSA
+/// values or the literal slot, so the GC cannot see them.
+fn window_values(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+) -> Option<Vec<Value>> {
+    let at = pc as usize;
+    let mut out = Vec::new();
+    for alloc in &state.virtual_allocs.allocs {
+        if alloc.alloc_pc < at && at <= alloc.last_use_pc {
+            let count = match alloc.kind {
+                VirtualAllocKind::Object { key_count, .. } => key_count,
+                VirtualAllocKind::Array { count, .. } => count,
+            };
+            for k in 0..usize::from(count) {
+                let var = *state
+                    .virtual_slot_vars
+                    .get(usize::from(alloc.slot_base) + k)?;
+                out.push(builder.use_var(var));
+            }
+        }
+    }
+    let literal = &state.object_literal_inits;
+    if let Some(start) = literal.deopt_rewind_pc.get(at).copied().flatten() {
+        let ptr = builder
+            .ins()
+            .stack_addr(state.ptr_ty, state.lit_vals_slot?, 0);
+        for p in start as usize..at {
+            if let Some(Some(ObjectLiteralInitAction::CaptureSlot { slot_idx, .. })) =
+                literal.action_at.get(p)
+            {
+                let off = i32::from(*slot_idx) * 8;
+                out.push(
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), ptr, off),
+                );
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The one call sequence for every helper that can collect or run user code.
+///
+/// Flushes live registers, hands over fuel and checks for an error. Inside a
+/// scalar-replacement window it also roots the window values for the duration
+/// of the call, and turns an error into a replay of the window.
+pub(super) fn call_helper(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    helper: usize,
+    sig: SigRef,
+    args: &[Value],
+) -> Option<Value> {
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
+    let mark = if state.current_deopt_rewind_pc.get().is_some() {
+        let vals = window_values(builder, state, pc)?;
+        let ptr = if vals.is_empty() {
+            builder.ins().iconst(state.ptr_ty, 0)
+        } else {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (vals.len() * 8) as u32,
+                3,
+            ));
+            let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+            for (i, &v) in vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), v, ptr, (i * 8) as i32);
+            }
+            ptr
+        };
+        let count = imm32(builder, vals.len() as u32);
+        let enter = state.load_helper_fn(builder, offset_of!(JitHelpers, window_enter));
+        let inst = builder.ins().call_indirect(
+            state.sigs.window_enter,
+            enter,
+            &[state.ctx_ptr, ptr, count],
+        );
+        Some(builder.inst_results(inst).first().copied()?)
+    } else {
+        None
+    };
+    let fn_ptr = state.load_helper_fn(builder, helper);
+    let inst = builder.ins().call_indirect(sig, fn_ptr, args);
+    let res = builder.inst_results(inst).first().copied()?;
+    state.reload_fuel(builder);
+    if let Some(mark) = mark {
+        let exit = state.load_helper_fn(builder, offset_of!(JitHelpers, window_exit));
+        let inst =
+            builder
+                .ins()
+                .call_indirect(state.sigs.window_exit, exit, &[state.ctx_ptr, mark]);
+        let failed = builder.inst_results(inst).first().copied()?;
+        let replay = builder.create_block();
+        let ok = builder.create_block();
+        builder.ins().brif(failed, replay, &[], ok, &[]);
+        builder.switch_to_block(replay);
+        state.jump_deopt(builder, pc);
+        builder.switch_to_block(ok);
+    } else {
+        state.check_helper_error(builder, pc + 1);
+    }
+    // Empties cached typed-array views on this edge: user code can detach or
+    // resize their buffers.
+    state.reload_fast_meta(builder);
+    Some(res)
+}
+
+/// Inside a scalar-replacement window, deopts before a coercion can run user
+/// code. A replay of the window then stays unobservable.
+pub(super) fn guard_window_operands(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    operands: &[Value],
+) {
+    if state.current_deopt_rewind_pc.get().is_none() {
+        return;
+    }
+    for &v in operands {
+        let is_handle = state.is_handle(builder, v);
+        let kind = state.handle_kind(builder, v);
+        let mut object = is_handle;
+        for primitive in [HeapKind::String, HeapKind::Symbol, HeapKind::BigInt] {
+            let other = builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, kind, primitive as i64);
+            object = builder.ins().band(object, other);
+        }
+        let deopt = builder.create_block();
+        let ok = builder.create_block();
+        builder.ins().brif(object, deopt, &[], ok, &[]);
+        builder.switch_to_block(deopt);
+        state.jump_deopt(builder, pc);
+        builder.switch_to_block(ok);
+    }
+}
+
+/// Lowers `OpCode::PushTry` and `OpCode::PopTry` on a frame that owns a record.
+pub(super) fn emit_try_op(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    op: OpCode,
+) -> Option<bool> {
+    if let OpCode::PushTry {
+        catch_target,
+        catch_reg,
+        finally_target,
+    } = op
+    {
+        let catch_v = imm32(builder, catch_target);
+        let reg_v = imm32(builder, u32::from(catch_reg));
+        let finally_v = imm32(builder, finally_target);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, push_try));
+        builder.ins().call_indirect(
+            state.sigs.push_try,
+            fn_ptr,
+            &[state.ctx_ptr, catch_v, reg_v, finally_v],
+        );
+    } else {
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, pop_try));
+        builder
+            .ins()
+            .call_indirect(state.sigs.pop_try, fn_ptr, &[state.ctx_ptr]);
+    }
+    Some(false)
+}
+
+/// Lowers the four spread calls.
+#[allow(clippy::too_many_arguments)]
+fn emit_call_spread(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    kind: u32,
+    dst: u16,
+    callee: u16,
+    this_reg: Option<u16>,
+    args_arr: u16,
+) -> Option<bool> {
+    let callee_v = state.read_reg(builder, callee, pc)?;
+    let this_v = match this_reg {
+        Some(r) => state.read_reg(builder, r, pc)?,
+        None => builder.ins().iconst(types::I64, TAG_UNDEFINED),
+    };
+    let args_v = state.read_reg(builder, args_arr, pc)?;
+    let kind_v = imm32(builder, kind);
+    let pc_v = imm32(builder, pc);
+    let res = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, call_spread),
+        state.sigs.call_spread,
+        &[state.ctx_ptr, kind_v, callee_v, this_v, args_v, pc_v],
+    )?;
+    state.write_reg(builder, dst, res, pc + 1)?;
+    Some(false)
+}
+
+fn imm32(builder: &mut FunctionBuilder<'_>, v: u32) -> Value {
+    builder.ins().iconst(types::I32, i64::from(v))
+}
+
+fn load_ctx_word(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    ty: types::Type,
+    offset: usize,
+) -> Value {
+    builder
+        .ins()
+        .load(ty, MemFlagsData::trusted(), state.ctx_ptr, offset as i32)
+}
+
+/// Emits a bump allocation of a plain extensible object inheriting from
+/// `Object.prototype`, with `vals` as its inline slots.
+///
+/// Branches to `slow` when the runtime helper must run: exhausted window,
+/// collection or budget due, or GC stress. Returns the boxed handle.
+fn emit_inline_object(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    shape: u32,
+    vals: &[Value],
+    slow: Block,
+) -> Option<Value> {
+    let class = SizeClass::for_words(crate::heap::OBJ_CELL_WORDS)?;
+    let words = class.words();
+    let bytes = i64::from(words) * 8;
+    let flags = MemFlagsData::trusted();
+    let base = offset_of!(JitContext, alloc);
+    let ptr_ty = state.ptr_ty;
+
+    let cursors = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, cursors),
+    );
+    let enabled = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
+    let ready = builder.create_block();
+    builder.ins().brif(enabled, ready, &[], slow, &[]);
+    builder.switch_to_block(ready);
+
+    let window_off = i32::from(class.index()) * 8;
+    let cursor = builder.ins().load(types::I32, flags, cursors, window_off);
+    let end = builder
+        .ins()
+        .load(types::I32, flags, cursors, window_off + 4);
+    let room = builder.ins().isub(end, cursor);
+    let room_ok =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, room, i64::from(words));
+
+    let allocated_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, allocated_since_gc),
+    );
+    let allocated = builder.ins().load(types::I64, flags, allocated_ptr, 0);
+    let nursery = load_ctx_word(
+        builder,
+        state,
+        types::I64,
+        base + offset_of!(JitAllocState, nursery_budget),
+    );
+    let nursery_ok = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, allocated, nursery);
+
+    let live_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, live_bytes),
+    );
+    let live = builder.ins().load(types::I64, flags, live_ptr, 0);
+    let side_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, side_bytes),
+    );
+    let side = builder.ins().load(types::I64, flags, side_ptr, 0);
+    let trigger_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, next_full_trigger),
+    );
+    let trigger = builder.ins().load(types::I64, flags, trigger_ptr, 0);
+    let total = builder.ins().iadd(live, side);
+    let total = builder.ins().iadd_imm_s(total, bytes);
+    let budget_ok = builder.ins().icmp(IntCC::UnsignedLessThan, total, trigger);
+
+    let proto = load_ctx_word(
+        builder,
+        state,
+        types::I64,
+        base + offset_of!(JitAllocState, object_proto),
+    );
+    let proto_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, proto, 0);
+    let stress_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, gc_stress),
+    );
+    let stress = builder.ins().load(types::I8, flags, stress_ptr, 0);
+    let stress_off = builder.ins().icmp_imm_s(IntCC::Equal, stress, 0);
+
+    let ok = builder.ins().band(room_ok, nursery_ok);
+    let ok = builder.ins().band(ok, budget_ok);
+    let ok = builder.ins().band(ok, proto_ok);
+    let ok = builder.ins().band(ok, stress_off);
+    let fast = builder.create_block();
+    builder.ins().brif(ok, fast, &[], slow, &[]);
+    builder.switch_to_block(fast);
+
+    let next = builder.ins().iadd_imm_s(cursor, i64::from(words));
+    builder.ins().store(flags, next, cursors, window_off);
+    let live_next = builder.ins().iadd_imm_s(live, bytes);
+    builder.ins().store(flags, live_next, live_ptr, 0);
+    let allocated_next = builder.ins().iadd_imm_s(allocated, bytes);
+    builder.ins().store(flags, allocated_next, allocated_ptr, 0);
+
+    let cell = builder.ins().uextend(types::I64, cursor);
+    let byte_off = builder.ins().ishl_imm_s(cell, 3);
+    let hdr = builder.ins().iadd(state.arena_base, byte_off);
+    let word0 = encode_word0(
+        shape,
+        HeapKind::Object as u8,
+        CellState::New,
+        class.index(),
+        CellFlags::EXTENSIBLE,
+    );
+    let word0 = builder.ins().iconst(types::I64, word0 as i64);
+    builder.ins().store(flags, word0, hdr, 0);
+    // Word 1 holds the proto in the low half and no out-of-line storage.
+    builder.ins().store(flags, proto, hdr, 8);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let slot_len = builder.ins().iconst(types::I64, vals.len() as i64);
+    for i in 0..(words as usize - 2) {
+        let word = if let Some(&v) = vals.get(i) {
+            v
+        } else if i == INLINE_PROP_SLOTS {
+            slot_len
+        } else {
+            zero
+        };
+        builder.ins().store(flags, word, hdr, (16 + i * 8) as i32);
+    }
+
+    let tag = builder
+        .ins()
+        .iconst(types::I64, ((OBJECT_HANDLE_PREFIX as u64) << 32) as i64);
+    Some(builder.ins().bor(tag, cell))
+}
+
+/// Lowers `OpCode::NewObject`.
+pub(super) fn emit_new_object(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+) -> Option<bool> {
+    let slow = builder.create_block();
+    let done = builder.create_block();
+    let val = emit_inline_object(builder, state, crate::shape::ShapeId::ROOT.0, &[], slow)?;
+    builder.def_var(state.tmp_i64, val);
+    builder.ins().jump(done, &[]);
+
+    builder.switch_to_block(slow);
+    let val = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, new_object),
+        state.sigs.new_object,
+        &[state.ctx_ptr],
+    )?;
+    builder.def_var(state.tmp_i64, val);
+    builder.ins().jump(done, &[]);
+
+    builder.switch_to_block(done);
+    let val = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, val, pc + 1)?;
+    Some(false)
+}
+
+/// Allocates the object of a literal whose `count` values sit in the literal slot.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_object_literal(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    final_shape: u32,
+    count: u8,
+    new_pc: u32,
+) -> Option<bool> {
+    let slot = state.lit_vals_slot?;
+    let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+    let slow = builder.create_block();
+    let done = builder.create_block();
+
+    if state.object_proto_clean {
+        let vals: Vec<Value> = (0..usize::from(count).min(INLINE_PROP_SLOTS))
+            .map(|i| {
+                builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), ptr, (i * 8) as i32)
+            })
+            .collect();
+        // A setter installed on `Object.prototype` bumps the epoch.
+        let epoch_ptr = load_ctx_word(
+            builder,
+            state,
+            state.ptr_ty,
+            offset_of!(JitContext, proto_epoch_ptr),
+        );
+        let epoch = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+        let same = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, epoch, state.cur_proto_epoch as i64);
+        let guarded = builder.create_block();
+        builder.ins().brif(same, guarded, &[], slow, &[]);
+        builder.switch_to_block(guarded);
+        let val = emit_inline_object(builder, state, final_shape, &vals, slow)?;
+        builder.def_var(state.tmp_i64, val);
+        builder.ins().jump(done, &[]);
+    } else {
+        builder.ins().jump(slow, &[]);
+    }
+
+    // The helper roots the slot values before it can collect.
+    builder.switch_to_block(slow);
+    let shape_v = imm32(builder, final_shape);
+    let count_v = imm32(builder, u32::from(count));
+    let val = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, new_object_with_shape_inline),
+        state.sigs.new_object_with_shape_inline,
+        &[state.ctx_ptr, shape_v, ptr, count_v],
+    )?;
+    let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
+    let bail = builder.create_block();
+    let ok = builder.create_block();
+    builder.ins().brif(is_empty, bail, &[], ok, &[]);
+    builder.switch_to_block(bail);
+    state.current_deopt_rewind_pc.set(Some(new_pc));
+    state.jump_deopt(builder, new_pc);
+    builder.switch_to_block(ok);
+    builder.def_var(state.tmp_i64, val);
+    builder.ins().jump(done, &[]);
+
+    builder.switch_to_block(done);
+    let val = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, val, pc + 1)?;
+    Some(false)
+}
+
+/// Private member access kind with its operand registers.
+enum Private {
+    Get { dst: u16 },
+    Set { val: u16 },
+    Has { dst: u16 },
+}
+
+/// Lowers `GetPrivate`, `SetPrivate` and `HasPrivate` with a shape inline cache.
+///
+/// Accessors, private methods on write, dictionary objects, class constructors
+/// and brand-check failures miss the cache and reach the helper.
+#[allow(clippy::too_many_arguments)]
+fn emit_private(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    obj: u16,
+    name_idx: u16,
+    ic_idx: u16,
+    access: Private,
+) -> Option<bool> {
+    let obj_v = state.read_reg(builder, obj, pc)?;
+    let val_v = match access {
+        Private::Set { val } => Some(state.read_reg(builder, val, pc)?),
+        _ => None,
+    };
+    let entries = state
+        .proto
+        .ics
+        .get(ic_idx as usize)
+        .map(|ic| ic.entries())
+        .unwrap_or(&[]);
+    let slow = builder.create_block();
+    let done = builder.create_block();
+
+    if entries.is_empty() {
+        builder.ins().jump(slow, &[]);
+    } else {
+        let (cell_off, hdr, shape) =
+            emit_arena_object_hdr(builder, state, obj_v, slow, CellFlags::DICT_MODE.bits());
+        let slot_len = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            hdr,
+            (16 + INLINE_PROP_SLOTS * 8) as i32,
+        );
+        for entry in entries {
+            let shape_ok =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, shape, i64::from(entry.shape.0 as i32));
+            let hit_block = builder.create_block();
+            let next_check = builder.create_block();
+            if let Private::Has { .. } = access {
+                builder
+                    .ins()
+                    .brif(shape_ok, hit_block, &[], next_check, &[]);
+                builder.switch_to_block(hit_block);
+                let present = builder.ins().iconst(
+                    types::I64,
+                    crate::value::JsValue::from_bool(entry.slot != u32::MAX).to_bits() as i64,
+                );
+                builder.def_var(state.tmp_i64, present);
+            } else {
+                let in_range = builder.ins().icmp_imm_s(
+                    IntCC::UnsignedGreaterThan,
+                    slot_len,
+                    i64::from(entry.slot),
+                );
+                let hit = builder.ins().band(shape_ok, in_range);
+                builder.ins().brif(hit, hit_block, &[], next_check, &[]);
+                builder.switch_to_block(hit_block);
+                let (slot_ptr, slot_off) =
+                    emit_arena_slot_addr(builder, state, hdr, entry.slot, slow);
+                if let Some(v) = val_v {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), v, slot_ptr, slot_off);
+                    emit_arena_write_barrier(builder, state, cell_off, hdr, v);
+                } else {
+                    let v =
+                        builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), slot_ptr, slot_off);
+                    builder.def_var(state.tmp_i64, v);
+                }
+            }
+            let hits = builder.use_var(state.ic_hits_var);
+            let hits_next = builder.ins().iadd_imm_s(hits, 1);
+            builder.def_var(state.ic_hits_var, hits_next);
+            builder.ins().jump(done, &[]);
+            builder.switch_to_block(next_check);
+        }
+        builder.ins().jump(slow, &[]);
+    }
+
+    builder.switch_to_block(slow);
+    let name_v = imm32(builder, u32::from(name_idx));
+    let ic_v = imm32(builder, u32::from(ic_idx));
+    let pc_v = imm32(builder, pc);
+    let res = match access {
+        Private::Get { .. } => call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, get_private),
+            state.sigs.get_private,
+            &[state.ctx_ptr, obj_v, name_v, ic_v, pc_v],
+        )?,
+        Private::Has { .. } => call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, has_private),
+            state.sigs.has_private,
+            &[state.ctx_ptr, obj_v, name_v, ic_v, pc_v],
+        )?,
+        Private::Set { .. } => call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, set_private),
+            state.sigs.set_private,
+            &[state.ctx_ptr, obj_v, name_v, val_v?, ic_v, pc_v],
+        )?,
+    };
+    if !matches!(access, Private::Set { .. }) {
+        builder.def_var(state.tmp_i64, res);
+    }
+    builder.ins().jump(done, &[]);
+
+    builder.switch_to_block(done);
+    if let Private::Get { dst } | Private::Has { dst } = access {
+        let val = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, val, pc + 1)?;
+    }
+    Some(false)
+}
+
+/// Calls `jit_runtime_op` and returns its result value.
+fn call_runtime_op(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    op: RuntimeOp,
+    imm: u32,
+    a: Value,
+    b: Value,
+) -> Option<Value> {
+    let op_v = imm32(builder, op as u32);
+    let imm_v = imm32(builder, imm);
+    let pc_v = imm32(builder, pc);
+    call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, runtime_op),
+        state.sigs.runtime_op,
+        &[state.ctx_ptr, op_v, imm_v, a, b, pc_v],
+    )
+}
+
+/// Lowers one `RuntimeOp` with operand registers `a`, `b` and result register `dst`.
+#[allow(clippy::too_many_arguments)]
+fn emit_runtime_op(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    op: RuntimeOp,
+    imm: u32,
+    a: Option<u16>,
+    b: Option<u16>,
+    dst: Option<u16>,
+) -> Option<bool> {
+    let a_v = match a {
+        Some(r) => state.read_reg(builder, r, pc)?,
+        None => builder.ins().iconst(types::I64, TAG_UNDEFINED),
+    };
+    let b_v = match b {
+        Some(r) => state.read_reg(builder, r, pc)?,
+        None => builder.ins().iconst(types::I64, TAG_UNDEFINED),
+    };
+    let res = call_runtime_op(builder, state, pc, op, imm, a_v, b_v)?;
+    if let Some(dst) = dst {
+        state.write_reg(builder, dst, res, pc + 1)?;
+    }
+    Some(false)
+}
+
+/// Lowers `OpCode::ToString`. A string operand passes through inline.
+fn emit_to_string(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    src: u16,
+) -> Option<bool> {
+    let v = state.read_reg(builder, src, pc)?;
+    let prefix = builder.ins().ushr_imm_u(v, 32);
+    let is_str = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
+    let slow = builder.create_block();
+    let done = builder.create_block();
+    builder.def_var(state.tmp_i64, v);
+    builder.ins().brif(is_str, done, &[], slow, &[]);
+
+    builder.switch_to_block(slow);
+    let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+    let res = call_runtime_op(builder, state, pc, RuntimeOp::ToString, 0, v, undef)?;
+    builder.def_var(state.tmp_i64, res);
+    builder.ins().jump(done, &[]);
+
+    builder.switch_to_block(done);
+    let val = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, val, pc + 1)?;
+    Some(false)
+}
+
+/// Lowers `OpCode::New`.
+#[allow(clippy::too_many_arguments)]
+fn emit_construct(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    callee: u16,
+    base: u16,
+    argc: u16,
+) -> Option<bool> {
+    let callee_v = state.read_reg(builder, callee, pc)?;
+    let args_ptr = if argc > 0 {
+        let ptr = builder.ins().stack_addr(state.ptr_ty, state.args_slot?, 0);
+        for i in 0..argc {
+            let v = state.read_reg(builder, base + i, pc)?;
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), v, ptr, i32::from(i) * 8);
+        }
+        ptr
+    } else {
+        builder.ins().iconst(state.ptr_ty, 0)
+    };
+    let argc_v = imm32(builder, u32::from(argc));
+    let pc_v = imm32(builder, pc);
+    let res = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, construct),
+        state.sigs.construct,
+        &[state.ctx_ptr, callee_v, args_ptr, argc_v, pc_v],
+    )?;
+    state.write_reg(builder, dst, res, pc + 1)?;
+    Some(false)
+}
+
+/// Lowers `OpCode::IteratorNext`.
+///
+/// In a compiler-emitted `for-of` head, a built-in iterator writes `done` and
+/// `value` straight to their registers and skips the two property reads, so no
+/// result object exists. Any other iterator stores the object in `dst`.
+#[allow(clippy::too_many_arguments)]
+fn emit_iterator_next(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    blocks: &[Option<Block>],
+    dst: u16,
+    iter: u16,
+    val: u16,
+) -> Option<bool> {
+    let iter_v = state.read_reg(builder, iter, pc)?;
+    let input_v = state.read_reg(builder, val, pc)?;
+    let site =
+        Vm::match_for_of_at_loop_start(&state.proto.code, &state.proto.constants, pc as usize)
+            .filter(|s| {
+                blocks.get(s.after_pc as usize).copied().flatten().is_some()
+                    && blocks.get(s.done_pc as usize).copied().flatten().is_some()
+            });
+    let out_slot =
+        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let out_ptr = builder.ins().stack_addr(state.ptr_ty, out_slot, 0);
+    let unboxed = imm32(builder, u32::from(site.is_some()));
+    let pc_v = imm32(builder, pc);
+    let status = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, iterator_next),
+        state.sigs.iterator_next,
+        &[state.ctx_ptr, iter_v, input_v, out_ptr, unboxed, pc_v],
+    )?;
+    let out = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), out_ptr, 0);
+    let Some(site) = site else {
+        state.write_reg(builder, dst, out, pc + 1)?;
+        return Some(false);
+    };
+
+    let is_object = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, status, i64::from(ITER_STEP_OBJECT));
+    let object_block = builder.create_block();
+    let unboxed_block = builder.create_block();
+    builder
+        .ins()
+        .brif(is_object, object_block, &[], unboxed_block, &[]);
+
+    builder.switch_to_block(unboxed_block);
+    let done = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, status, i64::from(ITER_STEP_DONE));
+    let old = state.read_reg(builder, site.val_reg, pc)?;
+    let value = builder.ins().select(done, old, out);
+    state.write_reg(builder, site.val_reg, value, site.after_pc)?;
+    let done_bits = state.box_bool(builder, done);
+    state.write_reg(builder, site.done_reg, done_bits, site.after_pc)?;
+    state.clear_local_const_smi(site.val_reg);
+    state.clear_local_const_smi(site.done_reg);
+    state.flush_and_clear_local_f64(builder);
+    emit_cond_branch_with_loop_edges(
+        builder,
+        state,
+        site.after_pc - 1,
+        blocks,
+        blocks.get(site.after_pc as usize).copied().flatten(),
+        done,
+        site.done_pc,
+    )?;
+
+    builder.switch_to_block(object_block);
+    state.write_reg(builder, dst, out, pc + 1)?;
+    Some(false)
+}
+
+/// Lowers the opcodes this module owns. Returns `None` for any other opcode.
+pub(super) fn emit(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    op: OpCode,
+    blocks: &[Option<Block>],
+) -> Option<bool> {
+    use RuntimeOp as R;
+    match op {
+        OpCode::GetPrivate {
+            dst,
+            obj,
+            name_idx,
+            ic_idx,
+        } => emit_private(
+            builder,
+            state,
+            pc,
+            obj,
+            name_idx,
+            ic_idx,
+            Private::Get { dst },
+        ),
+        OpCode::SetPrivate {
+            obj,
+            name_idx,
+            val,
+            ic_idx,
+        } => emit_private(
+            builder,
+            state,
+            pc,
+            obj,
+            name_idx,
+            ic_idx,
+            Private::Set { val },
+        ),
+        OpCode::HasPrivate {
+            dst,
+            obj,
+            name_idx,
+            ic_idx,
+        } => emit_private(
+            builder,
+            state,
+            pc,
+            obj,
+            name_idx,
+            ic_idx,
+            Private::Has { dst },
+        ),
+        OpCode::Instanceof { dst, a, b } => {
+            let va = state.read_reg(builder, a, pc)?;
+            let vb = state.read_reg(builder, b, pc)?;
+            let pc_v = imm32(builder, pc);
+            let res = call_helper(
+                builder,
+                state,
+                pc,
+                offset_of!(JitHelpers, instanceof),
+                state.sigs.instanceof,
+                &[state.ctx_ptr, va, vb, pc_v],
+            )?;
+            state.write_reg(builder, dst, res, pc + 1)?;
+            Some(false)
+        }
+        OpCode::New {
+            dst,
+            callee,
+            base,
+            argc,
+        } => emit_construct(builder, state, pc, dst, callee, base, argc),
+        OpCode::IteratorNext { dst, iter, val } => {
+            emit_iterator_next(builder, state, pc, blocks, dst, iter, val)
+        }
+        OpCode::CallSpread {
+            dst,
+            callee,
+            args_arr,
+        } => emit_call_spread(builder, state, pc, SPREAD_CALL, dst, callee, None, args_arr),
+        OpCode::DirectCallSpread {
+            dst,
+            callee,
+            args_arr,
+        } => emit_call_spread(
+            builder,
+            state,
+            pc,
+            SPREAD_DIRECT_EVAL,
+            dst,
+            callee,
+            None,
+            args_arr,
+        ),
+        OpCode::CallMethodSpread {
+            dst,
+            this_reg,
+            callee,
+            args_arr,
+        } => emit_call_spread(
+            builder,
+            state,
+            pc,
+            SPREAD_CALL,
+            dst,
+            callee,
+            Some(this_reg),
+            args_arr,
+        ),
+        OpCode::NewSpread {
+            dst,
+            callee,
+            args_arr,
+        } => emit_call_spread(builder, state, pc, SPREAD_NEW, dst, callee, None, args_arr),
+        OpCode::GetIterator { dst, src, is_async } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::GetIterator,
+            u32::from(is_async),
+            Some(src),
+            None,
+            Some(dst),
+        ),
+        OpCode::ToString { dst, src } => emit_to_string(builder, state, pc, dst, src),
+        OpCode::ArrayPush { arr, val } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::ArrayPush,
+            0,
+            Some(arr),
+            Some(val),
+            None,
+        ),
+        OpCode::ArraySpread { arr, src } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::ArraySpread,
+            0,
+            Some(arr),
+            Some(src),
+            None,
+        ),
+        OpCode::ObjectSpread { dst, src } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::ObjectSpread,
+            0,
+            Some(dst),
+            Some(src),
+            None,
+        ),
+        OpCode::ObjectRest {
+            dst,
+            src,
+            exclude_arr,
+        } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::ObjectRest,
+            0,
+            Some(src),
+            Some(exclude_arr),
+            Some(dst),
+        ),
+        OpCode::ArraySlice { dst, arr, start } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::ArraySlice,
+            u32::from(start),
+            Some(arr),
+            None,
+            Some(dst),
+        ),
+        OpCode::DeleteProp { dst, obj, key } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::DeleteProp,
+            0,
+            Some(obj),
+            Some(key),
+            Some(dst),
+        ),
+        OpCode::In { dst, a, b } => {
+            emit_runtime_op(builder, state, pc, R::In, 0, Some(a), Some(b), Some(dst))
+        }
+        OpCode::Pow { dst, a, b } => {
+            emit_runtime_op(builder, state, pc, R::Pow, 0, Some(a), Some(b), Some(dst))
+        }
+        OpCode::InitPrivate { obj, name_idx, val } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::InitPrivate,
+            u32::from(name_idx),
+            Some(obj),
+            Some(val),
+            None,
+        ),
+        OpCode::ObjectKeys { dst, obj } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::ObjectKeys,
+            0,
+            Some(obj),
+            None,
+            Some(dst),
+        ),
+        OpCode::NewRegExp {
+            dst,
+            pattern_idx,
+            flags_idx,
+        } => emit_runtime_op(
+            builder,
+            state,
+            pc,
+            R::NewRegExp,
+            u32::from(pattern_idx) | (u32::from(flags_idx) << 16),
+            None,
+            None,
+            Some(dst),
+        ),
+        OpCode::Throw { src } => {
+            emit_runtime_op(builder, state, pc, R::Throw, 0, Some(src), None, None)?;
+            // The helper always reports an error, so this edge never runs.
+            state.jump_deopt(builder, pc);
+            Some(true)
+        }
+        OpCode::ThrowTypeError { msg_idx } => {
+            emit_runtime_op(
+                builder,
+                state,
+                pc,
+                R::ThrowTypeError,
+                u32::from(msg_idx),
+                None,
+                None,
+                None,
+            )?;
+            state.jump_deopt(builder, pc);
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{EcmaResult, Realm, VmConfig};
+
+    fn realm() -> EcmaResult<Realm> {
+        Realm::with_config(VmConfig {
+            sync_jit: true,
+            hot_threshold: 2,
+            ..VmConfig::default()
+        })
+    }
+
+    /// Warms `run(n)` until it is compiled, then repeats it with a collection at
+    /// every safepoint. Both results must match.
+    fn same_under_gc_stress(source: &str) -> EcmaResult<()> {
+        let mut rt = realm()?;
+        rt.eval(source)?;
+        let warm = rt.eval("for (let r = 0; r < 20; r++) run(100); run(100)")?;
+        rt.set_gc_stress(true);
+        let stressed = rt.eval("run(100)");
+        rt.set_gc_stress(false);
+        assert_eq!(warm.as_number(), stressed?.as_number());
+        Ok(())
+    }
+
+    #[test]
+    fn instanceof_accessors_and_literals_keep_locals_alive_under_gc_stress() -> EcmaResult<()> {
+        same_under_gc_stress(
+            r#"
+            class Even {
+                static [Symbol.hasInstance](v) { const junk = {v: [v]}; return (junk.v[0] & 1) === 0; }
+            }
+            class P {
+                #x = 1;
+                #box = null;
+                get #g() { return {n: this.#x}; }
+                set #s(v) { this.#box = {n: v.n}; }
+                step(i) {
+                    const held = {k: i};
+                    const a = this.#g;
+                    this.#s = a;
+                    const even = i instanceof Even;
+                    const o = {u: held, v: i};
+                    return held.k + a.n + this.#box.n + o.u.k + o.v + (even ? 1 : 0) + (#x in this ? 1 : 0);
+                }
+            }
+            var p = new P();
+            function run(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const held = {k: "a" + i};
+                    const lit = {u: held, v: i + 1};
+                    s += p.step(i) + (lit.u.k === "a" + i ? 1 : 0) + lit.v;
+                }
+                return s;
+            }
+            "#,
+        )
+    }
+
+    #[test]
+    fn typed_helpers_match_the_interpreter_under_gc_stress() -> EcmaResult<()> {
+        same_under_gc_stress(
+            r#"
+            function Box(a, b) { this.a = a; this.b = b; }
+            function run(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const b = new Box({v: i}, [i]);
+                    const arr = [i, ...b.b, 2 ** 3];
+                    const [head, ...tail] = arr;
+                    const {a, ...rest} = {a: 1, c: i, d: `x${i}`};
+                    for (const x of arr) s += x;
+                    for (const c of `${i}`) s += c.length;
+                    delete rest.c;
+                    s += b.a.v + head + tail.length + a + ("c" in rest ? 1 : 0) + rest.d.length;
+                    try { if (i % 7 === 0) throw b; } catch (e) { s += e.a.v; }
+                }
+                return s;
+            }
+            "#,
+        )
+    }
+
+    #[test]
+    fn scalar_replaced_strings_and_bigints_stay_rooted_under_gc_stress() -> EcmaResult<()> {
+        same_under_gc_stress(
+            r#"
+            function strings(p, q) {
+                const o = {a: p + q, b: q + p};
+                const x = o.a;
+                const y = o.b;
+                return x + y;
+            }
+            function bigints(p, q) {
+                const o = {a: p + q, b: p * q};
+                const x = o.a;
+                const y = o.b;
+                return x + y;
+            }
+            function run(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const t = strings("left-part-that-is-long-" + i, "right-part-that-is-long-" + i);
+                    const b = bigints(BigInt(i) + 1n, 3n);
+                    s += t.length + Number(b) + (t.startsWith("left-part-that-is-long-" + i) ? 1 : 0);
+                }
+                return s;
+            }
+            "#,
+        )
+    }
+
+    #[test]
+    fn spread_calls_and_try_blocks_survive_gc_stress() -> EcmaResult<()> {
+        same_under_gc_stress(
+            r#"
+            function make(a, b) { return {s: a + b}; }
+            class C { constructor(a, b) { this.s = a + b; } }
+            var o = { m(a, b) { return {s: a + b + this.tail}; }, tail: "!" };
+            function run(n) {
+                let t = 0;
+                for (let i = 0; i < n; i++) {
+                    const args = ["x" + i, "y"];
+                    const held = {k: i};
+                    t += make(...args).s.length + o.m(...args).s.length + new C(...args).s.length;
+                    let seen = "before" + i;
+                    const outer = "outer" + i;
+                    try {
+                        seen = "inside" + i;
+                        if (i % 5 === 0) throw held;
+                        seen = "after" + i;
+                    } catch (e) {
+                        t += e.k + seen.length + outer.length;
+                    }
+                    t += seen.length + held.k;
+                }
+                return t;
+            }
+            "#,
+        )
+    }
+
+    #[test]
+    fn coercion_inside_a_scalar_window_runs_once() -> EcmaResult<()> {
+        let mut rt = realm()?;
+        let out = rt.eval(
+            r#"
+            var count = 0;
+            var v = { valueOf() { count++; return 1; } };
+            function f(a, b, c) {
+                const o = {x: a + 1, y: b + c};
+                const x = o.x;
+                const y = o.y;
+                return x + y;
+            }
+            var s = 0;
+            for (let i = 0; i < 2000; i++) s += f(i, 1, 2);
+            var first = f(v, 2, 3);
+            var second = f(1, 2, v);
+            var third = f(v, "s", 1);
+            first + "," + second + "," + third + "," + count
+            "#,
+        )?;
+        let text = rt.eval("first + ',' + second + ',' + third + ',' + count === '7,5,2s1,3'")?;
+        assert_eq!(text.as_bool(), Some(true), "{out:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn compiled_private_access_keeps_brand_errors() -> EcmaResult<()> {
+        let mut rt = realm()?;
+        let out = rt.eval(
+            r#"
+            class A {
+                #x = 1;
+                #m() { return 2; }
+                static get(o) { return o.#x; }
+                static set(o) { o.#x = 5; return o.#x; }
+                static has(o) { return #x in o; }
+                static method(o) { o.#m = 0; }
+            }
+            const a = new A();
+            let s = 0;
+            for (let i = 0; i < 200; i++) s += A.set(a) + A.get(a) + (A.has(a) ? 1 : 0) + (A.has({}) ? 1 : 0);
+            let errors = 0;
+            for (const f of [() => A.get({}), () => A.set({}), () => A.has(1), () => A.method(a)]) {
+                try { f(); } catch (e) { if (e instanceof TypeError) errors++; }
+            }
+            s + errors * 100000
+            "#,
+        )?;
+        assert_eq!(out.as_number(), Some(402_200.0));
+        Ok(())
+    }
+}

@@ -1898,6 +1898,10 @@ pub fn analyze(
             }
         }
 
+        // `+` with a string operand yields a string. Unboxing its destination
+        // would deopt on the first iteration.
+        writes_other |= string_valued_regs(proto, header, back_pc);
+
         let writes_all = writes_i32 | writes_f64 | writes_other;
 
         let modified_i32_mask = writes_i32 & !writes_f64 & !writes_other & non_boxed_64;
@@ -2056,6 +2060,41 @@ pub fn analyze(
         any_f64_mask,
         virtual_allocs,
         object_literal_inits,
+    }
+}
+
+/// Registers that receive a statically known string inside `header..=back_pc`.
+fn string_valued_regs(proto: &FunctionProto, header: usize, back_pc: usize) -> u64 {
+    let Some(body) = proto.code.get(header..=back_pc) else {
+        return 0;
+    };
+    let mut strings = 0u64;
+    loop {
+        let before = strings;
+        for &op in body {
+            match op {
+                OpCode::LoadConst { dst, idx }
+                    if matches!(proto.constants.get(idx as usize), Some(Constant::String(_))) =>
+                {
+                    strings |= reg_bit(dst);
+                }
+                OpCode::Typeof { dst, .. } | OpCode::ToString { dst, .. } => {
+                    strings |= reg_bit(dst);
+                }
+                OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b }
+                    if strings & (reg_bit(a) | reg_bit(b)) != 0 =>
+                {
+                    strings |= reg_bit(dst);
+                }
+                OpCode::Move { dst, src } if strings & reg_bit(src) != 0 => {
+                    strings |= reg_bit(dst);
+                }
+                _ => {}
+            }
+        }
+        if strings == before {
+            return strings;
+        }
     }
 }
 
@@ -2229,6 +2268,7 @@ mod tests {
             is_async: false,
             is_generator: false,
             is_arrow: false,
+            observes_lexical_this: false,
             is_strict: false,
             is_class_ctor: false,
             arguments_reg: None,

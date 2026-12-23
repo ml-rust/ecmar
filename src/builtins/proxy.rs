@@ -1,5 +1,6 @@
 //! `Proxy` constructor, `Proxy.revocable`, trap dispatch helpers, and `Reflect`.
 
+use crate::atom::PropertyKey;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{CellRef, HeapObject, JsProxy};
 use crate::property::PropertyKind;
@@ -260,7 +261,8 @@ pub(crate) fn get_proxy_trap(
     if h.kind() == HeapKind::Object
         && let Some(o) = vm.heap.obj(h)
         && !o.is_dict()
-        && let Some(slot) = vm.shapes.lookup(o.shape(), trap_name)
+        && let Some(key) = vm.wk.trap(trap_name)
+        && let Some(slot) = vm.shapes.lookup_key(o.shape(), key)
         && vm.shapes.slot_attrs(o.shape(), slot) == crate::shape::SlotAttrs::DEFAULT
     {
         let trap = vm
@@ -309,7 +311,11 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
         if o.is_dict() {
             return false;
         }
-        if let Some(slot) = vm.shapes.lookup(o.shape(), trap_name) {
+        if let Some(slot) = vm
+            .wk
+            .trap(trap_name)
+            .and_then(|key| vm.shapes.lookup_key(o.shape(), key))
+        {
             if vm.shapes.slot_attrs(o.shape(), slot) != crate::shape::SlotAttrs::DEFAULT {
                 return false;
             }
@@ -325,23 +331,44 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
 }
 
 /// Returns `Ok(Some(slot))` if `obj_h` is a non-dict plain `Object` with a writable own data
-/// property named `name`. Returns `Err(())` if `obj_h` has a non-writable own data property or
+/// property `key`. Returns `Err(())` if `obj_h` has a non-writable own data property or
 /// own accessor property. Returns `Ok(None)` if absent or in dict mode.
 #[inline]
-fn lookup_writable_own_slot(vm: &Vm, obj_h: Handle, name: &str) -> Result<Option<u32>, ()> {
+fn lookup_writable_own_slot(
+    vm: &Vm,
+    obj_h: Handle,
+    key: Option<PropertyKey>,
+) -> Result<Option<u32>, ()> {
     let Some(o) = vm.heap.obj(obj_h) else {
         return Ok(None);
     };
     if o.is_dict() {
         return Ok(None);
     }
-    let Some(slot) = vm.shapes.lookup(o.shape(), name) else {
+    let Some(slot) = key.and_then(|k| vm.shapes.lookup_key(o.shape(), k)) else {
         return Ok(None);
     };
-    if !vm.shapes.slot_attrs(o.shape(), slot).is_writable_data() {
+    // `Object.freeze` can set the header flag without changing the shape.
+    if o.frozen() || !vm.shapes.slot_attrs(o.shape(), slot).is_writable_data() {
         return Err(());
     }
     Ok(Some(slot))
+}
+
+/// Returns the interned key and name of a property key value, without copying the name
+/// of a key that is already interned.
+fn reflect_key(vm: &mut Vm, key: JsValue) -> (PropertyKey, std::sync::Arc<str>) {
+    let found = {
+        let name = key_buf(vm, key);
+        vm.shapes.atoms.lookup_key(name.as_str())
+    };
+    if let Some(pk @ (PropertyKey::String(atom) | PropertyKey::Symbol(atom))) = found
+        && let Some(name) = vm.shapes.atoms.arc_str(atom)
+    {
+        return (pk, name);
+    }
+    let name: std::sync::Arc<str> = std::sync::Arc::from(key_buf(vm, key).as_str());
+    (vm.shapes.atoms.key(&name), name)
 }
 
 fn prop_key_to_js_value(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
@@ -390,7 +417,22 @@ fn same_value(vm: &Vm, a: JsValue, b: JsValue) -> bool {
     }
 }
 
+/// Returns `true` for an unfrozen shape-mode ordinary object with default attributes on
+/// every property. Such a target has no non-configurable property, so no `get` or `set`
+/// invariant can fail. `Object.freeze` sets a header flag and leaves the shape unchanged.
+#[inline]
+fn has_only_configurable_properties(vm: &Vm, target: JsValue) -> bool {
+    target
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Object)
+        .and_then(|h| vm.heap.obj(h))
+        .is_some_and(|o| !o.is_dict() && !o.frozen() && o.shape().is_plain())
+}
+
 fn check_get_invariants(vm: &Vm, target: JsValue, key: JsValue, result: JsValue) -> EcmaResult<()> {
+    if has_only_configurable_properties(vm, target) {
+        return Ok(());
+    }
     let key_str = key_buf(vm, key);
     let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str()) else {
         return Ok(());
@@ -418,6 +460,9 @@ fn check_get_invariants(vm: &Vm, target: JsValue, key: JsValue, result: JsValue)
 }
 
 fn check_set_invariants(vm: &Vm, target: JsValue, key: JsValue, value: JsValue) -> EcmaResult<()> {
+    if has_only_configurable_properties(vm, target) {
+        return Ok(());
+    }
     let key_str = key_buf(vm, key);
     let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str()) else {
         return Ok(());
@@ -1436,7 +1481,14 @@ enum PropLookup {
     NotFound,
 }
 
-fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
+/// Walks the prototype chain of `start` for `name`, whose interned key is `shape_key`.
+/// `shape_key` is `None` when the name was never interned, so no shape owns it.
+fn find_ordinary_property(
+    vm: &Vm,
+    start: Handle,
+    name: &str,
+    shape_key: Option<PropertyKey>,
+) -> PropLookup {
     let mut cur = Some(start);
     let mut depth = 0usize;
     while let Some(h) = cur {
@@ -1448,7 +1500,7 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
             Some(CellRef::Proxy(_)) => return PropLookup::Proxy(h),
             Some(CellRef::Object(o)) => {
                 if let Some(dict) = o.dict() {
-                    if let Some((val, desc_opt)) = dict.get_str(&vm.shapes.atoms, name) {
+                    if let Some((val, desc_opt)) = shape_key.and_then(|k| dict.get(k)) {
                         if let Some(desc) = desc_opt
                             && let PropertyKind::Accessor { getter, setter } = desc.kind
                         {
@@ -1460,7 +1512,9 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                             writable,
                         };
                     }
-                } else if let Some(slot) = vm.shapes.lookup(o.shape(), name) {
+                } else if let Some(slot) =
+                    shape_key.and_then(|k| vm.shapes.lookup_key(o.shape(), k))
+                {
                     let attrs = vm.shapes.slot_attrs(o.shape(), slot);
                     if attrs.is_accessor() {
                         let pair = o.accessor(slot).unwrap_or_default();
@@ -1658,6 +1712,7 @@ fn is_in_proto_chain(vm: &Vm, start: Handle, target: Handle) -> bool {
 fn set_data_on_receiver(
     vm: &mut Vm,
     name: &str,
+    prop: PropertyKey,
     key: JsValue,
     value: JsValue,
     receiver: JsValue,
@@ -1700,20 +1755,16 @@ fn set_data_on_receiver(
         return Ok(JsValue::from_bool(ok));
     }
     if recv_h.kind() == HeapKind::Object {
-        if let Some((_, desc_opt)) = target_own_descriptor(vm, receiver, name) {
-            if let Some(desc) = desc_opt {
-                if matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable {
-                    return Ok(JsValue::from_bool(false));
-                }
-                let ok = vm
-                    .heap
-                    .define_property(recv_h, name, value, desc, &mut vm.shapes)
-                    .is_ok();
-                return Ok(JsValue::from_bool(ok));
+        if let Some((_, desc)) = vm
+            .heap
+            .get_property_descriptor_key(recv_h, prop, &vm.shapes)
+        {
+            if matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable {
+                return Ok(JsValue::from_bool(false));
             }
             let ok = vm
                 .heap
-                .set_property(recv_h, name, value, &mut vm.shapes)
+                .define_property_key(recv_h, prop, value, desc, &mut vm.shapes)
                 .is_ok();
             return Ok(JsValue::from_bool(ok));
         }
@@ -1725,7 +1776,7 @@ fn set_data_on_receiver(
         );
         let ok = vm
             .heap
-            .define_property(recv_h, name, value, data_desc, &mut vm.shapes)
+            .define_property_key(recv_h, prop, value, data_desc, &mut vm.shapes)
             .is_ok();
         return Ok(JsValue::from_bool(ok));
     }
@@ -1752,7 +1803,8 @@ fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             return proxy_get(vm, h, key, receiver);
         }
         let name = key_buf(vm, key);
-        match find_ordinary_property(vm, h, name.as_str()) {
+        let shape_key = vm.shapes.atoms.lookup_key(name.as_str());
+        match find_ordinary_property(vm, h, name.as_str(), shape_key) {
             PropLookup::Accessor {
                 getter: Some(g), ..
             } => return vm.call_value(g, receiver, &[]),
@@ -1786,12 +1838,13 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         let action = {
             let name = key_buf(vm, key);
             let name_str = name.as_str();
+            let shape_key = vm.shapes.atoms.lookup_key(name_str);
             if h.kind() == HeapKind::TypedArray
                 && vm.typed_array_numeric_index(h, name_str).is_some()
             {
                 SetAction::Slow
             } else {
-                match find_ordinary_property(vm, h, name_str) {
+                match find_ordinary_property(vm, h, name_str, shape_key) {
                     PropLookup::Accessor {
                         setter: Some(s), ..
                     } => SetAction::CallSetter(s),
@@ -1805,7 +1858,7 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     PropLookup::Data { writable: true, .. } | PropLookup::NotFound => {
                         match receiver.as_handle() {
                             Some(recv_h) if recv_h.kind() == HeapKind::Object => {
-                                match lookup_writable_own_slot(vm, recv_h, name_str) {
+                                match lookup_writable_own_slot(vm, recv_h, shape_key) {
                                     Ok(Some(slot)) => SetAction::WriteSlot(recv_h, slot),
                                     Err(()) => SetAction::Return(JsValue::from_bool(false)),
                                     Ok(None) => SetAction::Slow,
@@ -1829,7 +1882,7 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                                         if let Some(rt_h) = px.target.as_handle()
                                             && rt_h.kind() == HeapKind::Object
                                         {
-                                            match lookup_writable_own_slot(vm, rt_h, name_str) {
+                                            match lookup_writable_own_slot(vm, rt_h, shape_key) {
                                                 Ok(Some(slot)) => SetAction::WriteSlot(rt_h, slot),
                                                 Err(()) => {
                                                     SetAction::Return(JsValue::from_bool(false))
@@ -1865,7 +1918,7 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             }
             SetAction::Slow => {}
         }
-        let name = vm.to_property_key(key).into_owned();
+        let (prop, name) = reflect_key(vm, key);
         if h.kind() == HeapKind::TypedArray
             && let Some((n, valid)) = vm.typed_array_numeric_index(h, &name)
         {
@@ -1879,9 +1932,9 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             if !valid {
                 return Ok(JsValue::from_bool(true));
             }
-            return set_data_on_receiver(vm, &name, key, value, receiver);
+            return set_data_on_receiver(vm, &name, prop, key, value, receiver);
         }
-        match find_ordinary_property(vm, h, &name) {
+        match find_ordinary_property(vm, h, &name, Some(prop)) {
             PropLookup::Accessor {
                 setter: Some(s), ..
             } => {
@@ -1899,7 +1952,7 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 if !writable {
                     return Ok(JsValue::from_bool(false));
                 }
-                return set_data_on_receiver(vm, &name, key, value, receiver);
+                return set_data_on_receiver(vm, &name, prop, key, value, receiver);
             }
             PropLookup::NotFound => {
                 if let Some(recv_h) = receiver.as_handle()
@@ -1910,7 +1963,7 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     let ok = vm.typed_array_element_set(recv_h, n, value)?;
                     return Ok(JsValue::from_bool(ok));
                 }
-                return set_data_on_receiver(vm, &name, key, value, receiver);
+                return set_data_on_receiver(vm, &name, prop, key, value, receiver);
             }
         }
     }
@@ -1929,15 +1982,19 @@ fn reflect_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         }
         let proxy_h = {
             let name = key_buf(vm, key);
-            if h.kind() == HeapKind::Object
-                && vm
-                    .heap
-                    .get_own_property(h, name.as_str(), &vm.shapes)
-                    .is_some()
-            {
-                return Ok(JsValue::from_bool(true));
+            if h.kind() == HeapKind::Object && vm.global_this.as_handle() != Some(h) {
+                // One hash of the key covers the whole prototype chain.
+                let shape_key = vm.shapes.atoms.lookup_key(name.as_str());
+                match find_ordinary_property(vm, h, name.as_str(), shape_key) {
+                    PropLookup::Data { .. } | PropLookup::Accessor { .. } => {
+                        return Ok(JsValue::from_bool(true));
+                    }
+                    PropLookup::Proxy(proxy_h) => Some(proxy_h),
+                    PropLookup::NotFound => None,
+                }
+            } else {
+                vm.find_proto_proxy_for_has(h, name.as_str())
             }
-            vm.find_proto_proxy_for_has(h, name.as_str())
         };
         if let Some(proxy_h) = proxy_h {
             let ok = proxy_has(vm, proxy_h, key)?;

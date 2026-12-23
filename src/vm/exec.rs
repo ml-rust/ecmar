@@ -423,52 +423,6 @@ impl Vm {
                             return Ok(JsValue::undefined());
                         }
                         let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-                        if let Some(inner) = val.as_handle()
-                            && !matches!(
-                                inner.kind(),
-                                HeapKind::String
-                                    | HeapKind::Symbol
-                                    | HeapKind::BigInt
-                                    | HeapKind::Object
-                                    | HeapKind::Function
-                                    | HeapKind::Proxy
-                                    | HeapKind::Promise
-                            )
-                        {
-                            let is_pending = self.heap.promise(p).is_some_and(|pr| {
-                                matches!(pr.state, crate::heap::PromiseState::Pending)
-                            });
-                            if is_pending {
-                                let root_mark = self.save_roots();
-                                self.push_root(JsValue::from_handle(p));
-                                self.push_root(val);
-                                let then_res = self.get_property(val, "then");
-                                self.restore_roots(root_mark);
-                                match then_res {
-                                    Ok(then_val) if Self::is_callable_value(then_val) => {
-                                        self.microtasks.push_back(
-                                            crate::vm::Microtask::ResolveThenable {
-                                                promise: p,
-                                                thenable: val,
-                                                then_fn: then_val,
-                                            },
-                                        );
-                                        return Ok(JsValue::undefined());
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        let reason =
-                                            if let Some(exc) = self.pending_exception.take() {
-                                                exc
-                                            } else {
-                                                self.error_to_js_value(&err)?
-                                            };
-                                        self.reject_promise(p, reason);
-                                        return Ok(JsValue::undefined());
-                                    }
-                                }
-                            }
-                        }
                         self.fulfill_promise(p, val);
                         return Ok(JsValue::undefined());
                     }
@@ -1036,6 +990,8 @@ impl Vm {
                     yield_dst: dst,
                     state: crate::heap::GeneratorState::SuspendedStart,
                     is_async,
+                    busy: false,
+                    requests: std::collections::VecDeque::new(),
                 }
             }
             FrameExit::Return(_) | FrameExit::SuspendedAsync(_) => crate::heap::JsGenerator {
@@ -1049,6 +1005,8 @@ impl Vm {
                 yield_dst: 0,
                 state: crate::heap::GeneratorState::Completed,
                 is_async,
+                busy: false,
+                requests: std::collections::VecDeque::new(),
             },
         };
         let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
@@ -1410,7 +1368,7 @@ impl Vm {
                         }
                         Ok(None)
                     }
-                    Some(Constant::String(_)) => {
+                    Some(Constant::String(_) | Constant::BigInt(_)) => {
                         self.frames[frame_idx].ip = ip;
                         let res = self.get_or_alloc_const_string(proto_id, u32::from(idx));
                         res.map(|h| {
@@ -1429,12 +1387,6 @@ impl Vm {
                             *slot = JsValue::undefined();
                         }
                         Ok(None)
-                    }
-                    _ => {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
                     }
                 },
                 OpCode::GetGlobal { dst, name_idx } => {
@@ -2398,7 +2350,7 @@ impl Vm {
         }
     }
 
-    const GEN_RETURN_SENTINEL: &'static str = "\0__ecmar_gen_return__";
+    pub(super) const GEN_RETURN_SENTINEL: &'static str = "\0__ecmar_gen_return__";
 
     /// Resumes a sync or async generator for `.return(val)`, unwinding active `finally` blocks.
     #[inline(never)]
@@ -2432,7 +2384,7 @@ impl Vm {
                         let res = crate::builtins::make_iter_result(self, return_val, true)?;
                         if is_async {
                             let p = self.heap.alloc_promise()?;
-                            self.fulfill_promise(p, res);
+                            self.fulfill_promise_plain(p, res);
                             return Ok(JsValue::from_handle(p));
                         }
                         return Ok(res);
@@ -2499,7 +2451,7 @@ impl Vm {
                 }
                 let step = crate::builtins::make_iter_result(self, val, true)?;
                 if let Some(p) = async_promise {
-                    self.fulfill_promise(p, step);
+                    self.fulfill_promise_plain(p, step);
                     return Ok(JsValue::from_handle(p));
                 }
                 return Ok(step);
@@ -2532,7 +2484,7 @@ impl Vm {
                     }
                     let step = crate::builtins::make_iter_result(self, value, false)?;
                     if let Some(p) = async_promise {
-                        self.fulfill_promise(p, step);
+                        self.fulfill_promise_plain(p, step);
                         Ok(JsValue::from_handle(p))
                     } else {
                         Ok(step)
@@ -2548,7 +2500,7 @@ impl Vm {
                     }
                     let step = crate::builtins::make_iter_result(self, val, true)?;
                     if let Some(p) = async_promise {
-                        self.fulfill_promise(p, step);
+                        self.fulfill_promise_plain(p, step);
                         Ok(JsValue::from_handle(p))
                     } else {
                         Ok(step)
@@ -2572,7 +2524,7 @@ impl Vm {
                         let val = self.pending_exception.take().unwrap_or(return_val);
                         let step = crate::builtins::make_iter_result(self, val, true)?;
                         if let Some(p) = async_promise {
-                            self.fulfill_promise(p, step);
+                            self.fulfill_promise_plain(p, step);
                             Ok(JsValue::from_handle(p))
                         } else {
                             Ok(step)
@@ -3219,8 +3171,7 @@ impl Vm {
                     .cloned();
                 let val = match c {
                     Some(Constant::Number(n)) => JsValue::from_f64(n),
-                    Some(Constant::BigInt(n)) => self.heap.alloc_bigint(n)?,
-                    Some(Constant::String(_)) => {
+                    Some(Constant::String(_) | Constant::BigInt(_)) => {
                         let h = self.get_or_alloc_const_string(proto_id, u32::from(idx))?;
                         JsValue::from_handle(h)
                     }
@@ -3553,164 +3504,22 @@ impl Vm {
             OpCode::ArrayPush { arr, val } => {
                 let a = self.read_reg(frame_idx, arr);
                 let v = self.read_reg(frame_idx, val);
-                if let Some(h) = a.as_handle() {
-                    self.heap.grow_accounting(8)?;
-                    if let Some(mut vec) = self.heap.array_mut(h) {
-                        vec.push(v);
-                    }
-                }
+                self.op_array_push(a, v)?;
             }
             OpCode::ArraySpread { arr, src } => {
                 let a = self.read_reg(frame_idx, arr);
                 let s = self.read_reg(frame_idx, src);
-                let mut copied_inline = false;
-                if let (Some(h), Some(sh)) = (a.as_handle(), s.as_handle())
-                    && sh.kind() == HeapKind::Array
-                    && (self.array_props_len == 0 || !self.array_props.contains_key(&sh))
-                {
-                    const STACK_SPREAD_CAP: usize = 16;
-                    let mut stack_buf = [JsValue::undefined(); STACK_SPREAD_CAP];
-                    let inline_len = match self.heap.array(sh) {
-                        Some(vec)
-                            if vec.len() <= STACK_SPREAD_CAP
-                                && !vec.iter().any(|v| v.is_empty()) =>
-                        {
-                            let len = vec.len();
-                            stack_buf[..len].copy_from_slice(vec.as_slice());
-                            Some(len)
-                        }
-                        _ => None,
-                    };
-                    if let Some(len) = inline_len {
-                        if len > 0 {
-                            self.heap.grow_accounting(len.saturating_mul(8))?;
-                            if let Some(mut vec) = self.heap.array_mut(h) {
-                                vec.extend_from_slice(&stack_buf[..len]);
-                            }
-                        }
-                        copied_inline = true;
-                    }
-                }
-                if !copied_inline {
-                    let items = match s.as_handle() {
-                        Some(sh) => match sh.kind() {
-                            HeapKind::Array
-                                if (self.array_props_len == 0
-                                    || !self.array_props.contains_key(&sh)) =>
-                            {
-                                match self.heap.array(sh) {
-                                    Some(vec) if !vec.iter().any(|v| v.is_empty()) => vec.to_vec(),
-                                    Some(_) => crate::builtins::collect_iterable(self, s)?,
-                                    _ => Vec::new(),
-                                }
-                            }
-                            HeapKind::TypedArray => {
-                                let len = match self.heap.typed_array(sh) {
-                                    Some(ta) => ta.length,
-                                    _ => 0,
-                                };
-                                let mut out = Vec::with_capacity(len);
-                                for i in 0..len {
-                                    if let Some(v) =
-                                        crate::builtins::typed_array_get_mut(&mut self.heap, sh, i)
-                                    {
-                                        out.push(v);
-                                    }
-                                }
-                                out
-                            }
-                            _ => crate::builtins::collect_iterable(self, s)?,
-                        },
-                        None => Vec::new(),
-                    };
-                    if let Some(h) = a.as_handle()
-                        && !items.is_empty()
-                    {
-                        self.heap.grow_accounting(items.len().saturating_mul(8))?;
-                        if let Some(mut vec) = self.heap.array_mut(h) {
-                            vec.extend(items);
-                        }
-                    }
-                }
+                self.op_array_spread(a, s)?;
             }
             OpCode::ObjectSpread { dst, src } => {
                 let d = self.read_reg(frame_idx, dst);
                 let s = self.read_reg(frame_idx, src);
-                if let (Some(dh), Some(sh)) = (d.as_handle(), s.as_handle()) {
-                    let plain_pair = if dh != sh {
-                        match (self.heap.obj(sh), self.heap.obj(dh)) {
-                            (Some(src_o), Some(dst_o))
-                                if !src_o.is_dict()
-                                    && src_o.shape().is_plain_public()
-                                    && !dst_o.frozen()
-                                    && dst_o.extensible()
-                                    && !dst_o.is_dict()
-                                    && dst_o.shape().is_plain() =>
-                            {
-                                Some((src_o.shape(), src_o.slot_len()))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some((src_shape, src_slot_len)) = plain_pair
-                        && (src_slot_len as usize) <= 8
-                    {
-                        const STACK_OBJ_CAP: usize = 8;
-                        let mut stack_entries: [Option<(crate::atom::PropertyKey, JsValue)>;
-                            STACK_OBJ_CAP] = Default::default();
-                        let mut count = 0usize;
-                        let mut needs_ordered = false;
-                        {
-                            let keys = self.shapes.keys(src_shape);
-                            for (idx, k) in keys.iter().enumerate() {
-                                if idx >= src_slot_len as usize {
-                                    break;
-                                }
-                                let digit_start = match *k {
-                                    crate::atom::PropertyKey::String(a) => self
-                                        .shapes
-                                        .atoms
-                                        .str(a)
-                                        .as_bytes()
-                                        .first()
-                                        .is_some_and(u8::is_ascii_digit),
-                                    _ => true,
-                                };
-                                if digit_start {
-                                    needs_ordered = true;
-                                    break;
-                                }
-                                if let Some(v) = self.heap.get_object_slot(sh, idx as u32) {
-                                    stack_entries[count] = Some((*k, v));
-                                    count += 1;
-                                }
-                            }
-                        }
-                        if needs_ordered {
-                            self.copy_data_properties(dh, s, &[])?;
-                        } else {
-                            for (k, v) in stack_entries.iter().take(count).flatten() {
-                                let _ = self.heap.set_property_key(dh, *k, *v, &mut self.shapes)?;
-                            }
-                        }
-                    } else {
-                        self.copy_data_properties(dh, s, &[])?;
-                    }
-                }
+                self.op_object_spread(d, s)?;
             }
             OpCode::ArraySlice { dst, arr, start } => {
                 let a = self.read_reg(frame_idx, arr);
-                let slice = match a.as_handle().and_then(|h| self.heap.array(h)) {
-                    Some(vec) => {
-                        let s = (start as usize).min(vec.len());
-                        vec[s..].to_vec()
-                    }
-                    _ => Vec::new(),
-                };
-                let h = self.heap.alloc_array(slice)?;
-                self.write_reg(frame_idx, dst, JsValue::from_handle(h));
+                let out = self.op_array_slice(a, start as usize)?;
+                self.write_reg(frame_idx, dst, out);
             }
             OpCode::ObjectRest {
                 dst,
@@ -3718,31 +3527,17 @@ impl Vm {
                 exclude_arr,
             } => {
                 let s = self.read_reg(frame_idx, src);
-                let excl_val = self.read_reg(frame_idx, exclude_arr);
-                let excluded: Vec<String> =
-                    match excl_val.as_handle().and_then(|h| self.heap.array(h)) {
-                        Some(vec) => vec.iter().map(|v| self.format_value(*v)).collect(),
-                        _ => Vec::new(),
-                    };
-                let out_h = self.heap.alloc_object(self.object_proto)?;
-                if s.as_handle().is_some() {
-                    self.copy_data_properties(out_h, s, &excluded)?;
-                }
-                self.write_reg(frame_idx, dst, JsValue::from_handle(out_h));
+                let excl = self.read_reg(frame_idx, exclude_arr);
+                let out = self.op_object_rest(s, excl)?;
+                self.write_reg(frame_idx, dst, out);
             }
             OpCode::NewRegExp {
                 dst,
                 pattern_idx,
                 flags_idx,
             } => {
-                let pattern_arc = self.read_const_str_arc(proto_id, pattern_idx);
-                let flags_arc = self.read_const_str_arc(proto_id, flags_idx);
-                let re_val = crate::builtins::alloc_regexp(
-                    self,
-                    pattern_arc.as_deref().unwrap_or(""),
-                    flags_arc.as_deref().unwrap_or(""),
-                )?;
-                self.write_reg(frame_idx, dst, re_val);
+                let out = self.op_new_regexp(proto_id, pattern_idx, flags_idx)?;
+                self.write_reg(frame_idx, dst, out);
             }
             OpCode::GetPrivate {
                 dst,
@@ -3779,11 +3574,15 @@ impl Vm {
                 let name_arc = self.read_const_str_arc(proto_id, name_idx);
                 self.exec_init_private(o, name_arc.as_deref().unwrap_or(""), v)?;
             }
-            OpCode::HasPrivate { dst, obj, name_idx } => {
+            OpCode::HasPrivate {
+                dst,
+                obj,
+                name_idx,
+                ic_idx,
+            } => {
                 let o = self.read_reg(frame_idx, obj);
-                let key = self.const_private_key(proto_id, name_idx);
-                let has = self.exec_has_private(o, key);
-                self.write_reg(frame_idx, dst, JsValue::from_bool(has));
+                let has = self.op_has_private(proto_id, o, name_idx, ic_idx)?;
+                self.write_reg(frame_idx, dst, has);
             }
             OpCode::AttachAccessor {
                 ctor,
@@ -3808,19 +3607,8 @@ impl Vm {
             }
             OpCode::ObjectKeys { dst, obj } => {
                 let o = self.read_reg(frame_idx, obj);
-                let keys = if let Some(h) = o.as_handle()
-                    && h.kind() == HeapKind::Proxy
-                {
-                    crate::builtins::proxy_enumerable_own_keys(self, h)?
-                } else {
-                    self.for_in_keys(o)?
-                };
-                let mut vals = Vec::with_capacity(keys.len());
-                for k in keys {
-                    vals.push(self.heap.alloc_string(k)?);
-                }
-                let h = self.heap.alloc_array(vals)?;
-                self.write_reg(frame_idx, dst, JsValue::from_handle(h));
+                let out = self.op_object_keys(o)?;
+                self.write_reg(frame_idx, dst, out);
             }
             OpCode::AttachMethod {
                 ctor,
@@ -3926,25 +3714,10 @@ impl Vm {
                 }
             }
             OpCode::Pow { dst, a, b } => {
-                let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
-                match (self.heap.as_bigint(lnum), self.heap.as_bigint(rnum)) {
-                    (Some(ba), Some(bb)) => {
-                        if bb < 0 {
-                            return Err(EcmaError::RangeError("Exponent must be positive".into()));
-                        }
-                        let r = self.heap.alloc_bigint(ba.wrapping_pow(bb as u32))?;
-                        self.write_reg(frame_idx, dst, r);
-                    }
-                    (Some(_), None) | (None, Some(_)) => {
-                        return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
-                        ));
-                    }
-                    (None, None) => {
-                        let res = self.to_number(lnum).powf(self.to_number(rnum));
-                        self.write_reg(frame_idx, dst, Self::number_to_value(res));
-                    }
-                }
+                let va = self.read_reg(frame_idx, a);
+                let vb = self.read_reg(frame_idx, b);
+                let out = self.op_pow(va, vb)?;
+                self.write_reg(frame_idx, dst, out);
             }
             OpCode::BitAnd { dst, a, b } => {
                 let (lnum, rnum) = self.read_numeric_pair(frame_idx, a, b)?;
@@ -4111,14 +3884,8 @@ impl Vm {
             OpCode::In { dst, a, b } => {
                 let key = self.read_reg(frame_idx, a);
                 let obj = self.read_reg(frame_idx, b);
-                let has = if let Some(h) = obj.as_handle()
-                    && h.kind() == HeapKind::Proxy
-                {
-                    crate::builtins::proxy_has(self, h, key)?
-                } else {
-                    self.exec_in(frame_idx, dst, a, b)?
-                };
-                self.write_reg(frame_idx, dst, JsValue::from_bool(has));
+                let has = self.op_in(key, obj)?;
+                self.write_reg(frame_idx, dst, has);
             }
             OpCode::Instanceof { dst, a, b } => {
                 let inst = self.read_reg(frame_idx, a);
@@ -4165,43 +3932,7 @@ impl Vm {
             }
             OpCode::ToString { dst, src } => {
                 let val = self.read_reg(frame_idx, src);
-                let out = if let Some(h) = val.as_handle() {
-                    match h.kind() {
-                        HeapKind::String => val,
-                        HeapKind::Symbol => {
-                            return Err(EcmaError::TypeError(
-                                "Cannot convert a Symbol value to a string".into(),
-                            ));
-                        }
-                        HeapKind::BigInt => {
-                            let s = self.format_value(val);
-                            self.heap.alloc_string(s)?
-                        }
-                        _ => {
-                            let prim = self.to_primitive_hint(val, "string")?;
-                            if let Some(ph) = prim.as_handle() {
-                                match ph.kind() {
-                                    HeapKind::String => prim,
-                                    HeapKind::Symbol => {
-                                        return Err(EcmaError::TypeError(
-                                            "Cannot convert a Symbol value to a string".into(),
-                                        ));
-                                    }
-                                    _ => {
-                                        let s = self.format_value(prim);
-                                        self.heap.alloc_string(s)?
-                                    }
-                                }
-                            } else {
-                                let s = self.format_value(prim);
-                                self.heap.alloc_string(s)?
-                            }
-                        }
-                    }
-                } else {
-                    let s = self.format_value(val);
-                    self.heap.alloc_string(s)?
-                };
+                let out = self.op_to_string(val)?;
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::Jump { target } => {
@@ -4285,18 +4016,10 @@ impl Vm {
             }
             OpCode::Throw { src } => {
                 let val = self.read_reg(frame_idx, src);
-                self.pending_exception = Some(val);
-                let msg = crate::builtins::format_error_object(self, val)
-                    .unwrap_or_else(|| self.format_value(val));
-                return Err(EcmaError::Thrown(msg));
+                return Err(self.op_throw(val));
             }
             OpCode::ThrowTypeError { msg_idx } => {
-                let msg = self
-                    .read_const_str_arc(proto_id, msg_idx)
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_owned();
-                return Err(EcmaError::TypeError(msg));
+                return Err(self.op_throw_type_error(proto_id, msg_idx));
             }
             OpCode::PrepareIndexKey { obj, key } => {
                 let obj_val = self.read_reg(frame_idx, obj);
@@ -4312,23 +4035,9 @@ impl Vm {
                 catch_reg,
                 finally_target,
             } => {
-                let context = self.frames.get(frame_idx).and_then(|f| f.context());
-                if let Some(f) = self.frames.extras_or_alloc(frame_idx) {
-                    let with_depth = f.with_stack.len();
-                    f.try_stack.push(TryHandler {
-                        catch_target,
-                        catch_reg,
-                        finally_target,
-                        with_depth,
-                        context,
-                    });
-                }
+                self.exec_push_try(frame_idx, catch_target, catch_reg, finally_target);
             }
-            OpCode::PopTry => {
-                if let Some(f) = self.frames.extras_mut(frame_idx) {
-                    f.try_stack.pop();
-                }
-            }
+            OpCode::PopTry => self.exec_pop_try(frame_idx),
             OpCode::PushWith { obj } => {
                 self.exec_push_with(frame_idx, obj)?;
             }
@@ -4483,16 +4192,8 @@ impl Vm {
             OpCode::DeleteProp { dst, obj, key } => {
                 let o = self.read_reg(frame_idx, obj);
                 let k = self.read_reg(frame_idx, key);
-                let ok = self.delete_property(o, k)?;
-                if !ok
-                    && self
-                        .protos
-                        .get(proto_id as usize)
-                        .is_some_and(|p| p.is_strict)
-                {
-                    return Err(EcmaError::TypeError("Cannot delete property".into()));
-                }
-                self.write_reg(frame_idx, dst, JsValue::from_bool(ok));
+                let ok = self.op_delete_prop(proto_id, o, k)?;
+                self.write_reg(frame_idx, dst, ok);
             }
         }
         Ok(None)
@@ -4608,6 +4309,9 @@ impl Vm {
     /// Converts `val` to a numeric primitive (Number or BigInt) via ES2024 `ToNumeric`.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_numeric_checked(&mut self, val: JsValue) -> EcmaResult<JsValue> {
+        if is_bigint_value(val) {
+            return Ok(val);
+        }
         let prim = self.to_primitive_hint(val, "number")?;
         if self.heap.as_bigint(prim).is_some() {
             return Ok(prim);
@@ -4654,17 +4358,7 @@ impl Vm {
     ) -> EcmaResult<(JsValue, JsValue)> {
         let va = self.read_reg(frame_idx, a);
         let vb = self.read_reg(frame_idx, b);
-        let lnum = if va.is_number() {
-            va
-        } else {
-            self.with_temp_roots(&[vb], |vm| vm.to_numeric_checked(va))?
-        };
-        let rnum = if vb.is_number() {
-            vb
-        } else {
-            self.with_temp_roots(&[lnum], |vm| vm.to_numeric_checked(vb))?
-        };
-        Ok((lnum, rnum))
+        self.numeric_pair(va, vb)
     }
 
     /// Executes `OpCode::Add` / `OpCode::AddInt` with ES2024 `ToPrimitive(x, "default")`.
@@ -4754,6 +4448,9 @@ impl Vm {
         b: JsValue,
         left_first: bool,
     ) -> EcmaResult<Option<std::cmp::Ordering>> {
+        if let (Some(ba), Some(bb)) = (self.heap.as_bigint(a), self.heap.as_bigint(b)) {
+            return Ok(Some(ba.cmp(&bb)));
+        }
         let (lprim, rprim) = if left_first {
             let lp = if is_primitive_value(a) {
                 a
@@ -4842,6 +4539,13 @@ impl Vm {
             }
         }
     }
+}
+
+/// Returns `true` when `val` is a `BigInt` primitive, without reading its cell.
+#[inline]
+fn is_bigint_value(val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::BigInt)
 }
 
 /// Compares a `BigInt` (`i128`) against an `f64` by exact mathematical value.

@@ -193,6 +193,8 @@ pub(super) struct FuncState {
     pub(super) annex_b_fn_ptrs: HashSet<usize>,
     /// Unique function names eligible for Annex B.3.3 hoisting in this sloppy-mode frame.
     pub(super) annex_b_hoisted_names: Vec<String>,
+    /// Iterator registers of the enclosing `for await` loops.
+    pub(super) for_await_iters: Vec<u16>,
 }
 
 impl FuncState {
@@ -254,6 +256,7 @@ impl FuncState {
             script_non_deletable: HashSet::new(),
             annex_b_fn_ptrs: HashSet::new(),
             annex_b_hoisted_names: Vec::new(),
+            for_await_iters: Vec::new(),
         }
     }
 
@@ -424,7 +427,9 @@ impl FuncState {
             .code
             .iter()
             .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
+        let observes_lexical_this = FunctionProto::code_observes_lexical_this(&self.code);
         FunctionProto {
+            observes_lexical_this,
             name: self.name,
             param_count: self.param_count,
             has_rest: self.has_rest,
@@ -495,6 +500,8 @@ pub struct Compiler {
     pub(super) private_scopes: Vec<PrivateScope>,
     /// Final capture plans of compiled functions, keyed by [`capture_hint_key`].
     pub(super) capture_hints: HashMap<(usize, usize, usize, usize), CapturePlan>,
+    /// Address of a chain node already compiled into a register, and that register.
+    pub(super) precompiled: Option<(usize, u16)>,
 }
 
 /// Builds the capture-hint cache key for a function AST node.
@@ -549,6 +556,7 @@ impl Compiler {
             exported_bindings,
             private_scopes: Vec::new(),
             capture_hints: HashMap::new(),
+            precompiled: None,
         };
         let mut plan = CapturePlan::default();
         for _ in 0..MAX_CAPTURE_PASSES {
@@ -1147,10 +1155,12 @@ impl Compiler {
             if let Some((brand_binding, brand_slot)) = brand_info {
                 self.with_saved_regs(|c| {
                     let slot_idx = c.cur_mut()?.add_string_const(&brand_slot)?;
+                    let ic_idx = c.cur_mut()?.add_ic()?;
                     c.cur_mut()?.emit(OpCode::HasPrivate {
                         dst,
                         obj,
                         name_idx: slot_idx,
+                        ic_idx,
                     });
                     let j_false = c.cur_mut()?.emit(OpCode::JumpIfFalse {
                         cond: dst,
@@ -1176,7 +1186,13 @@ impl Compiler {
                         target: 0,
                     });
                     let name_idx = c.cur_mut()?.add_string_const(&mangled)?;
-                    c.cur_mut()?.emit(OpCode::HasPrivate { dst, obj, name_idx });
+                    let ic_idx = c.cur_mut()?.add_ic()?;
+                    c.cur_mut()?.emit(OpCode::HasPrivate {
+                        dst,
+                        obj,
+                        name_idx,
+                        ic_idx,
+                    });
                     let end_pc = c.cur()?.code.len() as u32;
                     c.cur_mut()?.patch_jump(j_false, end_pc);
                     c.cur_mut()?.patch_jump(j_false2, end_pc);
@@ -1184,13 +1200,23 @@ impl Compiler {
                 })?;
             } else {
                 let name_idx = self.cur_mut()?.add_string_const(&mangled)?;
-                self.cur_mut()?
-                    .emit(OpCode::HasPrivate { dst, obj, name_idx });
+                let ic_idx = self.cur_mut()?.add_ic()?;
+                self.cur_mut()?.emit(OpCode::HasPrivate {
+                    dst,
+                    obj,
+                    name_idx,
+                    ic_idx,
+                });
             }
         } else {
             let name_idx = self.cur_mut()?.add_string_const(name)?;
-            self.cur_mut()?
-                .emit(OpCode::HasPrivate { dst, obj, name_idx });
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::HasPrivate {
+                dst,
+                obj,
+                name_idx,
+                ic_idx,
+            });
         }
         Ok(())
     }
@@ -1846,6 +1872,11 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
 }
 
 fn expr_has_await(expr: &Expr) -> bool {
+    expr.any_along_spine(node_has_await)
+}
+
+/// Checks one node of a chain, without its chain child.
+fn node_has_await(expr: &Expr) -> bool {
     match expr {
         Expr::Await(_) => true,
         Expr::Function(_) | Expr::Class(_) => false,
@@ -1877,7 +1908,7 @@ fn expr_has_await(expr: &Expr) -> bool {
         Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_await),
         Expr::Unary { arg, .. } => expr_has_await(arg),
         Expr::Update { target, .. } => expr_has_await(target),
-        Expr::Binary { left, right, .. } => expr_has_await(left) || expr_has_await(right),
+        Expr::Binary { right, .. } => expr_has_await(right),
         Expr::HasPrivate { object, .. } => expr_has_await(object),
         Expr::Conditional {
             cond,
@@ -1885,16 +1916,11 @@ fn expr_has_await(expr: &Expr) -> bool {
             else_expr,
         } => expr_has_await(cond) || expr_has_await(then_expr) || expr_has_await(else_expr),
         Expr::Assign { target, value, .. } => expr_has_await(target) || expr_has_await(value),
-        Expr::Member { object, .. } => expr_has_await(object),
-        Expr::Index { object, index, .. } => expr_has_await(object) || expr_has_await(index),
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            expr_has_await(callee)
-                || args.iter().any(|a| match a {
-                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                        expr_has_await(x)
-                    }
-                })
-        }
+        Expr::Member { .. } => false,
+        Expr::Index { index, .. } => expr_has_await(index),
+        Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
+            crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => expr_has_await(x),
+        }),
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_await),
         Expr::DynamicImport {
             spec: e, options, ..
@@ -2039,6 +2065,11 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
 }
 
 fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
+    expr.any_along_spine(|node| node_mentions_ident(node, name))
+}
+
+/// Checks one node of a chain, without its chain child.
+fn node_mentions_ident(expr: &Expr, name: &str) -> bool {
     match expr {
         Expr::Ident(n) => n == name,
         Expr::Function(f) => {
@@ -2080,9 +2111,7 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
         }
         Expr::Unary { arg, .. } => expr_mentions_ident(arg, name),
         Expr::Update { target, .. } => expr_mentions_ident(target, name),
-        Expr::Binary { left, right, .. } => {
-            expr_mentions_ident(left, name) || expr_mentions_ident(right, name)
-        }
+        Expr::Binary { right, .. } => expr_mentions_ident(right, name),
         Expr::HasPrivate { object, .. } => expr_mentions_ident(object, name),
         Expr::Conditional {
             cond,
@@ -2096,18 +2125,13 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
         Expr::Assign { target, value, .. } => {
             expr_mentions_ident(target, name) || expr_mentions_ident(value, name)
         }
-        Expr::Member { object, .. } => expr_mentions_ident(object, name),
-        Expr::Index { object, index, .. } => {
-            expr_mentions_ident(object, name) || expr_mentions_ident(index, name)
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            expr_mentions_ident(callee, name)
-                || args.iter().any(|a| match a {
-                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                        expr_mentions_ident(x, name)
-                    }
-                })
-        }
+        Expr::Member { .. } => false,
+        Expr::Index { index, .. } => expr_mentions_ident(index, name),
+        Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
+            crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
+                expr_mentions_ident(x, name)
+            }
+        }),
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| expr_mentions_ident(e, name)),
         Expr::Await(e) => expr_mentions_ident(e, name),
         Expr::DynamicImport {
@@ -2200,6 +2224,11 @@ pub(super) fn stmt_has_closure(stmt: &Stmt) -> bool {
 }
 
 pub(super) fn expr_has_closure(expr: &Expr) -> bool {
+    expr.any_along_spine(node_has_closure)
+}
+
+/// Checks one node of a chain, without its chain child.
+fn node_has_closure(expr: &Expr) -> bool {
     match expr {
         Expr::Function(_) | Expr::Class(_) => true,
         Expr::Number(_)
@@ -2230,7 +2259,7 @@ pub(super) fn expr_has_closure(expr: &Expr) -> bool {
         Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_closure),
         Expr::Unary { arg, .. } => expr_has_closure(arg),
         Expr::Update { target, .. } => expr_has_closure(target),
-        Expr::Binary { left, right, .. } => expr_has_closure(left) || expr_has_closure(right),
+        Expr::Binary { right, .. } => expr_has_closure(right),
         Expr::HasPrivate { object, .. } => expr_has_closure(object),
         Expr::Conditional {
             cond,
@@ -2238,16 +2267,11 @@ pub(super) fn expr_has_closure(expr: &Expr) -> bool {
             else_expr,
         } => expr_has_closure(cond) || expr_has_closure(then_expr) || expr_has_closure(else_expr),
         Expr::Assign { target, value, .. } => expr_has_closure(target) || expr_has_closure(value),
-        Expr::Member { object, .. } => expr_has_closure(object),
-        Expr::Index { object, index, .. } => expr_has_closure(object) || expr_has_closure(index),
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            expr_has_closure(callee)
-                || args.iter().any(|a| match a {
-                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                        expr_has_closure(x)
-                    }
-                })
-        }
+        Expr::Member { .. } => false,
+        Expr::Index { index, .. } => expr_has_closure(index),
+        Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
+            crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => expr_has_closure(x),
+        }),
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_closure),
         Expr::Await(e) => expr_has_closure(e),
         Expr::DynamicImport {
@@ -2684,6 +2708,16 @@ fn collect_expr_free_idents<'a>(
     seen: &mut crate::fxhash::FxHashSet<&'a str>,
     out: &mut Vec<&'a str>,
 ) -> bool {
+    expr.all_along_spine(|node| collect_node_free_idents(node, bound, seen, out))
+}
+
+/// Collects from one node of a chain, without its chain child.
+fn collect_node_free_idents<'a>(
+    expr: &'a Expr,
+    bound: &mut crate::fxhash::FxHashSet<&'a str>,
+    seen: &mut crate::fxhash::FxHashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) -> bool {
     match expr {
         Expr::Ident(name) => {
             if name == "eval" {
@@ -2735,10 +2769,7 @@ fn collect_expr_free_idents<'a>(
             .all(|e| collect_expr_free_idents(e, bound, seen, out)),
         Expr::Unary { arg, .. } => collect_expr_free_idents(arg, bound, seen, out),
         Expr::Update { target, .. } => collect_expr_free_idents(target, bound, seen, out),
-        Expr::Binary { left, right, .. } => {
-            collect_expr_free_idents(left, bound, seen, out)
-                && collect_expr_free_idents(right, bound, seen, out)
-        }
+        Expr::Binary { right, .. } => collect_expr_free_idents(right, bound, seen, out),
         Expr::HasPrivate { object, .. } => collect_expr_free_idents(object, bound, seen, out),
         Expr::Conditional {
             cond,
@@ -2753,19 +2784,13 @@ fn collect_expr_free_idents<'a>(
             collect_expr_free_idents(target, bound, seen, out)
                 && collect_expr_free_idents(value, bound, seen, out)
         }
-        Expr::Member { object, .. } => collect_expr_free_idents(object, bound, seen, out),
-        Expr::Index { object, index, .. } => {
-            collect_expr_free_idents(object, bound, seen, out)
-                && collect_expr_free_idents(index, bound, seen, out)
-        }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            collect_expr_free_idents(callee, bound, seen, out)
-                && args.iter().all(|a| match a {
-                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                        collect_expr_free_idents(x, bound, seen, out)
-                    }
-                })
-        }
+        Expr::Member { .. } => true,
+        Expr::Index { index, .. } => collect_expr_free_idents(index, bound, seen, out),
+        Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().all(|a| match a {
+            crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
+                collect_expr_free_idents(x, bound, seen, out)
+            }
+        }),
         Expr::Yield { arg, .. } => arg
             .as_deref()
             .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out)),

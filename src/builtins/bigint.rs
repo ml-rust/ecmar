@@ -238,40 +238,54 @@ fn format_i128_radix(n: i128, radix: u32) -> String {
     buf.into_iter().rev().collect()
 }
 
+/// `ToIndex` for the width argument of `asIntN` / `asUintN`, saturated to `u32`.
+///
+/// Every width of 128 or more behaves the same on the `i128` representation.
+fn to_bit_width(vm: &mut Vm, val: JsValue) -> EcmaResult<u32> {
+    if let Some(i) = val.as_int()
+        && let Ok(bits) = u32::try_from(i)
+    {
+        return Ok(bits);
+    }
+    let num = vm.to_number_checked(val)?;
+    let int = if num.is_nan() { 0.0 } else { num.trunc() };
+    if !(0.0..=9_007_199_254_740_991.0).contains(&int) {
+        return Err(EcmaError::RangeError("Invalid BigInt bit width".into()));
+    }
+    Ok(int as u32)
+}
+
+/// Decodes the `(bits, bigint)` argument pair, converting in argument order.
+fn width_and_bigint(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<(u32, i128)> {
+    let bits = to_bit_width(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    let val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let n = match vm.heap.as_bigint(val) {
+        Some(n) => n,
+        None => super::typed_array::to_bigint_strict(vm, val)?,
+    };
+    Ok((bits, n))
+}
+
 fn bigint_as_int_n(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let bits_f = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    if !bits_f.is_finite() || bits_f < 0.0 {
-        return Err(EcmaError::RangeError("Invalid bit width for asIntN".into()));
-    }
-    let bits = bits_f as u32;
-    let n = to_bigint_value(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
-    if bits == 0 {
-        return vm.heap.alloc_bigint(0);
-    }
-    if bits >= 128 {
-        return vm.heap.alloc_bigint(n);
-    }
-    let shift = 128 - bits;
-    let res = (n << shift) >> shift;
+    let (bits, n) = width_and_bigint(vm, args)?;
+    let res = match bits {
+        0 => 0,
+        1..128 => {
+            let shift = 128 - bits;
+            (n << shift) >> shift
+        }
+        _ => n,
+    };
     vm.heap.alloc_bigint(res)
 }
 
 fn bigint_as_uint_n(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let bits_f = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    if !bits_f.is_finite() || bits_f < 0.0 {
-        return Err(EcmaError::RangeError(
-            "Invalid bit width for asUintN".into(),
-        ));
-    }
-    let bits = bits_f as u32;
-    let n = to_bigint_value(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
-    if bits == 0 {
-        return vm.heap.alloc_bigint(0);
-    }
-    if bits >= 128 {
-        return vm.heap.alloc_bigint(n);
-    }
-    let mask = (1u128 << bits) - 1;
-    let res = ((n as u128) & mask) as i128;
+    let (bits, n) = width_and_bigint(vm, args)?;
+    let res = match bits {
+        0 => 0,
+        1..128 => ((n as u128) & ((1u128 << bits) - 1)) as i128,
+        // `i128` cannot hold `2^bits + n` for negative `n`; the value is returned unchanged.
+        _ => n,
+    };
     vm.heap.alloc_bigint(res)
 }

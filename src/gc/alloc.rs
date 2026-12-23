@@ -193,6 +193,9 @@ impl Gc {
         }
         if let Some(meta) = self.space.meta_mut(b) {
             meta.free_cells = cells as u16;
+            for i in 0..cells {
+                meta.set_start(i * w);
+            }
         }
         Some(b)
     }
@@ -279,6 +282,9 @@ impl Gc {
     fn try_alloc_large(&mut self, blocks: u32, words: u32, init: CellInit) -> Option<u32> {
         let b = self.space.take_run(blocks)?;
         let cell = block_start(b);
+        if let Some(meta) = self.space.meta_mut(b) {
+            meta.set_start(0);
+        }
         self.arena.write(
             cell,
             0,
@@ -358,6 +364,51 @@ mod tests {
         gc.retire_all_windows();
         assert_eq!(gc.live_bytes(), 32);
         assert_eq!(gc.allocated_since_gc(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn only_cell_headers_are_allocated() -> TestResult {
+        // One usable block.
+        let (mut gc, mut host) = (gc_with_blocks(2)?, TestHost::default());
+        let a = gc.alloc(&mut host, 6, node(0))?;
+        // Body words that look like headers must not count.
+        let forged = u64::from(CellState::Old.bits()) << crate::gc::header::STATE_SHIFT;
+        gc.write_raw(a, 2, forged);
+        assert!(gc.is_allocated(a));
+        for off in 1..6 {
+            assert!(!gc.is_allocated(a + off));
+        }
+        assert!(!gc.is_allocated(0));
+        assert!(!gc.is_allocated(a + 6));
+        assert!(!gc.is_allocated(u32::MAX - 1));
+        gc.collect(&mut host, Collection::Full);
+        gc.finish_sweeping(&mut host);
+        assert!(!gc.is_allocated(a));
+        // The released block serves a smaller class: the old offsets follow it.
+        let b = gc.alloc(&mut host, 4, node(0))?;
+        assert_eq!(b, a);
+        let c = gc.alloc(&mut host, 4, node(0))?;
+        gc.write_raw(c, 2, forged);
+        assert!(!gc.is_allocated(c + 2));
+        Ok(())
+    }
+
+    #[test]
+    fn unswept_dead_cells_are_not_live() -> TestResult {
+        let (mut gc, mut host) = (gc_with_blocks(4)?, TestHost::default());
+        for collection in [Collection::Minor, Collection::Full] {
+            let kept = gc.alloc(&mut host, 4, node(0))?;
+            let dead = gc.alloc(&mut host, 4, node(0))?;
+            host.roots = vec![kept];
+            gc.collect(&mut host, collection);
+            assert!(gc.is_allocated(dead));
+            assert!(!gc.is_live(dead));
+            assert!(gc.is_live(kept));
+            gc.finish_sweeping(&mut host);
+            assert!(!gc.is_live(dead));
+            assert!(gc.is_live(kept));
+        }
         Ok(())
     }
 

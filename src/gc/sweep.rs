@@ -2,14 +2,36 @@
 //!
 //! After a minor GC, a small cell still in state `New` is dead. After a full
 //! GC, a cell without a mark bit is dead. The sweeper calls
-//! [`GcHost::cell_freed`] for each dead cell and clears its header.
+//! [`GcHost::cell_freed`] for each dead cell that the host asks about
+//! ([`GcHost::needs_free_callback`]) and clears its header.
 
+use super::arena::Arena;
 use super::block::{BlockUse, SweepState, block_start};
 use super::collector::Gc;
-use super::header::{CellState, HEADER_WORDS, word0_kind, word0_state_bits};
+use super::header::{CellState, HEADER_WORDS, word0_flags, word0_kind, word0_state_bits};
 use super::policy::Collection;
 use super::size_class::SizeClass;
+use super::stats::GcStats;
 use super::trace::GcHost;
+
+/// Reports the dead cell at `cell` if the host needs it, then clears its header.
+#[inline]
+fn release_cell<H: GcHost + ?Sized>(
+    arena: &mut Arena,
+    stats: &mut GcStats,
+    host: &mut H,
+    cell: u32,
+    word0: u64,
+) {
+    let kind = word0_kind(word0);
+    if host.needs_free_callback(kind, word0_flags(word0)) {
+        let payload_word = arena.read(cell, HEADER_WORDS);
+        host.cell_freed(cell, kind, payload_word);
+    }
+    arena.write(cell, 0, 0);
+    arena.write(cell, 1, 0);
+    stats.cells_freed += 1;
+}
 
 impl Gc {
     /// Sweeps small block `b` if it has pending sweep work.
@@ -47,11 +69,7 @@ impl Gc {
                 SweepState::Swept => false,
             };
             if dead {
-                let payload_word = self.arena.read(cell, HEADER_WORDS);
-                host.cell_freed(cell, word0_kind(word0), payload_word);
-                self.arena.write(cell, 0, 0);
-                self.arena.write(cell, 1, 0);
-                self.stats.cells_freed += 1;
+                release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
                 free += 1;
             }
         }
@@ -114,11 +132,7 @@ impl Gc {
                 Collection::Full => !meta.is_marked(0),
             };
             if dead {
-                let payload_word = self.arena.read(cell, HEADER_WORDS);
-                host.cell_freed(cell, word0_kind(word0), payload_word);
-                self.arena.write(cell, 0, 0);
-                self.arena.write(cell, 1, 0);
-                self.stats.cells_freed += 1;
+                release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
                 self.space.release_run(b, blocks);
                 self.space.large.swap_remove(i);
             } else {

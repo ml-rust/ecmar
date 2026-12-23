@@ -20,6 +20,6 @@ pub use cranelift::{
 };
 pub use exec_mem::{CodeArena, ExecMem, MAX_JIT_CODE_BYTES, probe_wx_support};
 pub use runtime::{
-    DEFAULT_JIT_HELPERS, JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_ERROR, SINGLE_OP_OK,
-    SINGLE_OP_RETURN, SavedJitEntry,
+    DEFAULT_JIT_HELPERS, JitAllocState, JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_ERROR,
+    SINGLE_OP_OK, SINGLE_OP_RETURN, SavedJitEntry,
 };

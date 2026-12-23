@@ -443,11 +443,12 @@ fn try_finally_rethrow_static_methods_logical_assign_and_nan_collections() -> Ec
             a &&= bump(true);
             let b = true;
             b ||= bump(false);
-            let c = 7;
-            c ??= bump(99);
+            // Scripts of one realm share lexical scope: redeclaring `c` is a SyntaxError.
+            let seven = 7;
+            seven ??= bump(99);
             let d = null;
             d ??= bump(42);
-            `${calls}:${a}:${b}:${c}:${d}`;
+            `${calls}:${a}:${b}:${seven}:${d}`;
             "#,
     )?;
     assert_eq!(realm.format_value(logic_out), "1:false:true:7:42");
@@ -3974,6 +3975,7 @@ fn baseline_jit_compile_speed_under_50us() {
         is_async: false,
         is_generator: false,
         is_arrow: false,
+        observes_lexical_this: false,
         is_class_ctor: false,
         is_strict: false,
         arguments_reg: None,

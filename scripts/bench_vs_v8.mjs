@@ -7,6 +7,10 @@ import vm from "node:vm";
 
 const WARMUP_RUNS = 1;
 const MEASURED_RUNS = 5;
+// `--steady` rule, applied to every engine (perf_bench mirrors these values).
+const STEADY_WARMUP_RUNS = 30;
+const STEADY_WARMUP_MS = 100;
+const STEADY_MEASURED_RUNS = 15;
 
 function buildColdGlueSource() {
   const lines = [
@@ -1167,6 +1171,1190 @@ function run() {
 run();
 `,
   },
+  {
+    id: "B38",
+    name: "async_await_chain",
+    source: `
+function addSettled(a) {
+  return Promise.resolve(a + 1);
+}
+function addPending(a) {
+  return new Promise(function(resolve) {
+    Promise.resolve().then(function() { resolve(a + 2); });
+  });
+}
+async function step(i, acc) {
+  var x = await addSettled(acc);
+  var y = await addPending(x);
+  var z = await (y + (i & 3));
+  return z | 0;
+}
+async function mayFail(i) {
+  await null;
+  if (i % 7 === 0) {
+    throw new Error("fail" + (i & 15));
+  }
+  return i & 31;
+}
+async function run() {
+  var acc = 0;
+  var errs = 0;
+  for (var i = 0; i < 4000; i++) {
+    acc = await step(i, acc);
+    try {
+      acc = (acc + await mayFail(i)) | 0;
+    } catch (e) {
+      errs = (errs + e.message.length) | 0;
+    }
+  }
+  return (acc * 31 + errs) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B39",
+    name: "promise_all_fanout",
+    source: `
+async function fetchRecord(id) {
+  var header = await Promise.resolve({ id: id, size: (id * 13) & 255 });
+  await null;
+  return { id: header.id, size: header.size, tag: "r" + (id & 7) };
+}
+async function loadPage(page) {
+  var jobs = [];
+  for (var i = 0; i < 40; i++) {
+    jobs.push(fetchRecord(page * 40 + i));
+  }
+  var records = await Promise.all(jobs);
+  var total = 0;
+  for (var j = 0; j < records.length; j++) {
+    total = (total + records[j].size + records[j].tag.length + records[j].id) | 0;
+  }
+  return total;
+}
+async function run() {
+  var pages = [];
+  for (var p = 0; p < 300; p++) {
+    pages.push(loadPage(p));
+  }
+  var totals = await Promise.all(pages);
+  var settled = await Promise.allSettled(totals.map((t, i) =>
+    i % 5 === 0 ? Promise.reject(new Error("x" + i)) : Promise.resolve(t)
+  ));
+  return settled.reduce((s, r) =>
+    (s * 7 + (r.status === "fulfilled" ? r.value : r.reason.message.length)) | 0, 0);
+}
+run();
+`,
+  },
+  {
+    id: "B40",
+    name: "async_generators",
+    source: `
+async function* source(n) {
+  for (var i = 0; i < n; i++) {
+    yield { seq: i, value: (i * 37) & 1023 };
+  }
+}
+async function* onlyOdd(input) {
+  for await (const item of input) {
+    if (item.value & 1) yield item;
+  }
+}
+async function* batched(input, size) {
+  var batch = [];
+  for await (const item of input) {
+    batch.push(item);
+    if (batch.length === size) {
+      yield batch;
+      batch = [];
+    }
+  }
+  if (batch.length) yield batch;
+}
+async function run() {
+  var sum = 0;
+  for await (const batch of batched(onlyOdd(source(15000)), 16)) {
+    for (const item of batch) {
+      sum = (sum + item.value + item.seq) | 0;
+    }
+    sum = (sum * 3 + batch.length) | 0;
+  }
+  for await (const v of [1, Promise.resolve(2), 3, Promise.resolve(4)]) {
+    sum = (sum + v) | 0;
+  }
+  return sum;
+}
+run();
+`,
+  },
+  {
+    id: "B41",
+    name: "arrow_this_chains",
+    source: `
+class Catalog {
+  constructor(n) {
+    this.minStock = 3;
+    this.taxRate = 7;
+    this.items = [];
+    for (var i = 0; i < n; i++) {
+      this.items.push({ id: i, price: (i * 97) % 500 + 1, stock: (i * 31) % 11, cat: i & 7 });
+    }
+  }
+  report(cat) {
+    var inCat = this.items.filter((it) => it.cat === cat && it.stock >= this.minStock);
+    var priced = inCat.map((it) => ({ id: it.id, total: it.price * (100 + this.taxRate), stock: it.stock }));
+    var value = priced.reduce((s, it) => (s + it.total * it.stock) | 0, this.taxRate);
+    var first = priced.find((it) => it.total > 400 * this.taxRate);
+    var scarce = inCat.some((it) => it.stock === this.minStock);
+    var all = inCat.every((it) => it.price > this.minStock - 3);
+    return (value + (first ? first.id : -1) + (scarce ? 1 : 0) + (all ? 2 : 0) + priced.length) | 0;
+  }
+}
+function run() {
+  var catalog = new Catalog(400);
+  var acc = 0;
+  for (var round = 0; round < 2400; round++) {
+    catalog.minStock = 1 + (round % 5);
+    acc = (acc * 31 + catalog.report(round & 7)) | 0;
+  }
+  return acc;
+}
+run();
+`,
+  },
+  {
+    id: "B42",
+    name: "event_emitter",
+    source: `
+class Emitter {
+  constructor() {
+    this.handlers = Object.create(null);
+  }
+  on(type, fn) {
+    (this.handlers[type] || (this.handlers[type] = [])).push(fn);
+    return () => this.off(type, fn);
+  }
+  off(type, fn) {
+    var list = this.handlers[type];
+    if (list) this.handlers[type] = list.filter((h) => h !== fn);
+  }
+  emit(type, ...args) {
+    var list = this.handlers[type];
+    if (!list) return 0;
+    for (const h of list.slice()) {
+      h.apply(this, args);
+    }
+    return list.length;
+  }
+}
+class Store extends Emitter {
+  constructor() {
+    super();
+    this.clicks = 0;
+    this.keys = 0;
+    this.scroll = 0;
+    this.on("click", (x, y) => { this.clicks = (this.clicks + x + y) | 0; });
+    this.on("key", (code) => { this.keys = (this.keys + code) | 0; });
+    this.on("scroll", (d) => { this.scroll = (this.scroll + d) | 0; });
+    this.on("scroll", function(d) { this.clicks = (this.clicks ^ d) | 0; });
+  }
+}
+function run() {
+  var store = new Store();
+  var delivered = 0;
+  var dispose = null;
+  for (var i = 0; i < 40000; i++) {
+    switch (i % 3) {
+      case 0: delivered += store.emit("click", i & 255, i & 63); break;
+      case 1: delivered += store.emit("key", 32 + (i % 90)); break;
+      default: delivered += store.emit("scroll", (i & 15) - 7);
+    }
+    if (i % 200 === 0) {
+      if (dispose) dispose();
+      dispose = store.on("key", (code) => { store.scroll = (store.scroll + (code & 3)) | 0; });
+    }
+    delivered += store.emit("missing", i);
+  }
+  return (store.clicks + store.keys * 3 + store.scroll * 7 + delivered) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B43",
+    name: "regex_named_groups",
+    source: `
+function buildLog(n) {
+  var levels = ["INFO", "WARN", "ERROR", "DEBUG"];
+  var lines = [];
+  for (var i = 0; i < n; i++) {
+    lines.push("2024-" + String(1 + (i % 12)).padStart(2, "0") + "-" +
+      String(1 + (i % 28)).padStart(2, "0") + " [" + levels[i & 3] + "] user=u" + (i % 97) +
+      " latency=" + ((i * 53) % 900) + "ms");
+  }
+  return lines.join("\\n");
+}
+var LOG = buildLog(4000);
+function run() {
+  var sum = 0;
+  var line = /(?<year>\\d{4})-(?<month>\\d\\d)-(?<day>\\d\\d) \\[(?<level>[A-Z]+)\\]/g;
+  var m;
+  while ((m = line.exec(LOG)) !== null) {
+    sum = (sum + Number(m.groups.month) * 31 + Number(m.groups.day) + m.groups.level.length) | 0;
+  }
+  for (const hit of LOG.matchAll(/user=u(?<user>\\d+) latency=(?<ms>\\d+)ms/g)) {
+    sum = (sum * 3 + Number(hit.groups.user) + Number(hit.groups.ms)) | 0;
+  }
+  var iso = LOG.replace(/(?<y>\\d{4})-(?<mo>\\d\\d)-(?<d>\\d\\d)/g, "$<d>/$<mo>/$<y>");
+  for (var i = 0; i < iso.length; i += 101) {
+    sum = (sum * 31 + iso.charCodeAt(i)) | 0;
+  }
+  return (sum + iso.split("\\n").filter((l) => /ERROR|WARN/.test(l)).length) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B44",
+    name: "regex_sticky_lexer",
+    source: `
+var PATTERN = /(?<ws>\\s+)|(?<num>\\d+(?:\\.\\d+)?)|(?<id>[A-Za-z_]\\w*)|(?<str>"(?:[^"\\\\]|\\\\.)*")|(?<op>===|=>|<=|>=|&&|\\|\\||[{}()\\[\\];,.+\\-*\\/=<>!])/y;
+function buildCode(n) {
+  var out = [];
+  for (var i = 0; i < n; i++) {
+    out.push('const v' + i + ' = items.map((x) => x * ' + i + '.5 + "s\\\\"' + (i & 7) + '");\\n');
+    out.push('if (v' + i + ' >= 10 && !done) { total = total + v' + i + '; }\\n');
+  }
+  return out.join("");
+}
+var CODE = buildCode(500);
+function run() {
+  var counts = { ws: 0, num: 0, id: 0, str: 0, op: 0 };
+  var sum = 0;
+  PATTERN.lastIndex = 0;
+  var pos = 0;
+  while (pos < CODE.length) {
+    PATTERN.lastIndex = pos;
+    var m = PATTERN.exec(CODE);
+    if (m === null) throw new Error("lex error at " + pos);
+    var g = m.groups;
+    var kind = g.ws !== undefined ? "ws" : g.num !== undefined ? "num" :
+      g.id !== undefined ? "id" : g.str !== undefined ? "str" : "op";
+    counts[kind]++;
+    sum = (sum * 31 + m[0].length + m[0].charCodeAt(0)) | 0;
+    pos = PATTERN.lastIndex;
+  }
+  return (sum + counts.ws + counts.num * 3 + counts.id * 5 + counts.str * 7 + counts.op * 11) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B45",
+    name: "bigint_256_modmul",
+    source: `
+var P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+var GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+var GY = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+function modpow(base, exp, mod) {
+  var result = 1n;
+  while (exp > 0n) {
+    if (exp & 1n) result = (result * base) % mod;
+    base = (base * base) % mod;
+    exp >>= 1n;
+  }
+  return result;
+}
+function run() {
+  var a = GX;
+  var b = GY;
+  for (var i = 0; i < 5000; i++) {
+    a = (a * b) % P;
+    b = (b * b + a) % P;
+  }
+  var inv = modpow(a, P - 2n, P);
+  var one = (a * inv) % P;
+  var mix = a ^ (b >> 3n) ^ inv;
+  var sum = 0;
+  while (mix > 0n) {
+    sum = (sum * 31 + Number(mix & 0xffffffn)) | 0;
+    mix >>= 24n;
+  }
+  return (sum + Number(one)) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B46",
+    name: "array_queue_splice",
+    source: `
+function run() {
+  var list = [];
+  for (var i = 0; i < 12000; i++) {
+    list.push((i * 131) % 1009);
+  }
+  var queue = list.slice(0, 3000);
+  var sum = 0;
+  var steps = 0;
+  while (queue.length > 0) {
+    var v = queue.shift();
+    sum = (sum + v) | 0;
+    if (steps++ < 30000 && (v & 3) !== 0) queue.push(v >> 1);
+  }
+  for (var k = 0; k < 1500; k++) {
+    var at = (k * 17) % list.length;
+    var removed = list.splice(at, 3, k, k + 1);
+    sum = (sum + removed[0] + removed.length) | 0;
+  }
+  for (var j = 0; j < list.length; j++) {
+    sum = (sum * 3 + list[j]) | 0;
+  }
+  var stack = [];
+  for (var s = 0; s < 3000; s++) {
+    stack.push(s);
+    if ((s & 3) === 3) sum = (sum + stack.pop() + stack.pop()) | 0;
+  }
+  return (sum + list.length + stack.indexOf(100) + stack.reverse()[0]) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B47",
+    name: "sort_numbers_objects",
+    source: `
+function run() {
+  var seed = 7;
+  var nums = [];
+  var people = [];
+  for (var i = 0; i < 6000; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
+    var r = (seed >>> 8) % 100000;
+    nums.push(r);
+    people.push({ id: i, age: 18 + (r % 60), name: "p" + (r % 500), score: r / 100 });
+  }
+  nums.sort((a, b) => a - b);
+  var byText = nums.slice(0, 500).sort();
+  people.sort((a, b) => a.age - b.age || a.name.localeCompare(b.name) || a.id - b.id);
+  var sum = 0;
+  for (var j = 0; j < nums.length; j += 7) {
+    sum = (sum * 31 + nums[j]) | 0;
+  }
+  for (var t = 0; t < byText.length; t += 11) {
+    sum = (sum * 31 + byText[t]) | 0;
+  }
+  for (var k = 0; k < people.length; k += 13) {
+    sum = (sum * 31 + people[k].id + people[k].age) | 0;
+  }
+  return sum;
+}
+run();
+`,
+  },
+  {
+    id: "B48",
+    name: "matrix_dp_floodfill",
+    source: `
+function multiply(a, b, n) {
+  var out = [];
+  for (var i = 0; i < n; i++) {
+    var row = new Array(n);
+    for (var j = 0; j < n; j++) {
+      var s = 0;
+      for (var k = 0; k < n; k++) {
+        s += a[i][k] * b[k][j];
+      }
+      row[j] = s % 10007;
+    }
+    out.push(row);
+  }
+  return out;
+}
+function editDistance(a, b) {
+  var dp = [];
+  for (var i = 0; i <= a.length; i++) {
+    dp.push([i]);
+  }
+  for (var j = 1; j <= b.length; j++) {
+    dp[0][j] = j;
+  }
+  for (var x = 1; x <= a.length; x++) {
+    for (var y = 1; y <= b.length; y++) {
+      var cost = a[x - 1] === b[y - 1] ? 0 : 1;
+      dp[x][y] = Math.min(dp[x - 1][y] + 1, dp[x][y - 1] + 1, dp[x - 1][y - 1] + cost);
+    }
+  }
+  return dp[a.length][b.length];
+}
+function floodFill(w, h) {
+  var grid = [];
+  for (var y = 0; y < h; y++) {
+    var row = [];
+    for (var x = 0; x < w; x++) {
+      row.push((x * 7 + y * 13) % 11 === 0 ? 1 : 0);
+    }
+    grid.push(row);
+  }
+  var label = 2;
+  var filled = 0;
+  for (var sy = 0; sy < h; sy++) {
+    for (var sx = 0; sx < w; sx++) {
+      if (grid[sy][sx] !== 0) continue;
+      var stack = [[sx, sy]];
+      grid[sy][sx] = label;
+      while (stack.length) {
+        var [cx, cy] = stack.pop();
+        filled++;
+        for (var [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          var nx = cx + dx, ny = cy + dy;
+          if (nx >= 0 && ny >= 0 && nx < w && ny < h && grid[ny][nx] === 0) {
+            grid[ny][nx] = label;
+            stack.push([nx, ny]);
+          }
+        }
+      }
+      label++;
+    }
+  }
+  return filled * 31 + label;
+}
+function run() {
+  var n = 72;
+  var a = [];
+  for (var i = 0; i < n; i++) {
+    a.push([]);
+    for (var j = 0; j < n; j++) {
+      a[i].push((i * j + i + 1) % 101);
+    }
+  }
+  var m = multiply(multiply(a, a, n), a, n);
+  var sum = 0;
+  for (var d = 0; d < n; d++) {
+    sum = (sum + m[d][d] + m[d][n - 1 - d]) | 0;
+  }
+  sum = (sum * 31 + editDistance("the quick brown fox jumps over the lazy dog".repeat(3), "pack my box with five dozen liquor jugs".repeat(3))) | 0;
+  return (sum * 31 + floodFill(120, 100)) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B49",
+    name: "parser_evaluator",
+    source: `
+function tokenize(src) {
+  var tokens = [];
+  var i = 0;
+  while (i < src.length) {
+    var c = src.charCodeAt(i);
+    if (c === 32 || c === 10) {
+      i++;
+    } else if (c >= 48 && c <= 57) {
+      var n = 0;
+      while (i < src.length && (c = src.charCodeAt(i)) >= 48 && c <= 57) {
+        n = n * 10 + (c - 48);
+        i++;
+      }
+      tokens.push({ type: "num", value: n });
+    } else if (c >= 97 && c <= 122) {
+      var start = i;
+      while (i < src.length && (c = src.charCodeAt(i)) >= 97 && c <= 122) i++;
+      tokens.push({ type: "name", value: src.slice(start, i) });
+    } else {
+      tokens.push({ type: "punct", value: src[i++] });
+    }
+  }
+  tokens.push({ type: "eof", value: "" });
+  return tokens;
+}
+function parse(tokens) {
+  var pos = 0;
+  function peek() { return tokens[pos].value; }
+  function next() { return tokens[pos++]; }
+  function primary() {
+    var t = next();
+    if (t.type === "num") return { kind: "lit", value: t.value };
+    if (t.type === "name") return { kind: "ref", name: t.value };
+    if (t.value === "(") {
+      var inner = additive();
+      next();
+      return inner;
+    }
+    throw new SyntaxError(\`unexpected \${t.value} at \${pos}\`);
+  }
+  function term() {
+    var left = primary();
+    while (peek() === "*" || peek() === "%") {
+      var op = next().value;
+      left = { kind: "bin", op, left, right: primary() };
+    }
+    return left;
+  }
+  function additive() {
+    var left = term();
+    while (peek() === "+" || peek() === "-") {
+      var op = next().value;
+      left = { kind: "bin", op, left, right: term() };
+    }
+    return left;
+  }
+  var statements = [];
+  while (tokens[pos].type !== "eof") {
+    var name = next().value;
+    next();
+    statements.push({ name, expr: additive() });
+    next();
+  }
+  return statements;
+}
+function evaluate(node, env) {
+  switch (node.kind) {
+    case "lit": return node.value;
+    case "ref": return env[node.name] || 0;
+    default: {
+      var a = evaluate(node.left, env);
+      var b = evaluate(node.right, env);
+      if (node.op === "+") return (a + b) | 0;
+      if (node.op === "-") return (a - b) | 0;
+      if (node.op === "*") return Math.imul(a, b);
+      return b === 0 ? 0 : a % b;
+    }
+  }
+}
+function generate(n) {
+  var names = ["alpha", "beta", "gamma", "delta", "omega"];
+  var src = "";
+  for (var i = 0; i < n; i++) {
+    src += \`\${names[i % 5]} = (\${names[(i + 1) % 5]} + \${i}) * \${(i % 9) + 2} - \${names[(i + 3) % 5]} % \${(i % 13) + 1};\\n\`;
+  }
+  return src;
+}
+function run() {
+  var program = parse(tokenize(generate(2000)));
+  var env = {};
+  var sum = 0;
+  for (var round = 0; round < 3; round++) {
+    for (const st of program) {
+      env[st.name] = evaluate(st.expr, env);
+      sum = (sum * 31 + env[st.name]) | 0;
+    }
+  }
+  return sum;
+}
+run();
+`,
+  },
+  {
+    id: "B50",
+    name: "map_set_weakmap_cache",
+    source: `
+class LruCache {
+  constructor(limit) {
+    this.limit = limit;
+    this.map = new Map();
+  }
+  get(key) {
+    var v = this.map.get(key);
+    if (v !== undefined) {
+      this.map.delete(key);
+      this.map.set(key, v);
+    }
+    return v;
+  }
+  set(key, value) {
+    this.map.set(key, value);
+    if (this.map.size > this.limit) {
+      this.map.delete(this.map.keys().next().value);
+    }
+  }
+}
+function run() {
+  var cache = new LruCache(256);
+  var meta = new WeakMap();
+  var nodes = [];
+  for (var n = 0; n < 200; n++) {
+    nodes.push({ id: n });
+  }
+  var sum = 0;
+  var hits = 0;
+  for (var i = 0; i < 30000; i++) {
+    var key = "item:" + ((i * i + 3 * i) % 701);
+    var v = cache.get(key);
+    if (v === undefined) {
+      cache.set(key, { key, len: key.length, at: i });
+    } else {
+      hits++;
+      sum = (sum + v.at + v.len) | 0;
+    }
+    var node = nodes[(i * 7) % nodes.length];
+    var info = meta.get(node);
+    if (!info) meta.set(node, info = { seen: 0 });
+    info.seen++;
+    sum = (sum + info.seen) | 0;
+  }
+  var live = new Set(nodes);
+  for (const node of live) {
+    if (node.id % 3 === 0) live.delete(node);
+    else if (node.id % 50 === 1) live.add({ id: node.id + 1000 });
+  }
+  for (const [k, val] of cache.map) {
+    if (val.at & 1) cache.map.delete(k);
+    else sum = (sum * 31 + val.at) | 0;
+  }
+  return (sum + hits * 3 + live.size * 5 + cache.map.size * 7) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B51",
+    name: "megamorphic_dictionary",
+    source: `
+var run = (function() {
+  function makeShapes() {
+    var out = [];
+    for (var i = 0; i < 48; i++) {
+      var o = {};
+      for (var p = 0; p < i % 12; p++) {
+        o["pad" + i + "_" + p] = p;
+      }
+      o.kind = i % 5;
+      o.width = i + 1;
+      o.height = (i * 3) % 17;
+      if (i & 1) o.depth = 2;
+      out.push(o);
+    }
+    return out;
+  }
+  var SHAPES = makeShapes();
+  function area(o) {
+    return (o.width * o.height * (o.depth || 1) + o.kind) | 0;
+  }
+  return function run() {
+    var sum = 0;
+    for (var i = 0; i < 100000; i++) {
+      sum = (sum + area(SHAPES[(i * 7) % 48])) | 0;
+    }
+    var dict = {};
+    var words = ["id", "name", "type", "value", "parent", "child", "next", "prev"];
+    for (var j = 0; j < 12000; j++) {
+      var key = words[j & 7] + "_" + (j % 311);
+      if (key in dict) dict[key] += 1;
+      else dict[key] = 1;
+      if (j % 5 === 0) delete dict[words[(j + 3) & 7] + "_" + ((j * 3) % 311)];
+    }
+    var keys = Object.keys(dict);
+    for (var k = 0; k < keys.length; k++) {
+      sum = (sum * 31 + dict[keys[k]] + keys[k].length) | 0;
+    }
+    var counted = 0;
+    for (var name in dict) {
+      if (Object.prototype.hasOwnProperty.call(dict, name)) counted++;
+    }
+    return (sum + counted) | 0;
+  };
+})();
+run();
+`,
+  },
+  {
+    id: "B52",
+    name: "immutable_reducer",
+    source: `
+function reducer(state, action) {
+  switch (action.type) {
+    case "add":
+      return { ...state, todos: [...state.todos, { id: action.id, title: "todo " + action.id, done: false }] };
+    case "toggle":
+      return { ...state, todos: state.todos.map((t) => t.id === action.id ? { ...t, done: !t.done } : t) };
+    case "remove":
+      return { ...state, todos: state.todos.filter((t) => t.id !== action.id) };
+    case "filter": {
+      const { filter, ...rest } = state;
+      return { ...rest, filter: action.value };
+    }
+    default:
+      return state;
+  }
+}
+function select(state) {
+  const [first = null, ...others] = state.todos.filter((t) =>
+    state.filter === "all" || (state.filter === "done") === t.done);
+  return { first, count: others.length + (first ? 1 : 0) };
+}
+function run() {
+  var state = { todos: [], filter: "all", user: { name: "a", prefs: { theme: "dark" } } };
+  var sum = 0;
+  var nextId = 0;
+  var filters = ["all", "done", "open"];
+  for (var i = 0; i < 1500; i++) {
+    var action;
+    if (i % 3 === 0 || state.todos.length < 5) action = { type: "add", id: nextId++ };
+    else if (i % 7 === 0) action = { type: "remove", id: state.todos[i % state.todos.length].id };
+    else if (i % 11 === 0) action = { type: "filter", value: filters[i % 3] };
+    else action = { type: "toggle", id: state.todos[(i * 13) % state.todos.length].id };
+    state = reducer(state, action);
+    const { first, count } = select(state);
+    sum = (sum * 31 + count + (first ? first.id : 0)) | 0;
+  }
+  return (sum + state.todos.length + state.user.prefs.theme.length) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B53",
+    name: "vdom_diff_patch",
+    source: `
+function h(tag, props, ...children) {
+  return { tag, props: props || {}, children };
+}
+function view(state) {
+  return h("ul", { class: "list", "data-n": state.rows.length },
+    ...state.rows.map((r) =>
+      h("li", { key: r.id, class: r.id === state.selected ? "on" : "off" },
+        h("span", null, r.label),
+        h("b", { title: "v" + r.value }, String(r.value)))));
+}
+function create(vnode, stats) {
+  if (typeof vnode === "string") return { text: vnode };
+  stats.created++;
+  var el = { tag: vnode.tag, attrs: {}, nodes: [] };
+  for (var k in vnode.props) el.attrs[k] = vnode.props[k];
+  for (const c of vnode.children) el.nodes.push(create(c, stats));
+  return el;
+}
+function patch(el, prev, next, stats) {
+  if (typeof next === "string" || typeof prev === "string") {
+    if (prev !== next) {
+      stats.text++;
+      return create(next, stats);
+    }
+    return el;
+  }
+  if (prev.tag !== next.tag) return create(next, stats);
+  for (var k in next.props) {
+    if (prev.props[k] !== next.props[k]) {
+      el.attrs[k] = next.props[k];
+      stats.attrs++;
+    }
+  }
+  for (var old in prev.props) {
+    if (!(old in next.props)) delete el.attrs[old];
+  }
+  var len = next.children.length;
+  for (var i = 0; i < len; i++) {
+    el.nodes[i] = i < prev.children.length
+      ? patch(el.nodes[i], prev.children[i], next.children[i], stats)
+      : create(next.children[i], stats);
+  }
+  el.nodes.length = len;
+  return el;
+}
+function run() {
+  var stats = { created: 0, text: 0, attrs: 0 };
+  var state = { selected: 0, rows: [] };
+  for (var i = 0; i < 100; i++) {
+    state.rows.push({ id: i, label: "row " + i, value: i });
+  }
+  var prev = view(state);
+  var root = create(prev, stats);
+  for (var frame = 1; frame <= 100; frame++) {
+    var rows = state.rows.map((r) => (r.id + frame) % 9 === 0 ? { ...r, value: r.value + frame } : r);
+    if (frame % 10 === 0) rows = rows.slice(5);
+    if (frame % 7 === 0) rows = rows.concat({ id: 1000 + frame, label: "new " + frame, value: frame });
+    state = { selected: (frame * 3) % 100, rows };
+    var next = view(state);
+    root = patch(root, prev, next, stats);
+    prev = next;
+  }
+  var sum = (stats.created * 31 + stats.text * 7 + stats.attrs) | 0;
+  for (const li of root.nodes) {
+    sum = (sum * 31 + li.attrs.class.length + li.nodes[1].nodes[0].text.length + li.attrs.key) | 0;
+  }
+  return sum;
+}
+run();
+`,
+  },
+  {
+    id: "B54",
+    name: "class_private_accessors",
+    source: `
+class Shape {
+  static count = 0;
+  static create(kind, size) {
+    Shape.count++;
+    return kind === 0 ? new Square(size) : kind === 1 ? new Circle(size) : new Cube(size);
+  }
+  #size;
+  #hits = 0;
+  constructor(size) {
+    this.#size = size;
+  }
+  get size() {
+    return this.#size;
+  }
+  set size(v) {
+    this.#size = v > 100 ? 1 : v;
+  }
+  get hits() {
+    return this.#hits;
+  }
+  #touch() {
+    this.#hits++;
+  }
+  area() {
+    this.#touch();
+    return this.#size;
+  }
+  describe() {
+    return "shape";
+  }
+}
+class Square extends Shape {
+  area() {
+    return super.area() * this.size;
+  }
+  describe() {
+    return "square:" + super.describe();
+  }
+}
+class Circle extends Shape {
+  area() {
+    return (super.area() * this.size * 355 / 113) | 0;
+  }
+}
+class Cube extends Square {
+  #faces = 6;
+  area() {
+    return super.area() * this.#faces;
+  }
+  describe() {
+    return "cube:" + super.describe();
+  }
+}
+function run() {
+  Shape.count = 0;
+  var shapes = [];
+  for (var i = 0; i < 300; i++) {
+    shapes.push(Shape.create(i % 3, 1 + (i % 50)));
+  }
+  var sum = 0;
+  for (var round = 0; round < 1800; round++) {
+    for (var j = 0; j < shapes.length; j++) {
+      var s = shapes[j];
+      sum = (sum + s.area()) | 0;
+      s.size = s.size + 1;
+    }
+  }
+  for (const s of shapes) {
+    sum = (sum * 31 + s.hits + s.size + s.describe().length) | 0;
+  }
+  return (sum + Shape.count) | 0;
+}
+run();
+`,
+  },
+  {
+    id: "B55",
+    name: "tree_recursion",
+    source: `
+var run = (function() {
+  function height(n) {
+    return n === null ? 0 : n.height;
+  }
+  function make(key, left, right) {
+    return { key, left, right, height: 1 + Math.max(height(left), height(right)) };
+  }
+  function rotate(key, left, right) {
+    var hl = height(left), hr = height(right);
+    if (hl > hr + 1) {
+      if (height(left.left) >= height(left.right)) {
+        return make(left.key, left.left, make(key, left.right, right));
+      }
+      return make(left.right.key, make(left.key, left.left, left.right.left), make(key, left.right.right, right));
+    }
+    if (hr > hl + 1) {
+      if (height(right.right) >= height(right.left)) {
+        return make(right.key, make(key, left, right.left), right.right);
+      }
+      return make(right.left.key, make(key, left, right.left.left), make(right.key, right.left.right, right.right));
+    }
+    return make(key, left, right);
+  }
+  function insert(node, key) {
+    if (node === null) return make(key, null, null);
+    if (key < node.key) return rotate(node.key, insert(node.left, key), node.right);
+    if (key > node.key) return rotate(node.key, node.left, insert(node.right, key));
+    return node;
+  }
+  function walk(node, visit, depth) {
+    if (node === null) return;
+    walk(node.left, visit, depth + 1);
+    visit(node.key, depth);
+    walk(node.right, visit, depth + 1);
+  }
+  class Num {
+    constructor(v) { this.v = v; }
+    eval() { return this.v; }
+  }
+  class Add {
+    constructor(a, b) { this.a = a; this.b = b; }
+    eval() { return (this.a.eval() + this.b.eval()) | 0; }
+  }
+  class Mul {
+    constructor(a, b) { this.a = a; this.b = b; }
+    eval() { return Math.imul(this.a.eval(), this.b.eval()); }
+  }
+  class Neg {
+    constructor(a) { this.a = a; }
+    eval() { return -this.a.eval() | 0; }
+  }
+  function build(depth, seed) {
+    if (depth === 0) return new Num(seed % 13);
+    switch (seed % 3) {
+      case 0: return new Add(build(depth - 1, seed * 2 + 1), build(depth - 1, seed + 3));
+      case 1: return new Mul(build(depth - 1, seed + 1), build(depth - 1, seed * 2 + 5));
+      default: return new Neg(build(depth - 1, seed + 2));
+    }
+  }
+  return function run() {
+    var root = null;
+    for (var i = 0; i < 8000; i++) {
+      root = insert(root, (i * 7919) % 100003);
+    }
+    var sum = 0;
+    walk(root, (key, depth) => { sum = (sum * 31 + key + depth) | 0; }, 0);
+    var expr = build(14, 1);
+    for (var r = 0; r < 40; r++) {
+      sum = (sum * 31 + expr.eval()) | 0;
+    }
+    return (sum + root.height) | 0;
+  };
+})();
+run();
+`,
+  },
+  {
+    id: "B56",
+    name: "sha256",
+    source: `
+var run = (function() {
+  var K = new Uint32Array(64);
+  var H0 = new Uint32Array(8);
+  (function() {
+    var primes = [];
+    for (var n = 2; primes.length < 64; n++) {
+      if (primes.every((p) => n % p !== 0)) primes.push(n);
+    }
+    for (var i = 0; i < 64; i++) {
+      K[i] = (Math.pow(primes[i], 1 / 3) % 1) * 4294967296;
+      if (i < 8) H0[i] = (Math.sqrt(primes[i]) % 1) * 4294967296;
+    }
+  })();
+  function rotr(x, n) {
+    return (x >>> n) | (x << (32 - n));
+  }
+  function sha256(data) {
+    var len = data.length;
+    var blocks = ((len + 8) >> 6) + 1;
+    var words = new Uint32Array(blocks * 16);
+    for (var i = 0; i < len; i++) {
+      words[i >> 2] |= data[i] << (24 - (i & 3) * 8);
+    }
+    words[len >> 2] |= 0x80 << (24 - (len & 3) * 8);
+    words[blocks * 16 - 1] = len * 8;
+    var h = Uint32Array.from(H0);
+    var w = new Int32Array(64);
+    for (var off = 0; off < words.length; off += 16) {
+      var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+      for (var t = 0; t < 64; t++) {
+        if (t < 16) {
+          w[t] = words[off + t];
+        } else {
+          var x = w[t - 15], y = w[t - 2];
+          var s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3);
+          var s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10);
+          w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+        }
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var t1 = (hh + S1 + ch + K[t] + w[t]) | 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        hh = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + S0 + maj) | 0;
+      }
+      h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    return h;
+  }
+  return function run() {
+    var data = new Uint8Array(65536);
+    for (var i = 0; i < data.length; i++) {
+      data[i] = (i * 31 + (i >> 5)) & 255;
+    }
+    var sum = 0;
+    for (var round = 0; round < 6; round++) {
+      var digest = sha256(data);
+      for (var k = 0; k < 8; k++) {
+        sum = (sum * 31 + digest[k]) | 0;
+        data[k * 4] = digest[k] & 255;
+      }
+    }
+    return sum;
+  };
+})();
+run();
+`,
+  },
+  {
+    id: "B57",
+    name: "lz_compress_bytes",
+    source: `
+function compress(src, out) {
+  var head = new Int32Array(4096).fill(-1);
+  var ip = 0, op = 0, lit = 0;
+  function flush(end) {
+    while (lit < end) {
+      var n = Math.min(end - lit, 128);
+      out[op++] = n - 1;
+      for (var i = 0; i < n; i++) out[op++] = src[lit++];
+    }
+  }
+  while (ip + 3 < src.length) {
+    var h = ((src[ip] << 6) ^ (src[ip + 1] << 3) ^ src[ip + 2]) & 4095;
+    var ref = head[h];
+    head[h] = ip;
+    var len = 0;
+    if (ref >= 0 && ip - ref < 65536) {
+      while (len < 130 && ip + len < src.length && src[ref + len] === src[ip + len]) len++;
+    }
+    if (len >= 4) {
+      flush(ip);
+      var dist = ip - ref;
+      out[op++] = 128 | (len - 4);
+      out[op++] = dist >> 8;
+      out[op++] = dist & 255;
+      ip += len;
+      lit = ip;
+    } else {
+      ip++;
+    }
+  }
+  flush(src.length);
+  return op;
+}
+function decompress(src, n, out) {
+  var ip = 0, op = 0;
+  while (ip < n) {
+    var c = src[ip++];
+    if (c < 128) {
+      for (var i = 0; i <= c; i++) out[op++] = src[ip++];
+    } else {
+      var len = (c & 127) + 4;
+      var dist = (src[ip] << 8) | src[ip + 1];
+      ip += 2;
+      for (var j = 0; j < len; j++, op++) out[op] = out[op - dist];
+    }
+  }
+  return op;
+}
+function run() {
+  var words = ["the ", "engine ", "runs ", "bytes ", "fast ", "loop ", "code ", "data "];
+  var input = new Uint8Array(250000);
+  var p = 0, seed = 1;
+  while (p < input.length) {
+    seed = (Math.imul(seed, 1103515245) + 12345) | 0;
+    var w = words[(seed >>> 16) & 7];
+    for (var i = 0; i < w.length && p < input.length; i++) input[p++] = w.charCodeAt(i);
+    if (((seed >>> 8) & 15) === 0 && p < input.length) input[p++] = seed & 255;
+  }
+  var packed = new Uint8Array(320000);
+  var size = compress(input, packed);
+  var back = new Uint8Array(input.length);
+  var n = decompress(packed, size, back);
+  var sum = (size * 31 + n) | 0;
+  for (var k = 0; k < input.length; k++) {
+    if (back[k] !== input[k]) return -1;
+  }
+  for (var j = 0; j < size; j += 17) sum = (sum * 31 + packed[j]) | 0;
+  return sum;
+}
+run();
+`,
+  },
+  {
+    id: "B58",
+    name: "date_number_format",
+    source: `
+function run() {
+  var sum = 0;
+  var base = 1700000000000;
+  function mix(s) {
+    for (var i = 0; i < s.length; i++) sum = (sum * 31 + s.charCodeAt(i)) | 0;
+  }
+  for (var i = 0; i < 1500; i++) {
+    var d = new Date(base + i * 86461000);
+    var iso = d.toISOString();
+    mix(d.getUTCFullYear() + "/" + (d.getUTCMonth() + 1) + "/" + d.getUTCDate() + " " + d.getUTCDay());
+    sum = (sum + (Date.parse(iso) - d.getTime()) + Date.UTC(2000, i % 12, 1) % 1000003) | 0;
+    var price = (i * 7919 % 100000) / 7;
+    var text = price.toFixed(2);
+    sum = (sum + Math.round(parseFloat(text) * 100) + parseInt(text, 10)) | 0;
+    var hex = (i * 2654435761 >>> 0).toString(16).padStart(8, "0");
+    sum = (sum + parseInt(hex, 16) % 9973 + parseInt((i * 31).toString(36), 36)) | 0;
+    mix(hex + (i & 255).toString(2) + Number("0x" + hex.slice(0, 4)) + String(price).slice(0, 8));
+    mix(iso.slice(11, 19));
+  }
+  return sum;
+}
+run();
+`,
+  },
+  {
+    id: "B59",
+    name: "large_heap_churn",
+    source: `
+var run = (function() {
+  var COUNT = 60000;
+  function makeRecord(i) {
+    return { id: i, name: "record-" + i, tags: [i & 7, i & 31], meta: { score: (i * 37) % 1000, latest: null } };
+  }
+  var RETAINED = [];
+  var INDEX = new Map();
+  for (var r = 0; r < COUNT; r++) {
+    var rec = makeRecord(r);
+    RETAINED.push(rec);
+    INDEX.set(rec.name, rec);
+  }
+  return function run() {
+    var sum = 0;
+    for (var i = 0; i < 30000; i++) {
+      var slot = (i * 7919) % COUNT;
+      var event = { seq: i, payload: [i, i + 1, i + 2], note: "e" + (i & 1023) };
+      var target = RETAINED[slot];
+      target.meta.latest = event;
+      sum = (sum + target.meta.score + target.tags[1] + target.meta.latest.payload[2] + event.note.length) | 0;
+      if ((i & 15) === 0) {
+        var fresh = makeRecord(slot);
+        RETAINED[slot] = fresh;
+        INDEX.set(fresh.name, fresh);
+      }
+      if ((i & 63) === 0) {
+        sum = (sum + INDEX.get("record-" + ((i * 13) % COUNT)).id) | 0;
+      }
+    }
+    return sum;
+  };
+})();
+run();
+`,
+  },
 ];
 
 function findInPath(cmd) {
@@ -1191,6 +2379,7 @@ function parseArgs(argv) {
   let rounds = null;
   let outPath = null;
   let noSave = false;
+  let steady = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -1219,6 +2408,8 @@ function parseArgs(argv) {
       }
       filter = argv[++i];
       extraFlags.push("--filter", filter);
+    } else if (arg === "--steady") {
+      steady = true;
     } else if (arg === "--interleaved") {
       interleaved = true;
     } else if (arg === "--rounds") {
@@ -1282,7 +2473,7 @@ function parseArgs(argv) {
     }
   }
 
-  return { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds, outPath, noSave };
+  return { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds, outPath, noSave, steady };
 }
 
 function resolveGitShortSha() {
@@ -1363,12 +2554,34 @@ function parseEcmarOutput(stdout) {
   return rows;
 }
 
-function runEcmar(bin, mode, extraFlags) {
-  const stdout = execFileSync(bin, [`--${mode}`, ...extraFlags], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  return parseEcmarOutput(stdout);
+// perf_bench exits non-zero when any row fails. The rows it printed stay valid.
+function execPerfBench(bin, args) {
+  try {
+    const stdout = execFileSync(bin, args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    return { stdout, failure: null };
+  } catch (err) {
+    if (typeof err.stdout !== "string" || (err.status === null && !err.signal)) throw err;
+    return { stdout: err.stdout, failure: err.signal ?? `exit_${err.status}` };
+  }
+}
+
+function runEcmar(bin, mode, extraFlags, selected) {
+  const { stdout, failure } = execPerfBench(bin, [`--${mode}`, ...extraFlags]);
+  const rows = parseEcmarOutput(stdout);
+
+  // A crash (abort, segfault) loses every later row, so run each missing row alone.
+  const baseFlags = extraFlags.filter((a, i) => a !== "--filter" && extraFlags[i - 1] !== "--filter");
+  for (const bench of selected) {
+    if (rows.has(bench.id) || failure === null) continue;
+    const single = execPerfBench(bin, [`--${mode}`, ...baseFlags, "--filter", bench.id]);
+    const row = parseEcmarOutput(single.stdout).get(bench.id);
+    rows.set(bench.id, row ?? { error: `no output (${single.failure ?? "row missing"})` });
+  }
+
+  return rows;
 }
 
 function median(samples) {
@@ -1395,84 +2608,38 @@ function medianIqr(samples) {
   };
 }
 
-function runV8Fresh(source) {
-  const samples = [];
-  let checksum = null;
-  for (let i = 0; i < WARMUP_RUNS + MEASURED_RUNS; i++) {
-    const context = vm.createContext();
-    const start = performance.now();
-    const val = vm.runInContext(source, context);
-    const elapsed = performance.now() - start;
-    const str = String(val);
-    if (checksum === null) {
-      checksum = str;
-    } else if (str !== checksum) {
-      throw new Error(`V8 fresh checksum mismatch: ${str} !== ${checksum}`);
-    }
-    if (i >= WARMUP_RUNS) {
-      samples.push(elapsed);
-    }
-  }
-  return { medianMs: median(samples), checksum };
+function errorText(err) {
+  return err?.message ? err.message.split(/\r?\n/)[0] : String(err);
 }
 
-function runV8Warm(source) {
-  const runFn = new Function(`${source}\nreturn run;`)();
-  const samples = [];
-  let checksum = null;
-  for (let i = 0; i < MEASURED_RUNS; i++) {
-    const start = performance.now();
-    const val = runFn();
-    const elapsed = performance.now() - start;
-    const str = String(val);
-    if (checksum === null) {
-      checksum = str;
-    } else if (str !== checksum) {
-      throw new Error(`V8 warm checksum mismatch: ${str} !== ${checksum}`);
-    }
-    samples.push(elapsed);
-  }
-  return { medianMs: median(samples), checksum };
+// An async row defines `async function run()`. Its checksum is the fulfilled value,
+// and its timing covers every microtask needed to settle it.
+function isAsyncSource(source) {
+  return source.includes("async function run()");
 }
 
 function stripTrailingRun(source) {
   return source.replace(/\brun\(\)\s*;?\s*$/, "");
 }
 
-const LUMEN_NOW =
-  "(typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now())";
-
-function runLumenFresh(lumenBin, source) {
-  const body = stripTrailingRun(source);
-  const wrappedSource = [
-    `var __t0 = ${LUMEN_NOW};`,
-    "var __res = (function() {",
-    body,
-    "return run();",
-    "})();",
-    `var __dt = ${LUMEN_NOW} - __t0;`,
-    'console.log("LUMEN_FRESH " + __dt + " " + __res);',
-  ].join("\n");
-
+function runV8Fresh(source) {
+  const isAsync = isAsyncSource(source);
+  const script = isAsync
+    ? `${stripTrailingRun(source)}\nvar __out, __err;\nrun().then(function(v) { __out = v; }, function(e) { __err = String(e); });`
+    : source;
   const samples = [];
   let checksum = null;
-
   try {
     for (let i = 0; i < WARMUP_RUNS + MEASURED_RUNS; i++) {
-      const stdout = execFileSync(lumenBin, ["--tier=jit"], {
-        encoding: "utf8",
-        input: wrappedSource,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const match = stdout.match(/LUMEN_FRESH\s+([0-9.eE+-]+)\s+([^\r\n]+)/);
-      if (!match) {
-        return { error: `unexpected lumen output: ${stdout.trim()}` };
-      }
-      const elapsed = Number(match[1]);
-      const str = match[2].trim();
-      if (!Number.isFinite(elapsed)) {
-        return { error: `invalid lumen timing: ${match[1]}` };
-      }
+      // "afterEvaluate" drains the context's own microtask queue inside runInContext.
+      const context = isAsync
+        ? vm.createContext({}, { microtaskMode: "afterEvaluate" })
+        : vm.createContext();
+      const start = performance.now();
+      const completion = vm.runInContext(script, context);
+      const elapsed = performance.now() - start;
+      if (isAsync && context.__err !== undefined) return { error: context.__err };
+      const str = String(isAsync ? context.__out : completion);
       if (checksum === null) {
         checksum = str;
       } else if (str !== checksum) {
@@ -1483,65 +2650,188 @@ function runLumenFresh(lumenBin, source) {
       }
     }
   } catch (err) {
-    return { error: err?.message ? err.message.split(/\r?\n/)[0] : String(err) };
+    return { error: errorText(err) };
   }
-
   return { medianMs: median(samples), checksum };
 }
 
-function runLumenWarm(lumenBin, source) {
-  const warmScript = [
-    source,
-    "var __hasPerf = (typeof performance !== 'undefined' && typeof performance.now === 'function');",
+// Warm: the `run();` inside `new Function` is the only warmup, then MEASURED_RUNS.
+// Steady: STEADY_* warmup and sample counts, the same rule every engine uses.
+async function runV8Warm(source, steady) {
+  const isAsync = isAsyncSource(source);
+  const samples = [];
+  let checksum = null;
+  try {
+    const body = isAsync ? stripTrailingRun(source) : source;
+    const runFn = new Function(`${body}\nreturn run;`)();
+    // Drain microtasks left over by earlier rows outside the timed region.
+    await new Promise((resolve) => setImmediate(resolve));
+    const check = (val) => {
+      const str = String(val);
+      if (checksum === null) {
+        checksum = str;
+      } else if (str !== checksum) {
+        throw new Error(`checksum mismatch: ${str} !== ${checksum}`);
+      }
+    };
+    if (steady) {
+      const begin = performance.now();
+      for (let i = 0; i < STEADY_WARMUP_RUNS || performance.now() - begin < STEADY_WARMUP_MS; i++) {
+        check(isAsync ? await runFn() : runFn());
+      }
+    }
+    const measured = steady ? STEADY_MEASURED_RUNS : MEASURED_RUNS;
+    for (let i = 0; i < measured; i++) {
+      const start = performance.now();
+      const val = isAsync ? await runFn() : runFn();
+      const elapsed = performance.now() - start;
+      check(val);
+      samples.push(elapsed);
+    }
+  } catch (err) {
+    return { error: errorText(err) };
+  }
+  return { medianMs: median(samples), checksum };
+}
+
+// Shell script for a fresh measurement in Lumen or JSC.
+function freshScript(source, now, log, tag) {
+  const lines = [
+    `var __t0 = ${now};`,
+    "var __res = (function() {",
+    stripTrailingRun(source),
+    "return run();",
+    "})();",
+  ];
+  const report = (value) => `${log}("${tag} " + (${now} - __t0) + " " + ${value});`;
+  if (isAsyncSource(source)) {
+    lines.push(
+      `__res.then(function(v) { ${report("v")} }, function(e) { ${log}("${tag}_ERR " + e); });`,
+    );
+  } else {
+    lines.push(report("__res"));
+  }
+  return lines.join("\n");
+}
+
+// Shell script for a warm or steady measurement in Lumen or JSC.
+function warmScript(source, { now, log, tag, warmupRuns, steady, timeRun }) {
+  const isAsync = isAsyncSource(source);
+  const call = isAsync ? "await run()" : "run()";
+  const warmup = steady
+    ? [
+        `var __begin = ${now};`,
+        `for (var __w = 0; __w < ${STEADY_WARMUP_RUNS} || ${now} - __begin < ${STEADY_WARMUP_MS}; __w++) {`,
+        `  __check(${call});`,
+        "}",
+      ]
+    : [`for (var __w = 0; __w < ${warmupRuns}; __w++) {`, `  __check(${call});`, "}"];
+  const measured = steady ? STEADY_MEASURED_RUNS : MEASURED_RUNS;
+  return [
+    isAsync ? stripTrailingRun(source) : source,
     "var __samples = [];",
     "var __checksum = null;",
-    `for (var __i = 0; __i < ${MEASURED_RUNS}; __i++) {`,
-    "  var __dt, __val;",
-    "  if (__hasPerf) {",
-    "    var __t0 = performance.now();",
-    "    __val = run();",
-    "    __dt = performance.now() - __t0;",
-    "  } else {",
-    "    var __t0 = Date.now();",
-    "    var __reps = 0;",
-    "    do {",
-    "      __val = run();",
-    "      __reps++;",
-    "      __dt = Date.now() - __t0;",
-    "    } while (__dt < 20 && __reps < 200);",
-    "    __dt = __dt / __reps;",
-    "  }",
-    "  var __str = String(__val);",
+    "function __check(v) {",
+    "  var __str = String(v);",
     "  if (__checksum === null) {",
     "    __checksum = __str;",
     "  } else if (__str !== __checksum) {",
     '    throw new Error("checksum mismatch: " + __str + " !== " + __checksum);',
     "  }",
+    "}",
+    `(${isAsync ? "async " : ""}function() {`,
+    ...warmup,
+    `for (var __i = 0; __i < ${measured}; __i++) {`,
+    ...timeRun(call),
+    "  __check(__val);",
     "  __samples.push(__dt);",
     "}",
     "__samples.sort(function(a, b) { return a - b; });",
-    "var __median = __samples[Math.floor(__samples.length / 2)];",
-    'console.log("LUMEN_WARM " + __median + " " + __checksum);',
+    `${log}("${tag} " + __samples[Math.floor(__samples.length / 2)] + " " + __checksum);`,
+    isAsync ? `})().catch(function(e) { ${log}("${tag}_ERR " + e); });` : "})();",
   ].join("\n");
+}
 
+const LUMEN_NOW =
+  "(typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now())";
+
+function parseShellResult(stdout, tag, engine) {
+  const match = stdout.match(new RegExp(`${tag}\\s+([0-9.eE+-]+)\\s+([^\\r\\n]+)`));
+  if (!match) {
+    return { error: `unexpected ${engine} output: ${stdout.trim()}` };
+  }
+  const elapsed = Number(match[1]);
+  if (!Number.isFinite(elapsed)) {
+    return { error: `invalid ${engine} timing: ${match[1]}` };
+  }
+  return { medianMs: elapsed, checksum: match[2].trim() };
+}
+
+function runShellFresh(exec, tag, engine) {
+  const samples = [];
+  let checksum = null;
   try {
-    const stdout = execFileSync(lumenBin, ["--tier=jit"], {
-      encoding: "utf8",
-      input: warmScript,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const match = stdout.match(/LUMEN_WARM\s+([0-9.eE+-]+)\s+([^\r\n]+)/);
-    if (!match) {
-      return { error: `unexpected lumen output: ${stdout.trim()}` };
+    for (let i = 0; i < WARMUP_RUNS + MEASURED_RUNS; i++) {
+      const result = parseShellResult(exec(), tag, engine);
+      if (result.error) return result;
+      if (checksum === null) {
+        checksum = result.checksum;
+      } else if (result.checksum !== checksum) {
+        return { error: `checksum mismatch: ${result.checksum} !== ${checksum}` };
+      }
+      if (i >= WARMUP_RUNS) {
+        samples.push(result.medianMs);
+      }
     }
-    const medianMs = Number(match[1]);
-    const checksum = match[2].trim();
-    if (!Number.isFinite(medianMs)) {
-      return { error: `invalid lumen timing: ${match[1]}` };
-    }
-    return { medianMs, checksum };
   } catch (err) {
-    return { error: err?.message ? err.message.split(/\r?\n/)[0] : String(err) };
+    return { error: errorText(err) };
+  }
+  return { medianMs: median(samples), checksum };
+}
+
+function execLumen(lumenBin, script) {
+  return execFileSync(lumenBin, ["--tier=jit"], {
+    encoding: "utf8",
+    input: script,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+function runLumenFresh(lumenBin, source) {
+  const script = freshScript(source, LUMEN_NOW, "console.log", "LUMEN_FRESH");
+  return runShellFresh(() => execLumen(lumenBin, script), "LUMEN_FRESH", "lumen");
+}
+
+function runLumenWarm(lumenBin, source, steady) {
+  const script = warmScript(source, {
+    now: LUMEN_NOW,
+    log: "console.log",
+    tag: "LUMEN_WARM",
+    warmupRuns: 0,
+    steady,
+    // Without performance.now, repeat until the millisecond clock can resolve a run.
+    timeRun: (call) => [
+      "  var __dt, __val;",
+      "  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {",
+      "    var __t0 = performance.now();",
+      `    __val = ${call};`,
+      "    __dt = performance.now() - __t0;",
+      "  } else {",
+      "    var __t0 = Date.now();",
+      "    var __reps = 0;",
+      "    do {",
+      `      __val = ${call};`,
+      "      __reps++;",
+      "      __dt = Date.now() - __t0;",
+      "    } while (__dt < 20 && __reps < 200);",
+      "    __dt = __dt / __reps;",
+      "  }",
+    ],
+  });
+  try {
+    return parseShellResult(execLumen(lumenBin, script), "LUMEN_WARM", "lumen");
+  } catch (err) {
+    return { error: errorText(err) };
   }
 }
 
@@ -1550,746 +2840,287 @@ const JSC_NOW =
 const JSC_LOG =
   "function __jscLog(s) { if (typeof console !== 'undefined') console.log(s); else print(s); }";
 
+function execJsc(jscBin, script) {
+  return execFileSync(jscBin, ["-e", script], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function jscEngineName(jscBin) {
+  return path.basename(jscBin) === "bun" ? "bun" : "jsc";
+}
+
 function runJscFresh(jscBin, source) {
-  const _isBun = path.basename(jscBin) === "bun";
-  const body = stripTrailingRun(source);
-  const wrappedSource = [
-    JSC_LOG,
-    `var __t0 = ${JSC_NOW};`,
-    "var __res = (function() {",
-    body,
-    "return run();",
-    "})();",
-    `var __dt = ${JSC_NOW} - __t0;`,
-    '__jscLog("JSC_FRESH " + __dt + " " + __res);',
-  ].join("\n");
-
-  const samples = [];
-  let checksum = null;
-
-  try {
-    for (let i = 0; i < WARMUP_RUNS + MEASURED_RUNS; i++) {
-      const stdout = execFileSync(jscBin, ["-e", wrappedSource], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const match = stdout.match(/JSC_FRESH\s+([0-9.eE+-]+)\s+([^\r\n]+)/);
-      if (!match) {
-        return { error: `unexpected ${_isBun ? "bun" : "jsc"} output: ${stdout.trim()}` };
-      }
-      const elapsed = Number(match[1]);
-      const str = match[2].trim();
-      if (!Number.isFinite(elapsed)) {
-        return { error: `invalid ${_isBun ? "bun" : "jsc"} timing: ${match[1]}` };
-      }
-      if (checksum === null) {
-        checksum = str;
-      } else if (str !== checksum) {
-        return { error: `checksum mismatch: ${str} !== ${checksum}` };
-      }
-      if (i >= WARMUP_RUNS) {
-        samples.push(elapsed);
-      }
-    }
-  } catch (err) {
-    return { error: err?.message ? err.message.split(/\r?\n/)[0] : String(err) };
-  }
-
-  return { medianMs: median(samples), checksum };
+  const script = `${JSC_LOG}\n${freshScript(source, JSC_NOW, "__jscLog", "JSC_FRESH")}`;
+  return runShellFresh(() => execJsc(jscBin, script), "JSC_FRESH", jscEngineName(jscBin));
 }
 
-function runJscWarm(jscBin, source) {
-  const _isBun = path.basename(jscBin) === "bun";
-  const warmScript = [
-    JSC_LOG,
-    source,
-    `for (var __w = 0; __w < ${WARMUP_RUNS}; __w++) {`,
-    "  run();",
-    "}",
-    "var __samples = [];",
-    "var __checksum = null;",
-    `for (var __i = 0; __i < ${MEASURED_RUNS}; __i++) {`,
-    `  var __t0 = ${JSC_NOW};`,
-    "  var __val = run();",
-    `  var __dt = ${JSC_NOW} - __t0;`,
-    "  var __str = String(__val);",
-    "  if (__checksum === null) {",
-    "    __checksum = __str;",
-    "  } else if (__str !== __checksum) {",
-    '    throw new Error("checksum mismatch: " + __str + " !== " + __checksum);',
-    "  }",
-    "  __samples.push(__dt);",
-    "}",
-    "__samples.sort(function(a, b) { return a - b; });",
-    "var __median = __samples[Math.floor(__samples.length / 2)];",
-    '__jscLog("JSC_WARM " + __median + " " + __checksum);',
-  ].join("\n");
-
+function runJscWarm(jscBin, source, steady) {
+  const script = `${JSC_LOG}\n${warmScript(source, {
+    now: JSC_NOW,
+    log: "__jscLog",
+    tag: "JSC_WARM",
+    warmupRuns: WARMUP_RUNS,
+    steady,
+    timeRun: (call) => [
+      `  var __t0 = ${JSC_NOW};`,
+      `  var __val = ${call};`,
+      `  var __dt = ${JSC_NOW} - __t0;`,
+    ],
+  })}`;
   try {
-    const stdout = execFileSync(jscBin, ["-e", warmScript], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const match = stdout.match(/JSC_WARM\s+([0-9.eE+-]+)\s+([^\r\n]+)/);
-    if (!match) {
-      return { error: `unexpected ${_isBun ? "bun" : "jsc"} output: ${stdout.trim()}` };
-    }
-    const medianMs = Number(match[1]);
-    const checksum = match[2].trim();
-    if (!Number.isFinite(medianMs)) {
-      return { error: `invalid ${_isBun ? "bun" : "jsc"} timing: ${match[1]}` };
-    }
-    return { medianMs, checksum };
+    return parseShellResult(execJsc(jscBin, script), "JSC_WARM", jscEngineName(jscBin));
   } catch (err) {
-    return { error: err?.message ? err.message.split(/\r?\n/)[0] : String(err) };
+    return { error: errorText(err) };
   }
 }
+
+const ENGINE_LABELS = { ecmar: "ecmar", lumen: "Lumen", jsc: "JSC", v8: "V8" };
+const ENGINE_SHORT = { lumen: "Lu", jsc: "JSC", v8: "V8" };
+const MODES = ["fresh", "warm"];
+
+// Rows B01-B37 form the historical set; later rows are reported separately too.
+const LAST_BASE_ID = 37;
+const ROW_GROUPS = [
+  { label: "B01-B37", has: (id) => Number(id.slice(1)) <= LAST_BASE_ID },
+  { label: "new B38+", has: (id) => Number(id.slice(1)) > LAST_BASE_ID },
+  { label: "all", has: () => true },
+];
 
 function fmtMs(v) {
-  return v.toFixed(3).padStart(9);
-}
-
-function fmtRatio(ecmarMs, v8Ms) {
-  if (!Number.isFinite(ecmarMs) || !Number.isFinite(v8Ms) || v8Ms <= 0) {
-    return "      n/a";
-  }
-  return `${(ecmarMs / v8Ms).toFixed(1)}x`.padStart(9);
+  return Number.isFinite(v) ? `${v.toFixed(3).padStart(9)}ms` : "        ERR";
 }
 
 function fmtRatioPlain(num, den) {
   if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) {
     return "n/a";
   }
-  return `${(num / den).toFixed(1)}x`;
+  return `${(num / den).toFixed(2)}x`;
 }
 
-function runInterleaved({ bin, extraFlags, selected, lumenBin, jscBin, rounds }) {
-  const engines = ["ecmar"];
-  if (lumenBin) engines.push("lumen");
-  if (jscBin) engines.push("jsc");
-  engines.push("v8");
+function geomean(ratios) {
+  const usable = ratios.filter((r) => Number.isFinite(r) && r > 0);
+  if (!usable.length) return NaN;
+  return Math.exp(usable.reduce((s, r) => s + Math.log(r), 0) / usable.length);
+}
 
-  const states = new Map();
-  for (const bench of selected) {
-    states.set(bench.id, {
-      samples: {
-        ecmar: { fresh: [], warm: [] },
-        lumen: { fresh: [], warm: [] },
-        jsc: { fresh: [], warm: [] },
-        v8: { fresh: [], warm: [] },
-      },
-      errored: false,
-      ecmarErrored: false,
-      lumenErrored: false,
-      jscErrored: false,
-      mismatched: false,
-      checksum: null,
-    });
-  }
-
-  for (let r = 0; r < rounds; r++) {
-    const offset = r % engines.length;
-    const order = [...engines.slice(offset), ...engines.slice(0, offset)];
-    console.error(`Round ${r + 1}/${rounds}: order=${order.join(" -> ")}`);
-
-    const roundResults = new Map();
-    for (const bench of selected) {
-      roundResults.set(bench.id, {});
-    }
-
-    for (const eng of order) {
-      if (eng === "ecmar") {
-        const ecmarFresh = runEcmar(bin, "fresh", extraFlags);
-        const ecmarWarm = runEcmar(bin, "warm", extraFlags);
-        for (const bench of selected) {
-          const rec = roundResults.get(bench.id);
-          rec.ef = ecmarFresh.get(bench.id);
-          rec.ew = ecmarWarm.get(bench.id);
-        }
-      } else if (eng === "lumen") {
-        for (const bench of selected) {
-          const rec = roundResults.get(bench.id);
-          rec.lf = runLumenFresh(lumenBin, bench.source);
-          rec.lw = runLumenWarm(lumenBin, bench.source);
-        }
-      } else if (eng === "jsc") {
-        for (const bench of selected) {
-          const rec = roundResults.get(bench.id);
-          rec.jf = runJscFresh(jscBin, bench.source);
-          rec.jw = runJscWarm(jscBin, bench.source);
-        }
-      } else if (eng === "v8") {
-        for (const bench of selected) {
-          const rec = roundResults.get(bench.id);
-          rec.vf = runV8Fresh(bench.source);
-          rec.vw = runV8Warm(bench.source);
-        }
-      }
-    }
-
-    for (const bench of selected) {
-      const state = states.get(bench.id);
-      const { ef, ew, lf, lw, jf, jw, vf, vw } = roundResults.get(bench.id);
-
-      if (vf && !vf.error) {
-        state.samples.v8.fresh.push(vf.medianMs);
-        state.checksum = vf.checksum;
-      }
-      if (vw && !vw.error) {
-        state.samples.v8.warm.push(vw.medianMs);
-      }
-
-      if (!ef || ef.error || !ew || ew.error) {
-        console.error(
-          `ERROR ${bench.id} (${bench.name}) [round ${r + 1}]: fresh=${ef?.error ?? "missing"} warm=${ew?.error ?? "missing"}`,
-        );
-        state.errored = true;
-        state.ecmarErrored = true;
-      } else {
-        state.samples.ecmar.fresh.push(ef.medianMs);
-        state.samples.ecmar.warm.push(ew.medianMs);
-      }
-
-      const lumenErr = lumenBin && (!lf || lf.error || !lw || lw.error);
-      if (lumenErr) {
-        console.error(
-          `LUMEN ERROR ${bench.id} (${bench.name}) [round ${r + 1}]: fresh=${lf?.error ?? "ok"} warm=${lw?.error ?? "ok"}`,
-        );
-        state.errored = true;
-        state.lumenErrored = true;
-      } else if (lumenBin) {
-        state.samples.lumen.fresh.push(lf.medianMs);
-        state.samples.lumen.warm.push(lw.medianMs);
-      }
-
-      const jscErr = jscBin && (!jf || jf.error || !jw || jw.error);
-      if (jscErr) {
-        console.error(
-          `JSC ERROR ${bench.id} (${bench.name}) [round ${r + 1}]: fresh=${jf?.error ?? "ok"} warm=${jw?.error ?? "ok"}`,
-        );
-        state.errored = true;
-        state.jscErrored = true;
-      } else if (jscBin) {
-        state.samples.jsc.fresh.push(jf.medianMs);
-        state.samples.jsc.warm.push(jw.medianMs);
-      }
-
-      if (!state.ecmarErrored && !lumenErr && !jscErr && ef && ew && vf && vw) {
-        const mismatch =
-          ef.checksum !== vf.checksum ||
-          ew.checksum !== vw.checksum ||
-          vf.checksum !== vw.checksum ||
-          (jscBin && (jf.checksum !== vf.checksum || jw.checksum !== vw.checksum)) ||
-          (lumenBin && (lf.checksum !== vf.checksum || lw.checksum !== vw.checksum));
-        if (mismatch) {
-          const lumenPart = lumenBin
-            ? ` lumen_fresh=${lf.checksum} lumen_warm=${lw.checksum}`
-            : "";
-          const jscPart = jscBin
-            ? ` jsc_fresh=${jf.checksum} jsc_warm=${jw.checksum}`
-            : "";
-          console.error(
-            `CHECKSUM MISMATCH ${bench.id} (${bench.name}) [round ${r + 1}]: ecmar_fresh=${ef.checksum}${lumenPart}${jscPart} v8_fresh=${vf.checksum} ecmar_warm=${ew.checksum} v8_warm=${vw.checksum}`,
-          );
-          state.mismatched = true;
-        }
-      }
-    }
-  }
-
-  if (jscBin && lumenBin) {
-    console.log(
-      "ID  | Name               |   ecmar Fr |   Lumen Fr |     JSC Fr |      V8 Fr |     ec/Lu |    ec/JSC |   ecmar Wm |   Lumen Wm |     JSC Wm |      V8 Wm |     ec/Lu |    ec/JSC |     ec/V8 | Checksum",
-    );
-    console.log(
-      "----+--------------------+------------+------------+------------+------------+-----------+-----------+------------+------------+------------+------------+-----------+-----------+-----------+------------",
-    );
-  } else if (jscBin) {
-    console.log(
-      "ID  | Name               |   ecmar Fr |     JSC Fr |      V8 Fr |    ec/JSC |   ecmar Wm |     JSC Wm |      V8 Wm |    ec/JSC |     ec/V8 | Checksum",
-    );
-    console.log(
-      "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
-    );
-  } else if (lumenBin) {
-    console.log(
-      "ID  | Name               |   ecmar Fr |   Lumen Fr |      V8 Fr |     ec/Lu |   ecmar Wm |   Lumen Wm |      V8 Wm |     ec/Lu |     ec/V8 | Checksum",
-    );
-    console.log(
-      "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
-    );
-  } else {
-    console.log(
-      "ID  | Name               | ecmar Fresh |  V8 Fresh | Fresh Rat |  ecmar Warm |   V8 Warm |  Warm Rat | Checksum",
-    );
-    console.log(
-      "----+--------------------+-------------+-----------+-----------+-------------+-----------+-----------+------------",
-    );
-  }
-
-  let sumEcmarFresh = 0;
-  let sumLumenFresh = 0;
-  let sumJscFresh = 0;
-  let sumV8Fresh = 0;
-  let sumEcmarWarm = 0;
-  let sumLumenWarm = 0;
-  let sumJscWarm = 0;
-  let sumV8Warm = 0;
-  let mismatches = 0;
-  const roundSums = {};
+// Lists why a row cannot be counted: any engine error, or any checksum disagreement.
+function rowErrors(engines, cells) {
+  const errors = [];
   for (const eng of engines) {
-    roundSums[eng] = {
-      fresh: new Array(rounds).fill(0),
-      warm: new Array(rounds).fill(0),
-    };
+    for (const mode of MODES) {
+      const cell = cells[eng][mode];
+      if (!cell || cell.error) {
+        errors.push(`${eng}_${mode}: ${cell?.error ?? "missing"}`);
+      }
+    }
   }
+  const reference = cells.v8.fresh?.checksum;
+  const differs = engines.some((eng) =>
+    MODES.some((mode) => {
+      const cell = cells[eng][mode];
+      return cell && !cell.error && reference !== undefined && cell.checksum !== reference;
+    }),
+  );
+  if (differs) {
+    const all = engines.flatMap((eng) =>
+      MODES.map((mode) => `${eng}_${mode}=${cells[eng][mode]?.checksum ?? "?"}`),
+    );
+    errors.push(`CHECKSUM MISMATCH ${all.join(" ")}`);
+  }
+  return errors;
+}
 
-  for (const bench of selected) {
-    const state = states.get(bench.id);
-    if (state.ecmarErrored) {
-      mismatches++;
+// Prints the table, the three totals and the geometric means.
+// Each row is { bench, ms: { engine: { fresh, warm } }, checksum, errors }.
+function report(engines, rows, warmLabel) {
+  const others = engines.filter((e) => e !== "ecmar");
+  const header = [`ID  | ${"Name".padEnd(23)}`];
+  for (const mode of MODES) {
+    const suffix = mode === "fresh" ? "Fr" : warmLabel;
+    for (const eng of engines) header.push(`${ENGINE_LABELS[eng]} ${suffix}`.padStart(11));
+    for (const eng of others) header.push(`ec/${ENGINE_SHORT[eng]}`.padStart(8));
+  }
+  header.push("Checksum");
+  const headerLine = header.join(" | ");
+  const rule = headerLine.replace(/[^|]/g, "-").replace(/\|/g, "+");
+  console.log(headerLine);
+  console.log(rule);
+
+  const ratioCells = (ms, mode) =>
+    others.map((eng) => fmtRatioPlain(ms.ecmar[mode], ms[eng][mode]).padStart(8));
+  const tableLine = (label, ms, tail) => {
+    const cells = [label];
+    for (const mode of MODES) {
+      for (const eng of engines) cells.push(fmtMs(ms[eng][mode]));
+      cells.push(...ratioCells(ms, mode));
+    }
+    cells.push(tail);
+    return cells.join(" | ");
+  };
+
+  for (const row of rows) {
+    const label = `${row.bench.id} | ${row.bench.name.padEnd(23)}`;
+    if (row.errors.length) {
+      console.log(`${label} | ERROR (excluded from all sums): ${row.errors.join("; ")}`);
       continue;
     }
+    console.log(tableLine(label, row.ms, row.checksum));
+  }
+  console.log(rule);
 
-    const efMed = medianIqr(state.samples.ecmar.fresh).median;
-    const ewMed = medianIqr(state.samples.ecmar.warm).median;
-    const vfMed = medianIqr(state.samples.v8.fresh).median;
-    const vwMed = medianIqr(state.samples.v8.warm).median;
-    const lfMed = lumenBin && !state.lumenErrored ? medianIqr(state.samples.lumen.fresh).median : NaN;
-    const lwMed = lumenBin && !state.lumenErrored ? medianIqr(state.samples.lumen.warm).median : NaN;
-    const jfMed = jscBin && !state.jscErrored ? medianIqr(state.samples.jsc.fresh).median : NaN;
-    const jwMed = jscBin && !state.jscErrored ? medianIqr(state.samples.jsc.warm).median : NaN;
-
-    if (state.errored || state.mismatched) {
-      mismatches++;
-    } else {
-      sumEcmarFresh += efMed;
-      sumV8Fresh += vfMed;
-      sumEcmarWarm += ewMed;
-      sumV8Warm += vwMed;
-      if (lumenBin) {
-        sumLumenFresh += lfMed;
-        sumLumenWarm += lwMed;
-      }
-      if (jscBin) {
-        sumJscFresh += jfMed;
-        sumJscWarm += jwMed;
-      }
-      for (const eng of engines) {
-        for (let r = 0; r < rounds; r++) {
-          roundSums[eng].fresh[r] += state.samples[eng].fresh[r];
-          roundSums[eng].warm[r] += state.samples[eng].warm[r];
-        }
-      }
+  const groups = ROW_GROUPS.map((group) => {
+    const members = rows.filter((row) => group.has(row.bench.id));
+    const ok = members.filter((row) => !row.errors.length);
+    const sum = {};
+    for (const eng of engines) {
+      sum[eng] = {};
+      for (const mode of MODES) sum[eng][mode] = ok.reduce((s, row) => s + row.ms[eng][mode], 0);
     }
+    return { ...group, members, ok, sum };
+  }).filter((group) => group.members.length);
 
-    const checksumLabel = state.mismatched ? `${state.checksum} (!)` : state.checksum;
-    if (jscBin && lumenBin) {
-      const lfCell = state.lumenErrored ? "       ERR" : `${fmtMs(lfMed)}ms`;
-      const lwCell = state.lumenErrored ? "       ERR" : `${fmtMs(lwMed)}ms`;
-      const jfCell = state.jscErrored ? "       ERR" : `${fmtMs(jfMed)}ms`;
-      const jwCell = state.jscErrored ? "       ERR" : `${fmtMs(jwMed)}ms`;
-      const lfRat = state.lumenErrored ? "      n/a" : fmtRatio(efMed, lfMed);
-      const lwRat = state.lumenErrored ? "      n/a" : fmtRatio(ewMed, lwMed);
-      const jfRat = state.jscErrored ? "      n/a" : fmtRatio(efMed, jfMed);
-      const jwRat = state.jscErrored ? "      n/a" : fmtRatio(ewMed, jwMed);
-      console.log(
-        `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(efMed)}ms | ${lfCell} | ${jfCell} | ${fmtMs(vfMed)}ms | ${lfRat} | ${jfRat} | ${fmtMs(ewMed)}ms | ${lwCell} | ${jwCell} | ${fmtMs(vwMed)}ms | ${lwRat} | ${jwRat} | ${fmtRatio(ewMed, vwMed)} | ${checksumLabel}`,
-      );
-    } else if (jscBin) {
-      const jfCell = state.jscErrored ? "       ERR" : `${fmtMs(jfMed)}ms`;
-      const jwCell = state.jscErrored ? "       ERR" : `${fmtMs(jwMed)}ms`;
-      const jfRat = state.jscErrored ? "      n/a" : fmtRatio(efMed, jfMed);
-      const jwRat = state.jscErrored ? "      n/a" : fmtRatio(ewMed, jwMed);
-      console.log(
-        `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(efMed)}ms | ${jfCell} | ${fmtMs(vfMed)}ms | ${jfRat} | ${fmtMs(ewMed)}ms | ${jwCell} | ${fmtMs(vwMed)}ms | ${jwRat} | ${fmtRatio(ewMed, vwMed)} | ${checksumLabel}`,
-      );
-    } else if (lumenBin) {
-      const lfCell = state.lumenErrored ? "       ERR" : `${fmtMs(lfMed)}ms`;
-      const lwCell = state.lumenErrored ? "       ERR" : `${fmtMs(lwMed)}ms`;
-      const lfRat = state.lumenErrored ? "      n/a" : fmtRatio(efMed, lfMed);
-      const lwRat = state.lumenErrored ? "      n/a" : fmtRatio(ewMed, lwMed);
-      console.log(
-        `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(efMed)}ms | ${lfCell} | ${fmtMs(vfMed)}ms | ${lfRat} | ${fmtMs(ewMed)}ms | ${lwCell} | ${fmtMs(vwMed)}ms | ${lwRat} | ${fmtRatio(ewMed, vwMed)} | ${checksumLabel}`,
-      );
-    } else {
-      console.log(
-        `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(efMed)}ms | ${fmtMs(vfMed)}ms | ${fmtRatio(efMed, vfMed)} | ${fmtMs(ewMed)}ms | ${fmtMs(vwMed)}ms | ${fmtRatio(ewMed, vwMed)} | ${checksumLabel}`,
-      );
-    }
+  for (const group of groups) {
+    if (!group.ok.length) continue;
+    const label = `SUM | ${group.label.padEnd(23)}`;
+    console.log(tableLine(label, group.sum, `${group.ok.length}/${group.members.length} rows`));
+  }
+  for (const group of groups) {
+    const parts = others
+      .filter((eng) => eng !== "lumen")
+      .map((eng) => {
+        const [fresh, warm] = MODES.map((mode) =>
+          geomean(group.ok.map((row) => row.ms.ecmar[mode] / row.ms[eng][mode])),
+        );
+        return `ecmar/${ENGINE_LABELS[eng]} fresh=${fmtRatioPlain(fresh, 1)} ${warmLabel === "St" ? "steady" : "warm"}=${fmtRatioPlain(warm, 1)}`;
+      });
+    console.log(`GEOMEAN ${group.label}: ${parts.join(", ")}`);
   }
 
-  if (jscBin && lumenBin) {
+  const failed = rows.filter((row) => row.errors.length).map((row) => row.bench.id);
+  if (failed.length) {
     console.log(
-      "----+--------------------+------------+------------+------------+------------+-----------+-----------+------------+------------+------------+------------+-----------+-----------+-----------+------------",
-    );
-    console.log(
-      `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumLumenFresh)}ms | ${fmtMs(sumJscFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumLumenFresh)} | ${fmtRatio(sumEcmarFresh, sumJscFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumLumenWarm)}ms | ${fmtMs(sumJscWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumLumenWarm)} | ${fmtRatio(sumEcmarWarm, sumJscWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
-    );
-  } else if (jscBin) {
-    console.log(
-      "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
-    );
-    console.log(
-      `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumJscFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumJscFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumJscWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumJscWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
-    );
-  } else if (lumenBin) {
-    console.log(
-      "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
-    );
-    console.log(
-      `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumLumenFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumLumenFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumLumenWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumLumenWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
-    );
-  } else {
-    console.log(
-      "----+--------------------+-------------+-----------+-----------+-------------+-----------+-----------+------------",
-    );
-    console.log(
-      `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumV8Fresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
+      `ERRORS: ${failed.join(", ")} excluded from the SUM and GEOMEAN of every engine; sums are not comparable with a run without errors.`,
     );
   }
-
-  const totalStats = {};
-  for (const eng of engines) {
-    totalStats[eng] = {
-      fresh: medianIqr(roundSums[eng].fresh),
-      warm: medianIqr(roundSums[eng].warm),
-    };
-  }
-  const labels = { ecmar: "ecmar", lumen: "Lumen", jsc: "JSC", v8: "V8" };
-  const freshSummary = engines
-    .map((e) => `${labels[e]}=${totalStats[e].fresh.median.toFixed(3)}±${totalStats[e].fresh.iqr.toFixed(3)}ms`)
-    .join(", ");
-  const warmSummary = engines
-    .map((e) => `${labels[e]}=${totalStats[e].warm.median.toFixed(3)}±${totalStats[e].warm.iqr.toFixed(3)}ms`)
-    .join(", ");
-  const ratioSummary = [
-    `ecmar/V8=${fmtRatioPlain(totalStats.ecmar.fresh.median, totalStats.v8.fresh.median)}/${fmtRatioPlain(totalStats.ecmar.warm.median, totalStats.v8.warm.median)}`,
-  ];
-  if (jscBin) {
-    ratioSummary.push(
-      `ecmar/JSC=${fmtRatioPlain(totalStats.ecmar.fresh.median, totalStats.jsc.fresh.median)}/${fmtRatioPlain(totalStats.ecmar.warm.median, totalStats.jsc.warm.median)}`,
-    );
-  }
-  if (lumenBin) {
-    ratioSummary.push(
-      `ecmar/Lumen=${fmtRatioPlain(totalStats.ecmar.fresh.median, totalStats.lumen.fresh.median)}/${fmtRatioPlain(totalStats.ecmar.warm.median, totalStats.lumen.warm.median)}`,
-    );
-  }
-  console.log(
-    `INTERLEAVED (${rounds} rounds) | Fresh: ${freshSummary} | Warm: ${warmSummary} | Ratios (Fr/Wm): ${ratioSummary.join(", ")}`,
-  );
-
-  if (mismatches > 0) {
-    process.exit(1);
-  }
+  return { failed, groups };
 }
 
-function main() {
-  const { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds, outPath, noSave } =
-    parseArgs(process.argv.slice(2));
+async function measureShared(engine, source, { lumenBin, jscBin, steady }) {
+  if (engine === "lumen") {
+    return { fresh: runLumenFresh(lumenBin, source), warm: runLumenWarm(lumenBin, source, steady) };
+  }
+  if (engine === "jsc") {
+    return { fresh: runJscFresh(jscBin, source), warm: runJscWarm(jscBin, source, steady) };
+  }
+  return { fresh: runV8Fresh(source), warm: await runV8Warm(source, steady) };
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  const { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds, outPath, noSave, steady } =
+    options;
   const selected = filter
     ? BENCHMARKS.filter((b) => b.id.includes(filter) || b.name.includes(filter))
     : BENCHMARKS;
 
   if (!selected.length) throw new Error("no shared benchmarks matched --filter");
-  const headerLine = `Node ${process.version}, V8 ${process.versions.v8}, ${process.platform}/${process.arch}`;
+  const warmMode = steady
+    ? `steady (warmup >=${STEADY_WARMUP_RUNS} runs and >=${STEADY_WARMUP_MS}ms, median of ${STEADY_MEASURED_RUNS})`
+    : "warm";
+  const headerLine = `Node ${process.version}, V8 ${process.versions.v8}, ${process.platform}/${process.arch}, warm mode: ${warmMode}`;
   console.error(headerLine);
   setupResultCapture({ outPath, noSave, headerLine });
-  if (interleaved) {
-    runInterleaved({ bin, extraFlags, selected, lumenBin, jscBin, rounds });
-    return;
-  }
-  const ecmarFresh = runEcmar(bin, "fresh", extraFlags);
-  const ecmarWarm = runEcmar(bin, "warm", extraFlags);
 
-  if (jscBin) {
-    if (lumenBin) {
-      console.log(
-        "ID  | Name               |   ecmar Fr |   Lumen Fr |     JSC Fr |      V8 Fr |     ec/Lu |    ec/JSC |   ecmar Wm |   Lumen Wm |     JSC Wm |      V8 Wm |     ec/Lu |    ec/JSC |     ec/V8 | Checksum",
-      );
-      console.log(
-        "----+--------------------+------------+------------+------------+------------+-----------+-----------+------------+------------+------------+------------+-----------+-----------+-----------+------------",
-      );
-    } else {
-      console.log(
-        "ID  | Name               |   ecmar Fr |     JSC Fr |      V8 Fr |    ec/JSC |   ecmar Wm |     JSC Wm |      V8 Wm |    ec/JSC |     ec/V8 | Checksum",
-      );
-      console.log(
-        "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
-      );
+  const engines = ["ecmar"];
+  if (lumenBin) engines.push("lumen");
+  if (jscBin) engines.push("jsc");
+  engines.push("v8");
+
+  // results[round].get(id)[engine] = { fresh, warm }
+  const results = [];
+  for (let r = 0; r < rounds; r++) {
+    const offset = interleaved ? r % engines.length : 0;
+    const order = [...engines.slice(offset), ...engines.slice(0, offset)];
+    if (interleaved) console.error(`Round ${r + 1}/${rounds}: order=${order.join(" -> ")}`);
+    const round = new Map(selected.map((bench) => [bench.id, {}]));
+    for (const eng of order) {
+      if (eng === "ecmar") {
+        const fresh = runEcmar(bin, "fresh", extraFlags, selected);
+        const warm = runEcmar(bin, steady ? "steady" : "warm", extraFlags, selected);
+        for (const bench of selected) {
+          round.get(bench.id).ecmar = { fresh: fresh.get(bench.id), warm: warm.get(bench.id) };
+        }
+      } else {
+        for (const bench of selected) {
+          round.get(bench.id)[eng] = await measureShared(eng, bench.source, options);
+        }
+      }
     }
+    results.push(round);
+  }
 
-    let sumEcmarFresh = 0;
-    let sumLumenFresh = 0;
-    let sumJscFresh = 0;
-    let sumV8Fresh = 0;
-    let sumEcmarWarm = 0;
-    let sumLumenWarm = 0;
-    let sumJscWarm = 0;
-    let sumV8Warm = 0;
-    let mismatches = 0;
-
-    for (const bench of selected) {
-      const ef = ecmarFresh.get(bench.id);
-      const ew = ecmarWarm.get(bench.id);
-      const lf = lumenBin ? runLumenFresh(lumenBin, bench.source) : null;
-      const lw = lumenBin ? runLumenWarm(lumenBin, bench.source) : null;
-      const jf = runJscFresh(jscBin, bench.source);
-      const jw = runJscWarm(jscBin, bench.source);
-      const vf = runV8Fresh(bench.source);
-      const vw = runV8Warm(bench.source);
-
-      if (!ef || ef.error || !ew || ew.error) {
-        console.error(
-          `ERROR ${bench.id} (${bench.name}): fresh=${ef?.error ?? "missing"} warm=${ew?.error ?? "missing"}`,
-        );
-        mismatches++;
-        continue;
+  const rows = selected.map((bench) => {
+    const errors = [];
+    const checksums = new Set();
+    for (let r = 0; r < rounds; r++) {
+      const cells = results[r].get(bench.id);
+      for (const error of rowErrors(engines, cells)) {
+        errors.push(rounds > 1 ? `[round ${r + 1}] ${error}` : error);
       }
+      checksums.add(cells.v8.fresh?.checksum);
+    }
+    if (checksums.size > 1) errors.push("checksum differs between rounds");
+    const ms = {};
+    for (const eng of engines) {
+      ms[eng] = {};
+      for (const mode of MODES) {
+        ms[eng][mode] = errors.length
+          ? NaN
+          : median(results.map((round) => round.get(bench.id)[eng][mode].medianMs));
+      }
+    }
+    return { bench, ms, errors, checksum: [...checksums][0] };
+  });
 
-      const lumenErr = lumenBin && (lf.error || lw.error);
-      const jscErr = jf.error || jw.error;
-      if (lumenErr) {
-        console.error(
-          `LUMEN ERROR ${bench.id} (${bench.name}): fresh=${lf.error ?? "ok"} warm=${lw.error ?? "ok"}`,
-        );
-      }
-      if (jscErr) {
-        console.error(
-          `JSC ERROR ${bench.id} (${bench.name}): fresh=${jf.error ?? "ok"} warm=${jw.error ?? "ok"}`,
-        );
-      }
-      if (lumenErr || jscErr) {
-        mismatches++;
-        const jfCell = jf.error ? "       ERR" : `${fmtMs(jf.medianMs)}ms`;
-        const jwCell = jw.error ? "       ERR" : `${fmtMs(jw.medianMs)}ms`;
-        const jfRat = jf.error ? "      n/a" : fmtRatio(ef.medianMs, jf.medianMs);
-        const jwRat = jw.error ? "      n/a" : fmtRatio(ew.medianMs, jw.medianMs);
-        if (lumenBin) {
-          const lfCell = lf.error ? "       ERR" : `${fmtMs(lf.medianMs)}ms`;
-          const lwCell = lw.error ? "       ERR" : `${fmtMs(lw.medianMs)}ms`;
-          const lfRat = lf.error ? "      n/a" : fmtRatio(ef.medianMs, lf.medianMs);
-          const lwRat = lw.error ? "      n/a" : fmtRatio(ew.medianMs, lw.medianMs);
-          console.log(
-            `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(ef.medianMs)}ms | ${lfCell} | ${jfCell} | ${fmtMs(vf.medianMs)}ms | ${lfRat} | ${jfRat} | ${fmtMs(ew.medianMs)}ms | ${lwCell} | ${jwCell} | ${fmtMs(vw.medianMs)}ms | ${lwRat} | ${jwRat} | ${fmtRatio(ew.medianMs, vw.medianMs)} | ${vf.checksum}`,
-          );
-        } else {
-          console.log(
-            `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(ef.medianMs)}ms | ${jfCell} | ${fmtMs(vf.medianMs)}ms | ${jfRat} | ${fmtMs(ew.medianMs)}ms | ${jwCell} | ${fmtMs(vw.medianMs)}ms | ${jwRat} | ${fmtRatio(ew.medianMs, vw.medianMs)} | ${vf.checksum}`,
+  const { failed, groups } = report(engines, rows, steady ? "St" : "Wm");
+
+  if (interleaved) {
+    for (const group of groups) {
+      if (!group.ok.length) continue;
+      const totals = {};
+      for (const eng of engines) {
+        totals[eng] = {};
+        for (const mode of MODES) {
+          totals[eng][mode] = medianIqr(
+            results.map((round) =>
+              group.ok.reduce((s, row) => s + round.get(row.bench.id)[eng][mode].medianMs, 0),
+            ),
           );
         }
-        continue;
       }
-
-      const checksumMismatch =
-        ef.checksum !== vf.checksum ||
-        ew.checksum !== vw.checksum ||
-        vf.checksum !== vw.checksum ||
-        jf.checksum !== vf.checksum ||
-        jw.checksum !== vw.checksum ||
-        (lumenBin && (lf.checksum !== vf.checksum || lw.checksum !== vw.checksum));
-
-      if (checksumMismatch) {
-        const lumenPart = lumenBin
-          ? ` lumen_fresh=${lf.checksum} lumen_warm=${lw.checksum}`
-          : "";
-        console.error(
-          `CHECKSUM MISMATCH ${bench.id} (${bench.name}): ecmar_fresh=${ef.checksum}${lumenPart} jsc_fresh=${jf.checksum} v8_fresh=${vf.checksum} ecmar_warm=${ew.checksum} jsc_warm=${jw.checksum} v8_warm=${vw.checksum}`,
-        );
-        mismatches++;
-      } else {
-        sumEcmarFresh += ef.medianMs;
-        if (lumenBin) sumLumenFresh += lf.medianMs;
-        sumJscFresh += jf.medianMs;
-        sumV8Fresh += vf.medianMs;
-        sumEcmarWarm += ew.medianMs;
-        if (lumenBin) sumLumenWarm += lw.medianMs;
-        sumJscWarm += jw.medianMs;
-        sumV8Warm += vw.medianMs;
-      }
-
-      const checksumLabel = checksumMismatch ? `${vf.checksum} (!)` : vf.checksum;
-      if (lumenBin) {
-        console.log(
-          `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(ef.medianMs)}ms | ${fmtMs(lf.medianMs)}ms | ${fmtMs(jf.medianMs)}ms | ${fmtMs(vf.medianMs)}ms | ${fmtRatio(ef.medianMs, lf.medianMs)} | ${fmtRatio(ef.medianMs, jf.medianMs)} | ${fmtMs(ew.medianMs)}ms | ${fmtMs(lw.medianMs)}ms | ${fmtMs(jw.medianMs)}ms | ${fmtMs(vw.medianMs)}ms | ${fmtRatio(ew.medianMs, lw.medianMs)} | ${fmtRatio(ew.medianMs, jw.medianMs)} | ${fmtRatio(ew.medianMs, vw.medianMs)} | ${checksumLabel}`,
-        );
-      } else {
-        console.log(
-          `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(ef.medianMs)}ms | ${fmtMs(jf.medianMs)}ms | ${fmtMs(vf.medianMs)}ms | ${fmtRatio(ef.medianMs, jf.medianMs)} | ${fmtMs(ew.medianMs)}ms | ${fmtMs(jw.medianMs)}ms | ${fmtMs(vw.medianMs)}ms | ${fmtRatio(ew.medianMs, jw.medianMs)} | ${fmtRatio(ew.medianMs, vw.medianMs)} | ${checksumLabel}`,
-        );
-      }
-    }
-
-    if (lumenBin) {
-      console.log(
-        "----+--------------------+------------+------------+------------+------------+-----------+-----------+------------+------------+------------+------------+-----------+-----------+-----------+------------",
+      const [fresh, warm] = MODES.map((mode) =>
+        engines
+          .map((e) => `${ENGINE_LABELS[e]}=${totals[e][mode].median.toFixed(3)}±${totals[e][mode].iqr.toFixed(3)}ms`)
+          .join(", "),
       );
+      const ratios = engines
+        .filter((e) => e !== "ecmar")
+        .map((e) => `ecmar/${ENGINE_LABELS[e]}=${MODES.map((mode) => fmtRatioPlain(totals.ecmar[mode].median, totals[e][mode].median)).join("/")}`)
+        .join(", ");
       console.log(
-        `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumLumenFresh)}ms | ${fmtMs(sumJscFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumLumenFresh)} | ${fmtRatio(sumEcmarFresh, sumJscFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumLumenWarm)}ms | ${fmtMs(sumJscWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumLumenWarm)} | ${fmtRatio(sumEcmarWarm, sumJscWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
-      );
-    } else {
-      console.log(
-        "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
-      );
-      console.log(
-        `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumJscFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumJscFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumJscWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumJscWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
+        `INTERLEAVED (${rounds} rounds) ${group.label} | Fresh: ${fresh} | ${steady ? "Steady" : "Warm"}: ${warm} | Ratios: ${ratios}`,
       );
     }
-
-    if (mismatches > 0) {
-      process.exit(1);
-    }
-    return;
   }
 
-  if (!lumenBin) {
-    console.log(
-      "ID  | Name               | ecmar Fresh |  V8 Fresh | Fresh Rat |  ecmar Warm |   V8 Warm |  Warm Rat | Checksum",
-    );
-    console.log(
-      "----+--------------------+-------------+-----------+-----------+-------------+-----------+-----------+------------",
-    );
-
-    let sumEcmarFresh = 0;
-    let sumV8Fresh = 0;
-    let sumEcmarWarm = 0;
-    let sumV8Warm = 0;
-    let mismatches = 0;
-
-    for (const bench of selected) {
-      const ef = ecmarFresh.get(bench.id);
-      const ew = ecmarWarm.get(bench.id);
-      const vf = runV8Fresh(bench.source);
-      const vw = runV8Warm(bench.source);
-
-      if (!ef || ef.error || !ew || ew.error) {
-        console.error(
-          `ERROR ${bench.id} (${bench.name}): fresh=${ef?.error ?? "missing"} warm=${ew?.error ?? "missing"}`,
-        );
-        mismatches++;
-        continue;
-      }
-
-      if (
-        ef.checksum !== vf.checksum ||
-        ew.checksum !== vw.checksum ||
-        vf.checksum !== vw.checksum
-      ) {
-        console.error(
-          `CHECKSUM MISMATCH ${bench.id} (${bench.name}): ecmar_fresh=${ef.checksum} v8_fresh=${vf.checksum} ecmar_warm=${ew.checksum} v8_warm=${vw.checksum}`,
-        );
-        mismatches++;
-        continue;
-      }
-
-      sumEcmarFresh += ef.medianMs;
-      sumV8Fresh += vf.medianMs;
-      sumEcmarWarm += ew.medianMs;
-      sumV8Warm += vw.medianMs;
-
-      console.log(
-        `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(ef.medianMs)}ms | ${fmtMs(vf.medianMs)}ms | ${fmtRatio(ef.medianMs, vf.medianMs)} | ${fmtMs(ew.medianMs)}ms | ${fmtMs(vw.medianMs)}ms | ${fmtRatio(ew.medianMs, vw.medianMs)} | ${vf.checksum}`,
-      );
-    }
-
-    console.log(
-      "----+--------------------+-------------+-----------+-----------+-------------+-----------+-----------+------------",
-    );
-    console.log(
-      `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumV8Fresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
-    );
-
-    if (mismatches > 0) {
-      process.exit(1);
-    }
-    return;
-  }
-
-  console.log(
-    "ID  | Name               |   ecmar Fr |   Lumen Fr |      V8 Fr |     ec/Lu |   ecmar Wm |   Lumen Wm |      V8 Wm |     ec/Lu |     ec/V8 | Checksum",
-  );
-  console.log(
-    "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
-  );
-
-  let sumEcmarFresh = 0;
-  let sumLumenFresh = 0;
-  let sumV8Fresh = 0;
-  let sumEcmarWarm = 0;
-  let sumLumenWarm = 0;
-  let sumV8Warm = 0;
-  let mismatches = 0;
-
-  for (const bench of selected) {
-    const ef = ecmarFresh.get(bench.id);
-    const ew = ecmarWarm.get(bench.id);
-    const lf = runLumenFresh(lumenBin, bench.source);
-    const lw = runLumenWarm(lumenBin, bench.source);
-    const vf = runV8Fresh(bench.source);
-    const vw = runV8Warm(bench.source);
-
-    if (!ef || ef.error || !ew || ew.error) {
-      console.error(
-        `ERROR ${bench.id} (${bench.name}): fresh=${ef?.error ?? "missing"} warm=${ew?.error ?? "missing"}`,
-      );
-      mismatches++;
-      continue;
-    }
-
-    const lumenErr = lf.error || lw.error;
-    if (lumenErr) {
-      console.error(
-        `LUMEN ERROR ${bench.id} (${bench.name}): fresh=${lf.error ?? "ok"} warm=${lw.error ?? "ok"}`,
-      );
-      mismatches++;
-      const lfCell = lf.error ? "       ERR" : `${fmtMs(lf.medianMs)}ms`;
-      const lwCell = lw.error ? "       ERR" : `${fmtMs(lw.medianMs)}ms`;
-      const lfRat = lf.error ? "      n/a" : fmtRatio(ef.medianMs, lf.medianMs);
-      const lwRat = lw.error ? "      n/a" : fmtRatio(ew.medianMs, lw.medianMs);
-      console.log(
-        `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(ef.medianMs)}ms | ${lfCell} | ${fmtMs(vf.medianMs)}ms | ${lfRat} | ${fmtMs(ew.medianMs)}ms | ${lwCell} | ${fmtMs(vw.medianMs)}ms | ${lwRat} | ${fmtRatio(ew.medianMs, vw.medianMs)} | ${vf.checksum}`,
-      );
-      continue;
-    }
-
-    const checksumMismatch =
-      ef.checksum !== vf.checksum ||
-      ew.checksum !== vw.checksum ||
-      vf.checksum !== vw.checksum ||
-      lf.checksum !== vf.checksum ||
-      lw.checksum !== vw.checksum;
-
-    if (checksumMismatch) {
-      console.error(
-        `CHECKSUM MISMATCH ${bench.id} (${bench.name}): ecmar_fresh=${ef.checksum} lumen_fresh=${lf.checksum} v8_fresh=${vf.checksum} ecmar_warm=${ew.checksum} lumen_warm=${lw.checksum} v8_warm=${vw.checksum}`,
-      );
-      mismatches++;
-    } else {
-      sumEcmarFresh += ef.medianMs;
-      sumLumenFresh += lf.medianMs;
-      sumV8Fresh += vf.medianMs;
-      sumEcmarWarm += ew.medianMs;
-      sumLumenWarm += lw.medianMs;
-      sumV8Warm += vw.medianMs;
-    }
-
-    const checksumLabel = checksumMismatch ? `${vf.checksum} (!)` : vf.checksum;
-    console.log(
-      `${bench.id} | ${bench.name.padEnd(18)} | ${fmtMs(ef.medianMs)}ms | ${fmtMs(lf.medianMs)}ms | ${fmtMs(vf.medianMs)}ms | ${fmtRatio(ef.medianMs, lf.medianMs)} | ${fmtMs(ew.medianMs)}ms | ${fmtMs(lw.medianMs)}ms | ${fmtMs(vw.medianMs)}ms | ${fmtRatio(ew.medianMs, lw.medianMs)} | ${fmtRatio(ew.medianMs, vw.medianMs)} | ${checksumLabel}`,
-    );
-  }
-
-  console.log(
-    "----+--------------------+------------+------------+------------+-----------+------------+------------+------------+-----------+-----------+------------",
-  );
-  console.log(
-    `SUM | ${(mismatches ? "INVALID" : "total").padEnd(18)} | ${fmtMs(sumEcmarFresh)}ms | ${fmtMs(sumLumenFresh)}ms | ${fmtMs(sumV8Fresh)}ms | ${fmtRatio(sumEcmarFresh, sumLumenFresh)} | ${fmtMs(sumEcmarWarm)}ms | ${fmtMs(sumLumenWarm)}ms | ${fmtMs(sumV8Warm)}ms | ${fmtRatio(sumEcmarWarm, sumLumenWarm)} | ${fmtRatio(sumEcmarWarm, sumV8Warm)} |`,
-  );
-
-  if (mismatches > 0) {
-    process.exit(1);
+  if (failed.length) {
+    process.exitCode = 1;
   }
 }
 
-main();
+main().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

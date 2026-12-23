@@ -50,6 +50,12 @@ impl Realm {
         self.vm.eval_source(source)
     }
 
+    /// Turns GC stress mode on or off for in-crate tests.
+    #[cfg(all(test, feature = "jit"))]
+    pub(crate) fn set_gc_stress(&mut self, on: bool) {
+        self.vm.heap.set_gc_stress(on);
+    }
+
     /// Runs a script and returns its completion value, or the [`EvalPhase`] and
     /// [`EcmaError`] if parsing, compilation, or evaluation fails.
     pub fn eval_with_phase(&mut self, source: &str) -> Result<JsValue, (EvalPhase, EcmaError)> {

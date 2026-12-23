@@ -140,8 +140,9 @@ mod x86_64_impl {
 
     use crate::bytecode::{Constant, FunctionProto, OpCode};
     use crate::heap::{
-        FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_TA_F32, FAST_META_TA_I32, FN_FLAG_DIRECT,
-        INLINE_PROP_SLOTS,
+        FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_TA_F32, FAST_META_TA_I32,
+        FN_BOUND_NEW_TARGET_OFFSET, FN_BOUND_THIS_OFFSET, FN_FLAG_DIRECT, FN_STATE_ARROW_MASK,
+        FN_STATE_BOUND_THIS, FN_STATE_OFFSET, INLINE_PROP_SLOTS,
     };
     use crate::ic::{BuiltinId, CallTarget, IcState, LiveProtoIc};
     use crate::jit::CodeArena;
@@ -154,7 +155,7 @@ mod x86_64_impl {
         DirectCallTarget, JitContext, JitFrame, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK,
         SINGLE_OP_RETURN,
     };
-    use crate::value::JsValue;
+    use crate::value::{Handle, HeapKind, JsValue};
     use crate::vm::GlobalIcEntry;
 
     const MAX_BASELINE_CODE_LEN: usize = 8192;
@@ -220,6 +221,8 @@ mod x86_64_impl {
     const ARENA_HDR_SHAPE: i32 = 0;
     const ARENA_HDR_STATE: i32 = 5;
     const ARENA_HDR_FLAGS: i32 = 7;
+    /// Function cells keep the captured context index in the `word1` storage half.
+    const ARENA_HDR_CONTEXT: i32 = 12;
     const ARENA_HDR_PROTO: i32 = 8;
     const ARENA_HDR_STORAGE: i32 = 12;
     const ARENA_OBJ_INLINE_SLOTS: i32 = 16;
@@ -779,8 +782,6 @@ mod x86_64_impl {
                 let is_fast_getter = entry.getter.is_some() && entry.fast_getter_id.is_some();
                 let is_data_slot = entry.getter.is_none();
                 if is_fast_getter || is_data_slot {
-                    use crate::value::HeapKind;
-
                     let live_ic_addr = (entry.receiver_kind == HeapKind::Object)
                         .then(|| {
                             proto
@@ -1399,7 +1400,7 @@ mod x86_64_impl {
 
                     self.a.mov_rm(Reg::Rax, REGS, reg_off(val));
                     self.a.mov_ri64(Reg::R9, TAG_MASK);
-                    miss.push(self.emit_guard_smi(Reg::Rax, Reg::R10, Reg::R9));
+                    miss.push(self.emit_guard_smi(Reg::Rax, Reg::Rcx, Reg::R9));
                     self.a.mov_mr32(Reg::R11, 0, Reg::Rax);
                     done_jumps.push(self.a.jmp_rel32());
                 }
@@ -1616,7 +1617,23 @@ mod x86_64_impl {
                 self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
                 self.a.mov_ri32(Reg::R10, u32::from(FN_FLAG_DIRECT.bits()));
                 self.a.and_rr32(Reg::R9, Reg::R10);
-                miss.push(self.a.jcc_rel32(Cond::E));
+                let j_direct = self.a.jcc_rel32(Cond::Ne);
+                // An arrow with a bound `this` is direct too: no `with` stack, and a bound
+                // `new.target` of `undefined`, which a frame without extras reports.
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, FN_STATE_OFFSET);
+                self.a.mov_ri32(Reg::R10, FN_STATE_ARROW_MASK);
+                self.a.and_rr32(Reg::R9, Reg::R10);
+                self.a.cmp_ri32(Reg::R9, FN_STATE_BOUND_THIS as i32);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+                self.a.mov_rm(Reg::R9, Reg::Rdx, FN_BOUND_NEW_TARGET_OFFSET);
+                self.a.test_rr(Reg::R9, Reg::R9);
+                let j_no_new_target = self.a.jcc_rel32(Cond::E);
+                self.a.mov_ri64(Reg::R10, TAG_UNDEFINED);
+                self.a.cmp_rr(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+                let direct_pos = self.a.pos();
+                self.a.patch_rel32(j_direct, direct_pos);
+                self.a.patch_rel32(j_no_new_target, direct_pos);
                 self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
                 self.a.cmp_ri32(Reg::Rcx, target_proto_id as i32);
                 miss.push(self.a.jcc_rel32(Cond::Ne));
@@ -1633,6 +1650,36 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::Rdi, Reg::Rsi, OFF_DT_FN_PTR);
                 self.a.test_rr(Reg::Rdi, Reg::Rdi);
                 miss.push(self.a.jcc_rel32(Cond::E));
+
+                // An empty fuel budget takes the slow path, which reports exhaustion.
+                self.a.test_rr(FUEL, FUEL);
+                miss.push(self.a.jcc_rel32(Cond::E));
+
+                // A sloppy callee boxes a primitive receiver, which only the slow path does.
+                if let Some(tr) = this_reg {
+                    let mut this_ok = Vec::new();
+                    self.a.mov_rm32(Reg::R8, Reg::Rsi, OFF_DT_IS_STRICT);
+                    self.a.test_rr32(Reg::R8, Reg::R8);
+                    this_ok.push(self.a.jcc_rel32(Cond::Ne));
+                    self.a.mov_rm(Reg::Rax, REGS, reg_off(tr));
+                    for bits in [TAG_NULL, TAG_UNDEFINED] {
+                        self.a.mov_ri64(Reg::R8, bits);
+                        self.a.cmp_rr(Reg::Rax, Reg::R8);
+                        this_ok.push(self.a.jcc_rel32(Cond::E));
+                    }
+                    self.a.shr_ri8(Reg::Rax, 32);
+                    for kind in [HeapKind::Object, HeapKind::Function, HeapKind::Array] {
+                        let tag = JsValue::from_handle(Handle::new(kind, 0)).to_bits() >> 32;
+                        self.a.mov_ri64(Reg::R8, tag);
+                        self.a.cmp_rr(Reg::Rax, Reg::R8);
+                        this_ok.push(self.a.jcc_rel32(Cond::E));
+                    }
+                    miss.push(self.a.jmp_rel32());
+                    let ok_pos = self.a.pos();
+                    for j in this_ok {
+                        self.a.patch_rel32(j, ok_pos);
+                    }
+                }
 
                 // 3. Guard `frames.len < frames.cap`, `caller_top + reg_count <= reg_stack_cap`,
                 //    and `argc <= reg_count`.
@@ -1667,6 +1714,14 @@ mod x86_64_impl {
                 //   R9  = old_jf_len
                 //   R11 = caller_top
                 //   Rax = new_top
+                // Charge one fuel unit for the call (`u64::MAX` = unlimited).
+                self.a.mov_ri64(Reg::R10, u64::MAX);
+                self.a.cmp_rr(FUEL, Reg::R10);
+                let skip_fuel = self.a.jcc_rel32(Cond::E);
+                self.a.sub_ri64(FUEL, 1);
+                let fuel_done = self.a.pos();
+                self.a.patch_rel32(skip_fuel, fuel_done);
+
                 self.a.sub_ri64(Reg::Rsp, 128);
                 self.a.mov_mr(Reg::Rsp, 72, Reg::R8); // &frames.len
                 self.a.mov_mr(Reg::Rsp, 80, Reg::R9); // old_jf_len
@@ -1746,8 +1801,18 @@ mod x86_64_impl {
                 self.a.mov_mr(Reg::R11, OFF_JF_REG_COUNT, Reg::Rcx);
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
                 self.a.mov_mr(Reg::R11, OFF_JF_CALLEE, Reg::Rax);
-                self.a.mov_ri64(Reg::Rax, u64::MAX);
-                self.a.mov_mr(Reg::R11, OFF_JF_EXTRAS_CONTEXT, Reg::Rax);
+                // `extras` is empty. `context` is the closure's captured context, read from
+                // the header `word1` storage half (`0` when none). Rdx is the callee header.
+                self.a.mov_ri32(Reg::Rax, u32::MAX);
+                self.a.mov_mr32(Reg::R11, OFF_JF_EXTRAS_CONTEXT, Reg::Rax);
+                self.a.mov_rm32(Reg::Rax, Reg::Rdx, ARENA_HDR_CONTEXT);
+                self.a.test_rr32(Reg::Rax, Reg::Rax);
+                let j_has_context = self.a.jcc_rel32(Cond::Ne);
+                self.a.mov_ri32(Reg::Rax, u32::MAX);
+                let context_ready = self.a.pos();
+                self.a.patch_rel32(j_has_context, context_ready);
+                self.a
+                    .mov_mr32(Reg::R11, OFF_JF_EXTRAS_CONTEXT + 4, Reg::Rax);
 
                 // Compute effective `this` for sloppy vs strict mode.
                 if let Some(tr) = this_reg {
@@ -1755,6 +1820,15 @@ mod x86_64_impl {
                 } else {
                     self.a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
                 }
+                // A bound arrow ignores the receiver. Arrows publish `is_strict`, so the
+                // bound value is stored without coercion.
+                self.a.mov_rm32(Reg::R8, Reg::Rdx, FN_STATE_OFFSET);
+                self.a.mov_ri32(Reg::R9, FN_STATE_BOUND_THIS);
+                self.a.and_rr32(Reg::R8, Reg::R9);
+                let j_unbound = self.a.jcc_rel32(Cond::E);
+                self.a.mov_rm(Reg::Rax, Reg::Rdx, FN_BOUND_THIS_OFFSET);
+                let receiver_ready = self.a.pos();
+                self.a.patch_rel32(j_unbound, receiver_ready);
                 self.a.mov_rm32(Reg::R8, Reg::Rsi, OFF_DT_IS_STRICT);
                 self.a.test_rr32(Reg::R8, Reg::R8);
                 let j_this_ready_strict = self.a.jcc_rel32(Cond::Ne);
@@ -1792,7 +1866,16 @@ mod x86_64_impl {
                 self.a.mov_mr(CTX, OFF_OSR_BUDGET, Reg::Rax);
                 self.a.mov_ri32(Reg::Rax, target_proto_id);
                 self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::Rax);
-                self.a.mov_ri64(Reg::Rax, 0);
+                self.a.mov_rm32(Reg::Rax, Reg::Rdx, ARENA_HDR_CONTEXT);
+                self.a.test_rr32(Reg::Rax, Reg::Rax);
+                let j_no_context = self.a.jcc_rel32(Cond::E);
+                self.a.mov_ri64(
+                    Reg::R8,
+                    JsValue::from_handle(Handle::new(HeapKind::Context, 0)).to_bits(),
+                );
+                self.a.or_rr(Reg::Rax, Reg::R8);
+                let context_bits_ready = self.a.pos();
+                self.a.patch_rel32(j_no_context, context_bits_ready);
                 self.a.mov_mr(CTX, OFF_CONTEXT_BITS, Reg::Rax);
                 self.a.mov_rm(Reg::Rax, Reg::Rsp, 96); // caller_top
                 self.a.mov_mr(CTX, OFF_REG_BASE, Reg::Rax);
@@ -1960,6 +2043,8 @@ mod x86_64_impl {
 
         /// Checks `(reg & TAG_MASK) == TAG_INT`; jumps to returned patch offset if not.
         fn emit_guard_smi(&mut self, val: Reg, scratch: Reg, mask_reg: Reg) -> usize {
+            // R10 holds the expected tag, so a clash would make the guard always pass.
+            debug_assert!(![val, scratch, mask_reg].contains(&Reg::R10));
             self.a.mov_rr(scratch, val);
             self.a.and_rr(scratch, mask_reg);
             self.a.mov_ri64(Reg::R10, TAG_INT);

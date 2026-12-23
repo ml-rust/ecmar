@@ -1,7 +1,7 @@
 //! Generator and async generator prototype methods (`.next`, `.return`, `.throw`).
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{GeneratorState, HeapObject, PromiseState};
+use crate::heap::{AsyncGenJob, GeneratorState, HeapObject, PromiseReaction, PromiseState};
 use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{NativeCallable, Vm};
@@ -213,12 +213,15 @@ fn async_iterator_this(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 /// Allocates a standard `{ value, done }` iterator result object.
 pub(crate) fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaResult<JsValue> {
     let shape = vm.iter_result_shape()?;
+    let root_mark = vm.save_roots();
+    vm.push_root(value);
     let obj = vm.heap.alloc_object_with_inline(
         vm.object_proto,
         shape,
         &[value, JsValue::from_bool(done)],
-    )?;
-    Ok(JsValue::from_handle(obj))
+    );
+    vm.restore_roots(root_mark);
+    Ok(JsValue::from_handle(obj?))
 }
 
 fn require_generator(this: JsValue) -> EcmaResult<Handle> {
@@ -260,121 +263,11 @@ fn require_async_generator(vm: &Vm, this: JsValue) -> Option<Handle> {
     }
 }
 
-const ASYNC_GEN_BUSY_KEY: &str = "\0[[AsyncGenBusy]]";
-const ASYNC_GEN_QUEUE_KEY: &str = "\0[[AsyncGenQueue]]";
-const ASYNC_REQ_NEXT: i32 = 0;
-const ASYNC_REQ_RETURN: i32 = 1;
-const ASYNC_REQ_THROW: i32 = 2;
+const ASYNC_REQ_NEXT: u8 = 0;
+const ASYNC_REQ_RETURN: u8 = 1;
+const ASYNC_REQ_THROW: u8 = 2;
 
-fn async_gen_state_bag(vm: &mut Vm, gen_h: Handle) -> EcmaResult<Handle> {
-    if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&gen_h).copied() {
-        return Ok(bag);
-    }
-    let bag = vm.heap.alloc_object(vm.object_proto)?;
-    vm.array_props
-        .insert(gen_h, crate::vm::ArrayPropBag::Obj(bag));
-    vm.array_props_len = vm.array_props.len() as u64;
-    vm.heap.write_barrier(gen_h.index() as usize);
-    Ok(bag)
-}
-
-fn async_gen_is_busy(vm: &Vm, gen_h: Handle) -> bool {
-    if vm.array_props_len == 0 {
-        return false;
-    }
-    let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&gen_h).copied() else {
-        return false;
-    };
-    vm.heap
-        .get_own_property(bag, ASYNC_GEN_BUSY_KEY, &vm.shapes)
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
-
-fn async_gen_set_busy(vm: &mut Vm, gen_h: Handle, busy: bool) -> EcmaResult<()> {
-    let bag = async_gen_state_bag(vm, gen_h)?;
-    let _ = vm.heap.set_property(
-        bag,
-        ASYNC_GEN_BUSY_KEY,
-        JsValue::from_bool(busy),
-        &mut vm.shapes,
-    )?;
-    Ok(())
-}
-
-fn async_gen_push_request(
-    vm: &mut Vm,
-    gen_h: Handle,
-    kind: i32,
-    arg: JsValue,
-    out_p: Handle,
-) -> EcmaResult<()> {
-    let root_mark = vm.save_roots();
-    vm.push_root(JsValue::from_handle(gen_h));
-    vm.push_root(arg);
-    vm.push_root(JsValue::from_handle(out_p));
-    let res = (|| -> EcmaResult<()> {
-        let bag = async_gen_state_bag(vm, gen_h)?;
-        let queue_h = match vm
-            .heap
-            .get_own_property(bag, ASYNC_GEN_QUEUE_KEY, &vm.shapes)
-            .and_then(|v| v.as_handle())
-            .filter(|h| h.kind() == HeapKind::Array)
-        {
-            Some(q) => q,
-            None => {
-                let q = vm.heap.alloc_array(Vec::new())?;
-                let _ = vm.heap.set_property(
-                    bag,
-                    ASYNC_GEN_QUEUE_KEY,
-                    JsValue::from_handle(q),
-                    &mut vm.shapes,
-                )?;
-                q
-            }
-        };
-        let entry = vm.heap.alloc_array(vec![
-            JsValue::from_int(kind),
-            arg,
-            JsValue::from_handle(out_p),
-        ])?;
-        if let Some(mut arr) = vm.heap.array_mut(queue_h) {
-            arr.push(JsValue::from_handle(entry));
-        }
-        vm.heap.write_barrier(queue_h.index() as usize);
-        Ok(())
-    })();
-    vm.restore_roots(root_mark);
-    res
-}
-
-fn async_gen_pop_request(vm: &mut Vm, gen_h: Handle) -> Option<(i32, JsValue, Handle)> {
-    if vm.array_props_len == 0 {
-        return None;
-    }
-    let crate::vm::ArrayPropBag::Obj(bag) = vm.array_props.get(&gen_h).copied()?;
-    let queue_h = vm
-        .heap
-        .get_own_property(bag, ASYNC_GEN_QUEUE_KEY, &vm.shapes)
-        .and_then(|v| v.as_handle())
-        .filter(|h| h.kind() == HeapKind::Array)?;
-    let entry_v = match vm.heap.array_mut(queue_h) {
-        Some(mut arr) if !arr.is_empty() => arr.remove(0),
-        _ => return None,
-    };
-    let entry_h = entry_v?.as_handle()?;
-    match vm.heap.array(entry_h) {
-        Some(arr) if arr.len() == 3 => {
-            let kind = arr[0].as_int()?;
-            let arg = arr[1];
-            let out_p = arr[2].as_handle()?;
-            Some((kind, arg, out_p))
-        }
-        _ => None,
-    }
-}
-
-fn async_gen_exec_step(vm: &mut Vm, gen_h: Handle, kind: i32, arg: JsValue) -> EcmaResult<JsValue> {
+fn async_gen_exec_step(vm: &mut Vm, gen_h: Handle, kind: u8, arg: JsValue) -> EcmaResult<JsValue> {
     let this = JsValue::from_handle(gen_h);
     let args = [arg];
     match kind {
@@ -384,109 +277,102 @@ fn async_gen_exec_step(vm: &mut Vm, gen_h: Handle, kind: i32, arg: JsValue) -> E
     }
 }
 
-fn async_gen_drain_next(vm: &mut Vm, gen_h: Handle) {
+/// Takes the next queued request, or marks the generator idle.
+fn async_gen_pop_request(vm: &mut Vm, gen_h: Handle) -> Option<(u8, JsValue, Handle)> {
+    let g = vm.heap.generator_mut(gen_h)?;
+    let next = g.requests.pop_front();
+    if next.is_none() {
+        g.busy = false;
+    }
+    next
+}
+
+/// Runs the next queued request after the running one settled.
+pub(crate) fn async_gen_drain_next(vm: &mut Vm, gen_h: Handle) {
     if let Some((kind, arg, next_p)) = async_gen_pop_request(vm, gen_h) {
         async_gen_start_request(vm, gen_h, kind, arg, next_p);
-    } else {
-        let _ = async_gen_set_busy(vm, gen_h, false);
     }
 }
 
-fn async_gen_start_request(vm: &mut Vm, gen_h: Handle, kind: i32, arg: JsValue, out_p: Handle) {
-    let root_mark = vm.save_roots();
-    vm.push_root(JsValue::from_handle(gen_h));
-    vm.push_root(arg);
-    vm.push_root(JsValue::from_handle(out_p));
-    let step_res = async_gen_exec_step(vm, gen_h, kind, arg);
-    let step_val = match step_res {
-        Ok(v) => v,
-        Err(err) => {
-            let reason = vm
-                .pending_exception
-                .take()
-                .or_else(|| vm.error_to_js_value(&err).ok())
-                .unwrap_or_else(JsValue::undefined);
-            vm.reject_promise(out_p, reason);
-            vm.restore_roots(root_mark);
-            async_gen_drain_next(vm, gen_h);
-            return;
-        }
-    };
-    vm.push_root(step_val);
-    let step_p = match step_val
-        .as_handle()
-        .filter(|h| h.kind() == HeapKind::Promise)
-    {
-        Some(p) => p,
-        None => match vm.heap.alloc_promise() {
-            Ok(p) => {
-                vm.fulfill_promise(p, step_val);
-                p
+/// Runs a request, then every queued request that settles at once. A request that
+/// suspends leaves a step link that settles it later.
+fn async_gen_start_request(
+    vm: &mut Vm,
+    gen_h: Handle,
+    mut kind: u8,
+    mut arg: JsValue,
+    mut out_p: Handle,
+) {
+    loop {
+        let root_mark = vm.save_roots();
+        vm.push_root(JsValue::from_handle(gen_h));
+        vm.push_root(arg);
+        vm.push_root(JsValue::from_handle(out_p));
+        match async_gen_exec_step(vm, gen_h, kind, arg) {
+            Ok(step_val) => {
+                vm.push_root(step_val);
+                let step_p = step_val
+                    .as_handle()
+                    .filter(|h| h.kind() == HeapKind::Promise);
+                let state = step_p
+                    .and_then(|p| vm.heap.promise(p).map(|p| p.state.clone()))
+                    .unwrap_or(PromiseState::Fulfilled(step_val));
+                match (state, step_p) {
+                    (PromiseState::Pending, Some(p)) => {
+                        vm.promise_react(
+                            p,
+                            PromiseReaction::AsyncGen {
+                                result: None,
+                                generator: gen_h,
+                                job: AsyncGenJob::Settle { out: out_p },
+                            },
+                        );
+                        vm.restore_roots(root_mark);
+                        return;
+                    }
+                    (PromiseState::Rejected(reason), _) => {
+                        vm.unhandled_rejections.retain(|(h, _)| Some(*h) != step_p);
+                        vm.reject_promise(out_p, reason);
+                    }
+                    (PromiseState::Fulfilled(step), _) => vm.fulfill_promise(out_p, step),
+                    (PromiseState::Pending, None) => {}
+                }
             }
-            Err(_) => {
-                vm.fulfill_promise(out_p, step_val);
-                vm.restore_roots(root_mark);
-                async_gen_drain_next(vm, gen_h);
-                return;
+            Err(err) => {
+                let reason = vm
+                    .pending_exception
+                    .take()
+                    .or_else(|| vm.error_to_js_value(&err).ok())
+                    .unwrap_or_else(JsValue::undefined);
+                vm.reject_promise(out_p, reason);
             }
-        },
-    };
-    vm.push_root(JsValue::from_handle(step_p));
-    let on_fulfill = vm.alloc_host_method_rooted(
-        Box::new(move |vm, _this, fargs| {
-            let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.fulfill_promise(out_p, val);
-            async_gen_drain_next(vm, gen_h);
-            Ok(JsValue::undefined())
-        }),
-        &[JsValue::from_handle(gen_h), JsValue::from_handle(out_p)],
-    );
-    let on_fulfill = match on_fulfill {
-        Ok(f) => f,
-        Err(_) => {
-            vm.restore_roots(root_mark);
-            async_gen_drain_next(vm, gen_h);
-            return;
         }
-    };
-    vm.push_root(on_fulfill);
-    let on_reject = vm.alloc_host_method_rooted(
-        Box::new(move |vm, _this, rargs| {
-            let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-            vm.reject_promise(out_p, reason);
-            async_gen_drain_next(vm, gen_h);
-            Ok(JsValue::undefined())
-        }),
-        &[JsValue::from_handle(gen_h), JsValue::from_handle(out_p)],
-    );
-    if let Ok(rej_fn) = on_reject {
-        let _ = vm.promise_then(step_p, Some(on_fulfill), Some(rej_fn));
-    } else {
-        let _ = vm.promise_then(step_p, Some(on_fulfill), None);
+        vm.restore_roots(root_mark);
+        let Some(next) = async_gen_pop_request(vm, gen_h) else {
+            return;
+        };
+        (kind, arg, out_p) = next;
     }
-    vm.restore_roots(root_mark);
 }
 
 fn async_gen_enqueue(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
-    kind: i32,
+    kind: u8,
 ) -> EcmaResult<JsValue> {
     let Some(gen_h) = require_async_generator(vm, this) else {
         return reject_with_type_error(vm, "Expected AsyncGenerator receiver");
     };
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let out_p = vm.heap.alloc_promise()?;
-    let executing = vm
-        .heap
-        .generator(gen_h)
-        .is_some_and(|g| g.state == GeneratorState::Executing);
-    if executing || async_gen_is_busy(vm, gen_h) {
-        async_gen_push_request(vm, gen_h, kind, arg, out_p)?;
-        return Ok(JsValue::from_handle(out_p));
+    if let Some(g) = vm.heap.generator_mut(gen_h) {
+        if g.busy || g.state == GeneratorState::Executing {
+            g.requests.push_back((kind, arg, out_p));
+            return Ok(JsValue::from_handle(out_p));
+        }
+        g.busy = true;
     }
-    async_gen_set_busy(vm, gen_h, true)?;
     async_gen_start_request(vm, gen_h, kind, arg, out_p);
     Ok(JsValue::from_handle(out_p))
 }
@@ -505,13 +391,9 @@ fn async_gen_throw(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 
 pub(crate) fn gen_next(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let gen_h = require_generator(this)?;
-    let is_async = require_not_executing(vm, gen_h)?;
+    require_not_executing(vm, gen_h)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let res = vm.resume_generator(gen_h, arg, None)?;
-    if !is_async {
-        return Ok(res);
-    }
-    unwrap_async_gen_result(vm, gen_h, res)
+    vm.resume_generator(gen_h, arg, None)
 }
 
 fn is_callable(v: JsValue) -> bool {
@@ -674,9 +556,18 @@ fn gen_throw_yield_star(
     res
 }
 
-fn async_throw_into_generator(vm: &mut Vm, gen_h: Handle, err: EcmaError) -> EcmaResult<JsValue> {
-    let res = throw_into_generator(vm, gen_h, err)?;
-    unwrap_async_gen_result(vm, gen_h, res)
+/// Awaits the result of a delegated iterator method, throwing into the generator when the
+/// `await` itself fails.
+fn await_delegate(
+    vm: &mut Vm,
+    gen_h: Handle,
+    val: JsValue,
+    job: AsyncGenJob,
+) -> EcmaResult<JsValue> {
+    match vm.async_gen_await(val, gen_h, job) {
+        Ok(step) => Ok(step),
+        Err(e) => throw_into_generator(vm, gen_h, e),
+    }
 }
 
 fn async_gen_return_yield_star(
@@ -693,72 +584,19 @@ fn async_gen_return_yield_star(
     let res = (|| -> EcmaResult<JsValue> {
         let ret_method = match get_method(vm, iter_v, "return") {
             Ok(Some(m)) => m,
+            // The value is awaited a second time before the generator returns.
             Ok(None) => {
                 set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
-                let r = vm.resume_generator_return(gen_h, arg)?;
-                return unwrap_async_gen_result(vm, gen_h, r);
+                return await_delegate(vm, gen_h, arg, AsyncGenJob::FinishReturn);
             }
-            Err(e) => return async_throw_into_generator(vm, gen_h, e),
+            Err(e) => return throw_into_generator(vm, gen_h, e),
         };
         let inner_res = match vm.call_value(ret_method, iter_v, &[arg]) {
             Ok(v) => v,
-            Err(e) => return async_throw_into_generator(vm, gen_h, e),
+            Err(e) => return throw_into_generator(vm, gen_h, e),
         };
-        vm.push_root(inner_res);
-        let awaited_p = vm.heap.alloc_promise()?;
-        vm.push_root(JsValue::from_handle(awaited_p));
-        vm.fulfill_promise(awaited_p, inner_res);
-        let on_fulfill = vm.alloc_host_method_rooted(
-            Box::new(move |vm, _this, fargs| {
-                let awaited = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                if !Vm::is_js_object(awaited) {
-                    return async_throw_into_generator(
-                        vm,
-                        gen_h,
-                        EcmaError::TypeError("Iterator result is not an object".into()),
-                    );
-                }
-                let rmark = vm.save_roots();
-                vm.push_root(JsValue::from_handle(gen_h));
-                vm.push_root(awaited);
-                let step_res = (|| -> EcmaResult<JsValue> {
-                    let done_val = match vm.get_property(awaited, "done") {
-                        Ok(v) => v,
-                        Err(e) => return async_throw_into_generator(vm, gen_h, e),
-                    };
-                    let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
-                    let value = match vm.get_property(awaited, "value") {
-                        Ok(v) => v,
-                        Err(e) => return async_throw_into_generator(vm, gen_h, e),
-                    };
-                    set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
-                    if done {
-                        let r = vm.resume_generator_return(gen_h, value)?;
-                        return unwrap_async_gen_result(vm, gen_h, r);
-                    }
-                    let step = make_iter_result(vm, value, false)?;
-                    if let Some(unwrapped) = try_unwrap_async_gen_step(vm, gen_h, step)? {
-                        Ok(unwrapped)
-                    } else {
-                        Ok(step)
-                    }
-                })();
-                vm.restore_roots(rmark);
-                step_res
-            }),
-            &[JsValue::from_handle(gen_h)],
-        )?;
-        vm.push_root(on_fulfill);
-        let on_reject = vm.alloc_host_method_rooted(
-            Box::new(move |vm, _this, rargs| {
-                let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
-                let r = vm.resume_generator(gen_h, JsValue::undefined(), Some(reason))?;
-                unwrap_async_gen_result(vm, gen_h, r)
-            }),
-            &[JsValue::from_handle(gen_h)],
-        )?;
-        vm.promise_then(awaited_p, Some(on_fulfill), Some(on_reject))
+        set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+        await_delegate(vm, gen_h, inner_res, AsyncGenJob::ReturnDelegate)
     })();
     vm.restore_roots(root_mark);
     res
@@ -780,117 +618,31 @@ fn async_gen_throw_yield_star(
     let res = (|| -> EcmaResult<JsValue> {
         let throw_method = match get_method(vm, iter_v, "throw") {
             Ok(m) => m,
-            Err(e) => return async_throw_into_generator(vm, gen_h, e),
+            Err(e) => return throw_into_generator(vm, gen_h, e),
         };
         if let Some(throw_fn) = throw_method {
             let inner_res = match vm.call_value(throw_fn, iter_v, &[err_val]) {
                 Ok(v) => v,
-                Err(e) => return async_throw_into_generator(vm, gen_h, e),
+                Err(e) => return throw_into_generator(vm, gen_h, e),
             };
-            vm.push_root(inner_res);
-            let awaited_p = vm.heap.alloc_promise()?;
-            vm.push_root(JsValue::from_handle(awaited_p));
-            vm.fulfill_promise(awaited_p, inner_res);
-            let on_fulfill = vm.alloc_host_method_rooted(
-                Box::new(move |vm, _this, fargs| {
-                    let awaited = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                    if !Vm::is_js_object(awaited) {
-                        return async_throw_into_generator(
-                            vm,
-                            gen_h,
-                            EcmaError::TypeError("Iterator result is not an object".into()),
-                        );
-                    }
-                    let rmark = vm.save_roots();
-                    vm.push_root(JsValue::from_handle(gen_h));
-                    vm.push_root(awaited);
-                    let step_res = (|| -> EcmaResult<JsValue> {
-                        let done_val = match vm.get_property(awaited, "done") {
-                            Ok(v) => v,
-                            Err(e) => return async_throw_into_generator(vm, gen_h, e),
-                        };
-                        let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
-                        if done {
-                            if let Some(g) = vm.heap.generator_mut(gen_h) {
-                                if let Some(slot) = g.regs.get_mut(step_reg as usize) {
-                                    *slot = awaited;
-                                }
-                                g.ip = done_pc as usize;
-                                g.state = GeneratorState::SuspendedYield;
-                            }
-                            let r = vm.resume_generator(gen_h, JsValue::undefined(), None)?;
-                            return unwrap_async_gen_result(vm, gen_h, r);
-                        }
-                        let value = match vm.get_property(awaited, "value") {
-                            Ok(v) => v,
-                            Err(e) => return async_throw_into_generator(vm, gen_h, e),
-                        };
-                        set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
-                        let step = make_iter_result(vm, value, false)?;
-                        if let Some(unwrapped) = try_unwrap_async_gen_step(vm, gen_h, step)? {
-                            Ok(unwrapped)
-                        } else {
-                            Ok(step)
-                        }
-                    })();
-                    vm.restore_roots(rmark);
-                    step_res
-                }),
-                &[JsValue::from_handle(gen_h)],
-            )?;
-            vm.push_root(on_fulfill);
-            let on_reject = vm.alloc_host_method_rooted(
-                Box::new(move |vm, _this, rargs| {
-                    let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                    set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
-                    let r = vm.resume_generator(gen_h, JsValue::undefined(), Some(reason))?;
-                    unwrap_async_gen_result(vm, gen_h, r)
-                }),
-                &[JsValue::from_handle(gen_h)],
-            )?;
-            return vm.promise_then(awaited_p, Some(on_fulfill), Some(on_reject));
+            set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+            let job = AsyncGenJob::ThrowDelegate { step_reg, done_pc };
+            return await_delegate(vm, gen_h, inner_res, job);
         }
         // ES2024 §15.5.5 step 7.b.iii: no `throw` method — close iterator then throw TypeError.
         let close_res = match get_method(vm, iter_v, "return") {
             Ok(Some(ret_fn)) => match vm.call_value(ret_fn, iter_v, &[]) {
                 Ok(v) => Some(v),
-                Err(e) => return async_throw_into_generator(vm, gen_h, e),
+                Err(e) => return throw_into_generator(vm, gen_h, e),
             },
             Ok(None) => None,
-            Err(e) => return async_throw_into_generator(vm, gen_h, e),
+            Err(e) => return throw_into_generator(vm, gen_h, e),
         };
         if let Some(cv) = close_res {
-            vm.push_root(cv);
-            let awaited_p = vm.heap.alloc_promise()?;
-            vm.push_root(JsValue::from_handle(awaited_p));
-            vm.fulfill_promise(awaited_p, cv);
-            let on_fulfill = vm.alloc_host_method_rooted(
-                Box::new(move |vm, _this, fargs| {
-                    let awaited = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                    let err = if !Vm::is_js_object(awaited) {
-                        EcmaError::TypeError("Iterator result is not an object".into())
-                    } else {
-                        EcmaError::TypeError(
-                            "The iterator does not provide a 'throw' method.".into(),
-                        )
-                    };
-                    async_throw_into_generator(vm, gen_h, err)
-                }),
-                &[JsValue::from_handle(gen_h)],
-            )?;
-            vm.push_root(on_fulfill);
-            let on_reject = vm.alloc_host_method_rooted(
-                Box::new(move |vm, _this, rargs| {
-                    let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                    set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
-                    let r = vm.resume_generator(gen_h, JsValue::undefined(), Some(reason))?;
-                    unwrap_async_gen_result(vm, gen_h, r)
-                }),
-                &[JsValue::from_handle(gen_h)],
-            )?;
-            return vm.promise_then(awaited_p, Some(on_fulfill), Some(on_reject));
+            set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+            return await_delegate(vm, gen_h, cv, AsyncGenJob::CloseThenThrow);
         }
-        async_throw_into_generator(
+        throw_into_generator(
             vm,
             gen_h,
             EcmaError::TypeError("The iterator does not provide a 'throw' method.".into()),
@@ -904,46 +656,25 @@ fn gen_return(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let gen_h = require_generator(this)?;
     let is_async = require_not_executing(vm, gen_h)?;
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if is_async
-        && matches!(
-            vm.heap.generator(gen_h),
-            Some(g)
-                if matches!(
-                    g.state,
-                    GeneratorState::SuspendedStart | GeneratorState::Completed
-                )
-        )
-        && arg
-            .as_handle()
-            .is_some_and(|h| h.kind() == HeapKind::Promise)
+    if is_async {
+        let suspended_in_body = vm
+            .heap
+            .generator(gen_h)
+            .is_some_and(|g| g.state == GeneratorState::SuspendedYield);
+        if suspended_in_body {
+            // AsyncGeneratorUnwrapYieldResumption: await the value at the `yield`.
+            return await_delegate(vm, gen_h, arg, AsyncGenJob::ResumeReturn);
+        }
+        // AsyncGeneratorAwaitReturn: the body never runs again.
+        vm.complete_generator(gen_h);
+        return vm.async_gen_await(arg, gen_h, AsyncGenJob::AwaitReturn);
+    }
+    if let Some((site, iter_v)) = vm.detect_yield_star_suspended(gen_h)
+        && !site.is_async
     {
-        // ES2024 §27.6.3.4 AsyncGeneratorAwaitReturn: PromiseResolve(%Promise%, value)
-        // rejects the returned step promise if accessing `value.constructor` throws.
-        if let Err(err) = vm.get_property(arg, "constructor") {
-            set_gen_state(vm, gen_h, GeneratorState::Completed);
-            let reason = vm
-                .pending_exception
-                .take()
-                .or_else(|| vm.error_to_js_value(&err).ok())
-                .unwrap_or_else(JsValue::undefined);
-            let p = vm.heap.alloc_promise()?;
-            vm.reject_promise(p, reason);
-            return Ok(JsValue::from_handle(p));
-        }
+        return gen_return_yield_star(vm, gen_h, iter_v, arg);
     }
-    if let Some((site, iter_v)) = vm.detect_yield_star_suspended(gen_h) {
-        if is_async {
-            return async_gen_return_yield_star(vm, gen_h, iter_v, arg);
-        }
-        if !site.is_async {
-            return gen_return_yield_star(vm, gen_h, iter_v, arg);
-        }
-    }
-    let res = vm.resume_generator_return(gen_h, arg)?;
-    if !is_async {
-        return Ok(res);
-    }
-    unwrap_async_gen_result(vm, gen_h, res)
+    vm.resume_generator_return(gen_h, arg)
 }
 
 fn gen_throw(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -965,136 +696,102 @@ fn gen_throw(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             return gen_throw_yield_star(vm, gen_h, iter_v, site.step_reg, site.done_pc, err_val);
         }
     }
-    let res = vm.resume_generator(gen_h, JsValue::undefined(), Some(err_val))?;
-    if !is_async {
-        return Ok(res);
-    }
-    unwrap_async_gen_result(vm, gen_h, res)
+    vm.resume_generator(gen_h, JsValue::undefined(), Some(err_val))
 }
 
-/// Awaits yielded promises/thenables before settling an async generator step promise
-/// (ES2024 §27.6.3.8 `AsyncGeneratorYield`).
-fn unwrap_async_gen_result(vm: &mut Vm, gen_h: Handle, res: JsValue) -> EcmaResult<JsValue> {
-    let Some(p_h) = res.as_handle().filter(|h| h.kind() == HeapKind::Promise) else {
-        return Ok(res);
-    };
-    let state = match vm.heap.promise(p_h) {
-        Some(p) => p.state.clone(),
-        _ => return Ok(res),
-    };
-    match state {
-        PromiseState::Rejected(_) => Ok(res),
-        PromiseState::Fulfilled(step) => {
-            if let Some(unwrapped) = try_unwrap_async_gen_step(vm, gen_h, step)? {
-                Ok(unwrapped)
-            } else {
-                Ok(res)
-            }
-        }
-        PromiseState::Pending => {
-            let on_step = vm.alloc_host_method_rooted(
-                Box::new(move |vm, _this, args| {
-                    let step = args.first().copied().unwrap_or_else(JsValue::undefined);
-                    if let Some(unwrapped) = try_unwrap_async_gen_step(vm, gen_h, step)? {
-                        Ok(unwrapped)
-                    } else {
-                        Ok(step)
-                    }
-                }),
-                &[JsValue::from_handle(gen_h)],
-            )?;
-            vm.promise_then(p_h, Some(on_step), None)
-        }
-    }
-}
-
-/// Returns `Some(promise)` if `step.value` is a promise or thenable that must be awaited,
-/// or `None` if `step` can settle as-is.
-fn try_unwrap_async_gen_step(
+/// Runs one queued [`AsyncGenJob`]. The result is the value of the job's derived promise:
+/// an iterator result object, or the next step promise. For
+/// [`AsyncGenJob::FromSync`], `gen_h` is the sync iterator.
+pub(crate) fn run_async_gen_job(
     vm: &mut Vm,
     gen_h: Handle,
-    step: JsValue,
-) -> EcmaResult<Option<JsValue>> {
-    let Some(step_h) = step.as_handle() else {
-        return Ok(None);
-    };
-    if !matches!(step_h.kind(), HeapKind::Object | HeapKind::Proxy) {
-        return Ok(None);
+    job: AsyncGenJob,
+    value: JsValue,
+    is_fulfill: bool,
+) -> EcmaResult<JsValue> {
+    match job {
+        AsyncGenJob::FromSync { done, close } => {
+            if is_fulfill {
+                return make_iter_result(vm, value, done);
+            }
+            if !done && close {
+                vm.close_sync_iterator(JsValue::from_handle(gen_h));
+            }
+            vm.pending_exception = Some(value);
+            Err(EcmaError::Thrown(vm.format_value(value)))
+        }
+        AsyncGenJob::AwaitReturn => {
+            if is_fulfill {
+                return make_iter_result(vm, value, true);
+            }
+            vm.pending_exception = Some(value);
+            Err(EcmaError::Thrown(vm.format_value(value)))
+        }
+        // Rejected `Await` inside a delegation or at a `yield`: throw at the suspension.
+        _ if !is_fulfill => {
+            set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+            vm.resume_generator(gen_h, JsValue::undefined(), Some(value))
+        }
+        AsyncGenJob::ResumeReturn => match vm.detect_yield_star_suspended(gen_h) {
+            Some((_, iter_v)) => async_gen_return_yield_star(vm, gen_h, iter_v, value),
+            None => vm.resume_generator_return(gen_h, value),
+        },
+        AsyncGenJob::FinishReturn => vm.resume_generator_return(gen_h, value),
+        AsyncGenJob::CloseThenThrow => {
+            let msg = if Vm::is_js_object(value) {
+                "The iterator does not provide a 'throw' method."
+            } else {
+                "Iterator result is not an object"
+            };
+            throw_into_generator(vm, gen_h, EcmaError::TypeError(msg.into()))
+        }
+        AsyncGenJob::ReturnDelegate => delegate_step(vm, gen_h, value, None),
+        AsyncGenJob::ThrowDelegate { step_reg, done_pc } => {
+            delegate_step(vm, gen_h, value, Some((step_reg, done_pc)))
+        }
+        // Step links run when their promise settles and are never queued.
+        AsyncGenJob::Settle { .. } | AsyncGenJob::Chain { .. } => Ok(JsValue::undefined()),
     }
-    let root_mark = vm.save_roots();
-    vm.push_root(JsValue::from_handle(gen_h));
-    vm.push_root(step);
-    let inner_res = (|| -> EcmaResult<Option<JsValue>> {
-        let value = vm.get_property(step, "value")?;
-        vm.push_root(value);
-        let done_val = vm.get_property(step, "done")?;
-        let done = done_val.as_bool().unwrap_or(false);
-        let Some(inner_p) = wrap_awaited_value(vm, value)? else {
-            return Ok(None);
-        };
-        vm.push_root(JsValue::from_handle(inner_p));
-        let on_val = vm.alloc_host_method(Box::new(move |vm, _this, vargs| {
-            let v = vargs.first().copied().unwrap_or_else(JsValue::undefined);
-            make_iter_result(vm, v, done)
-        }))?;
-        let on_rej = vm.alloc_host_method_rooted(
-            Box::new(move |vm, _this, rargs| {
-                let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                let res = vm.resume_generator(gen_h, JsValue::undefined(), Some(reason))?;
-                unwrap_async_gen_result(vm, gen_h, res)
-            }),
-            &[JsValue::from_handle(gen_h)],
-        )?;
-        Ok(Some(vm.promise_then(
-            inner_p,
-            Some(on_val),
-            Some(on_rej),
-        )?))
-    })();
-    vm.restore_roots(root_mark);
-    inner_res
 }
 
-/// Returns `Some(promise_handle)` if `value` is a `Promise` or a thenable with a callable
-/// `.then` method (returning a rejected promise if reading `.then` throws).
-fn wrap_awaited_value(vm: &mut Vm, value: JsValue) -> EcmaResult<Option<Handle>> {
-    let Some(h) = value.as_handle() else {
-        return Ok(None);
+/// Handles the awaited result of a delegated `return` (`resume` is `None`) or `throw`
+/// (`resume` names the `yield*` step register and exit) in an async generator.
+fn delegate_step(
+    vm: &mut Vm,
+    gen_h: Handle,
+    awaited: JsValue,
+    resume: Option<(u16, u32)>,
+) -> EcmaResult<JsValue> {
+    if !Vm::is_js_object(awaited) {
+        return throw_into_generator(
+            vm,
+            gen_h,
+            EcmaError::TypeError("Iterator result is not an object".into()),
+        );
+    }
+    let done_val = match vm.get_property(awaited, "done") {
+        Ok(v) => v,
+        Err(e) => return throw_into_generator(vm, gen_h, e),
     };
-    if h.kind() == HeapKind::Promise {
-        return Ok(Some(h));
-    }
-    if matches!(
-        h.kind(),
-        HeapKind::Object | HeapKind::Function | HeapKind::Proxy
-    ) {
-        let root_mark = vm.save_roots();
-        vm.push_root(value);
-        let then_res = vm.get_property(value, "then");
-        vm.restore_roots(root_mark);
-        match then_res {
-            Ok(then_val) if Vm::is_callable_value(then_val) => {
-                let p = vm.heap.alloc_promise()?;
-                vm.microtasks
-                    .push_back(crate::vm::Microtask::ResolveThenable {
-                        promise: p,
-                        thenable: value,
-                        then_fn: then_val,
-                    });
-                return Ok(Some(p));
+    let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
+    if done && let Some((step_reg, done_pc)) = resume {
+        if let Some(g) = vm.heap.generator_mut(gen_h) {
+            if let Some(slot) = g.regs.get_mut(step_reg as usize) {
+                *slot = awaited;
             }
-            Ok(_) => {}
-            Err(err) => {
-                let reason = vm
-                    .pending_exception
-                    .take()
-                    .or_else(|| vm.error_to_js_value(&err).ok())
-                    .unwrap_or_else(JsValue::undefined);
-                let p = vm.heap.alloc_promise()?;
-                vm.reject_promise(p, reason);
-                return Ok(Some(p));
-            }
+            g.ip = done_pc as usize;
+            g.state = GeneratorState::SuspendedYield;
         }
+        return vm.resume_generator(gen_h, JsValue::undefined(), None);
     }
-    Ok(None)
+    let value = match vm.get_property(awaited, "value") {
+        Ok(v) => v,
+        Err(e) => return throw_into_generator(vm, gen_h, e),
+    };
+    set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+    if done {
+        return vm.resume_generator_return(gen_h, value);
+    }
+    // `AsyncGeneratorYield` of a delegated value takes no further `await`.
+    make_iter_result(vm, value, false)
 }

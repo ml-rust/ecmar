@@ -15,9 +15,10 @@ use std::ops::{Deref, DerefMut, RangeBounds};
 
 use super::arena_store::{
     BIGINT_HI_OFFSET, BIGINT_LO_OFFSET, CTX_SLOTS_OFFSET, OBJ_SLOT_LEN_OFFSET,
-    PAYLOAD_INDEX_OFFSET, SideTables, handle_from_cell, heap_kind_from_u8, read_obj_slot,
-    set_cell_flag, sync_array_cell, sync_fn_cell, write_obj_slot,
+    PAYLOAD_INDEX_OFFSET, SideTables, cache_is_current, handle_from_cell, heap_kind_from_u8,
+    read_obj_slot, set_cell_flag, sync_array_cell, write_obj_slot,
 };
+use super::fn_cell::{self, HandleField};
 use super::{
     DictProperties, JsArrayBuffer, JsClosure, JsDataView, JsFinalizationRegistry, JsGenerator,
     JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray,
@@ -274,7 +275,7 @@ impl ObjViewMut<'_> {
     /// Sets or clears the accessor pair of shape slot `slot`.
     #[inline]
     pub fn set_accessor(&mut self, slot: u32, pair: Option<AccessorPair>) {
-        self.tables.put_accessor(self.cell, slot, pair);
+        self.tables.put_accessor(self.gc, self.cell, slot, pair);
     }
 
     /// Returns `true` if embedder host data is attached.
@@ -563,220 +564,274 @@ impl DerefMut for ArrayViewMut<'_> {
 /// Read-only view of a bytecode closure.
 #[derive(Clone, Copy)]
 pub struct FnView<'a> {
-    f: &'a JsClosure,
+    gc: &'a Gc,
+    tables: &'a SideTables,
+    cell: u32,
 }
 
 impl<'a> FnView<'a> {
+    /// Returns the handle stored in `field`, typed by the target cell.
+    #[inline]
+    fn field(self, field: HandleField) -> Option<Handle> {
+        handle_from_cell(self.gc, fn_cell::handle_field(self.gc, self.cell, field))
+    }
+
+    /// Returns `true` if state bit `bit` is set.
+    #[inline]
+    fn has(self, bit: u32) -> bool {
+        fn_cell::state_bits(self.gc, self.cell) & bit != 0
+    }
+
+    /// Returns the bound value in word `off` if state bit `bit` is set.
+    #[inline]
+    fn bound(self, off: u32, bit: u32) -> Option<JsValue> {
+        self.has(bit)
+            .then(|| JsValue::from_bits(self.gc.read(self.cell, off)))
+    }
+
     /// Returns the function prototype table index.
     #[inline]
     pub fn proto_id(self) -> u32 {
-        self.f.proto_id
+        self.gc.shape(self.cell)
     }
 
     /// Returns the captured heap context handle.
     #[inline]
     pub fn context(self) -> Option<Handle> {
-        self.f.context
+        let context = self.gc.storage(self.cell);
+        (context != 0).then(|| Handle::new(HeapKind::Context, context))
     }
 
     /// Returns `true` for an `async` function.
     #[inline]
     pub fn is_async(self) -> bool {
-        self.f.is_async
+        self.has(fn_cell::IS_ASYNC)
     }
 
     /// Returns `true` for a generator function.
     #[inline]
     pub fn is_generator(self) -> bool {
-        self.f.is_generator
+        self.has(fn_cell::IS_GENERATOR)
     }
 
     /// Returns `true` if `prototype` is created on first access.
     #[inline]
     pub fn has_lazy_proto(self) -> bool {
-        self.f.has_lazy_proto
+        self.has(fn_cell::LAZY_PROTO)
     }
 
     /// Returns the `prototype` object handle.
     #[inline]
     pub fn prototype(self) -> Option<Handle> {
-        self.f.prototype
+        self.field(HandleField::Prototype)
     }
 
     /// Returns the own property bag handle.
     #[inline]
     pub fn props(self) -> Option<Handle> {
-        self.f.props
+        self.field(HandleField::Props)
     }
 
     /// Returns the parent constructor for `class extends`.
     #[inline]
     pub fn super_ctor(self) -> Option<Handle> {
-        self.f.super_ctor
+        self.field(HandleField::SuperCtor)
     }
 
     /// Returns the custom `[[Prototype]]` handle.
     #[inline]
     pub fn proto(self) -> Option<Handle> {
-        self.f.proto
+        handle_from_cell(self.gc, self.gc.proto(self.cell))
     }
 
     /// Returns the bound `this` of an arrow function.
     #[inline]
     pub fn bound_this(self) -> Option<JsValue> {
-        self.f.bound_this
+        self.bound(fn_cell::BOUND_THIS, fn_cell::HAS_BOUND_THIS)
     }
 
     /// Returns the bound `new.target` of an arrow function.
     #[inline]
     pub fn bound_new_target(self) -> Option<JsValue> {
-        self.f.bound_new_target
+        self.bound(fn_cell::BOUND_NEW_TARGET, fn_cell::HAS_BOUND_NEW_TARGET)
     }
 
     /// Returns the captured `with` scope objects.
     #[inline]
     pub fn captured_with_stack(self) -> Option<&'a [JsValue]> {
-        self.f.captured_with_stack.as_deref().map(Vec::as_slice)
+        if !self.has(fn_cell::HAS_WITH_STACK) {
+            return None;
+        }
+        self.tables
+            .with_stacks
+            .get(&self.cell)
+            .map(|stack| stack.values.as_slice())
     }
 
     /// Returns a copy of the closure record.
     #[inline]
     pub fn to_closure(self) -> JsClosure {
-        self.f.clone()
+        JsClosure {
+            proto_id: self.proto_id(),
+            context: self.context(),
+            is_async: self.is_async(),
+            is_generator: self.is_generator(),
+            has_lazy_proto: self.has_lazy_proto(),
+            prototype: self.prototype(),
+            props: self.props(),
+            super_ctor: self.super_ctor(),
+            proto: self.proto(),
+            bound_this: self.bound_this(),
+            bound_new_target: self.bound_new_target(),
+            captured_with_stack: self.captured_with_stack().map(|s| Box::new(s.to_vec())),
+        }
     }
 }
 
 /// Mutable view of a bytecode closure.
 pub struct FnViewMut<'a> {
     gc: &'a mut Gc,
+    tables: &'a mut SideTables,
     cell: u32,
-    f: &'a mut JsClosure,
 }
 
 impl FnViewMut<'_> {
     /// Returns a read-only view of the same closure.
     #[inline]
     pub fn view(&self) -> FnView<'_> {
-        FnView { f: &*self.f }
+        FnView {
+            gc: &*self.gc,
+            tables: &*self.tables,
+            cell: self.cell,
+        }
     }
 
     /// Returns the function prototype table index.
     #[inline]
     pub fn proto_id(&self) -> u32 {
-        self.f.proto_id
+        self.view().proto_id()
     }
 
     /// Returns `true` for an `async` function.
     #[inline]
     pub fn is_async(&self) -> bool {
-        self.f.is_async
+        self.view().is_async()
     }
 
     /// Returns `true` for a generator function.
     #[inline]
     pub fn is_generator(&self) -> bool {
-        self.f.is_generator
+        self.view().is_generator()
     }
 
     /// Returns the bound `this` of an arrow function.
     #[inline]
     pub fn bound_this(&self) -> Option<JsValue> {
-        self.f.bound_this
+        self.view().bound_this()
     }
 
     /// Returns the bound `new.target` of an arrow function.
     #[inline]
     pub fn bound_new_target(&self) -> Option<JsValue> {
-        self.f.bound_new_target
+        self.view().bound_new_target()
     }
 
     /// Returns `true` if `prototype` is created on first access.
     #[inline]
     pub fn has_lazy_proto(&self) -> bool {
-        self.f.has_lazy_proto
+        self.view().has_lazy_proto()
     }
 
     /// Sets whether `prototype` is created on first access.
     #[inline]
     pub fn set_has_lazy_proto(&mut self, lazy: bool) {
-        self.f.has_lazy_proto = lazy;
+        fn_cell::set_state_bit(self.gc, self.cell, fn_cell::LAZY_PROTO, lazy);
     }
 
     /// Returns the `prototype` object handle.
     #[inline]
     pub fn prototype(&self) -> Option<Handle> {
-        self.f.prototype
+        self.view().prototype()
     }
 
     /// Sets the `prototype` object handle.
     #[inline]
     pub fn set_prototype(&mut self, prototype: Option<Handle>) {
-        self.f.prototype = prototype;
+        fn_cell::set_handle_field(self.gc, self.cell, HandleField::Prototype, prototype);
     }
 
     /// Returns the own property bag handle.
     #[inline]
     pub fn props(&self) -> Option<Handle> {
-        self.f.props
+        self.view().props()
     }
 
     /// Sets the own property bag handle.
     #[inline]
     pub fn set_props(&mut self, props: Option<Handle>) {
-        self.f.props = props;
+        fn_cell::set_handle_field(self.gc, self.cell, HandleField::Props, props);
     }
 
     /// Returns the parent constructor for `class extends`.
     #[inline]
     pub fn super_ctor(&self) -> Option<Handle> {
-        self.f.super_ctor
+        self.view().super_ctor()
     }
 
     /// Sets the parent constructor for `class extends`.
     #[inline]
     pub fn set_super_ctor(&mut self, ctor: Option<Handle>) {
-        self.f.super_ctor = ctor;
+        fn_cell::set_handle_field(self.gc, self.cell, HandleField::SuperCtor, ctor);
     }
 
     /// Returns the custom `[[Prototype]]` handle.
     #[inline]
     pub fn proto(&self) -> Option<Handle> {
-        self.f.proto
+        self.view().proto()
     }
 
     /// Sets the custom `[[Prototype]]` handle.
     #[inline]
     pub fn set_proto(&mut self, proto: Option<Handle>) {
-        self.f.proto = proto;
         self.gc.set_proto(self.cell, proto.map_or(0, Handle::index));
     }
 
     /// Sets the bound `this` of an arrow function.
     #[inline]
     pub fn set_bound_this(&mut self, this: Option<JsValue>) {
-        self.f.bound_this = this;
-        sync_fn_cell(self.gc, self.cell, self.f);
+        fn_cell::set_bound_value(
+            self.gc,
+            self.cell,
+            fn_cell::BOUND_THIS,
+            fn_cell::HAS_BOUND_THIS,
+            this,
+        );
     }
 
     /// Sets the bound `new.target` of an arrow function.
     #[inline]
     pub fn set_bound_new_target(&mut self, new_target: Option<JsValue>) {
-        self.f.bound_new_target = new_target;
-        sync_fn_cell(self.gc, self.cell, self.f);
+        fn_cell::set_bound_value(
+            self.gc,
+            self.cell,
+            fn_cell::BOUND_NEW_TARGET,
+            fn_cell::HAS_BOUND_NEW_TARGET,
+            new_target,
+        );
     }
 
     /// Sets the captured `with` scope objects.
+    ///
+    /// The new stack is not charged to the heap budget.
     #[inline]
     pub fn set_captured_with_stack(&mut self, stack: Option<Vec<JsValue>>) {
-        self.f.captured_with_stack = stack.map(Box::new);
-        sync_fn_cell(self.gc, self.cell, self.f);
+        fn_cell::set_with_stack(self.gc, self.tables, self.cell, stack, 0);
     }
 
     /// Sets the captured heap context handle.
     #[inline]
     pub fn set_context(&mut self, context: Option<Handle>) {
-        self.f.context = context;
-        sync_fn_cell(self.gc, self.cell, self.f);
+        fn_cell::set_context(self.gc, self.cell, context);
     }
 }
 
@@ -865,7 +920,7 @@ impl CellRef<'_> {
 /// Mutable view of any heap cell, by kind.
 pub enum CellMut<'a> {
     /// String payload.
-    String(&'a mut JsString),
+    String(&'a JsString),
     /// Ordinary object.
     Object(ObjViewMut<'a>),
     /// Dense array.
@@ -883,9 +938,9 @@ pub enum CellMut<'a> {
     /// Symbol payload.
     Symbol(&'a mut JsSymbol),
     /// `ArrayBuffer` payload.
-    ArrayBuffer(&'a mut JsArrayBuffer),
+    ArrayBuffer(&'a JsArrayBuffer),
     /// Typed array payload.
-    TypedArray(&'a mut JsTypedArray),
+    TypedArray(&'a JsTypedArray),
     /// `RegExp` payload.
     RegExp(&'a mut JsRegExp),
     /// Generator payload.
@@ -905,7 +960,7 @@ pub enum CellMut<'a> {
     /// `DataView` payload.
     DataView(&'a mut JsDataView),
     /// `SharedArrayBuffer` bytes.
-    SharedArrayBuffer(&'a mut Vec<u8>),
+    SharedArrayBuffer(&'a Vec<u8>),
     /// Iterator helper payload.
     Iterator(&'a mut JsIterator),
     /// Heap context view.
@@ -914,7 +969,7 @@ pub enum CellMut<'a> {
 
 /// Generates a read accessor and a mutable accessor for a side-table payload kind.
 macro_rules! payload_accessors {
-    ($($variant:ident => $table:ident, $get:ident, $get_mut:ident, $ty:ty;)*) => {
+    ($($variant:ident => $table:ident, $get:ident, [$($vis:vis $get_mut:ident)?], $ty:ty;)*) => {
         impl super::Heap {
             $(
                 #[doc = concat!("Returns the `", stringify!($variant), "` payload of `handle`.")]
@@ -926,15 +981,17 @@ macro_rules! payload_accessors {
                     {
                         return None;
                     }
+                    debug_assert!(cache_is_current(&self.gc, &self.tables, cell));
                     let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
                     self.tables.$table.get(idx)
                 }
 
+                $(
                 #[doc = concat!("Returns the `", stringify!($variant), "` payload of `handle` for modification.")]
                 #[doc = ""]
                 #[doc = "Runs the write barrier for the cell."]
                 #[inline]
-                pub fn $get_mut(&mut self, handle: Handle) -> Option<&mut $ty> {
+                $vis fn $get_mut(&mut self, handle: Handle) -> Option<&mut $ty> {
                     let cell = handle.index();
                     if !self.gc.is_allocated(cell)
                         || self.gc.kind(cell) != HeapKind::$variant as u8
@@ -945,29 +1002,30 @@ macro_rules! payload_accessors {
                     let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
                     self.tables.$table.get_mut(idx)
                 }
+                )?
             )*
         }
     };
 }
 
 payload_accessors! {
-    String => strings, js_string, js_string_mut, JsString;
-    Promise => promises, promise, promise_mut, JsPromise;
-    Map => maps, map, map_mut, JsMap;
-    Set => sets, js_set, js_set_mut, JsSet;
-    Symbol => symbols, symbol, symbol_mut, JsSymbol;
-    ArrayBuffer => array_buffers, array_buffer, array_buffer_mut, JsArrayBuffer;
-    TypedArray => typed_arrays, typed_array, typed_array_mut, JsTypedArray;
-    RegExp => regexps, regexp, regexp_mut, JsRegExp;
-    Generator => generators, generator, generator_mut, JsGenerator;
-    Proxy => proxies, proxy, proxy_mut, JsProxy;
-    WeakMap => weak_maps, weak_map, weak_map_mut, JsWeakMap;
-    WeakSet => weak_sets, weak_set, weak_set_mut, JsWeakSet;
-    WeakRef => weak_refs, weak_ref, weak_ref_mut, JsWeakRef;
-    FinalizationRegistry => finalization_registries, finalization_registry, finalization_registry_mut, JsFinalizationRegistry;
-    DataView => data_views, data_view, data_view_mut, JsDataView;
-    SharedArrayBuffer => shared_array_buffers, shared_buffer, shared_buffer_mut, Vec<u8>;
-    Iterator => iterators, iterator, iterator_mut, JsIterator;
+    String => strings, js_string, [pub(crate) js_string_mut], JsString;
+    Promise => promises, promise, [pub promise_mut], JsPromise;
+    Map => maps, map, [pub map_mut], JsMap;
+    Set => sets, js_set, [pub js_set_mut], JsSet;
+    Symbol => symbols, symbol, [pub symbol_mut], JsSymbol;
+    ArrayBuffer => array_buffers, array_buffer, [pub(crate) array_buffer_mut], JsArrayBuffer;
+    TypedArray => typed_arrays, typed_array, [], JsTypedArray;
+    RegExp => regexps, regexp, [pub regexp_mut], JsRegExp;
+    Generator => generators, generator, [pub generator_mut], JsGenerator;
+    Proxy => proxies, proxy, [pub proxy_mut], JsProxy;
+    WeakMap => weak_maps, weak_map, [pub weak_map_mut], JsWeakMap;
+    WeakSet => weak_sets, weak_set, [pub weak_set_mut], JsWeakSet;
+    WeakRef => weak_refs, weak_ref, [pub weak_ref_mut], JsWeakRef;
+    FinalizationRegistry => finalization_registries, finalization_registry, [pub finalization_registry_mut], JsFinalizationRegistry;
+    DataView => data_views, data_view, [pub data_view_mut], JsDataView;
+    SharedArrayBuffer => shared_array_buffers, shared_buffer, [pub(crate) shared_buffer_mut], Vec<u8>;
+    Iterator => iterators, iterator, [pub iterator_mut], JsIterator;
 }
 
 impl super::Heap {
@@ -975,7 +1033,7 @@ impl super::Heap {
     #[inline]
     pub fn is_live(&self, handle: Handle) -> bool {
         let cell = handle.index();
-        self.gc.is_allocated(cell) && self.gc.kind(cell) == handle.kind() as u8
+        self.gc.is_live(cell) && self.gc.kind(cell) == handle.kind() as u8
     }
 
     /// Returns the kind of the live cell at `handle`.
@@ -1008,7 +1066,9 @@ impl super::Heap {
                 elems: self.tables.arrays.get(idx)?,
             }),
             HeapKind::Function => CellRef::Function(FnView {
-                f: self.tables.functions.get(idx)?,
+                gc: &self.gc,
+                tables: &self.tables,
+                cell,
             }),
             HeapKind::NativeFn => CellRef::NativeFn(*self.tables.native_fns.get(idx)?),
             HeapKind::Promise => CellRef::Promise(self.tables.promises.get(idx)?),
@@ -1053,7 +1113,7 @@ impl super::Heap {
         self.gc.barrier(cell);
         let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
         Some(match hk {
-            HeapKind::String => CellMut::String(self.tables.strings.get_mut(idx)?),
+            HeapKind::String => CellMut::String(self.tables.strings.get(idx)?),
             HeapKind::Object => CellMut::Object(ObjViewMut {
                 gc: &mut self.gc,
                 tables: &mut self.tables,
@@ -1066,16 +1126,16 @@ impl super::Heap {
             }),
             HeapKind::Function => CellMut::Function(FnViewMut {
                 gc: &mut self.gc,
+                tables: &mut self.tables,
                 cell,
-                f: self.tables.functions.get_mut(idx)?,
             }),
             HeapKind::NativeFn => CellMut::NativeFn(*self.tables.native_fns.get(idx)?),
             HeapKind::Promise => CellMut::Promise(self.tables.promises.get_mut(idx)?),
             HeapKind::Map => CellMut::Map(self.tables.maps.get_mut(idx)?),
             HeapKind::Set => CellMut::Set(self.tables.sets.get_mut(idx)?),
             HeapKind::Symbol => CellMut::Symbol(self.tables.symbols.get_mut(idx)?),
-            HeapKind::ArrayBuffer => CellMut::ArrayBuffer(self.tables.array_buffers.get_mut(idx)?),
-            HeapKind::TypedArray => CellMut::TypedArray(self.tables.typed_arrays.get_mut(idx)?),
+            HeapKind::ArrayBuffer => CellMut::ArrayBuffer(self.tables.array_buffers.get(idx)?),
+            HeapKind::TypedArray => CellMut::TypedArray(self.tables.typed_arrays.get(idx)?),
             HeapKind::RegExp => CellMut::RegExp(self.tables.regexps.get_mut(idx)?),
             HeapKind::Generator => CellMut::Generator(self.tables.generators.get_mut(idx)?),
             HeapKind::Proxy => CellMut::Proxy(self.tables.proxies.get_mut(idx)?),
@@ -1092,7 +1152,7 @@ impl super::Heap {
             }
             HeapKind::DataView => CellMut::DataView(self.tables.data_views.get_mut(idx)?),
             HeapKind::SharedArrayBuffer => {
-                CellMut::SharedArrayBuffer(self.tables.shared_array_buffers.get_mut(idx)?)
+                CellMut::SharedArrayBuffer(self.tables.shared_array_buffers.get(idx)?)
             }
             HeapKind::Iterator => CellMut::Iterator(self.tables.iterators.get_mut(idx)?),
             HeapKind::Context => CellMut::Context(CtxViewMut {
@@ -1166,6 +1226,7 @@ impl super::Heap {
         if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
             return None;
         }
+        debug_assert!(cache_is_current(&self.gc, &self.tables, cell));
         let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
         Some(ArrayView {
             elems: self.tables.arrays.get(idx)?,
@@ -1230,9 +1291,10 @@ impl super::Heap {
         if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Function as u8 {
             return None;
         }
-        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
         Some(FnView {
-            f: self.tables.functions.get(idx)?,
+            gc: &self.gc,
+            tables: &self.tables,
+            cell,
         })
     }
 
@@ -1246,11 +1308,10 @@ impl super::Heap {
             return None;
         }
         self.gc.barrier(cell);
-        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
         Some(FnViewMut {
             gc: &mut self.gc,
+            tables: &mut self.tables,
             cell,
-            f: self.tables.functions.get_mut(idx)?,
         })
     }
 
@@ -1288,10 +1349,8 @@ impl super::Heap {
             return None;
         }
         match heap_kind_from_u8(self.gc.kind(cell))? {
-            HeapKind::Object => handle_from_cell(&self.gc, self.gc.proto(cell)),
-            HeapKind::Function => {
-                let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                self.tables.functions.get(idx)?.proto
+            HeapKind::Object | HeapKind::Function => {
+                handle_from_cell(&self.gc, self.gc.proto(cell))
             }
             _ => None,
         }

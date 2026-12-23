@@ -1,7 +1,7 @@
 //! Promise settlement, reactions, and FIFO microtask queue execution.
 
 use crate::error::EcmaResult;
-use crate::heap::{PromiseReaction, PromiseState};
+use crate::heap::{AsyncGenJob, PromiseReaction, PromiseState};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{Microtask, Vm};
 
@@ -38,9 +38,9 @@ impl Vm {
                 }
                 return;
             }
-            if matches!(
+            if !matches!(
                 inner.kind(),
-                HeapKind::Object | HeapKind::Function | HeapKind::Proxy | HeapKind::Promise
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
             ) {
                 let root_mark = self.save_roots();
                 self.push_root(JsValue::from_handle(handle));
@@ -69,6 +69,12 @@ impl Vm {
                 }
             }
         }
+        self.fulfill_promise_plain(handle, value);
+    }
+
+    /// Fulfills a pending promise with `value` without reading `value.then`. Only for
+    /// internal step promises, whose resolution the outer promise performs.
+    pub(crate) fn fulfill_promise_plain(&mut self, handle: Handle, value: JsValue) {
         let reactions = match self.heap.promise_mut(handle) {
             Some(p) if matches!(p.state, PromiseState::Pending) => {
                 p.state = PromiseState::Fulfilled(value);
@@ -77,28 +83,108 @@ impl Vm {
             _ => return,
         };
         for r in reactions {
-            match r {
-                PromiseReaction::Then {
-                    result_promise,
-                    on_fulfilled,
-                    on_rejected: _,
-                } => {
-                    self.microtasks.push_back(Microtask::RunReaction {
-                        result_promise,
-                        handler: on_fulfilled,
-                        value,
-                        is_fulfill: true,
-                    });
-                }
-                PromiseReaction::Await { continuation_id } => {
-                    self.microtasks.push_back(Microtask::ResumeAsync {
-                        continuation_id,
-                        value,
-                        is_fulfill: true,
-                    });
+            self.queue_reaction(r, value, true);
+        }
+    }
+
+    /// Queues the job of one reaction of a settled promise. Async generator step links
+    /// run at once, because the specification settles the request promise directly.
+    fn queue_reaction(&mut self, reaction: PromiseReaction, value: JsValue, is_fulfill: bool) {
+        let task = match reaction {
+            PromiseReaction::AsyncGen {
+                generator,
+                job: job @ (AsyncGenJob::Settle { .. } | AsyncGenJob::Chain { .. }),
+                ..
+            } => {
+                self.run_step_link(generator, job, value, is_fulfill);
+                return;
+            }
+            PromiseReaction::AsyncGen {
+                result,
+                generator,
+                job,
+            } => Microtask::AsyncGen {
+                result,
+                generator,
+                job,
+                value,
+                is_fulfill,
+            },
+            PromiseReaction::Forward { promise } => Microtask::ForwardPromise {
+                promise,
+                value,
+                is_fulfill,
+            },
+            PromiseReaction::AllElement {
+                cap_promise,
+                results,
+                index,
+                remaining,
+            } => Microtask::AllElement {
+                cap_promise,
+                results,
+                index,
+                remaining,
+                value,
+                is_fulfill,
+            },
+            PromiseReaction::Await { continuation_id } => Microtask::ResumeAsync {
+                continuation_id,
+                value,
+                is_fulfill,
+            },
+            PromiseReaction::Then {
+                result_promise,
+                on_fulfilled,
+                on_rejected,
+            } => Microtask::RunReaction {
+                result_promise,
+                handler: if is_fulfill {
+                    on_fulfilled
+                } else {
+                    on_rejected
+                },
+                value,
+                is_fulfill,
+            },
+        };
+        self.microtasks.push_back(task);
+    }
+
+    /// Passes the settlement of an async generator step promise to its request.
+    fn run_step_link(
+        &mut self,
+        generator: Handle,
+        job: AsyncGenJob,
+        value: JsValue,
+        is_fulfill: bool,
+    ) {
+        let root_mark = self.save_roots();
+        self.push_root(JsValue::from_handle(generator));
+        self.push_root(value);
+        if let Some(target) = job.target() {
+            self.push_root(JsValue::from_handle(target));
+        }
+        match job {
+            AsyncGenJob::Chain { to } => {
+                if is_fulfill {
+                    self.fulfill_promise_plain(to, value);
+                } else {
+                    self.reject_promise(to, value);
+                    self.unhandled_rejections.retain(|(h, _)| *h != to);
                 }
             }
+            AsyncGenJob::Settle { out } => {
+                if is_fulfill {
+                    self.fulfill_promise(out, value);
+                } else {
+                    self.reject_promise(out, value);
+                }
+                crate::builtins::generator::async_gen_drain_next(self, generator);
+            }
+            _ => {}
         }
+        self.restore_roots(root_mark);
     }
 
     /// Rejects a promise and enqueues any attached reactions in FIFO order.
@@ -116,27 +202,7 @@ impl Vm {
             return;
         }
         for r in reactions {
-            match r {
-                PromiseReaction::Then {
-                    result_promise,
-                    on_fulfilled: _,
-                    on_rejected,
-                } => {
-                    self.microtasks.push_back(Microtask::RunReaction {
-                        result_promise,
-                        handler: on_rejected,
-                        value: reason,
-                        is_fulfill: false,
-                    });
-                }
-                PromiseReaction::Await { continuation_id } => {
-                    self.microtasks.push_back(Microtask::ResumeAsync {
-                        continuation_id,
-                        value: reason,
-                        is_fulfill: false,
-                    });
-                }
-            }
+            self.queue_reaction(r, reason, false);
         }
     }
 
@@ -185,6 +251,27 @@ impl Vm {
         Ok(JsValue::from_handle(result_promise))
     }
 
+    /// Registers `reaction` on a native promise whose `then` is unobservable, or queues
+    /// its job when the promise already settled. Mirrors `then` with both handlers.
+    pub(crate) fn promise_react(&mut self, promise: Handle, reaction: PromiseReaction) {
+        let state = match self.heap.promise(promise) {
+            Some(p) => p.state.clone(),
+            _ => PromiseState::Fulfilled(JsValue::undefined()),
+        };
+        self.unhandled_rejections.retain(|(h, _)| *h != promise);
+        let (value, is_fulfill) = match state {
+            PromiseState::Pending => {
+                if let Some(p) = self.heap.promise_mut(promise) {
+                    p.reactions.push(reaction);
+                }
+                return;
+            }
+            PromiseState::Fulfilled(v) => (v, true),
+            PromiseState::Rejected(r) => (r, false),
+        };
+        self.queue_reaction(reaction, value, is_fulfill);
+    }
+
     /// Drains and returns formatted unhandled promise rejection reasons.
     pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
         self.unhandled_rejections
@@ -219,7 +306,16 @@ impl Vm {
 
     /// Executes all queued Promise microtask jobs in strict FIFO order.
     pub fn drain_microtasks(&mut self) -> EcmaResult<()> {
-        while let Some(task) = self.microtasks.pop_front() {
+        loop {
+            // Each job boundary is a safepoint. Code that only awaits never reaches a loop
+            // back-edge or call safepoint, so nothing else would collect its garbage. The
+            // queue is a root set, so collect before taking the next job off it.
+            if !self.microtasks.is_empty() && self.heap.should_collect() {
+                self.collect_garbage_auto();
+            }
+            let Some(task) = self.microtasks.pop_front() else {
+                break;
+            };
             match task {
                 Microtask::RunReaction {
                     result_promise,
@@ -280,6 +376,102 @@ impl Vm {
                     self.restore_roots(root_mark);
                     step_res?;
                 }
+                Microtask::AsyncGen {
+                    result,
+                    generator,
+                    job,
+                    value,
+                    is_fulfill,
+                } => {
+                    let root_mark = self.save_roots();
+                    if let Some(result) = result {
+                        self.push_root(JsValue::from_handle(result));
+                    }
+                    self.push_root(JsValue::from_handle(generator));
+                    self.push_root(value);
+                    let outcome = crate::builtins::generator::run_async_gen_job(
+                        self, generator, job, value, is_fulfill,
+                    );
+                    if let Some(result) = result {
+                        match outcome {
+                            // The capability of an async-from-sync iterator resolves
+                            // like any promise.
+                            Ok(v) if matches!(job, AsyncGenJob::FromSync { .. }) => {
+                                self.fulfill_promise(result, v);
+                            }
+                            Ok(v) => match v.as_handle() {
+                                // The next step promise: settle `result` with it.
+                                Some(step) if step.kind() == HeapKind::Promise => {
+                                    self.push_root(v);
+                                    self.promise_react(
+                                        step,
+                                        PromiseReaction::AsyncGen {
+                                            result: None,
+                                            generator,
+                                            job: AsyncGenJob::Chain { to: result },
+                                        },
+                                    );
+                                }
+                                _ => self.fulfill_promise_plain(result, v),
+                            },
+                            Err(err) => {
+                                let reason = match self.pending_exception.take() {
+                                    Some(exc) => exc,
+                                    None => self.error_to_js_value(&err)?,
+                                };
+                                self.reject_promise(result, reason);
+                            }
+                        }
+                    }
+                    self.restore_roots(root_mark);
+                }
+                Microtask::ForwardPromise {
+                    promise,
+                    value,
+                    is_fulfill,
+                } => {
+                    let root_mark = self.save_roots();
+                    self.push_root(JsValue::from_handle(promise));
+                    self.push_root(value);
+                    if is_fulfill {
+                        self.fulfill_promise(promise, value);
+                    } else {
+                        self.reject_promise(promise, value);
+                    }
+                    self.restore_roots(root_mark);
+                }
+                Microtask::AllElement {
+                    cap_promise,
+                    results,
+                    index,
+                    remaining,
+                    value,
+                    is_fulfill,
+                } => {
+                    let root_mark = self.save_roots();
+                    self.push_root(JsValue::from_handle(cap_promise));
+                    self.push_root(JsValue::from_handle(results));
+                    self.push_root(value);
+                    if is_fulfill {
+                        let mut wrote = false;
+                        if let Some(mut elems) = self.heap.array_mut(results)
+                            && elems.set(index as usize, value)
+                        {
+                            wrote = true;
+                        }
+                        if wrote && value.as_handle().is_some() {
+                            self.heap.write_barrier(results.index() as usize);
+                        }
+                        let left = remaining.get().saturating_sub(1);
+                        remaining.set(left);
+                        if left == 0 {
+                            self.fulfill_promise(cap_promise, JsValue::from_handle(results));
+                        }
+                    } else {
+                        self.reject_promise(cap_promise, value);
+                    }
+                    self.restore_roots(root_mark);
+                }
             }
         }
         Ok(())
@@ -312,6 +504,12 @@ impl Vm {
         thenable: JsValue,
         then_fn: JsValue,
     ) -> EcmaResult<()> {
+        if let Some(source) = thenable.as_handle()
+            && crate::builtins::then_is_unobservable(self, source, then_fn)
+        {
+            self.promise_react(source, PromiseReaction::Forward { promise });
+            return Ok(());
+        }
         let already_resolved = std::rc::Rc::new(std::cell::Cell::new(false));
         let promise_val = JsValue::from_handle(promise);
         let res_flag = std::rc::Rc::clone(&already_resolved);
@@ -415,6 +613,17 @@ mod tests {
             max_heap_bytes: 2 * 1024 * 1024,
             ..crate::VmConfig::default()
         })?;
+        // Built-in resolving functions reference their promise from the native table.
+        let resolvers = |realm: &crate::Realm| {
+            realm
+                .vm()
+                .natives
+                .iter()
+                .filter(|n| matches!(n, crate::vm::NativeCallable::PromiseResolve { .. }))
+                .count()
+        };
+        realm.vm_mut().collect_garbage();
+        let resolvers_before = resolvers(&realm);
         realm.eval(
             r#"
             globalThis.result = undefined;
@@ -440,9 +649,10 @@ mod tests {
         );
         // Explicit major GC.
         realm.vm_mut().collect_garbage();
-        assert!(
-            realm.vm().heap.native_fn_roots_len() > 0,
-            "expected resolver closure to keep native_fn_roots alive"
+        assert_eq!(
+            resolvers(&realm),
+            resolvers_before + 1,
+            "expected the captured resolver to stay alive"
         );
         // Now resolve the promise and drain microtasks.
         realm.eval("globalThis.onload();")?;
@@ -453,9 +663,9 @@ mod tests {
         realm.eval("globalThis.onload = null;")?;
         realm.vm_mut().collect_garbage();
         assert_eq!(
-            realm.vm().heap.native_fn_roots_len(),
-            0,
-            "expected native_fn_roots to be swept after resolver is unreachable"
+            resolvers(&realm),
+            resolvers_before,
+            "expected the resolver to be swept once unreachable"
         );
         Ok(())
     }

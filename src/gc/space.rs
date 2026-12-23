@@ -1,7 +1,9 @@
 //! Block space: metadata table, empty-block run allocator and per-class block lists.
 
 use super::arena::Arena;
-use super::block::{BLOCK_BYTES, BLOCK_SHIFT, BLOCK_WORDS, BlockMeta, BlockUse, block_of};
+use super::block::{
+    BLOCK_BYTES, BLOCK_SHIFT, BLOCK_WORDS, BlockMeta, BlockUse, SweepState, block_of,
+};
 use super::header::CellState;
 use super::size_class::{NUM_SIZE_CLASSES, SizeClass};
 
@@ -146,35 +148,42 @@ impl Space {
         }
     }
 
-    /// Validates that `cell` is the header offset of an allocated cell.
+    /// Returns `true` if `cell` is the header offset of an allocated cell.
     ///
-    /// Checks the block use, cell alignment and a non-free state byte.
+    /// Exact: offsets inside a cell, past the arena or in a block without
+    /// cells have no start bit. A freed cell reads state `Free`. The check
+    /// costs one metadata bit test and one header read.
+    #[inline]
+    pub(super) fn is_allocated(&self, arena: &Arena, cell: u32) -> bool {
+        self.meta(block_of(cell))
+            .is_some_and(|m| m.is_start(cell & (BLOCK_WORDS - 1)))
+            && arena.state_bits(cell) != CellState::Free.bits()
+    }
+
+    /// Returns `true` if the last collection found the allocated `cell` dead and
+    /// its block is still unswept. Applies the test of the sweeper.
+    #[inline]
+    pub(super) fn is_pending_dead(&self, arena: &Arena, cell: u32) -> bool {
+        self.meta(block_of(cell)).is_some_and(|m| match m.sweep {
+            SweepState::Swept => false,
+            SweepState::PendingMinor => arena.state_bits(cell) == CellState::New.bits(),
+            SweepState::PendingFull => !m.is_marked(cell & (BLOCK_WORDS - 1)),
+        })
+    }
+
+    /// Returns the location and size of the allocated cell at `cell`.
     pub(super) fn cell_info(&self, arena: &Arena, cell: u32) -> Option<CellInfo> {
-        if cell == 0 || u64::from(cell) >= arena.len_words() {
-            return None;
-        }
         let block = block_of(cell);
         let rel = cell & (BLOCK_WORDS - 1);
-        let bytes = match self.meta(block)?.usage {
-            BlockUse::Small(c) => {
-                let class = SizeClass::from_index(c)?;
-                let w = class.words();
-                if rel % w != 0 || rel / w >= class.cells_per_block() {
-                    return None;
-                }
-                class.bytes()
-            }
-            BlockUse::LargeHead(n) => {
-                if rel != 0 {
-                    return None;
-                }
-                u64::from(n) * BLOCK_BYTES
-            }
-            BlockUse::Reserved | BlockUse::Empty | BlockUse::LargeTail => return None,
-        };
-        if arena.state(cell).is_none_or(|s| s == CellState::Free) {
+        let meta = self.meta(block)?;
+        if !meta.is_start(rel) || arena.state_bits(cell) == CellState::Free.bits() {
             return None;
         }
+        let bytes = match meta.usage {
+            BlockUse::Small(c) => SizeClass::from_index(c)?.bytes(),
+            BlockUse::LargeHead(n) => u64::from(n) * BLOCK_BYTES,
+            BlockUse::Reserved | BlockUse::Empty | BlockUse::LargeTail => return None,
+        };
         Some(CellInfo { block, rel, bytes })
     }
 

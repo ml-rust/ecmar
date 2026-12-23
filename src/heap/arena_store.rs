@@ -32,21 +32,22 @@
 //!     exposing `&[JsValue]` / `&mut Vec<JsValue>` without caller churn.)
 //!
 //! - **`Function`** (`HeapKind::Function`):
-//!   - `word0`: `kind = HeapKind::Function`.
-//!   - `word1`: `proto` handle (`0` = null).
-//!   - word `2`: `u32` payload slot index in [`SideTables::functions`].
+//!   - `word0`: `shape` = `proto_id`, `flags` (`FN_FLAG_DIRECT`, `HAS_SPARSE_DATA`).
+//!   - `word1`: `proto` handle (`0` = null), `storage` = context handle.
+//!   - words `2..6`: closure fields, laid out in `heap::fn_cell`.
 //!
 //! - **All other `HeapKind` payloads**:
 //!   - `word0`: `kind = HeapKind::* as u8`.
 //!   - word `2`: `u32` payload slot index in the matching [`SlotTable`] on
 //!     [`SideTables`].
 
+use super::fn_cell::WithStack;
 use super::{
     DictProperties, FAST_META_SLOW, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I16,
     FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32,
-    INLINE_PROP_SLOTS, JsArrayBuffer, JsClosure, JsDataView, JsFinalizationRegistry, JsGenerator,
-    JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray,
-    JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId, TypedArrayKind, VALUE_BYTES, WEAK_MAP_ENTRY_BYTES,
+    INLINE_PROP_SLOTS, JsArrayBuffer, JsDataView, JsFinalizationRegistry, JsGenerator, JsIterator,
+    JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap,
+    JsWeakRef, JsWeakSet, NativeFnId, TypedArrayKind, VALUE_BYTES, WEAK_MAP_ENTRY_BYTES,
     WEAK_SET_ENTRY_BYTES,
 };
 use crate::fxhash::FxHashMap;
@@ -101,8 +102,8 @@ pub const PAYLOAD_CELL_WORDS: u32 = HEADER_WORDS + 1;
 /// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on function cells.
 pub const FN_FLAG_DIRECT: CellFlags = CellFlags::HAS_ELEMENTS;
 
-/// Total word size of a `Function` arena cell (`header + payload_idx + spare`).
-pub const FN_CELL_WORDS: u32 = HEADER_WORDS + 2;
+/// Total word size of a `Function` arena cell (header plus the closure fields).
+pub const FN_CELL_WORDS: u32 = HEADER_WORDS + 4;
 
 /// Body word offset of the cached raw element data pointer (`u64`) on a `TypedArray` cell.
 pub const TA_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
@@ -188,12 +189,6 @@ pub const fn ta_fast_tag(kind: TypedArrayKind) -> u32 {
         | TypedArrayKind::BigInt64
         | TypedArrayKind::BigUint64 => FAST_META_SLOW,
     }
-}
-
-/// Returns `true` if closure `f` is eligible for direct JIT calls.
-#[inline]
-pub const fn fn_is_direct(f: &JsClosure) -> bool {
-    f.bound_this.is_none() && f.bound_new_target.is_none() && f.captured_with_stack.is_none()
 }
 
 /// Maximum number of recycled array element vectors kept in [`SideTables::free_array_vecs`].
@@ -315,8 +310,8 @@ pub struct SideTables {
     pub arrays: SlotTable<Vec<JsValue>>,
     /// Recycled small array element vectors.
     pub free_array_vecs: Vec<Vec<JsValue>>,
-    /// Bytecode closure payloads (`HeapKind::Function`).
-    pub functions: SlotTable<JsClosure>,
+    /// Sparse captured `with` stacks of closures (keyed by cell offset).
+    pub with_stacks: FxHashMap<u32, WithStack>,
     /// String payloads (`HeapKind::String`).
     pub strings: SlotTable<JsString>,
     /// Symbol payloads (`HeapKind::Symbol`).
@@ -356,8 +351,9 @@ pub struct SideTables {
 
     /// Sparse embedder host data attached to ordinary objects (keyed by cell offset).
     pub host_data: FxHashMap<u32, Box<dyn HostData>>,
-    /// Sparse embedder internal slots (keyed by cell offset).
-    pub embedder_slots: FxHashMap<u32, u64>,
+    /// Embedder internal slots, one per arena word, indexed by cell offset.
+    /// `None` until the first use. A freed cell's slot reads 0.
+    pub embedder_slots: Option<Box<[u64]>>,
     /// Sparse dictionary property storage for dict-mode objects (keyed by cell offset).
     pub dict_props: FxHashMap<u32, Box<DictProperties>>,
     /// Sparse accessor getter/setter pairs keyed by `(cell_offset -> slot -> AccessorPair)`.
@@ -401,10 +397,20 @@ impl SideTables {
     /// Called from [`crate::gc::GcHost::cell_freed`].
     #[inline]
     pub fn free_cell(&mut self, cell_offset: u32, kind: u8, payload_idx: u32) {
+        // Read first: writing 0 would commit an untouched page.
+        if let Some(slot) = self
+            .embedder_slots
+            .as_mut()
+            .and_then(|slots| slots.get_mut(cell_offset as usize))
+            && *slot != 0
+        {
+            *slot = 0;
+        }
         let mut freed_bytes = 0usize;
         if let Some(hk) = heap_kind_from_u8(kind) {
             match hk {
-                HeapKind::Object | HeapKind::Context => {}
+                // Fields live in the arena. Sparse entries are dropped below.
+                HeapKind::Object | HeapKind::Context | HeapKind::Function | HeapKind::BigInt => {}
                 HeapKind::Array => {
                     if let Some(mut elems) = self.arrays.free(payload_idx) {
                         freed_bytes =
@@ -416,11 +422,6 @@ impl SideTables {
                             elems.clear();
                             self.free_array_vecs.push(elems);
                         }
-                    }
-                }
-                HeapKind::Function => {
-                    if self.functions.free(payload_idx).is_some() {
-                        freed_bytes = freed_bytes.saturating_add(8);
                     }
                 }
                 HeapKind::String => {
@@ -440,7 +441,6 @@ impl SideTables {
                         freed_bytes = freed_bytes.saturating_add(bytes);
                     }
                 }
-                HeapKind::BigInt => return,
                 HeapKind::NativeFn => {
                     if self.native_fns.free(payload_idx).is_some() {
                         freed_bytes = freed_bytes.saturating_add(8);
@@ -534,19 +534,33 @@ impl SideTables {
         self.freed_side_bytes = self.freed_side_bytes.saturating_add(freed_bytes);
         if !matches!(
             heap_kind_from_u8(kind),
-            Some(HeapKind::String | HeapKind::Context | HeapKind::Symbol)
+            Some(HeapKind::String | HeapKind::Symbol)
         ) {
             self.clear_sparse_for(cell_offset);
         }
+    }
+
+    /// Returns the embedder slots, allocating `words` zeroed slots on first use.
+    ///
+    /// The zeroed allocation commits pages only on first write, and never moves.
+    pub fn embedder_slots_mut(&mut self, words: usize) -> &mut [u64] {
+        self.embedder_slots
+            .get_or_insert_with(|| vec![0u64; words].into_boxed_slice())
+    }
+
+    /// Returns `true` if the sweeper must report a dead cell with this header.
+    ///
+    /// Fast host functions write embedder slots without flagging the cell, so
+    /// every handle-bearing cell is reported once the slots exist.
+    #[inline]
+    pub fn needs_release(&self, kind: u8, flags: CellFlags) -> bool {
+        owns_side_data(kind, flags) || (self.embedder_slots.is_some() && kind != KIND_SLOTS)
     }
 
     /// Drops any sparse per-handle metadata attached to `cell_offset`.
     pub fn clear_sparse_for(&mut self, cell_offset: u32) {
         if !self.host_data.is_empty() {
             self.host_data.remove(&cell_offset);
-        }
-        if !self.embedder_slots.is_empty() {
-            self.embedder_slots.remove(&cell_offset);
         }
         if !self.dict_props.is_empty()
             && let Some(dict) = self.dict_props.remove(&cell_offset)
@@ -564,6 +578,11 @@ impl SideTables {
         if !self.native_fn_roots.is_empty() {
             self.native_fn_roots.remove(&cell_offset);
         }
+        if !self.with_stacks.is_empty()
+            && let Some(stack) = self.with_stacks.remove(&cell_offset)
+        {
+            self.freed_side_bytes = self.freed_side_bytes.saturating_add(stack.charged);
+        }
     }
 
     /// Returns the accessor pair for `(cell, slot)`, if present.
@@ -575,10 +594,13 @@ impl SideTables {
     }
 
     /// Installs or removes the accessor pair for `(cell, slot)`.
+    ///
+    /// Installing flags the cell so the sweeper releases the entry.
     #[inline]
-    pub fn put_accessor(&mut self, cell: u32, slot: u32, pair: Option<AccessorPair>) {
+    pub fn put_accessor(&mut self, gc: &mut Gc, cell: u32, slot: u32, pair: Option<AccessorPair>) {
         match pair {
             Some(p) => {
+                set_cell_flag(gc, cell, CellFlags::HAS_SPARSE_DATA, true);
                 self.accessors.entry(cell).or_default().insert(slot, p);
             }
             None => {
@@ -596,6 +618,27 @@ impl SideTables {
     }
 }
 
+/// Returns `true` if a cell with this header can own data outside the arena.
+///
+/// Objects, contexts, `BigInt`s, closures and slot bags own none unless a flag
+/// says so. Every other kind has a side-table payload.
+#[inline]
+pub const fn owns_side_data(kind: u8, flags: CellFlags) -> bool {
+    if kind == KIND_SLOTS {
+        return false;
+    }
+    if matches!(
+        heap_kind_from_u8(kind),
+        Some(HeapKind::Object | HeapKind::Context | HeapKind::BigInt | HeapKind::Function)
+    ) {
+        let sparse = CellFlags::HAS_SPARSE_DATA.bits()
+            | CellFlags::DICT_MODE.bits()
+            | CellFlags::HAS_HOST_DATA.bits();
+        return flags.bits() & sparse != 0;
+    }
+    true
+}
+
 /// Minimal [`GcHost`] used during non-collecting allocations so lazy sweeping
 /// releases side-table payloads of reclaimed cells.
 pub struct SweepHost<'a>(pub &'a mut SideTables);
@@ -604,6 +647,11 @@ impl GcHost for SweepHost<'_> {
     fn trace_roots(&mut self, _arena: &Arena, _tracer: &mut Tracer<'_>) {}
 
     fn trace_cell(&mut self, _arena: &Arena, _cell: u32, _kind: u8, _tracer: &mut Tracer<'_>) {}
+
+    #[inline]
+    fn needs_free_callback(&self, kind: u8, flags: CellFlags) -> bool {
+        self.0.needs_release(kind, flags)
+    }
 
     #[inline]
     fn cell_freed(&mut self, cell: u32, kind: u8, payload_word: u64) {
@@ -798,19 +846,33 @@ pub fn sync_array_cell(gc: &mut Gc, cell: u32, elems: &[JsValue]) {
     gc.write_raw(cell, ARRAY_DATA_PTR_OFFSET, elems.as_ptr() as usize as u64);
 }
 
-/// Synchronizes a `Function` arena cell's [`FN_FLAG_DIRECT`] flag and `word1`
-/// (`proto`, `context`) from its closure payload.
-#[inline]
-pub fn sync_fn_cell(gc: &mut Gc, cell: u32, f: &JsClosure) {
-    set_cell_flag(gc, cell, FN_FLAG_DIRECT, fn_is_direct(f));
-    gc.write_raw(
-        cell,
-        1,
-        encode_word1(
-            f.proto.map_or(0, Handle::index),
-            f.context.map_or(0, Handle::index),
-        ),
-    );
+/// Returns `true` if the fields cached in the cell at `cell` match its payload.
+///
+/// JIT code reads the cached lengths, pointers and flags. Every payload mutation
+/// that changes one must run the matching `sync_*_cell`. Debug assertions call
+/// this on payload access.
+pub fn cache_is_current(gc: &Gc, tables: &SideTables, cell: u32) -> bool {
+    let payload_idx = gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+    match heap_kind_from_u8(gc.kind(cell)) {
+        Some(HeapKind::Array) => tables.arrays.get(payload_idx).is_none_or(|elems| {
+            let len = elems.len().min(u32::MAX as usize) as u32;
+            gc.read(cell, 1) == encode_word1(0, len)
+                && gc.read(cell, ARRAY_DATA_PTR_OFFSET) == elems.as_ptr() as usize as u64
+        }),
+        Some(HeapKind::String) => tables.strings.get(payload_idx).is_none_or(|s| {
+            let len = s.utf16_len().min(u32::MAX as usize) as u32;
+            gc.flags(cell).contains(STR_FLAG_ASCII) == s.is_ascii()
+                && gc.read(cell, 1) == encode_word1(0, len)
+                && gc.read(cell, STR_DATA_PTR_OFFSET) == str_flat_ascii_ptr(s)
+        }),
+        Some(HeapKind::TypedArray) => tables.typed_arrays.get(payload_idx).is_none_or(|ta| {
+            let (writable, len, data_ptr) = ta_cached_fields(gc, tables, ta);
+            gc.shape(cell) == ta_fast_tag(ta.kind)
+                && gc.read(cell, 1) == encode_word1(writable, len)
+                && gc.read(cell, TA_DATA_PTR_OFFSET) == data_ptr
+        }),
+        _ => true,
+    }
 }
 
 /// Computes `(writable_flag, elem_len, data_ptr)` for a typed array view over `bytes`.
@@ -847,8 +909,17 @@ pub fn sync_typed_array_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
         return;
     };
     let tag = ta_fast_tag(ta.kind);
+    let (writable, len, data_ptr) = ta_cached_fields(gc, tables, ta);
+    gc.set_shape(cell, tag);
+    gc.write_raw(cell, 1, encode_word1(writable, len));
+    gc.write_raw(cell, TA_DATA_PTR_OFFSET, data_ptr);
+}
+
+/// Computes the fields a `TypedArray` cell caches from its backing buffer.
+/// All zero sends JIT code to the slow path.
+fn ta_cached_fields(gc: &Gc, tables: &SideTables, ta: &JsTypedArray) -> (u32, u32, u64) {
     let buf_cell = ta.buffer.index();
-    let (writable, len, data_ptr) = if !gc.is_allocated(buf_cell) {
+    if !gc.is_allocated(buf_cell) {
         (0, 0, 0)
     } else {
         let buf_idx = gc.read(buf_cell, PAYLOAD_INDEX_OFFSET) as u32;
@@ -869,10 +940,7 @@ pub fn sync_typed_array_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
             },
             _ => (0, 0, 0),
         }
-    };
-    gc.set_shape(cell, tag);
-    gc.write_raw(cell, 1, encode_word1(writable, len));
-    gc.write_raw(cell, TA_DATA_PTR_OFFSET, data_ptr);
+    }
 }
 
 /// Synchronizes a `String` arena cell's inline header ([`STR_FLAG_ASCII`], `utf16_len`)

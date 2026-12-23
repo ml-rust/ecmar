@@ -16,14 +16,19 @@ mod json;
 mod number;
 mod object_math;
 mod proxy;
-mod string;
+pub(crate) mod regexp_fast;
+pub(crate) mod string;
 mod temporal;
 mod typed_array;
+mod typed_array_kernels;
 mod uri;
 mod weak;
 
 pub(crate) use array::unwrap_array_handle;
 pub(crate) use bigint::to_bigint_value;
+pub(crate) use collections::{
+    has_default_iteration, is_plain_native_promise, then_is_unobservable,
+};
 pub(crate) use date::DateData;
 pub(crate) use date_symbol_regex::{
     alloc_regexp, ceil_char_boundary, escape_regexp_pattern, extract_regexp, set_regexp_last_index,
@@ -36,10 +41,13 @@ pub(crate) use eval_fn::global_eval;
 pub(crate) use generator::{gen_next, make_iter_result};
 pub use install::install_builtins;
 pub(crate) use iterator::{
-    collect_iterable, iterator_instance_proto, try_array_iter_next, try_array_iter_next_raw,
+    async_from_sync_parts, builtin_iter_step, builtin_next_override, collect_iterable,
+    is_builtin_source_iterator, iterator_instance_proto, make_builtin_iterator,
 };
 pub(crate) use json::parse_json_str;
-pub(crate) use object_math::{ArgumentsData, is_extensible_value};
+pub(crate) use object_math::{
+    ArgumentsData, fn_apply, fn_call, get_proto_handle, is_extensible_value,
+};
 pub(crate) use proxy::{
     proxy_apply, proxy_construct, proxy_define_property, proxy_delete_property,
     proxy_enumerable_own_keys, proxy_get, proxy_get_own_descriptor, proxy_get_prototype_of,
@@ -50,5 +58,6 @@ pub(crate) use string::non_ascii_char_at_utf16;
 #[cfg(feature = "jit")]
 pub(crate) use string::{lookup_symbol_replace, str_replace_plain};
 pub(crate) use typed_array::{
-    typed_array_get, typed_array_get_mut, typed_array_set_num, write_element_value,
+    typed_array_current_length, typed_array_get, typed_array_get_mut, typed_array_set_num,
+    write_element_value,
 };

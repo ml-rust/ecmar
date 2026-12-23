@@ -4,10 +4,11 @@
 
 use std::slice;
 
-use crate::error::EcmaError;
-use crate::heap::{FastSlotMeta, PrivateEntry};
-use crate::value::{HeapKind, JsValue};
-use crate::vm::{GlobalIcEntry, Vm};
+use crate::error::{EcmaError, EcmaResult};
+use crate::gc::AllocCursor;
+use crate::heap::FastSlotMeta;
+use crate::value::{Handle, HeapKind, JsValue};
+use crate::vm::{BuiltinFn, GlobalIcEntry, IterStep, NativeCallable, RuntimeOp, Vm};
 
 /// Fixed-layout (`#[repr(C)]`) direct native-to-native call target descriptor.
 #[repr(C)]
@@ -19,7 +20,7 @@ pub struct DirectCallTarget {
     pub reg_count: u32,
     /// Number of named formal parameters (excluding rest).
     pub param_count: u32,
-    /// `1` if the callee executes in strict mode, `0` otherwise.
+    /// `1` if the callee takes `this` as passed (strict mode or arrow), `0` if it coerces.
     pub is_strict: u32,
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
     pub global_ics_ptr: *const GlobalIcEntry,
@@ -128,6 +129,45 @@ pub struct JitContext {
     pub arena_base: *mut u64,
     /// GC arena index mask (`len_words - 1`) for masked addressing.
     pub arena_mask: u32,
+    /// Allocator state shared with `Heap` for inline object allocation.
+    pub alloc: JitAllocState,
+}
+
+/// Addresses that inline allocation reads and updates, shared with Rust so no
+/// sync step exists.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct JitAllocState {
+    /// Bump windows indexed by size class. Null disables inline allocation.
+    pub cursors: *mut AllocCursor,
+    /// `Gc::live_bytes`.
+    pub live_bytes: *mut u64,
+    /// `Gc::allocated_since_gc`.
+    pub allocated_since_gc: *mut u64,
+    /// Stress flag. Inline allocation is off while it is set.
+    pub gc_stress: *const bool,
+    /// Off-arena bytes counted against the heap budget.
+    pub side_bytes: *const usize,
+    /// Live-byte level of the next full GC.
+    pub next_full_trigger: *const usize,
+    /// Bytes of allocation between minor GCs.
+    pub nursery_budget: u64,
+    /// Handle index of `Object.prototype` (`0` when unset).
+    pub object_proto: u64,
+}
+
+impl JitAllocState {
+    /// State that sends every allocation to the runtime helper.
+    pub const DISABLED: Self = Self {
+        cursors: std::ptr::null_mut(),
+        live_bytes: std::ptr::null_mut(),
+        allocated_since_gc: std::ptr::null_mut(),
+        gc_stress: std::ptr::null(),
+        side_bytes: std::ptr::null(),
+        next_full_trigger: std::ptr::null(),
+        nursery_budget: 0,
+        object_proto: 0,
+    };
 }
 
 /// Snapshot of per-entry dynamic `JitContext` fields saved/restored across re-entrant calls.
@@ -183,6 +223,7 @@ impl JitContext {
         global_this_bits: u64,
         arena_base: *mut u64,
         arena_mask: u32,
+        alloc: JitAllocState,
     ) -> Self {
         Self {
             vm,
@@ -224,6 +265,7 @@ impl JitContext {
             baseline_osr_budget: u64::MAX,
             arena_base,
             arena_mask,
+            alloc,
         }
     }
 
@@ -363,12 +405,36 @@ pub struct JitHelpers {
     pub barrier_cell: extern "C" fn(*mut JitContext, u32),
     /// Performs a zero-allocation inline shape transition on a plain object (`1` hit, `0` miss).
     pub set_prop_transition: extern "C" fn(*mut JitContext, u64, u64, u32, u32, u32) -> u8,
-    /// Reads a private member (`#name`) with zero-allocation fast path.
-    pub get_private: extern "C" fn(*mut JitContext, u64, u32) -> u64,
-    /// Writes a private field (`#name`) with zero-allocation fast path.
-    pub set_private: extern "C" fn(*mut JitContext, u64, u32, u64) -> i32,
-    /// Evaluates `lhs instanceof rhs` with zero-allocation prototype-chain walk fast path.
-    pub instanceof: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Reads a private member (`#name`): `(obj, name_idx, ic_idx, pc)`.
+    pub get_private: extern "C" fn(*mut JitContext, u64, u32, u32, u32) -> u64,
+    /// Writes a private field (`#name`): `(obj, name_idx, val, ic_idx, pc)`.
+    pub set_private: extern "C" fn(*mut JitContext, u64, u32, u64, u32, u32) -> i32,
+    /// Evaluates `lhs instanceof rhs`: `(lhs, rhs, pc)`.
+    pub instanceof: extern "C" fn(*mut JitContext, u64, u64, u32) -> u64,
+    /// Pushes, pops or copies the active context (`CONTEXT_OP_*`).
+    pub context_op: extern "C" fn(*mut JitContext, u32, u32) -> i32,
+    /// Allocates the closure for `OpCode::MakeClosure`.
+    pub make_closure: extern "C" fn(*mut JitContext, u32) -> u64,
+    /// Reads the active frame's `new.target`.
+    pub load_new_target: extern "C" fn(*mut JitContext) -> u64,
+    /// Evaluates `#name in obj`: `(obj, name_idx, ic_idx, pc)`.
+    pub has_private: extern "C" fn(*mut JitContext, u64, u32, u32, u32) -> u64,
+    /// Runs a [`RuntimeOp`]: `(op, imm, a, b, pc)`.
+    pub runtime_op: extern "C" fn(*mut JitContext, u32, u32, u64, u64, u32) -> u64,
+    /// Evaluates `new`: `(callee, args_ptr, argc, pc)`.
+    pub construct: extern "C" fn(*mut JitContext, u64, *const u64, u32, u32) -> u64,
+    /// Runs one iterator step: `(iter, input, out, unboxed, pc)`, returns `ITER_STEP_*`.
+    pub iterator_next: extern "C" fn(*mut JitContext, u64, u64, *mut u64, u32, u32) -> u32,
+    /// Roots scalar-replaced values: `(vals_ptr, count)`, returns the mark.
+    pub window_enter: extern "C" fn(*mut JitContext, *const u64, u32) -> u32,
+    /// Unroots them: `(mark)`, returns `1` when the window must replay.
+    pub window_exit: extern "C" fn(*mut JitContext, u32) -> i32,
+    /// Installs a try handler: `(catch_target, catch_reg, finally_target)`.
+    pub push_try: extern "C" fn(*mut JitContext, u32, u32, u32),
+    /// Removes the innermost try handler.
+    pub pop_try: extern "C" fn(*mut JitContext),
+    /// Spread call: `(kind, callee, this, args_array, pc)`.
+    pub call_spread: extern "C" fn(*mut JitContext, u32, u64, u64, u64, u32) -> u64,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -419,6 +485,18 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     get_private: jit_get_private,
     set_private: jit_set_private,
     instanceof: jit_instanceof,
+    context_op: jit_context_op,
+    make_closure: jit_make_closure,
+    load_new_target: jit_load_new_target,
+    has_private: jit_has_private,
+    runtime_op: jit_runtime_op,
+    construct: jit_construct,
+    iterator_next: jit_iterator_next,
+    window_enter: jit_window_enter,
+    window_exit: jit_window_exit,
+    push_try: jit_push_try,
+    pop_try: jit_pop_try,
+    call_spread: jit_call_spread,
 };
 
 /// Records `obj_idx` in `Heap::remembered_set` when it belongs to the old generation.
@@ -497,233 +575,385 @@ pub extern "C" fn jit_set_prop_transition(
     }
 }
 
-/// Executes an opcode against temporary register slots via `Vm::exec_one`, keeping JIT registers untouched.
+/// Runs an opcode helper that can run user code or collect garbage.
+///
+/// Records `pc + 1` as the active frame's `ip` for stack traces, hands the fuel
+/// budget to the VM and back, roots `roots`, and collects when due. No
+/// temporary frame or register is used.
 #[inline]
-fn exec_temp_op<const N: usize>(
+fn with_ctx_vm_op<R>(
     ctx: *mut JitContext,
-    vm: &mut Vm,
-    frame_idx: usize,
-    proto_id: u32,
-    init_regs: [JsValue; N],
-    op: crate::bytecode::OpCode,
-) -> Result<JsValue, EcmaError> {
-    // SAFETY: Caller guarantees `ctx` is valid for the duration of this trampoline call.
-    let (saved_fuel, this_bits) = unsafe { ((*ctx).fuel, (*ctx).this_bits) };
-    let is_shadow = frame_idx == usize::MAX;
-    let temp_base = vm.reg_stack.len();
-    vm.reg_stack.extend_from_slice(&init_regs);
-    let mut temp_frame =
-        crate::vm::Frame::new(proto_id, temp_base, N, JsValue::from_bits(this_bits));
-    // A shadow context runs on the top JIT frame. The temporary record replaces it,
-    // so stack traces list the function once; keep `callee` and `context` rooted across GC.
-    let shadow_saved = if is_shadow && let Some(top) = vm.frames.last().filter(|f| f.is_jit()) {
-        let ctx_handle = top.context().or_else(|| {
-            top.callee
-                .as_handle()
-                .and_then(|h| vm.heap.func(h))
-                .and_then(|f| f.context())
-        });
-        temp_frame.callee = top.callee;
-        temp_frame.set_context(ctx_handle);
-        vm.frames.replace_top(temp_frame)
-    } else {
-        None
-    };
-    let exec_idx = if shadow_saved.is_some() {
-        vm.frames.len() - 1
-    } else {
-        vm.frames.push(temp_frame)
-    };
-    if vm.heap.should_collect() {
-        vm.collect_garbage_auto();
+    default: R,
+    pc: u32,
+    roots: &[JsValue],
+    f: impl FnOnce(&mut Vm, u32) -> Result<R, EcmaError>,
+) -> R {
+    if ctx.is_null() {
+        return default;
     }
-    vm.fuel = saved_fuel;
-    let exec_res = vm.exec_one(exec_idx, proto_id, op);
-    let out = vm
-        .reg_stack
-        .get(temp_base)
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    match shadow_saved {
-        Some(saved) => vm.frames.restore_top(saved),
-        None => {
-            vm.frames.pop();
+    // SAFETY: `ctx` is non-null and exclusively accessed for this call.
+    let fuel = unsafe { (*ctx).fuel };
+    with_ctx_vm_rooted(ctx, default, |vm, frame_idx, proto_id| {
+        let active = active_frame(vm, frame_idx);
+        if let Some(frame) = vm.frames.get_mut(active) {
+            frame.ip = pc as usize + 1;
         }
-    }
-    vm.reg_stack.truncate(temp_base);
-    // SAFETY: `ctx` remains valid after `exec_one` returns.
-    unsafe {
-        (*ctx).fuel = vm.fuel;
-    }
-    exec_res?;
-    Ok(out)
+        vm.fuel = fuel;
+        let res = vm.with_temp_roots(roots, |vm| {
+            if vm.heap.should_collect() {
+                vm.collect_garbage_auto();
+            }
+            f(vm, proto_id)
+        });
+        // SAFETY: `ctx` remains valid after the helper body returns.
+        unsafe {
+            (*ctx).fuel = vm.fuel;
+        }
+        res
+    })
 }
 
-/// Reads a private member (`#name`) from `obj_bits` without flushing JIT registers on fast-path hit.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn jit_get_private(ctx: *mut JitContext, obj_bits: u64, name_idx: u32) -> u64 {
-    if !ctx.is_null() {
-        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
-        let (vm_ptr, proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
-        if !vm_ptr.is_null()
-            && let Some(h) = JsValue::from_bits(obj_bits).as_handle()
-        {
-            // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
-            let vm = unsafe { &*vm_ptr };
-            let bag = match h.kind() {
-                HeapKind::Object => Some(h),
-                HeapKind::Function => match vm.heap.func(h) {
-                    Some(f) => f.props(),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(bag) = bag
-                && let Some(key) = vm
-                    .protos
-                    .get(proto_id as usize)
-                    .and_then(|p| p.const_keys.get(name_idx as usize).copied().flatten())
-                    .and_then(crate::atom::PropertyKey::to_private)
-                && let Some(PrivateEntry::Field(v) | PrivateEntry::Method(v)) =
-                    vm.heap.get_private(bag, key, &vm.shapes)
-            {
-                return v.to_bits();
-            }
-        }
-    }
-    with_ctx_vm_rooted(
+/// Reads a private member (`#name`) and records the site's inline cache.
+pub extern "C" fn jit_get_private(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    name_idx: u32,
+    ic_idx: u32,
+    pc: u32,
+) -> u64 {
+    let obj = JsValue::from_bits(obj_bits);
+    with_ctx_vm_op(
         ctx,
         JsValue::undefined().to_bits(),
-        |vm, frame_idx, proto_id| {
-            let res = exec_temp_op(
-                ctx,
-                vm,
-                frame_idx,
-                proto_id,
-                [JsValue::undefined(), JsValue::from_bits(obj_bits)],
-                crate::bytecode::OpCode::GetPrivate {
-                    dst: 0,
-                    obj: 1,
-                    name_idx: name_idx as u16,
-                    ic_idx: u16::MAX,
-                },
-            )?;
-            Ok(res.to_bits())
+        pc,
+        &[obj],
+        |vm, proto_id| {
+            let ic_idx = ic_idx as u16;
+            if let Some(v) = vm.try_get_private_ic(obj, proto_id, ic_idx) {
+                return Ok(v.to_bits());
+            }
+            let key = vm.const_private_key(proto_id, name_idx as u16);
+            Ok(vm.exec_get_private(obj, key, proto_id, ic_idx)?.to_bits())
         },
     )
 }
 
-/// Writes a private field (`#name`) on `obj_bits` without flushing JIT registers on fast-path hit.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
+/// Writes a private field (`#name`) and records the site's inline cache.
 pub extern "C" fn jit_set_private(
     ctx: *mut JitContext,
     obj_bits: u64,
     name_idx: u32,
     val_bits: u64,
+    ic_idx: u32,
+    pc: u32,
 ) -> i32 {
-    if !ctx.is_null() {
-        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
-        let (vm_ptr, proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
-        if !vm_ptr.is_null()
-            && let Some(h) = JsValue::from_bits(obj_bits).as_handle()
-        {
-            // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
-            let vm = unsafe { &mut *vm_ptr };
-            let bag = match h.kind() {
-                HeapKind::Object => Some(h),
-                HeapKind::Function => match vm.heap.func(h) {
-                    Some(f) => f.props(),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(bag) = bag
-                && let Some(key) = vm
-                    .protos
-                    .get(proto_id as usize)
-                    .and_then(|p| p.const_keys.get(name_idx as usize).copied().flatten())
-                    .and_then(crate::atom::PropertyKey::to_private)
-                && vm
-                    .heap
-                    .set_private(bag, key, JsValue::from_bits(val_bits), &vm.shapes)
-            {
-                return 0;
-            }
+    let obj = JsValue::from_bits(obj_bits);
+    let val = JsValue::from_bits(val_bits);
+    with_ctx_vm_op(ctx, 1, pc, &[obj, val], |vm, proto_id| {
+        let ic_idx = ic_idx as u16;
+        if !vm.try_set_private_ic(obj, val, proto_id, ic_idx) {
+            let key = vm.const_private_key(proto_id, name_idx as u16);
+            vm.exec_set_private(obj, key, val, proto_id, ic_idx)?;
         }
-    }
-    with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
-        exec_temp_op(
-            ctx,
-            vm,
-            frame_idx,
-            proto_id,
-            [JsValue::from_bits(obj_bits), JsValue::from_bits(val_bits)],
-            crate::bytecode::OpCode::SetPrivate {
-                obj: 0,
-                name_idx: name_idx as u16,
-                val: 1,
-                ic_idx: u16::MAX,
-            },
-        )?;
         Ok(0)
     })
 }
 
-/// Evaluates `lhs instanceof rhs` with a zero-allocation prototype-chain walk fast path.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn jit_instanceof(ctx: *mut JitContext, lhs_bits: u64, rhs_bits: u64) -> u64 {
-    if !ctx.is_null() {
-        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
-        let vm_ptr = unsafe { (*ctx).vm };
-        if !vm_ptr.is_null()
-            && let (Some(ih), Some(ch)) = (
-                JsValue::from_bits(lhs_bits).as_handle(),
-                JsValue::from_bits(rhs_bits).as_handle(),
-            )
-            && ih.kind() == HeapKind::Object
-            && ch.kind() == HeapKind::Function
-        {
-            // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
-            let vm = unsafe { &*vm_ptr };
-            if let (Some(o), Some(f)) = (vm.heap.obj(ih), vm.heap.func(ch))
-                && f.props().is_none()
-                && let Some(target_proto) = f.prototype()
-            {
-                let mut cur = o.proto();
-                for _ in 0..8 {
-                    let Some(ph) = cur else {
-                        return JsValue::from_bool(false).to_bits();
-                    };
-                    if ph == target_proto {
-                        return JsValue::from_bool(true).to_bits();
-                    }
-                    match vm.heap.obj(ph) {
-                        Some(po) => cur = po.proto(),
-                        _ => break,
-                    }
-                }
-            }
-        }
-    }
-    with_ctx_vm_rooted(
+/// Evaluates `#name in obj` and records the site's inline cache.
+pub extern "C" fn jit_has_private(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    name_idx: u32,
+    ic_idx: u32,
+    pc: u32,
+) -> u64 {
+    let obj = JsValue::from_bits(obj_bits);
+    with_ctx_vm_op(
         ctx,
         JsValue::undefined().to_bits(),
-        |vm, frame_idx, proto_id| {
-            let res = exec_temp_op(
-                ctx,
-                vm,
-                frame_idx,
-                proto_id,
-                [
-                    JsValue::undefined(),
-                    JsValue::from_bits(lhs_bits),
-                    JsValue::from_bits(rhs_bits),
-                ],
-                crate::bytecode::OpCode::Instanceof { dst: 0, a: 1, b: 2 },
-            )?;
-            Ok(res.to_bits())
+        pc,
+        &[obj],
+        |vm, proto_id| {
+            Ok(vm
+                .op_has_private(proto_id, obj, name_idx as u16, ic_idx as u16)?
+                .to_bits())
         },
     )
+}
+
+/// Evaluates `lhs instanceof rhs`.
+pub extern "C" fn jit_instanceof(
+    ctx: *mut JitContext,
+    lhs_bits: u64,
+    rhs_bits: u64,
+    pc: u32,
+) -> u64 {
+    let lhs = JsValue::from_bits(lhs_bits);
+    let rhs = JsValue::from_bits(rhs_bits);
+    with_ctx_vm_op(
+        ctx,
+        JsValue::undefined().to_bits(),
+        pc,
+        &[lhs, rhs],
+        |vm, _proto_id| Ok(JsValue::from_bool(vm.exec_instanceof(lhs, rhs)?).to_bits()),
+    )
+}
+
+/// Runs the [`RuntimeOp`] with discriminant `op` on operands `a` and `b`.
+pub extern "C" fn jit_runtime_op(
+    ctx: *mut JitContext,
+    op: u32,
+    imm: u32,
+    a_bits: u64,
+    b_bits: u64,
+    pc: u32,
+) -> u64 {
+    let a = JsValue::from_bits(a_bits);
+    let b = JsValue::from_bits(b_bits);
+    with_ctx_vm_op(
+        ctx,
+        JsValue::undefined().to_bits(),
+        pc,
+        &[a, b],
+        |vm, proto_id| {
+            let op = RuntimeOp::from_code(op)
+                .ok_or_else(|| EcmaError::TypeError(format!("invalid runtime op {op}")))?;
+            Ok(vm.runtime_op(proto_id, op, imm, a, b)?.to_bits())
+        },
+    )
+}
+
+/// Evaluates `new callee(...args)` with `argc` arguments at `args_ptr`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_construct(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    pc: u32,
+) -> u64 {
+    let callee = JsValue::from_bits(callee_bits);
+    let raw: &[u64] = if argc > 0 && !args_ptr.is_null() {
+        // SAFETY: the Cranelift stack slot holds `argc` initialized values.
+        unsafe { slice::from_raw_parts(args_ptr, argc as usize) }
+    } else {
+        &[]
+    };
+    // Callee plus arguments, on the stack for the common arities.
+    const INLINE: usize = 9;
+    let mut inline = [JsValue::undefined(); INLINE];
+    let mut spill = Vec::new();
+    let roots: &[JsValue] = if raw.len() < INLINE {
+        inline[0] = callee;
+        for (dst, &bits) in inline[1..].iter_mut().zip(raw) {
+            *dst = JsValue::from_bits(bits);
+        }
+        &inline[..=raw.len()]
+    } else {
+        spill.reserve(raw.len() + 1);
+        spill.push(callee);
+        spill.extend(raw.iter().copied().map(JsValue::from_bits));
+        &spill
+    };
+    with_ctx_vm_op(
+        ctx,
+        JsValue::undefined().to_bits(),
+        pc,
+        roots,
+        |vm, _proto_id| Ok(vm.exec_new(callee, &roots[1..])?.to_bits()),
+    )
+}
+
+/// Roots the `count` scalar-replaced values at `vals_ptr` across a collecting
+/// helper call. Returns the mark for [`jit_window_exit`].
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_window_enter(ctx: *mut JitContext, vals_ptr: *const u64, count: u32) -> u32 {
+    let raw: &[u64] = if count > 0 && !vals_ptr.is_null() {
+        // SAFETY: the Cranelift stack slot holds `count` initialized values.
+        unsafe { slice::from_raw_parts(vals_ptr, count as usize) }
+    } else {
+        &[]
+    };
+    with_ctx_vm(ctx, 0, |vm, _frame_idx, _proto_id| {
+        let mark = vm.save_roots();
+        for &bits in raw {
+            vm.push_root(JsValue::from_bits(bits));
+        }
+        Ok(mark as u32)
+    })
+}
+
+/// Removes the roots of [`jit_window_enter`].
+///
+/// Returns `1` when the call failed. The error is dropped, because the caller
+/// deopts and the interpreter replays the window and raises it at the exact
+/// instruction with the objects materialized.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_window_exit(ctx: *mut JitContext, mark: u32) -> i32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    with_ctx_vm(ctx, (), |vm, _frame_idx, _proto_id| {
+        vm.restore_roots(mark as usize);
+        Ok(())
+    });
+    // SAFETY: `ctx` is non-null and exclusively accessed for this call.
+    unsafe {
+        if (*ctx).has_error == 0 {
+            return 0;
+        }
+        (*ctx).has_error = 0;
+        (*ctx).pending_error = None;
+    }
+    1
+}
+
+/// Installs the handler record of `OpCode::PushTry` on the active frame.
+pub extern "C" fn jit_push_try(
+    ctx: *mut JitContext,
+    catch_target: u32,
+    catch_reg: u32,
+    finally_target: u32,
+) {
+    with_ctx_vm(ctx, (), |vm, frame_idx, _proto_id| {
+        let frame_idx = active_frame(vm, frame_idx);
+        vm.exec_push_try(frame_idx, catch_target, catch_reg as u16, finally_target);
+        Ok(())
+    });
+}
+
+/// Removes the innermost handler record (`OpCode::PopTry`).
+pub extern "C" fn jit_pop_try(ctx: *mut JitContext) {
+    with_ctx_vm(ctx, (), |vm, frame_idx, _proto_id| {
+        let frame_idx = active_frame(vm, frame_idx);
+        vm.exec_pop_try(frame_idx);
+        Ok(())
+    });
+}
+
+/// [`jit_call_spread`] kind: `f(...args)` and `o.m(...args)`.
+pub const SPREAD_CALL: u32 = 0;
+/// [`jit_call_spread`] kind: direct `eval(...args)`.
+pub const SPREAD_DIRECT_EVAL: u32 = 1;
+/// [`jit_call_spread`] kind: `new f(...args)`.
+pub const SPREAD_NEW: u32 = 2;
+
+/// Calls `callee` with the elements of the compiler-built array `args_bits`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_call_spread(
+    ctx: *mut JitContext,
+    kind: u32,
+    callee_bits: u64,
+    this_bits: u64,
+    args_bits: u64,
+    pc: u32,
+) -> u64 {
+    let callee = JsValue::from_bits(callee_bits);
+    let this_val = JsValue::from_bits(this_bits);
+    let args_val = JsValue::from_bits(args_bits);
+    let res = with_ctx_vm_op(
+        ctx,
+        JsValue::undefined().to_bits(),
+        pc,
+        &[callee, this_val, args_val],
+        |vm, _proto_id| {
+            const INLINE: usize = 8;
+            let mut inline = [JsValue::undefined(); INLINE];
+            let mut spill = Vec::new();
+            let args: &[JsValue] = match args_val.as_handle().and_then(|h| vm.heap.array(h)) {
+                Some(vec) if vec.len() <= INLINE => {
+                    let len = vec.len();
+                    inline[..len].copy_from_slice(vec.as_slice());
+                    &inline[..len]
+                }
+                Some(vec) => {
+                    spill.extend_from_slice(vec.as_slice());
+                    &spill
+                }
+                None => &[],
+            };
+            let mark = vm.save_roots();
+            for &arg in args {
+                vm.push_root(arg);
+            }
+            let out = match kind {
+                SPREAD_NEW => vm.exec_new(callee, args),
+                SPREAD_DIRECT_EVAL => {
+                    vm.ensure_top_frame_context();
+                    vm.direct_eval_call = true;
+                    let out = vm.call_value(callee, this_val, args);
+                    vm.direct_eval_call = false;
+                    out
+                }
+                _ => match call_compiled(vm, callee, this_val, args) {
+                    Some(r) => r,
+                    None => vm.call_value(callee, this_val, args),
+                },
+            };
+            vm.restore_roots(mark);
+            Ok(out?.to_bits())
+        },
+    );
+    if kind == SPREAD_DIRECT_EVAL {
+        with_ctx_vm(ctx, (), |vm, frame_idx, _proto_id| {
+            if let Some(h) = vm
+                .frames
+                .get(active_frame(vm, frame_idx))
+                .and_then(|f| f.context())
+            {
+                // SAFETY: `ctx` is non-null inside `with_ctx_vm`.
+                unsafe {
+                    (*ctx).context_bits = JsValue::from_handle(h).to_bits();
+                }
+            }
+            Ok(())
+        });
+    }
+    res
+}
+
+/// [`jit_iterator_next`] status: `out` holds the iterator result object.
+pub const ITER_STEP_OBJECT: u32 = 0;
+/// [`jit_iterator_next`] status: not done, and `out` holds the value.
+pub const ITER_STEP_VALUE: u32 = 1;
+/// [`jit_iterator_next`] status: iteration finished.
+pub const ITER_STEP_DONE: u32 = 2;
+
+/// Runs one `OpCode::IteratorNext` step and writes its value to `out`.
+///
+/// With `unboxed != 0` a built-in iterator allocates no result object.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_iterator_next(
+    ctx: *mut JitContext,
+    iter_bits: u64,
+    input_bits: u64,
+    out: *mut u64,
+    unboxed: u32,
+    pc: u32,
+) -> u32 {
+    let iter = JsValue::from_bits(iter_bits);
+    let input = JsValue::from_bits(input_bits);
+    let (status, value) = with_ctx_vm_op(
+        ctx,
+        (ITER_STEP_OBJECT, JsValue::undefined()),
+        pc,
+        &[iter, input],
+        |vm, _proto_id| match vm.iterator_step(iter, input, unboxed != 0)? {
+            IterStep::Pair(_, true) => Ok((ITER_STEP_DONE, JsValue::undefined())),
+            IterStep::Pair(value, false) => Ok((ITER_STEP_VALUE, value)),
+            IterStep::Object(step) if Vm::is_js_object(step) => Ok((ITER_STEP_OBJECT, step)),
+            IterStep::Object(_) => Err(EcmaError::TypeError(
+                "Iterator result is not an object".into(),
+            )),
+        },
+    );
+    if !out.is_null() {
+        // SAFETY: `out` points to a writable Cranelift stack slot.
+        unsafe {
+            out.write(value.to_bits());
+        }
+    }
+    status
 }
 
 #[inline]
@@ -1294,6 +1524,195 @@ pub(crate) extern "C" fn jit_call_host_method(
     }
 }
 
+/// Most arguments `jit_call` forwards to a compiled target without the generic path.
+const MAX_FORWARD_ARGS: usize = 8;
+
+/// A compiled closure reachable from a call without any intermediate native frame.
+struct CompiledClosure {
+    proto_id: u32,
+    context: Option<Handle>,
+    this_val: JsValue,
+}
+
+/// Resolves `callee` to a closure whose native code can run the call with `this_val`.
+///
+/// Returns `None`, with no side effect, whenever the generic path must run instead.
+fn compiled_closure(vm: &Vm, callee: JsValue, this_val: JsValue) -> Option<CompiledClosure> {
+    let handle = callee.as_handle()?;
+    if handle.kind() != HeapKind::Function {
+        return None;
+    }
+    let f = vm.heap.func(handle)?;
+    if f.is_async()
+        || f.is_generator()
+        || f.bound_new_target().is_some_and(|v| !v.is_undefined())
+        || f.super_ctor().is_some()
+        || f.captured_with_stack().is_some_and(|ws| !ws.is_empty())
+    {
+        return None;
+    }
+    let proto_id = f.proto_id();
+    let entry = vm.jit_table.get(proto_id as usize)?.as_ref()?;
+    if entry.disabled || entry.compiled.is_none() {
+        return None;
+    }
+    let proto = vm.protos.get(proto_id as usize)?;
+    if proto.arguments_reg.is_some() || proto.is_class_ctor {
+        return None;
+    }
+    let mut effective_this = f.bound_this().unwrap_or(this_val);
+    if !proto.is_arrow && !proto.is_strict && !vm.global_this.is_undefined() {
+        if effective_this.is_nullish() {
+            effective_this = vm.global_this;
+        } else if effective_this.as_handle().is_none_or(|h| {
+            matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        }) {
+            // A sloppy callee boxes a primitive receiver on the generic path.
+            return None;
+        }
+    }
+    Some(CompiledClosure {
+        proto_id,
+        context: f.context(),
+        this_val: effective_this,
+    })
+}
+
+/// Target of a `bind` wrapper, `Function.prototype.call` or `Function.prototype.apply`.
+struct Forwarded {
+    target: JsValue,
+    this_val: JsValue,
+    argc: usize,
+    /// Fuel the generic path charges for the same call.
+    fuel: u32,
+}
+
+/// Unwraps one forwarding native, copying the forwarded arguments into `buf`.
+///
+/// Returns `None` for anything that could run user code or does not fit `buf`.
+fn forwarded_call(
+    vm: &Vm,
+    callee: JsValue,
+    this_val: JsValue,
+    args: &[JsValue],
+    buf: &mut [JsValue; MAX_FORWARD_ARGS],
+) -> Option<Forwarded> {
+    let handle = callee.as_handle()?;
+    if handle.kind() != HeapKind::NativeFn {
+        return None;
+    }
+    let id = vm.heap.native_fn(handle)?;
+    match vm.natives.get(id.0 as usize)? {
+        NativeCallable::Bound {
+            target,
+            this_arg,
+            bound_args,
+        } => {
+            let argc = bound_args.len() + args.len();
+            let out = buf.get_mut(..argc)?;
+            let (head, tail) = out.split_at_mut(bound_args.len());
+            head.copy_from_slice(bound_args);
+            tail.copy_from_slice(args);
+            Some(Forwarded {
+                target: *target,
+                this_val: *this_arg,
+                argc,
+                fuel: 1,
+            })
+        }
+        NativeCallable::Builtin(f, _) => {
+            let f = *f;
+            let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+            let argc = if std::ptr::fn_addr_eq(f, crate::builtins::fn_call as BuiltinFn) {
+                let rest = args.get(1..).unwrap_or(&[]);
+                buf.get_mut(..rest.len())?.copy_from_slice(rest);
+                rest.len()
+            } else if std::ptr::fn_addr_eq(f, crate::builtins::fn_apply as BuiltinFn) {
+                match args.get(1).copied() {
+                    None => 0,
+                    Some(v) if v.is_nullish() => 0,
+                    Some(v) => {
+                        let arr = v.as_handle().filter(|h| h.kind() == HeapKind::Array)?;
+                        if !vm.array_props.is_empty() && vm.array_props.contains_key(&arr) {
+                            return None;
+                        }
+                        let elems = vm.heap.array(arr)?.as_slice();
+                        // A hole reads through the prototype chain.
+                        if elems.iter().any(|e| e.is_empty()) {
+                            return None;
+                        }
+                        buf.get_mut(..elems.len())?.copy_from_slice(elems);
+                        elems.len()
+                    }
+                }
+            } else {
+                return None;
+            };
+            Some(Forwarded {
+                target: this_val,
+                this_val: this_arg,
+                argc,
+                fuel: 2,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Runs a call natively when it reaches a compiled closure in at most one hop.
+///
+/// The caller has rooted `callee`, `this_val` and `args`.
+fn call_compiled(
+    vm: &mut Vm,
+    callee: JsValue,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> Option<EcmaResult<JsValue>> {
+    if vm.frames.len() >= vm.max_call_depth {
+        return None;
+    }
+    let mut buf = [JsValue::undefined(); MAX_FORWARD_ARGS];
+    let (closure, forwarded_argc, fuel) = match compiled_closure(vm, callee, this_val) {
+        Some(c) => (c, None, 1),
+        None => {
+            let fwd = forwarded_call(vm, callee, this_val, args, &mut buf)?;
+            let c = compiled_closure(vm, fwd.target, fwd.this_val)?;
+            vm.push_root(fwd.target);
+            vm.push_root(c.this_val);
+            for &v in buf.get(..fwd.argc)? {
+                vm.push_root(v);
+            }
+            (c, Some(fwd.argc), fwd.fuel)
+        }
+    };
+    let call_args = match forwarded_argc {
+        Some(argc) => buf.get(..argc)?,
+        None => args,
+    };
+    for _ in 0..fuel {
+        if let Err(err) = vm.consume_fuel() {
+            return Some(Err(err));
+        }
+    }
+    if let Err(err) = vm.check_watchdog() {
+        return Some(Err(err));
+    }
+    let res = vm.try_exec_native_jit(
+        closure.proto_id,
+        call_args,
+        closure.this_val,
+        closure.context,
+    );
+    if res.is_none() {
+        // Nothing ran: the generic path charges this call again.
+        vm.fuel = vm.fuel.saturating_add(u64::from(fuel));
+    }
+    res
+}
+
 /// Invokes a JS or native callable, syncing cooperative fuel with `ctx.fuel`.
 pub(crate) extern "C" fn jit_call(
     ctx: *mut JitContext,
@@ -1336,123 +1755,9 @@ pub(crate) extern "C" fn jit_call(
             if vm.heap.should_collect() {
                 vm.collect_garbage_auto();
             }
-            let res = if vm.frames.len() < vm.max_call_depth
-                && let Some(handle) = callee.as_handle()
-            {
-                if handle.kind() == HeapKind::Function
-                    && let Some(f) = vm.heap.func(handle)
-                    && !f.is_async()
-                    && !f.is_generator()
-                    && f.bound_new_target().is_none()
-                    && vm
-                        .jit_table
-                        .get(f.proto_id() as usize)
-                        .and_then(|e| e.as_ref())
-                        .is_some_and(|e| !e.disabled && e.compiled.is_some())
-                    && vm
-                        .protos
-                        .get(f.proto_id() as usize)
-                        .is_some_and(|p| p.arguments_reg.is_none())
-                {
-                    let callee_proto_id = f.proto_id();
-                    let context = f.context();
-                    let bound_this = f.bound_this();
-                    let (is_arrow, is_strict) = vm
-                        .protos
-                        .get(callee_proto_id as usize)
-                        .map_or((false, false), |p| (p.is_arrow, p.is_strict));
-                    let mut effective_this = bound_this.unwrap_or(this_val);
-                    if !is_arrow
-                        && !is_strict
-                        && effective_this.is_nullish()
-                        && !vm.global_this.is_undefined()
-                    {
-                        effective_this = vm.global_this;
-                    }
-                    match vm.consume_fuel() {
-                        Ok(()) => match vm.try_exec_native_jit(
-                            callee_proto_id,
-                            args,
-                            effective_this,
-                            context,
-                        ) {
-                            Some(r) => r,
-                            None => vm.call_value(callee, this_val, args),
-                        },
-                        Err(e) => Err(e),
-                    }
-                } else if handle.kind() == HeapKind::NativeFn
-                    && let Some(id) = vm.heap.native_fn(handle)
-                    && let Some(crate::vm::NativeCallable::Bound {
-                        target,
-                        this_arg,
-                        bound_args,
-                    }) = vm.natives.get(id.0 as usize)
-                    && bound_args.len() + args.len() <= 8
-                    && let Some(target_h) = target.as_handle()
-                    && target_h.kind() == HeapKind::Function
-                    && let Some(f) = vm.heap.func(target_h)
-                    && !f.is_async()
-                    && !f.is_generator()
-                    && f.bound_new_target().is_none()
-                    && vm
-                        .jit_table
-                        .get(f.proto_id() as usize)
-                        .and_then(|e| e.as_ref())
-                        .is_some_and(|e| !e.disabled && e.compiled.is_some())
-                    && vm
-                        .protos
-                        .get(f.proto_id() as usize)
-                        .is_some_and(|p| p.arguments_reg.is_none())
-                {
-                    let target_val = *target;
-                    let bound_this_val = *this_arg;
-                    let mut buf = [JsValue::undefined(); 8];
-                    let b_len = bound_args.len();
-                    for (i, &bv) in bound_args.iter().enumerate() {
-                        buf[i] = bv;
-                    }
-                    for (i, &av) in args.iter().enumerate() {
-                        buf[b_len + i] = av;
-                    }
-                    let total = b_len + args.len();
-                    let callee_proto_id = f.proto_id();
-                    let context = f.context();
-                    let fn_bound_this = f.bound_this();
-                    vm.push_root(target_val);
-                    vm.push_root(bound_this_val);
-                    for &v in &buf[..total] {
-                        vm.push_root(v);
-                    }
-                    let (is_arrow, is_strict) = vm
-                        .protos
-                        .get(callee_proto_id as usize)
-                        .map_or((false, false), |p| (p.is_arrow, p.is_strict));
-                    let mut effective_this = fn_bound_this.unwrap_or(bound_this_val);
-                    if !is_arrow
-                        && !is_strict
-                        && effective_this.is_nullish()
-                        && !vm.global_this.is_undefined()
-                    {
-                        effective_this = vm.global_this;
-                    }
-                    match vm.consume_fuel() {
-                        Ok(()) => match vm.try_exec_native_jit(
-                            callee_proto_id,
-                            &buf[..total],
-                            effective_this,
-                            context,
-                        ) {
-                            Some(r) => r,
-                            None => vm.call_value(callee, this_val, args),
-                        },
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    vm.call_value(callee, this_val, args)
-                }
-            } else {
-                vm.call_value(callee, this_val, args)
+            let res = match call_compiled(vm, callee, this_val, args) {
+                Some(r) => r,
+                None => vm.call_value(callee, this_val, args),
             };
             vm.restore_roots(saved_roots);
             // SAFETY: `ctx` remains valid after call returns; update remaining fuel.
@@ -1494,6 +1799,72 @@ pub extern "C" fn jit_store_ctx(ctx: *mut JitContext, depth: u32, slot: u32, val
     })
 }
 
+/// Returns the frame a helper acts on. `usize::MAX` marks a direct callee, whose
+/// `FRAME_JIT` record is the top frame.
+#[inline]
+fn active_frame(vm: &Vm, frame_idx: usize) -> usize {
+    if frame_idx == usize::MAX {
+        vm.frames.len().saturating_sub(1)
+    } else {
+        frame_idx
+    }
+}
+
+/// [`jit_context_op`] opcode for `OpCode::PushContext`.
+pub const CONTEXT_OP_PUSH: u32 = 0;
+/// [`jit_context_op`] opcode for `OpCode::PopContext`.
+pub const CONTEXT_OP_POP: u32 = 1;
+/// [`jit_context_op`] opcode for `OpCode::CopyContext`.
+pub const CONTEXT_OP_COPY: u32 = 2;
+
+/// Pushes, pops or copies the active frame's context and keeps `context_bits` in sync.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_context_op(ctx: *mut JitContext, op: u32, slots: u32) -> i32 {
+    with_ctx_vm_gc_retry(ctx, 1, &[], |vm, frame_idx, _proto_id| {
+        let frame_idx = active_frame(vm, frame_idx);
+        match op {
+            CONTEXT_OP_PUSH => vm.exec_push_context(frame_idx, slots as u16)?,
+            CONTEXT_OP_POP => vm.exec_pop_context(frame_idx),
+            _ => vm.exec_copy_context(frame_idx)?,
+        }
+        let bits = vm
+            .frames
+            .get(frame_idx)
+            .and_then(|f| f.context())
+            .map_or(0, |h| JsValue::from_handle(h).to_bits());
+        // SAFETY: `ctx` is non-null here and exclusively accessed for this call.
+        unsafe {
+            (*ctx).context_bits = bits;
+        }
+        Ok(0)
+    })
+}
+
+/// Allocates the closure for `OpCode::MakeClosure` in the active frame's scope.
+pub extern "C" fn jit_make_closure(ctx: *mut JitContext, child_id: u32) -> u64 {
+    with_ctx_vm_gc_retry(
+        ctx,
+        JsValue::undefined().to_bits(),
+        &[],
+        |vm, frame_idx, _proto_id| {
+            let frame_idx = active_frame(vm, frame_idx);
+            Ok(vm.make_closure(frame_idx, child_id)?.to_bits())
+        },
+    )
+}
+
+/// Reads `new.target` of the active frame.
+pub extern "C" fn jit_load_new_target(ctx: *mut JitContext) -> u64 {
+    with_ctx_vm(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, frame_idx, _proto_id| {
+            let frame_idx = active_frame(vm, frame_idx);
+            Ok(vm.frames.new_target(frame_idx).to_bits())
+        },
+    )
+}
+
 /// Reads the active call frame's `this` binding.
 pub extern "C" fn jit_load_this(ctx: *mut JitContext) -> u64 {
     with_ctx_vm(
@@ -1511,7 +1882,24 @@ pub extern "C" fn jit_load_this(ctx: *mut JitContext) -> u64 {
 }
 
 /// Returns a cached string constant from `proto.constants[idx]`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_load_const_str(ctx: *mut JitContext, idx: u32) -> u64 {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` and `(*ctx).vm` stay live for this synchronous call.
+        let (vm_ptr, proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+        if !vm_ptr.is_null() {
+            // SAFETY: the JIT never holds a Rust reference to `Vm` across a helper call.
+            let vm = unsafe { &*vm_ptr };
+            // A cache hit allocates nothing, so no context pointer needs a refresh.
+            if let Some(Some(h)) = vm
+                .proto_str_cache
+                .get(proto_id as usize)
+                .and_then(|row| row.get(idx as usize))
+            {
+                return JsValue::from_handle(*h).to_bits();
+            }
+        }
+    }
     with_ctx_vm_gc_retry(
         ctx,
         JsValue::undefined().to_bits(),
@@ -1700,15 +2088,22 @@ fn eval_bigint_binop(op: u32, ba: i128, bb: i128) -> Result<i128, EcmaError> {
         7 => Ok(ba ^ bb),
         8 => Ok(jit_bigint_shl(ba, bb)),
         9 => Ok(jit_bigint_shr(ba, bb)),
+        15 => Ok(ba.wrapping_neg()),
+        16 => Ok(!ba),
+        17 => Ok(ba.wrapping_add(1)),
         _ => Err(EcmaError::TypeError("Invalid BigInt binary op".into())),
     }
 }
 
-/// Evaluates a `BigInt` binary operation without flushing live JIT registers.
+/// Evaluates a `BigInt` operator for JIT code.
 ///
 /// Op codes: `0 = Add, 1 = Sub, 2 = Mul, 3 = Div, 4 = Mod, 5 = BitAnd, 6 = BitOr, 7 = BitXor,
-/// 8 = Shl, 9 = Shr`. Returns `TAG_EMPTY` when either operand is not a `BigInt` handle so the
-/// caller can fall back to the interpreter or deopt path.
+/// 8 = Shl, 9 = Shr, 10 = Lt, 11 = LtEq, 12 = Gt, 13 = GtEq, 14 = StrictEq, 15 = Neg,
+/// 16 = BitNot, 17 = Inc`. Unary ops ignore `b_bits` (pass the operand twice). Comparisons
+/// return raw `0`/`1` and never allocate. Returns `TAG_EMPTY` when either operand is not a
+/// `BigInt` handle so the caller can deopt.
+///
+/// Arithmetic ops can collect garbage, so the caller flushes live registers first.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b_bits: u64) -> u64 {
     const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
@@ -1719,6 +2114,18 @@ pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b
         let vm_ptr = unsafe { (*ctx).vm };
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
+            if (10..=14).contains(&op) {
+                let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) else {
+                    return TAG_EMPTY;
+                };
+                return u64::from(match op {
+                    10 => ba < bb,
+                    11 => ba <= bb,
+                    12 => ba > bb,
+                    13 => ba >= bb,
+                    _ => ba == bb,
+                });
+            }
             if !vm.heap.should_collect() {
                 if let (Some(ba), Some(bb)) = (vm.heap.as_bigint(va), vm.heap.as_bigint(vb)) {
                     if let Ok(res) = eval_bigint_binop(op, ba, bb) {
@@ -1784,23 +2191,22 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                         return v.to_bits();
                     }
                 }
-                let flat_str = |h: crate::value::Handle| -> Option<&str> {
-                    match vm.heap.js_string(h) {
-                        Some(s) => s.as_flat_str(),
-                        _ => None,
-                    }
+                let flat_str = |h: crate::value::Handle| -> Option<(&[u8], bool)> {
+                    let s = vm.heap.js_string(h)?;
+                    Some((s.as_flat_bytes()?, s.is_ascii()))
                 };
                 let inline_buf = if let (Some(ha), Some(hb)) = (va.as_handle(), vb.as_handle())
                     && ha.kind() == crate::value::HeapKind::String
                     && hb.kind() == crate::value::HeapKind::String
                 {
-                    if let (Some(sa), Some(sb)) = (flat_str(ha), flat_str(hb)) {
+                    if let (Some((sa, a_ascii)), Some((sb, b_ascii))) = (flat_str(ha), flat_str(hb))
+                    {
                         let total = sa.len() + sb.len();
                         if total <= crate::heap::INLINE_STR_MAX_BYTES {
                             let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-                            out[..sa.len()].copy_from_slice(sa.as_bytes());
-                            out[sa.len()..total].copy_from_slice(sb.as_bytes());
-                            Some((out, total, sa.is_ascii() && sb.is_ascii()))
+                            out[..sa.len()].copy_from_slice(sa);
+                            out[sa.len()..total].copy_from_slice(sb);
+                            Some((out, total, a_ascii && b_ascii))
                         } else {
                             None
                         }
@@ -1812,13 +2218,13 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                 {
                     let mut num_buf = [0u8; 12];
                     let num_len = fmt_i32_to_stack(bi, &mut num_buf);
-                    flat_str(ha).and_then(|sa| {
+                    flat_str(ha).and_then(|(sa, a_ascii)| {
                         let total = sa.len() + num_len;
                         if total <= crate::heap::INLINE_STR_MAX_BYTES {
                             let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-                            out[..sa.len()].copy_from_slice(sa.as_bytes());
+                            out[..sa.len()].copy_from_slice(sa);
                             out[sa.len()..total].copy_from_slice(&num_buf[..num_len]);
-                            Some((out, total, sa.is_ascii()))
+                            Some((out, total, a_ascii))
                         } else {
                             None
                         }
@@ -2579,6 +2985,10 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     if re_h.kind() != HeapKind::RegExp || arg_h.kind() != HeapKind::String {
         return fallback;
     }
+    // A modified regex can run user code, which the fallback would run a second time.
+    if crate::builtins::regexp_fast::unmodified(vm, re_val).is_none() {
+        return fallback;
+    }
     let cache_hit = if let (Some(re), Some(s_obj)) =
         (vm.heap.regexp(re_h), vm.heap.js_string(arg_h))
         && !re.global
@@ -2661,7 +3071,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
             && !re.global
             && !re.sticky
             && !re.flags.contains('d')
-            && !re.has_named_groups
+            && re.info.groups.is_none()
         {
             let regex = &re.regex;
             let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
@@ -2867,43 +3277,14 @@ pub extern "C" fn jit_string_replace(
     }
     if search_h.kind() == HeapKind::String {
         if !vm.heap.should_collect() {
-            let inline_out = if let (Some(s_obj), Some(needle_obj), Some(rep_obj)) = (
-                vm.heap.js_string(str_h),
-                vm.heap.js_string(search_h),
-                vm.heap.js_string(repl_h),
+            let inline_out = match crate::builtins::string::replace_literal_inline(
+                &vm.heap, str_h, search_h, repl_h,
             ) {
-                if let (Some(s), Some(needle), Some(rep)) = (
-                    s_obj.as_flat_str(),
-                    needle_obj.as_flat_str(),
-                    rep_obj.as_flat_str(),
-                ) {
-                    if !rep.as_bytes().contains(&b'$') {
-                        match s.find(needle) {
-                            None => return str_bits,
-                            Some(pos) => {
-                                let new_len = s.len() - needle.len() + rep.len();
-                                if new_len <= crate::heap::INLINE_STR_MAX_BYTES {
-                                    let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-                                    let end_pos = pos + needle.len();
-                                    let r_len = rep.len();
-                                    buf[..pos].copy_from_slice(&s.as_bytes()[..pos]);
-                                    buf[pos..pos + r_len].copy_from_slice(rep.as_bytes());
-                                    buf[pos + r_len..new_len]
-                                        .copy_from_slice(&s.as_bytes()[end_pos..]);
-                                    Some((buf, new_len, s.is_ascii() && rep.is_ascii()))
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                Some(crate::builtins::string::LiteralReplace::Unchanged) => return str_bits,
+                Some(crate::builtins::string::LiteralReplace::Inline(buf, len, is_ascii)) => {
+                    Some((buf, len, is_ascii))
                 }
-            } else {
-                None
+                None => None,
             };
             if let Some((buf, new_len, is_ascii)) = inline_out {
                 let (old_fm_ptr, old_fm_len) =
@@ -2932,10 +3313,11 @@ pub extern "C" fn jit_string_replace(
             }
         }
     } else {
+        // A modified regex can run user code, which the fallback would run a second time.
+        if crate::builtins::regexp_fast::unmodified(vm, search_val).is_none() {
+            return fallback;
+        }
         if !vm.heap.should_collect()
-            && vm.regexp_proto_replace_epoch == vm.proto_epoch
-            && !vm.regexp_proto_has_custom_replace
-            && (!vm.has_regexp_own_props || !vm.array_props.contains_key(&search_h))
             && let Some(re) = vm.heap.regexp(search_h)
             && !re.global
             && !re.sticky
@@ -2982,9 +3364,10 @@ pub extern "C" fn jit_string_replace(
                                         || !r_bytes[ri + 2].is_ascii_digit())
                                 {
                                     let idx = (d - b'0') as usize;
-                                    if idx < hit.spans_len as usize
-                                        && let Some((sp_s, sp_e)) = hit.spans[idx]
-                                    {
+                                    if idx >= hit.spans_len as usize {
+                                        // `$n` past the last group stays literal text.
+                                        ok = false;
+                                    } else if let Some((sp_s, sp_e)) = hit.spans[idx] {
                                         if sp_s <= sp_e && sp_e <= s_bytes.len() {
                                             let len = sp_e - sp_s;
                                             if out_len + len <= buf.len() {
@@ -3103,14 +3486,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         return SINGLE_OP_ERROR;
     }
     // SAFETY: Caller guarantees `ctx` is valid and exclusively accessed for this trampoline call.
-    let (saved_fuel, reg_base, reg_count, this_bits) = unsafe {
-        (
-            (*ctx).fuel,
-            (*ctx).reg_base,
-            (*ctx).reg_count,
-            (*ctx).this_bits,
-        )
-    };
+    let saved_fuel = unsafe { (*ctx).fuel };
     with_ctx_vm_rooted(ctx, SINGLE_OP_ERROR, |vm, frame_idx, proto_id| {
         if vm.heap.should_collect() {
             vm.collect_garbage_auto();
@@ -3123,55 +3499,14 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         else {
             return Ok(SINGLE_OP_OK);
         };
-        let is_shadow = frame_idx == usize::MAX;
         let next_pc = pc as usize + 1;
-        let (exec_frame_idx, shadow_saved) = if is_shadow {
-            let mut temp =
-                crate::vm::Frame::new(proto_id, reg_base, reg_count, JsValue::from_bits(this_bits));
-            temp.ip = next_pc;
-            // The temporary record replaces the top JIT frame, so traces list the function once;
-            // keep `callee` and `context` rooted across GC.
-            let saved = if let Some(top) = vm.frames.last().filter(|f| f.is_jit()) {
-                let ctx_handle = top.context().or_else(|| {
-                    top.callee
-                        .as_handle()
-                        .and_then(|h| vm.heap.func(h))
-                        .and_then(|f| f.context())
-                });
-                temp.callee = top.callee;
-                temp.set_context(ctx_handle);
-                vm.frames.replace_top(temp)
-            } else {
-                None
-            };
-            let idx = if saved.is_some() {
-                vm.frames.len() - 1
-            } else {
-                vm.frames.push(temp)
-            };
-            (idx, saved)
-        } else {
-            if let Some(frame) = vm.frames.get_mut(frame_idx) {
-                frame.ip = next_pc;
-            }
-            (frame_idx, None)
-        };
-        vm.fuel = saved_fuel;
-        let exec_res = vm.exec_one(exec_frame_idx, proto_id, op);
-        if is_shadow {
-            match shadow_saved {
-                Some(saved) => vm.frames.restore_top(saved),
-                None => {
-                    vm.frames.pop();
-                }
-            }
-            // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel back.
-            unsafe {
-                (*ctx).fuel = vm.fuel;
-            }
-            exec_res?;
-            return Ok(SINGLE_OP_OK);
+        // A direct callee has no `frame_idx`: its `FRAME_JIT` record is the top frame.
+        let frame_idx = active_frame(vm, frame_idx);
+        if let Some(frame) = vm.frames.get_mut(frame_idx) {
+            frame.ip = next_pc;
         }
+        vm.fuel = saved_fuel;
+        let exec_res = vm.exec_one(frame_idx, proto_id, op);
         let updated_ctx_bits = vm
             .frames
             .get(frame_idx)

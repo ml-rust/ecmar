@@ -86,6 +86,10 @@ impl CellFlags {
     pub const HAS_HOST_DATA: Self = Self(1 << 4);
     /// The cell owns an elements cell.
     pub const HAS_ELEMENTS: Self = Self(1 << 5);
+    /// The heap layer holds sparse side-map entries keyed by this cell.
+    ///
+    /// The sweeper reports such a cell to [`crate::gc::GcHost::cell_freed`].
+    pub const HAS_SPARSE_DATA: Self = Self(1 << 6);
 
     /// Returns the raw flag byte.
     pub const fn bits(self) -> u8 {

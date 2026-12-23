@@ -1,15 +1,22 @@
-//! Deterministic performance and JIT benchmark harness (`B01`–`B37`).
+//! Deterministic performance and JIT benchmark harness (`B01`–`B59`).
 //!
 //! Run with:
 //! - `cargo run --release --example perf_bench`
 //! - `cargo run --release --features jit --example perf_bench`
-//! - Optional flags: `--jit`, `--no-jit`, `--sync-jit`, `--fresh`, `--warm`, `--filter <substr>`, `--profile`, `--count-allocs`
+//! - Optional flags: `--jit`, `--no-jit`, `--sync-jit`, `--fresh`, `--warm`, `--steady`, `--filter <substr>`, `--profile`, `--count-allocs`
 //!
 //! `--count-allocs` adds `allocs` and `alloc_kb` columns (median allocation calls and
 //! allocated KiB per run) and a final `SUM_ALLOCS=<n>` line. The counts are deterministic.
+//!
+//! `--steady` warms each row for at least `STEADY_WARMUP_RUNS` runs and `STEADY_WARMUP_MS`,
+//! then reports the median of `STEADY_MEASURED_RUNS` runs.
+//!
+//! A row that errors or returns a wrong checksum prints `ERR(..)`. The other rows still run,
+//! the failed row is left out of every sum, and the process exits non-zero.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -74,6 +81,17 @@ fn median_u64(samples: &mut [u64]) -> u64 {
 const WARMUP_RUNS: usize = 1;
 const MEASURED_RUNS: usize = 5;
 const IFRAME_CHURN_COUNT: usize = 20;
+// `--steady` rule, mirrored by `scripts/bench_vs_v8.mjs`.
+const STEADY_WARMUP_RUNS: usize = 30;
+const STEADY_WARMUP_MS: f64 = 100.0;
+const STEADY_MEASURED_RUNS: usize = 15;
+/// Rows up to this id form the historical set that `SUM_MEDIAN_MS_B01_B37` covers.
+const LAST_BASE_ID: &str = "B37";
+/// A source that contains this is an async row, timed until its microtasks drain.
+const ASYNC_MARKER: &str = "async function run()";
+const ASYNC_START: &str = "__out = undefined; __err = undefined; run().then(function(v) { __out = v; }, function(e) { __err = String(e); });";
+const ASYNC_SETTLE: &str =
+    "(function() { if (__err !== undefined) throw new Error(__err); return __out; })();";
 
 struct BenchSpec {
     id: &'static str,
@@ -1373,7 +1391,1286 @@ run();
 "#
             .to_owned(),
         },
+        BenchSpec {
+            id: "B38",
+            name: "async_await_chain",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function addSettled(a) {
+  return Promise.resolve(a + 1);
+}
+function addPending(a) {
+  return new Promise(function(resolve) {
+    Promise.resolve().then(function() { resolve(a + 2); });
+  });
+}
+async function step(i, acc) {
+  var x = await addSettled(acc);
+  var y = await addPending(x);
+  var z = await (y + (i & 3));
+  return z | 0;
+}
+async function mayFail(i) {
+  await null;
+  if (i % 7 === 0) {
+    throw new Error("fail" + (i & 15));
+  }
+  return i & 31;
+}
+async function run() {
+  var acc = 0;
+  var errs = 0;
+  for (var i = 0; i < 4000; i++) {
+    acc = await step(i, acc);
+    try {
+      acc = (acc + await mayFail(i)) | 0;
+    } catch (e) {
+      errs = (errs + e.message.length) | 0;
+    }
+  }
+  return (acc * 31 + errs) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B39",
+            name: "promise_all_fanout",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+async function fetchRecord(id) {
+  var header = await Promise.resolve({ id: id, size: (id * 13) & 255 });
+  await null;
+  return { id: header.id, size: header.size, tag: "r" + (id & 7) };
+}
+async function loadPage(page) {
+  var jobs = [];
+  for (var i = 0; i < 40; i++) {
+    jobs.push(fetchRecord(page * 40 + i));
+  }
+  var records = await Promise.all(jobs);
+  var total = 0;
+  for (var j = 0; j < records.length; j++) {
+    total = (total + records[j].size + records[j].tag.length + records[j].id) | 0;
+  }
+  return total;
+}
+async function run() {
+  var pages = [];
+  for (var p = 0; p < 300; p++) {
+    pages.push(loadPage(p));
+  }
+  var totals = await Promise.all(pages);
+  var settled = await Promise.allSettled(totals.map((t, i) =>
+    i % 5 === 0 ? Promise.reject(new Error("x" + i)) : Promise.resolve(t)
+  ));
+  return settled.reduce((s, r) =>
+    (s * 7 + (r.status === "fulfilled" ? r.value : r.reason.message.length)) | 0, 0);
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B40",
+            name: "async_generators",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+async function* source(n) {
+  for (var i = 0; i < n; i++) {
+    yield { seq: i, value: (i * 37) & 1023 };
+  }
+}
+async function* onlyOdd(input) {
+  for await (const item of input) {
+    if (item.value & 1) yield item;
+  }
+}
+async function* batched(input, size) {
+  var batch = [];
+  for await (const item of input) {
+    batch.push(item);
+    if (batch.length === size) {
+      yield batch;
+      batch = [];
+    }
+  }
+  if (batch.length) yield batch;
+}
+async function run() {
+  var sum = 0;
+  for await (const batch of batched(onlyOdd(source(15000)), 16)) {
+    for (const item of batch) {
+      sum = (sum + item.value + item.seq) | 0;
+    }
+    sum = (sum * 3 + batch.length) | 0;
+  }
+  for await (const v of [1, Promise.resolve(2), 3, Promise.resolve(4)]) {
+    sum = (sum + v) | 0;
+  }
+  return sum;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B41",
+            name: "arrow_this_chains",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+class Catalog {
+  constructor(n) {
+    this.minStock = 3;
+    this.taxRate = 7;
+    this.items = [];
+    for (var i = 0; i < n; i++) {
+      this.items.push({ id: i, price: (i * 97) % 500 + 1, stock: (i * 31) % 11, cat: i & 7 });
+    }
+  }
+  report(cat) {
+    var inCat = this.items.filter((it) => it.cat === cat && it.stock >= this.minStock);
+    var priced = inCat.map((it) => ({ id: it.id, total: it.price * (100 + this.taxRate), stock: it.stock }));
+    var value = priced.reduce((s, it) => (s + it.total * it.stock) | 0, this.taxRate);
+    var first = priced.find((it) => it.total > 400 * this.taxRate);
+    var scarce = inCat.some((it) => it.stock === this.minStock);
+    var all = inCat.every((it) => it.price > this.minStock - 3);
+    return (value + (first ? first.id : -1) + (scarce ? 1 : 0) + (all ? 2 : 0) + priced.length) | 0;
+  }
+}
+function run() {
+  var catalog = new Catalog(400);
+  var acc = 0;
+  for (var round = 0; round < 2400; round++) {
+    catalog.minStock = 1 + (round % 5);
+    acc = (acc * 31 + catalog.report(round & 7)) | 0;
+  }
+  return acc;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B42",
+            name: "event_emitter",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+class Emitter {
+  constructor() {
+    this.handlers = Object.create(null);
+  }
+  on(type, fn) {
+    (this.handlers[type] || (this.handlers[type] = [])).push(fn);
+    return () => this.off(type, fn);
+  }
+  off(type, fn) {
+    var list = this.handlers[type];
+    if (list) this.handlers[type] = list.filter((h) => h !== fn);
+  }
+  emit(type, ...args) {
+    var list = this.handlers[type];
+    if (!list) return 0;
+    for (const h of list.slice()) {
+      h.apply(this, args);
+    }
+    return list.length;
+  }
+}
+class Store extends Emitter {
+  constructor() {
+    super();
+    this.clicks = 0;
+    this.keys = 0;
+    this.scroll = 0;
+    this.on("click", (x, y) => { this.clicks = (this.clicks + x + y) | 0; });
+    this.on("key", (code) => { this.keys = (this.keys + code) | 0; });
+    this.on("scroll", (d) => { this.scroll = (this.scroll + d) | 0; });
+    this.on("scroll", function(d) { this.clicks = (this.clicks ^ d) | 0; });
+  }
+}
+function run() {
+  var store = new Store();
+  var delivered = 0;
+  var dispose = null;
+  for (var i = 0; i < 40000; i++) {
+    switch (i % 3) {
+      case 0: delivered += store.emit("click", i & 255, i & 63); break;
+      case 1: delivered += store.emit("key", 32 + (i % 90)); break;
+      default: delivered += store.emit("scroll", (i & 15) - 7);
+    }
+    if (i % 200 === 0) {
+      if (dispose) dispose();
+      dispose = store.on("key", (code) => { store.scroll = (store.scroll + (code & 3)) | 0; });
+    }
+    delivered += store.emit("missing", i);
+  }
+  return (store.clicks + store.keys * 3 + store.scroll * 7 + delivered) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B43",
+            name: "regex_named_groups",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function buildLog(n) {
+  var levels = ["INFO", "WARN", "ERROR", "DEBUG"];
+  var lines = [];
+  for (var i = 0; i < n; i++) {
+    lines.push("2024-" + String(1 + (i % 12)).padStart(2, "0") + "-" +
+      String(1 + (i % 28)).padStart(2, "0") + " [" + levels[i & 3] + "] user=u" + (i % 97) +
+      " latency=" + ((i * 53) % 900) + "ms");
+  }
+  return lines.join("\n");
+}
+var LOG = buildLog(4000);
+function run() {
+  var sum = 0;
+  var line = /(?<year>\d{4})-(?<month>\d\d)-(?<day>\d\d) \[(?<level>[A-Z]+)\]/g;
+  var m;
+  while ((m = line.exec(LOG)) !== null) {
+    sum = (sum + Number(m.groups.month) * 31 + Number(m.groups.day) + m.groups.level.length) | 0;
+  }
+  for (const hit of LOG.matchAll(/user=u(?<user>\d+) latency=(?<ms>\d+)ms/g)) {
+    sum = (sum * 3 + Number(hit.groups.user) + Number(hit.groups.ms)) | 0;
+  }
+  var iso = LOG.replace(/(?<y>\d{4})-(?<mo>\d\d)-(?<d>\d\d)/g, "$<d>/$<mo>/$<y>");
+  for (var i = 0; i < iso.length; i += 101) {
+    sum = (sum * 31 + iso.charCodeAt(i)) | 0;
+  }
+  return (sum + iso.split("\n").filter((l) => /ERROR|WARN/.test(l)).length) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B44",
+            name: "regex_sticky_lexer",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+var PATTERN = /(?<ws>\s+)|(?<num>\d+(?:\.\d+)?)|(?<id>[A-Za-z_]\w*)|(?<str>"(?:[^"\\]|\\.)*")|(?<op>===|=>|<=|>=|&&|\|\||[{}()\[\];,.+\-*\/=<>!])/y;
+function buildCode(n) {
+  var out = [];
+  for (var i = 0; i < n; i++) {
+    out.push('const v' + i + ' = items.map((x) => x * ' + i + '.5 + "s\\"' + (i & 7) + '");\n');
+    out.push('if (v' + i + ' >= 10 && !done) { total = total + v' + i + '; }\n');
+  }
+  return out.join("");
+}
+var CODE = buildCode(500);
+function run() {
+  var counts = { ws: 0, num: 0, id: 0, str: 0, op: 0 };
+  var sum = 0;
+  PATTERN.lastIndex = 0;
+  var pos = 0;
+  while (pos < CODE.length) {
+    PATTERN.lastIndex = pos;
+    var m = PATTERN.exec(CODE);
+    if (m === null) throw new Error("lex error at " + pos);
+    var g = m.groups;
+    var kind = g.ws !== undefined ? "ws" : g.num !== undefined ? "num" :
+      g.id !== undefined ? "id" : g.str !== undefined ? "str" : "op";
+    counts[kind]++;
+    sum = (sum * 31 + m[0].length + m[0].charCodeAt(0)) | 0;
+    pos = PATTERN.lastIndex;
+  }
+  return (sum + counts.ws + counts.num * 3 + counts.id * 5 + counts.str * 7 + counts.op * 11) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B45",
+            name: "bigint_256_modmul",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+var P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+var GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+var GY = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+function modpow(base, exp, mod) {
+  var result = 1n;
+  while (exp > 0n) {
+    if (exp & 1n) result = (result * base) % mod;
+    base = (base * base) % mod;
+    exp >>= 1n;
+  }
+  return result;
+}
+function run() {
+  var a = GX;
+  var b = GY;
+  for (var i = 0; i < 5000; i++) {
+    a = (a * b) % P;
+    b = (b * b + a) % P;
+  }
+  var inv = modpow(a, P - 2n, P);
+  var one = (a * inv) % P;
+  var mix = a ^ (b >> 3n) ^ inv;
+  var sum = 0;
+  while (mix > 0n) {
+    sum = (sum * 31 + Number(mix & 0xffffffn)) | 0;
+    mix >>= 24n;
+  }
+  return (sum + Number(one)) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B46",
+            name: "array_queue_splice",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function run() {
+  var list = [];
+  for (var i = 0; i < 12000; i++) {
+    list.push((i * 131) % 1009);
+  }
+  var queue = list.slice(0, 3000);
+  var sum = 0;
+  var steps = 0;
+  while (queue.length > 0) {
+    var v = queue.shift();
+    sum = (sum + v) | 0;
+    if (steps++ < 30000 && (v & 3) !== 0) queue.push(v >> 1);
+  }
+  for (var k = 0; k < 1500; k++) {
+    var at = (k * 17) % list.length;
+    var removed = list.splice(at, 3, k, k + 1);
+    sum = (sum + removed[0] + removed.length) | 0;
+  }
+  for (var j = 0; j < list.length; j++) {
+    sum = (sum * 3 + list[j]) | 0;
+  }
+  var stack = [];
+  for (var s = 0; s < 3000; s++) {
+    stack.push(s);
+    if ((s & 3) === 3) sum = (sum + stack.pop() + stack.pop()) | 0;
+  }
+  return (sum + list.length + stack.indexOf(100) + stack.reverse()[0]) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B47",
+            name: "sort_numbers_objects",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function run() {
+  var seed = 7;
+  var nums = [];
+  var people = [];
+  for (var i = 0; i < 6000; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
+    var r = (seed >>> 8) % 100000;
+    nums.push(r);
+    people.push({ id: i, age: 18 + (r % 60), name: "p" + (r % 500), score: r / 100 });
+  }
+  nums.sort((a, b) => a - b);
+  var byText = nums.slice(0, 500).sort();
+  people.sort((a, b) => a.age - b.age || a.name.localeCompare(b.name) || a.id - b.id);
+  var sum = 0;
+  for (var j = 0; j < nums.length; j += 7) {
+    sum = (sum * 31 + nums[j]) | 0;
+  }
+  for (var t = 0; t < byText.length; t += 11) {
+    sum = (sum * 31 + byText[t]) | 0;
+  }
+  for (var k = 0; k < people.length; k += 13) {
+    sum = (sum * 31 + people[k].id + people[k].age) | 0;
+  }
+  return sum;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B48",
+            name: "matrix_dp_floodfill",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function multiply(a, b, n) {
+  var out = [];
+  for (var i = 0; i < n; i++) {
+    var row = new Array(n);
+    for (var j = 0; j < n; j++) {
+      var s = 0;
+      for (var k = 0; k < n; k++) {
+        s += a[i][k] * b[k][j];
+      }
+      row[j] = s % 10007;
+    }
+    out.push(row);
+  }
+  return out;
+}
+function editDistance(a, b) {
+  var dp = [];
+  for (var i = 0; i <= a.length; i++) {
+    dp.push([i]);
+  }
+  for (var j = 1; j <= b.length; j++) {
+    dp[0][j] = j;
+  }
+  for (var x = 1; x <= a.length; x++) {
+    for (var y = 1; y <= b.length; y++) {
+      var cost = a[x - 1] === b[y - 1] ? 0 : 1;
+      dp[x][y] = Math.min(dp[x - 1][y] + 1, dp[x][y - 1] + 1, dp[x - 1][y - 1] + cost);
+    }
+  }
+  return dp[a.length][b.length];
+}
+function floodFill(w, h) {
+  var grid = [];
+  for (var y = 0; y < h; y++) {
+    var row = [];
+    for (var x = 0; x < w; x++) {
+      row.push((x * 7 + y * 13) % 11 === 0 ? 1 : 0);
+    }
+    grid.push(row);
+  }
+  var label = 2;
+  var filled = 0;
+  for (var sy = 0; sy < h; sy++) {
+    for (var sx = 0; sx < w; sx++) {
+      if (grid[sy][sx] !== 0) continue;
+      var stack = [[sx, sy]];
+      grid[sy][sx] = label;
+      while (stack.length) {
+        var [cx, cy] = stack.pop();
+        filled++;
+        for (var [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          var nx = cx + dx, ny = cy + dy;
+          if (nx >= 0 && ny >= 0 && nx < w && ny < h && grid[ny][nx] === 0) {
+            grid[ny][nx] = label;
+            stack.push([nx, ny]);
+          }
+        }
+      }
+      label++;
+    }
+  }
+  return filled * 31 + label;
+}
+function run() {
+  var n = 72;
+  var a = [];
+  for (var i = 0; i < n; i++) {
+    a.push([]);
+    for (var j = 0; j < n; j++) {
+      a[i].push((i * j + i + 1) % 101);
+    }
+  }
+  var m = multiply(multiply(a, a, n), a, n);
+  var sum = 0;
+  for (var d = 0; d < n; d++) {
+    sum = (sum + m[d][d] + m[d][n - 1 - d]) | 0;
+  }
+  sum = (sum * 31 + editDistance("the quick brown fox jumps over the lazy dog".repeat(3), "pack my box with five dozen liquor jugs".repeat(3))) | 0;
+  return (sum * 31 + floodFill(120, 100)) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B49",
+            name: "parser_evaluator",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function tokenize(src) {
+  var tokens = [];
+  var i = 0;
+  while (i < src.length) {
+    var c = src.charCodeAt(i);
+    if (c === 32 || c === 10) {
+      i++;
+    } else if (c >= 48 && c <= 57) {
+      var n = 0;
+      while (i < src.length && (c = src.charCodeAt(i)) >= 48 && c <= 57) {
+        n = n * 10 + (c - 48);
+        i++;
+      }
+      tokens.push({ type: "num", value: n });
+    } else if (c >= 97 && c <= 122) {
+      var start = i;
+      while (i < src.length && (c = src.charCodeAt(i)) >= 97 && c <= 122) i++;
+      tokens.push({ type: "name", value: src.slice(start, i) });
+    } else {
+      tokens.push({ type: "punct", value: src[i++] });
+    }
+  }
+  tokens.push({ type: "eof", value: "" });
+  return tokens;
+}
+function parse(tokens) {
+  var pos = 0;
+  function peek() { return tokens[pos].value; }
+  function next() { return tokens[pos++]; }
+  function primary() {
+    var t = next();
+    if (t.type === "num") return { kind: "lit", value: t.value };
+    if (t.type === "name") return { kind: "ref", name: t.value };
+    if (t.value === "(") {
+      var inner = additive();
+      next();
+      return inner;
+    }
+    throw new SyntaxError(`unexpected ${t.value} at ${pos}`);
+  }
+  function term() {
+    var left = primary();
+    while (peek() === "*" || peek() === "%") {
+      var op = next().value;
+      left = { kind: "bin", op, left, right: primary() };
+    }
+    return left;
+  }
+  function additive() {
+    var left = term();
+    while (peek() === "+" || peek() === "-") {
+      var op = next().value;
+      left = { kind: "bin", op, left, right: term() };
+    }
+    return left;
+  }
+  var statements = [];
+  while (tokens[pos].type !== "eof") {
+    var name = next().value;
+    next();
+    statements.push({ name, expr: additive() });
+    next();
+  }
+  return statements;
+}
+function evaluate(node, env) {
+  switch (node.kind) {
+    case "lit": return node.value;
+    case "ref": return env[node.name] || 0;
+    default: {
+      var a = evaluate(node.left, env);
+      var b = evaluate(node.right, env);
+      if (node.op === "+") return (a + b) | 0;
+      if (node.op === "-") return (a - b) | 0;
+      if (node.op === "*") return Math.imul(a, b);
+      return b === 0 ? 0 : a % b;
+    }
+  }
+}
+function generate(n) {
+  var names = ["alpha", "beta", "gamma", "delta", "omega"];
+  var src = "";
+  for (var i = 0; i < n; i++) {
+    src += `${names[i % 5]} = (${names[(i + 1) % 5]} + ${i}) * ${(i % 9) + 2} - ${names[(i + 3) % 5]} % ${(i % 13) + 1};\n`;
+  }
+  return src;
+}
+function run() {
+  var program = parse(tokenize(generate(2000)));
+  var env = {};
+  var sum = 0;
+  for (var round = 0; round < 3; round++) {
+    for (const st of program) {
+      env[st.name] = evaluate(st.expr, env);
+      sum = (sum * 31 + env[st.name]) | 0;
+    }
+  }
+  return sum;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B50",
+            name: "map_set_weakmap_cache",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+class LruCache {
+  constructor(limit) {
+    this.limit = limit;
+    this.map = new Map();
+  }
+  get(key) {
+    var v = this.map.get(key);
+    if (v !== undefined) {
+      this.map.delete(key);
+      this.map.set(key, v);
+    }
+    return v;
+  }
+  set(key, value) {
+    this.map.set(key, value);
+    if (this.map.size > this.limit) {
+      this.map.delete(this.map.keys().next().value);
+    }
+  }
+}
+function run() {
+  var cache = new LruCache(256);
+  var meta = new WeakMap();
+  var nodes = [];
+  for (var n = 0; n < 200; n++) {
+    nodes.push({ id: n });
+  }
+  var sum = 0;
+  var hits = 0;
+  for (var i = 0; i < 30000; i++) {
+    var key = "item:" + ((i * i + 3 * i) % 701);
+    var v = cache.get(key);
+    if (v === undefined) {
+      cache.set(key, { key, len: key.length, at: i });
+    } else {
+      hits++;
+      sum = (sum + v.at + v.len) | 0;
+    }
+    var node = nodes[(i * 7) % nodes.length];
+    var info = meta.get(node);
+    if (!info) meta.set(node, info = { seen: 0 });
+    info.seen++;
+    sum = (sum + info.seen) | 0;
+  }
+  var live = new Set(nodes);
+  for (const node of live) {
+    if (node.id % 3 === 0) live.delete(node);
+    else if (node.id % 50 === 1) live.add({ id: node.id + 1000 });
+  }
+  for (const [k, val] of cache.map) {
+    if (val.at & 1) cache.map.delete(k);
+    else sum = (sum * 31 + val.at) | 0;
+  }
+  return (sum + hits * 3 + live.size * 5 + cache.map.size * 7) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B51",
+            name: "megamorphic_dictionary",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+var run = (function() {
+  function makeShapes() {
+    var out = [];
+    for (var i = 0; i < 48; i++) {
+      var o = {};
+      for (var p = 0; p < i % 12; p++) {
+        o["pad" + i + "_" + p] = p;
+      }
+      o.kind = i % 5;
+      o.width = i + 1;
+      o.height = (i * 3) % 17;
+      if (i & 1) o.depth = 2;
+      out.push(o);
+    }
+    return out;
+  }
+  var SHAPES = makeShapes();
+  function area(o) {
+    return (o.width * o.height * (o.depth || 1) + o.kind) | 0;
+  }
+  return function run() {
+    var sum = 0;
+    for (var i = 0; i < 100000; i++) {
+      sum = (sum + area(SHAPES[(i * 7) % 48])) | 0;
+    }
+    var dict = {};
+    var words = ["id", "name", "type", "value", "parent", "child", "next", "prev"];
+    for (var j = 0; j < 12000; j++) {
+      var key = words[j & 7] + "_" + (j % 311);
+      if (key in dict) dict[key] += 1;
+      else dict[key] = 1;
+      if (j % 5 === 0) delete dict[words[(j + 3) & 7] + "_" + ((j * 3) % 311)];
+    }
+    var keys = Object.keys(dict);
+    for (var k = 0; k < keys.length; k++) {
+      sum = (sum * 31 + dict[keys[k]] + keys[k].length) | 0;
+    }
+    var counted = 0;
+    for (var name in dict) {
+      if (Object.prototype.hasOwnProperty.call(dict, name)) counted++;
+    }
+    return (sum + counted) | 0;
+  };
+})();
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B52",
+            name: "immutable_reducer",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function reducer(state, action) {
+  switch (action.type) {
+    case "add":
+      return { ...state, todos: [...state.todos, { id: action.id, title: "todo " + action.id, done: false }] };
+    case "toggle":
+      return { ...state, todos: state.todos.map((t) => t.id === action.id ? { ...t, done: !t.done } : t) };
+    case "remove":
+      return { ...state, todos: state.todos.filter((t) => t.id !== action.id) };
+    case "filter": {
+      const { filter, ...rest } = state;
+      return { ...rest, filter: action.value };
+    }
+    default:
+      return state;
+  }
+}
+function select(state) {
+  const [first = null, ...others] = state.todos.filter((t) =>
+    state.filter === "all" || (state.filter === "done") === t.done);
+  return { first, count: others.length + (first ? 1 : 0) };
+}
+function run() {
+  var state = { todos: [], filter: "all", user: { name: "a", prefs: { theme: "dark" } } };
+  var sum = 0;
+  var nextId = 0;
+  var filters = ["all", "done", "open"];
+  for (var i = 0; i < 1500; i++) {
+    var action;
+    if (i % 3 === 0 || state.todos.length < 5) action = { type: "add", id: nextId++ };
+    else if (i % 7 === 0) action = { type: "remove", id: state.todos[i % state.todos.length].id };
+    else if (i % 11 === 0) action = { type: "filter", value: filters[i % 3] };
+    else action = { type: "toggle", id: state.todos[(i * 13) % state.todos.length].id };
+    state = reducer(state, action);
+    const { first, count } = select(state);
+    sum = (sum * 31 + count + (first ? first.id : 0)) | 0;
+  }
+  return (sum + state.todos.length + state.user.prefs.theme.length) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B53",
+            name: "vdom_diff_patch",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function h(tag, props, ...children) {
+  return { tag, props: props || {}, children };
+}
+function view(state) {
+  return h("ul", { class: "list", "data-n": state.rows.length },
+    ...state.rows.map((r) =>
+      h("li", { key: r.id, class: r.id === state.selected ? "on" : "off" },
+        h("span", null, r.label),
+        h("b", { title: "v" + r.value }, String(r.value)))));
+}
+function create(vnode, stats) {
+  if (typeof vnode === "string") return { text: vnode };
+  stats.created++;
+  var el = { tag: vnode.tag, attrs: {}, nodes: [] };
+  for (var k in vnode.props) el.attrs[k] = vnode.props[k];
+  for (const c of vnode.children) el.nodes.push(create(c, stats));
+  return el;
+}
+function patch(el, prev, next, stats) {
+  if (typeof next === "string" || typeof prev === "string") {
+    if (prev !== next) {
+      stats.text++;
+      return create(next, stats);
+    }
+    return el;
+  }
+  if (prev.tag !== next.tag) return create(next, stats);
+  for (var k in next.props) {
+    if (prev.props[k] !== next.props[k]) {
+      el.attrs[k] = next.props[k];
+      stats.attrs++;
+    }
+  }
+  for (var old in prev.props) {
+    if (!(old in next.props)) delete el.attrs[old];
+  }
+  var len = next.children.length;
+  for (var i = 0; i < len; i++) {
+    el.nodes[i] = i < prev.children.length
+      ? patch(el.nodes[i], prev.children[i], next.children[i], stats)
+      : create(next.children[i], stats);
+  }
+  el.nodes.length = len;
+  return el;
+}
+function run() {
+  var stats = { created: 0, text: 0, attrs: 0 };
+  var state = { selected: 0, rows: [] };
+  for (var i = 0; i < 100; i++) {
+    state.rows.push({ id: i, label: "row " + i, value: i });
+  }
+  var prev = view(state);
+  var root = create(prev, stats);
+  for (var frame = 1; frame <= 100; frame++) {
+    var rows = state.rows.map((r) => (r.id + frame) % 9 === 0 ? { ...r, value: r.value + frame } : r);
+    if (frame % 10 === 0) rows = rows.slice(5);
+    if (frame % 7 === 0) rows = rows.concat({ id: 1000 + frame, label: "new " + frame, value: frame });
+    state = { selected: (frame * 3) % 100, rows };
+    var next = view(state);
+    root = patch(root, prev, next, stats);
+    prev = next;
+  }
+  var sum = (stats.created * 31 + stats.text * 7 + stats.attrs) | 0;
+  for (const li of root.nodes) {
+    sum = (sum * 31 + li.attrs.class.length + li.nodes[1].nodes[0].text.length + li.attrs.key) | 0;
+  }
+  return sum;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B54",
+            name: "class_private_accessors",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+class Shape {
+  static count = 0;
+  static create(kind, size) {
+    Shape.count++;
+    return kind === 0 ? new Square(size) : kind === 1 ? new Circle(size) : new Cube(size);
+  }
+  #size;
+  #hits = 0;
+  constructor(size) {
+    this.#size = size;
+  }
+  get size() {
+    return this.#size;
+  }
+  set size(v) {
+    this.#size = v > 100 ? 1 : v;
+  }
+  get hits() {
+    return this.#hits;
+  }
+  #touch() {
+    this.#hits++;
+  }
+  area() {
+    this.#touch();
+    return this.#size;
+  }
+  describe() {
+    return "shape";
+  }
+}
+class Square extends Shape {
+  area() {
+    return super.area() * this.size;
+  }
+  describe() {
+    return "square:" + super.describe();
+  }
+}
+class Circle extends Shape {
+  area() {
+    return (super.area() * this.size * 355 / 113) | 0;
+  }
+}
+class Cube extends Square {
+  #faces = 6;
+  area() {
+    return super.area() * this.#faces;
+  }
+  describe() {
+    return "cube:" + super.describe();
+  }
+}
+function run() {
+  Shape.count = 0;
+  var shapes = [];
+  for (var i = 0; i < 300; i++) {
+    shapes.push(Shape.create(i % 3, 1 + (i % 50)));
+  }
+  var sum = 0;
+  for (var round = 0; round < 1800; round++) {
+    for (var j = 0; j < shapes.length; j++) {
+      var s = shapes[j];
+      sum = (sum + s.area()) | 0;
+      s.size = s.size + 1;
+    }
+  }
+  for (const s of shapes) {
+    sum = (sum * 31 + s.hits + s.size + s.describe().length) | 0;
+  }
+  return (sum + Shape.count) | 0;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B55",
+            name: "tree_recursion",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+var run = (function() {
+  function height(n) {
+    return n === null ? 0 : n.height;
+  }
+  function make(key, left, right) {
+    return { key, left, right, height: 1 + Math.max(height(left), height(right)) };
+  }
+  function rotate(key, left, right) {
+    var hl = height(left), hr = height(right);
+    if (hl > hr + 1) {
+      if (height(left.left) >= height(left.right)) {
+        return make(left.key, left.left, make(key, left.right, right));
+      }
+      return make(left.right.key, make(left.key, left.left, left.right.left), make(key, left.right.right, right));
+    }
+    if (hr > hl + 1) {
+      if (height(right.right) >= height(right.left)) {
+        return make(right.key, make(key, left, right.left), right.right);
+      }
+      return make(right.left.key, make(key, left, right.left.left), make(right.key, right.left.right, right.right));
+    }
+    return make(key, left, right);
+  }
+  function insert(node, key) {
+    if (node === null) return make(key, null, null);
+    if (key < node.key) return rotate(node.key, insert(node.left, key), node.right);
+    if (key > node.key) return rotate(node.key, node.left, insert(node.right, key));
+    return node;
+  }
+  function walk(node, visit, depth) {
+    if (node === null) return;
+    walk(node.left, visit, depth + 1);
+    visit(node.key, depth);
+    walk(node.right, visit, depth + 1);
+  }
+  class Num {
+    constructor(v) { this.v = v; }
+    eval() { return this.v; }
+  }
+  class Add {
+    constructor(a, b) { this.a = a; this.b = b; }
+    eval() { return (this.a.eval() + this.b.eval()) | 0; }
+  }
+  class Mul {
+    constructor(a, b) { this.a = a; this.b = b; }
+    eval() { return Math.imul(this.a.eval(), this.b.eval()); }
+  }
+  class Neg {
+    constructor(a) { this.a = a; }
+    eval() { return -this.a.eval() | 0; }
+  }
+  function build(depth, seed) {
+    if (depth === 0) return new Num(seed % 13);
+    switch (seed % 3) {
+      case 0: return new Add(build(depth - 1, seed * 2 + 1), build(depth - 1, seed + 3));
+      case 1: return new Mul(build(depth - 1, seed + 1), build(depth - 1, seed * 2 + 5));
+      default: return new Neg(build(depth - 1, seed + 2));
+    }
+  }
+  return function run() {
+    var root = null;
+    for (var i = 0; i < 8000; i++) {
+      root = insert(root, (i * 7919) % 100003);
+    }
+    var sum = 0;
+    walk(root, (key, depth) => { sum = (sum * 31 + key + depth) | 0; }, 0);
+    var expr = build(14, 1);
+    for (var r = 0; r < 40; r++) {
+      sum = (sum * 31 + expr.eval()) | 0;
+    }
+    return (sum + root.height) | 0;
+  };
+})();
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B56",
+            name: "sha256",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+var run = (function() {
+  var K = new Uint32Array(64);
+  var H0 = new Uint32Array(8);
+  (function() {
+    var primes = [];
+    for (var n = 2; primes.length < 64; n++) {
+      if (primes.every((p) => n % p !== 0)) primes.push(n);
+    }
+    for (var i = 0; i < 64; i++) {
+      K[i] = (Math.pow(primes[i], 1 / 3) % 1) * 4294967296;
+      if (i < 8) H0[i] = (Math.sqrt(primes[i]) % 1) * 4294967296;
+    }
+  })();
+  function rotr(x, n) {
+    return (x >>> n) | (x << (32 - n));
+  }
+  function sha256(data) {
+    var len = data.length;
+    var blocks = ((len + 8) >> 6) + 1;
+    var words = new Uint32Array(blocks * 16);
+    for (var i = 0; i < len; i++) {
+      words[i >> 2] |= data[i] << (24 - (i & 3) * 8);
+    }
+    words[len >> 2] |= 0x80 << (24 - (len & 3) * 8);
+    words[blocks * 16 - 1] = len * 8;
+    var h = Uint32Array.from(H0);
+    var w = new Int32Array(64);
+    for (var off = 0; off < words.length; off += 16) {
+      var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+      for (var t = 0; t < 64; t++) {
+        if (t < 16) {
+          w[t] = words[off + t];
+        } else {
+          var x = w[t - 15], y = w[t - 2];
+          var s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3);
+          var s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10);
+          w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+        }
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var t1 = (hh + S1 + ch + K[t] + w[t]) | 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        hh = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + S0 + maj) | 0;
+      }
+      h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    return h;
+  }
+  return function run() {
+    var data = new Uint8Array(65536);
+    for (var i = 0; i < data.length; i++) {
+      data[i] = (i * 31 + (i >> 5)) & 255;
+    }
+    var sum = 0;
+    for (var round = 0; round < 6; round++) {
+      var digest = sha256(data);
+      for (var k = 0; k < 8; k++) {
+        sum = (sum * 31 + digest[k]) | 0;
+        data[k * 4] = digest[k] & 255;
+      }
+    }
+    return sum;
+  };
+})();
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B57",
+            name: "lz_compress_bytes",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function compress(src, out) {
+  var head = new Int32Array(4096).fill(-1);
+  var ip = 0, op = 0, lit = 0;
+  function flush(end) {
+    while (lit < end) {
+      var n = Math.min(end - lit, 128);
+      out[op++] = n - 1;
+      for (var i = 0; i < n; i++) out[op++] = src[lit++];
+    }
+  }
+  while (ip + 3 < src.length) {
+    var h = ((src[ip] << 6) ^ (src[ip + 1] << 3) ^ src[ip + 2]) & 4095;
+    var ref = head[h];
+    head[h] = ip;
+    var len = 0;
+    if (ref >= 0 && ip - ref < 65536) {
+      while (len < 130 && ip + len < src.length && src[ref + len] === src[ip + len]) len++;
+    }
+    if (len >= 4) {
+      flush(ip);
+      var dist = ip - ref;
+      out[op++] = 128 | (len - 4);
+      out[op++] = dist >> 8;
+      out[op++] = dist & 255;
+      ip += len;
+      lit = ip;
+    } else {
+      ip++;
+    }
+  }
+  flush(src.length);
+  return op;
+}
+function decompress(src, n, out) {
+  var ip = 0, op = 0;
+  while (ip < n) {
+    var c = src[ip++];
+    if (c < 128) {
+      for (var i = 0; i <= c; i++) out[op++] = src[ip++];
+    } else {
+      var len = (c & 127) + 4;
+      var dist = (src[ip] << 8) | src[ip + 1];
+      ip += 2;
+      for (var j = 0; j < len; j++, op++) out[op] = out[op - dist];
+    }
+  }
+  return op;
+}
+function run() {
+  var words = ["the ", "engine ", "runs ", "bytes ", "fast ", "loop ", "code ", "data "];
+  var input = new Uint8Array(250000);
+  var p = 0, seed = 1;
+  while (p < input.length) {
+    seed = (Math.imul(seed, 1103515245) + 12345) | 0;
+    var w = words[(seed >>> 16) & 7];
+    for (var i = 0; i < w.length && p < input.length; i++) input[p++] = w.charCodeAt(i);
+    if (((seed >>> 8) & 15) === 0 && p < input.length) input[p++] = seed & 255;
+  }
+  var packed = new Uint8Array(320000);
+  var size = compress(input, packed);
+  var back = new Uint8Array(input.length);
+  var n = decompress(packed, size, back);
+  var sum = (size * 31 + n) | 0;
+  for (var k = 0; k < input.length; k++) {
+    if (back[k] !== input[k]) return -1;
+  }
+  for (var j = 0; j < size; j += 17) sum = (sum * 31 + packed[j]) | 0;
+  return sum;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B58",
+            name: "date_number_format",
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel: Some(4_000_000_000),
+            source: r#"
+function run() {
+  var sum = 0;
+  var base = 1700000000000;
+  function mix(s) {
+    for (var i = 0; i < s.length; i++) sum = (sum * 31 + s.charCodeAt(i)) | 0;
+  }
+  for (var i = 0; i < 1500; i++) {
+    var d = new Date(base + i * 86461000);
+    var iso = d.toISOString();
+    mix(d.getUTCFullYear() + "/" + (d.getUTCMonth() + 1) + "/" + d.getUTCDate() + " " + d.getUTCDay());
+    sum = (sum + (Date.parse(iso) - d.getTime()) + Date.UTC(2000, i % 12, 1) % 1000003) | 0;
+    var price = (i * 7919 % 100000) / 7;
+    var text = price.toFixed(2);
+    sum = (sum + Math.round(parseFloat(text) * 100) + parseInt(text, 10)) | 0;
+    var hex = (i * 2654435761 >>> 0).toString(16).padStart(8, "0");
+    sum = (sum + parseInt(hex, 16) % 9973 + parseInt((i * 31).toString(36), 36)) | 0;
+    mix(hex + (i & 255).toString(2) + Number("0x" + hex.slice(0, 4)) + String(price).slice(0, 8));
+    mix(iso.slice(11, 19));
+  }
+  return sum;
+}
+run();
+"#
+            .to_owned(),
+        },
+        BenchSpec {
+            id: "B59",
+            name: "large_heap_churn",
+            max_heap_bytes: 256 * 1024 * 1024,
+            fuel: Some(4_000_000_000),
+            source: r#"
+var run = (function() {
+  var COUNT = 60000;
+  function makeRecord(i) {
+    return { id: i, name: "record-" + i, tags: [i & 7, i & 31], meta: { score: (i * 37) % 1000, latest: null } };
+  }
+  var RETAINED = [];
+  var INDEX = new Map();
+  for (var r = 0; r < COUNT; r++) {
+    var rec = makeRecord(r);
+    RETAINED.push(rec);
+    INDEX.set(rec.name, rec);
+  }
+  return function run() {
+    var sum = 0;
+    for (var i = 0; i < 30000; i++) {
+      var slot = (i * 7919) % COUNT;
+      var event = { seq: i, payload: [i, i + 1, i + 2], note: "e" + (i & 1023) };
+      var target = RETAINED[slot];
+      target.meta.latest = event;
+      sum = (sum + target.meta.score + target.tags[1] + target.meta.latest.payload[2] + event.note.length) | 0;
+      if ((i & 15) === 0) {
+        var fresh = makeRecord(slot);
+        RETAINED[slot] = fresh;
+        INDEX.set(fresh.name, fresh);
+      }
+      if ((i & 63) === 0) {
+        sum = (sum + INDEX.get("record-" + ((i * 13) % COUNT)).id) | 0;
+      }
+    }
+    return sum;
+  };
+})();
+run();
+"#
+            .to_owned(),
+        },
     ]
+}
+
+/// Returns the checksum V8 computes for a row from `B38` on.
+fn expected_checksum(id: &str) -> Option<i32> {
+    match id {
+        "B38" => Some(2_208_105),
+        "B39" => Some(1_820_395_400),
+        "B40" => Some(445_903_286),
+        "B41" => Some(-301_417_048),
+        "B42" => Some(3_279_884),
+        "B43" => Some(1_065_989_215),
+        "B44" => Some(1_661_118_705),
+        "B45" => Some(1_661_741_262),
+        "B46" => Some(317_205_244),
+        "B47" => Some(2_111_029_136),
+        "B48" => Some(702_260_332),
+        "B49" => Some(-328_756_307),
+        "B50" => Some(1_924_372_361),
+        "B51" => Some(581_063_024),
+        "B52" => Some(770_467_194),
+        "B53" => Some(2_118_496_002),
+        "B54" => Some(-1_638_509_918),
+        "B55" => Some(-196_045_001),
+        "B56" => Some(-1_710_191_340),
+        "B57" => Some(161_085_218),
+        "B58" => Some(1_546_495_530),
+        "B59" => Some(479_161_052),
+        _ => None,
+    }
 }
 
 fn make_config(spec: &BenchSpec, sync_jit: bool) -> VmConfig {
@@ -1392,6 +2689,7 @@ fn make_config(spec: &BenchSpec, sync_jit: bool) -> VmConfig {
 enum BenchMode {
     Fresh,
     Warm,
+    Steady,
 }
 
 impl BenchMode {
@@ -1399,6 +2697,7 @@ impl BenchMode {
         match self {
             Self::Fresh => "fresh",
             Self::Warm => "warm",
+            Self::Steady => "steady",
         }
     }
 }
@@ -1688,6 +2987,7 @@ fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool, bool, bool), S
             "--sync-jit" => sync_jit = true,
             "--fresh" => mode = BenchMode::Fresh,
             "--warm" => mode = BenchMode::Warm,
+            "--steady" => mode = BenchMode::Steady,
             "--profile" => profile = true,
             "--count-allocs" => count_allocs = true,
             "--filter" => {
@@ -1705,72 +3005,228 @@ fn parse_args() -> Result<(bool, BenchMode, Option<String>, bool, bool, bool), S
     Ok((jit_enabled, mode, filter, profile, sync_jit, count_allocs))
 }
 
-fn main() -> Result<(), String> {
-    let (jit_enabled, mode, filter, profile, sync_jit, count_allocs) = parse_args()?;
-    let benchmarks = build_benchmarks();
+/// Command-line options that affect how one row is measured.
+#[derive(Clone, Copy)]
+struct RunOptions {
+    jit_enabled: bool,
+    mode: BenchMode,
+    sync_jit: bool,
+}
 
-    println!(
-        "ecmar perf_bench (mode={}, jit_enabled={jit_enabled}, warmup={WARMUP_RUNS}, runs={MEASURED_RUNS})",
-        mode.as_str()
-    );
-    if profile {
-        println!(
-            "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12} {:>8} {:>8} {:>8} {:>4} {:>4} {:>4} {:>4} {:>4}",
-            "id",
-            "name",
-            "median_ms",
-            "min_ms",
-            "max_ms",
-            "jit_comp",
-            "jit_exec",
-            "ic_hits",
-            "ic_miss",
-            "gc",
-            "live_kb",
-            "checksum",
-            "jit_ms",
-            "fg_ms",
-            "bg_ms",
-            "t1",
-            "t2",
-            "inst",
-            "disc",
-            "fail"
-        );
-        if count_allocs {
-            print!(" {:>12} {:>10}", "allocs", "alloc_kb");
+/// Measured samples of one row.
+#[derive(Default)]
+struct RowSamples {
+    checksum: String,
+    expected_bits: Option<u64>,
+    ms: Vec<f64>,
+    alloc_calls: Vec<u64>,
+    alloc_bytes: Vec<u64>,
+    stats: VmStats,
+    live_bytes: usize,
+}
+
+impl RowSamples {
+    /// Checks `val` against the row's first result and the V8 checksum, if one is recorded.
+    fn check(&mut self, spec: &BenchSpec, val: JsValue) -> Result<(), String> {
+        let bits = val.to_bits();
+        match self.expected_bits {
+            Some(expected) if expected != bits => Err(format!(
+                "ChecksumMismatch:got={},first={}",
+                format_checksum(val),
+                self.checksum
+            )),
+            Some(_) => Ok(()),
+            None => {
+                self.expected_bits = Some(bits);
+                self.checksum = format_checksum(val);
+                match expected_checksum(spec.id) {
+                    Some(want) if val.as_number() != Some(f64::from(want)) => Err(format!(
+                        "ChecksumMismatch:got={},want={want}",
+                        self.checksum
+                    )),
+                    _ => Ok(()),
+                }
+            }
         }
-        println!();
-    } else {
-        println!(
-            "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12}",
-            "id",
-            "name",
-            "median_ms",
-            "min_ms",
-            "max_ms",
-            "jit_comp",
-            "jit_exec",
-            "ic_hits",
-            "ic_miss",
-            "gc",
-            "live_kb",
-            "checksum"
-        );
-        if count_allocs {
-            print!(" {:>12} {:>10}", "allocs", "alloc_kb");
-        }
-        println!();
     }
 
-    let mut sum_median_ms = 0.0_f64;
+    fn record(&mut self, ms: f64, allocs: (u64, u64), stats: VmStats, live_bytes: usize) {
+        self.ms.push(ms);
+        self.alloc_calls.push(allocs.0);
+        self.alloc_bytes.push(allocs.1);
+        self.stats = stats;
+        self.live_bytes = live_bytes;
+    }
+}
+
+/// The result, wall time and allocations of one timed run.
+struct TimedRun {
+    value: JsValue,
+    ms: f64,
+    allocs: (u64, u64),
+}
+
+/// Evaluates `script` and times it. An async script is timed until its microtasks drain;
+/// its settled value is read back after the clock stops.
+fn timed_run(realm: &mut Realm, script: &str, is_async: bool) -> Result<TimedRun, String> {
+    let alloc_before = alloc_snapshot();
+    let start = Instant::now();
+    let mut res = realm.eval(script);
+    if is_async && res.is_ok() {
+        res = realm.drain_microtasks().and(res);
+    }
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    let allocs = alloc_delta(alloc_before);
+    if is_async && res.is_ok() {
+        res = realm.eval(ASYNC_SETTLE);
+    }
+    let value = res.map_err(|err| error_variant(&err).to_owned())?;
+    Ok(TimedRun { value, ms, allocs })
+}
+
+/// Returns the script that defines the row and runs it once.
+fn first_script(spec: &BenchSpec) -> String {
+    if !spec.source.contains(ASYNC_MARKER) {
+        return spec.source.clone();
+    }
+    let trimmed = spec.source.trim_end();
+    let body = trimmed.strip_suffix("run();").unwrap_or(trimmed);
+    format!("{body}\nvar __out, __err;\n{ASYNC_START}")
+}
+
+fn new_realm(spec: &BenchSpec, options: RunOptions) -> Result<Realm, String> {
+    let mut realm = Realm::with_config(make_config(spec, options.sync_jit))
+        .map_err(|err| format!("RealmInit:{}", error_variant(&err)))?;
+    realm.set_jit_enabled(options.jit_enabled);
+    Ok(realm)
+}
+
+/// Measures one row. The error is the text printed inside `ERR(..)` and has no spaces.
+fn measure_row(spec: &BenchSpec, options: RunOptions) -> Result<RowSamples, String> {
+    let mut row = RowSamples::default();
+
+    if spec.id == "B25" {
+        let sources: Vec<String> = (0..IFRAME_CHURN_COUNT)
+            .map(build_iframe_churn_source)
+            .collect();
+        for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
+            let alloc_before = alloc_snapshot();
+            let run = run_iframe_churn(spec, &sources, options.jit_enabled, options.sync_jit)
+                .map_err(|_| "HostSetup".to_owned())?
+                .map_err(str::to_owned)?;
+            let allocs = alloc_delta(alloc_before);
+            row.check(spec, run.checksum)?;
+            if run_idx >= WARMUP_RUNS {
+                row.record(run.elapsed_ms, allocs, run.stats, run.peak_live_bytes);
+            }
+        }
+        return Ok(row);
+    }
+
+    let is_async = spec.source.contains(ASYNC_MARKER);
+    let first = first_script(spec);
+
+    if options.mode == BenchMode::Fresh {
+        for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
+            let mut realm = new_realm(spec, options)?;
+            let run = timed_run(&mut realm, &first, is_async)?;
+            row.check(spec, run.value)?;
+            if run_idx >= WARMUP_RUNS {
+                row.record(run.ms, run.allocs, realm.stats(), realm.live_bytes());
+            }
+        }
+        return Ok(row);
+    }
+
+    let fuel = spec.fuel;
+    let mut realm = new_realm(spec, options)?;
+    let setup = timed_run(&mut realm, &first, is_async)?;
+    row.check(spec, setup.value)?;
+
+    let again = if is_async { ASYNC_START } else { "run();" };
+    let repeat = |realm: &mut Realm| {
+        if let Some(f) = fuel {
+            realm.set_fuel(f);
+        }
+        timed_run(realm, again, is_async)
+    };
+
+    let measured = if options.mode == BenchMode::Steady {
+        let begin = Instant::now();
+        let mut warmups = 0;
+        while warmups < STEADY_WARMUP_RUNS
+            || begin.elapsed().as_secs_f64() * 1000.0 < STEADY_WARMUP_MS
+        {
+            let run = repeat(&mut realm)?;
+            row.check(spec, run.value)?;
+            warmups += 1;
+        }
+        STEADY_MEASURED_RUNS
+    } else {
+        MEASURED_RUNS
+    };
+
+    for _ in 0..measured {
+        let run = repeat(&mut realm)?;
+        row.check(spec, run.value)?;
+        row.record(run.ms, run.allocs, realm.stats(), realm.live_bytes());
+    }
+    Ok(row)
+}
+
+fn main() -> Result<(), String> {
+    let (jit_enabled, mode, filter, profile, sync_jit, count_allocs) = parse_args()?;
+    let options = RunOptions {
+        jit_enabled,
+        mode,
+        sync_jit,
+    };
+    let benchmarks = build_benchmarks();
+
+    let (warmup, runs) = if mode == BenchMode::Steady {
+        (STEADY_WARMUP_RUNS, STEADY_MEASURED_RUNS)
+    } else {
+        (WARMUP_RUNS, MEASURED_RUNS)
+    };
+    println!(
+        "ecmar perf_bench (mode={}, jit_enabled={jit_enabled}, warmup={warmup}, runs={runs})",
+        mode.as_str()
+    );
+    print!(
+        "{:<4} {:<22} {:>10} {:>10} {:>10} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9} {:>12}",
+        "id",
+        "name",
+        "median_ms",
+        "min_ms",
+        "max_ms",
+        "jit_comp",
+        "jit_exec",
+        "ic_hits",
+        "ic_miss",
+        "gc",
+        "live_kb",
+        "checksum"
+    );
+    if profile {
+        print!(
+            " {:>8} {:>8} {:>8} {:>4} {:>4} {:>4} {:>4} {:>4}",
+            "jit_ms", "fg_ms", "bg_ms", "t1", "t2", "inst", "disc", "fail"
+        );
+    }
+    if count_allocs {
+        print!(" {:>12} {:>10}", "allocs", "alloc_kb");
+    }
+    println!();
+
+    let mut sum_base_ms = 0.0_f64;
+    let mut sum_new_ms = 0.0_f64;
     let mut sum_jit_ms = 0.0_f64;
     let mut sum_fg_ms = 0.0_f64;
     let mut sum_bg_ms = 0.0_f64;
     let mut sum_allocs = 0_u64;
 
     let mut selected = 0;
-    let mut failures = 0;
+    let mut failed_ids = Vec::new();
     for spec in &benchmarks {
         if let Some(f) = &filter
             && !spec.id.contains(f.as_str())
@@ -1780,164 +3236,49 @@ fn main() -> Result<(), String> {
         }
 
         selected += 1;
-        let mut failed: Option<&'static str> = None;
-        let mut expected_bits: Option<u64> = None;
-        let mut checksum = String::new();
-        let mut samples_ms = Vec::with_capacity(MEASURED_RUNS);
-        let mut last_stats = None;
-        let mut last_live_bytes = 0usize;
-        let mut alloc_calls_samples: Vec<u64> = Vec::with_capacity(MEASURED_RUNS);
-        let mut alloc_bytes_samples: Vec<u64> = Vec::with_capacity(MEASURED_RUNS);
-
-        if spec.id == "B25" {
-            let sources: Vec<String> = (0..IFRAME_CHURN_COUNT)
-                .map(build_iframe_churn_source)
-                .collect();
-            for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
-                let alloc_before = alloc_snapshot();
-                let churn = run_iframe_churn(spec, &sources, jit_enabled, sync_jit)?;
-                let alloc_used = alloc_delta(alloc_before);
-                match churn {
-                    Ok(run) => {
-                        let bits = run.checksum.to_bits();
-                        if let Some(expected) = expected_bits {
-                            if bits != expected {
-                                failed = Some("ChecksumMismatch");
-                                break;
-                            }
-                        } else {
-                            expected_bits = Some(bits);
-                            checksum = format_checksum(run.checksum);
-                        }
-                        if run_idx >= WARMUP_RUNS {
-                            samples_ms.push(run.elapsed_ms);
-                            alloc_calls_samples.push(alloc_used.0);
-                            alloc_bytes_samples.push(alloc_used.1);
-                            last_stats = Some(run.stats);
-                            last_live_bytes = run.peak_live_bytes;
-                        }
-                    }
-                    Err(variant) => {
-                        failed = Some(variant);
-                        break;
-                    }
-                }
+        // An engine panic must not hide the remaining rows.
+        let outcome = catch_unwind(AssertUnwindSafe(|| measure_row(spec, options)))
+            .unwrap_or_else(|_| Err("Panic".to_owned()));
+        let mut row = match outcome {
+            Ok(row) => row,
+            Err(reason) => {
+                failed_ids.push(spec.id);
+                println!("{:<4} {:<22} ERR({reason})", spec.id, spec.name);
+                continue;
             }
+        };
+
+        row.ms.sort_by(f64::total_cmp);
+        let min_ms = row.ms.first().copied().unwrap_or(0.0);
+        let median_ms = row.ms.get(row.ms.len() / 2).copied().unwrap_or(0.0);
+        let max_ms = row.ms.last().copied().unwrap_or(0.0);
+        if spec.id <= LAST_BASE_ID {
+            sum_base_ms += median_ms;
         } else {
-            match mode {
-                BenchMode::Fresh => {
-                    for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
-                        let cfg = make_config(spec, sync_jit);
-                        let mut realm = Realm::with_config(cfg).map_err(|err| {
-                            format!("failed to create realm for {}: {err}", spec.id)
-                        })?;
-                        realm.set_jit_enabled(jit_enabled);
-
-                        let alloc_before = alloc_snapshot();
-                        let start = Instant::now();
-                        let res = realm.eval(&spec.source);
-                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                        let alloc_used = alloc_delta(alloc_before);
-
-                        match res {
-                            Ok(val) => {
-                                let bits = val.to_bits();
-                                if let Some(expected) = expected_bits {
-                                    if bits != expected {
-                                        failed = Some("ChecksumMismatch");
-                                        break;
-                                    }
-                                } else {
-                                    expected_bits = Some(bits);
-                                    checksum = format_checksum(val);
-                                }
-                                if run_idx >= WARMUP_RUNS {
-                                    samples_ms.push(elapsed_ms);
-                                    alloc_calls_samples.push(alloc_used.0);
-                                    alloc_bytes_samples.push(alloc_used.1);
-                                    last_stats = Some(realm.stats());
-                                    last_live_bytes = realm.live_bytes();
-                                }
-                            }
-                            Err(err) => {
-                                failed = Some(error_variant(&err));
-                                break;
-                            }
-                        }
-                    }
-                }
-                BenchMode::Warm => {
-                    let cfg = make_config(spec, sync_jit);
-                    let fuel = spec.fuel.map(|_| cfg.fuel);
-                    let mut realm = Realm::with_config(cfg)
-                        .map_err(|err| format!("failed to create realm for {}: {err}", spec.id))?;
-                    realm.set_jit_enabled(jit_enabled);
-
-                    match realm.eval(&spec.source) {
-                        Ok(val) => {
-                            expected_bits = Some(val.to_bits());
-                            checksum = format_checksum(val);
-                        }
-                        Err(err) => {
-                            failed = Some(error_variant(&err));
-                        }
-                    }
-
-                    if failed.is_none() {
-                        for _ in 0..MEASURED_RUNS {
-                            if let Some(f) = fuel {
-                                realm.set_fuel(f);
-                            }
-                            let alloc_before = alloc_snapshot();
-                            let start = Instant::now();
-                            let res = realm.eval("run();");
-                            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                            let alloc_used = alloc_delta(alloc_before);
-
-                            match res {
-                                Ok(val) => {
-                                    let bits = val.to_bits();
-                                    if let Some(expected) = expected_bits
-                                        && bits != expected
-                                    {
-                                        failed = Some("ChecksumMismatch");
-                                        break;
-                                    }
-                                    samples_ms.push(elapsed_ms);
-                                    alloc_calls_samples.push(alloc_used.0);
-                                    alloc_bytes_samples.push(alloc_used.1);
-                                    last_stats = Some(realm.stats());
-                                    last_live_bytes = realm.live_bytes();
-                                }
-                                Err(err) => {
-                                    failed = Some(error_variant(&err));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            sum_new_ms += median_ms;
         }
 
-        if let Some(variant) = failed {
-            failures += 1;
-            println!("{:<4} {:<22} ERR({variant})", spec.id, spec.name);
-            continue;
-        }
-
-        samples_ms.sort_by(f64::total_cmp);
-        let min_ms = samples_ms[0];
-        let median_ms = samples_ms[samples_ms.len() / 2];
-        let max_ms = samples_ms[samples_ms.len() - 1];
-        sum_median_ms += median_ms;
-
-        let stats = last_stats.unwrap_or_default();
-        let live_kb = last_live_bytes as f64 / 1024.0;
-        let median_allocs = median_u64(&mut alloc_calls_samples);
-        let median_alloc_kb = median_u64(&mut alloc_bytes_samples) as f64 / 1024.0;
+        let stats = row.stats;
+        let live_kb = row.live_bytes as f64 / 1024.0;
+        let median_allocs = median_u64(&mut row.alloc_calls);
+        let median_alloc_kb = median_u64(&mut row.alloc_bytes) as f64 / 1024.0;
         sum_allocs += median_allocs;
 
+        print!(
+            "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12}",
+            spec.id,
+            spec.name,
+            median_ms,
+            min_ms,
+            max_ms,
+            stats.native_jit_compilations,
+            stats.native_jit_executions,
+            stats.ic_hits,
+            stats.ic_misses,
+            stats.gc_runs,
+            live_kb,
+            row.checksum
+        );
         if profile {
             let jit_ms = stats.jit_compile_ns as f64 / 1e6;
             let fg_ms = stats.jit_fg_compile_ns as f64 / 1e6;
@@ -1945,20 +3286,8 @@ fn main() -> Result<(), String> {
             sum_jit_ms += jit_ms;
             sum_fg_ms += fg_ms;
             sum_bg_ms += bg_ms;
-            println!(
-                "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12} {:>8.3} {:>8.3} {:>8.3} {:>4} {:>4} {:>4} {:>4} {:>4}",
-                spec.id,
-                spec.name,
-                median_ms,
-                min_ms,
-                max_ms,
-                stats.native_jit_compilations,
-                stats.native_jit_executions,
-                stats.ic_hits,
-                stats.ic_misses,
-                stats.gc_runs,
-                live_kb,
-                checksum,
+            print!(
+                " {:>8.3} {:>8.3} {:>8.3} {:>4} {:>4} {:>4} {:>4} {:>4}",
                 jit_ms,
                 fg_ms,
                 bg_ms,
@@ -1968,40 +3297,19 @@ fn main() -> Result<(), String> {
                 stats.jit_bg_discarded,
                 stats.jit_compile_failures
             );
-            if count_allocs {
-                print!(" {median_allocs:>12} {median_alloc_kb:>10.1}");
-            }
-            println!();
-        } else {
-            println!(
-                "{:<4} {:<22} {:>10.3} {:>10.3} {:>10.3} {:>8} {:>10} {:>10} {:>10} {:>6} {:>9.1} {:>12}",
-                spec.id,
-                spec.name,
-                median_ms,
-                min_ms,
-                max_ms,
-                stats.native_jit_compilations,
-                stats.native_jit_executions,
-                stats.ic_hits,
-                stats.ic_misses,
-                stats.gc_runs,
-                live_kb,
-                checksum
-            );
-            if count_allocs {
-                print!(" {median_allocs:>12} {median_alloc_kb:>10.1}");
-            }
-            println!();
         }
+        if count_allocs {
+            print!(" {median_allocs:>12} {median_alloc_kb:>10.1}");
+        }
+        println!();
     }
 
     if selected == 0 {
         return Err("no benchmarks matched --filter".to_owned());
     }
-    if failures > 0 {
-        return Err(format!("{failures}/{selected} benchmarks failed"));
-    }
-    println!("SUM_MEDIAN_MS={sum_median_ms:.3}");
+    println!("SUM_MEDIAN_MS_B01_B37={sum_base_ms:.3}");
+    println!("SUM_MEDIAN_MS_NEW={sum_new_ms:.3}");
+    println!("SUM_MEDIAN_MS={:.3}", sum_base_ms + sum_new_ms);
     if profile {
         println!("SUM_JIT_MS={sum_jit_ms:.3}");
         println!("SUM_FG_MS={sum_fg_ms:.3}");
@@ -2009,6 +3317,13 @@ fn main() -> Result<(), String> {
     }
     if count_allocs {
         println!("SUM_ALLOCS={sum_allocs}");
+    }
+    if !failed_ids.is_empty() {
+        println!(
+            "ERRORS: {} excluded from all sums; sums are not comparable with a run without errors.",
+            failed_ids.join(", ")
+        );
+        return Err(format!("{}/{selected} benchmarks failed", failed_ids.len()));
     }
     Ok(())
 }

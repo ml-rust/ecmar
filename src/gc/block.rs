@@ -47,6 +47,11 @@ pub struct BlockMeta {
     pub(super) usage: BlockUse,
     /// One mark bit per 2-word granule, used by full GC.
     pub(super) marks: [u64; MARK_WORDS],
+    /// One bit per 2-word granule that is the header position of a cell.
+    ///
+    /// Set when the block is claimed for cells and reset with the metadata
+    /// when the block returns to the pool.
+    starts: [u64; MARK_WORDS],
     /// Pending sweep work.
     pub(super) sweep: SweepState,
     /// A free run was handed out since the last GC.
@@ -63,6 +68,7 @@ impl BlockMeta {
         Self {
             usage,
             marks: [0; MARK_WORDS],
+            starts: [0; MARK_WORDS],
             sweep: SweepState::Swept,
             has_new: false,
             free_cells: 0,
@@ -88,6 +94,19 @@ impl BlockMeta {
     /// Clears every mark bit.
     pub(super) fn clear_marks(&mut self) {
         self.marks = [0; MARK_WORDS];
+    }
+
+    /// Records block-relative word `rel` as a cell header position.
+    pub(super) fn set_start(&mut self, rel: u32) {
+        let g = (rel & (BLOCK_WORDS - 1)) / GRANULE_WORDS;
+        self.starts[(g / 64) as usize] |= 1u64 << (g % 64);
+    }
+
+    /// Returns `true` if block-relative word `rel` is a cell header position.
+    #[inline]
+    pub(super) fn is_start(&self, rel: u32) -> bool {
+        let g = (rel & (BLOCK_WORDS - 1)) / GRANULE_WORDS;
+        rel % GRANULE_WORDS == 0 && self.starts[(g / 64) as usize] & (1u64 << (g % 64)) != 0
     }
 
     /// Returns the mark bit for the cell at block-relative word `rel`.

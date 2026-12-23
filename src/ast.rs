@@ -524,6 +524,175 @@ pub enum CallArg {
     Spread(Expr),
 }
 
+/// Boxed child that extends an iteratively parsed chain: `a.b`, `a[b]`, `a()`, `a + b`.
+///
+/// The parser builds such chains in a loop, so their depth is unbounded.
+/// `Clone` and `Drop` therefore walk the chain instead of recursing along it.
+#[derive(Debug)]
+pub struct Link(Box<Expr>);
+
+impl Link {
+    /// Boxes `expr` as a chain child.
+    pub fn new(expr: Expr) -> Self {
+        Self(Box::new(expr))
+    }
+}
+
+impl std::ops::Deref for Link {
+    type Target = Expr;
+
+    fn deref(&self) -> &Expr {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Link {
+    fn deref_mut(&mut self) -> &mut Expr {
+        &mut self.0
+    }
+}
+
+impl AsRef<Expr> for Link {
+    fn as_ref(&self) -> &Expr {
+        &self.0
+    }
+}
+
+impl Clone for Link {
+    fn clone(&self) -> Self {
+        let mut spine = Vec::new();
+        let mut base: &Expr = &self.0;
+        while let Some(child) = base.spine_child() {
+            spine.push(base);
+            base = child;
+        }
+        // `base` has no chain child, so the derived clone cannot follow a spine.
+        let mut out = base.clone();
+        while let Some(node) = spine.pop() {
+            out = node.with_spine_child(Self::new(out));
+        }
+        Self::new(out)
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // Detach the spine top-down, so every node drops with a leaf child.
+        let mut next = self.0.take_spine_child();
+        while let Some(mut node) = next {
+            next = node.take_spine_child();
+        }
+    }
+}
+
+impl Expr {
+    /// Returns the child that continues this node's chain.
+    pub fn spine_child(&self) -> Option<&Self> {
+        match self {
+            Self::Member { object, .. } | Self::Index { object, .. } => Some(object),
+            Self::Call { callee, .. } | Self::New { callee, .. } => Some(callee),
+            Self::Binary { left, .. } => Some(left),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `node` holds for this expression or any chain node below it.
+    ///
+    /// `node` must inspect only the children that are not the chain child.
+    pub(crate) fn any_along_spine(&self, mut node: impl FnMut(&Self) -> bool) -> bool {
+        let mut cur = self;
+        loop {
+            if node(cur) {
+                return true;
+            }
+            match cur.spine_child() {
+                Some(child) => cur = child,
+                None => return false,
+            }
+        }
+    }
+
+    /// Returns `true` if `node` holds for every chain node, visited in evaluation order.
+    ///
+    /// The base comes first. `node` must inspect only the children that are not the chain child.
+    pub(crate) fn all_along_spine<'a>(&'a self, mut node: impl FnMut(&'a Self) -> bool) -> bool {
+        if self.spine_child().is_none() {
+            return node(self);
+        }
+        let mut spine = vec![self];
+        let mut cur = self;
+        while let Some(child) = cur.spine_child() {
+            spine.push(child);
+            cur = child;
+        }
+        spine.into_iter().rev().all(node)
+    }
+
+    /// Returns `true` if more than `limit` chain nodes follow each other from here.
+    pub(crate) fn spine_exceeds(&self, limit: usize) -> bool {
+        let mut cur = self;
+        for _ in 0..limit {
+            match cur.spine_child() {
+                Some(child) => cur = child,
+                None => return false,
+            }
+        }
+        cur.spine_child().is_some()
+    }
+
+    fn take_spine_child(&mut self) -> Option<Self> {
+        match self {
+            Self::Member { object: link, .. }
+            | Self::Index { object: link, .. }
+            | Self::Call { callee: link, .. }
+            | Self::New { callee: link, .. }
+            | Self::Binary { left: link, .. } => {
+                if matches!(*link.0, Self::Null) {
+                    None
+                } else {
+                    Some(std::mem::replace(&mut *link.0, Self::Null))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Clones a chain node around an already cloned chain child.
+    fn with_spine_child(&self, child: Link) -> Self {
+        match self {
+            Self::Member {
+                property, optional, ..
+            } => Self::Member {
+                object: child,
+                property: property.clone(),
+                optional: *optional,
+            },
+            Self::Index {
+                index, optional, ..
+            } => Self::Index {
+                object: child,
+                index: index.clone(),
+                optional: *optional,
+            },
+            Self::Call { args, optional, .. } => Self::Call {
+                callee: child,
+                args: args.clone(),
+                optional: *optional,
+            },
+            Self::New { args, .. } => Self::New {
+                callee: child,
+                args: args.clone(),
+            },
+            Self::Binary { op, right, .. } => Self::Binary {
+                op: *op,
+                left: child,
+                right: right.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+}
+
 /// Expression AST node.
 #[derive(Debug, Clone)]
 pub enum Expr {
@@ -597,7 +766,7 @@ pub enum Expr {
         /// Operator.
         op: BinOp,
         /// Left-hand side.
-        left: Box<Expr>,
+        left: Link,
         /// Right-hand side.
         right: Box<Expr>,
     },
@@ -629,7 +798,7 @@ pub enum Expr {
     /// Dot property access `obj.prop` (or `obj?.prop`).
     Member {
         /// Receiver object expression.
-        object: Box<Expr>,
+        object: Link,
         /// Property name.
         property: String,
         /// Whether this uses optional chaining (`?.`).
@@ -638,7 +807,7 @@ pub enum Expr {
     /// Computed property access `obj[key]` (or `obj?.[key]`).
     Index {
         /// Receiver object expression.
-        object: Box<Expr>,
+        object: Link,
         /// Key expression.
         index: Box<Expr>,
         /// Whether this uses optional chaining (`?.`).
@@ -647,7 +816,7 @@ pub enum Expr {
     /// Function or method call `callee(args...)`.
     Call {
         /// Callee expression.
-        callee: Box<Expr>,
+        callee: Link,
         /// Call arguments.
         args: Vec<CallArg>,
         /// Whether this uses optional chaining (`?.()`).
@@ -656,7 +825,7 @@ pub enum Expr {
     /// Constructor invocation `new callee(args...)`.
     New {
         /// Constructor expression.
-        callee: Box<Expr>,
+        callee: Link,
         /// Constructor arguments.
         args: Vec<CallArg>,
     },

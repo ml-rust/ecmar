@@ -356,33 +356,6 @@ impl FrameStack {
         Some(frame)
     }
 
-    /// Replaces the top frame record with `frame` and returns the previous record.
-    ///
-    /// Pair with `restore_top`. Lets a helper run an interpreter op on a JIT frame.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-    pub(crate) fn replace_top(&mut self, mut frame: Frame) -> Option<Frame> {
-        frame.extras = NO_EXTRAS;
-        let top = self.last_mut()?;
-        Some(std::mem::replace(top, frame))
-    }
-
-    /// Restores a record returned by `replace_top`.
-    ///
-    /// Releases extras attached to the temporary record meanwhile.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-    pub(crate) fn restore_top(&mut self, saved: Frame) {
-        let Some(idx) = self.raw.len.checked_sub(1) else {
-            return;
-        };
-        let cur = self.buf.get(idx).map_or(NO_EXTRAS, |f| f.extras);
-        if cur != saved.extras {
-            self.release_extras(cur);
-        }
-        if let Some(slot) = self.buf.get_mut(idx) {
-            *slot = saved;
-        }
-    }
-
     /// Pops the top frame and moves its extras out.
     pub(crate) fn pop_saved(&mut self) -> Option<SavedFrame> {
         let idx = self.raw.len.checked_sub(1)?;
@@ -693,28 +666,6 @@ mod tests {
         assert!(roots.contains(&JsValue::from_handle(try_ctx)));
         s[idx].set_context(None);
         assert_eq!(s[idx].context(), None);
-    }
-
-    #[test]
-    fn replace_top_restores_record_and_releases_temp_extras() {
-        let mut s = FrameStack::with_capacity(4);
-        let mut jf = frame(1);
-        jf.flags = FRAME_JIT;
-        s.push(frame(0));
-        s.push(jf);
-        let saved = s.replace_top(frame(2));
-        assert_eq!(s.last().map(|f| f.proto_id), Some(2));
-        if let Some(e) = s.extras_or_alloc(1) {
-            e.with_stack.push(JsValue::null());
-        }
-        if let Some(saved) = saved {
-            s.restore_top(saved);
-        }
-        assert!(s.last().is_some_and(Frame::is_jit));
-        assert!(s.extras(1).is_none());
-        let again = s.push(frame(3));
-        assert!(s.extras_or_alloc(again).is_some_and(|e| e.is_empty()));
-        assert_eq!(s.extras_pool_len(), 1);
     }
 
     #[test]

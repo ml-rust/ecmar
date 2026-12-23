@@ -1,7 +1,7 @@
 //! Global `eval` and `Function` dynamic compilation builtins.
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{CellRef, HeapObject};
+use crate::heap::HeapObject;
 use crate::property::{PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{NativeCallable, Vm};
@@ -136,46 +136,7 @@ fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
                 )
             })
         } else {
-            match vm.heap.cell(cur_h) {
-                Some(CellRef::Object(o)) => o.proto(),
-                Some(CellRef::Array(_)) => vm.array_proto,
-                Some(CellRef::Function(f)) => f.proto().or_else(|| {
-                    if f.is_generator() && f.is_async() {
-                        vm.async_generator_fn_proto.or(vm.function_proto)
-                    } else if f.is_generator() {
-                        vm.generator_fn_proto.or(vm.function_proto)
-                    } else if f.is_async() {
-                        vm.async_fn_proto.or(vm.function_proto)
-                    } else {
-                        vm.function_proto
-                    }
-                }),
-                Some(CellRef::NativeFn(id)) => {
-                    vm.native_protos.get(&id.0).copied().or(vm.function_proto)
-                }
-                Some(CellRef::Iterator(_)) => crate::builtins::iterator_instance_proto(vm, cur_h),
-                Some(CellRef::Generator(g)) => {
-                    if g.is_async {
-                        vm.async_generator_proto
-                    } else {
-                        vm.generator_proto
-                    }
-                }
-                Some(CellRef::Map(_)) => vm.map_proto,
-                Some(CellRef::Set(_)) => vm.set_proto,
-                Some(CellRef::RegExp(_)) => vm.regexp_proto,
-                Some(CellRef::Promise(_)) => vm.promise_proto,
-                Some(CellRef::ArrayBuffer(_)) => vm.array_buffer_proto,
-                Some(CellRef::SharedArrayBuffer(_)) => vm.shared_array_buffer_proto,
-                Some(CellRef::DataView(_)) => vm.data_view_proto,
-                Some(CellRef::TypedArray(ta)) => vm
-                    .typed_array_protos
-                    .get(ta.kind as usize)
-                    .copied()
-                    .flatten()
-                    .or(vm.typed_array_proto),
-                _ => None,
-            }
+            crate::builtins::get_proto_handle(vm, cur_h)
         };
         let Some(p) = next else {
             return Ok(JsValue::from_bool(false));
@@ -265,8 +226,15 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         None
     };
     let caller_strict = caller_ctx.as_ref().is_some_and(|(s, ..)| *s);
-    let caller_this = if caller_strict {
-        vm.frames.last().map(|f| f.this_val)
+    let caller_allows_new_target = caller_ctx
+        .as_ref()
+        .is_some_and(|(_, _, _, allow, ..)| *allow);
+    // A direct eval runs with the calling frame's `this` and `new.target`.
+    let caller = if is_direct {
+        vm.frames.len().checked_sub(1).and_then(|idx| {
+            let this_val = vm.frames.get(idx)?.this_val;
+            Some((this_val, vm.frames.new_target(idx)))
+        })
     } else {
         None
     };
@@ -314,13 +282,13 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         }
         let (mut new_protos, entry_id) = crate::compiler::Compiler::compile(&program)?;
         let base_id = vm.rebase_and_load_protos(&mut new_protos);
-        return if let Some(tv) = caller_this {
-            vm.run_script_with_this(base_id + entry_id, tv)
+        return if let Some((this_val, new_target)) = caller {
+            vm.run_script_with_this(base_id + entry_id, this_val, new_target)
         } else {
             vm.run_script(base_id + entry_id)
         };
     }
-    vm.eval_source_with_strict(&source, caller_strict, caller_this)
+    vm.eval_source_with_strict(&source, caller_strict, caller, caller_allows_new_target)
 }
 
 /// Coerces `val` to a string, calling a callable `toString()` method on non-string objects.

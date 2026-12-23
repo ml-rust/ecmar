@@ -2,8 +2,8 @@
 
 use crate::ast::{
     ArrayElem, ArrayPatElem, AssignOp, CallArg, ClassDecl, ClassField, ClassMethod, Expr, ForInit,
-    FuncDecl, MethodKind, ObjectPatProp, ObjectProp, Param, Pattern, Stmt, SwitchCase, TryStmt,
-    VarKind,
+    FuncDecl, Link, MethodKind, ObjectPatProp, ObjectProp, Param, Pattern, Stmt, SwitchCase,
+    TryStmt, VarKind,
 };
 use crate::bytecode::{LazyCapture, OpCode};
 use crate::compiler::scope::{
@@ -293,6 +293,11 @@ fn stmt_has_super(stmt: &Stmt) -> bool {
 }
 
 pub(super) fn expr_has_super(expr: &Expr) -> bool {
+    expr.any_along_spine(node_has_super)
+}
+
+/// Checks one node of a chain, without its chain child.
+fn node_has_super(expr: &Expr) -> bool {
     match expr {
         Expr::Super => true,
         Expr::Function(f) => f.is_arrow && func_has_super(f),
@@ -326,7 +331,7 @@ pub(super) fn expr_has_super(expr: &Expr) -> bool {
         Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_super),
         Expr::Unary { arg, .. } => expr_has_super(arg),
         Expr::Update { target, .. } => expr_has_super(target),
-        Expr::Binary { left, right, .. } => expr_has_super(left) || expr_has_super(right),
+        Expr::Binary { right, .. } => expr_has_super(right),
         Expr::HasPrivate { object, .. } => expr_has_super(object),
         Expr::Conditional {
             cond,
@@ -334,14 +339,11 @@ pub(super) fn expr_has_super(expr: &Expr) -> bool {
             else_expr,
         } => expr_has_super(cond) || expr_has_super(then_expr) || expr_has_super(else_expr),
         Expr::Assign { target, value, .. } => expr_has_super(target) || expr_has_super(value),
-        Expr::Member { object, .. } => expr_has_super(object),
-        Expr::Index { object, index, .. } => expr_has_super(object) || expr_has_super(index),
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            expr_has_super(callee)
-                || args.iter().any(|a| match a {
-                    CallArg::Value(x) | CallArg::Spread(x) => expr_has_super(x),
-                })
-        }
+        Expr::Member { .. } => false,
+        Expr::Index { index, .. } => expr_has_super(index),
+        Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
+            CallArg::Value(x) | CallArg::Spread(x) => expr_has_super(x),
+        }),
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_super),
         Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_super(e),
     }
@@ -455,6 +457,11 @@ fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
 }
 
 fn expr_has_direct_eval(expr: &Expr) -> bool {
+    expr.any_along_spine(node_has_direct_eval)
+}
+
+/// Checks one node of a chain, without its chain child.
+fn node_has_direct_eval(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -462,17 +469,13 @@ fn expr_has_direct_eval(expr: &Expr) -> bool {
             optional,
         } => {
             (!optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval"))
-                || expr_has_direct_eval(callee)
                 || args.iter().any(|a| match a {
                     CallArg::Value(x) | CallArg::Spread(x) => expr_has_direct_eval(x),
                 })
         }
-        Expr::New { callee, args } => {
-            expr_has_direct_eval(callee)
-                || args.iter().any(|a| match a {
-                    CallArg::Value(x) | CallArg::Spread(x) => expr_has_direct_eval(x),
-                })
-        }
+        Expr::New { args, .. } => args.iter().any(|a| match a {
+            CallArg::Value(x) | CallArg::Spread(x) => expr_has_direct_eval(x),
+        }),
         Expr::Function(f) => f.is_arrow && func_has_direct_eval(f),
         Expr::Class(_) => false,
         Expr::Number(_)
@@ -509,9 +512,7 @@ fn expr_has_direct_eval(expr: &Expr) -> bool {
         }
         Expr::Unary { arg, .. } => expr_has_direct_eval(arg),
         Expr::Update { target, .. } => expr_has_direct_eval(target),
-        Expr::Binary { left, right, .. } => {
-            expr_has_direct_eval(left) || expr_has_direct_eval(right)
-        }
+        Expr::Binary { right, .. } => expr_has_direct_eval(right),
         Expr::HasPrivate { object, .. } => expr_has_direct_eval(object),
         Expr::Conditional {
             cond,
@@ -525,10 +526,8 @@ fn expr_has_direct_eval(expr: &Expr) -> bool {
         Expr::Assign { target, value, .. } => {
             expr_has_direct_eval(target) || expr_has_direct_eval(value)
         }
-        Expr::Member { object, .. } => expr_has_direct_eval(object),
-        Expr::Index { object, index, .. } => {
-            expr_has_direct_eval(object) || expr_has_direct_eval(index)
-        }
+        Expr::Member { .. } => false,
+        Expr::Index { index, .. } => expr_has_direct_eval(index),
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_direct_eval),
         Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_direct_eval(e),
     }
@@ -576,8 +575,8 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str) -> Stmt {
                         init: Some(init_expr),
                     },
                     Stmt::Expr(Expr::Call {
-                        callee: Box::new(Expr::Member {
-                            object: Box::new(Expr::Ident(stack_name.into())),
+                        callee: Link::new(Expr::Member {
+                            object: Link::new(Expr::Ident(stack_name.into())),
                             property: "use".into(),
                             optional: false,
                         }),
@@ -590,8 +589,8 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str) -> Stmt {
                     kind: VarKind::Const,
                     pattern: pattern.clone(),
                     init: Some(Expr::Call {
-                        callee: Box::new(Expr::Member {
-                            object: Box::new(Expr::Ident(stack_name.into())),
+                        callee: Link::new(Expr::Member {
+                            object: Link::new(Expr::Ident(stack_name.into())),
                             property: "use".into(),
                             optional: false,
                         }),
@@ -633,7 +632,7 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
         kind: VarKind::Const,
         pattern: Pattern::Ident(stack_name.clone()),
         init: Some(Expr::New {
-            callee: Box::new(Expr::Ident(ctor_name.into())),
+            callee: Link::new(Expr::Ident(ctor_name.into())),
             args: Vec::new(),
         }),
     };
@@ -642,8 +641,8 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
         .map(|s| rewrite_using_stmt(s, &stack_name))
         .collect();
     let dispose_call = Expr::Call {
-        callee: Box::new(Expr::Member {
-            object: Box::new(Expr::Ident(stack_name)),
+        callee: Link::new(Expr::Member {
+            object: Link::new(Expr::Ident(stack_name)),
             property: if has_await_using {
                 "disposeAsync".into()
             } else {
@@ -710,6 +709,11 @@ impl Compiler {
                 let reg = c.alloc_temp()?;
                 if let Some(e) = expr {
                     c.compile_expr(e, reg)?;
+                    // `return expr` in an async generator awaits before unwinding.
+                    let cur = c.cur()?;
+                    if cur.is_async && cur.is_generator {
+                        c.cur_mut()?.emit(OpCode::Await { dst: reg, src: reg });
+                    }
                 } else {
                     c.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
@@ -1783,10 +1787,12 @@ impl Compiler {
                 let check_name = c.resolve_private_name(&first_pm.name);
                 let has_reg = c.alloc_temp()?;
                 let check_idx = c.cur_mut()?.add_string_const(&check_name)?;
+                let ic_idx = c.cur_mut()?.add_ic()?;
                 c.cur_mut()?.emit(OpCode::HasPrivate {
                     dst: has_reg,
                     obj: this_reg,
                     name_idx: check_idx,
+                    ic_idx,
                 });
                 let j_ok = c.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: has_reg,
@@ -2013,6 +2019,7 @@ impl Compiler {
                 is_async: false,
                 is_generator: false,
                 is_arrow: func.is_arrow,
+                observes_lexical_this: true,
                 is_strict,
                 is_class_ctor: false,
                 arguments_reg: None,
@@ -2606,6 +2613,7 @@ impl Compiler {
             exported_bindings: std::collections::HashMap::new(),
             private_scopes: Vec::new(),
             capture_hints: std::collections::HashMap::new(),
+            precompiled: None,
         };
         let mut plan = CapturePlan::default();
         for _ in 0..MAX_CAPTURE_PASSES {
@@ -2940,7 +2948,7 @@ impl Compiler {
                             is_rest: true,
                         }],
                         body: vec![Stmt::Expr(Expr::Call {
-                            callee: Box::new(Expr::Super),
+                            callee: Link::new(Expr::Super),
                             args: vec![CallArg::Spread(Expr::Ident("__ecmar_super_args".into()))],
                             optional: false,
                         })],
@@ -3828,6 +3836,10 @@ impl Compiler {
             src: src_reg,
             is_async: is_await,
         });
+        // Closing this iterator awaits the result of `return`.
+        if is_await {
+            self.cur_mut()?.for_await_iters.push(iter_reg);
+        }
         let undef_reg = self.alloc_temp()?;
         self.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
         let step_reg = self.alloc_temp()?;
@@ -3992,6 +4004,13 @@ impl Compiler {
             argc: 0,
             call_ic_idx: abrupt_call_ic,
         });
+        // AsyncIteratorClose awaits the result. The throw completion wins over its error.
+        if is_await {
+            self.cur_mut()?.emit(OpCode::Await {
+                dst: ignore_reg,
+                src: ignore_reg,
+            });
+        }
         let inner_done = self.cur()?.code.len() as u32;
         self.cur_mut()?.patch_jump(j_no_return_abrupt, inner_done);
         self.cur_mut()?.emit(OpCode::PopTry);
@@ -4036,6 +4055,9 @@ impl Compiler {
         let loop_end = self.cur()?.code.len() as u32;
         if let Some(j) = j_break_end {
             self.cur_mut()?.patch_jump(j, loop_end);
+        }
+        if is_await {
+            self.cur_mut()?.for_await_iters.pop();
         }
         self.pop_scope()
     }

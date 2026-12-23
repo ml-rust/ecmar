@@ -8,8 +8,8 @@ use super::state::{
 use crate::atom::PropertyKey;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
-    CellMut, CellRef, FnView, GeneratorState, HeapObject, JsClosure, PrivateEntry, PromiseReaction,
-    PromiseState,
+    AsyncGenJob, CellMut, CellRef, FnView, GeneratorState, HeapObject, JsClosure, PrivateEntry,
+    PromiseReaction, PromiseState,
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{
@@ -23,11 +23,35 @@ enum GeneratorStep {
     AsyncPromise(Handle),
 }
 
-struct ForOfSite {
-    done_reg: u16,
-    val_reg: u16,
-    done_pc: u32,
-    after_pc: u32,
+/// Registers and targets of a compiler-emitted `for-of` loop head.
+pub(crate) struct ForOfSite {
+    /// Register receiving `done`.
+    pub(crate) done_reg: u16,
+    /// Register receiving `value`.
+    pub(crate) val_reg: u16,
+    /// Loop exit PC.
+    pub(crate) done_pc: u32,
+    /// First PC after the `value` read.
+    pub(crate) after_pc: u32,
+}
+
+/// Register buffers kept for suspended `async` frames.
+const REG_POOL_LIMIT: usize = 64;
+
+/// Operand of an `await` after `PromiseResolve`.
+enum Awaited {
+    /// A pending promise the continuation reacts to.
+    Pending(Handle),
+    /// A settlement known now: `(value, is_fulfill)`.
+    Settled(JsValue, bool),
+}
+
+/// Outcome of one iterator step.
+pub(crate) enum IterStep {
+    /// `(value, done)` produced without a result object.
+    Pair(JsValue, bool),
+    /// The iterator result value returned by `next`.
+    Object(JsValue),
 }
 
 /// Bytecode metadata for a compiler-emitted `yield*` delegation loop.
@@ -513,7 +537,7 @@ impl Vm {
     /// Returns the private key for constant `name_idx` of `proto_id`.
     ///
     /// Uses the prototype's pre-resolved constant keys, so no string is hashed.
-    pub(super) fn const_private_key(&mut self, proto_id: u32, name_idx: u16) -> PropertyKey {
+    pub(crate) fn const_private_key(&mut self, proto_id: u32, name_idx: u16) -> PropertyKey {
         if let Some(k) = self.const_key(proto_id, name_idx).to_private() {
             return k;
         }
@@ -575,7 +599,7 @@ impl Vm {
     ///
     /// Data members (fields and methods) on shape-mode objects hit the inline cache at
     /// `(proto_id, ic_idx)`. Pass `u16::MAX` as `ic_idx` to skip caching.
-    pub(super) fn exec_get_private(
+    pub(crate) fn exec_get_private(
         &mut self,
         obj: JsValue,
         key: PropertyKey,
@@ -620,7 +644,7 @@ impl Vm {
     ///
     /// Returns `None` on a cache miss. A hit implies the brand check passed.
     #[inline]
-    pub(super) fn try_get_private_ic(
+    pub(crate) fn try_get_private_ic(
         &mut self,
         obj: JsValue,
         proto_id: u32,
@@ -645,7 +669,7 @@ impl Vm {
     ///
     /// Returns `false` on a cache miss. The cache records writable private fields only.
     #[inline]
-    pub(super) fn try_set_private_ic(
+    pub(crate) fn try_set_private_ic(
         &mut self,
         obj: JsValue,
         val: JsValue,
@@ -676,7 +700,7 @@ impl Vm {
 
     /// Returns the private member holder of `obj` without allocating one.
     #[inline]
-    fn private_bag_peek(&self, obj: JsValue) -> Option<crate::value::Handle> {
+    pub(super) fn private_bag_peek(&self, obj: JsValue) -> Option<crate::value::Handle> {
         let h = obj.as_handle()?;
         match h.kind() {
             HeapKind::Object => Some(h),
@@ -689,7 +713,7 @@ impl Vm {
     ///
     /// Writable private fields on shape-mode objects hit the inline cache at
     /// `(proto_id, ic_idx)`. Pass `u16::MAX` as `ic_idx` to skip caching.
-    pub(super) fn exec_set_private(
+    pub(crate) fn exec_set_private(
         &mut self,
         obj: JsValue,
         key: PropertyKey,
@@ -912,18 +936,11 @@ impl Vm {
 
     /// Executes `OpCode::In`, walking the prototype chain with a cycle guard
     /// and invoking `Proxy` `has` traps on prototype objects.
-    pub(super) fn exec_in(
-        &mut self,
-        frame_idx: usize,
-        dst: u16,
-        a: u16,
-        b: u16,
-    ) -> EcmaResult<bool> {
-        let raw_key = self.read_reg(frame_idx, a);
-        let obj = self.read_reg(frame_idx, b);
-        let _ = dst;
-        let Some(handle) = obj.as_handle() else {
-            return Ok(false);
+    pub(super) fn exec_in(&mut self, raw_key: JsValue, obj: JsValue) -> EcmaResult<bool> {
+        let Some(handle) = obj.as_handle().filter(|_| Self::is_js_object(obj)) else {
+            return Err(EcmaError::TypeError(
+                "Cannot use 'in' operator to search for a property in a non-object".into(),
+            ));
         };
         let raw_key = if let Some(kh) = raw_key.as_handle()
             && !matches!(
@@ -1118,6 +1135,16 @@ impl Vm {
         let Some(handle) = obj.as_handle() else {
             return false;
         };
+        // Own properties of built-in instances live in a side bag.
+        if self.array_props_len > 0
+            && let Some(super::state::ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+            && self
+                .heap
+                .get_own_property(*bag, key, &self.shapes)
+                .is_some()
+        {
+            return true;
+        }
         let proto = match handle.kind() {
             HeapKind::Object => {
                 if self
@@ -1212,10 +1239,12 @@ impl Vm {
                 self.data_view_proto.or(self.object_proto)
             }
             HeapKind::Proxy => return false,
-            HeapKind::WeakMap => self.weak_map_proto,
-            HeapKind::WeakSet => self.weak_set_proto,
-            HeapKind::WeakRef => self.weak_ref_proto,
-            HeapKind::FinalizationRegistry => self.finalization_registry_proto,
+            HeapKind::WeakMap => self.effective_builtin_proto(handle, self.weak_map_proto),
+            HeapKind::WeakSet => self.effective_builtin_proto(handle, self.weak_set_proto),
+            HeapKind::WeakRef => self.effective_builtin_proto(handle, self.weak_ref_proto),
+            HeapKind::FinalizationRegistry => {
+                self.effective_builtin_proto(handle, self.finalization_registry_proto)
+            }
             HeapKind::BigInt => self.bigint_proto,
             HeapKind::Iterator => self.iterator_proto,
             HeapKind::Context => return false,
@@ -1348,27 +1377,62 @@ impl Vm {
         false
     }
 
+    /// Returns `true` if `ctor` and its `[[Prototype]]` chain of functions have no
+    /// own property bag, so the non-writable, non-configurable
+    /// `Function.prototype[Symbol.hasInstance]` applies.
+    fn inherits_default_has_instance(&self, ctor: Handle) -> bool {
+        let mut cur = ctor;
+        for _ in 0..MAX_PROTO_DEPTH {
+            let Some(f) = self.heap.func(cur) else {
+                return self.function_proto == Some(cur);
+            };
+            if f.props().is_some() {
+                return false;
+            }
+            match f.proto() {
+                Some(parent) => cur = parent,
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// Allocation-free `instanceof` for a plain object and an ordinary function or class.
+    ///
+    /// Returns `None` when the generic path must decide.
+    fn try_instanceof_plain(&self, inst: JsValue, ctor: JsValue) -> Option<bool> {
+        let ih = inst.as_handle().filter(|h| h.kind() == HeapKind::Object)?;
+        let ch = ctor
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::Function)?;
+        let target = {
+            let f = self.heap.func(ch)?;
+            if f.props().is_some() {
+                return None;
+            }
+            f.prototype()?
+        };
+        if !self.inherits_default_has_instance(ch) {
+            return None;
+        }
+        let mut cur = self.heap.obj(ih)?.proto();
+        for _ in 0..MAX_PROTO_DEPTH {
+            let Some(p) = cur else {
+                return Some(false);
+            };
+            if p == target {
+                return Some(true);
+            }
+            cur = self.heap.obj(p)?.proto();
+        }
+        None
+    }
+
     /// Executes `OpCode::Instanceof` with `Symbol.hasInstance` dispatch (ES2024 §13.10.2)
     /// and a prototype-walk cycle guard.
-    pub(super) fn exec_instanceof(&mut self, inst: JsValue, ctor: JsValue) -> EcmaResult<bool> {
-        // Fast path: plain Object instanceof JS Function/class with unoverridden `.prototype`
-        // and default prototype (so it inherits the non-writable, non-configurable
-        // `Function.prototype[Symbol.hasInstance]`).
-        if let (Some(ih), Some(ch)) = (inst.as_handle(), ctor.as_handle())
-            && let (Some(o), Some(f)) = (self.heap.obj(ih), self.heap.func(ch))
-            && f.props().is_none()
-            && f.proto().is_none()
-            && let Some(target_proto) = f.prototype()
-        {
-            if o.proto() == Some(target_proto) {
-                return Ok(true);
-            }
-            if let Some(p1) = o.proto()
-                && let Some(o1) = self.heap.obj(p1)
-                && o1.proto() == Some(target_proto)
-            {
-                return Ok(true);
-            }
+    pub(crate) fn exec_instanceof(&mut self, inst: JsValue, ctor: JsValue) -> EcmaResult<bool> {
+        if let Some(found) = self.try_instanceof_plain(inst, ctor) {
+            return Ok(found);
         }
         let Some(mut ch) = ctor.as_handle().filter(|h| {
             !matches!(
@@ -1471,39 +1535,7 @@ impl Vm {
         let mut cur = if ih.kind() == HeapKind::Proxy {
             crate::builtins::proxy_get_prototype_of(self, ih)?.as_handle()
         } else {
-            match self.heap.cell(ih) {
-                Some(CellRef::Object(o)) => o.proto(),
-                Some(CellRef::Array(_)) => self.effective_builtin_proto(ih, self.array_proto),
-                Some(CellRef::Function(f)) => f.proto().or(self.function_proto),
-                Some(CellRef::NativeFn(id)) => self
-                    .native_protos
-                    .get(&id.0)
-                    .copied()
-                    .or(self.function_proto),
-                Some(CellRef::Map(_)) => self.effective_builtin_proto(ih, self.map_proto),
-                Some(CellRef::Set(_)) => self.effective_builtin_proto(ih, self.set_proto),
-                Some(CellRef::RegExp(_)) => self.effective_builtin_proto(ih, self.regexp_proto),
-                Some(CellRef::Promise(_)) => self.effective_builtin_proto(ih, self.promise_proto),
-                Some(CellRef::ArrayBuffer(_)) => {
-                    self.effective_builtin_proto(ih, self.array_buffer_proto)
-                }
-                Some(CellRef::SharedArrayBuffer(_)) => {
-                    self.effective_builtin_proto(ih, self.shared_array_buffer_proto)
-                }
-                Some(CellRef::DataView(_)) => {
-                    self.effective_builtin_proto(ih, self.data_view_proto)
-                }
-                Some(CellRef::TypedArray(ta)) => self.effective_builtin_proto(
-                    ih,
-                    self.typed_array_protos
-                        .get(ta.kind as usize)
-                        .copied()
-                        .flatten()
-                        .or(self.typed_array_proto),
-                ),
-                Some(CellRef::Iterator(_)) => crate::builtins::iterator_instance_proto(self, ih),
-                _ => None,
-            }
+            crate::builtins::get_proto_handle(self, ih)
         };
         let mut guard = 0usize;
         while let Some(p) = cur {
@@ -1517,18 +1549,7 @@ impl Vm {
             cur = if p.kind() == HeapKind::Proxy {
                 crate::builtins::proxy_get_prototype_of(self, p)?.as_handle()
             } else {
-                match self.heap.cell(p) {
-                    Some(CellRef::Object(o)) => o.proto(),
-                    Some(CellRef::NativeFn(id)) => self.native_protos.get(&id.0).copied().or(
-                        if self.function_proto == Some(p) {
-                            self.object_proto
-                        } else {
-                            self.function_proto
-                        },
-                    ),
-                    Some(CellRef::Function(f)) => f.proto().or(self.function_proto),
-                    _ => None,
-                }
+                crate::builtins::get_proto_handle(self, p)
             };
         }
         Ok(false)
@@ -1594,17 +1615,33 @@ impl Vm {
         dst: u16,
         child_id: u32,
     ) -> EcmaResult<()> {
-        let (is_async, is_generator, is_arrow) = match self.protos.get(child_id as usize) {
-            Some(p) => (p.is_async, p.is_generator, p.is_arrow),
-            None => return Err(EcmaError::TypeError("Missing child prototype".into())),
-        };
+        let closure = self.make_closure(frame_idx, child_id)?;
+        self.write_reg(frame_idx, dst, closure);
+        Ok(())
+    }
+
+    /// Allocates the closure for prototype `child_id` in the scope of frame `frame_idx`.
+    ///
+    /// An arrow binds `this` and `new.target` only when its body can observe them, so
+    /// other arrows keep `FN_FLAG_DIRECT` and take the native call path.
+    pub(crate) fn make_closure(&mut self, frame_idx: usize, child_id: u32) -> EcmaResult<JsValue> {
+        let (is_async, is_generator, is_arrow, binds_lexical) =
+            match self.protos.get(child_id as usize) {
+                Some(p) => (
+                    p.is_async,
+                    p.is_generator,
+                    p.is_arrow,
+                    p.is_arrow && p.observes_lexical_this,
+                ),
+                None => return Err(EcmaError::TypeError("Missing child prototype".into())),
+            };
         let context = self.frames.get(frame_idx).and_then(|f| f.context());
-        let bound_this = if is_arrow {
+        let bound_this = if binds_lexical {
             self.frames.get(frame_idx).map(|f| f.this_val)
         } else {
             None
         };
-        let bound_new_target = if is_arrow && self.frames.get(frame_idx).is_some() {
+        let bound_new_target = if binds_lexical && self.frames.get(frame_idx).is_some() {
             Some(self.frames.new_target(frame_idx))
         } else {
             None
@@ -1628,8 +1665,7 @@ impl Vm {
             bound_new_target,
             captured_with_stack,
         }))?;
-        self.write_reg(frame_idx, dst, JsValue::from_handle(handle));
-        Ok(())
+        Ok(JsValue::from_handle(handle))
     }
 
     /// Executes `OpCode::New`.
@@ -1764,7 +1800,11 @@ impl Vm {
                             | CellMut::Map(_)
                             | CellMut::Set(_)
                             | CellMut::Promise(_)
-                            | CellMut::RegExp(_),
+                            | CellMut::RegExp(_)
+                            | CellMut::WeakMap(_)
+                            | CellMut::WeakSet(_)
+                            | CellMut::WeakRef(_)
+                            | CellMut::FinalizationRegistry(_),
                         ) => {
                             self.instance_protos.insert(oh, Some(final_proto));
                             true
@@ -1838,7 +1878,71 @@ impl Vm {
         }
     }
 
-    /// Executes `OpCode::Await`, suspending the current `async` frame when awaiting a pending promise.
+    /// ECMAScript `Await` steps before the suspension: `PromiseResolve(%Promise%, val)`,
+    /// without allocating a promise where the result would settle at once.
+    fn await_operand(&mut self, val: JsValue) -> EcmaResult<Awaited> {
+        if !Self::is_js_object(val) {
+            return Ok(Awaited::Settled(val, true));
+        }
+        let Some(h) = val.as_handle() else {
+            return Ok(Awaited::Settled(val, true));
+        };
+        if h.kind() == HeapKind::Promise {
+            // Reading `constructor` is observable unless the promise is plain.
+            let same_ctor = crate::builtins::is_plain_native_promise(self, h) || {
+                let ctor = self.get_property(val, "constructor")?;
+                self.globals
+                    .get("Promise")
+                    .is_some_and(|p| p.to_bits() == ctor.to_bits())
+            };
+            if same_ctor {
+                return Ok(match self.heap.promise(h).map(|p| p.state.clone()) {
+                    Some(PromiseState::Pending) => Awaited::Pending(h),
+                    Some(PromiseState::Fulfilled(v)) => Awaited::Settled(v, true),
+                    Some(PromiseState::Rejected(r)) => {
+                        self.unhandled_rejections.retain(|(p, _)| *p != h);
+                        Awaited::Settled(r, false)
+                    }
+                    None => Awaited::Settled(val, true),
+                });
+            }
+        } else {
+            let then_val = match self.get_property(val, "then") {
+                Ok(v) => v,
+                Err(err) => {
+                    let reason = match self.pending_exception.take() {
+                        Some(exc) => exc,
+                        None => self.error_to_js_value(&err)?,
+                    };
+                    return Ok(Awaited::Settled(reason, false));
+                }
+            };
+            if !Self::is_callable_value(then_val) {
+                return Ok(Awaited::Settled(val, true));
+            }
+            let root_mark = self.save_roots();
+            self.push_root(then_val);
+            let wrapped = self.heap.alloc_promise();
+            self.restore_roots(root_mark);
+            let wrapped = wrapped?;
+            self.microtasks.push_back(Microtask::ResolveThenable {
+                promise: wrapped,
+                thenable: val,
+                then_fn: then_val,
+            });
+            return Ok(Awaited::Pending(wrapped));
+        }
+        // A promise with a foreign `constructor` is adopted by a new promise.
+        let wrapped = self.heap.alloc_promise()?;
+        let root_mark = self.save_roots();
+        self.push_root(JsValue::from_handle(wrapped));
+        self.fulfill_promise(wrapped, val);
+        self.restore_roots(root_mark);
+        Ok(Awaited::Pending(wrapped))
+    }
+
+    /// Executes `OpCode::Await`. The `async` frame always suspends, and its continuation
+    /// runs as a queued job.
     #[inline(never)]
     pub(super) fn exec_await_op(
         &mut self,
@@ -1847,125 +1951,133 @@ impl Vm {
         src: u16,
     ) -> EcmaResult<Option<FrameExit>> {
         let val = self.read_reg(frame_idx, src);
-        let Some(h) = val.as_handle() else {
-            if self.is_async_yield_star_await(frame_idx) {
-                return Err(EcmaError::TypeError(
-                    "Iterator result is not an object".into(),
-                ));
-            }
-            self.write_reg(frame_idx, dst, val);
-            return Ok(None);
-        };
-        let promise_handle = if h.kind() == HeapKind::Promise {
-            h
-        } else if matches!(
-            h.kind(),
-            HeapKind::Object | HeapKind::Function | HeapKind::Proxy
-        ) {
-            let root_mark = self.save_roots();
-            self.push_root(val);
-            let then_res = self.get_property(val, "then");
-            self.restore_roots(root_mark);
-            match then_res {
-                Ok(then_val) if Self::is_callable_value(then_val) => {
-                    let wrapped = self.heap.alloc_promise()?;
-                    self.microtasks.push_back(Microtask::ResolveThenable {
-                        promise: wrapped,
-                        thenable: val,
-                        then_fn: then_val,
-                    });
-                    wrapped
+        let root_mark = self.save_roots();
+        self.push_root(val);
+        let awaited = self.await_operand(val);
+        self.restore_roots(root_mark);
+        let awaited = awaited?;
+        let Some(result_promise) = self.frames.extras(frame_idx).and_then(|f| f.async_promise)
+        else {
+            // A frame with no outer promise cannot suspend: read a known settlement in place.
+            return match awaited {
+                Awaited::Settled(v, true) => {
+                    self.write_reg(frame_idx, dst, v);
+                    Ok(None)
                 }
-                Ok(_) => {
-                    self.write_reg(frame_idx, dst, val);
-                    return Ok(None);
+                Awaited::Settled(r, false) => {
+                    self.pending_exception = Some(r);
+                    Err(EcmaError::Thrown(
+                        crate::builtins::format_error_object(self, r)
+                            .unwrap_or_else(|| self.format_value(r)),
+                    ))
                 }
-                Err(err) => {
-                    let reason = self
-                        .pending_exception
-                        .take()
-                        .or_else(|| self.error_to_js_value(&err).ok())
-                        .unwrap_or_else(JsValue::undefined);
-                    self.pending_exception = Some(reason);
-                    return Err(EcmaError::Thrown(
-                        crate::builtins::format_error_object(self, reason)
-                            .unwrap_or_else(|| self.format_value(reason)),
-                    ));
-                }
-            }
-        } else {
-            if self.is_async_yield_star_await(frame_idx) {
-                return Err(EcmaError::TypeError(
-                    "Iterator result is not an object".into(),
-                ));
-            }
-            self.write_reg(frame_idx, dst, val);
-            return Ok(None);
-        };
-        let state = match self.heap.promise(promise_handle) {
-            Some(p) => p.state.clone(),
-            _ => {
-                self.write_reg(frame_idx, dst, val);
-                return Ok(None);
-            }
-        };
-        match state {
-            PromiseState::Fulfilled(v) => {
-                if self.is_async_yield_star_await(frame_idx) && !Self::is_js_object(v) {
-                    return Err(EcmaError::TypeError(
-                        "Iterator result is not an object".into(),
-                    ));
-                }
-                self.write_reg(frame_idx, dst, v);
-                Ok(None)
-            }
-            PromiseState::Rejected(r) => {
-                self.pending_exception = Some(r);
-                Err(EcmaError::Thrown(
-                    crate::builtins::format_error_object(self, r)
-                        .unwrap_or_else(|| self.format_value(r)),
-                ))
-            }
-            PromiseState::Pending => {
-                let Some(result_promise) =
-                    self.frames.extras(frame_idx).and_then(|f| f.async_promise)
-                else {
+                Awaited::Pending(_) => {
                     self.write_reg(frame_idx, dst, JsValue::undefined());
-                    return Ok(None);
-                };
-                let Some(mut frame) = self.frames.get(frame_idx).copied() else {
-                    return Ok(None);
-                };
-                frame.extras = crate::vm::frame::NO_EXTRAS;
-                let saved_frame = crate::vm::state::SavedFrame {
-                    frame,
-                    extras: self.frames.extras(frame_idx).cloned(),
-                };
-                let saved_regs = self.frame_regs(frame_idx).to_vec();
-                let cont_id = self.next_async_id;
-                self.next_async_id = self.next_async_id.wrapping_add(1);
-                let generator = saved_frame.extras.as_ref().and_then(|e| e.generator);
-                self.async_continuations.insert(
-                    cont_id,
-                    AsyncContinuation {
-                        frame: saved_frame,
-                        regs: saved_regs,
-                        dst,
-                        result_promise,
-                        generator,
-                    },
-                );
-                if let Some(p) = self.heap.promise_mut(promise_handle) {
+                    Ok(None)
+                }
+            };
+        };
+        let Some(mut frame) = self.frames.get(frame_idx).copied() else {
+            return Ok(None);
+        };
+        frame.extras = crate::vm::frame::NO_EXTRAS;
+        // The frame is popped as soon as this returns: move its extras, and copy its
+        // registers into a recycled buffer.
+        let mut saved_regs = self.reg_pool.pop().unwrap_or_default();
+        saved_regs.extend_from_slice(self.frame_regs(frame_idx));
+        let saved_frame = crate::vm::state::SavedFrame {
+            frame,
+            extras: self.frames.extras_mut(frame_idx).map(std::mem::take),
+        };
+        let cont_id = self.next_async_id;
+        self.next_async_id = self.next_async_id.wrapping_add(1);
+        let generator = saved_frame.extras.as_ref().and_then(|e| e.generator);
+        self.async_continuations.insert(
+            cont_id,
+            AsyncContinuation {
+                frame: saved_frame,
+                regs: saved_regs,
+                dst,
+                result_promise,
+                generator,
+            },
+        );
+        match awaited {
+            Awaited::Pending(promise) => {
+                if let Some(p) = self.heap.promise_mut(promise) {
                     p.reactions.push(PromiseReaction::Await {
                         continuation_id: cont_id,
                     });
                 }
-                Ok(Some(FrameExit::SuspendedAsync(result_promise)))
+            }
+            Awaited::Settled(value, is_fulfill) => {
+                self.microtasks.push_back(Microtask::ResumeAsync {
+                    continuation_id: cont_id,
+                    value,
+                    is_fulfill,
+                });
             }
         }
+        Ok(Some(FrameExit::SuspendedAsync(result_promise)))
     }
 
-    fn complete_generator(&mut self, gen_h: Handle) {
+    /// Registers `job` to run when `Await(val)` settles. `target` is the object the job
+    /// continues, `result` the promise the job's outcome settles.
+    pub(crate) fn react_awaited(
+        &mut self,
+        val: JsValue,
+        target: Handle,
+        job: AsyncGenJob,
+        result: Handle,
+    ) -> EcmaResult<()> {
+        let root_mark = self.save_roots();
+        self.push_root(val);
+        self.push_root(JsValue::from_handle(target));
+        self.push_root(JsValue::from_handle(result));
+        let awaited = self.await_operand(val);
+        self.restore_roots(root_mark);
+        match awaited? {
+            Awaited::Pending(promise) => self.promise_react(
+                promise,
+                PromiseReaction::AsyncGen {
+                    result: Some(result),
+                    generator: target,
+                    job,
+                },
+            ),
+            Awaited::Settled(value, is_fulfill) => {
+                self.microtasks.push_back(Microtask::AsyncGen {
+                    result: Some(result),
+                    generator: target,
+                    job,
+                    value,
+                    is_fulfill,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `Await(val)` inside an async generator request. Returns the promise of the next step.
+    pub(crate) fn async_gen_await(
+        &mut self,
+        val: JsValue,
+        gen_h: Handle,
+        job: AsyncGenJob,
+    ) -> EcmaResult<JsValue> {
+        let root_mark = self.save_roots();
+        self.push_root(val);
+        self.push_root(JsValue::from_handle(gen_h));
+        let res = self.heap.alloc_promise().and_then(|result| {
+            self.push_root(JsValue::from_handle(result));
+            self.react_awaited(val, gen_h, job, result)?;
+            Ok(JsValue::from_handle(result))
+        });
+        self.restore_roots(root_mark);
+        res
+    }
+
+    pub(crate) fn complete_generator(&mut self, gen_h: Handle) {
         if let Some(g) = self.heap.generator_mut(gen_h) {
             g.state = GeneratorState::Completed;
             g.regs.clear();
@@ -1975,31 +2087,77 @@ impl Vm {
         }
     }
 
-    fn save_generator_frame(
+    /// Pushes the frame of a suspended generator and moves its saved state onto it.
+    ///
+    /// Registers are copied from the generator. The `try` and `finally` records move into
+    /// the pooled frame extras, so neither side allocates once their capacity is warm.
+    fn push_generator_frame(
         &mut self,
         gen_h: Handle,
-        saved: crate::vm::state::SavedFrame,
-        regs: Vec<JsValue>,
-        yield_dst: u16,
-    ) {
+        frame: Frame,
+        async_promise: Option<Handle>,
+    ) -> EcmaResult<usize> {
+        let mut regs = match self.heap.generator_mut(gen_h) {
+            Some(g) => std::mem::take(&mut g.regs),
+            None => Vec::new(),
+        };
+        let pushed = self.push_saved_frame_with_regs(
+            crate::vm::state::SavedFrame {
+                frame,
+                extras: None,
+            },
+            &regs,
+        );
+        regs.clear();
+        let frame_idx = pushed?;
         if let Some(g) = self.heap.generator_mut(gen_h) {
-            let extras = saved.extras.unwrap_or_default();
-            g.ip = saved.frame.ip;
             g.regs = regs;
-            g.context = saved.frame.context();
-            g.try_stack = if extras.try_stack.is_empty() {
-                Vec::new()
-            } else {
-                extras
-                    .try_stack
-                    .into_iter()
-                    .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
-                    .collect()
-            };
-            g.pending_throws = extras.pending_throws;
-            g.yield_dst = yield_dst;
-            g.state = GeneratorState::SuspendedYield;
+            if let Some(e) = self.frames.extras_or_alloc(frame_idx) {
+                e.try_stack.extend(g.try_stack.drain(..).map(
+                    |(catch_target, catch_reg, finally_target, context)| TryHandler {
+                        catch_target,
+                        catch_reg,
+                        finally_target,
+                        with_depth: 0,
+                        context,
+                    },
+                ));
+                std::mem::swap(&mut e.pending_throws, &mut g.pending_throws);
+                e.async_promise = async_promise;
+                e.generator = Some(gen_h);
+            }
         }
+        Ok(frame_idx)
+    }
+
+    /// Moves the state of the yielding frame `frame_idx` back into its generator.
+    fn suspend_generator_frame(&mut self, gen_h: Handle, frame_idx: usize, yield_dst: u16) {
+        let Some(frame) = self.frames.get(frame_idx).copied() else {
+            return;
+        };
+        let start = frame.reg_base;
+        let end = start.saturating_add(frame.reg_count);
+        let Some(g) = self.heap.generator_mut(gen_h) else {
+            return;
+        };
+        g.regs.clear();
+        if let Some(window) = self.reg_stack.get(start..end) {
+            g.regs.extend_from_slice(window);
+        }
+        g.try_stack.clear();
+        g.pending_throws.clear();
+        if let Some(e) = self.frames.extras_mut(frame_idx) {
+            g.try_stack.extend(
+                e.try_stack
+                    .drain(..)
+                    .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context)),
+            );
+            std::mem::swap(&mut g.pending_throws, &mut e.pending_throws);
+        }
+        g.ip = frame.ip;
+        g.context = frame.context();
+        g.yield_dst = yield_dst;
+        g.state = GeneratorState::SuspendedYield;
     }
 
     /// Resumes a suspended `async` function frame after its awaited promise settles.
@@ -2021,7 +2179,12 @@ impl Vm {
         }
         let body_res = (|| -> EcmaResult<()> {
             let gen_handle = cont.generator;
-            let frame_idx = self.push_saved_frame_with_regs(cont.frame, &cont.regs)?;
+            let mut regs = cont.regs;
+            let frame_idx = self.push_saved_frame_with_regs(cont.frame, &regs)?;
+            if self.reg_pool.len() < REG_POOL_LIMIT {
+                regs.clear();
+                self.reg_pool.push(regs);
+            }
             if is_fulfill {
                 if self.is_async_yield_star_await(frame_idx) && !Self::is_js_object(value) {
                     let err = EcmaError::TypeError("Iterator result is not an object".into());
@@ -2069,19 +2232,16 @@ impl Vm {
             }
 
             let res = self.run_frame_loop(frame_idx);
-            let saved_regs =
-                if matches!(res, Ok(FrameExit::SuspendedYield { .. })) && gen_handle.is_some() {
-                    self.frame_regs(frame_idx).to_vec()
-                } else {
-                    Vec::new()
-                };
-            let saved = self.pop_frame_saved();
+            if let (Ok(FrameExit::SuspendedYield { dst, .. }), Some(gh)) = (&res, gen_handle) {
+                self.suspend_generator_frame(gh, frame_idx, *dst);
+            }
+            let _ = self.pop_frame();
             match res {
                 Ok(FrameExit::Return(val)) => {
                     if let Some(gh) = gen_handle {
                         self.complete_generator(gh);
                         let step = crate::builtins::make_iter_result(self, val, true)?;
-                        self.fulfill_promise(cont.result_promise, step);
+                        self.fulfill_promise_plain(cont.result_promise, step);
                     } else {
                         self.fulfill_promise(cont.result_promise, val);
                     }
@@ -2093,13 +2253,10 @@ impl Vm {
                         g.state = GeneratorState::SuspendedYield;
                     }
                 }
-                Ok(FrameExit::SuspendedYield { value: yval, dst }) => {
-                    if let Some(gh) = gen_handle {
-                        if let Some(f) = saved {
-                            self.save_generator_frame(gh, f, saved_regs, dst);
-                        }
+                Ok(FrameExit::SuspendedYield { value: yval, .. }) => {
+                    if gen_handle.is_some() {
                         let step = crate::builtins::make_iter_result(self, yval, false)?;
-                        self.fulfill_promise(cont.result_promise, step);
+                        self.fulfill_promise_plain(cont.result_promise, step);
                     } else {
                         self.fulfill_promise(cont.result_promise, yval);
                     }
@@ -2113,7 +2270,15 @@ impl Vm {
                     } else {
                         self.error_to_js_value(&err)?
                     };
-                    self.reject_promise(cont.result_promise, reason);
+                    // `.return()` that awaited inside `finally` completes the generator.
+                    if gen_handle.is_some()
+                        && matches!(&err, EcmaError::Thrown(s) if s == Self::GEN_RETURN_SENTINEL)
+                    {
+                        let step = crate::builtins::make_iter_result(self, reason, true)?;
+                        self.fulfill_promise_plain(cont.result_promise, step);
+                    } else {
+                        self.reject_promise(cont.result_promise, reason);
+                    }
                 }
             }
             Ok(())
@@ -2308,7 +2473,7 @@ impl Vm {
         if o.is_dict() {
             return false;
         }
-        let Some(slot) = self.shapes.lookup(o.shape(), "next") else {
+        let Some(slot) = self.shapes.lookup_key(o.shape(), self.wk.next) else {
             return false;
         };
         if self.shapes.slot_attrs(o.shape(), slot).is_accessor() {
@@ -2347,68 +2512,56 @@ impl Vm {
             self.push_root(err_v);
         }
         let body_res = (|| -> EcmaResult<GeneratorStep> {
-            let (
-                proto_id,
-                ip,
-                mut regs_buf,
-                context,
-                this_val,
-                try_stack_raw,
-                pending_throws,
-                yield_dst,
-                is_async,
-                was_start,
-            ) = match self.heap.generator_mut(gen_h) {
-                Some(g) => match g.state {
-                    GeneratorState::Completed => {
-                        let is_async = g.is_async;
-                        if let Some(err_v) = throw_val {
+            let (proto_id, ip, reg_count, context, this_val, yield_dst, is_async, was_start) =
+                match self.heap.generator_mut(gen_h) {
+                    Some(g) => match g.state {
+                        GeneratorState::Completed => {
+                            let is_async = g.is_async;
+                            if let Some(err_v) = throw_val {
+                                if is_async {
+                                    let p = self.heap.alloc_promise()?;
+                                    self.reject_promise(p, err_v);
+                                    return Ok(GeneratorStep::AsyncPromise(p));
+                                }
+                                self.pending_exception = Some(err_v);
+                                return Err(EcmaError::Thrown(self.format_value(err_v)));
+                            }
                             if is_async {
+                                let res = crate::builtins::make_iter_result(
+                                    self,
+                                    JsValue::undefined(),
+                                    true,
+                                )?;
                                 let p = self.heap.alloc_promise()?;
-                                self.reject_promise(p, err_v);
+                                self.fulfill_promise_plain(p, res);
                                 return Ok(GeneratorStep::AsyncPromise(p));
                             }
-                            self.pending_exception = Some(err_v);
-                            return Err(EcmaError::Thrown(self.format_value(err_v)));
+                            return Ok(GeneratorStep::Value(JsValue::undefined(), true));
                         }
-                        if is_async {
-                            let res = crate::builtins::make_iter_result(
-                                self,
-                                JsValue::undefined(),
-                                true,
-                            )?;
-                            let p = self.heap.alloc_promise()?;
-                            self.fulfill_promise(p, res);
-                            return Ok(GeneratorStep::AsyncPromise(p));
+                        GeneratorState::Executing => {
+                            return Err(EcmaError::TypeError(
+                                "Generator is already executing".into(),
+                            ));
                         }
-                        return Ok(GeneratorStep::Value(JsValue::undefined(), true));
-                    }
-                    GeneratorState::Executing => {
-                        return Err(EcmaError::TypeError(
-                            "Generator is already executing".into(),
-                        ));
-                    }
-                    st => {
-                        let was_start = st == GeneratorState::SuspendedStart;
-                        g.state = GeneratorState::Executing;
-                        (
-                            g.proto_id,
-                            g.ip,
-                            std::mem::take(&mut g.regs),
-                            g.context,
-                            g.this_val,
-                            std::mem::take(&mut g.try_stack),
-                            std::mem::take(&mut g.pending_throws),
-                            g.yield_dst,
-                            g.is_async,
-                            was_start,
-                        )
-                    }
-                },
-                _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
-            };
+                        st => {
+                            let was_start = st == GeneratorState::SuspendedStart;
+                            g.state = GeneratorState::Executing;
+                            (
+                                g.proto_id,
+                                g.ip,
+                                g.regs.len(),
+                                g.context,
+                                g.this_val,
+                                g.yield_dst,
+                                g.is_async,
+                                was_start,
+                            )
+                        }
+                    },
+                    _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
+                };
 
-            let mut frame = Frame::new(proto_id, 0, regs_buf.len(), this_val);
+            let mut frame = Frame::new(proto_id, 0, reg_count, this_val);
             frame.ip = ip;
             frame.set_context(context);
             frame.flags = FRAME_GENERATOR;
@@ -2425,30 +2578,7 @@ impl Vm {
             } else {
                 None
             };
-            let extras = crate::vm::state::FrameExtras {
-                try_stack: try_stack_raw
-                    .into_iter()
-                    .map(
-                        |(catch_target, catch_reg, finally_target, context)| TryHandler {
-                            catch_target,
-                            catch_reg,
-                            finally_target,
-                            with_depth: 0,
-                            context,
-                        },
-                    )
-                    .collect(),
-                pending_throws,
-                async_promise,
-                generator: Some(gen_h),
-                ..crate::vm::state::FrameExtras::default()
-            };
-            let saved_frame = crate::vm::state::SavedFrame {
-                frame,
-                extras: Some(extras),
-            };
-
-            let frame_idx = match self.push_saved_frame_with_regs(saved_frame, &regs_buf) {
+            let frame_idx = match self.push_generator_frame(gen_h, frame, async_promise) {
                 Ok(idx) => idx,
                 Err(e) => {
                     self.complete_generator(gen_h);
@@ -2483,19 +2613,12 @@ impl Vm {
             }
 
             let res = self.run_frame_loop(frame_idx);
-            let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
-                regs_buf.clear();
-                regs_buf.extend_from_slice(self.frame_regs(frame_idx));
-                regs_buf
-            } else {
-                Vec::new()
-            };
-            let saved = self.pop_frame_saved();
+            if let Ok(FrameExit::SuspendedYield { dst, .. }) = res {
+                self.suspend_generator_frame(gen_h, frame_idx, dst);
+            }
+            let _ = self.pop_frame();
             match res {
-                Ok(FrameExit::SuspendedYield { value, dst }) => {
-                    if let Some(f) = saved {
-                        self.save_generator_frame(gen_h, f, saved_regs, dst);
-                    }
+                Ok(FrameExit::SuspendedYield { value, .. }) => {
                     if async_promise.is_none()
                         && self
                             .detect_yield_star_suspended(gen_h)
@@ -2505,7 +2628,7 @@ impl Vm {
                     }
                     if let Some(p) = async_promise {
                         let step = crate::builtins::make_iter_result(self, value, false)?;
-                        self.fulfill_promise(p, step);
+                        self.fulfill_promise_plain(p, step);
                         Ok(GeneratorStep::AsyncPromise(p))
                     } else {
                         Ok(GeneratorStep::Value(value, false))
@@ -2515,7 +2638,7 @@ impl Vm {
                     self.complete_generator(gen_h);
                     if let Some(p) = async_promise {
                         let step = crate::builtins::make_iter_result(self, val, true)?;
-                        self.fulfill_promise(p, step);
+                        self.fulfill_promise_plain(p, step);
                         Ok(GeneratorStep::AsyncPromise(p))
                     } else {
                         Ok(GeneratorStep::Value(val, true))
@@ -2597,6 +2720,142 @@ impl Vm {
         }
     }
 
+    /// `CreateAsyncFromSyncIterator`: captures `sync.next` unless the engine steps `sync`
+    /// itself.
+    fn make_async_from_sync(&mut self, sync: JsValue) -> EcmaResult<JsValue> {
+        let Some(h) = sync.as_handle().filter(|_| Self::is_js_object(sync)) else {
+            return Err(EcmaError::TypeError("Iterator is not an object".into()));
+        };
+        let root_mark = self.save_roots();
+        self.push_root(sync);
+        let engine_stepped = (h.kind() == HeapKind::Iterator
+            && crate::builtins::is_builtin_source_iterator(self, h)
+            && !self.array_props.contains_key(&h))
+            || (h.kind() == HeapKind::Generator && self.is_sync_generator_intrinsic_next(h));
+        let next = if engine_stepped {
+            Ok(JsValue::undefined())
+        } else {
+            match self.own_data_fast(h, self.wk.next) {
+                Some(f) => Ok(f),
+                None => self.get_prop_ic(sync, "next", u32::MAX, 0),
+            }
+        };
+        let wrapper = next.and_then(|next| {
+            self.push_root(next);
+            let source = crate::heap::IteratorSource::AsyncFromSync { sync, next };
+            self.heap
+                .alloc(HeapObject::Iterator(crate::heap::JsIterator { source }))
+        });
+        self.restore_roots(root_mark);
+        Ok(JsValue::from_handle(wrapper?))
+    }
+
+    /// `next` of an async-from-sync iterator. Returns the promise of the iterator result.
+    pub(crate) fn async_from_sync_next(
+        &mut self,
+        sync: JsValue,
+        next: JsValue,
+        input: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let root_mark = self.save_roots();
+        self.push_root(sync);
+        self.push_root(next);
+        self.push_root(input);
+        let res = (|| -> EcmaResult<JsValue> {
+            let capability = self.heap.alloc_promise()?;
+            self.push_root(JsValue::from_handle(capability));
+            let step = if next.is_undefined() {
+                self.iterator_step(sync, input, true)
+            } else if Self::is_callable_value(next) {
+                self.call_value(next, sync, &[input]).map(IterStep::Object)
+            } else {
+                Err(EcmaError::TypeError(
+                    "Iterator next is not a function".into(),
+                ))
+            };
+            let parts = step.and_then(|step| self.sync_step_parts(step));
+            self.async_from_sync_continue(capability, sync, parts, true)?;
+            Ok(JsValue::from_handle(capability))
+        })();
+        self.restore_roots(root_mark);
+        res
+    }
+
+    /// `IteratorComplete` and `IteratorValue` of a sync step.
+    pub(crate) fn sync_step_parts(&mut self, step: IterStep) -> EcmaResult<(JsValue, bool)> {
+        let result = match step {
+            IterStep::Pair(value, done) => return Ok((value, done)),
+            IterStep::Object(result) => result,
+        };
+        if !Self::is_js_object(result) {
+            return Err(EcmaError::TypeError(
+                "Iterator result is not an object".into(),
+            ));
+        }
+        let root_mark = self.save_roots();
+        self.push_root(result);
+        let parts = (|| -> EcmaResult<(JsValue, bool)> {
+            let done_val = self.get_property(result, "done")?;
+            let done = self.is_truthy(done_val) && !self.is_html_dda_value(done_val);
+            let value = self.get_property(result, "value")?;
+            Ok((value, done))
+        })();
+        self.restore_roots(root_mark);
+        parts
+    }
+
+    /// `AsyncFromSyncIteratorContinuation`: awaits the value of a sync step and resolves
+    /// `capability` with the iterator result. With `close`, a rejected value of an
+    /// unfinished iterator closes the sync iterator.
+    pub(crate) fn async_from_sync_continue(
+        &mut self,
+        capability: Handle,
+        sync: JsValue,
+        parts: EcmaResult<(JsValue, bool)>,
+        close: bool,
+    ) -> EcmaResult<()> {
+        let outcome = match parts {
+            Ok((value, done)) => {
+                let Some(sync_h) = sync.as_handle() else {
+                    return Err(EcmaError::TypeError("Iterator is not an object".into()));
+                };
+                let job = AsyncGenJob::FromSync { done, close };
+                let res = self.react_awaited(value, sync_h, job, capability);
+                if res.is_err() && !done && close {
+                    self.close_sync_iterator(sync);
+                }
+                res
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = outcome {
+            let reason = match self.pending_exception.take() {
+                Some(exc) => exc,
+                None => self.error_to_js_value(&err)?,
+            };
+            self.reject_promise(capability, reason);
+        }
+        Ok(())
+    }
+
+    /// `IteratorClose` with a throw completion: errors from `return` are discarded.
+    pub(crate) fn close_sync_iterator(&mut self, sync: JsValue) {
+        let saved = self.pending_exception.take();
+        let root_mark = self.save_roots();
+        self.push_root(sync);
+        if let Some(exc) = saved {
+            self.push_root(exc);
+        }
+        if let Ok(ret) = self.get_property(sync, "return")
+            && Self::is_callable_value(ret)
+        {
+            self.push_root(ret);
+            let _ = self.call_value(ret, sync, &[]);
+        }
+        self.restore_roots(root_mark);
+        self.pending_exception = saved;
+    }
+
     /// Looks up and invokes `[Symbol.asyncIterator]` (when `is_async`) or `[Symbol.iterator]`
     /// on `val`, walking its prototype chain.
     pub(crate) fn lookup_symbol_iterator(
@@ -2604,20 +2863,27 @@ impl Vm {
         val: JsValue,
         is_async: bool,
     ) -> EcmaResult<Option<JsValue>> {
-        let Some(sym_ctor) = self.globals.get("Symbol").copied() else {
-            return Ok(None);
-        };
         let props: &[&str] = if is_async {
-            &["asyncIterator", "iterator"]
+            &["asyncIterator"]
         } else {
             &["iterator"]
         };
         for prop in props {
-            let sym = self.get_prop_ic(sym_ctor, prop, u32::MAX, 0)?;
-            if sym.is_undefined() {
-                continue;
-            }
-            let key = self.to_property_key(sym).into_owned();
+            let key: std::sync::Arc<str> = if *prop == "iterator" {
+                let Some(key) = self.symbol_iterator_name() else {
+                    continue;
+                };
+                key
+            } else {
+                let Some(sym_ctor) = self.globals.get("Symbol").copied() else {
+                    continue;
+                };
+                let sym = self.get_prop_ic(sym_ctor, prop, u32::MAX, 0)?;
+                if sym.is_undefined() {
+                    continue;
+                }
+                std::sync::Arc::from(self.to_property_key(sym).as_ref())
+            };
             let method = self.get_prop_ic(val, &key, u32::MAX, 0)?;
             if method.is_nullish() {
                 continue;
@@ -2650,15 +2916,37 @@ impl Vm {
     ) -> EcmaResult<()> {
         let val = self.read_reg(frame_idx, src);
         let is_ys = self.is_yield_star_get_iterator(frame_idx);
+        let iter = self.iterator_for(val, is_async, is_ys)?;
+        self.write_reg(frame_idx, dst, iter);
+        Ok(())
+    }
+
+    /// `GetIterator(val)`. `is_ys` wraps a user iterator for `yield*` delegation.
+    pub(super) fn iterator_for(
+        &mut self,
+        val: JsValue,
+        is_async: bool,
+        is_ys: bool,
+    ) -> EcmaResult<JsValue> {
         let Some(h) = val.as_handle() else {
             return Err(EcmaError::TypeError("Value is not iterable".into()));
         };
-        match h.kind() {
-            HeapKind::Generator | HeapKind::Iterator => {
-                self.write_reg(frame_idx, dst, val);
-                Ok(())
+        if is_async {
+            // `GetIterator(val, async)`: `@@asyncIterator`, else the sync iterator
+            // behind `CreateAsyncFromSyncIterator`.
+            if let Some(iter) = self.lookup_symbol_iterator(val, true)? {
+                return if is_ys {
+                    self.wrap_yield_star_iter(iter)
+                } else {
+                    Ok(iter)
+                };
             }
-            HeapKind::Map | HeapKind::Set => {
+            let sync = self.iterator_for(val, false, false)?;
+            return self.make_async_from_sync(sync);
+        }
+        match h.kind() {
+            HeapKind::Generator | HeapKind::Iterator => Ok(val),
+            HeapKind::Map | HeapKind::Set if crate::builtins::has_default_iteration(self, h) => {
                 let source = if h.kind() == HeapKind::Map {
                     crate::heap::IteratorSource::Map { map: h, index: 0 }
                 } else {
@@ -2667,8 +2955,7 @@ impl Vm {
                 let it = self
                     .heap
                     .alloc(HeapObject::Iterator(crate::heap::JsIterator { source }))?;
-                self.write_reg(frame_idx, dst, JsValue::from_handle(it));
-                Ok(())
+                Ok(JsValue::from_handle(it))
             }
             HeapKind::Object | HeapKind::Proxy => {
                 if let Some(iter) = self.lookup_symbol_iterator(val, is_async)? {
@@ -2677,8 +2964,7 @@ impl Vm {
                     } else {
                         iter
                     };
-                    self.write_reg(frame_idx, dst, iter);
-                    return Ok(());
+                    return Ok(iter);
                 }
                 if h.kind() == HeapKind::Object
                     && self
@@ -2691,84 +2977,47 @@ impl Vm {
                     } else {
                         val
                     };
-                    self.write_reg(frame_idx, dst, iter);
-                    return Ok(());
+                    return Ok(iter);
                 }
                 Err(EcmaError::TypeError("Object is not iterable".into()))
             }
             HeapKind::Array | HeapKind::String | HeapKind::TypedArray => {
                 if h.kind() == HeapKind::Array {
-                    if is_async {
-                        if let Some(iter) = self.lookup_symbol_iterator(val, true)? {
+                    if !self.array_has_default_iterator(h)
+                        && let Some(key) = self.symbol_iterator_name()
+                    {
+                        let method =
+                            if self.array_props_len > 0 && self.array_props.contains_key(&h) {
+                                self.get_prop_ic(val, &key, u32::MAX, 0)?
+                            } else {
+                                self.get_proto_property(self.array_proto, val, &key)?
+                            };
+                        if method.is_nullish() {
+                            return Err(EcmaError::TypeError("Object is not iterable".into()));
+                        }
+                        let is_default = self
+                            .array_values_method()
+                            .is_some_and(|v| v.to_bits() == method.to_bits());
+                        if !is_default {
+                            if !Self::is_callable_value(method) {
+                                return Err(EcmaError::TypeError(
+                                    "Symbol.iterator is not a function".into(),
+                                ));
+                            }
+                            let iter = self.call_value(method, val, &[])?;
                             let iter = if is_ys {
                                 self.wrap_yield_star_iter(iter)?
                             } else {
                                 iter
                             };
-                            self.write_reg(frame_idx, dst, iter);
-                            return Ok(());
-                        }
-                        return Err(EcmaError::TypeError("Object is not iterable".into()));
-                    }
-                    if let Some(sym_ctor) = self.globals.get("Symbol").copied() {
-                        let sym = self.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)?;
-                        if !sym.is_undefined() {
-                            let key = self.to_property_key(sym).into_owned();
-                            let method =
-                                if self.array_props_len > 0 && self.array_props.contains_key(&h) {
-                                    self.get_prop_ic(val, &key, u32::MAX, 0)?
-                                } else {
-                                    self.get_proto_property(self.array_proto, val, &key)?
-                                };
-                            if method.is_nullish() {
-                                return Err(EcmaError::TypeError("Object is not iterable".into()));
-                            }
-                            let is_default = self.array_proto.is_some_and(|ap| {
-                                self.heap
-                                    .get_own_property(ap, "values", &self.shapes)
-                                    .is_some_and(|v| {
-                                        v.to_bits() == method.to_bits()
-                                            && method
-                                                .as_handle()
-                                                .is_some_and(|mh| mh.kind() == HeapKind::NativeFn)
-                                    })
-                            });
-                            if !is_default {
-                                let is_callable = method.as_handle().is_some_and(|mh| {
-                                    matches!(
-                                        mh.kind(),
-                                        HeapKind::Function | HeapKind::NativeFn | HeapKind::Proxy
-                                    )
-                                });
-                                if !is_callable {
-                                    return Err(EcmaError::TypeError(
-                                        "Symbol.iterator is not a function".into(),
-                                    ));
-                                }
-                                let iter = self.call_value(method, val, &[])?;
-                                let iter = if is_ys {
-                                    self.wrap_yield_star_iter(iter)?
-                                } else {
-                                    iter
-                                };
-                                self.write_reg(frame_idx, dst, iter);
-                                return Ok(());
-                            }
+                            return Ok(iter);
                         }
                     }
                 }
-                let iter = self.heap.alloc_object(self.object_proto)?;
-                let _ = self
-                    .heap
-                    .set_property(iter, "__ecmar_iter_src", val, &mut self.shapes)?;
-                let _ = self.heap.set_property(
-                    iter,
-                    "__ecmar_iter_idx",
-                    JsValue::from_int(0),
-                    &mut self.shapes,
-                )?;
-                self.write_reg(frame_idx, dst, JsValue::from_handle(iter));
-                Ok(())
+                // Default iteration: an internal iterator, never visible to user code
+                // except through `ArrayIteratorPrototype` method lookups.
+                let iter = crate::builtins::make_builtin_iterator(self, h)?;
+                Ok(JsValue::from_handle(iter))
             }
             _ => {
                 if let Some(iter) = self.lookup_symbol_iterator(val, is_async)? {
@@ -2777,15 +3026,46 @@ impl Vm {
                     } else {
                         iter
                     };
-                    self.write_reg(frame_idx, dst, iter);
-                    return Ok(());
+                    return Ok(iter);
                 }
                 Err(EcmaError::TypeError("Value is not iterable".into()))
             }
         }
     }
 
-    fn match_for_of_at_loop_start(
+    /// Returns `%Array.prototype.values%` as currently stored on `Array.prototype`.
+    fn array_values_method(&self) -> Option<JsValue> {
+        let ap = self.array_proto?;
+        self.heap
+            .get_own_property_key(ap, self.wk.values, &self.shapes)
+            .filter(|v| {
+                v.as_handle()
+                    .is_some_and(|h| h.kind() == HeapKind::NativeFn)
+            })
+    }
+
+    /// Returns `true` when `arr` resolves `[Symbol.iterator]` to the unmodified
+    /// `Array.prototype.values` without running user code.
+    fn array_has_default_iterator(&self, arr: Handle) -> bool {
+        if (self.array_props_len > 0 && self.array_props.contains_key(&arr))
+            || self.instance_protos.contains_key(&arr)
+        {
+            return false;
+        }
+        let (Some(ap), Some(key), Some(values)) = (
+            self.array_proto,
+            self.wk.symbol_iterator,
+            self.array_values_method(),
+        ) else {
+            return false;
+        };
+        self.heap
+            .get_own_property_key(ap, key, &self.shapes)
+            .is_some_and(|v| v.to_bits() == values.to_bits())
+    }
+
+    /// Returns the `for-of` head that starts at `ls` with `IteratorNext`.
+    pub(crate) fn match_for_of_at_loop_start(
         code: &[crate::bytecode::OpCode],
         constants: &[crate::bytecode::Constant],
         ls: usize,
@@ -2857,9 +3137,6 @@ impl Vm {
     ) -> EcmaResult<()> {
         let iter_v = self.read_reg(frame_idx, iter);
         let input = self.read_reg(frame_idx, val);
-        let Some(ih) = iter_v.as_handle() else {
-            return Err(EcmaError::TypeError("Invalid iterator".into()));
-        };
         let ys_site = {
             let frame = &self.frames[frame_idx];
             if frame.ip > 0 {
@@ -2872,21 +3149,20 @@ impl Vm {
                 None
             }
         };
-        if ih.kind() == HeapKind::Generator {
-            let is_sync_intrinsic = self.is_sync_generator_intrinsic_next(ih);
-            if is_sync_intrinsic && ys_site.is_none() {
-                let for_of_site = {
-                    let frame = &self.frames[frame_idx];
-                    if frame.ip > 0 {
-                        self.protos.get(frame.proto_id as usize).and_then(|p| {
-                            Self::match_for_of_at_loop_start(&p.code, &p.constants, frame.ip - 1)
-                        })
-                    } else {
-                        None
-                    }
-                };
+        let for_of_site = {
+            let frame = &self.frames[frame_idx];
+            if ys_site.is_none() && frame.ip > 0 {
+                self.protos.get(frame.proto_id as usize).and_then(|p| {
+                    Self::match_for_of_at_loop_start(&p.code, &p.constants, frame.ip - 1)
+                })
+            } else {
+                None
+            }
+        };
+        match self.iterator_step(iter_v, input, for_of_site.is_some())? {
+            IterStep::Object(step) => self.finish_iterator_next(frame_idx, dst, step, ys_site),
+            IterStep::Pair(value, done) => {
                 if let Some(site) = for_of_site {
-                    let (value, done) = self.resume_generator_raw(ih, input, None)?;
                     self.write_reg(frame_idx, site.done_reg, JsValue::from_bool(done));
                     if done {
                         self.frames[frame_idx].ip = site.done_pc as usize;
@@ -2896,56 +3172,71 @@ impl Vm {
                     }
                     return Ok(());
                 }
+                let step = crate::builtins::make_iter_result(self, value, done)?;
+                self.finish_iterator_next(frame_idx, dst, step, ys_site)
             }
-            let is_async_gen = self.heap.generator(ih).is_some_and(|g| g.is_async);
-            if !is_sync_intrinsic && !is_async_gen {
+        }
+    }
+
+    /// Runs one `next` step of `iter_v`.
+    ///
+    /// With `unboxed`, a generator or built-in source iterator returns
+    /// [`IterStep::Pair`] and allocates no result object.
+    pub(crate) fn iterator_step(
+        &mut self,
+        iter_v: JsValue,
+        input: JsValue,
+        unboxed: bool,
+    ) -> EcmaResult<IterStep> {
+        let Some(ih) = iter_v.as_handle() else {
+            return Err(EcmaError::TypeError("Invalid iterator".into()));
+        };
+        if ih.kind() == HeapKind::Generator {
+            let is_sync_intrinsic = self.is_sync_generator_intrinsic_next(ih);
+            if is_sync_intrinsic && unboxed {
+                let (value, done) = self.resume_generator_raw(ih, input, None)?;
+                return Ok(IterStep::Pair(value, done));
+            }
+            // An async generator goes through its `next` method, which queues requests.
+            if !is_sync_intrinsic {
                 let next_fn = self.get_prop_ic(iter_v, "next", u32::MAX, 0)?;
                 if !Self::is_callable_value(next_fn) {
                     return Err(EcmaError::TypeError(
                         "Iterator next is not a function".into(),
                     ));
                 }
-                let step = self.call_value(next_fn, iter_v, &[input])?;
-                return self.finish_iterator_next(frame_idx, dst, step, ys_site);
+                return self
+                    .call_value(next_fn, iter_v, &[input])
+                    .map(IterStep::Object);
             }
-            let step = self.resume_generator(ih, input, None)?;
-            return self.finish_iterator_next(frame_idx, dst, step, ys_site);
+            return self.resume_generator(ih, input, None).map(IterStep::Object);
         }
         if ih.kind() == HeapKind::Iterator {
-            if ys_site.is_none() {
-                let for_of_site = {
-                    let frame = &self.frames[frame_idx];
-                    if frame.ip > 0 {
-                        self.protos.get(frame.proto_id as usize).and_then(|p| {
-                            Self::match_for_of_at_loop_start(&p.code, &p.constants, frame.ip - 1)
-                        })
-                    } else {
-                        None
-                    }
-                };
-                if let Some(site) = for_of_site
-                    && let Some((value, done)) = crate::builtins::try_array_iter_next_raw(self, ih)?
-                {
-                    self.write_reg(frame_idx, site.done_reg, JsValue::from_bool(done));
-                    if done {
-                        self.frames[frame_idx].ip = site.done_pc as usize;
-                    } else {
-                        self.write_reg(frame_idx, site.val_reg, value);
-                        self.frames[frame_idx].ip = site.after_pc as usize;
-                    }
-                    return Ok(());
-                }
+            if let Some((sync, next)) = crate::builtins::async_from_sync_parts(self, ih) {
+                return self
+                    .async_from_sync_next(sync, next, input)
+                    .map(IterStep::Object);
             }
-            if let Some(step) = crate::builtins::try_array_iter_next(self, ih, input)? {
-                return self.finish_iterator_next(frame_idx, dst, step, ys_site);
+            if crate::builtins::is_builtin_source_iterator(self, ih) {
+                if let Some(next_fn) = crate::builtins::builtin_next_override(self, ih)? {
+                    return self
+                        .call_value(next_fn, iter_v, &[input])
+                        .map(IterStep::Object);
+                }
+                let (value, done) = crate::builtins::builtin_iter_step(self, ih)?;
+                if unboxed {
+                    return Ok(IterStep::Pair(value, done));
+                }
+                return crate::builtins::make_iter_result(self, value, done).map(IterStep::Object);
             }
             let next_fn = self.get_proto_property(self.iterator_proto, iter_v, "next")?;
-            let step = self.call_value(next_fn, iter_v, &[input])?;
-            return self.finish_iterator_next(frame_idx, dst, step, ys_site);
+            return self
+                .call_value(next_fn, iter_v, &[input])
+                .map(IterStep::Object);
         }
         if let Some(inner) = self
             .heap
-            .get_own_property(ih, "__ecmar_iter_inner", &self.shapes)
+            .get_own_property_key(ih, self.wk.iter_inner, &self.shapes)
         {
             let next_fn = self
                 .heap
@@ -2956,93 +3247,21 @@ impl Vm {
                     "Iterator next is not a function".into(),
                 ));
             }
-            let step = self.call_value(next_fn, inner, &[input])?;
-            return self.finish_iterator_next(frame_idx, dst, step, ys_site);
+            return self
+                .call_value(next_fn, inner, &[input])
+                .map(IterStep::Object);
         }
-        let fast_iter_slots = match self.heap.obj(ih) {
-            Some(o) if !o.is_dict() => {
-                let shape = o.shape();
-                self.shapes
-                    .lookup(shape, "__ecmar_iter_src")
-                    .map(|src_slot| (src_slot, self.shapes.lookup(shape, "__ecmar_iter_idx")))
-            }
-            _ => None,
+        let next_fn = match self.own_data_fast(ih, self.wk.next) {
+            Some(f) => f,
+            None => self.get_prop_ic(iter_v, "next", u32::MAX, 0)?,
         };
-        let iter_src_and_idx = if let Some((src_slot, idx_slot)) = fast_iter_slots {
-            self.heap
-                .get_object_slot(ih, src_slot)
-                .map(|src_v| (src_v, idx_slot))
-        } else {
-            self.heap
-                .get_own_property(ih, "__ecmar_iter_src", &self.shapes)
-                .map(|src_v| (src_v, None))
-        };
-        if let Some((src_v, idx_slot)) = iter_src_and_idx {
-            let idx = match idx_slot {
-                Some(slot) => self.heap.get_object_slot(ih, slot),
-                None => self
-                    .heap
-                    .get_own_property(ih, "__ecmar_iter_idx", &self.shapes),
-            }
-            .and_then(|v| v.as_int())
-            .unwrap_or(0) as usize;
-            let (elem, done) = match src_v.as_handle() {
-                Some(src_h) => match self.heap.cell(src_h) {
-                    Some(CellRef::Array(arr)) => {
-                        if idx < arr.len() {
-                            (arr[idx].or_undefined(), false)
-                        } else {
-                            (JsValue::undefined(), true)
-                        }
-                    }
-                    Some(CellRef::String(_)) => {
-                        let ch_opt = self.heap.get_string(src_h).and_then(|s| s.chars().nth(idx));
-                        if let Some(ch) = ch_opt {
-                            let ch_s = self.heap.alloc_string(ch.to_string())?;
-                            (ch_s, false)
-                        } else {
-                            (JsValue::undefined(), true)
-                        }
-                    }
-                    Some(CellRef::TypedArray(ta)) => {
-                        let len = ta.length;
-                        if idx < len {
-                            let v =
-                                crate::builtins::typed_array_get_mut(&mut self.heap, src_h, idx)
-                                    .unwrap_or_else(JsValue::undefined);
-                            (v, false)
-                        } else {
-                            (JsValue::undefined(), true)
-                        }
-                    }
-                    _ => (JsValue::undefined(), true),
-                },
-                None => (JsValue::undefined(), true),
-            };
-            if !done {
-                let next_idx = JsValue::from_int((idx + 1) as i32);
-                let wrote = idx_slot
-                    .is_some_and(|slot| self.heap.set_object_slot_in_place(ih, slot, next_idx));
-                if !wrote {
-                    let _ = self.heap.set_property(
-                        ih,
-                        "__ecmar_iter_idx",
-                        next_idx,
-                        &mut self.shapes,
-                    )?;
-                }
-            }
-            let step = crate::builtins::make_iter_result(self, elem, done)?;
-            return self.finish_iterator_next(frame_idx, dst, step, ys_site);
-        }
-        let next_fn = self.get_prop_ic(iter_v, "next", u32::MAX, 0)?;
         if next_fn.is_undefined() {
             return Err(EcmaError::TypeError(
                 "Iterator missing next() method".into(),
             ));
         }
-        let step = self.call_value(next_fn, iter_v, &[input])?;
-        self.finish_iterator_next(frame_idx, dst, step, ys_site)
+        self.call_value(next_fn, iter_v, &[input])
+            .map(IterStep::Object)
     }
 
     fn finish_iterator_next(
@@ -4166,8 +4385,13 @@ impl Vm {
         if self.ensure_jit_ctx_initialized().is_none() {
             return OsrOutcome::Skip;
         }
-        let (reg_base, reg_count, this_bits) = match self.frames.get(frame_idx) {
-            Some(f) => (f.reg_base, f.reg_count, f.this_val.to_bits()),
+        let (reg_base, reg_count, this_bits, context_bits) = match self.frames.get(frame_idx) {
+            Some(f) => (
+                f.reg_base,
+                f.reg_count,
+                f.this_val.to_bits(),
+                f.context().map_or(0, |h| JsValue::from_handle(h).to_bits()),
+            ),
             None => return OsrOutcome::Skip,
         };
         self.heap.enable_fast_meta();
@@ -4185,7 +4409,7 @@ impl Vm {
             reg_base,
             reg_count,
             this_bits,
-            0,
+            context_bits,
             target,
             baseline_osr_budget,
         );
@@ -4804,24 +5028,17 @@ impl Vm {
                 .get(i)
                 .is_some_and(|f| f.is_jit() && f.proto_id == proto_id && f.reg_base == reg_base)
         });
-        let context = top
-            .and_then(|i| self.frames.get(i))
-            .and_then(|f| f.callee.as_handle())
-            .and_then(|h| self.heap.func(h))
-            .and_then(|f| f.context());
         let frame_idx = match top.and_then(|i| self.frames.get_mut(i).map(|f| (i, f))) {
             Some((idx, f)) => {
                 f.flags &= !crate::vm::FRAME_JIT;
                 f.ip = resume_pc as usize;
                 f.reg_count = reg_count;
                 f.this_val = this_val;
-                f.set_context(context);
                 idx
             }
             None => {
                 let mut frame = Frame::new(proto_id, reg_base, reg_count, this_val);
                 frame.ip = resume_pc as usize;
-                frame.set_context(context);
                 self.frames.push(frame)
             }
         };
@@ -4851,6 +5068,7 @@ impl Vm {
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
         let builtin_fn_bits = self.builtin_fn_bits;
         let global_this_bits = self.global_this.to_bits();
+        let alloc = self.heap.jit_alloc_state(self.object_proto);
         self.jit_ctx = Some(Box::new(crate::jit::JitContext::new_persistent(
             vm_ptr,
             typeof_bits,
@@ -4862,6 +5080,7 @@ impl Vm {
             global_this_bits,
             arena_base,
             arena_mask,
+            alloc,
         )));
         Some(())
     }
@@ -5029,9 +5248,18 @@ impl Vm {
         if !self.sync_jit {
             self.poll_bg_compilations();
         }
-        let proto = self.protos.get(proto_id as usize);
-        let proto_ic_epoch = proto.map(|p| p.ic_epoch)?;
-        let is_large_fn = proto.is_some_and(|p| p.reg_count > 64 || p.code.len() > 512);
+        let proto = self.protos.get(proto_id as usize)?;
+        if proto.arguments_reg.is_some() {
+            return None;
+        }
+        let proto_ic_epoch = proto.ic_epoch;
+        let (reg_count, param_count, has_rest) = (
+            proto.reg_count,
+            usize::from(proto.param_count),
+            proto.has_rest,
+        );
+        let (has_loop, code_len) = (proto.has_loop, proto.code.len());
+        let is_large_fn = reg_count > 64 || code_len > 512;
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let needs_recompile = self
             .jit_table
@@ -5044,8 +5272,6 @@ impl Vm {
                 {
                     return false;
                 }
-                let has_loop = proto.is_some_and(|p| p.has_loop);
-                let code_len = proto.map_or(0, |p| p.code.len());
                 if entry.tier == JitCodeTier::Baseline {
                     !entry.optimized
                         && self.baseline_tier_up_ready(
@@ -5075,14 +5301,6 @@ impl Vm {
                     entry.fast_execs = entry.fast_execs.saturating_add(1);
                 }
                 Some((f, entry.tier))
-            })?;
-        let (reg_count, param_count, has_rest) =
-            self.protos.get(proto_id as usize).and_then(|p| {
-                if p.arguments_reg.is_some() {
-                    None
-                } else {
-                    Some((p.reg_count, p.param_count as usize, p.has_rest))
-                }
             })?;
         let rest_val = if has_rest {
             let rest_slice = args.get(param_count..).unwrap_or(&[]);
@@ -5323,6 +5541,7 @@ impl Vm {
             self.protos.get(proto_id as usize).and_then(|p| {
                 if p.arguments_reg.is_some()
                     || p.has_rest
+                    || p.is_class_ctor
                     || p.reg_count < 2
                     || p.param_count > 2
                     || p.code.iter().any(|op| {
@@ -5396,6 +5615,7 @@ impl Vm {
         let global_this_bits = self.global_this.to_bits();
         let arena_mask = self.heap.arena_mask();
         let arena_base = self.heap.arena_base_mut();
+        let alloc = self.heap.jit_alloc_state(self.object_proto);
         let vm_ptr = std::ptr::from_mut(self);
         let ctx = crate::jit::JitContext {
             vm: vm_ptr,
@@ -5437,6 +5657,7 @@ impl Vm {
             baseline_osr_budget: u64::MAX,
             arena_base,
             arena_mask,
+            alloc,
         };
         Some(FastJsComparator {
             proto_id,
@@ -6739,18 +6960,31 @@ mod jit_deopt_tests {
                     }
                     return acc;
                 }
+                function assignLocal(n) {
+                    let acc = 0;
+                    for (let i = 0; i < n; i++) {
+                        let o = {};
+                        o.a = i;
+                        acc = (acc + o.a) | 0;
+                    }
+                    return acc;
+                }
                 writeLocal(2000);
+                assignLocal(2000);
                 Object.defineProperty(Object.prototype, "a", {
                     configurable: true,
                     set(v) { setterCalls++; },
                     get() { return 1; }
                 });
+                // A literal defines own properties; only assignment reaches the setter.
                 const after = writeLocal(10);
+                const literalCalls = setterCalls;
+                const assigned = assignLocal(10);
                 delete Object.prototype.a;
-                setterCalls * 1000 + after;
+                [literalCalls, after, setterCalls, assigned].join();
             "#,
         )?;
-        assert_eq!(setter_val.as_number(), Some(10_010.0));
+        assert_eq!(realm.format_value(setter_val), "0,45,10,10");
         Ok(())
     }
 
@@ -6910,8 +7144,8 @@ mod jit_deopt_tests {
             .get(callee_proto_id)
             .ok_or_else(|| EcmaError::TypeError("missing jit_direct_targets slot".into()))?;
         assert!(
-            target.fn_ptr.is_null(),
-            "callee with MakeClosure must be excluded from jit_direct_targets"
+            !target.fn_ptr.is_null(),
+            "callee with MakeClosure runs on a real frame and stays a direct target"
         );
         Ok(())
     }
@@ -7141,9 +7375,10 @@ mod jit_deopt_tests {
                 set(v) { observed = v; },
                 configurable: true,
             });
-            const out = assignLoop({ a: 7, b: 2, c: 3 }, 10);
+            // `out` exists in the realm already: a second `const out` is a SyntaxError.
+            const assigned = assignLoop({ a: 7, b: 2, c: 3 }, 10);
             delete Object.prototype.a;
-            observed === 7 && out.b === 2 && out.c === 3
+            observed === 7 && assigned.b === 2 && assigned.c === 3
             "#,
         )?;
         assert_eq!(fallback_ok.as_bool(), Some(true));
@@ -7207,12 +7442,16 @@ mod jit_deopt_tests {
                 set(v) { observed = v; },
                 configurable: true,
             });
+            // A literal defines `a` without calling the setter; assignment calls it.
             const p = { a: 7, b: 8 };
+            const literalSkipped = observed === -1 && p.a === 7;
+            const q = {};
+            q.a = 5;
             delete Object.prototype.a;
             const frozen = {};
             Object.preventExtensions(frozen);
             frozen.a = 99;
-            observed === 7 && p.b === 8 && frozen.a === undefined
+            literalSkipped && observed === 5 && p.b === 8 && frozen.a === undefined
             "#,
         )?;
         assert_eq!(guard_ok.as_bool(), Some(true));
@@ -7788,9 +8027,9 @@ mod jit_deopt_tests {
              function readFused(s, i) { return s.charAt(i).charCodeAt(0); } \
              const big = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH'; \
              const sub = big.slice(0, 32); \
-             let a = 0, b = 0; \
-             for (let k = 0; k < 400; k++) { a = readCode(big, 5); b = readFused(big, 5); } \
-             sub.length === 32 && a === 102 && b === 102;",
+             let c = 0, d = 0; \
+             for (let k = 0; k < 400; k++) { c = readCode(big, 5); d = readFused(big, 5); } \
+             sub.length === 32 && c === 102 && d === 102;",
         )?;
         assert_eq!(sliced.as_bool(), Some(true));
 
@@ -7985,7 +8224,10 @@ mod jit_deopt_tests {
              var p = Foo.prototype;
              var ctorOk = p.constructor === Foo;
              var inst = new Foo(42);
-             var instOk = inst.x === 42 && (inst instanceof Foo) && !(inst instanceof arrow);
+             // `instanceof` throws a TypeError for a target without a `prototype` object.
+             var arrowThrows = false;
+             try { inst instanceof arrow; } catch (e) { arrowThrows = e instanceof TypeError; }
+             var instOk = inst.x === 42 && (inst instanceof Foo) && arrowThrows;
              var names = Object.getOwnPropertyNames(Foo);
              var namesOk = names.indexOf('prototype') >= 0;
              var custom = { tag: 99 };
@@ -8192,8 +8434,8 @@ mod jit_deopt_tests {
     #[test]
     fn jit_background_tier2_cancellation_generation_and_ic_invalidation_stress() -> EcmaResult<()> {
         let script = "
-            const proto = { base: 3 };
-            const obj = Object.create(proto);
+            var proto = { base: 3 };
+            var obj = Object.create(proto);
             function hot(o, n) {
                 let acc = 0;
                 for (let i = 0; i < n; i++) {
@@ -8201,15 +8443,16 @@ mod jit_deopt_tests {
                 }
                 return acc;
             }
-            let sum = 0;
+            var sum = 0;
             for (let k = 0; k < 250; k++) {
                 sum = (sum + hot(obj, 10)) | 0;
             }
             sum
         ";
+        // `var` lets this script run after `script` in one realm; `const` would be a SyntaxError.
         let mutate_script = "
-            const proto = { base: 3 };
-            const obj = Object.create(proto);
+            var proto = { base: 3 };
+            var obj = Object.create(proto);
             function hot(o, n) {
                 let acc = 0;
                 for (let i = 0; i < n; i++) {
@@ -8217,7 +8460,7 @@ mod jit_deopt_tests {
                 }
                 return acc;
             }
-            let sum = 0;
+            var sum = 0;
             for (let k = 0; k < 250; k++) {
                 sum = (sum + hot(obj, 10)) | 0;
             }
@@ -8586,9 +8829,10 @@ mod jit_deopt_tests {
 
     #[test]
     fn jit_baseline_loop_tier_up_gating() {
-        // Never promote on the first loopy call, even with high back-edge work.
+        // Promotion needs a minimum call count and enough combined work: background mode
+        // accepts one completed call, `sync_jit` needs two.
         assert!(!Vm::is_baseline_loop_tier_up_ready(false, 0, 10_000));
-        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 1, 10_000));
+        assert!(Vm::is_baseline_loop_tier_up_ready(false, 1, 10_000));
         assert!(!Vm::is_baseline_loop_tier_up_ready(true, 0, 10_000));
         assert!(!Vm::is_baseline_loop_tier_up_ready(true, 1, 10_000));
 

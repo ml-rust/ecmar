@@ -1,8 +1,11 @@
 //! `Promise`, `Map`, and `Set` constructors and prototype methods.
 
+use std::borrow::Cow;
+
+use crate::atom::PropertyKey;
 use crate::builtins::iterator::{make_iterator_handle, next_iterator_value};
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{CollectionKeyRef, HeapObject, IteratorSource, JsSet};
+use crate::heap::{CollectionKeyRef, HeapObject, IteratorSource, JsSet, PromiseReaction};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
@@ -310,44 +313,76 @@ fn is_builtin_promise_ctor(vm: &Vm, val: JsValue) -> bool {
     )
 }
 
-/// Formats a well-known `Symbol.<name>` property key into `buf` without heap allocation.
-fn well_known_symbol_key_in_buf<'a>(vm: &Vm, name: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
-    let sym_ctor_h = vm.globals.get("Symbol").copied()?.as_handle()?;
-    let crate::vm::ArrayPropBag::Obj(sym_bag) = vm.array_props.get(&sym_ctor_h)?;
-    let (sym_val, desc) = vm
-        .heap
-        .get_property_descriptor(*sym_bag, name, &vm.shapes)?;
-    if !matches!(desc.kind, crate::property::PropertyKind::Data) {
-        return None;
+/// Reads an own data property by interned key, with a by-name fallback for objects
+/// outside shape mode.
+#[inline]
+fn own_data_value(vm: &Vm, h: Handle, key: PropertyKey, name: &str) -> Option<JsValue> {
+    vm.own_data_fast(h, key).or_else(|| {
+        vm.heap
+            .get_property_descriptor(h, name, &vm.shapes)
+            .filter(|(_, d)| matches!(d.kind, crate::property::PropertyKind::Data))
+            .map(|(v, _)| v)
+    })
+}
+
+/// Returns `true` when calling the intrinsic `then` on `source` runs no user code: it is a
+/// native promise with no own properties, the default prototype, `constructor` and species.
+pub(crate) fn is_plain_native_promise(vm: &Vm, source: Handle) -> bool {
+    if source.kind() != HeapKind::Promise
+        || vm.array_props.contains_key(&source)
+        || vm.instance_protos.contains_key(&source)
+    {
+        return false;
     }
-    let sym_h = sym_val.as_handle()?;
-    let sym_id = match vm.heap.symbol(sym_h) {
-        Some(s) => s.id,
-        _ => return None,
+    let default_ctor = vm
+        .globals
+        .get("Promise")
+        .copied()
+        .unwrap_or_else(JsValue::undefined);
+    promise_proto_defaults(vm, default_ctor).0 && promise_ctor_species_is_default(vm, default_ctor)
+}
+
+/// Returns `true` if a `PromiseResolveThenableJob` calling `then_fn` on `source` can
+/// register an internal reaction in place of two resolving functions.
+pub(crate) fn then_is_unobservable(vm: &Vm, source: Handle, then_fn: JsValue) -> bool {
+    is_builtin_fn(vm, then_fn, promise_then as crate::vm::BuiltinFn)
+        && is_plain_native_promise(vm, source)
+}
+
+/// Returns `true` when iterating the `Map` or `Set` `source` with the engine's internal
+/// iterator is unobservable: `@@iterator` resolves to the intrinsic method and the `next`
+/// of its iterator prototype is intrinsic. The check reads two prototype slots.
+pub(crate) fn has_default_iteration(vm: &Vm, source: Handle) -> bool {
+    if vm.array_props.contains_key(&source) || vm.instance_protos.contains_key(&source) {
+        return false;
+    }
+    let (proto, iter_proto, iterator, next): (_, _, crate::vm::BuiltinFn, crate::vm::BuiltinFn) =
+        match source.kind() {
+            HeapKind::Map => (
+                vm.map_proto,
+                crate::builtins::iterator::map_iter_proto(vm),
+                map_entries,
+                map_iter_next,
+            ),
+            HeapKind::Set => (
+                vm.set_proto,
+                crate::builtins::iterator::set_iter_proto(vm),
+                set_values,
+                set_iter_next,
+            ),
+            _ => return false,
+        };
+    let (Some(proto), Some(iter_proto), Some(key)) = (proto, iter_proto, vm.wk.symbol_iterator)
+    else {
+        return false;
     };
-    let prefix = crate::vm::SYMBOL_KEY_PREFIX.as_bytes();
-    let mut digits = [0u8; 20];
-    let mut n = sym_id;
-    let mut dpos = digits.len();
-    loop {
-        dpos = dpos.saturating_sub(1);
-        if let Some(slot) = digits.get_mut(dpos) {
-            *slot = b'0' + (n % 10) as u8;
-        }
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let digit_slice = digits.get(dpos..)?;
-    let total = prefix.len().checked_add(digit_slice.len())?;
-    if total > buf.len() {
-        return None;
-    }
-    buf.get_mut(..prefix.len())?.copy_from_slice(prefix);
-    buf.get_mut(prefix.len()..total)?
-        .copy_from_slice(digit_slice);
-    std::str::from_utf8(buf.get(..total)?).ok()
+    vm.heap
+        .get_own_property_key(proto, key, &vm.shapes)
+        .is_some_and(|m| is_builtin_fn(vm, m, iterator))
+        && vm
+            .heap
+            .get_own_property_key(iter_proto, vm.wk.next, &vm.shapes)
+            .is_some_and(|n| is_builtin_fn(vm, n, next))
 }
 
 /// Returns `(ctor_is_default, then_is_default)` for `Promise.prototype`.
@@ -356,20 +391,10 @@ fn promise_proto_defaults(vm: &Vm, default_ctor: JsValue) -> (bool, bool) {
     let Some(pp) = vm.promise_proto else {
         return (false, false);
     };
-    let ctor_ok = vm
-        .heap
-        .get_property_descriptor(pp, "constructor", &vm.shapes)
-        .is_some_and(|(v, d)| {
-            matches!(d.kind, crate::property::PropertyKind::Data)
-                && v.to_bits() == default_ctor.to_bits()
-        });
-    let then_ok = vm
-        .heap
-        .get_property_descriptor(pp, "then", &vm.shapes)
-        .is_some_and(|(v, d)| {
-            matches!(d.kind, crate::property::PropertyKind::Data)
-                && is_builtin_fn(vm, v, promise_then as crate::vm::BuiltinFn)
-        });
+    let ctor_ok = own_data_value(vm, pp, vm.wk.constructor, "constructor")
+        .is_some_and(|v| v.to_bits() == default_ctor.to_bits());
+    let then_ok = own_data_value(vm, pp, vm.wk.then, "then")
+        .is_some_and(|v| is_builtin_fn(vm, v, promise_then as crate::vm::BuiltinFn));
     (ctor_ok, then_ok)
 }
 
@@ -385,12 +410,12 @@ fn promise_ctor_species_is_default(vm: &Vm, ctor: JsValue) -> bool {
     let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&ctor_h) else {
         return false;
     };
-    let mut key_buf = [0u8; 32];
-    let Some(species_key) = well_known_symbol_key_in_buf(vm, "species", &mut key_buf) else {
+    let Some(PropertyKey::Symbol(species)) = vm.wk.symbol_species else {
         return false;
     };
     matches!(
-        vm.heap.get_property_descriptor(*bag, species_key, &vm.shapes),
+        vm.heap
+            .get_property_descriptor(*bag, vm.shapes.atoms.str(species), &vm.shapes),
         Some((_, desc))
             if matches!(
                 desc.kind,
@@ -411,11 +436,10 @@ fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
     let Some(ap) = vm.array_proto else {
         return false;
     };
-    let mut key_buf = [0u8; 32];
-    let Some(iter_key) = well_known_symbol_key_in_buf(vm, "iterator", &mut key_buf) else {
+    let Some(iter_key) = vm.symbol_iterator_name() else {
         return false;
     };
-    let Some((iter_val, iter_desc)) = vm.heap.get_property_descriptor(ap, iter_key, &vm.shapes)
+    let Some((iter_val, iter_desc)) = vm.heap.get_property_descriptor(ap, &iter_key, &vm.shapes)
     else {
         return false;
     };
@@ -501,6 +525,7 @@ fn promise_resolve(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     {
         if is_builtin_promise_ctor(vm, this)
             && !vm.array_props.contains_key(&val_h)
+            && !vm.instance_protos.contains_key(&val_h)
             && promise_proto_defaults(vm, this).0
         {
             return Ok(val);
@@ -513,6 +538,18 @@ fn promise_resolve(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         if x_ctor?.to_bits() == this.to_bits() {
             return Ok(val);
         }
+    }
+    if is_builtin_promise_ctor(vm, this) {
+        // NewPromiseCapability(%Promise%) is unobservable: resolve the promise directly.
+        let root_mark = vm.save_roots();
+        vm.push_root(val);
+        let promise = vm.heap.alloc_promise();
+        if let Ok(p) = promise {
+            vm.push_root(JsValue::from_handle(p));
+            vm.fulfill_promise(p, val);
+        }
+        vm.restore_roots(root_mark);
+        return Ok(JsValue::from_handle(promise?));
     }
     let cap = new_promise_capability(vm, this)?;
     let root_mark = vm.save_roots();
@@ -532,6 +569,17 @@ fn promise_reject(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         ));
     }
     let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if is_builtin_promise_ctor(vm, this) {
+        let root_mark = vm.save_roots();
+        vm.push_root(reason);
+        let promise = vm.heap.alloc_promise();
+        if let Ok(p) = promise {
+            vm.push_root(JsValue::from_handle(p));
+            vm.reject_promise(p, reason);
+        }
+        vm.restore_roots(root_mark);
+        return Ok(JsValue::from_handle(promise?));
+    }
     let cap = new_promise_capability(vm, this)?;
     let root_mark = vm.save_roots();
     vm.push_root(cap.promise);
@@ -610,10 +658,7 @@ fn promise_then(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         .get("Promise")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    if !vm.array_props.contains_key(&h)
-        && promise_proto_defaults(vm, default_ctor).0
-        && promise_ctor_species_is_default(vm, default_ctor)
-    {
+    if is_plain_native_promise(vm, h) {
         return vm.promise_then(h, on_fulfilled, on_rejected);
     }
     let ctor = promise_species_constructor(vm, this)?;
@@ -1002,11 +1047,31 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             && let Some(p_h) = next_value.as_handle()
             && p_h.kind() == HeapKind::Promise
             && !vm.array_props.contains_key(&p_h)
+            && !vm.instance_protos.contains_key(&p_h)
         {
             Some(p_h)
         } else {
             None
         };
+        // Intrinsic `then` on a native element: the handlers and the derived promise are
+        // unobservable, so register a typed reaction.
+        if let Some(p_h) = fast_p
+            && let Some(cap_h) = cap_default_h
+            && let Ok(slot) = u32::try_from(index)
+        {
+            remaining.set(remaining.get().saturating_add(1));
+            vm.promise_react(
+                p_h,
+                PromiseReaction::AllElement {
+                    cap_promise: cap_h,
+                    results: results_h,
+                    index: slot,
+                    remaining: std::rc::Rc::clone(&remaining),
+                },
+            );
+            index += 1;
+            continue;
+        }
         let next_promise = if fast_p.is_some() {
             next_value
         } else {
@@ -2038,11 +2103,35 @@ fn populate_map_from_iterable(vm: &mut Vm, map_val: JsValue, iter: JsValue) -> E
     res
 }
 
+/// Flattens a rope key in place, so this and later lookups borrow its bytes.
+#[inline]
+fn flatten_key(vm: &mut Vm, key: JsValue) {
+    if let Some(h) = key.as_handle().filter(|h| h.kind() == HeapKind::String) {
+        let _ = vm.heap.flatten_string(h);
+    }
+}
+
+/// Moves a lookup key off the heap borrow, so the collection can be borrowed mutably.
+/// String bytes go into the reusable `scratch` buffer.
+fn detach_key<'a>(key: CollectionKeyRef<'_>, scratch: &'a mut String) -> CollectionKeyRef<'a> {
+    match key {
+        CollectionKeyRef::String(s) => {
+            scratch.clear();
+            scratch.push_str(&s);
+            CollectionKeyRef::String(Cow::Borrowed(scratch.as_str()))
+        }
+        CollectionKeyRef::Number(bits) => CollectionKeyRef::Number(bits),
+        CollectionKeyRef::BigInt(b) => CollectionKeyRef::BigInt(b),
+        CollectionKeyRef::Bits(bits) => CollectionKeyRef::Bits(bits),
+    }
+}
+
 fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
+    flatten_key(vm, key);
     let val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let (existing_idx, new_key) = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, key);
@@ -2072,6 +2161,7 @@ fn map_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
+    flatten_key(vm, key);
     let lookup = CollectionKeyRef::from_value(&vm.heap, key);
     let found = match vm.heap.map(h) {
         Some(m) => m.get_by_key(&lookup),
@@ -2174,6 +2264,7 @@ fn map_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
+    flatten_key(vm, key);
     let lookup = CollectionKeyRef::from_value(&vm.heap, key);
     let has = match vm.heap.map(h) {
         Some(m) => m.has_key(&lookup),
@@ -2187,24 +2278,18 @@ fn map_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let owned_key = {
-        let lookup = CollectionKeyRef::from_value(&vm.heap, key);
-        match vm.heap.map(h) {
-            Some(m) => m.get_slot(&lookup).map(|_| lookup.to_owned_key()),
-            _ => return Err(EcmaError::TypeError("Expected Map receiver".into())),
-        }
+    flatten_key(vm, key);
+    let mut scratch = std::mem::take(&mut vm.key_scratch);
+    let lookup = detach_key(CollectionKeyRef::from_value(&vm.heap, key), &mut scratch);
+    let removed = vm.heap.map_mut(h).map(|m| m.remove_by_key(&lookup));
+    vm.key_scratch = scratch;
+    let Some(removed) = removed else {
+        return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
-    if let Some(owned) = owned_key {
-        let removed = match vm.heap.map_mut(h) {
-            Some(m) => m.remove_by_owned_key(&owned),
-            _ => false,
-        };
-        if removed {
-            vm.heap.shrink_accounting(16);
-            return Ok(JsValue::from_bool(true));
-        }
+    if removed {
+        vm.heap.shrink_accounting(16);
     }
-    Ok(JsValue::from_bool(false))
+    Ok(JsValue::from_bool(removed))
 }
 
 fn map_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2241,13 +2326,13 @@ fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let mut i = 0usize;
     loop {
         let entry = match vm.heap.map(map_h) {
-            Some(m) => m.entries.get(i).copied(),
+            Some(m) => m.entries.next_from(i).map(|(next, &e)| (next, e)),
             _ => None,
         };
-        let Some((k, v)) = entry else {
+        let Some((next, (k, v))) = entry else {
             break;
         };
-        i += 1;
+        i = next;
         let iter_mark = vm.save_roots();
         vm.push_root(k);
         vm.push_root(v);
@@ -2256,24 +2341,6 @@ fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         if let Err(err) = res {
             vm.restore_roots(root_mark);
             return Err(err);
-        }
-        if let Some(m) = vm.heap.map(map_h) {
-            let at_prev = m
-                .entries
-                .get(i - 1)
-                .is_some_and(|(ek, _)| ek.to_bits() == k.to_bits());
-            if !at_prev {
-                let end = i.min(m.entries.len());
-                if let Some(pos) = (0..end).rev().find(|&idx| {
-                    m.entries
-                        .get(idx)
-                        .is_some_and(|(ek, _)| ek.to_bits() == k.to_bits())
-                }) {
-                    i = pos + 1;
-                } else {
-                    i = i.saturating_sub(1);
-                }
-            }
         }
     }
     vm.restore_roots(root_mark);
@@ -2292,8 +2359,8 @@ enum MapIterKind {
 
 struct MapIterState {
     kind: MapIterKind,
+    /// Next iteration position of the iterated map.
     cursor: usize,
-    last_key_bits: Option<u64>,
     exhausted: bool,
 }
 
@@ -2312,10 +2379,10 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             "Method Map Iterator.prototype.next called on incompatible receiver".into(),
         ));
     };
-    let Some((kind, cursor, last_key_bits, exhausted)) = vm
+    let Some((kind, cursor, exhausted)) = vm
         .heap
         .host_data::<MapIterState>(iter_h)
-        .map(|s| (s.kind, s.cursor, s.last_key_bits, s.exhausted))
+        .map(|s| (s.kind, s.cursor, s.exhausted))
     else {
         return Err(EcmaError::TypeError(
             "Method Map Iterator.prototype.next called on incompatible receiver".into(),
@@ -2331,39 +2398,16 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     let Some(map_h) = map_val.as_handle().filter(|h| vm.heap.map(*h).is_some()) else {
         if let Some(s) = vm.heap.host_data_mut::<MapIterState>(iter_h) {
             s.exhausted = true;
-            s.last_key_bits = None;
         }
         return make_iter_result(vm, JsValue::undefined(), true);
     };
-    let mut i = cursor;
-    if let Some(prev_bits) = last_key_bits
-        && let Some(m) = vm.heap.map(map_h)
-    {
-        let at_prev = i > 0
-            && m.entries
-                .get(i - 1)
-                .is_some_and(|(ek, _)| ek.to_bits() == prev_bits);
-        if !at_prev {
-            let end = i.min(m.entries.len());
-            if let Some(pos) = (0..end).rev().find(|&idx| {
-                m.entries
-                    .get(idx)
-                    .is_some_and(|(ek, _)| ek.to_bits() == prev_bits)
-            }) {
-                i = pos + 1;
-            } else {
-                i = i.saturating_sub(1);
-            }
-        }
-    }
     let entry = match vm.heap.map(map_h) {
-        Some(m) => m.entries.get(i).copied(),
+        Some(m) => m.entries.next_from(cursor).map(|(next, &e)| (next, e)),
         _ => None,
     };
-    let Some((k, v)) = entry else {
+    let Some((next, (k, v))) = entry else {
         if let Some(s) = vm.heap.host_data_mut::<MapIterState>(iter_h) {
             s.exhausted = true;
-            s.last_key_bits = None;
         }
         let _ = vm.heap.set_property(
             iter_h,
@@ -2374,8 +2418,7 @@ fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         return make_iter_result(vm, JsValue::undefined(), true);
     };
     if let Some(s) = vm.heap.host_data_mut::<MapIterState>(iter_h) {
-        s.cursor = i + 1;
-        s.last_key_bits = Some(k.to_bits());
+        s.cursor = next;
     }
     let value = match kind {
         MapIterKind::Keys => k,
@@ -2405,7 +2448,6 @@ fn make_live_map_iterator(vm: &mut Vm, this: JsValue, kind: MapIterKind) -> Ecma
         Box::new(MapIterState {
             kind,
             cursor: 0,
-            last_key_bits: None,
             exhausted: false,
         }),
     )?;
@@ -2803,8 +2845,8 @@ fn set_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         for v in a {
             let in_other = vm.call_value(other_rec.has, other_rec.set_object, &[v])?;
             if vm.is_truthy(in_other) {
-                let owned_key = CollectionKeyRef::from_value(&vm.heap, v).to_owned_key();
-                let _ = set.remove_by_owned_key(&owned_key);
+                let lookup = CollectionKeyRef::from_value(&vm.heap, v);
+                let _ = set.remove_by_key(&lookup);
             }
         }
     } else {
@@ -2814,8 +2856,8 @@ fn set_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         vm.push_root(next_fn);
         let res = (|| -> EcmaResult<()> {
             while let Some(v) = next_keys_iter_value(vm, raw_iter, next_fn)? {
-                let owned_key = CollectionKeyRef::from_value(&vm.heap, v).to_owned_key();
-                let _ = set.remove_by_owned_key(&owned_key);
+                let lookup = CollectionKeyRef::from_value(&vm.heap, v);
+                let _ = set.remove_by_key(&lookup);
             }
             Ok(())
         })();
@@ -2853,8 +2895,7 @@ fn set_symmetric_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             };
             if in_this {
                 if in_result {
-                    let owned_key = lookup.to_owned_key();
-                    let _ = set.remove_by_owned_key(&owned_key);
+                    let _ = set.remove_by_key(&lookup);
                 }
             } else if !in_result {
                 set.insert_new_with_key(lookup.to_owned_key(), norm);
@@ -2891,13 +2932,13 @@ fn set_is_subset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let res = (|| -> EcmaResult<()> {
         loop {
             let entry = match vm.heap.js_set(this_h) {
-                Some(s) => s.entries.get(i).copied(),
+                Some(s) => s.entries.next_from(i).map(|(next, &v)| (next, v)),
                 _ => None,
             };
-            let Some(v) = entry else {
+            let Some((next, v)) = entry else {
                 break;
             };
-            i += 1;
+            i = next;
             let iter_mark = vm.save_roots();
             vm.push_root(v);
             let in_other = vm.call_value(other_rec.has, other_rec.set_object, &[v])?;
@@ -2905,24 +2946,6 @@ fn set_is_subset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             if !vm.is_truthy(in_other) {
                 ok = false;
                 break;
-            }
-            if let Some(s) = vm.heap.js_set(this_h) {
-                let at_prev = s
-                    .entries
-                    .get(i - 1)
-                    .is_some_and(|ev| ev.to_bits() == v.to_bits());
-                if !at_prev {
-                    let end = i.min(s.entries.len());
-                    if let Some(pos) = (0..end).rev().find(|&idx| {
-                        s.entries
-                            .get(idx)
-                            .is_some_and(|ev| ev.to_bits() == v.to_bits())
-                    }) {
-                        i = pos + 1;
-                    } else {
-                        i = i.saturating_sub(1);
-                    }
-                }
             }
         }
         Ok(())
@@ -2985,13 +3008,13 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         let res = (|| -> EcmaResult<()> {
             loop {
                 let entry = match vm.heap.js_set(this_h) {
-                    Some(s) => s.entries.get(i).copied(),
+                    Some(s) => s.entries.next_from(i).map(|(next, &v)| (next, v)),
                     _ => None,
                 };
-                let Some(v) = entry else {
+                let Some((next, v)) = entry else {
                     break;
                 };
-                i += 1;
+                i = next;
                 let iter_mark = vm.save_roots();
                 vm.push_root(v);
                 let in_other = vm.call_value(other_rec.has, other_rec.set_object, &[v])?;
@@ -2999,24 +3022,6 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
                 if vm.is_truthy(in_other) {
                     ok = false;
                     break;
-                }
-                if let Some(s) = vm.heap.js_set(this_h) {
-                    let at_prev = s
-                        .entries
-                        .get(i - 1)
-                        .is_some_and(|ev| ev.to_bits() == v.to_bits());
-                    if !at_prev {
-                        let end = i.min(s.entries.len());
-                        if let Some(pos) = (0..end).rev().find(|&idx| {
-                            s.entries
-                                .get(idx)
-                                .is_some_and(|ev| ev.to_bits() == v.to_bits())
-                        }) {
-                            i = pos + 1;
-                        } else {
-                            i = i.saturating_sub(1);
-                        }
-                    }
                 }
             }
             Ok(())
@@ -3057,6 +3062,7 @@ fn set_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    flatten_key(vm, val);
     let new_key = {
         let lookup = CollectionKeyRef::from_value(&vm.heap, val);
         match vm.heap.js_set(h) {
@@ -3095,6 +3101,7 @@ fn set_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    flatten_key(vm, val);
     let lookup = CollectionKeyRef::from_value(&vm.heap, val);
     let has = match vm.heap.js_set(h) {
         Some(s) => s.has_key(&lookup),
@@ -3108,30 +3115,18 @@ fn set_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let owned_key = {
-        let lookup = CollectionKeyRef::from_value(&vm.heap, val);
-        match vm.heap.js_set(h) {
-            Some(s) => {
-                if s.has_key(&lookup) {
-                    Some(lookup.to_owned_key())
-                } else {
-                    None
-                }
-            }
-            _ => return Err(EcmaError::TypeError("Expected Set receiver".into())),
-        }
+    flatten_key(vm, val);
+    let mut scratch = std::mem::take(&mut vm.key_scratch);
+    let lookup = detach_key(CollectionKeyRef::from_value(&vm.heap, val), &mut scratch);
+    let removed = vm.heap.js_set_mut(h).map(|s| s.remove_by_key(&lookup));
+    vm.key_scratch = scratch;
+    let Some(removed) = removed else {
+        return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
-    if let Some(owned) = owned_key {
-        let removed = match vm.heap.js_set_mut(h) {
-            Some(s) => s.remove_by_owned_key(&owned),
-            _ => false,
-        };
-        if removed {
-            vm.heap.shrink_accounting(8);
-            return Ok(JsValue::from_bool(true));
-        }
+    if removed {
+        vm.heap.shrink_accounting(8);
     }
-    Ok(JsValue::from_bool(false))
+    Ok(JsValue::from_bool(removed))
 }
 
 fn set_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -3168,13 +3163,13 @@ fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let mut i = 0usize;
     loop {
         let entry = match vm.heap.js_set(set_h) {
-            Some(s) => s.entries.get(i).copied(),
+            Some(s) => s.entries.next_from(i).map(|(next, &v)| (next, v)),
             _ => None,
         };
-        let Some(v) = entry else {
+        let Some((next, v)) = entry else {
             break;
         };
-        i += 1;
+        i = next;
         let iter_mark = vm.save_roots();
         vm.push_root(v);
         let res = vm.call_value(cb, this_arg, &[v, v, this]);
@@ -3182,24 +3177,6 @@ fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         if let Err(err) = res {
             vm.restore_roots(root_mark);
             return Err(err);
-        }
-        if let Some(s) = vm.heap.js_set(set_h) {
-            let at_prev = s
-                .entries
-                .get(i - 1)
-                .is_some_and(|ev| ev.to_bits() == v.to_bits());
-            if !at_prev {
-                let end = i.min(s.entries.len());
-                if let Some(pos) = (0..end).rev().find(|&idx| {
-                    s.entries
-                        .get(idx)
-                        .is_some_and(|ev| ev.to_bits() == v.to_bits())
-                }) {
-                    i = pos + 1;
-                } else {
-                    i = i.saturating_sub(1);
-                }
-            }
         }
     }
     vm.restore_roots(root_mark);
@@ -3214,8 +3191,8 @@ enum SetIterKind {
 
 struct SetIterState {
     kind: SetIterKind,
+    /// Next iteration position of the iterated set.
     cursor: usize,
-    last_val_bits: Option<u64>,
     exhausted: bool,
 }
 
@@ -3234,10 +3211,10 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             "Method Set Iterator.prototype.next called on incompatible receiver".into(),
         ));
     };
-    let Some((kind, cursor, last_val_bits, exhausted)) = vm
+    let Some((kind, cursor, exhausted)) = vm
         .heap
         .host_data::<SetIterState>(iter_h)
-        .map(|s| (s.kind, s.cursor, s.last_val_bits, s.exhausted))
+        .map(|s| (s.kind, s.cursor, s.exhausted))
     else {
         return Err(EcmaError::TypeError(
             "Method Set Iterator.prototype.next called on incompatible receiver".into(),
@@ -3253,39 +3230,16 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     let Some(set_h) = set_val.as_handle().filter(|h| vm.heap.js_set(*h).is_some()) else {
         if let Some(s) = vm.heap.host_data_mut::<SetIterState>(iter_h) {
             s.exhausted = true;
-            s.last_val_bits = None;
         }
         return make_iter_result(vm, JsValue::undefined(), true);
     };
-    let mut i = cursor;
-    if let Some(prev_bits) = last_val_bits
-        && let Some(s) = vm.heap.js_set(set_h)
-    {
-        let at_prev = i > 0
-            && s.entries
-                .get(i - 1)
-                .is_some_and(|ev| ev.to_bits() == prev_bits);
-        if !at_prev {
-            let end = i.min(s.entries.len());
-            if let Some(pos) = (0..end).rev().find(|&idx| {
-                s.entries
-                    .get(idx)
-                    .is_some_and(|ev| ev.to_bits() == prev_bits)
-            }) {
-                i = pos + 1;
-            } else {
-                i = i.saturating_sub(1);
-            }
-        }
-    }
     let entry = match vm.heap.js_set(set_h) {
-        Some(s) => s.entries.get(i).copied(),
+        Some(s) => s.entries.next_from(cursor).map(|(next, &v)| (next, v)),
         _ => None,
     };
-    let Some(v) = entry else {
+    let Some((next, v)) = entry else {
         if let Some(s) = vm.heap.host_data_mut::<SetIterState>(iter_h) {
             s.exhausted = true;
-            s.last_val_bits = None;
         }
         let _ = vm.heap.set_property(
             iter_h,
@@ -3296,8 +3250,7 @@ fn set_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         return make_iter_result(vm, JsValue::undefined(), true);
     };
     if let Some(s) = vm.heap.host_data_mut::<SetIterState>(iter_h) {
-        s.cursor = i + 1;
-        s.last_val_bits = Some(v.to_bits());
+        s.cursor = next;
     }
     let value = match kind {
         SetIterKind::Values => v,
@@ -3329,7 +3282,6 @@ fn make_live_set_iterator(vm: &mut Vm, this: JsValue, kind: SetIterKind) -> Ecma
         Box::new(SetIterState {
             kind,
             cursor: 0,
-            last_val_bits: None,
             exhausted: false,
         }),
     )?;

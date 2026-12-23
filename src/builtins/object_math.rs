@@ -187,6 +187,11 @@ impl crate::HostData for ArgumentsData {
 
 struct BooleanData(bool);
 
+/// Returns the `[[BooleanData]]` slot of a boxed `Boolean` object.
+pub(crate) fn boolean_data(vm: &Vm, h: Handle) -> Option<bool> {
+    vm.heap.host_data::<BooleanData>(h).map(|d| d.0)
+}
+
 impl crate::HostData for BooleanData {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -910,14 +915,14 @@ fn check_fn_receiver(this: JsValue) -> EcmaResult<()> {
     Ok(())
 }
 
-fn fn_call(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn fn_call(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     check_fn_receiver(this)?;
     let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let call_args = if args.len() > 1 { &args[1..] } else { &[] };
     vm.call_value(this, this_arg, call_args)
 }
 
-fn fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     check_fn_receiver(this)?;
     let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let arg_list: Vec<JsValue> = match args.get(1).copied() {
@@ -1018,7 +1023,9 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     Ok(JsValue::from_handle(h))
 }
 
-fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
+/// Returns the `[[Prototype]]` of any non-proxy heap value, including subclass instances
+/// of built-ins recorded in `instance_protos`.
+pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
     match h.kind() {
         HeapKind::Object => match vm.heap.obj(h) {
             Some(o) => o.proto(),
@@ -1050,10 +1057,12 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::ArrayBuffer => vm.effective_builtin_proto(h, vm.array_buffer_proto),
         HeapKind::SharedArrayBuffer => vm.effective_builtin_proto(h, vm.shared_array_buffer_proto),
         HeapKind::DataView => vm.effective_builtin_proto(h, vm.data_view_proto),
-        HeapKind::WeakMap => vm.weak_map_proto,
-        HeapKind::WeakSet => vm.weak_set_proto,
-        HeapKind::WeakRef => vm.weak_ref_proto,
-        HeapKind::FinalizationRegistry => vm.finalization_registry_proto,
+        HeapKind::WeakMap => vm.effective_builtin_proto(h, vm.weak_map_proto),
+        HeapKind::WeakSet => vm.effective_builtin_proto(h, vm.weak_set_proto),
+        HeapKind::WeakRef => vm.effective_builtin_proto(h, vm.weak_ref_proto),
+        HeapKind::FinalizationRegistry => {
+            vm.effective_builtin_proto(h, vm.finalization_registry_proto)
+        }
         HeapKind::BigInt => vm.bigint_proto,
         HeapKind::Iterator => crate::builtins::iterator::iterator_instance_proto(vm, h),
         HeapKind::Context => None,
@@ -1084,7 +1093,8 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
                     vm.native_protos
                         .get(&id.0)
                         .copied()
-                        .or(vm.function_proto)
+                        // `Function.prototype` itself inherits from `Object.prototype`.
+                        .or(vm.function_proto.filter(|&p| p != h))
                         .or(vm.object_proto)
                 }
             }
@@ -2429,7 +2439,9 @@ fn resolve_define_target(
         | HeapKind::SharedArrayBuffer
         | HeapKind::DataView
         | HeapKind::WeakRef
-        | HeapKind::FinalizationRegistry => vm.resolve_prop_target(h).map(Some),
+        | HeapKind::FinalizationRegistry
+        | HeapKind::Generator
+        | HeapKind::Iterator => vm.resolve_prop_target(h).map(Some),
         HeapKind::Promise => vm.ensure_promise_prop_bag(h).map(Some),
         HeapKind::TypedArray => Ok(Some(h)),
         HeapKind::Proxy => {
@@ -2486,21 +2498,7 @@ fn canonical_numeric_index_string(vm: &Vm, key: &str) -> Option<f64> {
 
 fn typed_array_current_length(vm: &Vm, h: Handle) -> Option<usize> {
     let ta = *vm.heap.typed_array(h)?;
-    let detached = vm.heap.array_buffer(ta.buffer).is_some_and(|b| b.detached);
-    if detached {
-        return None;
-    }
-    let buf_len = vm.heap.buffer_bytes(ta.buffer).map(<[u8]>::len)?;
-    let width = ta.kind.byte_width();
-    if ta.auto_length {
-        (ta.byte_offset <= buf_len).then(|| (buf_len - ta.byte_offset) / width)
-    } else {
-        ta.length
-            .checked_mul(width)
-            .and_then(|n| ta.byte_offset.checked_add(n))
-            .filter(|&end| end <= buf_len)
-            .map(|_| ta.length)
-    }
+    crate::builtins::typed_array_current_length(&vm.heap, ta)
 }
 
 fn is_valid_integer_index(vm: &Vm, h: Handle, num_idx: f64) -> Option<usize> {
@@ -3224,7 +3222,10 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             | CellRef::SharedArrayBuffer(_)
             | CellRef::DataView(_)
             | CellRef::WeakRef(_)
-            | CellRef::FinalizationRegistry(_),
+            | CellRef::FinalizationRegistry(_)
+            | CellRef::Promise(_)
+            | CellRef::Generator(_)
+            | CellRef::Iterator(_),
         ) => {
             if vm.array_props_len > 0
                 && let Some(bag) = existing_prop_bag(vm, h)
@@ -3358,7 +3359,9 @@ fn get_own_descriptor_for(
         | HeapKind::SharedArrayBuffer
         | HeapKind::DataView
         | HeapKind::WeakRef
-        | HeapKind::FinalizationRegistry => {
+        | HeapKind::FinalizationRegistry
+        | HeapKind::Generator
+        | HeapKind::Iterator => {
             if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h)
                 && let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
@@ -4172,7 +4175,9 @@ fn own_enumerable_keys_for(vm: &Vm, props_h: Handle) -> Vec<String> {
         | HeapKind::SharedArrayBuffer
         | HeapKind::DataView
         | HeapKind::WeakRef
-        | HeapKind::FinalizationRegistry => existing_prop_bag(vm, props_h)
+        | HeapKind::FinalizationRegistry
+        | HeapKind::Generator
+        | HeapKind::Iterator => existing_prop_bag(vm, props_h)
             .map(|bag| vm.own_keys(JsValue::from_handle(bag)))
             .unwrap_or_default(),
         _ => vm.own_keys(JsValue::from_handle(props_h)),
@@ -4194,7 +4199,9 @@ fn existing_prop_bag(vm: &Vm, h: Handle) -> Option<Handle> {
         | HeapKind::SharedArrayBuffer
         | HeapKind::DataView
         | HeapKind::WeakRef
-        | HeapKind::FinalizationRegistry => vm
+        | HeapKind::FinalizationRegistry
+        | HeapKind::Generator
+        | HeapKind::Iterator => vm
             .array_props
             .get(&h)
             .copied()
@@ -4234,10 +4241,11 @@ pub(crate) fn is_extensible_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool>
         | HeapKind::FinalizationRegistry
         | HeapKind::DataView
         | HeapKind::SharedArrayBuffer
-        | HeapKind::TypedArray => {
+        | HeapKind::TypedArray
+        | HeapKind::Generator
+        | HeapKind::Iterator => {
             Ok(existing_prop_bag(vm, h).is_none_or(|bag| vm.heap.is_extensible(bag)))
         }
-        HeapKind::Generator | HeapKind::Iterator => Ok(true),
         HeapKind::Context => Ok(false),
     }
 }
@@ -4338,7 +4346,19 @@ fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
             | HeapKind::RegExp
             | HeapKind::TypedArray
             | HeapKind::Function
-            | HeapKind::NativeFn => {
+            | HeapKind::NativeFn
+            | HeapKind::Promise
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::Generator
+            | HeapKind::Iterator => {
                 let bag = vm.resolve_prop_target(th)?;
                 vm.heap.prevent_extensions(bag);
             }
@@ -4586,7 +4606,11 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
             | CellRef::Map(_)
             | CellRef::Set(_)
             | CellRef::Promise(_)
-            | CellRef::RegExp(_),
+            | CellRef::RegExp(_)
+            | CellRef::WeakMap(_)
+            | CellRef::WeakSet(_)
+            | CellRef::WeakRef(_)
+            | CellRef::FinalizationRegistry(_),
         ) => {
             let non_ext = vm.array_props_len > 0
                 && matches!(
@@ -4655,7 +4679,11 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
                 | CellMut::Map(_)
                 | CellMut::Set(_)
                 | CellMut::Promise(_)
-                | CellMut::RegExp(_),
+                | CellMut::RegExp(_)
+                | CellMut::WeakMap(_)
+                | CellMut::WeakSet(_)
+                | CellMut::WeakRef(_)
+                | CellMut::FinalizationRegistry(_),
             ) => {
                 vm.instance_protos.insert(th, proto);
             }
@@ -4939,7 +4967,9 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
         | HeapKind::SharedArrayBuffer
         | HeapKind::DataView
         | HeapKind::WeakRef
-        | HeapKind::FinalizationRegistry => {
+        | HeapKind::FinalizationRegistry
+        | HeapKind::Generator
+        | HeapKind::Iterator => {
             vm.array_props_len > 0
                 && matches!(
                     vm.array_props.get(&h),
@@ -4947,7 +4977,6 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                         if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
                 )
         }
-        HeapKind::Generator => false,
         HeapKind::Function => {
             let props = match vm.heap.func(h) {
                 Some(f) => f.props(),
@@ -5022,7 +5051,7 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                 false
             }
         }
-        HeapKind::BigInt | HeapKind::Iterator | HeapKind::Context => false,
+        HeapKind::BigInt | HeapKind::Context => false,
     };
     Ok(JsValue::from_bool(has))
 }

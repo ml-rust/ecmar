@@ -965,6 +965,24 @@ impl Vm {
         }))
     }
 
+    /// Throws the rejection reason of a module body that failed after a top-level `await`.
+    fn check_module_body(&mut self, body: Option<Handle>) -> EcmaResult<()> {
+        let Some(promise) = body else {
+            return Ok(());
+        };
+        let Some(crate::heap::PromiseState::Rejected(reason)) =
+            self.heap.promise(promise).map(|p| p.state.clone())
+        else {
+            return Ok(());
+        };
+        self.unhandled_rejections.retain(|(h, _)| *h != promise);
+        self.pending_exception = Some(reason);
+        Err(EcmaError::Thrown(
+            crate::builtins::format_error_object(self, reason)
+                .unwrap_or_else(|| self.format_value(reason)),
+        ))
+    }
+
     fn load_and_eval_module(
         &mut self,
         resolved: &str,
@@ -1049,11 +1067,26 @@ impl Vm {
             let base_id = self.rebase_and_load_protos(&mut protos);
 
             let prev_url = self.current_module_url.replace(resolved.to_owned());
+            let is_async = self
+                .protos
+                .get((base_id + entry_id) as usize)
+                .is_some_and(|p| p.is_async);
             let run_res = self.run_script(base_id + entry_id);
-            let drain_res = if run_res.is_ok() {
-                self.drain_microtasks()
-            } else {
-                Ok(())
+            let drain_res = match &run_res {
+                Ok(completion) => {
+                    // A top-level `await` leaves the body's promise as the completion.
+                    let body = completion
+                        .as_handle()
+                        .filter(|h| is_async && h.kind() == crate::value::HeapKind::Promise);
+                    let root_mark = self.save_roots();
+                    self.push_root(*completion);
+                    let drained = self
+                        .drain_microtasks()
+                        .and_then(|()| self.check_module_body(body));
+                    self.restore_roots(root_mark);
+                    drained
+                }
+                Err(_) => Ok(()),
             };
             self.current_module_url = prev_url;
             run_res.map_err(|e| (EvalPhase::Runtime, e))?;

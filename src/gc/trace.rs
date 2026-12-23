@@ -1,6 +1,7 @@
 //! Host interface: roots, per-kind child enumeration, weak processing and payload drop.
 
 use super::arena::Arena;
+use super::header::CellFlags;
 use super::policy::Collection;
 use super::space::Space;
 use super::value_bits::value_handle;
@@ -138,6 +139,14 @@ pub trait GcHost {
     /// Runs after marking and before any cell is freed.
     fn sweep_weak(&mut self, weak: &mut WeakSweep<'_>) {
         let _ = weak;
+    }
+
+    /// Returns `false` when freeing a cell with this header needs no
+    /// [`GcHost::cell_freed`] call, because it owns nothing outside the arena.
+    #[inline]
+    fn needs_free_callback(&self, kind: u8, flags: CellFlags) -> bool {
+        let _ = (kind, flags);
+        true
     }
 
     /// Called when the sweeper frees `cell`. Drop its side-table payload here.

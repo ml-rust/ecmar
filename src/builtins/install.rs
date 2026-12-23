@@ -226,6 +226,8 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         ensure_builtin_fn_meta(vm, ctor_name, len)?;
     }
 
+    super::regexp_fast::capture_intrinsics(vm);
+
     Ok(())
 }
 
@@ -288,6 +290,12 @@ fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
         return Ok(());
     }
     let iter_key = vm.to_property_key(sym).into_owned();
+    vm.wk.symbol_iterator = Some(vm.shapes.atoms.key(&iter_key));
+    let species = vm.get_prop_ic(sym_ctor, "species", u32::MAX, 0)?;
+    if !species.is_undefined() {
+        let species_key = vm.to_property_key(species).into_owned();
+        vm.wk.symbol_species = Some(vm.shapes.atoms.key(&species_key));
+    }
     let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
 
     for (proto, alias) in [
