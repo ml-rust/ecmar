@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::builtins::bigint::to_bigint;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{HeapObject, NativeFnId};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
@@ -11298,25 +11299,6 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
 // ---------------------------------------------------------------------------
 // Temporal.ZonedDateTime
 // ---------------------------------------------------------------------------
-
-/// Converts a JS value to an `i128` using ECMA-262 `ToBigInt`.
-fn to_bigint(vm: &mut Vm, val: JsValue) -> EcmaResult<i128> {
-    let prim = vm.to_primitive_hint(val, "number")?;
-    if prim.is_undefined() || prim.is_null() || prim.as_int().is_some() || prim.as_f64().is_some() {
-        return Err(EcmaError::TypeError(
-            "Cannot convert value to a BigInt".into(),
-        ));
-    }
-    if prim
-        .as_handle()
-        .is_some_and(|h| h.kind() == HeapKind::Symbol)
-    {
-        return Err(EcmaError::TypeError(
-            "Cannot convert a Symbol value to a BigInt".into(),
-        ));
-    }
-    crate::builtins::bigint::to_bigint_value(vm, prim)
-}
 
 fn zoned_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let epoch_ns = to_bigint(vm, arg(args, 0))?;

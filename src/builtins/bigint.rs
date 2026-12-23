@@ -2,7 +2,7 @@
 
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
-use crate::value::{Handle, JsValue};
+use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
 fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
@@ -172,6 +172,25 @@ pub(crate) fn to_bigint_value(vm: &Vm, val: JsValue) -> EcmaResult<i128> {
     ))
 }
 
+/// Converts a JS value to an `i128` using ECMA-262 `ToBigInt`.
+pub(crate) fn to_bigint(vm: &mut Vm, val: JsValue) -> EcmaResult<i128> {
+    let prim = vm.to_primitive_hint(val, "number")?;
+    if prim.is_undefined() || prim.is_null() || prim.as_int().is_some() || prim.as_f64().is_some() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert value to a BigInt".into(),
+        ));
+    }
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a BigInt".into(),
+        ));
+    }
+    to_bigint_value(vm, prim)
+}
+
 fn bigint_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     if let Some(n) = val.as_int() {
@@ -204,7 +223,7 @@ fn bigint_to_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         None => 10u32,
         Some(v) if v.is_undefined() => 10u32,
         Some(v) => {
-            let r = vm.to_number(v) as i32;
+            let r = vm.to_number_checked(v)? as i32;
             if !(2..=36).contains(&r) {
                 return Err(EcmaError::RangeError(
                     "toString() radix argument must be between 2 and 36".into(),
@@ -239,13 +258,27 @@ fn format_i128_radix(n: i128, radix: u32) -> String {
     buf.into_iter().rev().collect()
 }
 
-fn bigint_as_int_n(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let bits_f = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    if !bits_f.is_finite() || bits_f < 0.0 {
-        return Err(EcmaError::RangeError("Invalid bit width for asIntN".into()));
+/// Coerces the `(bits, bigint)` arguments of `BigInt.asIntN` / `BigInt.asUintN`, in spec order.
+fn as_n_args(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<(u32, i128)> {
+    let bits = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let bigint = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let bits = vm.with_temp_roots(&[bigint], |vm| to_index(vm, bits))?;
+    let n = to_bigint(vm, bigint)?;
+    Ok((u32::try_from(bits).unwrap_or(u32::MAX), n))
+}
+
+/// ECMA-262 `ToIndex`.
+fn to_index(vm: &mut Vm, val: JsValue) -> EcmaResult<u64> {
+    let n = vm.to_number_checked(val)?;
+    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+    if !(0.0..=9_007_199_254_740_991.0).contains(&n) {
+        return Err(EcmaError::RangeError("Invalid BigInt bit width".into()));
     }
-    let bits = bits_f as u32;
-    let n = to_bigint_value(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
+    Ok(n as u64)
+}
+
+fn bigint_as_int_n(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (bits, n) = as_n_args(vm, args)?;
     if bits == 0 {
         return vm.heap.alloc_bigint(0);
     }
@@ -258,14 +291,7 @@ fn bigint_as_int_n(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn bigint_as_uint_n(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let bits_f = vm.to_number(args.first().copied().unwrap_or_else(JsValue::undefined));
-    if !bits_f.is_finite() || bits_f < 0.0 {
-        return Err(EcmaError::RangeError(
-            "Invalid bit width for asUintN".into(),
-        ));
-    }
-    let bits = bits_f as u32;
-    let n = to_bigint_value(vm, args.get(1).copied().unwrap_or_else(JsValue::undefined))?;
+    let (bits, n) = as_n_args(vm, args)?;
     if bits == 0 {
         return vm.heap.alloc_bigint(0);
     }

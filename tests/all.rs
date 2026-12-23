@@ -1256,6 +1256,40 @@ fn regexp_literals_escape_and_string_methods() -> EcmaResult<()> {
 }
 
 #[test]
+fn bigint_builtins_coerce_arguments() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            const err = (f) => { try { f(); return "none"; } catch (e) { return e.name; } };
+            const order = [];
+            BigInt.asIntN(
+                { valueOf() { order.push("bits"); return 8; } },
+                { valueOf() { order.push("bigint"); return 1n; } },
+            );
+            [
+                BigInt.asIntN("3", ["10"]),
+                BigInt.asUintN(3.9, { valueOf: () => 10n }),
+                BigInt.asIntN(undefined, true),
+                order.join("-"),
+                err(() => BigInt.asIntN(8)),
+                err(() => BigInt.asUintN(8, 1)),
+                err(() => BigInt.asIntN(8n, 1n)),
+                err(() => BigInt.asIntN(2 ** 53, 1n)),
+                err(() => BigInt.asUintN(-1, 1n)),
+                err(() => (1n).toString(2n)),
+                err(() => (1n).toString(Symbol())),
+                (5n).toString({ valueOf: () => 2 }),
+            ].join();
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(out),
+        "2,2,0,bits-bigint,TypeError,TypeError,TypeError,RangeError,RangeError,TypeError,TypeError,101"
+    );
+    Ok(())
+}
+
+#[test]
 fn class_fields_static_blocks_accessors_and_private_members() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let out = realm.eval(
