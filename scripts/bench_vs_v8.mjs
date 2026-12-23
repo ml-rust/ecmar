@@ -2371,8 +2371,6 @@ function parseArgs(argv) {
   let bin = "./target/release/examples/perf_bench";
   const extraFlags = [];
   let filter = null;
-  let lumenBin = null;
-  let noLumen = false;
   let jscBin = null;
   let noJsc = false;
   let interleaved = false;
@@ -2388,13 +2386,6 @@ function parseArgs(argv) {
         throw new Error("missing value for --bin");
       }
       bin = argv[++i];
-    } else if (arg === "--lumen") {
-      if (i + 1 >= argv.length) {
-        throw new Error("missing value for --lumen");
-      }
-      lumenBin = argv[++i];
-    } else if (arg === "--no-lumen") {
-      noLumen = true;
     } else if (arg === "--jsc") {
       if (i + 1 >= argv.length) {
         throw new Error("missing value for --jsc");
@@ -2440,18 +2431,6 @@ function parseArgs(argv) {
     rounds = interleaved ? 3 : 1;
   }
 
-  if (noLumen) {
-    lumenBin = null;
-  } else if (lumenBin === null) {
-    for (const name of ["lumen", "lumen-cli"]) {
-      const candidate = path.join(path.dirname(bin), "..", name);
-      if (fs.existsSync(candidate)) {
-        lumenBin = candidate;
-        break;
-      }
-    }
-  }
-
   if (noJsc) {
     jscBin = null;
   } else if (jscBin === null) {
@@ -2473,7 +2452,7 @@ function parseArgs(argv) {
     }
   }
 
-  return { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds, outPath, noSave, steady };
+  return { bin, extraFlags, filter, jscBin, interleaved, rounds, outPath, noSave, steady };
 }
 
 function resolveGitShortSha() {
@@ -2694,7 +2673,7 @@ async function runV8Warm(source, steady) {
   return { medianMs: median(samples), checksum };
 }
 
-// Shell script for a fresh measurement in Lumen or JSC.
+// Shell script for a fresh measurement in JSC.
 function freshScript(source, now, log, tag) {
   const lines = [
     `var __t0 = ${now};`,
@@ -2714,7 +2693,7 @@ function freshScript(source, now, log, tag) {
   return lines.join("\n");
 }
 
-// Shell script for a warm or steady measurement in Lumen or JSC.
+// Shell script for a warm or steady measurement in JSC.
 function warmScript(source, { now, log, tag, warmupRuns, steady, timeRun }) {
   const isAsync = isAsyncSource(source);
   const call = isAsync ? "await run()" : "run()";
@@ -2752,9 +2731,6 @@ function warmScript(source, { now, log, tag, warmupRuns, steady, timeRun }) {
   ].join("\n");
 }
 
-const LUMEN_NOW =
-  "(typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now())";
-
 function parseShellResult(stdout, tag, engine) {
   const match = stdout.match(new RegExp(`${tag}\\s+([0-9.eE+-]+)\\s+([^\\r\\n]+)`));
   if (!match) {
@@ -2787,52 +2763,6 @@ function runShellFresh(exec, tag, engine) {
     return { error: errorText(err) };
   }
   return { medianMs: median(samples), checksum };
-}
-
-function execLumen(lumenBin, script) {
-  return execFileSync(lumenBin, ["--tier=jit"], {
-    encoding: "utf8",
-    input: script,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-}
-
-function runLumenFresh(lumenBin, source) {
-  const script = freshScript(source, LUMEN_NOW, "console.log", "LUMEN_FRESH");
-  return runShellFresh(() => execLumen(lumenBin, script), "LUMEN_FRESH", "lumen");
-}
-
-function runLumenWarm(lumenBin, source, steady) {
-  const script = warmScript(source, {
-    now: LUMEN_NOW,
-    log: "console.log",
-    tag: "LUMEN_WARM",
-    warmupRuns: 0,
-    steady,
-    // Without performance.now, repeat until the millisecond clock can resolve a run.
-    timeRun: (call) => [
-      "  var __dt, __val;",
-      "  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {",
-      "    var __t0 = performance.now();",
-      `    __val = ${call};`,
-      "    __dt = performance.now() - __t0;",
-      "  } else {",
-      "    var __t0 = Date.now();",
-      "    var __reps = 0;",
-      "    do {",
-      `      __val = ${call};`,
-      "      __reps++;",
-      "      __dt = Date.now() - __t0;",
-      "    } while (__dt < 20 && __reps < 200);",
-      "    __dt = __dt / __reps;",
-      "  }",
-    ],
-  });
-  try {
-    return parseShellResult(execLumen(lumenBin, script), "LUMEN_WARM", "lumen");
-  } catch (err) {
-    return { error: errorText(err) };
-  }
 }
 
 const JSC_NOW =
@@ -2876,8 +2806,8 @@ function runJscWarm(jscBin, source, steady) {
   }
 }
 
-const ENGINE_LABELS = { ecmar: "ecmar", lumen: "Lumen", jsc: "JSC", v8: "V8" };
-const ENGINE_SHORT = { lumen: "Lu", jsc: "JSC", v8: "V8" };
+const ENGINE_LABELS = { ecmar: "ecmar", jsc: "JSC", v8: "V8" };
+const ENGINE_SHORT = { jsc: "JSC", v8: "V8" };
 const MODES = ["fresh", "warm"];
 
 // Rows B01-B37 form the historical set; later rows are reported separately too.
@@ -2987,9 +2917,7 @@ function report(engines, rows, warmLabel) {
     console.log(tableLine(label, group.sum, `${group.ok.length}/${group.members.length} rows`));
   }
   for (const group of groups) {
-    const parts = others
-      .filter((eng) => eng !== "lumen")
-      .map((eng) => {
+    const parts = others.map((eng) => {
         const [fresh, warm] = MODES.map((mode) =>
           geomean(group.ok.map((row) => row.ms.ecmar[mode] / row.ms[eng][mode])),
         );
@@ -3007,10 +2935,7 @@ function report(engines, rows, warmLabel) {
   return { failed, groups };
 }
 
-async function measureShared(engine, source, { lumenBin, jscBin, steady }) {
-  if (engine === "lumen") {
-    return { fresh: runLumenFresh(lumenBin, source), warm: runLumenWarm(lumenBin, source, steady) };
-  }
+async function measureShared(engine, source, { jscBin, steady }) {
   if (engine === "jsc") {
     return { fresh: runJscFresh(jscBin, source), warm: runJscWarm(jscBin, source, steady) };
   }
@@ -3019,7 +2944,7 @@ async function measureShared(engine, source, { lumenBin, jscBin, steady }) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
-  const { bin, extraFlags, filter, lumenBin, jscBin, interleaved, rounds, outPath, noSave, steady } =
+  const { bin, extraFlags, filter, jscBin, interleaved, rounds, outPath, noSave, steady } =
     options;
   const selected = filter
     ? BENCHMARKS.filter((b) => b.id.includes(filter) || b.name.includes(filter))
@@ -3034,7 +2959,6 @@ async function main() {
   setupResultCapture({ outPath, noSave, headerLine });
 
   const engines = ["ecmar"];
-  if (lumenBin) engines.push("lumen");
   if (jscBin) engines.push("jsc");
   engines.push("v8");
 
