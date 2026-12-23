@@ -4302,26 +4302,27 @@ impl Heap {
                                     if let Some(gen_h) = cont.generator {
                                         worklist.push(gen_h);
                                     }
+                                    let extras = cont.frame.extras_or_default();
                                     for v in cont
                                         .regs
                                         .iter()
-                                        .chain(cont.frame.with_stack.iter())
-                                        .chain([&cont.frame.this_val, &cont.frame.new_target])
+                                        .chain(extras.with_stack.iter())
+                                        .chain([
+                                            &cont.frame.frame.this_val,
+                                            &cont.frame.frame.callee,
+                                            &extras.new_target,
+                                        ])
                                     {
                                         if let Some(h) = v.as_handle() {
                                             worklist.push(h);
                                         }
                                     }
-                                    for (_, _, exc) in &cont.frame.pending_throws {
+                                    for (_, _, exc) in &extras.pending_throws {
                                         if let Some(h) = exc.and_then(JsValue::as_handle) {
                                             worklist.push(h);
                                         }
                                     }
-                                    for uv in
-                                        cont.frame.boxed.iter().flatten().chain(
-                                            cont.frame.upvalues.as_deref().unwrap_or(&[]).iter(),
-                                        )
-                                    {
+                                    for uv in cont.frame.locals.upvalue_ids() {
                                         if let Some(m) = self.upvalue_marks.get_mut(uv.0 as usize)
                                             && !*m
                                         {

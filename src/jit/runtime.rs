@@ -41,23 +41,11 @@ impl Default for DirectCallTarget {
     }
 }
 
-/// Fixed-layout (`#[repr(C)]`) shadow call frame pushed by direct native-to-native JIT calls.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct JitFrame {
-    /// Prototype ID of the executing callee function.
-    pub proto_id: u32,
-    /// Base slot offset inside `Vm::reg_stack`.
-    pub reg_base: u32,
-    /// Number of register slots in this frame.
-    pub reg_count: u32,
-    /// Effective `this` binding encoded as raw NaN-boxed `JsValue` bits.
-    pub this_bits: u64,
-    /// Callee function handle encoded as raw NaN-boxed `JsValue` bits.
-    pub callee_bits: u64,
-    /// Active `Vm::frames.len()` when this direct JIT frame was pushed.
-    pub vm_frames_depth: u32,
-}
+/// Frame record pushed by direct native-to-native JIT calls.
+///
+/// Direct calls push the same `Frame` the interpreter uses, with `FRAME_JIT` set,
+/// so deopt, GC rooting, and stack traces walk one stack.
+pub type JitFrame = crate::vm::Frame;
 
 /// Execution context passed as the sole argument to every Cranelift-compiled entry point.
 #[repr(C)]
@@ -114,12 +102,8 @@ pub struct JitContext {
     pub direct_targets_ptr: *const DirectCallTarget,
     /// Number of entries in `direct_targets_ptr`.
     pub direct_targets_len: usize,
-    /// Base pointer to `Vm::jit_frames`.
-    pub jit_frames_ptr: *mut JitFrame,
-    /// Pointer to `Vm::jit_frames_len`.
-    pub jit_frames_len_ptr: *mut usize,
-    /// Pre-allocated capacity of `jit_frames_ptr`.
-    pub jit_frames_cap: usize,
+    /// Shared view of `Vm::frames`. Direct calls push `Frame` records through it.
+    pub frame_stack: *mut crate::vm::FrameStackRaw,
     /// Base pointer to `Vm::reg_stack` buffer.
     pub reg_stack_base_ptr: *mut u64,
     /// Pointer to `Vm::reg_top`.
@@ -128,8 +112,6 @@ pub struct JitContext {
     pub reg_stack_cap: usize,
     /// Raw NaN-boxed bits of `Vm::global_this` for sloppy-mode `this` coercion.
     pub global_this_bits: u64,
-    /// Active `Vm::frames.len()` at entry to this native JIT frame.
-    pub vm_frames_depth: u32,
     /// Pointer to the closure's captured `UpvalueId` slice for direct JIT calls.
     pub upvalues_ptr: *const u32,
     /// Number of entries in `upvalues_ptr`.
@@ -172,7 +154,7 @@ pub struct JitHelpers {
     pub set_index: extern "C" fn(*mut JitContext, u64, u64, u64) -> i32,
     /// Invokes a JS or native callable via `Vm::call_value`.
     pub call: extern "C" fn(*mut JitContext, u64, u64, *const u64, u32, u32) -> u64,
-    /// Invokes a monomorphic `NativeCallable::HostMethod` directly without `CallFrame` overhead.
+    /// Invokes a monomorphic `NativeCallable::HostMethod` directly without a frame push.
     pub call_host_method: extern "C" fn(*mut JitContext, u32, u64, *const u64, u32) -> u64,
     /// Invokes a monomorphic `NativeCallable::HostMethodFast` directly with zero VM overhead.
     pub call_fast_host: extern "C" fn(*mut JitContext, u32, u64, *const u64, u32) -> u64,
@@ -219,9 +201,9 @@ pub struct JitHelpers {
     pub resume_child: extern "C" fn(*mut JitContext, *mut JitContext, i32) -> u64,
     /// Resumes or propagates status when an in-place baseline child returns non-OK.
     pub resume_child_in_place: extern "C" fn(*mut JitContext, i32, u32, usize, u32, u64) -> u64,
-    /// Pushes one value onto a plain dense array without allocating a `CallFrame`.
+    /// Pushes one value onto a plain dense array without pushing a frame.
     pub array_push_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
-    /// Pops one value from a plain dense array without allocating a `CallFrame`.
+    /// Pops one value from a plain dense array without pushing a frame.
     pub array_pop: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Copies plain inline own properties from `src` into empty ordinary `target`.
     pub object_assign_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
@@ -373,21 +355,21 @@ fn exec_temp_op<const N: usize>(
     // SAFETY: Caller guarantees `ctx` is valid for the duration of this trampoline call.
     let (saved_fuel, this_bits) = unsafe { ((*ctx).fuel, (*ctx).this_bits) };
     let is_shadow = frame_idx == usize::MAX;
-    let saved_jit_frames_len = vm.jit_frames_len;
-    if is_shadow && saved_jit_frames_len > 0 {
-        vm.jit_frames_len = saved_jit_frames_len - 1;
-    }
     let temp_base = vm.reg_stack.len();
     vm.reg_stack.extend_from_slice(&init_regs);
-    let temp_frame = crate::vm::CallFrame::new(
-        proto_id,
-        temp_base,
-        N,
-        None,
-        JsValue::from_bits(this_bits),
-    );
-    let exec_idx = vm.frames.len();
-    vm.frames.push(temp_frame);
+    let temp_frame = crate::vm::Frame::new(proto_id, temp_base, N, JsValue::from_bits(this_bits));
+    // A shadow context runs on the top JIT frame. The temporary record replaces it,
+    // so stack traces list the function once.
+    let shadow_saved = if is_shadow && vm.frames.last().is_some_and(|f| f.is_jit()) {
+        vm.frames.replace_top(temp_frame)
+    } else {
+        None
+    };
+    let exec_idx = if shadow_saved.is_some() {
+        vm.frames.len() - 1
+    } else {
+        vm.frames.push(temp_frame)
+    };
     if vm.heap.should_collect() {
         vm.collect_garbage_auto();
     }
@@ -398,11 +380,13 @@ fn exec_temp_op<const N: usize>(
         .get(temp_base)
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    vm.frames.pop();
-    vm.reg_stack.truncate(temp_base);
-    if is_shadow {
-        vm.jit_frames_len = saved_jit_frames_len;
+    match shadow_saved {
+        Some(saved) => vm.frames.restore_top(saved),
+        None => {
+            vm.frames.pop();
+        }
     }
+    vm.reg_stack.truncate(temp_base);
     // SAFETY: `ctx` remains valid after `exec_one` returns.
     unsafe {
         (*ctx).fuel = vm.fuel;
@@ -660,7 +644,6 @@ fn with_ctx_vm_rooted<R>(
         (*ctx).direct_targets_len = dt_len;
         (*ctx).reg_stack_base_ptr = rs_base;
         (*ctx).reg_stack_cap = rs_cap;
-        (*ctx).vm_frames_depth = vm.frames.len() as u32;
         let reg_base = (*ctx).reg_base;
         if reg_base <= rs_cap {
             (*ctx).regs_ptr = rs_base.add(reg_base);
@@ -962,7 +945,7 @@ pub extern "C" fn jit_set_index(
     })
 }
 
-/// Invokes a registered `FastHostSpec` directly with zero `CallFrame` or root-stack overhead.
+/// Invokes a registered `FastHostSpec` directly with no frame push or root-stack overhead.
 ///
 /// Writes the callback status into `(*ctx).fast_status` (`0` = hit, non-zero = fallback to slow).
 pub(crate) extern "C" fn jit_call_fast_host(
@@ -1009,7 +992,7 @@ pub(crate) extern "C" fn jit_call_fast_host(
     }
 }
 
-/// Invokes a registered `FastGetterSpec` directly with zero `CallFrame` or root-stack overhead.
+/// Invokes a registered `FastGetterSpec` directly with no frame push or root-stack overhead.
 ///
 /// Writes the callback status into `(*ctx).fast_status` (`0` = hit, non-zero = fallback to slow).
 pub(crate) extern "C" fn jit_call_fast_getter(
@@ -1130,7 +1113,6 @@ pub(crate) extern "C" fn jit_call_host_method(
         (*ctx).direct_targets_len = dt_len;
         (*ctx).reg_stack_base_ptr = rs_base;
         (*ctx).reg_stack_cap = rs_cap;
-        (*ctx).vm_frames_depth = vm.frames.len() as u32;
         let reg_base = (*ctx).reg_base;
         if reg_base <= rs_cap {
             (*ctx).regs_ptr = rs_base.add(reg_base);
@@ -1188,7 +1170,7 @@ pub(crate) extern "C" fn jit_call(
             if vm.heap.should_collect() {
                 vm.collect_garbage_auto();
             }
-            let res = if vm.frames.len() + vm.active_jit_frames_len() < vm.max_call_depth
+            let res = if vm.frames.len() < vm.max_call_depth
                 && let Some(handle) = callee.as_handle()
             {
                 if handle.kind() == HeapKind::Function
@@ -1368,8 +1350,8 @@ pub extern "C" fn jit_get_upvalue(ctx: *mut JitContext, idx: u32) -> u64 {
                 }
             } else {
                 vm.frames
-                    .get(frame_idx)
-                    .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied())
+                    .upvalues(frame_idx)
+                    .and_then(|u| u.get(idx as usize).copied())
             };
             let val = uv
                 .map(|u| vm.heap.get_upvalue(u))
@@ -1399,8 +1381,8 @@ pub extern "C" fn jit_set_upvalue(ctx: *mut JitContext, idx: u32, val_bits: u64)
             }
         } else {
             vm.frames
-                .get(frame_idx)
-                .and_then(|f| f.upvalues.as_deref()?.get(idx as usize).copied())
+                .upvalues(frame_idx)
+                .and_then(|u| u.get(idx as usize).copied())
         };
         if let Some(u) = uv {
             vm.heap.set_upvalue(u, JsValue::from_bits(val_bits));
@@ -3071,33 +3053,37 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         };
         let is_shadow = frame_idx == usize::MAX;
         let next_pc = pc as usize + 1;
-        let (exec_frame_idx, saved_jit_frames_len) = if is_shadow {
-            let saved_len = vm.jit_frames_len;
-            if saved_len > 0 {
-                vm.jit_frames_len = saved_len - 1;
-            }
-            let mut temp = crate::vm::CallFrame::new(
-                proto_id,
-                reg_base,
-                reg_count,
-                None,
-                JsValue::from_bits(this_bits),
-            );
+        let (exec_frame_idx, shadow_saved) = if is_shadow {
+            let mut temp =
+                crate::vm::Frame::new(proto_id, reg_base, reg_count, JsValue::from_bits(this_bits));
             temp.ip = next_pc;
-            let idx = vm.frames.len();
-            vm.frames.push(temp);
-            (idx, saved_len)
+            // The temporary record replaces the top JIT frame, so traces list the function once.
+            let saved = if vm.frames.last().is_some_and(|f| f.is_jit()) {
+                vm.frames.replace_top(temp)
+            } else {
+                None
+            };
+            let idx = if saved.is_some() {
+                vm.frames.len() - 1
+            } else {
+                vm.frames.push(temp)
+            };
+            (idx, saved)
         } else {
             if let Some(frame) = vm.frames.get_mut(frame_idx) {
                 frame.ip = next_pc;
             }
-            (frame_idx, vm.jit_frames_len)
+            (frame_idx, None)
         };
         vm.fuel = saved_fuel;
         let exec_res = vm.exec_one(exec_frame_idx, proto_id, op);
         if is_shadow {
-            vm.frames.pop();
-            vm.jit_frames_len = saved_jit_frames_len;
+            match shadow_saved {
+                Some(saved) => vm.frames.restore_top(saved),
+                None => {
+                    vm.frames.pop();
+                }
+            }
             // SAFETY: `ctx` remains valid after `exec_one` returns; sync remaining fuel back.
             unsafe {
                 (*ctx).fuel = vm.fuel;

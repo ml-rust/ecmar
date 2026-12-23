@@ -14,6 +14,10 @@ use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
 
+pub(crate) use super::frame::{
+    FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExtras, FrameStack, SavedFrame,
+};
+
 /// Default cooperative fuel budget (50 million loop/call ticks).
 pub const DEFAULT_FUEL: u64 = 50_000_000;
 
@@ -28,6 +32,9 @@ pub const DEFAULT_BASELINE_THRESHOLD: u32 = 8;
 
 /// Default maximum JavaScript call-stack depth before raising `RangeError`.
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
+
+/// Maximum number of pooled argument buffers kept in [`Vm::arg_pool`].
+pub(crate) const ARG_POOL_MAX: usize = 16;
 
 /// Maximum number of slots permitted on the contiguous VM register stack (1 MiB of `JsValue`).
 pub(crate) const MAX_REG_STACK: usize = 131_072;
@@ -214,7 +221,7 @@ pub type HostFn = Box<dyn FnMut(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
 /// Host method or constructor callback receiving `this` explicitly.
 pub type HostMethodFn = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
 
-/// V8-style fast-path host method callback bypassing `CallFrame` and root-stack overhead.
+/// V8-style fast-path host method callback bypassing frame push and root-stack overhead.
 ///
 /// Returning with `*out_status == 0` commits the returned NaN-boxed `u64` value directly.
 /// Any non-zero `*out_status` triggers a transparent fallback to the paired slow `HostMethodFn`.
@@ -241,7 +248,7 @@ pub struct FastHostSpec {
     pub expected_argc: u8,
 }
 
-/// V8-style fast-path host getter callback bypassing `CallFrame` and root-stack overhead.
+/// V8-style fast-path host getter callback bypassing frame push and root-stack overhead.
 ///
 /// Returning with `*out_status == 0` commits the returned NaN-boxed `u64` value directly.
 /// Any non-zero `*out_status` triggers a transparent fallback to the paired slow `HostMethodFn`.
@@ -376,7 +383,7 @@ pub(crate) enum FrameExit {
 /// Saved state of an `async` function frame suspended on a pending `Promise`.
 #[derive(Debug)]
 pub(crate) struct AsyncContinuation {
-    pub(crate) frame: CallFrame,
+    pub(crate) frame: SavedFrame,
     pub(crate) regs: Vec<JsValue>,
     pub(crate) dst: u16,
     pub(crate) result_promise: Handle,
@@ -384,64 +391,13 @@ pub(crate) struct AsyncContinuation {
     pub(crate) generator: Option<Handle>,
 }
 
-/// Exception handler frame inside a [`CallFrame`].
+/// Exception handler record inside a frame's [`FrameExtras`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TryHandler {
     pub(crate) catch_target: u32,
     pub(crate) catch_reg: u16,
     pub(crate) finally_target: u32,
     pub(crate) with_depth: usize,
-}
-
-/// Active bytecode call frame.
-#[derive(Debug, Clone)]
-pub(crate) struct CallFrame {
-    pub(crate) proto_id: u32,
-    pub(crate) ip: usize,
-    pub(crate) reg_base: usize,
-    pub(crate) reg_count: usize,
-    pub(crate) boxed: Vec<Option<UpvalueId>>,
-    pub(crate) has_boxed: bool,
-    pub(crate) upvalues: Option<std::rc::Rc<[UpvalueId]>>,
-    pub(crate) this_val: JsValue,
-    pub(crate) new_target: JsValue,
-    pub(crate) try_stack: Vec<TryHandler>,
-    pub(crate) with_stack: Vec<JsValue>,
-    pub(crate) pending_throws: Vec<(u32, EcmaError, Option<JsValue>)>,
-    /// Outer `Promise` handle when executing an `async` function frame.
-    pub(crate) async_promise: Option<Handle>,
-    /// Owning generator handle when executing a generator or async generator frame.
-    pub(crate) generator: Option<Handle>,
-    /// True while executing a derived class constructor frame.
-    pub(crate) is_derived_ctor: bool,
-}
-
-impl CallFrame {
-    pub(crate) fn new(
-        proto_id: u32,
-        reg_base: usize,
-        reg_count: usize,
-        upvalues: Option<std::rc::Rc<[UpvalueId]>>,
-        this_val: JsValue,
-    ) -> Self {
-        Self {
-            proto_id,
-            ip: 0,
-            reg_base,
-            reg_count,
-            boxed: Vec::new(),
-            has_boxed: false,
-            upvalues,
-            this_val,
-            new_target: JsValue::undefined(),
-            try_stack: Vec::new(),
-            with_stack: Vec::new(),
-            pending_throws: Vec::new(),
-            async_promise: None,
-            generator: None,
-            is_derived_ctor: false,
-        }
-    }
 }
 
 /// Cached byte offsets from the most recent successful `RegExp` match, backing
@@ -647,9 +603,11 @@ pub struct Vm {
     pub(crate) watchdog: Option<Box<dyn Fn() -> bool>>,
     /// Current recursive `Proxy` trap dispatch depth.
     pub(crate) proxy_depth: usize,
-    /// Active call stack.
-    pub(crate) frames: Vec<CallFrame>,
-    /// Contiguous register window backing all active [`CallFrame`]s.
+    /// Active call stack, shared by interpreter frames and direct JIT frames.
+    pub(crate) frames: FrameStack,
+    /// Reusable argument buffers for calls with more than 8 arguments or spread arguments.
+    pub(crate) arg_pool: Vec<Vec<JsValue>>,
+    /// Contiguous register window backing all active [`Frame`]s.
     pub(crate) reg_stack: Vec<JsValue>,
     /// Active register stack pointer (number of live slots in `reg_stack`).
     pub(crate) reg_top: usize,
@@ -806,12 +764,6 @@ pub struct Vm {
     /// Flat O(1) table of direct native-to-native call descriptors indexed by `proto_id`.
     #[cfg(feature = "jit")]
     pub(crate) jit_direct_targets: Vec<crate::jit::runtime::DirectCallTarget>,
-    /// Pre-allocated shadow call-frame stack for direct native-to-native JIT calls.
-    #[cfg(feature = "jit")]
-    pub(crate) jit_frames: Vec<crate::jit::runtime::JitFrame>,
-    /// Number of active shadow frames in [`Vm::jit_frames`].
-    #[cfg(feature = "jit")]
-    pub(crate) jit_frames_len: usize,
     /// Retired native JIT code objects kept alive until no direct JIT frames remain on the stack.
     #[cfg(feature = "jit")]
     pub(crate) jit_retired_code: Vec<std::sync::Arc<crate::jit::CompiledNativeFn>>,
@@ -1003,7 +955,8 @@ impl Vm {
             max_call_depth: config.max_call_depth,
             proxy_depth: 0,
             watchdog: config.watchdog,
-            frames: Vec::new(),
+            frames: FrameStack::with_capacity(config.max_call_depth.saturating_add(8)),
+            arg_pool: Vec::new(),
             reg_stack: Vec::with_capacity(4096),
             reg_top: 0,
             typeof_strings: [None; 8],
@@ -1090,10 +1043,6 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_direct_targets: Vec::new(),
             #[cfg(feature = "jit")]
-            jit_frames: vec![crate::jit::runtime::JitFrame::default(); config.max_call_depth],
-            #[cfg(feature = "jit")]
-            jit_frames_len: 0,
-            #[cfg(feature = "jit")]
             jit_retired_code: Vec::new(),
             #[cfg(feature = "jit")]
             osr_unboxed_cache: FxHashMap::default(),
@@ -1142,7 +1091,7 @@ impl Vm {
                 if let Ok(mut guard) = self.bg_completed.lock() {
                     guard.clear();
                 }
-                if self.jit_frames_len > 0 {
+                if self.frames.has_jit_frames() {
                     for entry in self.jit_table.drain(..).flatten() {
                         if let Some(compiled) = entry.compiled {
                             self.jit_retired_code.push(compiled);
@@ -2659,19 +2608,6 @@ impl Vm {
         Ok(())
     }
 
-    /// Returns the number of active direct-native JIT shadow frames.
-    #[inline]
-    pub(crate) fn active_jit_frames_len(&self) -> usize {
-        #[cfg(feature = "jit")]
-        {
-            self.jit_frames_len
-        }
-        #[cfg(not(feature = "jit"))]
-        {
-            0
-        }
-    }
-
     /// Ensures `reg_stack` has initialized headroom for direct native-to-native JIT frames.
     #[cfg(feature = "jit")]
     #[inline]
@@ -2754,7 +2690,7 @@ impl Vm {
     /// Pushes `frame` onto the call stack and allocates `frame.reg_count` `undefined` slots
     /// on [`Vm::reg_stack`].
     #[inline]
-    pub(crate) fn push_frame(&mut self, mut frame: CallFrame) -> EcmaResult<usize> {
+    pub(crate) fn push_frame(&mut self, mut frame: Frame) -> EcmaResult<usize> {
         let base = self.reg_top;
         let Some(new_top) = base.checked_add(frame.reg_count) else {
             return Err(EcmaError::RangeError(
@@ -2773,16 +2709,29 @@ impl Vm {
         }
         self.reg_top = new_top;
         frame.reg_base = base;
-        let frame_idx = self.frames.len();
-        self.frames.push(frame);
-        Ok(frame_idx)
+        Ok(self.frames.push(frame))
     }
 
     /// Pushes `frame` onto the call stack and initializes its register window from `regs`.
     #[inline]
     pub(crate) fn push_frame_with_regs(
         &mut self,
-        mut frame: CallFrame,
+        frame: Frame,
+        regs: &[JsValue],
+    ) -> EcmaResult<usize> {
+        self.push_saved_frame_with_regs(
+            SavedFrame {
+                frame,
+                ..SavedFrame::default()
+            },
+            regs,
+        )
+    }
+
+    /// Pushes a saved frame with its extras and locals, initializing its registers from `regs`.
+    pub(crate) fn push_saved_frame_with_regs(
+        &mut self,
+        mut saved: SavedFrame,
         regs: &[JsValue],
     ) -> EcmaResult<usize> {
         let base = self.reg_top;
@@ -2803,24 +2752,37 @@ impl Vm {
             slice.copy_from_slice(regs);
         }
         self.reg_top = new_top;
-        frame.reg_base = base;
-        frame.reg_count = regs.len();
-        let frame_idx = self.frames.len();
-        self.frames.push(frame);
-        Ok(frame_idx)
+        saved.frame.reg_base = base;
+        saved.frame.reg_count = regs.len();
+        Ok(self.frames.push_saved(saved))
     }
 
     /// Pops the top call frame and rewinds [`Vm::reg_top`] to its `reg_base`.
+    ///
+    /// The frame's extras return to the pool.
     #[inline]
-    pub(crate) fn pop_frame(&mut self) -> Option<CallFrame> {
+    pub(crate) fn pop_frame(&mut self) -> Option<Frame> {
         let popped = self.frames.pop()?;
-        self.reg_top = popped.reg_base;
-        if self.reg_top == 0 && self.active_jit_frames_len() == 0 {
+        self.after_frame_pop(popped.reg_base);
+        Some(popped)
+    }
+
+    /// Pops the top call frame and keeps its extras and locals, for generators and `await`.
+    pub(crate) fn pop_frame_saved(&mut self) -> Option<SavedFrame> {
+        let popped = self.frames.pop_saved()?;
+        self.after_frame_pop(popped.frame.reg_base);
+        Some(popped)
+    }
+
+    /// Rewinds [`Vm::reg_top`] after a pop and releases memory when the stack empties.
+    #[inline]
+    fn after_frame_pop(&mut self, reg_base: usize) {
+        self.reg_top = reg_base;
+        if self.reg_top == 0 && self.frames.is_empty() {
             self.reg_stack.clear();
             #[cfg(feature = "jit")]
             self.jit_retired_code.clear();
         }
-        Some(popped)
     }
 
     /// Returns the register slice belonging to `frame_idx`.
@@ -2891,25 +2853,12 @@ impl Vm {
             roots.push(JsValue::from_handle(gen_h));
         }
         roots.extend(cont.regs.iter().copied());
-        roots.extend(cont.frame.with_stack.iter().copied());
-        roots.push(cont.frame.this_val);
-        roots.push(cont.frame.new_target);
-        for uv in cont
-            .frame
-            .boxed
-            .iter()
-            .flatten()
-            .chain(cont.frame.upvalues.as_deref().unwrap_or(&[]).iter())
-        {
+        cont.frame.push_roots(roots);
+        for uv in cont.frame.locals.upvalue_ids() {
             if let Some(uvs) = root_upvalues.as_deref_mut() {
-                uvs.push(*uv);
+                uvs.push(uv);
             }
-            roots.push(self.heap.get_upvalue(*uv));
-        }
-        for (_, _, exc) in &cont.frame.pending_throws {
-            if let Some(v) = exc {
-                roots.push(*v);
-            }
+            roots.push(self.heap.get_upvalue(uv));
         }
     }
 
@@ -2935,38 +2884,13 @@ impl Vm {
         roots.extend(self.temp_roots.iter().copied());
         let active_top = self.reg_top.min(self.reg_stack.len());
         roots.extend(self.reg_stack[..active_top].iter().copied());
-        #[cfg(feature = "jit")]
-        for jf in &self.jit_frames[..self.jit_frames_len] {
-            roots.push(JsValue::from_bits(jf.this_bits));
-            roots.push(JsValue::from_bits(jf.callee_bits));
-        }
-        for frame in &self.frames {
-            roots.extend(frame.with_stack.iter().copied());
-            roots.push(frame.this_val);
-            roots.push(frame.new_target);
-            if let Some(ap) = frame.async_promise {
-                roots.push(JsValue::from_handle(ap));
+        let mut frame_uvs = Vec::new();
+        self.frames.push_roots(roots, &mut frame_uvs);
+        for uv in frame_uvs {
+            if let Some(uvs) = root_upvalues.as_deref_mut() {
+                uvs.push(uv);
             }
-            if let Some(g) = frame.generator {
-                roots.push(JsValue::from_handle(g));
-            }
-            for (_, _, exc) in &frame.pending_throws {
-                if let Some(v) = exc {
-                    roots.push(*v);
-                }
-            }
-            for uv in frame.boxed.iter().flatten() {
-                if let Some(uvs) = root_upvalues.as_deref_mut() {
-                    uvs.push(*uv);
-                }
-                roots.push(self.heap.get_upvalue(*uv));
-            }
-            for uv in frame.upvalues.as_deref().unwrap_or(&[]) {
-                if let Some(uvs) = root_upvalues.as_deref_mut() {
-                    uvs.push(*uv);
-                }
-                roots.push(self.heap.get_upvalue(*uv));
-            }
+            roots.push(self.heap.get_upvalue(uv));
         }
         for task in &self.microtasks {
             match task {
@@ -3115,10 +3039,12 @@ impl Vm {
         if let Some(exc) = self.pending_exception {
             roots.push(exc);
         }
-        for frame in &self.frames {
-            for (_, _, exc) in &frame.pending_throws {
-                if let Some(v) = exc {
-                    roots.push(*v);
+        for idx in 0..self.frames.len() {
+            if let Some(e) = self.frames.extras(idx) {
+                for (_, _, exc) in &e.pending_throws {
+                    if let Some(v) = exc {
+                        roots.push(*v);
+                    }
                 }
             }
         }
@@ -3208,7 +3134,7 @@ impl Vm {
             .retain(|h, _| self.heap.get(*h).is_some());
         let mut cleared_proto_ic = false;
         #[cfg(feature = "jit")]
-        let jit_active = self.jit_frames_len > 0;
+        let jit_active = self.frames.has_jit_frames();
         for (pid, proto) in self.protos.iter_mut().enumerate() {
             for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
                 if let Some(entry) = ic.proto_entry() {
@@ -3301,6 +3227,8 @@ impl Vm {
     }
     fn reclaim_dead_protos(&mut self, live_protos: &[bool]) {
         let mut reclaimed_any = false;
+        #[cfg(feature = "jit")]
+        let jit_active = self.frames.has_jit_frames();
         for (pid, &is_live) in live_protos.iter().enumerate() {
             if is_live {
                 let mut cleared_call_ic = false;
@@ -3327,7 +3255,7 @@ impl Vm {
                     if let Some(slot) = self.jit_table.get_mut(pid)
                         && let Some(entry) = slot.take()
                         && let Some(code) = entry.compiled
-                        && self.jit_frames_len > 0
+                        && jit_active
                     {
                         self.jit_retired_code.push(code);
                     }
@@ -3365,7 +3293,7 @@ impl Vm {
                 if let Some(slot) = self.jit_table.get_mut(pid)
                     && let Some(entry) = slot.take()
                     && let Some(code) = entry.compiled
-                    && self.jit_frames_len > 0
+                    && jit_active
                 {
                     self.jit_retired_code.push(code);
                 }
@@ -3379,7 +3307,6 @@ impl Vm {
         #[cfg(feature = "jit")]
         {
             if reclaimed_any {
-                let jit_active = self.jit_frames_len > 0;
                 let retired = &mut self.jit_retired_code;
                 self.osr_unboxed_cache.retain(|&(pid, _), entry| {
                     let keep = live_protos.get(pid as usize).copied().unwrap_or(false);
@@ -3402,10 +3329,10 @@ impl Vm {
                     keep
                 });
             }
-            if self.jit_frames_len == 0 && !self.jit_retired_code.is_empty() {
+            if !jit_active && !self.jit_retired_code.is_empty() {
                 self.jit_retired_code.clear();
             }
-            if self.jit_frames_len == 0 {
+            if !jit_active {
                 self.code_arena.release_unused_slab();
             }
             self.proto_backedge_work.truncate(self.protos.len());
@@ -3510,7 +3437,7 @@ impl Vm {
                 }
                 for cid in live_continuations {
                     if let Some(cont) = async_continuations.get(cid) {
-                        mark_proto(cont.frame.proto_id);
+                        mark_proto(cont.frame.frame.proto_id);
                     }
                 }
                 for (slot_idx, slot) in slots.iter().enumerate() {
@@ -3645,9 +3572,9 @@ impl Vm {
             return JsValue::undefined();
         };
         if frame.has_boxed
-            && let Some(Some(uv)) = frame.boxed.get(reg as usize)
+            && let Some(uv) = self.frames.boxed_slot(frame_idx, reg)
         {
-            return self.heap.get_upvalue(*uv);
+            return self.heap.get_upvalue(uv);
         }
         self.frame_regs(frame_idx)
             .get(reg as usize)
@@ -3662,7 +3589,7 @@ impl Vm {
             .frames
             .get(frame_idx)
             .filter(|f| f.has_boxed)
-            .and_then(|f| f.boxed.get(reg as usize).copied().flatten());
+            .and_then(|_| self.frames.boxed_slot(frame_idx, reg));
         if let Some(uv) = boxed_uv {
             self.heap.set_upvalue(uv, val);
         }
