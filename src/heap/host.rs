@@ -322,6 +322,14 @@ impl GcHost for HeapGcHost<'_> {
     }
 
     fn trace_cell(&mut self, arena: &Arena, cell: u32, kind: u8, tracer: &mut Tracer<'_>) {
+        if tracer.collection() == Collection::Full
+            && !self.pending_ephemerons.is_empty()
+            && let Some(vals) = self.pending_ephemerons.remove(&cell)
+        {
+            for val_cell in vals {
+                tracer.edge(val_cell);
+            }
+        }
         if kind == KIND_SLOTS {
             let len = arena.read(cell, SLOTS_LEN_OFFSET) as u32;
             tracer.values(arena, cell, SLOTS_DATA_OFFSET, len);
@@ -628,23 +636,6 @@ impl GcHost for HeapGcHost<'_> {
                         .entry(key_h.index())
                         .or_default()
                         .push(val_h.index());
-                }
-            }
-        }
-
-        // Flush any previously pending ephemerons whose keys are now live.
-        let ready_keys: Vec<u32> = self
-            .pending_ephemerons
-            .keys()
-            .copied()
-            .filter(|&k| weak.is_live(k))
-            .collect();
-        for key in ready_keys {
-            if let Some(vals) = self.pending_ephemerons.remove(&key) {
-                for val_cell in vals {
-                    if !weak.is_live(val_cell) {
-                        tracer.edge(val_cell);
-                    }
                 }
             }
         }

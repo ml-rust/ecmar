@@ -1161,6 +1161,8 @@ impl Vm {
                         crate::heap::TypedArrayKind::Float32 => crate::bytecode::IDX_FB_TA_F32,
                         crate::heap::TypedArrayKind::Int32 => crate::bytecode::IDX_FB_TA_I32,
                         crate::heap::TypedArrayKind::Float64 => crate::bytecode::IDX_FB_TA_F64,
+                        crate::heap::TypedArrayKind::Uint8 => crate::bytecode::IDX_FB_TA_U8,
+                        crate::heap::TypedArrayKind::Uint32 => crate::bytecode::IDX_FB_TA_U32,
                         _ => crate::bytecode::IDX_FB_OTHER,
                     },
                     _ => crate::bytecode::IDX_FB_OTHER,
@@ -1487,10 +1489,9 @@ impl Vm {
                             .unwrap_or("");
                         if self.global_consts.contains(name) && self.globals.contains_key(name) {
                             let msg = format!("Assignment to constant variable '{name}'");
-                            return Err(EcmaError::TypeError(msg));
-                        }
-                        if let Some(gt) = self.global_this.as_handle() {
-                            let is_readonly =
+                            Err(EcmaError::TypeError(msg))
+                        } else {
+                            let is_readonly = self.global_this.as_handle().is_some_and(|gt| {
                                 match self.heap.get_property_descriptor(gt, name, &self.shapes) {
                                     Some((_, desc)) => match desc.kind {
                                         crate::property::PropertyKind::Data => !desc.attrs.writable,
@@ -1499,45 +1500,65 @@ impl Vm {
                                         } => setter.is_none(),
                                     },
                                     None => matches!(name, "NaN" | "Infinity" | "undefined"),
-                                };
+                                }
+                            });
                             if is_readonly {
                                 if is_strict {
-                                    return Err(EcmaError::TypeError(format!(
+                                    Err(EcmaError::TypeError(format!(
                                         "Cannot assign to read only property '{name}' of object"
-                                    )));
+                                    )))
+                                } else {
+                                    Ok(None)
                                 }
-                                continue;
+                            } else {
+                                let is_new = if let Some(slot) = self.globals.get_mut(name) {
+                                    *slot = val;
+                                    Some(false)
+                                } else if is_strict && frame_idx > 0 {
+                                    None
+                                } else {
+                                    self.globals.insert(name.to_owned(), val);
+                                    Some(true)
+                                };
+                                match is_new {
+                                    None => Err(EcmaError::ReferenceError(format!(
+                                        "{name} is not defined"
+                                    ))),
+                                    Some(is_new) => {
+                                        if let Some(gt) = self.global_this.as_handle() {
+                                            if self
+                                                .heap
+                                                .get_own_property(gt, name, &self.shapes)
+                                                .is_some()
+                                            {
+                                                let _ = self.heap.set_property(
+                                                    gt,
+                                                    name,
+                                                    val,
+                                                    &mut self.shapes,
+                                                );
+                                            } else if is_new {
+                                                let desc =
+                                                    crate::property::PropertyDescriptor::data(
+                                                        crate::property::PropertyAttributes::new(
+                                                            true, true, true,
+                                                        ),
+                                                    );
+                                                let _ = self.heap.define_property(
+                                                    gt,
+                                                    name,
+                                                    val,
+                                                    desc,
+                                                    &mut self.shapes,
+                                                );
+                                            }
+                                        }
+                                        self.bump_global_epoch();
+                                        Ok(None)
+                                    }
+                                }
                             }
                         }
-                        let is_new = if let Some(slot) = self.globals.get_mut(name) {
-                            *slot = val;
-                            false
-                        } else if is_strict && frame_idx > 0 {
-                            return Err(EcmaError::ReferenceError(format!(
-                                "{name} is not defined"
-                            )));
-                        } else {
-                            self.globals.insert(name.to_owned(), val);
-                            true
-                        };
-                        if let Some(gt) = self.global_this.as_handle() {
-                            if self.heap.get_own_property(gt, name, &self.shapes).is_some() {
-                                let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
-                            } else if is_new {
-                                let desc = crate::property::PropertyDescriptor::data(
-                                    crate::property::PropertyAttributes::new(true, true, true),
-                                );
-                                let _ = self.heap.define_property(
-                                    gt,
-                                    name,
-                                    val,
-                                    desc,
-                                    &mut self.shapes,
-                                );
-                            }
-                        }
-                        self.bump_global_epoch();
-                        Ok(None)
                     }
                 }
                 OpCode::GetPropIc {

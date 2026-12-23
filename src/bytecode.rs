@@ -969,6 +969,10 @@ pub const IDX_FB_TA_I32: u8 = 1 << 2;
 pub const IDX_FB_TA_F64: u8 = 1 << 3;
 /// Index feedback bit: other object/primitive observed at this PC.
 pub const IDX_FB_OTHER: u8 = 1 << 4;
+/// Index feedback bit: `Uint8Array` observed at this PC.
+pub const IDX_FB_TA_U8: u8 = 1 << 5;
+/// Index feedback bit: `Uint32Array` observed at this PC.
+pub const IDX_FB_TA_U32: u8 = 1 << 6;
 
 /// Deferred AST body stored on an uncompiled inner function prototype.
 #[derive(Debug, Clone)]

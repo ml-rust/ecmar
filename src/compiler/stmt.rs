@@ -555,20 +555,32 @@ fn scan_using_decls(stmt: &Stmt, has_using: &mut bool, has_await_using: &mut boo
     }
 }
 
-fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str) -> Stmt {
+fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -> Stmt {
     match stmt {
         Stmt::VarDecl {
-            kind: VarKind::Using | VarKind::AwaitUsing,
+            kind,
             pattern,
             init,
-        } => {
+        } if matches!(kind, VarKind::Using | VarKind::AwaitUsing) => {
             let init_expr = init
                 .clone()
                 .unwrap_or_else(|| Expr::Ident("undefined".into()));
+            let is_await = *kind == VarKind::AwaitUsing;
+            let mark_awaited = if is_await {
+                await_flag.map(|flag| {
+                    Stmt::Expr(Expr::Assign {
+                        op: AssignOp::Assign,
+                        target: Box::new(Expr::Ident(flag.into())),
+                        value: Box::new(Expr::Bool(true)),
+                    })
+                })
+            } else {
+                None
+            };
             if let Pattern::Ident(name) = pattern {
                 // Keep the initializer unwrapped so NamedEvaluation sets `.name` on
                 // anonymous functions/classes before registering the resource.
-                Stmt::VarDeclList(vec![
+                let mut stmts = vec![
                     Stmt::VarDecl {
                         kind: VarKind::Const,
                         pattern: Pattern::Ident(name.clone()),
@@ -583,9 +595,13 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str) -> Stmt {
                         args: vec![CallArg::Value(Expr::Ident(name.clone()))],
                         optional: false,
                     }),
-                ])
+                ];
+                if let Some(mark) = mark_awaited {
+                    stmts.push(mark);
+                }
+                Stmt::VarDeclList(stmts)
             } else {
-                Stmt::VarDecl {
+                let decl = Stmt::VarDecl {
                     kind: VarKind::Const,
                     pattern: pattern.clone(),
                     init: Some(Expr::Call {
@@ -597,13 +613,18 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str) -> Stmt {
                         args: vec![CallArg::Value(init_expr)],
                         optional: false,
                     }),
+                };
+                if let Some(mark) = mark_awaited {
+                    Stmt::VarDeclList(vec![decl, mark])
+                } else {
+                    decl
                 }
             }
         }
         Stmt::VarDeclList(decls) => Stmt::VarDeclList(
             decls
                 .iter()
-                .map(|d| rewrite_using_stmt(d, stack_name))
+                .map(|d| rewrite_using_stmt(d, stack_name, await_flag))
                 .collect(),
         ),
         other => other.clone(),
@@ -623,6 +644,7 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
         return None;
     }
     let stack_name = next_using_name();
+    let await_flag = has_await_using.then(next_using_name);
     let ctor_name = if has_await_using {
         "AsyncDisposableStack"
     } else {
@@ -638,7 +660,7 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
     };
     let rewritten: Vec<Stmt> = stmts
         .iter()
-        .map(|s| rewrite_using_stmt(s, &stack_name))
+        .map(|s| rewrite_using_stmt(s, &stack_name, await_flag.as_deref()))
         .collect();
     let dispose_call = Expr::Call {
         callee: Link::new(Expr::Member {
@@ -653,18 +675,29 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
         args: Vec::new(),
         optional: false,
     };
-    let dispose_expr = if has_await_using {
-        Expr::Await(Box::new(dispose_call))
+    let mut out = vec![stack_decl];
+    let finally_stmt = if let Some(flag_name) = await_flag {
+        out.push(Stmt::VarDecl {
+            kind: VarKind::Let,
+            pattern: Pattern::Ident(flag_name.clone()),
+            init: Some(Expr::Bool(false)),
+        });
+        Stmt::If {
+            cond: Expr::Ident(flag_name),
+            then_branch: Box::new(Stmt::Expr(Expr::Await(Box::new(dispose_call.clone())))),
+            else_branch: Some(Box::new(Stmt::Expr(dispose_call))),
+        }
     } else {
-        dispose_call
+        Stmt::Expr(dispose_call)
     };
     let try_stmt = Stmt::Try(TryStmt {
         block: vec![Stmt::Block(rewritten)],
         catch_param: None,
         catch_body: None,
-        finally_body: Some(vec![Stmt::Expr(dispose_expr)]),
+        finally_body: Some(vec![finally_stmt]),
     });
-    Some(vec![stack_decl, try_stmt])
+    out.push(try_stmt);
+    Some(out)
 }
 
 impl Compiler {

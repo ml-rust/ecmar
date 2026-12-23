@@ -266,7 +266,8 @@ impl PropertyIc {
             self.proto_count = (count + 1) as u8;
             true
         } else {
-            false
+            self.proto_entries[MAX_POLY_ENTRIES - 1] = Some(entry);
+            true
         }
     }
 

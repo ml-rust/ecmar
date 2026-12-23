@@ -579,6 +579,9 @@ impl JsBigInt {
             chunk_len += 1;
             if chunk_len == max_digits {
                 mul_add_u64(&mut limbs, chunk_mul, chunk_val);
+                if bit_len_mag(&limbs) > MAX_BIGINT_BITS {
+                    return None;
+                }
                 chunk_val = 0;
                 chunk_mul = 1;
                 chunk_len = 0;
@@ -586,6 +589,9 @@ impl JsBigInt {
         }
         if chunk_len > 0 {
             mul_add_u64(&mut limbs, chunk_mul, chunk_val);
+            if bit_len_mag(&limbs) > MAX_BIGINT_BITS {
+                return None;
+            }
         }
         Some(Self::from_sign_limbs(neg, limbs))
     }
@@ -775,14 +781,17 @@ impl JsBigInt {
     }
 
     /// ECMAScript `BigInt.asUintN(bits, self)`.
-    pub(crate) fn as_uint_n(&self, bits: u64) -> Self {
+    pub(crate) fn as_uint_n(&self, bits: u64) -> Result<Self, &'static str> {
         if bits == 0 || self.is_zero() {
-            return Self::Small(0);
+            return Ok(Self::Small(0));
         }
         let view = MagView::of(self);
         let (neg, mag) = view.sign_and_limbs();
         if !neg && bit_len_mag(mag) <= bits {
-            return self.clone();
+            return Ok(self.clone());
+        }
+        if neg && bits > MAX_BIGINT_BITS {
+            return Err("Maximum BigInt size exceeded");
         }
         let full_limbs = (bits / 64) as usize;
         let rem_bits = (bits % 64) as u32;
@@ -804,19 +813,31 @@ impl JsBigInt {
         {
             *last &= (1u64 << rem_bits) - 1;
         }
-        Self::from_sign_limbs(false, out)
+        Ok(Self::from_sign_limbs(false, out))
     }
 
     /// ECMAScript `BigInt.asIntN(bits, self)`.
-    pub(crate) fn as_int_n(&self, bits: u64) -> Self {
+    pub(crate) fn as_int_n(&self, bits: u64) -> Result<Self, &'static str> {
         if bits == 0 || self.is_zero() {
-            return Self::Small(0);
+            return Ok(Self::Small(0));
         }
-        let u = self.as_uint_n(bits);
-        let view = MagView::of(&u);
-        let (_, mag) = view.sign_and_limbs();
-        if !get_bit_mag(mag, bits - 1) {
-            return u;
+        let view = MagView::of(self);
+        let (neg, mag) = view.sign_and_limbs();
+        if !neg {
+            if bits > bit_len_mag(mag) {
+                return Ok(self.clone());
+            }
+        } else {
+            let mm1 = sub_one_mag(mag);
+            if bits > bit_len_mag(&mm1) {
+                return Ok(self.clone());
+            }
+        }
+        let u = self.as_uint_n(bits)?;
+        let uview = MagView::of(&u);
+        let (_, umag) = uview.sign_and_limbs();
+        if !get_bit_mag(umag, bits - 1) {
+            return Ok(u);
         }
         // Negative result: -(2^bits - u) = -(bit_not_in_width(u) + 1).
         let full_limbs = (bits / 64) as usize;
@@ -824,7 +845,7 @@ impl JsBigInt {
         let total_limbs = full_limbs + usize::from(rem_bits != 0);
         let mut out = Vec::with_capacity(total_limbs);
         for i in 0..total_limbs {
-            out.push(!mag.get(i).copied().unwrap_or(0));
+            out.push(!umag.get(i).copied().unwrap_or(0));
         }
         if rem_bits != 0
             && let Some(last) = out.last_mut()
@@ -832,7 +853,7 @@ impl JsBigInt {
             *last &= (1u64 << rem_bits) - 1;
         }
         add_one_mag(&mut out);
-        Self::from_sign_limbs(true, out)
+        Ok(Self::from_sign_limbs(true, out))
     }
 
     /// Approximate heap bytes owned by this value.
@@ -1332,24 +1353,37 @@ mod tests {
     #[test]
     fn as_int_n_and_as_uint_n() {
         let neg_one = JsBigInt::from_i128(-1);
-        assert_eq!(neg_one.as_uint_n(0), JsBigInt::from_i128(0));
-        assert_eq!(neg_one.as_int_n(0), JsBigInt::from_i128(0));
-        assert_eq!(neg_one.as_uint_n(8), JsBigInt::from_i128(255));
-        assert_eq!(neg_one.as_int_n(8), JsBigInt::from_i128(-1));
+        assert_eq!(neg_one.as_uint_n(0), Ok(JsBigInt::from_i128(0)));
+        assert_eq!(neg_one.as_int_n(0), Ok(JsBigInt::from_i128(0)));
+        assert_eq!(neg_one.as_uint_n(8), Ok(JsBigInt::from_i128(255)));
+        assert_eq!(neg_one.as_int_n(8), Ok(JsBigInt::from_i128(-1)));
         assert_eq!(
             JsBigInt::from_i128(128).as_int_n(8),
-            JsBigInt::from_i128(-128)
+            Ok(JsBigInt::from_i128(-128))
         );
         assert_eq!(
             JsBigInt::from_i128(127).as_int_n(8),
-            JsBigInt::from_i128(127)
+            Ok(JsBigInt::from_i128(127))
         );
         let big = JsBigInt::from_i128(1)
             .shl(&JsBigInt::from_i128(130))
             .unwrap()
             .neg();
-        assert_eq!(big.as_uint_n(128), JsBigInt::from_i128(0));
-        assert_eq!(big.sub(&JsBigInt::from_i128(1)).as_int_n(128), neg_one);
+        assert_eq!(big.as_uint_n(128), Ok(JsBigInt::from_i128(0)));
+        assert_eq!(
+            big.sub(&JsBigInt::from_i128(1)).as_int_n(128),
+            Ok(neg_one.clone())
+        );
+        assert_eq!(
+            JsBigInt::from_i128(1).as_int_n(9_007_199_254_740_991),
+            Ok(JsBigInt::from_i128(1))
+        );
+        assert_eq!(neg_one.as_int_n(9_007_199_254_740_991), Ok(neg_one.clone()));
+        assert_eq!(
+            JsBigInt::from_i128(1).as_uint_n(9_007_199_254_740_991),
+            Ok(JsBigInt::from_i128(1))
+        );
+        assert!(neg_one.as_uint_n(9_007_199_254_740_991).is_err());
     }
 
     #[test]

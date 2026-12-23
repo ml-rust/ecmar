@@ -133,7 +133,8 @@ fn async_from_sync_abrupt(
                 ));
             }
             vm.push_root(method);
-            let result = vm.call_value(method, sync, &[value])?;
+            let call_args: &[JsValue] = if args.is_empty() { &[] } else { &[value] };
+            let result = vm.call_value(method, sync, call_args)?;
             vm.sync_step_parts(crate::vm::IterStep::Object(result))
                 .map(Some)
         })();

@@ -844,11 +844,12 @@ impl Vm {
                     .ics
                     .get(ic_idx as usize)
                     .map_or(0, |ic| ic.proto_count());
-                let new_live = if new_count == 1 && !entry.getter_has_context {
-                    crate::ic::LiveProtoIc::from_entry(&entry)
-                } else {
-                    crate::ic::LiveProtoIc::EMPTY
-                };
+                let new_live =
+                    if entry.receiver_kind == HeapKind::Object && !entry.getter_has_context {
+                        crate::ic::LiveProtoIc::from_entry(&entry)
+                    } else {
+                        crate::ic::LiveProtoIc::EMPTY
+                    };
                 let in_place_live_update = prev_count == 1
                     && new_count == 1
                     && entry.receiver_kind == HeapKind::Object
@@ -862,10 +863,15 @@ impl Vm {
                     && prev_entry
                         .map(|e| (e.receiver_kind, e.getter.is_some(), e.getter_has_context))
                         == Some((entry.receiver_kind, entry.getter.is_some(), false));
+                let full_live_refresh = prev_count == crate::ic::MAX_POLY_ENTRIES
+                    && new_count == crate::ic::MAX_POLY_ENTRIES
+                    && entry.receiver_kind == HeapKind::Object
+                    && !entry.getter_has_context
+                    && new_live.proto_epoch != u64::MAX;
                 if let Some(live) = proto.live_proto_ics.get_mut(ic_idx as usize) {
                     *live = new_live;
                 }
-                if !in_place_live_update {
+                if !in_place_live_update && !full_live_refresh {
                     proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                 }
             }

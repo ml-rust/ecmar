@@ -712,6 +712,66 @@ impl FromAsyncCtx {
     }
 }
 
+fn close_iter_and_reject(vm: &mut Vm, ctx: FromAsyncCtx, reason: JsValue) -> EcmaResult<()> {
+    if !ctx.is_async_iter {
+        close_raw_iterator_silent(vm, ctx.iter_val);
+        vm.reject_promise(ctx.promise, reason);
+        return Ok(());
+    }
+    let target = match ctx.iter_val.as_handle() {
+        Some(h) if h.kind() == HeapKind::Iterator => match vm.heap.iterator(h) {
+            Some(it) => match it.source {
+                IteratorSource::Wrapped(val) => val,
+                _ => {
+                    vm.reject_promise(ctx.promise, reason);
+                    return Ok(());
+                }
+            },
+            _ => {
+                vm.reject_promise(ctx.promise, reason);
+                return Ok(());
+            }
+        },
+        _ => ctx.iter_val,
+    };
+    let root_mark = vm.save_roots();
+    vm.push_root(target);
+    vm.push_root(JsValue::from_handle(ctx.promise));
+    vm.push_root(reason);
+    let saved_exc = vm.pending_exception.take();
+    let ret_val = (|| -> Option<JsValue> {
+        let ret_fn = vm.get_property(target, "return").ok()?;
+        if ret_fn.is_nullish() || !Vm::is_callable_value(ret_fn) {
+            return None;
+        }
+        vm.call_value(ret_fn, target, &[]).ok()
+    })();
+    vm.pending_exception = saved_exc;
+    let awaited_prom = ret_val.and_then(|rv| {
+        let saved = vm.pending_exception.take();
+        let p = coerce_thenable_to_promise(vm, rv).ok().flatten();
+        vm.pending_exception = saved;
+        p
+    });
+    let res = if let Some(ph) = awaited_prom {
+        let promise = ctx.promise;
+        let settle = vm.alloc_host_method_rooted(
+            Box::new(move |vm, _this, _args| {
+                vm.reject_promise(promise, reason);
+                Ok(JsValue::undefined())
+            }),
+            &[JsValue::from_handle(promise), reason],
+        )?;
+        let _ = vm.promise_then(ph, Some(settle), Some(settle))?;
+        Ok(())
+    } else {
+        vm.reject_promise(ctx.promise, reason);
+        Ok(())
+    };
+    vm.restore_roots(root_mark);
+    res
+}
+
 fn from_async_apply_map_and_push(
     vm: &mut Vm,
     ctx: FromAsyncCtx,
@@ -720,9 +780,8 @@ fn from_async_apply_map_and_push(
 ) -> EcmaResult<bool> {
     let Some(mf) = ctx.map_fn else {
         if let Err(err) = from_async_write_elem(vm, ctx.out, ctx.use_define, index, val) {
-            close_raw_iterator_silent(vm, ctx.iter_val);
             let reason = take_error_value(vm, &err);
-            vm.reject_promise(ctx.promise, reason);
+            close_iter_and_reject(vm, ctx, reason)?;
             return Ok(false);
         }
         return Ok(true);
@@ -730,18 +789,16 @@ fn from_async_apply_map_and_push(
     let mapped = match vm.call_value(mf, ctx.this_arg, &[val, Vm::number_to_value(index as f64)]) {
         Ok(v) => v,
         Err(err) => {
-            close_raw_iterator_silent(vm, ctx.iter_val);
             let reason = take_error_value(vm, &err);
-            vm.reject_promise(ctx.promise, reason);
+            close_iter_and_reject(vm, ctx, reason)?;
             return Ok(false);
         }
     };
     if let Some(ph) = match coerce_thenable_to_promise(vm, mapped) {
         Ok(opt) => opt,
         Err(err) => {
-            close_raw_iterator_silent(vm, ctx.iter_val);
             let reason = take_error_value(vm, &err);
-            vm.reject_promise(ctx.promise, reason);
+            close_iter_and_reject(vm, ctx, reason)?;
             return Ok(false);
         }
     } {
@@ -757,9 +814,8 @@ fn from_async_apply_map_and_push(
                         if let Err(err) =
                             from_async_write_elem(vm, ctx.out, ctx.use_define, index, fv)
                         {
-                            close_raw_iterator_silent(vm, ctx.iter_val);
                             let reason = take_error_value(vm, &err);
-                            vm.reject_promise(ctx.promise, reason);
+                            close_iter_and_reject(vm, ctx, reason)?;
                             return Ok(JsValue::undefined());
                         }
                         from_async_step(vm, ctx, index + 1)?;
@@ -770,8 +826,7 @@ fn from_async_apply_map_and_push(
                 let on_rej = vm.alloc_host_method_rooted(
                     Box::new(move |vm, _this, args| {
                         let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-                        close_raw_iterator_silent(vm, ctx.iter_val);
-                        vm.reject_promise(ctx.promise, reason);
+                        close_iter_and_reject(vm, ctx, reason)?;
                         Ok(JsValue::undefined())
                     }),
                     &ctx.roots(),
@@ -780,15 +835,13 @@ fn from_async_apply_map_and_push(
                 return Ok(false);
             }
             PromiseState::Rejected(r) => {
-                close_raw_iterator_silent(vm, ctx.iter_val);
-                vm.reject_promise(ctx.promise, r);
+                close_iter_and_reject(vm, ctx, r)?;
                 return Ok(false);
             }
             PromiseState::Fulfilled(fv) => {
                 if let Err(err) = from_async_write_elem(vm, ctx.out, ctx.use_define, index, fv) {
-                    close_raw_iterator_silent(vm, ctx.iter_val);
                     let reason = take_error_value(vm, &err);
-                    vm.reject_promise(ctx.promise, reason);
+                    close_iter_and_reject(vm, ctx, reason)?;
                     return Ok(false);
                 }
                 return Ok(true);
@@ -796,9 +849,8 @@ fn from_async_apply_map_and_push(
         }
     }
     if let Err(err) = from_async_write_elem(vm, ctx.out, ctx.use_define, index, mapped) {
-        close_raw_iterator_silent(vm, ctx.iter_val);
         let reason = take_error_value(vm, &err);
-        vm.reject_promise(ctx.promise, reason);
+        close_iter_and_reject(vm, ctx, reason)?;
         return Ok(false);
     }
     Ok(true)

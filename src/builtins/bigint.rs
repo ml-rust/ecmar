@@ -200,10 +200,16 @@ fn width_and_bigint(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<(u64, crate::bi
 
 fn bigint_as_int_n(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (bits, n) = width_and_bigint(vm, args)?;
-    vm.heap.alloc_js_bigint(n.as_int_n(bits))
+    let res = n
+        .as_int_n(bits)
+        .map_err(|e| EcmaError::RangeError(e.into()))?;
+    vm.heap.alloc_js_bigint(res)
 }
 
 fn bigint_as_uint_n(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (bits, n) = width_and_bigint(vm, args)?;
-    vm.heap.alloc_js_bigint(n.as_uint_n(bits))
+    let res = n
+        .as_uint_n(bits)
+        .map_err(|e| EcmaError::RangeError(e.into()))?;
+    vm.heap.alloc_js_bigint(res)
 }
