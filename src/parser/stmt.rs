@@ -7,6 +7,7 @@ use crate::ast::{
     ForInit, FuncDecl, ImportDecl, ImportSpec, MethodKind, ObjectPatProp, ObjectProp, Param,
     Pattern, Program, Stmt, SwitchCase, TryStmt, VarKind,
 };
+use crate::bytecode::EvalPrivateName;
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Lexer, Token, TokenKind};
 
@@ -348,6 +349,7 @@ impl Parser {
         allow_new_target: bool,
         in_class_field_init: bool,
         param_names: &[String],
+        private_names: &[EvalPrivateName],
     ) -> EcmaResult<Program> {
         let tokens = Lexer::new(source).tokenize()?;
         let mut parser = Self::new(tokens);
@@ -355,7 +357,7 @@ impl Parser {
         parser.in_derived_ctor = allow_super_call;
         parser.in_new_target = allow_new_target;
         parser.in_class_field_init = in_class_field_init;
-        let program = parser.parse_program_with_initial_strict(false, strict)?;
+        let program = parser.parse_program_with_initial_strict(false, strict, private_names)?;
         if !param_names.is_empty() {
             let mut var_names = Vec::new();
             for stmt in &program.body {
@@ -439,13 +441,14 @@ impl Parser {
 
     /// Parses a complete program until EOF.
     pub fn parse_program(&mut self, is_module: bool) -> EcmaResult<Program> {
-        self.parse_program_with_initial_strict(is_module, is_module)
+        self.parse_program_with_initial_strict(is_module, is_module, &[])
     }
 
     fn parse_program_with_initial_strict(
         &mut self,
         is_module: bool,
         initial_strict: bool,
+        outer_private_names: &[EvalPrivateName],
     ) -> EcmaResult<Program> {
         self.is_module = is_module;
         self.is_strict = initial_strict;
@@ -492,6 +495,14 @@ impl Parser {
             validate_script_redeclarations(&body)?;
         }
         let mut private_scopes = Vec::new();
+        if !outer_private_names.is_empty() {
+            private_scopes.push(
+                outer_private_names
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect(),
+            );
+        }
         validate_private_names_stmts(&body, &mut private_scopes)?;
         Ok(Program { body, is_module })
     }

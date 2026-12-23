@@ -783,7 +783,13 @@ impl Vm {
         if !is_async
             && !has_with
             && effective_new_target.is_undefined()
-            && let Some(res) = self.try_exec_native_jit(proto_id, args, effective_this, context)
+            && let Some(res) = self.try_exec_native_jit(
+                JsValue::from_handle(handle),
+                proto_id,
+                args,
+                effective_this,
+                context,
+            )
         {
             return res.map(JsCallStart::Done);
         }
@@ -994,6 +1000,7 @@ impl Vm {
                     ip,
                     regs: saved_regs,
                     context: saved_context,
+                    callee: JsValue::from_handle(handle),
                     this_val: effective_this,
                     try_stack,
                     pending_throws,
@@ -1009,6 +1016,7 @@ impl Vm {
                 ip: 0,
                 regs: Vec::new(),
                 context: None,
+                callee: JsValue::undefined(),
                 this_val: effective_this,
                 try_stack: Vec::new(),
                 pending_throws: Vec::new(),
@@ -2368,6 +2376,7 @@ impl Vm {
                 Frame::new(snapshot.proto_id, 0, snapshot.regs.len(), snapshot.this_val);
             frame.ip = snapshot.ip;
             frame.set_context(snapshot.context);
+            frame.callee = snapshot.callee;
             frame.flags = FRAME_GENERATOR;
             let async_promise = if snapshot.is_async {
                 frame.flags |= FRAME_ASYNC;

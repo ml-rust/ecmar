@@ -865,6 +865,8 @@ pub struct JsGenerator {
     pub regs: Vec<JsValue>,
     /// Frame context current at the suspension point.
     pub context: Option<Handle>,
+    /// Generator function being executed.
+    pub callee: JsValue,
     /// Bound `this` value.
     pub this_val: JsValue,
     /// Saved exception handler stack: `(catch_target, catch_reg, finally_target, context)`.

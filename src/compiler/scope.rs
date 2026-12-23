@@ -28,7 +28,9 @@ pub(super) fn next_super_name() -> String {
 }
 
 use crate::ast::{ClassField, ClassMethod, Expr, Program, Stmt};
-use crate::bytecode::{Constant, FunctionProto, LazyCapture, OpCode, TemplateSite, Tier};
+use crate::bytecode::{
+    Constant, EvalClassEnv, EvalPrivateName, FunctionProto, LazyCapture, OpCode, TemplateSite, Tier,
+};
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::PropertyIc;
 
@@ -177,6 +179,8 @@ pub(super) struct FuncState {
     pub(super) is_static_init: bool,
     /// Non-simple parameter names declared by this function for direct-eval conflict checks.
     pub(super) eval_param_names: Vec<String>,
+    /// Class environment recorded when this function contains a direct `eval` call.
+    pub(super) eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
     /// Pending instance field and private method initializers for derived constructors,
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
@@ -250,6 +254,7 @@ impl FuncState {
             eval_in_class_field_init: false,
             is_static_init: false,
             eval_param_names: Vec::new(),
+            eval_class_env: None,
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
             script_tdz_flags: HashMap::new(),
@@ -462,6 +467,7 @@ impl FuncState {
             eval_allow_new_target: self.eval_allow_new_target,
             eval_in_class_field_init: self.eval_in_class_field_init,
             eval_param_names: self.eval_param_names,
+            eval_class_env: self.eval_class_env,
         }
     }
 }
@@ -521,7 +527,17 @@ impl Compiler {
     ///
     /// The returned `entry_id` indexes the top-level script prototype.
     pub fn compile(program: &Program) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, None, HashMap::new(), HashMap::new())
+        Self::compile_with_module_env(program, None, HashMap::new(), HashMap::new(), None)
+    }
+
+    /// Compiles a direct `eval` [`Program`] inside the caller's class environment.
+    ///
+    /// The entry frame must start in the closure context of the calling function.
+    pub(crate) fn compile_direct_eval(
+        program: &Program,
+        env: Option<&EvalClassEnv>,
+    ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
+        Self::compile_with_module_env(program, None, HashMap::new(), HashMap::new(), env)
     }
 
     /// Compiles an ES module [`Program`] with pre-linked import namespace globals.
@@ -536,6 +552,7 @@ impl Compiler {
             Some(module_ns_global),
             imported_bindings,
             exported_bindings,
+            None,
         )
     }
 
@@ -544,6 +561,7 @@ impl Compiler {
         module_ns_global: Option<String>,
         imported_bindings: HashMap<String, (String, String)>,
         exported_bindings: HashMap<String, String>,
+        eval_env: Option<&EvalClassEnv>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
         let is_async = program.is_module && has_top_level_await(&program.body);
         let is_strict = program.is_module || has_use_strict_directive(&program.body);
@@ -578,6 +596,9 @@ impl Compiler {
             state.capture_plan = plan;
             state.open_root_context();
             compiler.funcs.push(state);
+            if let Some(env) = eval_env {
+                compiler.enter_eval_class_env(env)?;
+            }
             let entry_state = compiler.compile_program_pass(program, is_strict)?;
             if let Some(next) = entry_state.next_capture_plan() {
                 plan = next;
@@ -1026,6 +1047,89 @@ impl Compiler {
             .get(frame_idx)
             .and_then(|state| state.locals.iter().rev().find(|l| l.reg == reg))
             .is_some_and(|l| l.is_strict_only_const)
+    }
+
+    /// Installs the caller's class environment on the entry frame of a direct `eval`.
+    fn enter_eval_class_env(&mut self, env: &EvalClassEnv) -> EcmaResult<()> {
+        let state = self.cur_mut()?;
+        state.super_ctx = env.super_ctx.clone();
+        state.eval_allow_super_property = env.super_ctx.is_some();
+        state.prebound = env.captures.clone();
+        if !env.private_names.is_empty() {
+            let names = env
+                .private_names
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        PrivateNameInfo {
+                            mangled: p.mangled.clone(),
+                            brand_binding: p.brand_binding.clone(),
+                            brand_slot: p.brand_slot.clone(),
+                        },
+                    )
+                })
+                .collect();
+            self.private_scopes.push(PrivateScope {
+                names,
+                inst_brand_init: None,
+                static_brand_init: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Records the class environment of the current function for a direct `eval` call,
+    /// capturing the internal bindings that the evaluated code may need.
+    pub(super) fn record_eval_class_env(&mut self) -> EcmaResult<()> {
+        let state = self.cur()?;
+        if state.eval_class_env.is_some()
+            || (state.super_ctx.is_none() && self.private_scopes.is_empty())
+        {
+            return Ok(());
+        }
+        let super_ctx = state.super_ctx.clone();
+        let mut private_names: Vec<EvalPrivateName> = Vec::new();
+        let mut seen = HashSet::new();
+        for scope in self.private_scopes.iter().rev() {
+            for (name, info) in &scope.names {
+                if seen.insert(name.as_str()) {
+                    private_names.push(EvalPrivateName {
+                        name: name.clone(),
+                        mangled: info.mangled.clone(),
+                        brand_binding: info.brand_binding.clone(),
+                        brand_slot: info.brand_slot.clone(),
+                    });
+                }
+            }
+        }
+        let frame_idx = self.funcs.len() - 1;
+        let mut captures: Vec<LazyCapture> = Vec::new();
+        let bindings = super_ctx.iter().map(|(name, _)| name).chain(
+            private_names
+                .iter()
+                .filter_map(|p| p.brand_binding.as_ref()),
+        );
+        for name in bindings {
+            if captures.iter().any(|c| c.name == *name) {
+                continue;
+            }
+            if let Some(b) = self.resolve_ctx_from(frame_idx.checked_sub(1), 0, name) {
+                captures.push(LazyCapture {
+                    name: name.clone(),
+                    depth: b.depth,
+                    slot: b.slot,
+                    is_const: b.is_const,
+                    tdz: b.tdz,
+                });
+            }
+        }
+        self.cur_mut()?.eval_class_env = Some(std::sync::Arc::new(EvalClassEnv {
+            super_ctx,
+            private_names,
+            captures,
+        }));
+        Ok(())
     }
 
     pub(super) fn resolve_private_name(&self, name: &str) -> String {

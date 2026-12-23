@@ -292,6 +292,7 @@ fn stmt_has_super(stmt: &Stmt) -> bool {
     }
 }
 
+/// Returns `true` if `expr` uses `super`, or contains a direct `eval` that could.
 pub(super) fn expr_has_super(expr: &Expr) -> bool {
     expr.any_along_spine(node_has_super)
 }
@@ -341,6 +342,11 @@ fn node_has_super(expr: &Expr) -> bool {
         Expr::Assign { target, value, .. } => expr_has_super(target) || expr_has_super(value),
         Expr::Member { .. } => false,
         Expr::Index { index, .. } => expr_has_super(index),
+        Expr::Call {
+            callee,
+            optional: false,
+            ..
+        } if matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") => true,
         Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
             CallArg::Value(x) | CallArg::Spread(x) => expr_has_super(x),
         }),
@@ -2092,6 +2098,7 @@ impl Compiler {
                 eval_allow_new_target,
                 eval_in_class_field_init,
                 eval_param_names,
+                eval_class_env: None,
             };
             let expected_arg_count = func
                 .params

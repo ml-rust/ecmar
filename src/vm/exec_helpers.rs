@@ -2618,6 +2618,10 @@ impl Vm {
             let mut frame = Frame::new(proto_id, 0, reg_count, this_val);
             frame.ip = ip;
             frame.set_context(context);
+            frame.callee = self
+                .heap
+                .generator_mut(gen_h)
+                .map_or_else(JsValue::undefined, |g| g.callee);
             frame.flags = FRAME_GENERATOR;
             let async_promise = if is_async {
                 frame.flags |= FRAME_ASYNC;
@@ -5369,6 +5373,7 @@ impl Vm {
     #[cfg(feature = "jit")]
     pub(crate) fn try_exec_native_jit(
         &mut self,
+        callee: JsValue,
         proto_id: u32,
         args: &[JsValue],
         this_val: JsValue,
@@ -5440,6 +5445,7 @@ impl Vm {
             None
         };
         let mut frame = Frame::new(proto_id, 0, reg_count as usize, this_val);
+        frame.callee = callee;
         frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
         frame.set_context(context);
 
