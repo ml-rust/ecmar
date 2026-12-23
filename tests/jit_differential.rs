@@ -121,6 +121,7 @@ fn outcome(source: &str, config: VmConfig) -> String {
         Ok(realm) => realm,
         Err(err) => return format!("realm: {err}"),
     };
+    realm.set_verify_minor_gc_edges(true);
     match realm.eval(source) {
         Ok(value) => realm.format_value(value),
         Err(err) => format!("error: {err}"),
@@ -3222,6 +3223,7 @@ total;
             Ok(realm) => realm,
             Err(err) => return (format!("realm: {err}"), 0),
         };
+        realm.set_verify_minor_gc_edges(true);
         let out = match realm.eval(source) {
             Ok(v) => realm.format_value(v),
             Err(e) => format!("error: {e}"),
@@ -3302,6 +3304,7 @@ outer(5, 10000);
             Ok(realm) => realm,
             Err(err) => return format!("realm: {err}"),
         };
+        realm.set_verify_minor_gc_edges(true);
         realm.set_fuel(5_000);
         match realm.eval(source) {
             Ok(v) => realm.format_value(v),
@@ -3350,6 +3353,7 @@ let after = top(false, 20);
             Ok(realm) => realm,
             Err(err) => return format!("realm: {err}"),
         };
+        realm.set_verify_minor_gc_edges(true);
         if let Err(err) = realm.register_host_fn(
             "disableJitNow",
             Box::new(|vm, _args| {

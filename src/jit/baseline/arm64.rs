@@ -1251,6 +1251,7 @@ impl Arm64BaselineEmitter {
     /// Calls `JitHelpers::barrier_cell(ctx, cell as u32)` when `(val >> 48) == 0xfffd` and
     /// `*(u8*)(hdr + 5) == CellState::Old (2)`.
     /// Preserves `CTX`, `REGS`, `FAST_META`, `INLINE_SLOTS`, and `FUEL`.
+    /// Clobbers `X9`, `X10`, `X0`, `X1`, and `X16` (must not alias `cell`, `hdr`, or `val`).
     fn emit_arena_write_barrier(&mut self, cell: Reg, hdr: Reg, val: Reg) {
         self.a.lsr_imm(Reg::X9, val, 48);
         self.a.mov_imm64(Reg::X10, TAG_HANDLE_HIGH16);
@@ -1683,11 +1684,11 @@ impl Arm64BaselineEmitter {
                 let off = ARENA_HDR_PAYLOAD_OFF + (entry.slot as usize) * 8;
                 self.a.str_u64(Reg::X3, Reg::X2, off);
             } else {
-                self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_STORAGE_OFF);
-                self.emit_arena_hdr(Reg::X9, Reg::X10, Reg::X11, &mut miss);
+                self.a.ldr_u32(Reg::X8, Reg::X2, ARENA_HDR_STORAGE_OFF);
+                self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X11, &mut miss);
                 let ovf_off =
                     ARENA_SLOTS_DATA_OFF + ((entry.slot as usize) - INLINE_PROP_SLOTS) * 8;
-                self.a.str_u64(Reg::X3, Reg::X10, ovf_off);
+                self.a.str_u64(Reg::X3, Reg::X2, ovf_off);
             }
             self.emit_arena_write_barrier(Reg::X8, Reg::X2, Reg::X3);
             j_done = Some(self.a.b_rel26());

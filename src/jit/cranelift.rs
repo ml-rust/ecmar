@@ -4765,20 +4765,32 @@ fn emit_arena_kind_hdr(
     (cell_off, hdr)
 }
 
-/// Computes `(base_ptr, byte_offset)` for a plain object slot in the §3.2 arena layout.
+/// Resolved slot address in the §3.2 arena layout, paired with the cell that holds it.
+struct ArenaSlotAddr {
+    cell: Value,
+    hdr: Value,
+    off: i32,
+}
+
+/// Computes the cell handle, header pointer, and byte offset for a plain object slot.
 ///
-/// Inline slots (`slot < INLINE_PROP_SLOTS`) read/write `hdr + 16 + slot * 8`;
-/// overflow slots dereference `ov = *(u32*)(hdr + 12)` and guard `ov != 0` and
-/// `slot - INLINE_PROP_SLOTS < *(u32*)(ov_hdr + 16)`.
+/// Inline slots (`slot < INLINE_PROP_SLOTS`) use `owner_cell`/`hdr_ptr` at `16 + slot * 8`;
+/// overflow slots dereference `ov = *(u32*)(hdr + 12)`, guard `ov != 0` and
+/// `slot - INLINE_PROP_SLOTS < *(u32*)(ov_hdr + 16)`, and return `ov`/`ov_hdr`.
 fn emit_arena_slot_addr(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
+    owner_cell: Value,
     hdr_ptr: Value,
     slot: u32,
     slow_block: Block,
-) -> (Value, i32) {
+) -> ArenaSlotAddr {
     if (slot as usize) < INLINE_PROP_SLOTS {
-        (hdr_ptr, (16 + slot * 8) as i32)
+        ArenaSlotAddr {
+            cell: owner_cell,
+            hdr: hdr_ptr,
+            off: (16 + slot * 8) as i32,
+        }
     } else {
         let ov = builder
             .ins()
@@ -4803,7 +4815,11 @@ fn emit_arena_slot_addr(
             .brif(ov_idx_ok, ov_hit_blk, &[], slow_block, &[]);
 
         builder.switch_to_block(ov_hit_blk);
-        (ov_hdr, (24 + ov_idx * 8) as i32)
+        ArenaSlotAddr {
+            cell: ov,
+            hdr: ov_hdr,
+            off: (24 + ov_idx * 8) as i32,
+        }
     }
 }
 
@@ -5919,7 +5935,7 @@ fn emit_inlined_pure_callee(
                     };
                     let own_miss = proto_b.unwrap_or(slow_blk);
                     if !entries.is_empty() {
-                        let (_cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
+                        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
                             builder,
                             state,
                             obj_v,
@@ -5955,13 +5971,14 @@ fn emit_inlined_pure_callee(
                             let next_b = builder.create_block();
                             builder.ins().brif(hit, hit_b, &[], next_b, &[]);
                             builder.switch_to_block(hit_b);
-                            let (slot_ptr, slot_off) =
-                                emit_arena_slot_addr(builder, state, hdr_ptr, entry.slot, own_miss);
+                            let slot = emit_arena_slot_addr(
+                                builder, state, cell_off, hdr_ptr, entry.slot, own_miss,
+                            );
                             let val = builder.ins().load(
                                 types::I64,
                                 MemFlagsData::trusted(),
-                                slot_ptr,
-                                slot_off,
+                                slot.hdr,
+                                slot.off,
                             );
                             let hits = builder.use_var(state.ic_hits_var);
                             let hits_next = builder.ins().iadd_imm_s(hits, 1);
@@ -6363,9 +6380,10 @@ fn emit_inlined_pure_callee(
                                 let hit_b = builder.create_block();
                                 builder.ins().brif(ok, hit_b, &[], slow_blk, &[]);
                                 builder.switch_to_block(hit_b);
-                                let (slot_ptr, slot_off) = emit_arena_slot_addr(
+                                let slot = emit_arena_slot_addr(
                                     builder,
                                     state,
+                                    holder_off_i32,
                                     holder_hdr,
                                     entry.holder_slot,
                                     slow_blk,
@@ -6373,8 +6391,8 @@ fn emit_inlined_pure_callee(
                                 let val = builder.ins().load(
                                     types::I64,
                                     MemFlagsData::trusted(),
-                                    slot_ptr,
-                                    slot_off,
+                                    slot.hdr,
+                                    slot.off,
                                 );
                                 let hits = builder.use_var(state.ic_hits_var);
                                 let hits_next = builder.ins().iadd_imm_s(hits, 1);
@@ -6454,7 +6472,7 @@ fn emit_inlined_pure_callee(
                     terminated = true;
                 } else {
                     let obj_v = read_local(builder, obj);
-                    let (_cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
+                    let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
                         builder,
                         state,
                         obj_v,
@@ -6485,13 +6503,14 @@ fn emit_inlined_pure_callee(
                         let next_b = builder.create_block();
                         builder.ins().brif(hit, hit_b, &[], next_b, &[]);
                         builder.switch_to_block(hit_b);
-                        let (slot_ptr, slot_off) =
-                            emit_arena_slot_addr(builder, state, hdr_ptr, entry.slot, slow_blk);
+                        let slot = emit_arena_slot_addr(
+                            builder, state, cell_off, hdr_ptr, entry.slot, slow_blk,
+                        );
                         let val = builder.ins().load(
                             types::I64,
                             MemFlagsData::trusted(),
-                            slot_ptr,
-                            slot_off,
+                            slot.hdr,
+                            slot.off,
                         );
                         let hits = builder.use_var(state.ic_hits_var);
                         let hits_next = builder.ins().iadd_imm_s(hits, 1);
@@ -7900,7 +7919,7 @@ fn emit_get_prop(
     }
 
     if !ic_entries.is_empty() {
-        let (_cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
+        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
             builder,
             state,
             obj_v,
@@ -7935,11 +7954,17 @@ fn emit_get_prop(
             builder.ins().brif(hit, hit_block, &[], next_check, &[]);
 
             builder.switch_to_block(hit_block);
-            let (slot_ptr, slot_off) =
-                emit_arena_slot_addr(builder, state, hdr_ptr, entry.slot, own_miss_block);
+            let slot = emit_arena_slot_addr(
+                builder,
+                state,
+                cell_off,
+                hdr_ptr,
+                entry.slot,
+                own_miss_block,
+            );
             let val = builder
                 .ins()
-                .load(types::I64, MemFlagsData::trusted(), slot_ptr, slot_off);
+                .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
             let hits = builder.use_var(state.ic_hits_var);
             let hits_next = builder.ins().iadd_imm_s(hits, 1);
             builder.def_var(state.ic_hits_var, hits_next);
@@ -8108,12 +8133,18 @@ fn emit_get_prop(
                     .brif(holder_ok, holder_hit, &[], slow_block, &[]);
 
                 builder.switch_to_block(holder_hit);
-                let (slot_ptr, slot_off) =
-                    emit_arena_slot_addr(builder, state, holder_hdr, entry.holder_slot, slow_block);
+                let slot = emit_arena_slot_addr(
+                    builder,
+                    state,
+                    holder_off_i32,
+                    holder_hdr,
+                    entry.holder_slot,
+                    slow_block,
+                );
                 let loaded_val =
                     builder
                         .ins()
-                        .load(types::I64, MemFlagsData::trusted(), slot_ptr, slot_off);
+                        .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
                 let hits = builder.use_var(state.ic_hits_var);
                 let hits_next = builder.ins().iadd_imm_s(hits, 1);
                 builder.def_var(state.ic_hits_var, hits_next);
@@ -8692,12 +8723,18 @@ fn emit_get_prop(
             builder.ins().brif(bag_ok, bag_hit, &[], slow_block, &[]);
 
             builder.switch_to_block(bag_hit);
-            let (slot_ptr, slot_off) =
-                emit_arena_slot_addr(builder, state, bag_hdr, entry.holder_slot, slow_block);
+            let slot = emit_arena_slot_addr(
+                builder,
+                state,
+                props_idx,
+                bag_hdr,
+                entry.holder_slot,
+                slow_block,
+            );
             let loaded_val =
                 builder
                     .ins()
-                    .load(types::I64, MemFlagsData::trusted(), slot_ptr, slot_off);
+                    .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
             let hits = builder.use_var(state.ic_hits_var);
             let hits_next = builder.ins().iadd_imm_s(hits, 1);
             builder.def_var(state.ic_hits_var, hits_next);
@@ -8999,12 +9036,18 @@ fn emit_get_prop(
                     .brif(holder_ok, holder_hit, &[], slow_block, &[]);
 
                 builder.switch_to_block(holder_hit);
-                let (slot_ptr, slot_off) =
-                    emit_arena_slot_addr(builder, state, holder_hdr, entry.holder_slot, slow_block);
+                let slot = emit_arena_slot_addr(
+                    builder,
+                    state,
+                    holder_off_i32,
+                    holder_hdr,
+                    entry.holder_slot,
+                    slow_block,
+                );
                 let val =
                     builder
                         .ins()
-                        .load(types::I64, MemFlagsData::trusted(), slot_ptr, slot_off);
+                        .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
                 let hits = builder.use_var(state.ic_hits_var);
                 let hits_next = builder.ins().iadd_imm_s(hits, 1);
                 builder.def_var(state.ic_hits_var, hits_next);
@@ -9432,12 +9475,18 @@ fn emit_set_prop(
             builder.ins().brif(hit, hit_block, &[], next_check, &[]);
 
             builder.switch_to_block(hit_block);
-            let (slot_ptr, slot_off) =
-                emit_arena_slot_addr(builder, state, hdr_ptr, entry.slot, own_miss_block);
+            let slot = emit_arena_slot_addr(
+                builder,
+                state,
+                cell_off,
+                hdr_ptr,
+                entry.slot,
+                own_miss_block,
+            );
             builder
                 .ins()
-                .store(MemFlagsData::trusted(), val_v, slot_ptr, slot_off);
-            emit_arena_write_barrier(builder, state, cell_off, hdr_ptr, val_v);
+                .store(MemFlagsData::trusted(), val_v, slot.hdr, slot.off);
+            emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, val_v);
             let hits = builder.use_var(state.ic_hits_var);
             let hits_next = builder.ins().iadd_imm_s(hits, 1);
             builder.def_var(state.ic_hits_var, hits_next);

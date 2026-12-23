@@ -56,6 +56,12 @@ impl Realm {
         self.vm.heap.set_gc_stress(on);
     }
 
+    /// Enables or disables post-minor-GC verification of outgoing edges from live `Old` cells.
+    #[cfg(any(test, feature = "gc-verify-edges"))]
+    pub fn set_verify_minor_gc_edges(&mut self, enabled: bool) {
+        self.vm.set_verify_minor_gc_edges(enabled);
+    }
+
     /// Runs a script and returns its completion value, or the [`EvalPhase`] and
     /// [`EcmaError`] if parsing, compilation, or evaluation fails.
     pub fn eval_with_phase(&mut self, source: &str) -> Result<JsValue, (EvalPhase, EcmaError)> {

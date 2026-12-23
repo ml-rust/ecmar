@@ -2495,6 +2495,12 @@ impl Heap {
         self.gc.set_gc_stress(on);
     }
 
+    /// Enables or disables post-minor-GC verification of outgoing edges from live `Old` cells.
+    #[cfg(any(test, feature = "gc-verify-edges"))]
+    pub fn set_verify_minor_gc_edges(&mut self, enabled: bool) {
+        self.gc.set_verify_minor_gc_edges(enabled);
+    }
+
     /// Test-only hook: forces the `n`-th (1-indexed) `check_budget` call to return `OutOfMemory`.
     #[cfg(test)]
     pub(crate) fn set_fail_check_budget_after(&self, n: Option<usize>) {
@@ -5259,6 +5265,8 @@ impl Heap {
                 &mut live_continuations,
             );
             self.gc.collect(&mut gc_host, Collection::Minor);
+            #[cfg(any(test, feature = "gc-verify-edges"))]
+            self.gc.verify_minor_gc_edges(&mut gc_host);
             gc_host.weak_reclaimed_bytes
         };
         {

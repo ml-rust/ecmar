@@ -203,6 +203,7 @@ version = "0.1.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
+ "ecmar",
  "libc",
  "regexr",
  "target-lexicon",

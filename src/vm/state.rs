@@ -1212,6 +1212,12 @@ impl Vm {
         }
     }
 
+    /// Enables or disables post-minor-GC verification of outgoing edges from live `Old` cells.
+    #[cfg(any(test, feature = "gc-verify-edges"))]
+    pub fn set_verify_minor_gc_edges(&mut self, enabled: bool) {
+        self.heap.set_verify_minor_gc_edges(enabled);
+    }
+
     /// Enables or disables native JIT compilation and execution for this VM.
     ///
     /// When the `jit` feature is disabled, or when the process cannot map W^X executable

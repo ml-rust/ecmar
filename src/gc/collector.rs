@@ -109,6 +109,8 @@ pub struct Gc {
     pub(super) newly_marked: u64,
     pub(super) stats: GcStats,
     pub(super) stress: bool,
+    #[cfg(any(test, feature = "gc-verify-edges"))]
+    pub(super) verify_minor_gc_edges: bool,
 }
 
 impl Gc {
@@ -132,6 +134,8 @@ impl Gc {
             newly_marked: 0,
             stats: GcStats::default(),
             stress: config.gc_stress,
+            #[cfg(any(test, feature = "gc-verify-edges"))]
+            verify_minor_gc_edges: false,
         })
     }
 
@@ -233,6 +237,94 @@ impl Gc {
     /// Turns stress mode on or off.
     pub fn set_gc_stress(&mut self, on: bool) {
         self.stress = on;
+    }
+
+    /// Enables or disables post-minor-GC verification of outgoing edges from live `Old` cells.
+    #[cfg(any(test, feature = "gc-verify-edges"))]
+    pub fn set_verify_minor_gc_edges(&mut self, enabled: bool) {
+        self.verify_minor_gc_edges = enabled;
+    }
+
+    /// Verifies that every outgoing edge of every live `Old` cell points to a live, non-`Free`,
+    /// non-`New` cell after a minor GC.
+    #[cfg(any(test, feature = "gc-verify-edges"))]
+    pub fn verify_minor_gc_edges<H: super::trace::GcHost + ?Sized>(&self, host: &mut H) {
+        if !self.verify_minor_gc_edges {
+            return;
+        }
+        let mut edges = Vec::new();
+        for b in 1..self.space.metas.len() {
+            let Some(usage) = self.space.meta(b as u32).map(|m| m.usage) else {
+                continue;
+            };
+            match usage {
+                super::block::BlockUse::Small(ci) => {
+                    let Some(class) = SizeClass::from_index(ci) else {
+                        continue;
+                    };
+                    let w = class.words();
+                    let cells = class.cells_per_block();
+                    let start = super::block::block_start(b as u32);
+                    for i in 0..cells {
+                        let owner = start + i * w;
+                        self.verify_cell_edges(host, owner, &mut edges);
+                    }
+                }
+                super::block::BlockUse::LargeHead(_) => {
+                    let owner = super::block::block_start(b as u32);
+                    self.verify_cell_edges(host, owner, &mut edges);
+                }
+                super::block::BlockUse::Reserved
+                | super::block::BlockUse::Empty
+                | super::block::BlockUse::LargeTail => {}
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "gc-verify-edges"))]
+    fn verify_cell_edges<H: super::trace::GcHost + ?Sized>(
+        &self,
+        host: &mut H,
+        owner: u32,
+        edges: &mut Vec<u32>,
+    ) {
+        use super::header::word0_state_bits;
+        use super::policy::Collection;
+        use super::trace::Tracer;
+
+        let owner_w0 = self.arena.read(owner, 0);
+        let owner_state = word0_state_bits(owner_w0);
+        if owner_state != CellState::Old.bits() && owner_state != CellState::Remembered.bits() {
+            return;
+        }
+        let owner_kind = word0_kind(owner_w0);
+        edges.clear();
+        {
+            let mut tracer = Tracer::new(edges, Collection::Minor);
+            host.trace_cell(&self.arena, owner, owner_kind, &mut tracer);
+        }
+        for &target in edges.iter() {
+            let info = self.space.cell_info(&self.arena, target);
+            assert!(
+                info.is_some(),
+                "minor GC edge check failed: live Old cell {owner} (kind {owner_kind}) points to Free/invalid cell {target}"
+            );
+            let target_w0 = self.arena.read(target, 0);
+            let target_state = word0_state_bits(target_w0);
+            let target_kind = word0_kind(target_w0);
+            assert!(
+                target_state != CellState::Free.bits(),
+                "minor GC edge check failed: live Old cell {owner} (kind {owner_kind}) points to Free cell {target} (kind {target_kind})"
+            );
+            assert!(
+                target_state != CellState::New.bits(),
+                "minor GC edge check failed: live Old cell {owner} (kind {owner_kind}) points to dead New cell {target} (kind {target_kind})"
+            );
+            assert!(
+                !self.space.is_pending_dead(&self.arena, target),
+                "minor GC edge check failed: live Old cell {owner} (kind {owner_kind}) points to pending-dead cell {target} (kind {target_kind})"
+            );
+        }
     }
 
     /// Returns the remembered set: `Old` cells written with a handle since the last GC.

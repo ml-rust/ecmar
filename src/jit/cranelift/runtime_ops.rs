@@ -618,18 +618,17 @@ fn emit_private(
                 let hit = builder.ins().band(shape_ok, in_range);
                 builder.ins().brif(hit, hit_block, &[], next_check, &[]);
                 builder.switch_to_block(hit_block);
-                let (slot_ptr, slot_off) =
-                    emit_arena_slot_addr(builder, state, hdr, entry.slot, slow);
+                let slot = emit_arena_slot_addr(builder, state, cell_off, hdr, entry.slot, slow);
                 if let Some(v) = val_v {
                     builder
                         .ins()
-                        .store(MemFlagsData::trusted(), v, slot_ptr, slot_off);
-                    emit_arena_write_barrier(builder, state, cell_off, hdr, v);
+                        .store(MemFlagsData::trusted(), v, slot.hdr, slot.off);
+                    emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, v);
                 } else {
                     let v =
                         builder
                             .ins()
-                            .load(types::I64, MemFlagsData::trusted(), slot_ptr, slot_off);
+                            .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
                     builder.def_var(state.tmp_i64, v);
                 }
             }
