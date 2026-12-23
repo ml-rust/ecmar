@@ -2060,6 +2060,46 @@ fn drain_iterator_handle(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Vec<JsValue>
     Ok(out)
 }
 
+fn drain_wrapped_iterator(vm: &mut Vm, iter: JsValue) -> EcmaResult<Vec<JsValue>> {
+    let root_mark = vm.save_roots();
+    vm.push_root(iter);
+    let res = (|| -> EcmaResult<Vec<JsValue>> {
+        let next_fn = vm.get_property(iter, "next")?;
+        vm.push_root(next_fn);
+        let mut out = Vec::new();
+        loop {
+            vm.consume_fuel()?;
+            vm.check_watchdog()?;
+            let step = vm.call_value(next_fn, iter, &[])?;
+            if step.as_handle().is_none_or(|h| {
+                matches!(
+                    h.kind(),
+                    HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                )
+            }) {
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            }
+            let step_mark = vm.save_roots();
+            vm.push_root(step);
+            let done_val = vm.get_property(step, "done")?;
+            let done = vm.is_truthy(done_val);
+            if done {
+                vm.restore_roots(step_mark);
+                break;
+            }
+            let val = vm.get_property(step, "value")?;
+            vm.restore_roots(step_mark);
+            vm.push_root(val);
+            out.push(val);
+        }
+        Ok(out)
+    })();
+    vm.restore_roots(root_mark);
+    res
+}
+
 fn try_collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Vec<JsValue>>> {
     let Some(h) = val.as_handle() else {
         return Ok(None);
@@ -2079,14 +2119,10 @@ fn try_collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Vec<JsVa
                         "Iterator result is not an object".into(),
                     ));
                 };
-                let iter_h = if ih.kind() == HeapKind::Iterator {
-                    ih
-                } else {
-                    vm.heap.alloc(HeapObject::Iterator(JsIterator {
-                        source: IteratorSource::Wrapped(iter),
-                    }))?
-                };
-                return Ok(Some(drain_iterator_handle(vm, iter_h)?));
+                if ih.kind() == HeapKind::Iterator {
+                    return Ok(Some(drain_iterator_handle(vm, ih)?));
+                }
+                return Ok(Some(drain_wrapped_iterator(vm, iter)?));
             }
             if h.kind() == HeapKind::Object
                 && vm.heap.get_own_property(h, "next", &vm.shapes).is_some()

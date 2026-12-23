@@ -37,11 +37,14 @@ pub(super) struct LoopCtx {
     pub(super) scope_depth: u32,
 }
 
-/// Active `try` block or `with` scope context for abrupt exits (`return`, `break`, `continue`).
+/// Active `try` block, `with` scope, or `for-of` iterator-close context for abrupt exits
+/// (`return`, `break`, `continue`).
 #[derive(Debug, Clone)]
 pub(super) struct TryCtx {
     /// Optional `finally` body to inline on abrupt exit.
     pub(super) finally_body: Option<Vec<Stmt>>,
+    /// Optional `for-of` iterator to close on abrupt exit `(iter_reg, done_reg, step_reg, ret_name)`.
+    pub(super) iter_close: Option<(u16, u16, u16, u16)>,
     /// Number of enclosing loops active when this `try` or `with` was entered.
     pub(super) loop_depth: usize,
     /// `true` for a `with` scope (unwound via `PopWith`), `false` for a `try` block (`PopTry`).

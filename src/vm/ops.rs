@@ -1861,6 +1861,31 @@ impl Vm {
             .is_some_and(|p| p.is_strict)
     }
 
+    #[inline]
+    fn sync_global_this_write(&mut self, handle: Handle, name: &str, val: JsValue) {
+        if Some(handle) == self.global_this.as_handle() && self.globals.contains_key(name) {
+            if matches!(name, "NaN" | "Infinity" | "undefined")
+                && self
+                    .heap
+                    .get_own_property(handle, name, &self.shapes)
+                    .is_none()
+            {
+                return;
+            }
+            let writable_data = match self
+                .heap
+                .get_property_descriptor(handle, name, &self.shapes)
+            {
+                Some((_, desc)) => matches!(desc.kind, PropertyKind::Data) && desc.attrs.writable,
+                None => true,
+            };
+            if writable_data {
+                self.globals.insert(name.to_owned(), val);
+                self.bump_global_epoch();
+            }
+        }
+    }
+
     /// Writes a named property using the inline cache at `(proto_id, ic_idx)`.
     pub(crate) fn set_prop_ic(
         &mut self,
@@ -1916,6 +1941,7 @@ impl Vm {
                         if is_prototype {
                             self.bump_proto_epoch();
                         }
+                        self.sync_global_this_write(handle, name, val);
                         return Ok(());
                     }
                 }
@@ -1938,6 +1964,7 @@ impl Vm {
                     )
                 {
                     self.stats.ic_hits += 1;
+                    self.sync_global_this_write(handle, name, val);
                     return Ok(());
                 }
                 self.stats.ic_misses += 1;
@@ -1986,6 +2013,7 @@ impl Vm {
                 let slot = self
                     .heap
                     .set_property(handle, name, val, &mut self.shapes)?;
+                self.sync_global_this_write(handle, name, val);
                 let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
                     match self.heap.get(handle) {
                         Some(HeapObject::Object(o)) => {
@@ -2679,6 +2707,7 @@ impl Vm {
             let _ = self
                 .heap
                 .set_property(handle, &name, val, &mut self.shapes)?;
+            self.sync_global_this_write(handle, &name, val);
             if matches!(
                 self.heap.get(handle),
                 Some(HeapObject::Object(o)) if o.is_prototype
@@ -3055,6 +3084,7 @@ impl Vm {
                 let _ = self
                     .heap
                     .set_property(handle, name, val, &mut self.shapes)?;
+                self.sync_global_this_write(handle, name, val);
                 if matches!(
                     self.heap.get(handle),
                     Some(HeapObject::Object(o)) if o.is_prototype

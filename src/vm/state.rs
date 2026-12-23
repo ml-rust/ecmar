@@ -567,6 +567,8 @@ pub struct Vm {
     pub(crate) global_consts: crate::fxhash::FxHashSet<String>,
     /// Cached `globalThis` value (`JsValue::undefined()` until initialized).
     pub(crate) global_this: JsValue,
+    /// Active `new.target` during a `NativeCallable::HostCtor` / `BuiltinCtor` call.
+    pub(crate) active_new_target: Option<JsValue>,
     /// Monotonic epoch incremented on every global mutation and GC run.
     pub(crate) global_epoch: u64,
     /// Monotonic epoch incremented on prototype-chain mutation or IC weak-clear.
@@ -925,6 +927,7 @@ impl Vm {
             globals: FxHashMap::default(),
             global_consts: crate::fxhash::FxHashSet::default(),
             global_this: JsValue::undefined(),
+            active_new_target: None,
             global_epoch: 1,
             proto_epoch: 0,
             symbol_replace_key: None,
@@ -2540,6 +2543,11 @@ impl Vm {
         roots.extend(self.globals.values().copied());
         if self.global_this.as_handle().is_some() {
             roots.push(self.global_this);
+        }
+        if let Some(nt) = self.active_new_target
+            && nt.as_handle().is_some()
+        {
+            roots.push(nt);
         }
         if let Some(uvs) = root_upvalues.as_deref_mut() {
             uvs.clear();

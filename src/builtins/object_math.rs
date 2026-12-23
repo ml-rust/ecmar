@@ -698,9 +698,23 @@ fn obj_proto_property_is_enumerable(
     Ok(JsValue::from_bool(enumerable))
 }
 
+fn fn_proto_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(JsValue::undefined())
+}
+
 pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
-    let fn_proto = vm.heap.alloc_object(Some(obj_proto))?;
-    vm.heap.mark_as_prototype(fn_proto);
+    let fn_proto_val = vm.alloc_builtin(fn_proto_noop)?;
+    let Some(fn_proto) = fn_proto_val.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Failed to allocate Function.prototype".into(),
+        ));
+    };
+    if let Some(HeapObject::NativeFn(id)) = vm.heap.get(fn_proto) {
+        vm.native_protos.insert(id.0, obj_proto);
+    }
+    let fn_proto_bag = vm.resolve_prop_target(fn_proto)?;
+    vm.heap.mark_as_prototype(fn_proto_bag);
+    set_builtin_meta(vm, fn_proto_val, "", 0)?;
     let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let call_fn = vm.alloc_builtin(fn_call)?;
     set_builtin_meta(vm, call_fn, "call", 1)?;
@@ -712,16 +726,20 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
     set_builtin_meta(vm, to_string_fn, "toString", 0)?;
     let _ = vm
         .heap
-        .define_property(fn_proto, "call", call_fn, non_enum, &mut vm.shapes)?;
+        .define_property(fn_proto_bag, "call", call_fn, non_enum, &mut vm.shapes)?;
     let _ = vm
         .heap
-        .define_property(fn_proto, "apply", apply_fn, non_enum, &mut vm.shapes)?;
+        .define_property(fn_proto_bag, "apply", apply_fn, non_enum, &mut vm.shapes)?;
     let _ = vm
         .heap
-        .define_property(fn_proto, "bind", bind_fn, non_enum, &mut vm.shapes)?;
-    let _ =
-        vm.heap
-            .define_property(fn_proto, "toString", to_string_fn, non_enum, &mut vm.shapes)?;
+        .define_property(fn_proto_bag, "bind", bind_fn, non_enum, &mut vm.shapes)?;
+    let _ = vm.heap.define_property(
+        fn_proto_bag,
+        "toString",
+        to_string_fn,
+        non_enum,
+        &mut vm.shapes,
+    )?;
     let throw_type_err = vm.alloc_builtin(throw_type_error)?;
     let restricted_desc = PropertyDescriptor::accessor(
         Some(throw_type_err),
@@ -729,14 +747,14 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
         PropertyAttributes::new(false, false, true),
     );
     let _ = vm.heap.define_property(
-        fn_proto,
+        fn_proto_bag,
         "caller",
         JsValue::undefined(),
         restricted_desc,
         &mut vm.shapes,
     )?;
     let _ = vm.heap.define_property(
-        fn_proto,
+        fn_proto_bag,
         "arguments",
         JsValue::undefined(),
         restricted_desc,

@@ -1458,7 +1458,9 @@ impl Vm {
             let inst_val = JsValue::from_handle(instance);
             let root_mark = self.save_roots();
             self.push_root(inst_val);
+            let prev_new_target = self.active_new_target.replace(new_target.unwrap_or(ctor));
             let result = self.call_value(ctor, inst_val, args);
+            self.active_new_target = prev_new_target;
             self.restore_roots(root_mark);
             let result = result?;
             if is_constructor_object_override(result) {

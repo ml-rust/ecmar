@@ -1828,16 +1828,19 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "formatRange requires start and end arguments".into(),
         ));
     }
-    let start = to_intl_numeric_f64(vm, start_arg)?;
-    let end = to_intl_numeric_f64(vm, end_arg)?;
-    if start.is_nan() || end.is_nan() {
+    let start = to_intl_decimal_input(vm, start_arg)?;
+    let end = to_intl_decimal_input(vm, end_arg)?;
+    if start.is_nan || end.is_nan {
         return Err(EcmaError::RangeError(
             "Invalid number in formatRange".into(),
         ));
     }
     let cfg = nf_data(vm, JsValue::from_handle(h))?;
-    let p1 = format_number_parts(cfg, start);
-    let p2 = format_number_parts(cfg, end);
+    let is_en = cfg.lang == "en";
+    let is_currency = cfg.style == "currency";
+    let sign_always = cfg.sign_display == "always";
+    let p1 = format_number_parts_dec(cfg, start);
+    let p2 = format_number_parts_dec(cfg, end);
     let mut s1 = String::new();
     for (_, v) in &p1 {
         s1.push_str(v);
@@ -1847,10 +1850,29 @@ fn nf_format_range(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         s2.push_str(v);
     }
     if s1 == s2 {
-        vm.heap.alloc_string(format!("~{s1}"))
-    } else {
-        vm.heap.alloc_string(format!("{s1} \u{2013} {s2}"))
+        return vm.heap.alloc_string(format!("~{s1}"));
     }
+    if is_en
+        && is_currency
+        && sign_always
+        && let Some((_k1, v1)) = p1.first()
+        && let Some((_k2, v2)) = p2.first()
+        && v1 == v2
+        && p1.get(1).map(|(k, v)| (*k, v.as_str())) == p2.get(1).map(|(k, v)| (*k, v.as_str()))
+        && p1.get(1).is_some_and(|(k, _)| *k == "currency")
+    {
+        let mut s2_trimmed = String::new();
+        for (_, v) in p2.iter().skip(2) {
+            s2_trimmed.push_str(v);
+        }
+        return vm.heap.alloc_string(format!("{s1}\u{2013}{s2_trimmed}"));
+    }
+    let sep = if is_en && !is_currency {
+        "\u{2013}"
+    } else {
+        " \u{2013} "
+    };
+    vm.heap.alloc_string(format!("{s1}{sep}{s2}"))
 }
 
 fn nf_format_range_to_parts(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2355,13 +2377,25 @@ fn parse_tz_offset_minutes(tz: &str) -> EcmaResult<i64> {
     }
     let lower = tz.to_ascii_lowercase();
     match lower.as_str() {
-        "utc" | "etc/utc" | "gmt" | "europe/london" => Ok(0),
-        "asia/kuala_lumpur" | "asia/singapore" | "asia/shanghai" => Ok(8 * 60),
-        "asia/tokyo" => Ok(9 * 60),
-        "europe/berlin" | "europe/paris" => Ok(60),
-        "america/new_york" => Ok(-5 * 60),
-        "america/los_angeles" => Ok(-8 * 60),
-        "america/vancouver" => Ok(-7 * 60),
+        "utc" | "etc/utc" | "gmt" | "gmt0" | "gmt+0" | "gmt-0" | "greenwich" | "iceland"
+        | "uct" | "universal" | "wet" | "zulu" | "eire" | "gb" | "gb-eire" | "portugal"
+        | "europe/london" => Ok(0),
+        "cet" | "met" | "poland" | "europe/berlin" | "europe/paris" => Ok(60),
+        "eet" | "egypt" | "libya" => Ok(2 * 60),
+        "turkey" => Ok(3 * 60),
+        "iran" => Ok(3 * 60 + 30),
+        "asia/kuala_lumpur" | "asia/singapore" | "asia/shanghai" | "singapore" | "hongkong"
+        | "prc" | "roc" => Ok(8 * 60),
+        "asia/tokyo" | "japan" | "rok" => Ok(9 * 60),
+        "kwajalein" | "nz" => Ok(12 * 60),
+        "nz-chat" => Ok(12 * 60 + 45),
+        "israel" => Ok(2 * 60),
+        "w-su" => Ok(3 * 60),
+        "america/new_york" | "est" | "est5edt" | "cuba" | "jamaica" => Ok(-5 * 60),
+        "cst6cdt" => Ok(-6 * 60),
+        "america/vancouver" | "mst" | "mst7mdt" | "navajo" => Ok(-7 * 60),
+        "america/los_angeles" | "pst8pdt" => Ok(-8 * 60),
+        "hst" => Ok(-10 * 60),
         _ => {
             if let Some(rest) = lower.strip_prefix("etc/gmt") {
                 if rest.is_empty() || rest == "0" || rest == "+0" || rest == "-0" {
@@ -2437,10 +2471,15 @@ fn parse_tz_offset_minutes(tz: &str) -> EcmaResult<i64> {
                         | "asia"
                         | "atlantic"
                         | "australia"
+                        | "brazil"
+                        | "canada"
+                        | "chile"
                         | "europe"
                         | "indian"
+                        | "mexico"
                         | "pacific"
                         | "etc"
+                        | "us"
                 )
                 && loc.split('/').all(|seg| {
                     !seg.is_empty()
@@ -3185,12 +3224,13 @@ fn format_datetime_parts(
             parts.push(("hour", hv));
             emitted_time_num = true;
         }
-        let pad_min_sec = eff_hour.is_none() && eff_min.is_some() && eff_sec.is_some();
+        let pad_min = eff_min.is_some() && (eff_hour.is_some() || eff_sec.is_some());
+        let pad_sec = eff_min.is_some() && eff_sec.is_some();
         if let Some(mins) = eff_min {
             if emitted_time_num {
                 parts.push(("literal", ":".to_owned()));
             }
-            let mv = if mins == "2-digit" || pad_min_sec {
+            let mv = if mins == "2-digit" || pad_min {
                 format!("{min:02}")
             } else {
                 min.to_string()
@@ -3202,7 +3242,7 @@ fn format_datetime_parts(
             if emitted_time_num {
                 parts.push(("literal", ":".to_owned()));
             }
-            let sv = if ss == "2-digit" || pad_min_sec {
+            let sv = if ss == "2-digit" || pad_sec {
                 format!("{s:02}")
             } else {
                 s.to_string()
@@ -4576,6 +4616,36 @@ struct PluralRulesData {
     max_frac: Option<usize>,
     min_sig: Option<usize>,
     max_sig: Option<usize>,
+    rounding_mode: String,
+}
+
+fn round_plural_dec(d: &PluralRulesData, dec: &DecimalInput) -> f64 {
+    if dec.is_nan {
+        return f64::NAN;
+    }
+    if dec.is_inf {
+        return if dec.negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let (int_part, frac_part) = if let (Some(mn_s), Some(mx_s)) = (d.min_sig, d.max_sig) {
+        let r = round_significant_dec(dec, d.min_int, mn_s, mx_s, &d.rounding_mode, false);
+        (r.0, r.1)
+    } else {
+        let mn = d.min_frac.unwrap_or(0);
+        let mx = d.max_frac.unwrap_or_else(|| 3.max(mn));
+        let r = round_fixed_dec(dec, d.min_int, mn, mx, 1, &d.rounding_mode, false);
+        (r.0, r.1)
+    };
+    let s = if frac_part.is_empty() {
+        int_part
+    } else {
+        format!("{int_part}.{frac_part}")
+    };
+    let n = s.parse::<f64>().unwrap_or(0.0);
+    if dec.negative { -n } else { n }
 }
 
 impl HostData for PluralRulesData {
@@ -4714,7 +4784,24 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
             (Some(mn), Some(mx), None, None)
         };
         let _ = get_opt_usize(vm, opts, "roundingIncrement")?;
-        let _ = get_opt_str(vm, opts, "roundingMode")?;
+        let rounding_mode =
+            get_opt_str(vm, opts, "roundingMode")?.unwrap_or_else(|| "halfExpand".to_owned());
+        if !matches!(
+            rounding_mode.as_str(),
+            "ceil"
+                | "floor"
+                | "expand"
+                | "trunc"
+                | "halfCeil"
+                | "halfFloor"
+                | "halfExpand"
+                | "halfTrunc"
+                | "halfEven"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid roundingMode value '{rounding_mode}'"
+            )));
+        }
         let _ = get_opt_str(vm, opts, "roundingPriority")?;
         let _ = get_opt_str(vm, opts, "trailingZeroDisplay")?;
         vm.heap.set_host_data(
@@ -4730,6 +4817,7 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
                 max_frac,
                 min_sig,
                 max_sig,
+                rounding_mode,
             }),
         )?;
         Ok(JsValue::from_handle(obj))
@@ -4787,12 +4875,18 @@ fn pr_select(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
-    let n = to_intl_numeric_f64(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
+    if vm.heap.host_data::<PluralRulesData>(h).is_none() {
+        return Err(EcmaError::TypeError(
+            "Expected Intl.PluralRules receiver".into(),
+        ));
+    }
+    let dec = to_intl_decimal_input(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
     let Some(d) = vm.heap.host_data::<PluralRulesData>(h) else {
         return Err(EcmaError::TypeError(
             "Expected Intl.PluralRules receiver".into(),
         ));
     };
+    let n = round_plural_dec(d, &dec);
     let cat = select_plural(&d.lang, &d.kind, &d.notation, n);
     vm.heap.alloc_string(cat)
 }

@@ -110,6 +110,22 @@ pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
         .or(Some(iter_proto))
 }
 
+/// Returns `%MapIteratorPrototype%` when installed.
+pub(crate) fn map_iter_proto(vm: &Vm) -> Option<Handle> {
+    let iter_proto = vm.iterator_proto?;
+    vm.heap
+        .get_own_property(iter_proto, MAP_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+}
+
+/// Returns `%SetIteratorPrototype%` when installed.
+pub(crate) fn set_iter_proto(vm: &Vm) -> Option<Handle> {
+    let iter_proto = vm.iterator_proto?;
+    vm.heap
+        .get_own_property(iter_proto, SET_ITER_PROTO_KEY, &vm.shapes)
+        .and_then(|v| v.as_handle())
+}
+
 /// Installs `Iterator` global, `Iterator.from`, and `Iterator.prototype` helpers.
 pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let methods: [(&str, crate::vm::BuiltinFn, i32); 16] = [
@@ -1997,6 +2013,7 @@ const ITER_ZIP_PADDING: &str = "\0[[ZipPadding]]";
 const ITER_ZIP_MODE: &str = "\0[[ZipMode]]";
 const ITER_ZIP_KEYS: &str = "\0[[ZipKeys]]";
 const ITER_ZIP_DONE: &str = "\0[[ZipDone]]";
+const ITER_ZIP_STARTED: &str = "\0[[ZipStarted]]";
 
 fn get_direct_next_method(vm: &mut Vm, target: JsValue) -> EcmaResult<JsValue> {
     if target
@@ -2610,6 +2627,12 @@ fn alloc_zip_helper(
         JsValue::from_bool(done),
         &mut vm.shapes,
     )?;
+    let _ = vm.heap.set_property(
+        wrapper,
+        ITER_ZIP_STARTED,
+        JsValue::from_bool(false),
+        &mut vm.shapes,
+    )?;
     Ok(JsValue::from_handle(wrapper))
 }
 
@@ -2648,8 +2671,8 @@ fn iterator_zip(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             Err(e) => {
                 vm.restore_roots(root_mark);
                 let outer_val = JsValue::from_handle(outer_iter);
-                close_all_open_iters(vm, std::slice::from_ref(&outer_val));
                 close_all_open_iters(vm, &iters);
+                close_all_open_iters(vm, std::slice::from_ref(&outer_val));
                 return Err(e);
             }
         }
@@ -2909,6 +2932,12 @@ fn iterator_zip_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     if done {
         return make_iter_result(vm, JsValue::undefined(), true);
     }
+    let _ = vm.heap.set_property(
+        wh,
+        ITER_ZIP_STARTED,
+        JsValue::from_bool(true),
+        &mut vm.shapes,
+    )?;
     let iters_val = vm.get_prop_ic(this, ITER_ZIP_ITERS, u32::MAX, 0)?;
     let nexts_val = vm.get_prop_ic(this, ITER_ZIP_NEXTS, u32::MAX, 0)?;
     let pad_val = vm.get_prop_ic(this, ITER_ZIP_PADDING, u32::MAX, 0)?;
@@ -3066,7 +3095,7 @@ fn iterator_zip_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "return method called on incompatible Iterator".into(),
         ));
     };
-    let _exec_guard = ActiveIterHelperGuard::enter(wh)?;
+    let exec_guard = ActiveIterHelperGuard::enter(wh)?;
     let done = vm
         .get_prop_ic(this, ITER_ZIP_DONE, u32::MAX, 0)
         .map(|v| vm.is_truthy(v))
@@ -3074,6 +3103,10 @@ fn iterator_zip_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     if done {
         return make_iter_result(vm, JsValue::undefined(), true);
     }
+    let started = vm
+        .get_prop_ic(this, ITER_ZIP_STARTED, u32::MAX, 0)
+        .map(|v| vm.is_truthy(v))
+        .unwrap_or(false);
     let _ = vm
         .heap
         .set_property(wh, ITER_ZIP_DONE, JsValue::from_bool(true), &mut vm.shapes)?;
@@ -3085,6 +3118,11 @@ fn iterator_zip_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             _ => None,
         })
         .unwrap_or_default();
+    // ES2025 %IteratorHelperPrototype%.return step 4: suspended-start transitions
+    // to completed BEFORE IteratorCloseAll, so re-entrant next()/return() sees completed.
+    if !started {
+        drop(exec_guard);
+    }
     close_all_open_iters_normal(vm, &iters)?;
     make_iter_result(vm, JsValue::undefined(), true)
 }

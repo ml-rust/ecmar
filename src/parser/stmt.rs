@@ -1024,15 +1024,16 @@ impl Parser {
         self.loop_depth = 0;
         self.switch_depth = 0;
         self.active_labels.clear();
+        let outer_strict = self.is_strict;
         let res = (|| {
             let params = self.parse_params()?;
             self.in_async_params = false;
             let body = self.parse_function_body()?;
             Self::check_use_strict_params(&params, &body)?;
             Self::check_params_body_lex_duplicates(&params, &body)?;
-            let strict = self.is_strict || Self::body_has_use_strict(&body);
+            let strict = outer_strict || Self::body_has_use_strict(&body);
             if strict
-                && !self.is_strict
+                && !outer_strict
                 && let Some(n) = &name
             {
                 validate_binding_name(
@@ -1393,6 +1394,7 @@ impl Parser {
         self.expect(&TokenKind::RParen)?;
         self.expect(&TokenKind::LBrace)?;
         let mut cases = Vec::new();
+        let mut has_default = false;
         self.switch_depth += 1;
         let switch_res = (|| {
             while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
@@ -1401,6 +1403,12 @@ impl Parser {
                     self.expect(&TokenKind::Colon)?;
                     Some(expr)
                 } else if self.eat(&TokenKind::Default) {
+                    if has_default {
+                        return Err(EcmaError::SyntaxError(
+                            "More than one default clause in switch statement".into(),
+                        ));
+                    }
+                    has_default = true;
                     self.expect(&TokenKind::Colon)?;
                     None
                 } else {

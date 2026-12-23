@@ -420,7 +420,7 @@ fn array_from_iterable(
         .get("Array")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    let custom_ctor = Vm::is_callable_value(this)
+    let custom_ctor = is_constructor_value(vm, this)
         && !(default_ctor.as_handle().is_some() && this.as_handle() == default_ctor.as_handle());
     let out = if custom_ctor {
         vm.exec_new_with_target(this, &[], None)?
@@ -509,7 +509,7 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         .get("Array")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    if Vm::is_callable_value(this)
+    if is_constructor_value(vm, this)
         && !(default_ctor.as_handle().is_some() && this.as_handle() == default_ctor.as_handle())
     {
         let len_val = Vm::number_to_value(len as f64);
@@ -3174,6 +3174,114 @@ fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     })
 }
 
+fn splice_array_in_place(
+    vm: &mut Vm,
+    this: JsValue,
+    species: Option<JsValue>,
+    len: usize,
+    start: usize,
+    del_count: usize,
+    items: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let insert_count = items.len();
+    let mark = vm.save_roots();
+    vm.push_root(this);
+    if let Some(target) = species {
+        vm.push_root(target);
+    }
+    for &item in items {
+        vm.push_root(item);
+    }
+    let res = (|| -> EcmaResult<JsValue> {
+        let removed = if let Some(target) = species {
+            for k in 0..del_count {
+                let idx = start + k;
+                let key = Vm::number_to_value(idx as f64);
+                if has_array_like_index(vm, this, idx) {
+                    let val = vm.get_index(this, key)?;
+                    create_data_property_or_throw(vm, target, k, val)?;
+                }
+            }
+            let len_key = vm.heap.alloc_string("length")?;
+            vm.set_index_strict(target, len_key, Vm::number_to_value(del_count as f64))?;
+            None
+        } else {
+            let mut buf = Vec::with_capacity(del_count.min(1024));
+            for k in 0..del_count {
+                let idx = start + k;
+                let key = Vm::number_to_value(idx as f64);
+                if has_array_like_index(vm, this, idx) {
+                    let val = vm.get_index(this, key)?;
+                    vm.push_root(val);
+                    buf.push(val);
+                } else {
+                    buf.push(JsValue::empty());
+                }
+            }
+            Some(buf)
+        };
+        let new_len = len - del_count + insert_count;
+        if insert_count < del_count {
+            for k in start..(len - del_count) {
+                let from_idx = k + del_count;
+                let to_idx = k + insert_count;
+                let from_key = Vm::number_to_value(from_idx as f64);
+                let to_key = Vm::number_to_value(to_idx as f64);
+                if has_array_like_index(vm, this, from_idx) {
+                    let val = vm.get_index(this, from_key)?;
+                    vm.set_index_strict(this, to_key, val)?;
+                } else if !vm.delete_property(this, to_key)? {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot delete property '{to_idx}' of object"
+                    )));
+                }
+            }
+            let mut k = len;
+            while k > new_len {
+                let del_idx = k - 1;
+                let del_key = Vm::number_to_value(del_idx as f64);
+                if !vm.delete_property(this, del_key)? {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot delete property '{del_idx}' of object"
+                    )));
+                }
+                k -= 1;
+            }
+        } else if insert_count > del_count {
+            let mut k = len - del_count;
+            while k > start {
+                let from_idx = k + del_count - 1;
+                let to_idx = k + insert_count - 1;
+                let from_key = Vm::number_to_value(from_idx as f64);
+                let to_key = Vm::number_to_value(to_idx as f64);
+                if has_array_like_index(vm, this, from_idx) {
+                    let val = vm.get_index(this, from_key)?;
+                    vm.set_index_strict(this, to_key, val)?;
+                } else if !vm.delete_property(this, to_key)? {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot delete property '{to_idx}' of object"
+                    )));
+                }
+                k -= 1;
+            }
+        }
+        for (i, item) in items.iter().enumerate() {
+            let to_key = Vm::number_to_value((start + i) as f64);
+            vm.set_index_strict(this, to_key, *item)?;
+        }
+        let len_key = vm.heap.alloc_string("length")?;
+        vm.set_index_strict(this, len_key, Vm::number_to_value(new_len as f64))?;
+        if let Some(target) = species {
+            Ok(target)
+        } else {
+            let out = vm.heap.alloc_array(removed.unwrap_or_default())?;
+            Ok(JsValue::from_handle(out))
+        }
+    })();
+    vm.restore_roots(mark);
+    res
+}
+
 fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this) {
         let len = dense_array_len(vm, h).unwrap_or(0);
@@ -3194,6 +3302,9 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         };
         let species = array_species_create(vm, this, del_count)?;
         let items = if args.len() > 2 { &args[2..] } else { &[] };
+        if dense_array_len(vm, h) != Some(len) {
+            return splice_array_in_place(vm, this, species, len, start, del_count, items);
+        }
         if (del_count > 0 || !items.is_empty()) && is_array_frozen(vm, h) {
             return Err(EcmaError::TypeError(
                 "Cannot modify a non-extensible or frozen array".into(),
@@ -3255,7 +3366,10 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return Err(EcmaError::RangeError("Invalid array length".into()));
     }
     let items = if args.len() > 2 { &args[2..] } else { &[] };
-    let removed: Vec<JsValue> = if let Some(h) = opt_h {
+    if let Some(h) = opt_h {
+        if dense_array_len(vm, h) != Some(len) {
+            return splice_array_in_place(vm, this, species, len, start, del_count, items);
+        }
         if (items.len() != del_count && is_array_length_non_writable(vm, h))
             || ((del_count > 0 || !items.is_empty()) && is_array_frozen(vm, h))
             || (items.len() > del_count && is_array_non_extensible_or_frozen(vm, h))
@@ -3280,67 +3394,13 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         if let Some(HeapObject::Array(a)) = vm.heap.get_mut(h) {
             *a = elems;
         }
-        removed
-    } else {
-        let mut removed = Vec::with_capacity(del_count.min(1024));
-        for k in 0..del_count {
-            let idx = start + k;
-            let key = Vm::number_to_value(idx as f64);
-            if has_array_like_index(vm, this, idx) {
-                removed.push(vm.get_index(this, key)?);
-            } else {
-                removed.push(JsValue::empty());
-            }
+        if let Some(target) = species {
+            return finish_species_array(vm, target, removed, true);
         }
-        let new_len = len - del_count + insert_count;
-        if insert_count < del_count {
-            for k in start..(len - del_count) {
-                let from_idx = k + del_count;
-                let to_idx = k + insert_count;
-                let from_key = Vm::number_to_value(from_idx as f64);
-                let to_key = Vm::number_to_value(to_idx as f64);
-                if has_array_like_index(vm, this, from_idx) {
-                    let val = vm.get_index(this, from_key)?;
-                    vm.set_index(this, to_key, val)?;
-                } else {
-                    let _ = vm.delete_property(this, to_key)?;
-                }
-            }
-            let mut k = len;
-            while k > new_len {
-                let del_key = Vm::number_to_value((k - 1) as f64);
-                let _ = vm.delete_property(this, del_key)?;
-                k -= 1;
-            }
-        } else if insert_count > del_count {
-            let mut k = len - del_count;
-            while k > start {
-                let from_idx = k + del_count - 1;
-                let to_idx = k + insert_count - 1;
-                let from_key = Vm::number_to_value(from_idx as f64);
-                let to_key = Vm::number_to_value(to_idx as f64);
-                if has_array_like_index(vm, this, from_idx) {
-                    let val = vm.get_index(this, from_key)?;
-                    vm.set_index(this, to_key, val)?;
-                } else {
-                    let _ = vm.delete_property(this, to_key)?;
-                }
-                k -= 1;
-            }
-        }
-        for (i, item) in items.iter().enumerate() {
-            let to_key = Vm::number_to_value((start + i) as f64);
-            vm.set_index(this, to_key, *item)?;
-        }
-        let len_key = vm.heap.alloc_string("length")?;
-        vm.set_index_strict(this, len_key, Vm::number_to_value(new_len as f64))?;
-        removed
-    };
-    if let Some(target) = species {
-        return finish_species_array(vm, target, removed, true);
+        let out = vm.heap.alloc_array(removed)?;
+        return Ok(JsValue::from_handle(out));
     }
-    let out = vm.heap.alloc_array(removed)?;
-    Ok(JsValue::from_handle(out))
+    splice_array_in_place(vm, this, species, len, start, del_count, items)
 }
 
 fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -33,9 +33,10 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
                 &mut vm.shapes,
             )?;
         }
+        let fn_proto_bag = vm.resolve_prop_target(fn_proto)?;
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
         let _ = vm.heap.define_property(
-            fn_proto,
+            fn_proto_bag,
             "constructor",
             func_ctor,
             non_enum,
@@ -64,7 +65,7 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
             }
             let non_all = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
             let _ = vm.heap.define_property(
-                fn_proto,
+                fn_proto_bag,
                 &has_inst_key,
                 has_inst_fn,
                 non_all,

@@ -82,9 +82,29 @@ pub(crate) fn fallback_symbol(vm: &Vm) -> Option<JsValue> {
     Some(vm.heap.host_data::<IntlFallbackSymbol>(intl_h)?.0)
 }
 
-/// Returns the property key for `%Intl%.[[FallbackSymbol]]` (`IntlLegacyConstructedSymbol`).
+/// Ensures `%Intl%.[[FallbackSymbol]]` is initialized lazily (since `install_intl`
+/// runs before `Symbol` is registered in `vm.globals`) and returns its property key.
 pub(crate) fn fallback_symbol_key(vm: &mut Vm) -> Option<String> {
-    let sym_val = fallback_symbol(vm)?;
+    let sym_val = if let Some(existing) = fallback_symbol(vm) {
+        existing
+    } else {
+        let intl_h = vm.globals.get("Intl").copied()?.as_handle()?;
+        let sym_ctor = vm.globals.get("Symbol").copied()?;
+        let desc = vm.heap.alloc_string("IntlLegacyConstructedSymbol").ok()?;
+        let sym_val = vm
+            .call_value(sym_ctor, JsValue::undefined(), &[desc])
+            .ok()?;
+        if !sym_val
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        {
+            return None;
+        }
+        vm.heap
+            .set_host_data(intl_h, Box::new(IntlFallbackSymbol(sym_val)))
+            .ok()?;
+        sym_val
+    };
     Some(vm.to_property_key(sym_val).into_owned())
 }
 

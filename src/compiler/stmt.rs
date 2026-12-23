@@ -3173,10 +3173,25 @@ impl Compiler {
         self.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
         let step_reg = self.alloc_temp()?;
         let done_reg = self.alloc_temp()?;
+        let catch_reg = self.alloc_temp()?;
         let done_name = self.cur_mut()?.add_string_const("done")?;
         let done_ic = self.cur_mut()?.add_ic()?;
         let val_name = self.cur_mut()?.add_string_const("value")?;
         let val_ic = self.cur_mut()?.add_ic()?;
+        let ret_name = self.cur_mut()?.add_string_const("return")?;
+        let iter_in_body_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::LoadBool {
+            dst: iter_in_body_reg,
+            val: false,
+        });
+
+        // Push the IteratorClose handler once outside the loop so hot `for-of`
+        // loops incur zero per-iteration PushTry/PopTry overhead.
+        let push_idx = self.cur_mut()?.emit(OpCode::PushTry {
+            catch_target: u32::MAX,
+            catch_reg,
+            finally_target: u32::MAX,
+        });
 
         let loop_start = self.cur()?.code.len() as u32;
         let scope_depth = self.cur()?.scope_depth;
@@ -3228,6 +3243,17 @@ impl Compiler {
             name_idx: val_name,
             ic_idx: val_ic,
         });
+        self.cur_mut()?.emit(OpCode::LoadBool {
+            dst: iter_in_body_reg,
+            val: true,
+        });
+        let for_of_loop_depth = self.cur()?.loops.len().saturating_sub(1);
+        self.cur_mut()?.try_stack.push(TryCtx {
+            finally_body: None,
+            iter_close: Some((iter_reg, done_reg, step_reg, ret_name)),
+            loop_depth: for_of_loop_depth,
+            is_with: false,
+        });
         if item_reg.is_none() {
             self.emit_bind_pattern(pattern, val_reg, kind)?;
         }
@@ -3247,28 +3273,114 @@ impl Compiler {
             let state = self.cur_mut()?;
             state.closure_loop_depth = state.closure_loop_depth.saturating_sub(1);
         }
+        self.cur_mut()?.try_stack.pop();
         body_res?;
+
+        // Normal iteration exit (and `continue`): clear in-body flag and loop back.
         let update_start = self.cur()?.code.len() as u32;
+        self.cur_mut()?.emit(OpCode::LoadBool {
+            dst: iter_in_body_reg,
+            val: false,
+        });
         self.cur_mut()?
             .emit(OpCode::LoopBack { target: loop_start });
-        let loop_end = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_exit, loop_end);
 
+        let mut j_break_end = None;
         if let Some(ctx) = self.cur_mut()?.loops.pop() {
             for j in ctx.continue_jumps {
                 self.cur_mut()?.patch_jump(j, update_start);
             }
             if !ctx.break_jumps.is_empty() {
-                let j_normal_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let break_close_pc = self.cur()?.code.len() as u32;
                 for j in ctx.break_jumps {
                     self.cur_mut()?.patch_jump(j, break_close_pc);
                 }
-                let ret_name = self.cur_mut()?.add_string_const("return")?;
+                self.cur_mut()?.emit(OpCode::PopTry);
                 self.emit_iter_close_checked(iter_reg, done_reg, step_reg, ret_name)?;
-                let after_close = self.cur()?.code.len() as u32;
-                self.cur_mut()?.patch_jump(j_normal_end, after_close);
+                j_break_end = Some(self.cur_mut()?.emit(OpCode::Jump { target: 0 }));
             }
+        }
+
+        // Abrupt throw during LHS binding or body: pop the finally-only handler
+        // re-pushed by the VM; if throw came from `next()`/`done`/`value`, skip close.
+        let catch_target = self.cur()?.code.len() as u32;
+        self.cur_mut()?.emit(OpCode::PopTry);
+        let j_skip_abrupt_close = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: iter_in_body_reg,
+            target: 0,
+        });
+        let catch_saved = self.cur()?.next_reg;
+        let ret_reg = self.alloc_temp()?;
+        let ret_ic = self.cur_mut()?.add_ic()?;
+        let ignore_reg = self.alloc_temp()?;
+        let inner_push = self.cur_mut()?.emit(OpCode::PushTry {
+            catch_target: u32::MAX,
+            catch_reg: ignore_reg,
+            finally_target: u32::MAX,
+        });
+        self.cur_mut()?.emit(OpCode::GetPropIc {
+            dst: ret_reg,
+            obj: iter_reg,
+            name_idx: ret_name,
+            ic_idx: ret_ic,
+        });
+        let j_no_return_abrupt = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+            val: ret_reg,
+            target: 0,
+        });
+        let abrupt_call_ic = self.cur_mut()?.alloc_call_ic();
+        self.cur_mut()?.emit(OpCode::CallMethod {
+            dst: ignore_reg,
+            this_reg: iter_reg,
+            callee: ret_reg,
+            base: 0,
+            argc: 0,
+            call_ic_idx: abrupt_call_ic,
+        });
+        let inner_done = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_no_return_abrupt, inner_done);
+        self.cur_mut()?.emit(OpCode::PopTry);
+        let rethrow_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_skip_abrupt_close, rethrow_pc);
+        if let Some(OpCode::PushTry {
+            catch_target: ct, ..
+        }) = self.cur_mut()?.code.get_mut(inner_push)
+        {
+            *ct = rethrow_pc;
+        }
+        self.cur_mut()?.restore_regs(catch_saved);
+        self.cur_mut()?.emit(OpCode::Throw { src: catch_reg });
+
+        // Generator `return()` exit (`GEN_RETURN_SENTINEL`): close iterator with
+        // object-result validation per ES2024 7.4.6 when inside the loop body.
+        let finally_target = self.cur()?.code.len() as u32;
+        let j_skip_finally_close = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+            cond: iter_in_body_reg,
+            target: 0,
+        });
+        self.emit_iter_close_checked(iter_reg, done_reg, step_reg, ret_name)?;
+        let end_finally_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?
+            .patch_jump(j_skip_finally_close, end_finally_pc);
+        self.cur_mut()?.emit(OpCode::EndFinally { finally_target });
+
+        if let Some(OpCode::PushTry {
+            catch_target: ct,
+            finally_target: ft,
+            ..
+        }) = self.cur_mut()?.code.get_mut(push_idx)
+        {
+            *ct = catch_target;
+            *ft = finally_target;
+        }
+
+        let normal_exit_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_exit, normal_exit_pc);
+        self.cur_mut()?.emit(OpCode::PopTry);
+
+        let loop_end = self.cur()?.code.len() as u32;
+        if let Some(j) = j_break_end {
+            self.cur_mut()?.patch_jump(j, loop_end);
         }
         self.pop_scope()
     }
@@ -3489,7 +3601,9 @@ impl Compiler {
                 continue;
             }
             self.cur_mut()?.emit(OpCode::PopTry);
-            let res = if let Some(body) = &ctx.finally_body {
+            let res = if let Some((iter_reg, done_reg, step_reg, ret_name)) = ctx.iter_close {
+                self.emit_iter_close_checked(iter_reg, done_reg, step_reg, ret_name)
+            } else if let Some(body) = &ctx.finally_body {
                 (|| -> EcmaResult<()> {
                     for s in body {
                         self.compile_stmt(s)?;
@@ -3519,6 +3633,7 @@ impl Compiler {
         state.with_depth += 1;
         state.try_stack.push(TryCtx {
             finally_body: None,
+            iter_close: None,
             loop_depth,
             is_with: true,
         });
@@ -3553,6 +3668,7 @@ impl Compiler {
         let loop_depth = self.cur()?.loops.len();
         self.cur_mut()?.try_stack.push(TryCtx {
             finally_body: try_stmt.finally_body.clone(),
+            iter_close: None,
             loop_depth,
             is_with: false,
         });

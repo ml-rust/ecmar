@@ -12,6 +12,37 @@ use crate::parser::Parser;
 
 static NEXT_TEMPLATE_SITE_ID: AtomicU64 = AtomicU64::new(0);
 
+fn format_js_number_key(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    if f == 0.0 {
+        return "0".into();
+    }
+    let abs = f.abs();
+    if !(1e-6..1e21).contains(&abs) {
+        let s = format!("{f:e}");
+        if let Some((mant, exp_str)) = s.split_once('e')
+            && let Ok(exp) = exp_str.parse::<i32>()
+        {
+            return if exp >= 0 {
+                format!("{mant}e+{exp}")
+            } else {
+                format!("{mant}e{exp}")
+            };
+        }
+        return s;
+    }
+    format!("{f}")
+}
+
 fn skip_expr_until(tokens: &[Token], i: &mut usize, stop_at_comma: bool, close: &TokenKind) {
     let mut depth_paren = 0usize;
     let mut depth_brack = 0usize;
@@ -311,7 +342,12 @@ impl Parser {
                 }])
             }
             TokenKind::LParen => match self.parse_params() {
-                Ok(p) if matches!(self.peek(), TokenKind::Arrow) => Some(p),
+                Ok(p)
+                    if matches!(self.peek(), TokenKind::Arrow)
+                        && self.current_line() == self.prev_line() =>
+                {
+                    Some(p)
+                }
                 _ => None,
             },
             _ => None,
@@ -733,7 +769,7 @@ impl Parser {
                             self.advance();
                             s
                         }
-                        _ => self.expect_property_name()?,
+                        _ => self.expect_ident_name()?,
                     };
                     expr = Expr::Member {
                         object: Box::new(expr),
@@ -784,7 +820,7 @@ impl Parser {
                                 self.advance();
                                 s
                             }
-                            _ => self.expect_property_name()?,
+                            _ => self.expect_ident_name()?,
                         };
                         expr = Expr::Member {
                             object: Box::new(expr),
@@ -815,7 +851,7 @@ impl Parser {
                             self.advance();
                             s
                         }
-                        _ => self.expect_property_name()?,
+                        _ => self.expect_ident_name()?,
                     };
                     expr = Expr::Member {
                         object: Box::new(expr),
@@ -859,11 +895,24 @@ impl Parser {
         Ok(args)
     }
 
+    pub(super) fn expect_ident_name(&mut self) -> EcmaResult<String> {
+        if matches!(
+            self.peek(),
+            TokenKind::String(_) | TokenKind::Number(_) | TokenKind::BigInt(_)
+        ) {
+            return Err(EcmaError::SyntaxError(format!(
+                "Expected identifier name, got {:?}",
+                self.peek()
+            )));
+        }
+        self.expect_property_name()
+    }
+
     pub(super) fn expect_property_name(&mut self) -> EcmaResult<String> {
         match self.advance() {
             TokenKind::Ident(s) => Ok(s),
             TokenKind::String(s) => Ok(s),
-            TokenKind::Number(n) => Ok(n.to_string()),
+            TokenKind::Number(n) => Ok(format_js_number_key(n)),
             TokenKind::BigInt(n) => Ok(n.to_string()),
             TokenKind::True => Ok("true".into()),
             TokenKind::False => Ok("false".into()),
@@ -1223,13 +1272,14 @@ impl Parser {
             None
         };
 
-        let (key, computed, fn_name) = if self.eat(&TokenKind::LBracket) {
+        let (key, computed, fn_name, is_ident_key) = if self.eat(&TokenKind::LBracket) {
             let expr = self.parse_assign_expr()?;
             self.expect(&TokenKind::RBracket)?;
-            (expr, true, None)
+            (expr, true, None, false)
         } else {
+            let is_ident = Self::is_contextual_ident(self.peek());
             let name = self.expect_property_name()?;
-            (Expr::String(name.clone()), false, Some(name))
+            (Expr::String(name.clone()), false, Some(name), is_ident)
         };
 
         if let Some(is_setter) = accessor_is_setter {
@@ -1341,7 +1391,7 @@ impl Parser {
                 computed: false,
             })
         } else if self.eat(&TokenKind::Eq) {
-            if !Self::cover_init_is_assign_target(&self.tokens, self.pos) {
+            if !is_ident_key || !Self::cover_init_is_assign_target(&self.tokens, self.pos) {
                 return Err(EcmaError::SyntaxError(
                     "Invalid shorthand property initializer".into(),
                 ));
@@ -1359,6 +1409,11 @@ impl Parser {
                 computed: false,
             })
         } else {
+            if !is_ident_key {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid shorthand property name".into(),
+                ));
+            }
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
             Ok(ObjectProp::KeyValue {

@@ -7500,10 +7500,22 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                 let rounded_time = round_i128_mode(rem_ns, inc, r_mode);
                 if smallest_unit == "day" {
                     let d_delta = rounded_time / NS_PER_DAY;
-                    let new_days = out.days + d_delta as f64;
-                    out.days = if new_days == 0.0 { 0.0 } else { new_days };
+                    if d_delta != 0 {
+                        let new_days = out.days + d_delta as f64;
+                        out.days = if new_days == 0.0 { 0.0 } else { new_days };
+                        let new_end = add_date_duration(rel, &out, "constrain")?;
+                        out = difference_calendar_date(rel, &new_end, largest_unit)?;
+                    }
                 } else {
-                    let tb = balance_duration_from_ns(rounded_time, NS_PER_HOUR);
+                    let extra_d = rounded_time / NS_PER_DAY;
+                    let rem_t = rounded_time - extra_d * NS_PER_DAY;
+                    if extra_d != 0 {
+                        let mut carry_dur = out;
+                        carry_dur.days += extra_d as f64;
+                        let new_end = add_date_duration(rel, &carry_dur, "constrain")?;
+                        out = difference_calendar_date(rel, &new_end, largest_unit)?;
+                    }
+                    let tb = balance_duration_from_ns(rem_t, NS_PER_HOUR);
                     out.hours = tb.hours;
                     out.minutes = tb.minutes;
                     out.seconds = tb.seconds;
@@ -8185,7 +8197,8 @@ fn install_plain_date(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ec
     })?;
     define_method(vm, proto, "toJSON", 0, |vm, this, _| {
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?;
-        vm.heap.alloc_string(format_iso_date(d))
+        let out = append_calendar_annotation(format_iso_date(d), &d.calendar, "auto");
+        vm.heap.alloc_string(out)
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let d = get_host::<TemporalPlainDateData>(vm, this, "Temporal.PlainDate")?.clone();
@@ -9180,7 +9193,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "toJSON", 0, |vm, this, _| {
         let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?;
-        vm.heap.alloc_string(format_iso_date_time(dt))
+        let out = append_calendar_annotation(format_iso_date_time(dt), &dt.date.calendar, "auto");
+        vm.heap.alloc_string(out)
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let dt = get_host::<TemporalPlainDateTimeData>(vm, this, "Temporal.PlainDateTime")?.clone();
@@ -9248,7 +9262,11 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
     define_static(vm, cid, "compare", 2, |vm, _, args| {
         let a = to_plain_year_month_data(vm, arg(args, 0))?;
         let b = to_plain_year_month_data(vm, arg(args, 1))?;
-        let ord = a.year.cmp(&b.year).then_with(|| a.month.cmp(&b.month));
+        let ord = a
+            .year
+            .cmp(&b.year)
+            .then_with(|| a.month.cmp(&b.month))
+            .then_with(|| a.ref_day.cmp(&b.ref_day));
         Ok(JsValue::from_int(ord as i32))
     })?;
 
@@ -9793,7 +9811,10 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
             get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?.clone();
         let b = to_plain_year_month_data(vm, arg(args, 0))?;
         Ok(JsValue::from_bool(
-            a.year == b.year && a.month == b.month && a.calendar == b.calendar,
+            a.year == b.year
+                && a.month == b.month
+                && a.ref_day == b.ref_day
+                && a.calendar == b.calendar,
         ))
     })?;
     define_method(vm, proto, "toPlainDate", 1, |vm, this, args| {
@@ -9848,7 +9869,18 @@ fn install_plain_year_month(vm: &mut Vm, temporal: Handle, object_proto: Handle)
     })?;
     define_method(vm, proto, "toJSON", 0, |vm, this, _| {
         let ym = get_host::<TemporalPlainYearMonthData>(vm, this, "Temporal.PlainYearMonth")?;
-        vm.heap.alloc_string(format_ym(ym))
+        let base = if ym.calendar != ISO_CALENDAR {
+            format!(
+                "{}-{:02}-{:02}",
+                format_iso_year(ym.year),
+                ym.month,
+                ym.ref_day
+            )
+        } else {
+            format_ym(ym)
+        };
+        let out = append_calendar_annotation(base, &ym.calendar, "auto");
+        vm.heap.alloc_string(out)
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let ym =
@@ -10094,7 +10126,18 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "toJSON", 0, |vm, this, _| {
         let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?;
-        vm.heap.alloc_string(format_md(md))
+        let base = if md.calendar != ISO_CALENDAR {
+            format!(
+                "{}-{:02}-{:02}",
+                format_iso_year(md.ref_year),
+                md.month,
+                md.day
+            )
+        } else {
+            format_md(md)
+        };
+        let out = append_calendar_annotation(base, &md.calendar, "auto");
+        vm.heap.alloc_string(out)
     })?;
     define_method(vm, proto, "toLocaleString", 0, |vm, this, args| {
         let md = get_host::<TemporalPlainMonthDayData>(vm, this, "Temporal.PlainMonthDay")?.clone();
@@ -10913,7 +10956,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
         } else if is_js_object(param) {
             let dir_v = vm.get_property(param, "direction")?;
             if dir_v.is_undefined() {
-                return Err(EcmaError::TypeError(
+                return Err(EcmaError::RangeError(
                     "direction option is required for getTimeZoneTransition".into(),
                 ));
             }
@@ -10977,7 +11020,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
     })?;
     define_method(vm, proto, "toJSON", 0, |vm, this, _| {
         let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?;
-        let s = format_zdt_iso(z)?;
+        let s = append_calendar_annotation(format_zdt_iso(z)?, &z.calendar, "auto");
         vm.heap.alloc_string(s)
     })?;
     define_method(vm, proto, "toLocaleString", 0, zdt_to_locale_string)?;
