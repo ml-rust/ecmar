@@ -426,6 +426,52 @@ impl Vm {
                         self.reject_promise(p, reason);
                         return Ok(JsValue::undefined());
                     }
+                    NativeCallable::PromiseAllFulfill {
+                        cap_promise,
+                        results_arr,
+                        index,
+                        remaining,
+                        already_called,
+                    } => {
+                        let already = already_called.replace(true);
+                        let cap_p = *cap_promise;
+                        let res_h = *results_arr;
+                        let idx = *index as usize;
+                        let should_fulfill = if !already {
+                            let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+                            let mut wrote = false;
+                            if let Some(HeapObject::Array(elems)) = self.heap.get_mut(res_h)
+                                && let Some(slot) = elems.get_mut(idx)
+                            {
+                                *slot = val;
+                                wrote = true;
+                            }
+                            if wrote && val.as_handle().is_some() {
+                                self.heap.write_barrier(res_h.index() as usize);
+                            }
+                            let left = remaining.get().saturating_sub(1);
+                            remaining.set(left);
+                            left == 0
+                        } else {
+                            false
+                        };
+                        if let Some(slot_back) = self.natives.get_mut(id) {
+                            *slot_back = callable;
+                        }
+                        if should_fulfill {
+                            self.fulfill_promise(cap_p, JsValue::from_handle(res_h));
+                        }
+                        return Ok(JsValue::undefined());
+                    }
+                    NativeCallable::PromiseAllReject { cap_promise } => {
+                        let cap_p = *cap_promise;
+                        if let Some(slot_back) = self.natives.get_mut(id) {
+                            *slot_back = callable;
+                        }
+                        let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+                        self.reject_promise(cap_p, reason);
+                        return Ok(JsValue::undefined());
+                    }
                 };
                 if let Some(slot_back) = self.natives.get_mut(id) {
                     *slot_back = callable;
@@ -1299,19 +1345,32 @@ impl Vm {
                                 continue;
                             }
                         }
-                        if let Some(slot) = self.globals.get_mut(name) {
+                        let is_new = if let Some(slot) = self.globals.get_mut(name) {
                             *slot = val;
+                            false
                         } else if is_strict && frame_idx > 0 {
                             return Err(EcmaError::ReferenceError(format!(
                                 "{name} is not defined"
                             )));
                         } else {
                             self.globals.insert(name.to_owned(), val);
-                        }
-                        if let Some(gt) = self.global_this.as_handle()
-                            && self.heap.get_own_property(gt, name, &self.shapes).is_some()
-                        {
-                            let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
+                            true
+                        };
+                        if let Some(gt) = self.global_this.as_handle() {
+                            if self.heap.get_own_property(gt, name, &self.shapes).is_some() {
+                                let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
+                            } else if is_new {
+                                let desc = crate::property::PropertyDescriptor::data(
+                                    crate::property::PropertyAttributes::new(true, true, true),
+                                );
+                                let _ = self.heap.define_property(
+                                    gt,
+                                    name,
+                                    val,
+                                    desc,
+                                    &mut self.shapes,
+                                );
+                            }
                         }
                         self.bump_global_epoch();
                         Ok(None)
@@ -2950,14 +3009,27 @@ impl Vm {
                             )));
                         } else {
                             self.globals.insert(name.clone(), val);
-                        }
-                        if let Some(gt) = self.global_this.as_handle()
-                            && self
+                            true
+                        };
+                        if let Some(gt) = self.global_this.as_handle() {
+                            if self
                                 .heap
                                 .get_own_property(gt, &name, &self.shapes)
                                 .is_some()
-                        {
-                            let _ = self.heap.set_property(gt, &name, val, &mut self.shapes);
+                            {
+                                let _ = self.heap.set_property(gt, &name, val, &mut self.shapes);
+                            } else if is_new {
+                                let desc = crate::property::PropertyDescriptor::data(
+                                    crate::property::PropertyAttributes::new(true, true, true),
+                                );
+                                let _ = self.heap.define_property(
+                                    gt,
+                                    &name,
+                                    val,
+                                    desc,
+                                    &mut self.shapes,
+                                );
+                            }
                         }
                         self.bump_global_epoch();
                     }
@@ -3188,63 +3260,39 @@ impl Vm {
                 let d = self.read_reg(frame_idx, dst);
                 let s = self.read_reg(frame_idx, src);
                 if let (Some(dh), Some(sh)) = (d.as_handle(), s.as_handle()) {
-                    if sh.kind() == HeapKind::Proxy {
-                        for k in crate::builtins::proxy_own_keys(self, sh)? {
-                            let key_val = if Self::is_symbol_key(&k) {
-                                if let Ok(id) =
-                                    k[crate::vm::state::SYMBOL_KEY_PREFIX.len()..].parse::<u64>()
-                                {
-                                    let desc = self.symbol_description(id);
-                                    let sym_h = self.heap.alloc(HeapObject::Symbol(
-                                        crate::heap::JsSymbol {
-                                            id,
-                                            description: desc,
-                                        },
-                                    ))?;
-                                    JsValue::from_handle(sym_h)
-                                } else {
-                                    self.heap.alloc_string(k.clone())?
-                                }
-                            } else {
-                                self.heap.alloc_string(k.clone())?
-                            };
-                            let desc =
-                                crate::builtins::proxy_get_own_descriptor(self, sh, key_val)?;
-                            if !desc.is_undefined() {
-                                let en = self.get_property(desc, "enumerable")?;
-                                if self.is_truthy(en) {
-                                    let v = self.get_property(s, &k)?;
-                                    let _ = self.heap.set_property(dh, &k, v, &mut self.shapes)?;
-                                }
-                            }
-                        }
-                    } else {
-                        let plain_pair = if dh != sh {
-                            match (self.heap.get(sh), self.heap.get(dh)) {
-                                (
-                                    Some(HeapObject::Object(src_o)),
-                                    Some(HeapObject::Object(dst_o)),
-                                ) if src_o.dict.is_none()
+                    let plain_pair = if dh != sh {
+                        match (self.heap.get(sh), self.heap.get(dh)) {
+                            (Some(HeapObject::Object(src_o)), Some(HeapObject::Object(dst_o)))
+                                if src_o.dict.is_none()
                                     && src_o.descriptors.is_none()
                                     && !dst_o.frozen
                                     && dst_o.extensible
                                     && dst_o.dict.is_none()
                                     && dst_o.descriptors.is_none() =>
-                                {
-                                    Some((src_o.shape, src_o.slot_len))
-                                }
-                                _ => None,
+                            {
+                                Some((src_o.shape, src_o.slot_len))
                             }
-                        } else {
-                            None
-                        };
-                        if let Some((src_shape, src_slot_len)) = plain_pair {
-                            const STACK_OBJ_CAP: usize = 8;
-                            let mut copied_inline = false;
-                            if (src_slot_len as usize) <= STACK_OBJ_CAP {
-                                let mut stack_entries: [Option<(std::sync::Arc<str>, JsValue)>;
-                                    STACK_OBJ_CAP] = Default::default();
-                                let mut count = 0usize;
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((src_shape, src_slot_len)) = plain_pair
+                        && (src_slot_len as usize) <= 8
+                    {
+                        const STACK_OBJ_CAP: usize = 8;
+                        let mut stack_entries: [Option<(std::sync::Arc<str>, JsValue)>;
+                            STACK_OBJ_CAP] = Default::default();
+                        let mut count = 0usize;
+                        let mut needs_ordered = false;
+                        {
+                            let keys = self.shapes.keys(src_shape);
+                            for (idx, k) in keys.iter().enumerate() {
+                                if idx >= src_slot_len as usize {
+                                    break;
+                                }
+                                if Self::is_symbol_key(k)
+                                    || k.as_bytes().first().is_some_and(u8::is_ascii_digit)
                                 {
                                     needs_ordered = true;
                                     break;
@@ -3254,31 +3302,16 @@ impl Vm {
                                     count += 1;
                                 }
                             }
-                            if !copied_inline {
-                                let entries: Vec<(std::sync::Arc<str>, JsValue)> = {
-                                    let keys = self.shapes.keys(src_shape);
-                                    keys.iter()
-                                        .enumerate()
-                                        .take(src_slot_len as usize)
-                                        .filter(|(_, k)| !Self::is_symbol_key(k))
-                                        .filter_map(|(idx, k)| {
-                                            self.heap
-                                                .get_object_slot(sh, idx as u32)
-                                                .map(|v| (std::sync::Arc::clone(k), v))
-                                        })
-                                        .collect()
-                                };
-                                for (k, v) in &entries {
-                                    let _ = self.heap.set_property(dh, k, *v, &mut self.shapes)?;
-                                }
-                            }
+                        }
+                        if needs_ordered {
+                            self.copy_data_properties(dh, s, &[])?;
                         } else {
-                            for k in self.own_keys(s) {
-                                if let Some(v) = self.heap.get_own_property(sh, &k, &self.shapes) {
-                                    let _ = self.heap.set_property(dh, &k, v, &mut self.shapes)?;
-                                }
+                            for (k, v) in stack_entries.iter().take(count).flatten() {
+                                let _ = self.heap.set_property(dh, k, *v, &mut self.shapes)?;
                             }
                         }
+                    } else {
+                        self.copy_data_properties(dh, s, &[])?;
                     }
                 }
             }
@@ -3309,50 +3342,8 @@ impl Vm {
                         _ => Vec::new(),
                     };
                 let out_h = self.heap.alloc_object(self.object_proto)?;
-                if let Some(sh) = s.as_handle() {
-                    if sh.kind() == HeapKind::Proxy {
-                        for k in crate::builtins::proxy_own_keys(self, sh)? {
-                            if excluded.contains(&k) {
-                                continue;
-                            }
-                            let key_val = if Self::is_symbol_key(&k) {
-                                if let Ok(id) =
-                                    k[crate::vm::state::SYMBOL_KEY_PREFIX.len()..].parse::<u64>()
-                                {
-                                    let desc = self.symbol_description(id);
-                                    let sym_h = self.heap.alloc(HeapObject::Symbol(
-                                        crate::heap::JsSymbol {
-                                            id,
-                                            description: desc,
-                                        },
-                                    ))?;
-                                    JsValue::from_handle(sym_h)
-                                } else {
-                                    self.heap.alloc_string(k.clone())?
-                                }
-                            } else {
-                                self.heap.alloc_string(k.clone())?
-                            };
-                            let desc =
-                                crate::builtins::proxy_get_own_descriptor(self, sh, key_val)?;
-                            if !desc.is_undefined() {
-                                let en = self.get_property(desc, "enumerable")?;
-                                if self.is_truthy(en) {
-                                    let v = self.get_property(s, &k)?;
-                                    let _ =
-                                        self.heap.set_property(out_h, &k, v, &mut self.shapes)?;
-                                }
-                            }
-                        }
-                    } else {
-                        for k in self.own_keys(s) {
-                            if excluded.contains(&k) {
-                                continue;
-                            }
-                            let v = self.get_property(s, &k)?;
-                            let _ = self.heap.set_property(out_h, &k, v, &mut self.shapes)?;
-                        }
-                    }
+                if s.as_handle().is_some() {
+                    self.copy_data_properties(out_h, s, &excluded)?;
                 }
                 self.write_reg(frame_idx, dst, JsValue::from_handle(out_h));
             }
