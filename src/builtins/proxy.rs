@@ -1,7 +1,7 @@
 //! `Proxy` constructor, `Proxy.revocable`, trap dispatch helpers, and `Reflect`.
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{HeapObject, JsProxy};
+use crate::heap::{CellRef, HeapObject, JsProxy};
 use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
@@ -124,10 +124,7 @@ fn alloc_proxy(vm: &mut Vm, target: JsValue, handler: JsValue) -> EcmaResult<Han
     }
     let callable = target.as_handle().is_some_and(|th| match th.kind() {
         HeapKind::Function | HeapKind::NativeFn => true,
-        HeapKind::Proxy => matches!(
-            vm.heap.get(th),
-            Some(HeapObject::Proxy(px)) if px.callable
-        ),
+        HeapKind::Proxy => vm.heap.proxy(th).is_some_and(|px| px.callable),
         _ => false,
     });
     vm.heap.alloc(HeapObject::Proxy(JsProxy {
@@ -156,7 +153,7 @@ fn proxy_revocable(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     let proxy_h = alloc_proxy(vm, target, handler)?;
     let revoke_fn = vm.alloc_host_method_rooted(
         Box::new(move |vm, _this, _args| {
-            if let Some(HeapObject::Proxy(px)) = vm.heap.get_mut(proxy_h) {
+            if let Some(px) = vm.heap.proxy_mut(proxy_h) {
                 px.revoked = true;
                 px.target = JsValue::null();
                 px.handler = JsValue::null();
@@ -178,9 +175,9 @@ fn proxy_revocable(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 /// Extracts `(target, handler)` from a non-revoked proxy handle, or raises `TypeError`.
 pub(crate) fn proxy_parts(vm: &Vm, handle: Handle) -> EcmaResult<(JsValue, JsValue)> {
-    match vm.heap.get(handle) {
-        Some(HeapObject::Proxy(px)) if !px.revoked => Ok((px.target, px.handler)),
-        Some(HeapObject::Proxy(_)) => Err(EcmaError::TypeError(
+    match vm.heap.proxy(handle) {
+        Some(px) if !px.revoked => Ok((px.target, px.handler)),
+        Some(_) => Err(EcmaError::TypeError(
             "Cannot perform operation on a proxy that has been revoked".into(),
         )),
         _ => Err(EcmaError::TypeError("Expected Proxy object".into())),
@@ -224,7 +221,7 @@ fn key_buf(vm: &Vm, key: JsValue) -> KeyBuf<'_> {
         return KeyBuf::Cow(s);
     }
     if let Some(h) = key.as_handle()
-        && let Some(HeapObject::Symbol(sym)) = vm.heap.get(h)
+        && let Some(sym) = vm.heap.symbol(h)
     {
         let mut buf = [0u8; 32];
         let prefix = crate::vm::SYMBOL_KEY_PREFIX.as_bytes();
@@ -263,12 +260,10 @@ pub(crate) fn get_proxy_trap(
         return Ok(None);
     };
     if h.kind() == HeapKind::Object
-        && let Some(HeapObject::Object(o)) = vm.heap.get(h)
-        && o.dict.is_none()
-        && let Some(slot) = vm.shapes.lookup(o.shape, trap_name)
-        && o.descriptors
-            .as_ref()
-            .is_none_or(|d| !d.contains_key(&slot))
+        && let Some(o) = vm.heap.obj(h)
+        && !o.is_dict()
+        && let Some(slot) = vm.shapes.lookup(o.shape(), trap_name)
+        && o.descriptor(slot).is_none()
     {
         let trap = vm
             .heap
@@ -310,17 +305,14 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
             return false;
         }
         depth += 1;
-        let Some(HeapObject::Object(o)) = vm.heap.get(h) else {
+        let Some(o) = vm.heap.obj(h) else {
             return false;
         };
-        if o.dict.is_some() {
+        if o.is_dict() {
             return false;
         }
-        if let Some(slot) = vm.shapes.lookup(o.shape, trap_name) {
-            if o.descriptors
-                .as_ref()
-                .is_some_and(|d| d.contains_key(&slot))
-            {
+        if let Some(slot) = vm.shapes.lookup(o.shape(), trap_name) {
+            if o.descriptor(slot).is_some() {
                 return false;
             }
             let val = vm
@@ -339,16 +331,16 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
 /// own accessor property. Returns `Ok(None)` if absent or in dict mode.
 #[inline]
 fn lookup_writable_own_slot(vm: &Vm, obj_h: Handle, name: &str) -> Result<Option<u32>, ()> {
-    let Some(HeapObject::Object(o)) = vm.heap.get(obj_h) else {
+    let Some(o) = vm.heap.obj(obj_h) else {
         return Ok(None);
     };
-    if o.dict.is_some() {
+    if o.is_dict() {
         return Ok(None);
     }
-    let Some(slot) = vm.shapes.lookup(o.shape, name) else {
+    let Some(slot) = vm.shapes.lookup(o.shape(), name) else {
         return Ok(None);
     };
-    if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+    if let Some(desc) = o.descriptor(slot)
         && (matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable)
     {
         return Err(());
@@ -571,20 +563,20 @@ fn target_own_descriptor(
     key: &str,
 ) -> Option<(JsValue, Option<crate::property::PropertyDescriptor>)> {
     let h = target.as_handle()?;
-    match vm.heap.get(h)? {
-        HeapObject::Object(o) => {
-            if let Some(dict) = o.dict.as_ref() {
+    match vm.heap.cell(h)? {
+        CellRef::Object(o) => {
+            if let Some(dict) = o.dict() {
                 return dict.get(key);
             }
-            let slot = vm.shapes.lookup(o.shape, key)?;
+            let slot = vm.shapes.lookup(o.shape(), key)?;
             let val = vm
                 .heap
                 .get_object_slot(h, slot)
                 .unwrap_or_else(JsValue::undefined);
-            let desc = o.descriptors.as_ref().and_then(|d| d.get(&slot)).copied();
+            let desc = o.descriptor(slot);
             Some((val, desc))
         }
-        HeapObject::Array(a) => {
+        CellRef::Array(a) => {
             let bag = if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
             {
@@ -593,7 +585,7 @@ fn target_own_descriptor(
                 None
             };
             let frozen = bag
-                .is_some_and(|b| matches!(vm.heap.get(b), Some(HeapObject::Object(o)) if o.frozen));
+                .is_some_and(|b| vm.heap.obj(b).is_some_and(|o| o.frozen()));
             if key == "length" {
                 let len = vm.array_logical_len(h);
                 let val = i32::try_from(len)
@@ -637,7 +629,7 @@ fn target_own_descriptor(
             }
             None
         }
-        HeapObject::RegExp(re) => {
+        CellRef::RegExp(re) => {
             if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
                 && let Some((val, desc)) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
@@ -833,10 +825,10 @@ pub(crate) fn sort_own_property_keys(keys: Vec<String>) -> Vec<String> {
 }
 
 fn collect_obj_all_own_keys(vm: &Vm, h: Handle) -> Vec<String> {
-    let Some(HeapObject::Object(o)) = vm.heap.get(h) else {
+    let Some(o) = vm.heap.obj(h) else {
         return Vec::new();
     };
-    if let Some(dict) = o.dict.as_ref() {
+    if let Some(dict) = o.dict() {
         return dict
             .entries
             .iter()
@@ -846,7 +838,7 @@ fn collect_obj_all_own_keys(vm: &Vm, h: Handle) -> Vec<String> {
             .collect();
     }
     vm.shapes
-        .keys(o.shape)
+        .keys(o.shape())
         .iter()
         .filter(|k| is_user_own_key(k))
         .map(|k| k.to_string())
@@ -857,9 +849,9 @@ fn target_all_own_keys(vm: &Vm, target: JsValue) -> Vec<String> {
     let Some(h) = target.as_handle() else {
         return Vec::new();
     };
-    let keys = match vm.heap.get(h) {
-        Some(HeapObject::Object(_)) => collect_obj_all_own_keys(vm, h),
-        Some(HeapObject::Array(a)) => {
+    let keys = match vm.heap.cell(h) {
+        Some(CellRef::Object(_)) => collect_obj_all_own_keys(vm, h),
+        Some(CellRef::Array(a)) => {
             let mut out = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for (i, v) in a.iter().enumerate() {
@@ -882,10 +874,10 @@ fn target_all_own_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             out
         }
-        Some(HeapObject::Function(f)) => {
+        Some(CellRef::Function(f)) => {
             let mut out = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            if let Some(p) = f.props {
+            if let Some(p) = f.props() {
                 for k in collect_obj_all_own_keys(vm, p) {
                     if seen.insert(k.clone()) {
                         out.push(k);
@@ -899,7 +891,7 @@ fn target_all_own_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
             out
         }
-        Some(HeapObject::NativeFn(id)) => {
+        Some(CellRef::NativeFn(id)) => {
             let mut out = Vec::new();
             let mut seen = std::collections::HashSet::new();
             if let Some(p) = vm.native_props.get(&id.0).copied() {
@@ -1442,10 +1434,10 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
             break;
         }
         depth += 1;
-        match vm.heap.get(h) {
-            Some(HeapObject::Proxy(_)) => return PropLookup::Proxy(h),
-            Some(HeapObject::Object(o)) => {
-                if let Some(dict) = o.dict.as_ref() {
+        match vm.heap.cell(h) {
+            Some(CellRef::Proxy(_)) => return PropLookup::Proxy(h),
+            Some(CellRef::Object(o)) => {
+                if let Some(dict) = o.dict() {
                     if let Some((val, desc_opt)) = dict.get(name) {
                         if let Some(desc) = desc_opt
                             && let PropertyKind::Accessor { getter, setter } = desc.kind
@@ -1458,8 +1450,8 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                             writable,
                         };
                     }
-                } else if let Some(slot) = vm.shapes.lookup(o.shape, name) {
-                    let desc_opt = o.descriptors.as_ref().and_then(|d| d.get(&slot)).copied();
+                } else if let Some(slot) = vm.shapes.lookup(o.shape(), name) {
+                    let desc_opt = o.descriptor(slot);
                     if let Some(desc) = desc_opt
                         && let PropertyKind::Accessor { getter, setter } = desc.kind
                     {
@@ -1475,9 +1467,9 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
                         writable,
                     };
                 }
-                cur = o.proto;
+                cur = o.proto();
             }
-            Some(HeapObject::TypedArray(ta)) => {
+            Some(CellRef::TypedArray(ta)) => {
                 if vm.typed_array_numeric_index(h, name).is_some() {
                     return PropLookup::NotFound;
                 }
@@ -1512,9 +1504,9 @@ fn find_ordinary_property(vm: &Vm, start: Handle, name: &str) -> PropLookup {
 }
 
 fn is_in_proto_chain(vm: &Vm, start: Handle, target: Handle) -> bool {
-    let mut cur = match vm.heap.get(start) {
-        Some(HeapObject::Object(o)) => o.proto,
-        Some(HeapObject::Array(_)) => vm.effective_builtin_proto(start, vm.array_proto),
+    let mut cur = match vm.heap.cell(start) {
+        Some(CellRef::Object(o)) => o.proto(),
+        Some(CellRef::Array(_)) => vm.effective_builtin_proto(start, vm.array_proto),
         _ => return false,
     };
     let mut depth = 0usize;
@@ -1526,9 +1518,9 @@ fn is_in_proto_chain(vm: &Vm, start: Handle, target: Handle) -> bool {
         if h == target {
             return true;
         }
-        cur = match vm.heap.get(h) {
-            Some(HeapObject::Object(o)) => o.proto,
-            Some(HeapObject::Array(_)) => vm.effective_builtin_proto(h, vm.array_proto),
+        cur = match vm.heap.cell(h) {
+            Some(CellRef::Object(o)) => o.proto(),
+            Some(CellRef::Array(_)) => vm.effective_builtin_proto(h, vm.array_proto),
             _ => return false,
         };
     }
@@ -1692,8 +1684,8 @@ fn reflect_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                                 }
                             }
                             Some(recv_h) if recv_h.kind() == HeapKind::Proxy => {
-                                match vm.heap.get(recv_h) {
-                                    Some(HeapObject::Proxy(px))
+                                match vm.heap.proxy(recv_h) {
+                                    Some(px)
                                         if !px.revoked
                                             && has_no_trap_fast(
                                                 vm,
@@ -1833,8 +1825,8 @@ fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<Vec
             "CreateListFromArrayLike called on non-object".into(),
         ));
     }
-    if let Some(HeapObject::Array(a)) = arg_list.as_handle().and_then(|h| vm.heap.get(h)) {
-        return Ok(a.clone());
+    if let Some(a) = arg_list.as_handle().and_then(|h| vm.heap.array(h)) {
+        return Ok(a.to_vec());
     }
     let len_val = vm.get_property(arg_list, "length")?;
     let raw_len = vm.to_number(len_val);
@@ -1886,14 +1878,14 @@ fn is_constructor_val(vm: &Vm, val: JsValue) -> bool {
         let Some(h) = cur.as_handle() else {
             return false;
         };
-        match vm.heap.get(h) {
-            Some(HeapObject::Function(f)) => {
+        match vm.heap.cell(h) {
+            Some(CellRef::Function(f)) => {
                 return vm
                     .protos
-                    .get(f.proto_id as usize)
+                    .get(f.proto_id() as usize)
                     .is_some_and(|p| !p.is_arrow && !p.is_async && !p.is_generator);
             }
-            Some(HeapObject::NativeFn(id)) => match vm.natives.get(id.0 as usize) {
+            Some(CellRef::NativeFn(id)) => match vm.natives.get(id.0 as usize) {
                 Some(
                     crate::vm::NativeCallable::HostCtor { .. }
                     | crate::vm::NativeCallable::BuiltinCtor { .. },
@@ -1901,7 +1893,7 @@ fn is_constructor_val(vm: &Vm, val: JsValue) -> bool {
                 Some(crate::vm::NativeCallable::Bound { target, .. }) => cur = *target,
                 _ => return false,
             },
-            Some(HeapObject::Proxy(px)) if !px.revoked => cur = px.target,
+            Some(CellRef::Proxy(px)) if !px.revoked => cur = px.target,
             _ => return false,
         }
     }

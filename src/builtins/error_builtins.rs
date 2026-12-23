@@ -1,7 +1,6 @@
 //! Real ECMAScript `Error` constructors, `.stack`, `.cause`, and `Error.isError`.
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::HeapObject;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
@@ -35,10 +34,8 @@ fn get_prop_proto_chain(vm: &Vm, start: Handle, key: &str) -> Option<JsValue> {
         if let Some(v) = vm.heap.get_own_property(cur, key, &vm.shapes) {
             return Some(v);
         }
-        let HeapObject::Object(o) = vm.heap.get(cur)? else {
-            return None;
-        };
-        cur = o.proto?;
+        let o = vm.heap.obj(cur)?;
+        cur = o.proto()?;
     }
     None
 }
@@ -461,8 +458,8 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
     let (err_ctor, error_proto) = vm.create_constructor(Box::new(|vm, _this, args| {
         make_standard_error(vm, "Error", args)
     }))?;
-    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(error_proto) {
-        o.proto = Some(object_proto);
+    if let Some(mut o) = vm.heap.obj_mut(error_proto) {
+        o.set_proto(Some(object_proto));
     }
     vm.error_proto = Some(error_proto);
     vm.error_protos.insert("Error".into(), error_proto);
@@ -516,10 +513,10 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
     let err_name = vm.heap.alloc_string("Error")?;
     let err_msg = vm.heap.alloc_string("")?;
     let to_str = vm.alloc_builtin(error_to_string)?;
-    if let Some(to_str_nid) = to_str.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(to_str_nid) = to_str
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         set_ctor_meta(vm, to_str_nid, "toString", 0)?;
     }
     let _ = vm
@@ -532,17 +529,17 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         .heap
         .define_property(error_proto, "toString", to_str, non_enum, &mut vm.shapes)?;
     let stack_get = vm.alloc_builtin(error_stack_get)?;
-    if let Some(nid) = stack_get.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(nid) = stack_get
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         set_ctor_meta(vm, nid, "get stack", 0)?;
     }
     let stack_set = vm.alloc_builtin(error_stack_set)?;
-    if let Some(nid) = stack_set.as_handle().and_then(|h| match vm.heap.get(h) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    }) {
+    if let Some(nid) = stack_set
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
+    {
         set_ctor_meta(vm, nid, "set stack", 1)?;
     }
     vm.define_accessor(
@@ -553,16 +550,13 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         PropertyAttributes::new(false, false, true),
     )?;
 
-    let err_nid = match vm.heap.get(err_ctor) {
-        Some(HeapObject::NativeFn(id)) => Some(id.0),
-        _ => None,
-    };
+    let err_nid = vm.heap.native_fn(err_ctor).map(|id| id.0);
     if let Some(nid) = err_nid {
         let is_err_fn = vm.alloc_builtin(error_is_error)?;
-        let is_err_nid = match is_err_fn.as_handle().and_then(|h| vm.heap.get(h)) {
-            Some(HeapObject::NativeFn(id)) => Some(id.0),
-            _ => None,
-        };
+        let is_err_nid = is_err_fn
+            .as_handle()
+            .and_then(|h| vm.heap.native_fn(h))
+            .map(|id| id.0);
         if let Some(is_err_nid) = is_err_nid {
             set_ctor_meta(vm, is_err_nid, "isError", 1)?;
         }
@@ -592,8 +586,8 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let (sub_ctor, sub_proto) = vm.create_constructor(Box::new(move |vm, _this, args| {
             make_standard_error(vm, name, args)
         }))?;
-        if let Some(HeapObject::Object(o)) = vm.heap.get_mut(sub_proto) {
-            o.proto = Some(error_proto);
+        if let Some(mut o) = vm.heap.obj_mut(sub_proto) {
+            o.set_proto(Some(error_proto));
         }
         vm.error_protos.insert(name.into(), sub_proto);
         let n_val = vm.heap.alloc_string(name)?;
@@ -604,10 +598,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let _ = vm
             .heap
             .define_property(sub_proto, "message", m_val, non_enum, &mut vm.shapes)?;
-        let sub_nid = match vm.heap.get(sub_ctor) {
-            Some(HeapObject::NativeFn(id)) => Some(id.0),
-            _ => None,
-        };
+        let sub_nid = vm.heap.native_fn(sub_ctor).map(|id| id.0);
         if let Some(nid) = sub_nid {
             vm.native_protos.insert(nid, err_ctor);
             set_ctor_proto(vm, nid, sub_proto)?;
@@ -632,8 +623,8 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
                 make_suppressed_error(vm, args)
             }
         }))?;
-        if let Some(HeapObject::Object(o)) = vm.heap.get_mut(sub_proto) {
-            o.proto = Some(error_proto);
+        if let Some(mut o) = vm.heap.obj_mut(sub_proto) {
+            o.set_proto(Some(error_proto));
         }
         vm.error_protos.insert(name.into(), sub_proto);
         let n_val = vm.heap.alloc_string(name)?;
@@ -644,10 +635,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let _ = vm
             .heap
             .define_property(sub_proto, "message", m_val, non_enum, &mut vm.shapes)?;
-        let sub_nid = match vm.heap.get(sub_ctor) {
-            Some(HeapObject::NativeFn(id)) => Some(id.0),
-            _ => None,
-        };
+        let sub_nid = vm.heap.native_fn(sub_ctor).map(|id| id.0);
         if let Some(nid) = sub_nid {
             vm.native_protos.insert(nid, err_ctor);
             set_ctor_proto(vm, nid, sub_proto)?;

@@ -1,7 +1,7 @@
 //! Global `eval` and `Function` dynamic compilation builtins.
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::HeapObject;
+use crate::heap::{CellRef, HeapObject};
 use crate::property::{PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{NativeCallable, Vm};
@@ -85,8 +85,8 @@ fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         if !Vm::is_callable_value(c) {
             return Ok(JsValue::from_bool(false));
         }
-        let next = c.as_handle().and_then(|h| match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => match vm.natives.get(id.0 as usize) {
+        let next = c.as_handle().and_then(|h| match vm.heap.native_fn(h) {
+            Some(id) => match vm.natives.get(id.0 as usize) {
                 Some(NativeCallable::Bound { target, .. }) => Some(*target),
                 _ => None,
             },
@@ -108,8 +108,8 @@ fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         return Ok(JsValue::from_bool(false));
     }
     let proto_val = if let Some(ch) = c.as_handle()
-        && let Some(HeapObject::Function(f)) = vm.heap.get(ch)
-        && let Some(bag) = f.props
+        && let Some(f) = vm.heap.func(ch)
+        && let Some(bag) = f.props()
         && let Some(res) = read_own_prop_with_getter(vm, bag, "prototype", c)?
     {
         res
@@ -136,21 +136,21 @@ fn function_has_instance(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
                 )
             })
         } else {
-            match vm.heap.get(cur_h) {
-                Some(HeapObject::Object(o)) => o.proto,
-                Some(HeapObject::Array(_)) => vm.array_proto,
-                Some(HeapObject::Function(f)) => f.proto.or(vm.function_proto),
-                Some(HeapObject::NativeFn(id)) => {
+            match vm.heap.cell(cur_h) {
+                Some(CellRef::Object(o)) => o.proto(),
+                Some(CellRef::Array(_)) => vm.array_proto,
+                Some(CellRef::Function(f)) => f.proto().or(vm.function_proto),
+                Some(CellRef::NativeFn(id)) => {
                     vm.native_protos.get(&id.0).copied().or(vm.function_proto)
                 }
-                Some(HeapObject::Map(_)) => vm.map_proto,
-                Some(HeapObject::Set(_)) => vm.set_proto,
-                Some(HeapObject::RegExp(_)) => vm.regexp_proto,
-                Some(HeapObject::Promise(_)) => vm.promise_proto,
-                Some(HeapObject::ArrayBuffer(_)) => vm.array_buffer_proto,
-                Some(HeapObject::SharedArrayBuffer(_)) => vm.shared_array_buffer_proto,
-                Some(HeapObject::DataView(_)) => vm.data_view_proto,
-                Some(HeapObject::TypedArray(ta)) => vm
+                Some(CellRef::Map(_)) => vm.map_proto,
+                Some(CellRef::Set(_)) => vm.set_proto,
+                Some(CellRef::RegExp(_)) => vm.regexp_proto,
+                Some(CellRef::Promise(_)) => vm.promise_proto,
+                Some(CellRef::ArrayBuffer(_)) => vm.array_buffer_proto,
+                Some(CellRef::SharedArrayBuffer(_)) => vm.shared_array_buffer_proto,
+                Some(CellRef::DataView(_)) => vm.data_view_proto,
+                Some(CellRef::TypedArray(ta)) => vm
                     .typed_array_protos
                     .get(ta.kind as usize)
                     .copied()
@@ -177,9 +177,9 @@ fn read_own_prop_with_getter(
     name: &str,
     receiver: JsValue,
 ) -> EcmaResult<Option<JsValue>> {
-    let (val, getter) = match vm.heap.get(bag) {
-        Some(HeapObject::Object(o)) => {
-            if let Some(dict) = o.dict.as_ref() {
+    let (val, getter) = match vm.heap.obj(bag) {
+        Some(o) => {
+            if let Some(dict) = o.dict() {
                 let Some(idx) = dict.get_index(name) else {
                     return Ok(None);
                 };
@@ -195,10 +195,10 @@ fn read_own_prop_with_getter(
                     return Ok(None);
                 }
             } else {
-                let Some(slot) = vm.shapes.lookup(o.shape, name) else {
+                let Some(slot) = vm.shapes.lookup(o.shape(), name) else {
                     return Ok(None);
                 };
-                if let Some(desc) = o.descriptors.as_ref().and_then(|d| d.get(&slot))
+                if let Some(desc) = o.descriptor(slot)
                     && let PropertyKind::Accessor { getter, .. } = desc.kind
                 {
                     (None, Some(getter))
@@ -486,16 +486,16 @@ pub(crate) fn create_dynamic_function(
                     proto_desc,
                     &mut vm.shapes,
                 )?;
-                if let Some(HeapObject::Function(f)) = vm.heap.get_mut(fh) {
-                    f.prototype = Some(inst_proto);
-                    f.has_lazy_proto = false;
+                if let Some(mut f) = vm.heap.func_mut(fh) {
+                    f.set_prototype(Some(inst_proto));
+                    f.set_has_lazy_proto(false);
                 }
                 vm.heap.write_barrier(fh.index() as usize);
             }
             DynamicFnKind::Async => {
-                if let Some(HeapObject::Function(f)) = vm.heap.get_mut(fh) {
-                    f.prototype = None;
-                    f.has_lazy_proto = false;
+                if let Some(mut f) = vm.heap.func_mut(fh) {
+                    f.set_prototype(None);
+                    f.set_has_lazy_proto(false);
                 }
             }
             DynamicFnKind::Normal => {}

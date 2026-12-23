@@ -98,8 +98,8 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.async_generator_proto = Some(async_gen_proto);
     generator::install(vm, gen_proto, async_gen_proto)?;
     disposable::install_async_iterator_dispose(vm, async_gen_proto)?;
-    if let Some(HeapObject::Object(o)) = vm.heap.get_mut(gen_proto) {
-        o.proto = Some(iter_proto);
+    if let Some(mut o) = vm.heap.obj_mut(gen_proto) {
+        o.set_proto(Some(iter_proto));
     }
     object_math::install_math(vm, obj_proto)?;
     object_math::install_console(vm, obj_proto)?;
@@ -182,7 +182,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         {
             if let Ok(ctor_val) = vm.get_property(JsValue::from_handle(fn_proto), "constructor")
                 && let Some(ctor_h) = ctor_val.as_handle()
-                && let Some(HeapObject::NativeFn(id)) = vm.heap.get(ctor_h)
+                && let Some(id) = vm.heap.native_fn(ctor_h)
             {
                 vm.native_protos.insert(id.0, func_ctor_h);
             }
@@ -233,7 +233,7 @@ fn set_native_fn_meta(vm: &mut Vm, val: JsValue, name: &str, length: i32) -> Ecm
     let Some(h) = val.as_handle() else {
         return Ok(());
     };
-    let Some(HeapObject::NativeFn(id)) = vm.heap.get(h) else {
+    let Some(id) = vm.heap.native_fn(h) else {
         return Ok(());
     };
     let nid = id.0;
