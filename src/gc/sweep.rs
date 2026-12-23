@@ -6,7 +6,7 @@
 
 use super::block::{BlockUse, SweepState, block_start};
 use super::collector::Gc;
-use super::header::{CellState, word0_kind, word0_state_bits};
+use super::header::{CellState, HEADER_WORDS, word0_kind, word0_state_bits};
 use super::policy::Collection;
 use super::size_class::SizeClass;
 use super::trace::GcHost;
@@ -47,7 +47,8 @@ impl Gc {
                 SweepState::Swept => false,
             };
             if dead {
-                host.cell_freed(cell, word0_kind(word0));
+                let payload_word = self.arena.read(cell, HEADER_WORDS);
+                host.cell_freed(cell, word0_kind(word0), payload_word);
                 self.arena.write(cell, 0, 0);
                 self.arena.write(cell, 1, 0);
                 self.stats.cells_freed += 1;
@@ -106,7 +107,8 @@ impl Gc {
                 Collection::Full => !meta.is_marked(0),
             };
             if dead {
-                host.cell_freed(cell, word0_kind(word0));
+                let payload_word = self.arena.read(cell, HEADER_WORDS);
+                host.cell_freed(cell, word0_kind(word0), payload_word);
                 self.arena.write(cell, 0, 0);
                 self.arena.write(cell, 1, 0);
                 self.stats.cells_freed += 1;

@@ -347,14 +347,6 @@ pub struct SideTables {
     /// Iterator helper payloads (`HeapKind::Iterator`).
     pub iterators: SlotTable<JsIterator>,
 
-    /// Reverse map from arena cell offset to its `SlotTable` payload index.
-    ///
-    /// Populated only for cells whose payload lives in a `SlotTable` (not
-    /// `Object`, `Context`, or `KIND_SLOTS`). Allows
-    /// [`crate::gc::GcHost::cell_freed`] to reclaim the payload without an
-    /// arena reference.
-    pub payload_index: FxHashMap<u32, u32>,
-
     /// Sparse embedder host data attached to ordinary objects (keyed by cell offset).
     pub host_data: FxHashMap<u32, Box<dyn HostData>>,
     /// Sparse embedder internal slots (keyed by cell offset).
@@ -374,9 +366,7 @@ pub struct SideTables {
 
 impl std::fmt::Debug for SideTables {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SideTables")
-            .field("payload_index_len", &self.payload_index.len())
-            .finish()
+        f.debug_struct("SideTables").finish()
     }
 }
 
@@ -385,18 +375,6 @@ impl SideTables {
     #[inline]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Associates arena `cell_offset` with its side-table `payload_idx`.
-    #[inline]
-    pub fn bind_payload(&mut self, cell_offset: u32, payload_idx: u32) {
-        self.payload_index.insert(cell_offset, payload_idx);
-    }
-
-    /// Looks up the side-table `payload_idx` for `cell_offset`.
-    #[inline]
-    pub fn payload_of(&self, cell_offset: u32) -> Option<u32> {
-        self.payload_index.get(&cell_offset).copied()
     }
 
     /// Takes a recycled array element vector if available, or returns an empty `Vec`.
@@ -550,13 +528,12 @@ impl SideTables {
             }
         }
         self.freed_side_bytes = self.freed_side_bytes.saturating_add(freed_bytes);
-        self.clear_sparse_for(cell_offset);
-    }
-
-    /// Removes `cell_offset` from `payload_index` and frees its payload and sparse maps.
-    pub fn free_cell_by_offset(&mut self, cell_offset: u32, kind: u8) {
-        let payload_idx = self.payload_index.remove(&cell_offset).unwrap_or(0);
-        self.free_cell(cell_offset, kind, payload_idx);
+        if !matches!(
+            heap_kind_from_u8(kind),
+            Some(HeapKind::String | HeapKind::BigInt | HeapKind::Context | HeapKind::Symbol)
+        ) {
+            self.clear_sparse_for(cell_offset);
+        }
     }
 
     /// Drops any sparse per-handle metadata attached to `cell_offset`.
@@ -624,11 +601,11 @@ impl GcHost for SweepHost<'_> {
 
     fn trace_cell(&mut self, _arena: &Arena, _cell: u32, _kind: u8, _tracer: &mut Tracer<'_>) {}
 
-    fn cell_freed(&mut self, cell: u32, kind: u8) {
+    fn cell_freed(&mut self, cell: u32, kind: u8, payload_word: u64) {
         if kind == KIND_SLOTS {
             return;
         }
-        self.0.free_cell_by_offset(cell, kind);
+        self.0.free_cell(cell, kind, payload_word as u32);
     }
 }
 

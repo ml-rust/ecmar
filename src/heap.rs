@@ -1973,14 +1973,15 @@ impl Heap {
     pub(crate) fn can_minor_collect(&self) -> bool {
         self.max_heap_bytes > 0
             && self.live_bytes() < self.next_full_trigger
-            && self.gc.allocated_since_gc() > 0
+            && self.gc.should_collect() == Some(Collection::Minor)
     }
 
     /// Returns `true` when young allocations or live bytes reach their collection threshold.
     #[inline]
     pub fn should_collect(&self) -> bool {
         self.max_heap_bytes > 0
-            && (self.gc.should_collect().is_some() || self.live_bytes() >= self.next_full_trigger)
+            && (self.gc.should_collect() == Some(Collection::Minor)
+                || self.live_bytes() >= self.next_full_trigger)
     }
 
     /// Checks whether adding `extra` bytes would exceed `max_heap_bytes`.
@@ -2024,7 +2025,6 @@ impl Heap {
         let cell = self.alloc_arena_cell(arena_store::PAYLOAD_CELL_WORDS, init)?;
         self.gc
             .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, payload_idx as u64);
-        self.tables.bind_payload(cell, payload_idx);
         self.side_bytes = self.side_bytes.saturating_add(side_cost);
         Ok(Handle::new(kind, cell))
     }
@@ -2109,7 +2109,6 @@ impl Heap {
                 if let Some(elems) = self.tables.arrays.get(idx) {
                     arena_store::sync_array_cell(&mut self.gc, cell, elems);
                 }
-                self.tables.bind_payload(cell, idx);
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 Ok(Handle::new(HeapKind::Array, cell))
             }
@@ -2136,7 +2135,6 @@ impl Heap {
                     .write_raw(cell, 1, crate::gc::header::encode_word1(proto, ctx));
                 self.gc
                     .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
-                self.tables.bind_payload(cell, idx);
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 Ok(Handle::new(HeapKind::Function, cell))
             }
@@ -2162,7 +2160,6 @@ impl Heap {
                     .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
                 self.gc
                     .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET, flat_ascii_ptr);
-                self.tables.bind_payload(cell, idx);
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 Ok(Handle::new(HeapKind::String, cell))
             }
@@ -2268,7 +2265,6 @@ impl Heap {
                     })?;
                 self.gc
                     .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
-                self.tables.bind_payload(cell, idx);
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
                 Ok(Handle::new(HeapKind::TypedArray, cell))

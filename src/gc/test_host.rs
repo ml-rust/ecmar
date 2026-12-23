@@ -86,7 +86,7 @@ impl GcHost for TestHost {
         }
     }
 
-    fn cell_freed(&mut self, cell: u32, kind: u8) {
+    fn cell_freed(&mut self, cell: u32, kind: u8, _payload_word: u64) {
         self.freed.push((cell, kind));
         self.weak_cells.retain(|&w| w != cell);
         self.ephemerons.retain(|&e| e != cell);

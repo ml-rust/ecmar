@@ -4418,7 +4418,7 @@ impl Vm {
 
     /// Minimum Baseline call count before a loopy function may promote to Cranelift.
     #[cfg(feature = "jit")]
-    pub(crate) const BASELINE_LOOP_TIER_UP_MIN_CALLS: u32 = 2;
+    pub(crate) const BASELINE_LOOP_TIER_UP_MIN_CALLS: u32 = 1;
 
     /// Minimum accumulated work (`fast_execs + proto_backedge_work`) before a
     /// Baseline-compiled loopy function may promote to Cranelift.
@@ -5139,6 +5139,29 @@ impl Vm {
         if entry_tier == JitCodeTier::Baseline && ctx_baseline_osr_budget < u64::MAX {
             let delta = (u64::MAX - ctx_baseline_osr_budget).min(u64::from(u32::MAX)) as u32;
             self.add_proto_backedge_work(proto_id, delta);
+            let should_promote = self
+                .jit_table
+                .get(proto_id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| {
+                    !e.disabled
+                        && !e.optimized
+                        && e.tier == JitCodeTier::Baseline
+                        && (self.sync_jit || !e.bg_pending)
+                        && self.baseline_tier_up_ready(
+                            proto_id,
+                            self.protos
+                                .get(proto_id as usize)
+                                .is_some_and(|p| p.has_loop),
+                            self.protos
+                                .get(proto_id as usize)
+                                .map_or(0, |p| p.code.len()),
+                            e.fast_execs,
+                        )
+                });
+            if should_promote {
+                self.maybe_compile_native_jit(proto_id);
+            }
         }
 
         let deopt_outer_pc = |fallback: u32| -> u32 {
@@ -5227,9 +5250,9 @@ impl Vm {
             return None;
         }
         let h = cmp_fn.as_handle()?;
-        let (proto_id, bound_this) = match self.heap.cell(h)? {
-            CellRef::Function(f) if f.context().is_none() && f.bound_new_target().is_none() => {
-                (f.proto_id(), f.bound_this())
+        let (proto_id, bound_this, fn_context) = match self.heap.cell(h)? {
+            CellRef::Function(f) if f.bound_new_target().is_none() => {
+                (f.proto_id(), f.bound_this(), f.context())
             }
             _ => return None,
         };
@@ -5354,6 +5377,8 @@ impl Vm {
         frame.flags = crate::vm::FRAME_JIT;
         frame.callee = cmp_fn;
         frame.argc = 2;
+        frame.set_context(fn_context);
+        let context_bits = fn_context.map_or(0, |c| JsValue::from_handle(c).to_bits());
         self.frames.push(frame);
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
@@ -5405,7 +5430,7 @@ impl Vm {
             reg_stack_cap,
             global_this_bits,
             vm_frames_depth: self.frames.len() as u32,
-            context_bits: 0,
+            context_bits,
             fast_status: 0,
             deopt_site_id: u32::MAX,
             pending_error: None,
@@ -8569,11 +8594,11 @@ mod jit_deopt_tests {
 
         // Cold loopy functions stay on Baseline until combined work reaches threshold.
         assert!(!Vm::is_baseline_loop_tier_up_ready(false, 4, 10));
-        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 2, 100));
+        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 1, 100));
         assert!(!Vm::is_baseline_loop_tier_up_ready(false, 100, 155));
 
         // Warmed-up loopy functions promote once both call floor and combined work pass.
-        assert!(Vm::is_baseline_loop_tier_up_ready(false, 2, 254));
+        assert!(Vm::is_baseline_loop_tier_up_ready(false, 1, 255));
         assert!(Vm::is_baseline_loop_tier_up_ready(false, 4, 252));
         assert!(Vm::is_baseline_loop_tier_up_ready(false, 176, 80));
         assert!(Vm::is_baseline_loop_tier_up_ready(false, 256, 0));

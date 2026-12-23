@@ -705,10 +705,10 @@ impl GcHost for HeapGcHost<'_> {
         self.pending_ephemerons.clear();
     }
 
-    fn cell_freed(&mut self, cell: u32, kind: u8) {
+    fn cell_freed(&mut self, cell: u32, kind: u8, payload_word: u64) {
         if kind == KIND_SLOTS {
             return;
         }
-        self.tables.free_cell_by_offset(cell, kind);
+        self.tables.free_cell(cell, kind, payload_word as u32);
     }
 }
