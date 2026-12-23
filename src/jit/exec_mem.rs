@@ -374,13 +374,23 @@ impl ExecMem {
     /// `ctx` must point to a valid, aligned `JitContext` whose `vm`, `regs_ptr`, and
     /// `helpers` remain valid throughout execution. No conflicting Rust `&JitContext`
     /// or `&mut JitContext` reference may be held across this call.
-    pub unsafe fn call_raw(&self, ctx: *mut crate::jit::JitContext) -> i32 {
+    /// Invokes the compiled entry point with a raw [`JitContext`](crate::jit::JitContext)
+    /// pointer and reads `(status, out_bits, resume_pc)` on return.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn call_raw_with_out(&self, ctx: *mut crate::jit::JitContext) -> (i32, u64, u32) {
+        if ctx.is_null() {
+            return (crate::jit::JIT_STATUS_ERROR, 0, 0);
+        }
         // SAFETY: `self` can only be constructed by the trusted Cranelift compiler with a
         // valid native `JitEntryFn` at offset 0.
         let entry: JitEntryFn =
             unsafe { std::mem::transmute::<*const u8, JitEntryFn>(self.as_ptr()) };
-        // SAFETY: Guaranteed by caller.
-        unsafe { entry(ctx) }
+        // SAFETY: Caller guarantees `ctx` is valid, aligned, and has no conflicting Rust
+        // borrow held across the call.
+        let status = unsafe { entry(ctx) };
+        // SAFETY: Execution has returned; no helper holds a borrow into `ctx`.
+        let (out_bits, resume_pc) = unsafe { ((*ctx).out_bits, (*ctx).resume_pc) };
+        (status, out_bits, resume_pc)
     }
 }
 

@@ -4185,8 +4185,13 @@ impl Vm {
             baseline_osr_budget,
         );
         let outcome = compiled.execute_raw(ctx_ptr);
-        let (ctx_fuel, _ctx_ic_hits, _ctx_deopt_site_id, ctx_baseline_osr_budget, mut ctx_pending_error) =
-            self.end_jit_entry(saved);
+        let (
+            ctx_fuel,
+            _ctx_ic_hits,
+            _ctx_deopt_site_id,
+            ctx_baseline_osr_budget,
+            mut ctx_pending_error,
+        ) = self.end_jit_entry(saved);
 
         let restore_frame = |vm: &mut Vm, resume_pc: u32| {
             if let Some(frame) = vm.frames.get_mut(frame_idx) {
@@ -4408,7 +4413,7 @@ impl Vm {
 
     /// Minimum Baseline call count before a loopy function may promote to Cranelift.
     #[cfg(feature = "jit")]
-    pub(crate) const BASELINE_LOOP_TIER_UP_MIN_CALLS: u32 = 4;
+    pub(crate) const BASELINE_LOOP_TIER_UP_MIN_CALLS: u32 = 2;
 
     /// Minimum accumulated work (`fast_execs + proto_backedge_work`) before a
     /// Baseline-compiled loopy function may promote to Cranelift.
@@ -4867,7 +4872,10 @@ impl Vm {
         context_bits: u64,
         resume_pc: u32,
         baseline_osr_budget: u64,
-    ) -> (Option<crate::jit::SavedJitEntry>, *mut crate::jit::JitContext) {
+    ) -> (
+        Option<crate::jit::SavedJitEntry>,
+        *mut crate::jit::JitContext,
+    ) {
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
@@ -4888,7 +4896,9 @@ impl Vm {
         let was_nested = self.jit_ctx_depth > 0;
         self.jit_ctx_depth += 1;
 
-        let ctx = self.jit_ctx.as_deref_mut().expect("jit_ctx initialized");
+        let Some(ctx) = self.jit_ctx.as_deref_mut() else {
+            return (None, std::ptr::null_mut());
+        };
         let saved = if was_nested {
             Some(ctx.save_entry())
         } else {
@@ -4942,16 +4952,18 @@ impl Vm {
         saved: Option<crate::jit::SavedJitEntry>,
     ) -> (u64, u64, u32, u64, Option<EcmaError>) {
         self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
-        let (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error) = {
-            let ctx = self.jit_ctx.as_deref_mut().expect("jit_ctx initialized");
-            (
-                ctx.fuel,
-                ctx.ic_hits,
-                ctx.deopt_site_id,
-                ctx.baseline_osr_budget,
-                ctx.pending_error.take(),
-            )
-        };
+        let (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error) =
+            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                (
+                    ctx.fuel,
+                    ctx.ic_hits,
+                    ctx.deopt_site_id,
+                    ctx.baseline_osr_budget,
+                    ctx.pending_error.take(),
+                )
+            } else {
+                (self.fuel, 0, u32::MAX, 0, None)
+            };
         self.fuel = fuel;
         self.stats.ic_hits += ic_hits;
         self.stats.native_jit_executions += 1;
@@ -4970,24 +4982,31 @@ impl Vm {
             let reg_stack_cap = self.reg_stack.len();
             let global_this_bits = self.global_this.to_bits();
             let cur_fuel = self.fuel;
-            let ctx = self.jit_ctx.as_deref_mut().expect("jit_ctx initialized");
-            ctx.restore_entry(saved);
-            ctx.fuel = cur_fuel;
-            ctx.fast_meta_ptr = fast_meta_ptr;
-            ctx.fast_meta_len = fast_meta_len;
-            ctx.inline_slots_ptr = inline_slots_ptr;
-            ctx.slot_gen_ptr = slot_gen_ptr;
-            ctx.global_ics_ptr = global_ics_ptr;
-            ctx.global_ics_len = global_ics_len;
-            ctx.direct_targets_ptr = direct_targets_ptr;
-            ctx.direct_targets_len = direct_targets_len;
-            ctx.frame_stack = frame_stack;
-            ctx.reg_stack_base_ptr = reg_stack_base_ptr;
-            ctx.reg_stack_cap = reg_stack_cap;
-            ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(saved_reg_base);
-            ctx.global_this_bits = global_this_bits;
+            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                ctx.restore_entry(saved);
+                ctx.fuel = cur_fuel;
+                ctx.fast_meta_ptr = fast_meta_ptr;
+                ctx.fast_meta_len = fast_meta_len;
+                ctx.inline_slots_ptr = inline_slots_ptr;
+                ctx.slot_gen_ptr = slot_gen_ptr;
+                ctx.global_ics_ptr = global_ics_ptr;
+                ctx.global_ics_len = global_ics_len;
+                ctx.direct_targets_ptr = direct_targets_ptr;
+                ctx.direct_targets_len = direct_targets_len;
+                ctx.frame_stack = frame_stack;
+                ctx.reg_stack_base_ptr = reg_stack_base_ptr;
+                ctx.reg_stack_cap = reg_stack_cap;
+                ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(saved_reg_base);
+                ctx.global_this_bits = global_this_bits;
+            }
         }
-        (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error)
+        (
+            fuel,
+            ic_hits,
+            deopt_site_id,
+            baseline_osr_budget,
+            pending_error,
+        )
     }
 
     #[cfg(feature = "jit")]
@@ -5101,8 +5120,17 @@ impl Vm {
             u64::MAX,
         );
         let outcome = compiled.execute_raw(ctx_ptr);
-        let (_ctx_fuel, _ctx_ic_hits, ctx_deopt_site_id, _ctx_baseline_osr_budget, mut ctx_pending_error) =
-            self.end_jit_entry(saved);
+        let (
+            _ctx_fuel,
+            _ctx_ic_hits,
+            ctx_deopt_site_id,
+            ctx_baseline_osr_budget,
+            mut ctx_pending_error,
+        ) = self.end_jit_entry(saved);
+        if entry_tier == JitCodeTier::Baseline && ctx_baseline_osr_budget < u64::MAX {
+            let delta = (u64::MAX - ctx_baseline_osr_budget).min(u64::from(u32::MAX)) as u32;
+            self.add_proto_backedge_work(proto_id, delta);
+        }
 
         let deopt_outer_pc = |fallback: u32| -> u32 {
             if ctx_deopt_site_id != u32::MAX
@@ -5288,11 +5316,7 @@ impl Vm {
             })?;
         let _ = param_count;
         self.ensure_jit_ctx_initialized()?;
-        let typeof_bits = self
-            .jit_ctx
-            .as_ref()
-            .expect("jit_ctx initialized")
-            .typeof_bits;
+        let typeof_bits = self.jit_ctx.as_ref()?.typeof_bits;
         self.heap.enable_fast_meta();
         self.ensure_jit_reg_headroom();
         if self.frames.len() >= self.max_call_depth {
@@ -8532,10 +8556,11 @@ mod jit_deopt_tests {
 
         // Cold loopy functions stay on Baseline until combined work reaches threshold.
         assert!(!Vm::is_baseline_loop_tier_up_ready(false, 4, 10));
-        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 3, 1000));
+        assert!(!Vm::is_baseline_loop_tier_up_ready(false, 2, 100));
         assert!(!Vm::is_baseline_loop_tier_up_ready(false, 100, 155));
 
         // Warmed-up loopy functions promote once both call floor and combined work pass.
+        assert!(Vm::is_baseline_loop_tier_up_ready(false, 2, 254));
         assert!(Vm::is_baseline_loop_tier_up_ready(false, 4, 252));
         assert!(Vm::is_baseline_loop_tier_up_ready(false, 176, 80));
         assert!(Vm::is_baseline_loop_tier_up_ready(false, 256, 0));
@@ -8588,16 +8613,13 @@ mod jit_deopt_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(res);
-        realm
-            .vm()
-            .bg_has_completed
-            .store(true, Ordering::Release);
+        realm.vm().bg_has_completed.store(true, Ordering::Release);
         realm.vm_mut().poll_bg_compilations();
         assert_eq!(realm.vm().bg_in_flight, cap - 1);
 
         // Cancelled jobs are rejected by `enqueue` and pruned by `pop_highest_priority`.
-        let make_job = |realm_id: u64, cancel: Arc<AtomicBool>, priority: u8| {
-            crate::jit::bg::BgCompileJob {
+        let make_job =
+            |realm_id: u64, cancel: Arc<AtomicBool>, priority: u8| crate::jit::bg::BgCompileJob {
                 realm_id,
                 cancel,
                 has_completed: Arc::new(AtomicBool::new(false)),
@@ -8613,10 +8635,13 @@ mod jit_deopt_tests {
                 ic_epoch: 0,
                 object_proto_clean: true,
                 has_fuel_limit: false,
-            }
-        };
+            };
         let cancelled = Arc::new(AtomicBool::new(true));
-        assert!(!crate::jit::bg::enqueue(make_job(999, Arc::clone(&cancelled), 1)));
+        assert!(!crate::jit::bg::enqueue(make_job(
+            999,
+            Arc::clone(&cancelled),
+            1
+        )));
 
         let live = Arc::new(AtomicBool::new(false));
         let mut queue = vec![

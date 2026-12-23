@@ -233,16 +233,10 @@ impl CompiledNativeFn {
     /// dynamic per-entry fields around this call and must not hold a live
     /// `&mut JitContext` reference across it.
     pub fn execute_raw(&self, ctx: *mut JitContext) -> JitOutcome {
-        // SAFETY: Caller ensures `ctx` is valid, aligned, and has no conflicting Rust
-        // borrow held across the call.
-        let status = unsafe { self.mem.call_raw(ctx) };
-        // SAFETY: Execution has returned; no helper holds a borrow into `ctx`.
-        let (out_bits, resume_pc) = unsafe { ((*ctx).out_bits, (*ctx).resume_pc) };
+        let (status, out_bits, resume_pc) = self.mem.call_raw_with_out(ctx);
         match status {
             JIT_STATUS_OK_INT => JitOutcome::Value(out_bits),
-            JIT_STATUS_OK_BOOL => {
-                JitOutcome::Value(JsValue::from_bool(out_bits != 0).to_bits())
-            }
+            JIT_STATUS_OK_BOOL => JitOutcome::Value(JsValue::from_bool(out_bits != 0).to_bits()),
             JIT_STATUS_OK_UNDEF => JitOutcome::Value(JsValue::undefined().to_bits()),
             JIT_STATUS_FUEL_EXHAUSTED => JitOutcome::FuelExhausted { resume_pc },
             JIT_STATUS_ERROR => JitOutcome::Error { resume_pc },

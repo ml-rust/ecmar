@@ -1279,8 +1279,6 @@ impl Vm {
                     *gc_interval = 64;
                 }
             }
-        }
-        if (ticks & 1023) == 0 {
             self.check_watchdog()?;
         }
         Ok(())
@@ -1403,46 +1401,42 @@ impl Vm {
                     }
                     Ok(None)
                 }
-                OpCode::LoadConst { dst, idx } => {
-                    match constants.get(idx as usize) {
-                        Some(Constant::Number(n)) => {
-                            let val = JsValue::from_f64(*n);
+                OpCode::LoadConst { dst, idx } => match constants.get(idx as usize) {
+                    Some(Constant::Number(n)) => {
+                        let val = JsValue::from_f64(*n);
+                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                        {
+                            *slot = val;
+                        }
+                        Ok(None)
+                    }
+                    Some(Constant::String(_)) => {
+                        self.frames[frame_idx].ip = ip;
+                        let res = self.get_or_alloc_const_string(proto_id, u32::from(idx));
+                        res.map(|h| {
+                            let val = JsValue::from_handle(h);
                             if let Some(slot) =
                                 self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
                             {
                                 *slot = val;
                             }
-                            Ok(None)
-                        }
-                        Some(Constant::String(_)) => {
-                            self.frames[frame_idx].ip = ip;
-                            let res = self.get_or_alloc_const_string(proto_id, u32::from(idx));
-                            res.map(|h| {
-                                let val = JsValue::from_handle(h);
-                                if let Some(slot) =
-                                    self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                                {
-                                    *slot = val;
-                                }
-                                None
-                            })
-                        }
-                        None => {
-                            if let Some(slot) =
-                                self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                            {
-                                *slot = JsValue::undefined();
-                            }
-                            Ok(None)
-                        }
-                        _ => {
-                            self.frames[frame_idx].ip = ip;
-                            let r = self.exec_one(frame_idx, proto_id, op);
-                            ip = self.frames[frame_idx].ip;
-                            r
-                        }
+                            None
+                        })
                     }
-                }
+                    None => {
+                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                        {
+                            *slot = JsValue::undefined();
+                        }
+                        Ok(None)
+                    }
+                    _ => {
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_one(frame_idx, proto_id, op);
+                        ip = self.frames[frame_idx].ip;
+                        r
+                    }
+                },
                 OpCode::GetGlobal { dst, name_idx } => {
                     let p_idx = proto_id as usize;
                     let n_idx = name_idx as usize;
