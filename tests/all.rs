@@ -3726,6 +3726,26 @@ fn bg_jit_compiles_and_executes_async() -> ecmar::EcmaResult<()> {
     Ok(())
 }
 
+/// A typed loop that deoptimizes right after `+` must keep the string that `+` produced
+/// instead of the register's stale unboxed number.
+#[cfg(feature = "jit")]
+#[test]
+fn osr_deopt_after_add_keeps_string_result() -> ecmar::EcmaResult<()> {
+    // The optimizing compile runs in the background, so retry until it was reached.
+    for _ in 0..20 {
+        let mut realm = Realm::new()?;
+        let val = realm.eval(
+            r#"var s = ""; for (var i = 0; i < 60000; i++) { s = s + "abcd"; }
+               s.slice(0, 8) + "|" + s.length;"#,
+        )?;
+        assert_eq!(realm.format_value(val), "abcdabcd|240000");
+        if realm.stats().jit_tier2_compiles > 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "jit")]
 #[test]
 fn bg_jit_rapid_realm_drop_cancellation() -> ecmar::EcmaResult<()> {

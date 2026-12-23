@@ -1265,6 +1265,38 @@ impl<'a> IrState<'a> {
         builder.ins().jump(self.bailout_block, &[]);
     }
 
+    /// Deoptimizes because `val`, the result just computed for `reg`, does not fit the
+    /// register's unboxed representation. The interpreter resumes after the operation, so
+    /// `val` must replace the stale unboxed value that the flush wrote for `reg`.
+    fn jump_deopt_with_result(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        reg: u16,
+        val: Value,
+        pc: u32,
+    ) {
+        if self.current_deopt_rewind_pc.get().is_some() {
+            // The interpreter re-executes the operation and recomputes `reg`.
+            self.jump_deopt(builder, pc);
+            return;
+        }
+        self.emit_flush_regs(builder, self.live_mask(pc));
+        let regs_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            val,
+            regs_ptr,
+            (usize::from(reg) * 8) as i32,
+        );
+        self.set_resume_pc(builder, pc);
+        builder.ins().jump(self.bailout_block, &[]);
+    }
+
     fn check_helper_error(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
         let has_err = builder.ins().load(
             types::I32,
@@ -1507,12 +1539,14 @@ impl<'a> IrState<'a> {
             let deopt_here = builder.create_block();
             builder.ins().brif(is_i, ok_blk, &[], deopt_here, &[]);
             builder.switch_to_block(deopt_here);
-            self.jump_deopt(builder, pc);
+            self.jump_deopt_with_result(builder, reg, val, pc);
             builder.switch_to_block(ok_blk);
             let iv = builder.ins().ireduce(types::I32, val);
             builder.def_var(i32_var, iv);
         } else if let Some(f64_var) = self.active_f64_var(reg) {
-            self.unbox_number_to_var(builder, val, f64_var, pc);
+            self.unbox_number_to_var_or(builder, val, f64_var, |builder| {
+                self.jump_deopt_with_result(builder, reg, val, pc);
+            });
         } else if let Some(var) = self.val_var(idx) {
             builder.def_var(var, val);
         } else {
@@ -1616,6 +1650,19 @@ impl<'a> IrState<'a> {
         out_var: Variable,
         deopt_pc: u32,
     ) {
+        self.unbox_number_to_var_or(builder, val, out_var, |builder| {
+            self.jump_deopt(builder, deopt_pc);
+        });
+    }
+
+    /// Unboxes `val` into `out_var`, emitting `deopt` when it is not a number.
+    fn unbox_number_to_var_or(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        val: Value,
+        out_var: Variable,
+        deopt: impl FnOnce(&mut FunctionBuilder<'_>),
+    ) {
         let int_flag = self.is_int(builder, val);
         let int_blk = builder.create_block();
         let not_int_blk = builder.create_block();
@@ -1640,7 +1687,7 @@ impl<'a> IrState<'a> {
         builder.ins().jump(cont, &[]);
 
         builder.switch_to_block(deopt_here);
-        self.jump_deopt(builder, deopt_pc);
+        deopt(builder);
 
         builder.switch_to_block(cont);
     }
