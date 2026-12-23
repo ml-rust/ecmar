@@ -352,6 +352,80 @@ impl Vm {
                         }
                         return self.call_value(t, this, &full_args);
                     }
+                    NativeCallable::PromiseResolve { promise, resolved } => {
+                        let p = *promise;
+                        let already = resolved.replace(true);
+                        if let Some(slot_back) = self.natives.get_mut(id) {
+                            *slot_back = callable;
+                        }
+                        if already {
+                            return Ok(JsValue::undefined());
+                        }
+                        let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+                        if let Some(inner) = val.as_handle()
+                            && !matches!(
+                                inner.kind(),
+                                HeapKind::String
+                                    | HeapKind::Symbol
+                                    | HeapKind::BigInt
+                                    | HeapKind::Object
+                                    | HeapKind::Function
+                                    | HeapKind::Proxy
+                                    | HeapKind::Promise
+                            )
+                        {
+                            let is_pending = matches!(
+                                self.heap.get(p),
+                                Some(HeapObject::Promise(pr))
+                                    if matches!(pr.state, crate::heap::PromiseState::Pending)
+                            );
+                            if is_pending {
+                                let root_mark = self.save_roots();
+                                self.push_root(JsValue::from_handle(p));
+                                self.push_root(val);
+                                let then_res = self.get_property(val, "then");
+                                self.restore_roots(root_mark);
+                                match then_res {
+                                    Ok(then_val) if Self::is_callable_value(then_val) => {
+                                        self.microtasks.push_back(
+                                            crate::vm::Microtask::ResolveThenable {
+                                                promise: p,
+                                                thenable: val,
+                                                then_fn: then_val,
+                                            },
+                                        );
+                                        return Ok(JsValue::undefined());
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        let reason =
+                                            if let Some(exc) = self.pending_exception.take() {
+                                                exc
+                                            } else {
+                                                self.error_to_js_value(&err)?
+                                            };
+                                        self.reject_promise(p, reason);
+                                        return Ok(JsValue::undefined());
+                                    }
+                                }
+                            }
+                        }
+                        self.fulfill_promise(p, val);
+                        return Ok(JsValue::undefined());
+                    }
+                    NativeCallable::PromiseReject { promise, resolved } => {
+                        let p = *promise;
+                        let already = resolved.replace(true);
+                        if let Some(slot_back) = self.natives.get_mut(id) {
+                            *slot_back = callable;
+                        }
+                        if already {
+                            return Ok(JsValue::undefined());
+                        }
+                        let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+                        self.reject_promise(p, reason);
+                        return Ok(JsValue::undefined());
+                    }
                 };
                 if let Some(slot_back) = self.natives.get_mut(id) {
                     *slot_back = callable;

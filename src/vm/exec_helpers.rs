@@ -2636,6 +2636,30 @@ impl Vm {
             return self.finish_iterator_next(frame_idx, dst, step, ys_site);
         }
         if ih.kind() == HeapKind::Iterator {
+            if ys_site.is_none() {
+                let for_of_site = {
+                    let frame = &self.frames[frame_idx];
+                    if frame.ip > 0 {
+                        self.protos.get(frame.proto_id as usize).and_then(|p| {
+                            Self::match_for_of_at_loop_start(&p.code, &p.constants, frame.ip - 1)
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(site) = for_of_site
+                    && let Some((value, done)) = crate::builtins::try_array_iter_next_raw(self, ih)?
+                {
+                    self.write_reg(frame_idx, site.done_reg, JsValue::from_bool(done));
+                    if done {
+                        self.frames[frame_idx].ip = site.done_pc as usize;
+                    } else {
+                        self.write_reg(frame_idx, site.val_reg, value);
+                        self.frames[frame_idx].ip = site.after_pc as usize;
+                    }
+                    return Ok(());
+                }
+            }
             if let Some(step) = crate::builtins::try_array_iter_next(self, ih, input)? {
                 return self.finish_iterator_next(frame_idx, dst, step, ys_site);
             }
