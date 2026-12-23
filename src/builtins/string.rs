@@ -1928,8 +1928,10 @@ pub(crate) fn str_replace_plain(
         && let Some(crate::heap::HeapObject::RegExp(re)) = vm.heap.get(handle)
     {
         // The paths below do not pass named groups to `$<name>` or to a replacer function,
-        // and slice `&s[pos..]` on global iterations which breaks left-context assertions.
-        if re.regex.capture_names().next().is_some()
+        // slice `&s[pos..]` on global iterations which breaks left-context assertions,
+        // and do not honor/update `lastIndex` for sticky regexes.
+        if re.sticky
+            || re.regex.capture_names().next().is_some()
             || (re.global
                 && crate::builtins::date_symbol_regex::has_left_context_assertion(
                     re.regex.as_str(),

@@ -295,7 +295,7 @@ impl Compiler {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst });
             return Ok(());
         }
-        if self.cur()?.with_depth > 0 {
+        if self.should_check_with(name) {
             let hit_reg = self.alloc_temp()?;
             let obj_reg = self.alloc_temp()?;
             let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -540,7 +540,7 @@ impl Compiler {
     }
 
     pub(super) fn emit_assign_ident(&mut self, name: &str, src: u16) -> EcmaResult<()> {
-        if self.cur()?.with_depth > 0 {
+        if self.should_check_with(name) {
             let hit_reg = self.alloc_temp()?;
             let obj_reg = self.alloc_temp()?;
             let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -987,7 +987,7 @@ impl Compiler {
         if op == UnaryOp::Typeof
             && let Expr::Ident(name) = arg
         {
-            if self.cur()?.with_depth > 0 {
+            if self.should_check_with(name) {
                 let tmp = self.alloc_temp()?;
                 self.emit_read_ident(name, tmp)?;
                 self.cur_mut()?.emit(OpCode::Typeof { dst, src: tmp });
@@ -1010,7 +1010,7 @@ impl Compiler {
         }
         if op == UnaryOp::Delete {
             match arg {
-                Expr::Ident(name) if self.cur()?.with_depth > 0 => {
+                Expr::Ident(name) if self.should_check_with(name) => {
                     let hit_reg = self.alloc_temp()?;
                     let obj_reg = self.alloc_temp()?;
                     let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -1383,7 +1383,7 @@ impl Compiler {
         // before evaluating AssignmentExpression (RHS).
         match target {
             Expr::Ident(name) => {
-                if self.cur()?.with_depth > 0 {
+                if self.should_check_with(name) {
                     let saved_regs = self.cur()?.next_reg;
                     let hit_reg = self.alloc_temp()?;
                     let obj_reg = self.alloc_temp()?;
@@ -1472,6 +1472,24 @@ impl Compiler {
                     self.emit_super_base(&super_ctx, base_reg)?;
                     let key_reg = self.alloc_temp()?;
                     self.compile_expr(index, key_reg)?;
+                    if !matches!(
+                        &**index,
+                        Expr::Number(_)
+                            | Expr::BigInt(_)
+                            | Expr::String(_)
+                            | Expr::Bool(_)
+                            | Expr::Null
+                    ) {
+                        let dummy = self.alloc_temp()?;
+                        self.cur_mut()?.emit(OpCode::LoadBool {
+                            dst: dummy,
+                            val: false,
+                        });
+                        self.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                            obj: dummy,
+                            key: key_reg,
+                        });
+                    }
                     self.compile_expr(value, dst)?;
                     self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                     self.cur_mut()?.restore_regs(saved_regs);
@@ -2190,7 +2208,7 @@ impl Compiler {
         // ECMA-262 13.15.2: evaluate reference base (and key + ToPropertyKey)
         // exactly once before reading, evaluating RHS, and writing back.
         match target {
-            Expr::Ident(name) if self.cur()?.with_depth > 0 => {
+            Expr::Ident(name) if self.should_check_with(name) => {
                 let saved_regs = self.cur()?.next_reg;
                 let hit_reg = self.alloc_temp()?;
                 let obj_reg = self.alloc_temp()?;
@@ -2398,6 +2416,24 @@ impl Compiler {
                     self.emit_super_base(&super_ctx, base_reg)?;
                     let key_reg = self.alloc_temp()?;
                     self.compile_expr(index, key_reg)?;
+                    if !matches!(
+                        &**index,
+                        Expr::Number(_)
+                            | Expr::BigInt(_)
+                            | Expr::String(_)
+                            | Expr::Bool(_)
+                            | Expr::Null
+                    ) {
+                        let dummy = self.alloc_temp()?;
+                        self.cur_mut()?.emit(OpCode::LoadBool {
+                            dst: dummy,
+                            val: false,
+                        });
+                        self.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                            obj: dummy,
+                            key: key_reg,
+                        });
+                    }
                     if is_logical {
                         self.emit_super_get_from_base(base_reg, key_reg, this_reg, dst)?;
                         if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
@@ -2645,6 +2681,20 @@ impl Compiler {
             self.emit_super_base(&super_ctx, obj_reg)?;
             let key_reg = self.alloc_temp()?;
             self.compile_expr(index, key_reg)?;
+            if !matches!(
+                index,
+                Expr::Number(_) | Expr::BigInt(_) | Expr::String(_) | Expr::Bool(_) | Expr::Null
+            ) {
+                let dummy = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::LoadBool {
+                    dst: dummy,
+                    val: false,
+                });
+                self.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                    obj: dummy,
+                    key: key_reg,
+                });
+            }
             self.emit_super_get_from_base(obj_reg, key_reg, this_reg, dst)?;
             self.cur_mut()?.restore_regs(saved_regs);
             return Ok(());
@@ -2726,7 +2776,7 @@ impl Compiler {
     ) -> EcmaResult<()> {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         match callee {
-            Expr::Ident(name) if self.cur()?.with_depth > 0 && name != "undefined" => {
+            Expr::Ident(name) if self.should_check_with(name) && name != "undefined" => {
                 let hit_reg = self.alloc_temp()?;
                 let this_reg = self.alloc_temp()?;
                 let fn_reg = self.alloc_temp()?;

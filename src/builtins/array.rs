@@ -614,16 +614,21 @@ fn from_async_finalize(
     Ok(())
 }
 
+fn intrinsic_symbol_key(vm: &Vm, desc: &str) -> Option<String> {
+    vm.symbol_descriptions
+        .iter()
+        .find(|(_, d)| d.as_deref() == Some(desc))
+        .map(|(id, _)| format!("{}{id}", crate::vm::SYMBOL_KEY_PREFIX))
+}
+
 fn lookup_from_async_iterator(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<(JsValue, bool)>> {
-    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
-        return Ok(None);
-    };
-    for (prop, is_async) in [("asyncIterator", true), ("iterator", false)] {
-        let sym = vm.get_prop_ic(sym_ctor, prop, u32::MAX, 0)?;
-        if sym.is_undefined() {
+    for (desc, prop, is_async) in [
+        ("Symbol.asyncIterator", "asyncIterator", true),
+        ("Symbol.iterator", "iterator", false),
+    ] {
+        let Some(key) = intrinsic_symbol_key(vm, desc) else {
             continue;
-        }
-        let key = vm.to_property_key(sym).into_owned();
+        };
         let method = vm.get_prop_ic(val, &key, u32::MAX, 0)?;
         if method.is_nullish() {
             continue;
@@ -944,9 +949,7 @@ fn from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, mut index: usize) -> EcmaResu
                             vm.reject_promise(ctx.promise, r);
                             return Ok(());
                         }
-                        PromiseState::Fulfilled(step_obj) => {
-                            read_iter_result_value(vm, step_obj)
-                        }
+                        PromiseState::Fulfilled(step_obj) => read_iter_result_value(vm, step_obj),
                     }
                 } else {
                     read_iter_result_value(vm, raw)
@@ -1532,6 +1535,17 @@ fn to_length(vm: &mut Vm, this: JsValue) -> EcmaResult<usize> {
     } else {
         Ok(raw.trunc() as usize)
     }
+}
+
+fn has_array_like_index_checked(vm: &mut Vm, this: JsValue, idx: usize) -> EcmaResult<bool> {
+    if let Some(h) = this.as_handle()
+        && h.kind() == HeapKind::Proxy
+    {
+        let key_str = idx.to_string();
+        let key_val = vm.heap.alloc_string(&key_str)?;
+        return crate::builtins::proxy::proxy_has(vm, h, key_val);
+    }
+    Ok(has_array_like_index(vm, this, idx))
 }
 
 fn has_array_like_index(vm: &Vm, this: JsValue, idx: usize) -> bool {
@@ -3195,7 +3209,7 @@ fn splice_array_in_place(
                 }
                 let idx = start + k;
                 let key = Vm::number_to_value(idx as f64);
-                if has_array_like_index(vm, this, idx) {
+                if has_array_like_index_checked(vm, this, idx)? {
                     let val = vm.get_index(this, key)?;
                     create_data_property_or_throw(vm, target, k, val)?;
                 }
@@ -3212,7 +3226,7 @@ fn splice_array_in_place(
                 }
                 let idx = start + k;
                 let key = Vm::number_to_value(idx as f64);
-                if has_array_like_index(vm, this, idx) {
+                if has_array_like_index_checked(vm, this, idx)? {
                     let val = vm.get_index(this, key)?;
                     vm.push_root(val);
                     buf.push(val);
@@ -3229,7 +3243,7 @@ fn splice_array_in_place(
                 let to_idx = k + insert_count;
                 let from_key = Vm::number_to_value(from_idx as f64);
                 let to_key = Vm::number_to_value(to_idx as f64);
-                if has_array_like_index(vm, this, from_idx) {
+                if has_array_like_index_checked(vm, this, from_idx)? {
                     let val = vm.get_index(this, from_key)?;
                     vm.set_index_strict(this, to_key, val)?;
                 } else if !vm.delete_property(this, to_key)? {
@@ -3256,7 +3270,7 @@ fn splice_array_in_place(
                 let to_idx = k + insert_count - 1;
                 let from_key = Vm::number_to_value(from_idx as f64);
                 let to_key = Vm::number_to_value(to_idx as f64);
-                if has_array_like_index(vm, this, from_idx) {
+                if has_array_like_index_checked(vm, this, from_idx)? {
                     let val = vm.get_index(this, from_key)?;
                     vm.set_index_strict(this, to_key, val)?;
                 } else if !vm.delete_property(this, to_key)? {
@@ -3969,13 +3983,7 @@ fn is_concat_spreadable(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
     if is_primitive_value(val) {
         return Ok(false);
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
-        && let Ok(spread_sym) = vm.get_property(sym_ctor, "isConcatSpreadable")
-        && spread_sym
-            .as_handle()
-            .is_some_and(|h| h.kind() == HeapKind::Symbol)
-    {
-        let key = vm.to_property_key(spread_sym).into_owned();
+    if let Some(key) = intrinsic_symbol_key(vm, "Symbol.isConcatSpreadable") {
         let spreadable = vm.get_property(val, &key)?;
         if !spreadable.is_undefined() {
             return Ok(vm.is_truthy(spreadable));
@@ -3996,37 +4004,61 @@ fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         vm.push_root(arg);
     }
     let res = (|| -> EcmaResult<JsValue> {
-        let mut out = Vec::new();
-        for item in std::iter::once(this_obj).chain(args.iter().copied()) {
-            if is_concat_spreadable(vm, item)? {
-                let len = to_length(vm, item)?;
-                if (out.len().saturating_add(len) as f64) > MAX_SAFE_LENGTH {
-                    return Err(EcmaError::TypeError(
-                        "Array length exceeds safe integer limit".into(),
-                    ));
-                }
-                for k in 0..len {
-                    if has_array_like_index(vm, item, k) {
-                        let key = Vm::number_to_value(k as f64);
-                        let elem = vm.get_index(item, key)?;
-                        vm.push_root(elem);
-                        out.push(elem);
-                    } else {
-                        out.push(JsValue::empty());
-                    }
-                }
-            } else {
-                out.push(item);
-            }
-        }
         if let Some(target) = species {
-            for (i, val) in out.into_iter().enumerate() {
-                if !val.is_empty() {
-                    create_data_property_or_throw(vm, target, i, val)?;
+            let mut n = 0usize;
+            for item in std::iter::once(this_obj).chain(args.iter().copied()) {
+                if is_concat_spreadable(vm, item)? {
+                    let len = to_length(vm, item)?;
+                    if (n.saturating_add(len) as f64) > MAX_SAFE_LENGTH {
+                        return Err(EcmaError::TypeError(
+                            "Array length exceeds safe integer limit".into(),
+                        ));
+                    }
+                    for k in 0..len {
+                        if has_array_like_index_checked(vm, item, k)? {
+                            let key = Vm::number_to_value(k as f64);
+                            let elem = vm.get_index(item, key)?;
+                            create_data_property_or_throw(vm, target, n, elem)?;
+                        }
+                        n += 1;
+                    }
+                } else {
+                    if (n as f64) >= MAX_SAFE_LENGTH {
+                        return Err(EcmaError::TypeError(
+                            "Array length exceeds safe integer limit".into(),
+                        ));
+                    }
+                    create_data_property_or_throw(vm, target, n, item)?;
+                    n += 1;
                 }
             }
+            let len_key = vm.heap.alloc_string("length")?;
+            vm.set_index_strict(target, len_key, Vm::number_to_value(n as f64))?;
             Ok(target)
         } else {
+            let mut out = Vec::new();
+            for item in std::iter::once(this_obj).chain(args.iter().copied()) {
+                if is_concat_spreadable(vm, item)? {
+                    let len = to_length(vm, item)?;
+                    if (out.len().saturating_add(len) as f64) > MAX_SAFE_LENGTH {
+                        return Err(EcmaError::TypeError(
+                            "Array length exceeds safe integer limit".into(),
+                        ));
+                    }
+                    for k in 0..len {
+                        if has_array_like_index_checked(vm, item, k)? {
+                            let key = Vm::number_to_value(k as f64);
+                            let elem = vm.get_index(item, key)?;
+                            vm.push_root(elem);
+                            out.push(elem);
+                        } else {
+                            out.push(JsValue::empty());
+                        }
+                    }
+                } else {
+                    out.push(item);
+                }
+            }
             let h = vm.heap.alloc_array(out)?;
             Ok(JsValue::from_handle(h))
         }

@@ -347,14 +347,38 @@ fn lookup_writable_own_slot(vm: &Vm, obj_h: Handle, name: &str) -> Result<Option
     Ok(Some(slot))
 }
 
-fn to_proxy_key(vm: &mut Vm, key: JsValue) -> EcmaResult<JsValue> {
-    if let Some(h) = key.as_handle()
-        && matches!(h.kind(), HeapKind::String | HeapKind::Symbol)
+fn prop_key_to_js_value(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
+    if let Some(id_str) = key.strip_prefix(crate::vm::SYMBOL_KEY_PREFIX)
+        && let Ok(id) = id_str.parse::<u64>()
     {
-        return Ok(key);
+        let description = vm.symbol_description(id);
+        return Ok(JsValue::from_handle(vm.heap.alloc(HeapObject::Symbol(
+            crate::heap::JsSymbol { id, description },
+        ))?));
+    }
+    vm.heap.alloc_string(key)
+}
+
+fn to_proxy_key(vm: &mut Vm, key: JsValue) -> EcmaResult<JsValue> {
+    if let Some(h) = key.as_handle() {
+        if h.kind() == HeapKind::Symbol {
+            return Ok(key);
+        }
+        if h.kind() == HeapKind::String {
+            if let Some(s) = vm.heap.get_string(h)
+                && let Some(id_str) = s.strip_prefix(crate::vm::SYMBOL_KEY_PREFIX)
+                && let Ok(id) = id_str.parse::<u64>()
+            {
+                let description = vm.symbol_description(id);
+                return Ok(JsValue::from_handle(vm.heap.alloc(HeapObject::Symbol(
+                    crate::heap::JsSymbol { id, description },
+                ))?));
+            }
+            return Ok(key);
+        }
     }
     let s = vm.to_js_string(key)?;
-    vm.heap.alloc_string(s)
+    prop_key_to_js_value(vm, &s)
 }
 
 fn same_value(vm: &Vm, a: JsValue, b: JsValue) -> bool {
@@ -456,7 +480,7 @@ pub(crate) fn proxy_get_with_handle(
     receiver: JsValue,
 ) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
-        let key = JsValue::from_handle(key);
+        let key = to_proxy_key(vm, JsValue::from_handle(key))?;
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
             let result = vm.call_value(trap, handler, &[target, key, receiver])?;
@@ -511,7 +535,7 @@ pub(crate) fn proxy_set_with_handle(
     receiver: JsValue,
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
-        let key = JsValue::from_handle(key);
+        let key = to_proxy_key(vm, JsValue::from_handle(key))?;
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
@@ -1906,16 +1930,7 @@ fn reflect_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     };
     let mut vals = Vec::with_capacity(keys.len());
     for k in keys {
-        if let Some(id_str) = k.strip_prefix("\u{0001}__sym_")
-            && let Ok(id) = id_str.parse::<u64>()
-        {
-            let description = vm.symbol_description(id);
-            vals.push(JsValue::from_handle(vm.heap.alloc(HeapObject::Symbol(
-                crate::heap::JsSymbol { id, description },
-            ))?));
-        } else {
-            vals.push(vm.heap.alloc_string(k)?);
-        }
+        vals.push(prop_key_to_js_value(vm, &k)?);
     }
     let arr = vm.heap.alloc_array(vals)?;
     Ok(JsValue::from_handle(arr))

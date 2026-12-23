@@ -571,16 +571,23 @@ impl Vm {
                 }
             }
             if is_strict {
-                fn strict_args_callee_throw(
-                    _vm: &mut Vm,
-                    _this: JsValue,
-                    _args: &[JsValue],
-                ) -> EcmaResult<JsValue> {
-                    Err(EcmaError::TypeError(
-                        "'callee' may not be accessed on strict mode arguments".into(),
-                    ))
-                }
-                let throw_fn = self.alloc_builtin(strict_args_callee_throw)?;
+                let throw_fn = match self.throw_type_error {
+                    Some(h) => JsValue::from_handle(h),
+                    None => {
+                        fn strict_args_callee_throw(
+                            _vm: &mut Vm,
+                            _this: JsValue,
+                            _args: &[JsValue],
+                        ) -> EcmaResult<JsValue> {
+                            Err(EcmaError::TypeError(
+                                "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them".into(),
+                            ))
+                        }
+                        let h = self.alloc_builtin(strict_args_callee_throw)?;
+                        self.throw_type_error = h.as_handle();
+                        h
+                    }
+                };
                 self.define_accessor(
                     ah,
                     "callee",

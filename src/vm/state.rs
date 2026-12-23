@@ -695,6 +695,8 @@ pub struct Vm {
     pub(crate) iterator_proto: Option<Handle>,
     /// Cached `Date.prototype` handle.
     pub(crate) date_proto: Option<Handle>,
+    /// Canonical `%ThrowTypeError%` intrinsic singleton.
+    pub(crate) throw_type_error: Option<Handle>,
     /// Global `Symbol.for(key)` registry.
     pub(crate) symbol_registry: FxHashMap<String, Handle>,
     /// Reverse map from `Symbol.id` to registry key for `Symbol.keyFor`.
@@ -707,6 +709,8 @@ pub struct Vm {
     pub(crate) native_props: FxHashMap<u32, Handle>,
     /// Per-native-function custom `[[Prototype]]` set via `Object.setPrototypeOf`.
     pub(crate) native_protos: FxHashMap<u32, Handle>,
+    /// Native function IDs whose `[[Prototype]]` was explicitly set to `null`.
+    pub(crate) native_null_protos: crate::fxhash::FxHashSet<u32>,
     /// Named property bags attached to `Array` handles (e.g. tagged template `.raw`, `RegExp.exec` `.index`).
     pub(crate) array_props: FxHashMap<Handle, ArrayPropBag>,
     /// Mirror of `array_props.len()` as `u64` for zero-cost JIT prototype-IC checks.
@@ -1006,12 +1010,14 @@ impl Vm {
             shared_array_buffer_proto: None,
             iterator_proto: None,
             date_proto: None,
+            throw_type_error: None,
             symbol_registry: FxHashMap::default(),
             symbol_reverse_registry: FxHashMap::default(),
             symbol_descriptions: FxHashMap::default(),
             error_protos: FxHashMap::default(),
             native_props: FxHashMap::default(),
             native_protos: FxHashMap::default(),
+            native_null_protos: crate::fxhash::FxHashSet::default(),
             array_props: FxHashMap::default(),
             array_props_len: 0,
             regexp_match_slots: Vec::new(),
@@ -2715,6 +2721,7 @@ impl Vm {
         for proto in [
             self.object_proto,
             self.function_proto,
+            self.throw_type_error,
             self.array_proto,
             self.string_proto,
             self.number_proto,
@@ -3127,6 +3134,7 @@ impl Vm {
             }
             self.native_props.remove(&id_u32);
             self.native_protos.remove(&id_u32);
+            self.native_null_protos.remove(&id_u32);
         }
     }
 

@@ -1189,13 +1189,46 @@ impl Compiler {
                 }
                 let res = self.with_saved_regs(|c| {
                     let tmp = c.alloc_temp()?;
-                    if let Some(e) = init {
-                        c.compile_expr_named(e, tmp, name)?;
+                    if kind == VarKind::Var && c.cur()?.with_depth > c.cur()?.outer_with_depth {
+                        let hit_reg = c.alloc_temp()?;
+                        let obj_reg = c.alloc_temp()?;
+                        let name_idx = c.cur_mut()?.add_string_const(name)?;
+                        c.cur_mut()?.emit(OpCode::HasWithProp {
+                            dst: hit_reg,
+                            name_idx,
+                            out_obj: obj_reg,
+                        });
+                        if let Some(e) = init {
+                            c.compile_expr_named(e, tmp, name)?;
+                        } else {
+                            c.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
+                        }
+                        let j_miss = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                            cond: hit_reg,
+                            target: 0,
+                        });
+                        let ic_idx = c.cur_mut()?.add_ic()?;
+                        c.cur_mut()?.emit(OpCode::SetPropIc {
+                            obj: obj_reg,
+                            name_idx,
+                            val: tmp,
+                            ic_idx,
+                        });
+                        let j_end = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                        let miss_pc = c.cur()?.code.len() as u32;
+                        c.cur_mut()?.patch_jump(j_miss, miss_pc);
+                        c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                        let end_pc = c.cur()?.code.len() as u32;
+                        c.cur_mut()?.patch_jump(j_end, end_pc);
                     } else {
-                        c.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
+                        if let Some(e) = init {
+                            c.compile_expr_named(e, tmp, name)?;
+                        } else {
+                            c.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
+                        }
+                        let name_idx = c.cur_mut()?.add_string_const(name)?;
+                        c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
                     }
-                    let name_idx = c.cur_mut()?.add_string_const(name)?;
-                    c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
                     if let (Some(ns), Some(exp)) = (
                         c.module_ns_global.clone(),
                         c.exported_bindings.get(name).cloned(),
@@ -1239,7 +1272,45 @@ impl Compiler {
                 self.emit_box_local(reg)?;
             }
             if let Some(e) = init {
-                self.compile_expr_named(e, reg, name)?;
+                if kind == VarKind::Var && self.cur()?.with_depth > self.cur()?.outer_with_depth {
+                    if !existed {
+                        self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+                    }
+                    self.with_saved_regs(|c| {
+                        let tmp = c.alloc_temp()?;
+                        let hit_reg = c.alloc_temp()?;
+                        let obj_reg = c.alloc_temp()?;
+                        let name_idx = c.cur_mut()?.add_string_const(name)?;
+                        c.cur_mut()?.emit(OpCode::HasWithProp {
+                            dst: hit_reg,
+                            name_idx,
+                            out_obj: obj_reg,
+                        });
+                        c.compile_expr_named(e, tmp, name)?;
+                        let j_miss = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                            cond: hit_reg,
+                            target: 0,
+                        });
+                        let ic_idx = c.cur_mut()?.add_ic()?;
+                        c.cur_mut()?.emit(OpCode::SetPropIc {
+                            obj: obj_reg,
+                            name_idx,
+                            val: tmp,
+                            ic_idx,
+                        });
+                        let j_end = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                        let miss_pc = c.cur()?.code.len() as u32;
+                        c.cur_mut()?.patch_jump(j_miss, miss_pc);
+                        if reg != tmp {
+                            c.cur_mut()?.emit(OpCode::Move { dst: reg, src: tmp });
+                        }
+                        let end_pc = c.cur()?.code.len() as u32;
+                        c.cur_mut()?.patch_jump(j_end, end_pc);
+                        Ok(())
+                    })?;
+                } else {
+                    self.compile_expr_named(e, reg, name)?;
+                }
             } else if !existed {
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
             }
@@ -1755,7 +1826,9 @@ impl Compiler {
         state.eval_allow_new_target = eval_allow_new_target;
         state.eval_in_class_field_init = eval_in_class_field_init;
         state.eval_param_names = eval_param_names;
-        state.with_depth = self.cur().map_or(0, |s| s.with_depth);
+        let outer_with = self.cur().map_or(0, |s| s.with_depth);
+        state.with_depth = outer_with;
+        state.outer_with_depth = outer_with;
         state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
         self.funcs.push(state);

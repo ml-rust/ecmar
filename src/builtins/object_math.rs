@@ -770,6 +770,7 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
         &mut vm.shapes,
     )?;
     let throw_type_err = vm.alloc_builtin(throw_type_error)?;
+    vm.throw_type_error = throw_type_err.as_handle();
     let restricted_desc = PropertyDescriptor::accessor(
         Some(throw_type_err),
         Some(throw_type_err),
@@ -983,6 +984,9 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     if let Some(proto) = target_proto {
         vm.native_protos.insert(id.0, proto);
+        vm.native_null_protos.remove(&id.0);
+    } else {
+        vm.native_null_protos.insert(id.0);
     }
     let bag = vm.resolve_prop_target(h)?;
     let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
@@ -1053,12 +1057,17 @@ fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
             _ => vm.function_proto.or(vm.object_proto),
         },
         HeapKind::NativeFn => match vm.heap.get(h) {
-            Some(HeapObject::NativeFn(id)) => vm
-                .native_protos
-                .get(&id.0)
-                .copied()
-                .or(vm.function_proto)
-                .or(vm.object_proto),
+            Some(HeapObject::NativeFn(id)) => {
+                if vm.native_null_protos.contains(&id.0) {
+                    None
+                } else {
+                    vm.native_protos
+                        .get(&id.0)
+                        .copied()
+                        .or(vm.function_proto)
+                        .or(vm.object_proto)
+                }
+            }
             _ => vm.function_proto.or(vm.object_proto),
         },
         HeapKind::Proxy => vm.object_proto,
@@ -1166,8 +1175,10 @@ fn obj_proto_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
                 let nid = id.0;
                 if let Some(p) = target_proto {
                     vm.native_protos.insert(nid, p);
+                    vm.native_null_protos.remove(&nid);
                 } else {
                     vm.native_protos.remove(&nid);
+                    vm.native_null_protos.insert(nid);
                 }
             }
             _ => {}
@@ -4631,8 +4642,10 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
                     let nid = id.0;
                     if let Some(p) = proto {
                         vm.native_protos.insert(nid, p);
+                        vm.native_null_protos.remove(&nid);
                     } else {
                         vm.native_protos.remove(&nid);
+                        vm.native_null_protos.insert(nid);
                     }
                 }
                 Some(

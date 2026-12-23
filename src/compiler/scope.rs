@@ -74,6 +74,9 @@ pub(super) struct FuncState {
     pub(super) prebound_upvalues: Vec<String>,
     pub(super) scope_depth: u32,
     pub(super) with_depth: u32,
+    /// `with_depth` inherited from the enclosing function frame; when
+    /// `with_depth > outer_with_depth`, a `with` block is active inside the current frame.
+    pub(super) outer_with_depth: u32,
     pub(super) closure_loop_depth: u32,
     pub(super) next_reg: u16,
     pub(super) max_reg: u16,
@@ -145,6 +148,7 @@ impl FuncState {
             prebound_upvalues: Vec::new(),
             scope_depth: 0,
             with_depth: 0,
+            outer_with_depth: 0,
             closure_loop_depth: 0,
             next_reg: 0,
             max_reg: 0,
@@ -573,6 +577,22 @@ impl Compiler {
                 self.compile_stmt(other)
             }
         }
+    }
+
+    /// Returns true if an identifier lookup/write in the current function must check
+    /// the dynamic `with` object chain before resolving lexically.
+    pub(super) fn should_check_with(&self, name: &str) -> bool {
+        let Some(cur) = self.funcs.last() else {
+            return false;
+        };
+        if cur.with_depth == 0 {
+            return false;
+        }
+        if cur.with_depth > cur.outer_with_depth {
+            return true;
+        }
+        let frame_idx = self.funcs.len() - 1;
+        self.resolve_local_at(frame_idx, name).is_none()
     }
 
     pub(super) fn cur(&self) -> EcmaResult<&FuncState> {

@@ -2115,7 +2115,15 @@ fn try_collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Vec<JsVa
                     ));
                 };
                 if ih.kind() == HeapKind::Iterator {
-                    return Ok(Some(drain_iterator_handle(vm, ih)?));
+                    let next_overridden =
+                        vm.get_property(iter, "next")?
+                            .as_handle()
+                            .is_some_and(|nh| {
+                                matches!(nh.kind(), HeapKind::Function | HeapKind::Proxy)
+                            });
+                    if !next_overridden {
+                        return Ok(Some(drain_iterator_handle(vm, ih)?));
+                    }
                 }
                 return Ok(Some(drain_wrapped_iterator(vm, iter)?));
             }
@@ -2134,7 +2142,15 @@ fn try_collect_iterable(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Vec<JsVa
                     ));
                 };
                 if ih.kind() == HeapKind::Iterator {
-                    return Ok(Some(drain_iterator_handle(vm, ih)?));
+                    let next_overridden =
+                        vm.get_property(iter, "next")?
+                            .as_handle()
+                            .is_some_and(|nh| {
+                                matches!(nh.kind(), HeapKind::Function | HeapKind::Proxy)
+                            });
+                    if !next_overridden {
+                        return Ok(Some(drain_iterator_handle(vm, ih)?));
+                    }
                 }
                 return Ok(Some(drain_wrapped_iterator(vm, iter)?));
             }

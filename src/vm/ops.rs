@@ -2258,7 +2258,20 @@ impl Vm {
                         }
                     } else {
                         let bag = self.ensure_promise_prop_bag(handle)?;
-                        let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                        if own_data_bag.is_some() {
+                            let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                        } else {
+                            let desc = crate::property::PropertyDescriptor::data(
+                                crate::property::PropertyAttributes::new(true, false, false),
+                            );
+                            let _ = self.heap.define_property(
+                                bag,
+                                name,
+                                val,
+                                desc,
+                                &mut self.shapes,
+                            )?;
+                        }
                     }
                 } else {
                     let bag = self.ensure_promise_prop_bag(handle)?;

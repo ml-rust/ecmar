@@ -1353,371 +1353,402 @@ fn unit_short_label(unit: &str) -> &str {
     }
 }
 
-fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
-    let proto = vm.heap.alloc_object(Some(object_proto))?;
-    create_intl_ctor(vm, intl, "NumberFormat", proto, move |vm, this, args| {
-        let mut loc = resolve_locale(vm, args.first().copied().unwrap_or_else(JsValue::undefined))?;
-        let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-        if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
-            && !matches!(lm.as_str(), "lookup" | "best fit")
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid localeMatcher value '{lm}'"
-            )));
+fn build_number_format_data(
+    vm: &mut Vm,
+    locales: JsValue,
+    opts: JsValue,
+) -> EcmaResult<NumberFormatData> {
+    let mut loc = resolve_locale(vm, locales)?;
+    if let Some(lm) = get_opt_str(vm, opts, "localeMatcher")?
+        && !matches!(lm.as_str(), "lookup" | "best fit")
+    {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid localeMatcher value '{lm}'"
+        )));
+    }
+    let nu_opt = get_opt_str(vm, opts, "numberingSystem")?;
+    if let Some(nu) = &nu_opt
+        && !super::locale::is_valid_unicode_type(nu)
+    {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid numberingSystem value '{nu}'"
+        )));
+    }
+    loc.u_extra.clear();
+    loc.u_attributes.clear();
+    loc.calendar = None;
+    loc.collation = None;
+    loc.first_day_of_week = None;
+    loc.hour_cycle = None;
+    loc.numeric = None;
+    loc.case_first = None;
+    let loc_nu_valid = loc
+        .numbering_system
+        .as_deref()
+        .filter(|nu| super::is_supported_numbering_system(nu))
+        .map(str::to_owned);
+    let opt_nu_valid = nu_opt
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .filter(|nu| super::is_supported_numbering_system(nu));
+    let numbering_system = match (opt_nu_valid, loc_nu_valid) {
+        (Some(on), Some(ln)) if on == ln => on,
+        (Some(on), _) => {
+            loc.numbering_system = None;
+            on
         }
-        let nu_opt = get_opt_str(vm, opts, "numberingSystem")?;
-        if let Some(nu) = &nu_opt
-            && !super::locale::is_valid_unicode_type(nu)
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid numberingSystem value '{nu}'"
-            )));
+        (None, Some(ln)) => ln,
+        (None, None) => {
+            loc.numbering_system = None;
+            "latn".to_owned()
         }
-        loc.u_extra.clear();
-        loc.u_attributes.clear();
-        loc.calendar = None;
-        loc.collation = None;
-        loc.first_day_of_week = None;
-        loc.hour_cycle = None;
-        loc.numeric = None;
-        loc.case_first = None;
-        let loc_nu_valid = loc
-            .numbering_system
-            .as_deref()
-            .filter(|nu| super::is_supported_numbering_system(nu))
-            .map(str::to_owned);
-        let opt_nu_valid = nu_opt
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .filter(|nu| super::is_supported_numbering_system(nu));
-        let numbering_system = match (opt_nu_valid, loc_nu_valid) {
-            (Some(on), Some(ln)) if on == ln => on,
-            (Some(on), _) => {
-                loc.numbering_system = None;
-                on
-            }
-            (None, Some(ln)) => ln,
-            (None, None) => {
-                loc.numbering_system = None;
-                "latn".to_owned()
-            }
-        };
-        let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "decimal".to_owned());
-        if !matches!(style.as_str(), "decimal" | "currency" | "percent" | "unit") {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid style value '{style}'"
-            )));
-        }
-        let currency = get_opt_str(vm, opts, "currency")?.map(|c| c.to_ascii_uppercase());
-        if let Some(c) = &currency
-            && (c.len() != 3 || !c.bytes().all(|b| b.is_ascii_alphabetic()))
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid currency code '{c}'"
-            )));
-        }
-        if style == "currency" && currency.is_none() {
-            return Err(EcmaError::TypeError(
-                "Currency code is required with currency style".into(),
-            ));
-        }
-        let currency = if style == "currency" { currency } else { None };
-        let currency_display =
-            get_opt_str(vm, opts, "currencyDisplay")?.unwrap_or_else(|| "symbol".to_owned());
-        if !matches!(
-            currency_display.as_str(),
-            "code" | "symbol" | "narrowSymbol" | "name"
-        ) {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid currencyDisplay value '{currency_display}'"
-            )));
-        }
-        let currency_sign =
-            get_opt_str(vm, opts, "currencySign")?.unwrap_or_else(|| "standard".to_owned());
-        if !matches!(currency_sign.as_str(), "standard" | "accounting") {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid currencySign value '{currency_sign}'"
-            )));
-        }
-        let unit = get_opt_str(vm, opts, "unit")?;
-        if let Some(u) = &unit
-            && !is_well_formed_unit_identifier(u)
-        {
-            return Err(EcmaError::RangeError(format!("Invalid unit '{u}'")));
-        }
-        if style == "unit" && unit.is_none() {
-            return Err(EcmaError::TypeError(
-                "Unit is required with unit style".into(),
-            ));
-        }
-        let unit_display =
-            get_opt_str(vm, opts, "unitDisplay")?.unwrap_or_else(|| "short".to_owned());
-        if !matches!(unit_display.as_str(), "short" | "narrow" | "long") {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid unitDisplay value '{unit_display}'"
-            )));
-        }
-        let notation = get_opt_str(vm, opts, "notation")?.unwrap_or_else(|| "standard".to_owned());
-        if !matches!(
-            notation.as_str(),
-            "standard" | "scientific" | "engineering" | "compact"
-        ) {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid notation value '{notation}'"
-            )));
-        }
-        let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
-        if !(1..=21).contains(&min_int) {
-            return Err(EcmaError::RangeError(
-                "minimumIntegerDigits is out of range".into(),
-            ));
-        }
+    };
+    let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "decimal".to_owned());
+    if !matches!(style.as_str(), "decimal" | "currency" | "percent" | "unit") {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid style value '{style}'"
+        )));
+    }
+    let currency = get_opt_str(vm, opts, "currency")?.map(|c| c.to_ascii_uppercase());
+    if let Some(c) = &currency
+        && (c.len() != 3 || !c.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid currency code '{c}'"
+        )));
+    }
+    if style == "currency" && currency.is_none() {
+        return Err(EcmaError::TypeError(
+            "Currency code is required with currency style".into(),
+        ));
+    }
+    let currency = if style == "currency" { currency } else { None };
+    let currency_display =
+        get_opt_str(vm, opts, "currencyDisplay")?.unwrap_or_else(|| "symbol".to_owned());
+    if !matches!(
+        currency_display.as_str(),
+        "code" | "symbol" | "narrowSymbol" | "name"
+    ) {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid currencyDisplay value '{currency_display}'"
+        )));
+    }
+    let currency_sign =
+        get_opt_str(vm, opts, "currencySign")?.unwrap_or_else(|| "standard".to_owned());
+    if !matches!(currency_sign.as_str(), "standard" | "accounting") {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid currencySign value '{currency_sign}'"
+        )));
+    }
+    let unit = get_opt_str(vm, opts, "unit")?;
+    if let Some(u) = &unit
+        && !is_well_formed_unit_identifier(u)
+    {
+        return Err(EcmaError::RangeError(format!("Invalid unit '{u}'")));
+    }
+    if style == "unit" && unit.is_none() {
+        return Err(EcmaError::TypeError(
+            "Unit is required with unit style".into(),
+        ));
+    }
+    let unit_display = get_opt_str(vm, opts, "unitDisplay")?.unwrap_or_else(|| "short".to_owned());
+    if !matches!(unit_display.as_str(), "short" | "narrow" | "long") {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid unitDisplay value '{unit_display}'"
+        )));
+    }
+    let notation = get_opt_str(vm, opts, "notation")?.unwrap_or_else(|| "standard".to_owned());
+    if !matches!(
+        notation.as_str(),
+        "standard" | "scientific" | "engineering" | "compact"
+    ) {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid notation value '{notation}'"
+        )));
+    }
+    let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
+    if !(1..=21).contains(&min_int) {
+        return Err(EcmaError::RangeError(
+            "minimumIntegerDigits is out of range".into(),
+        ));
+    }
 
-        let min_frac_opt = get_opt_usize(vm, opts, "minimumFractionDigits")?;
-        let max_frac_opt = get_opt_usize(vm, opts, "maximumFractionDigits")?;
-        let min_sig_opt = get_opt_usize(vm, opts, "minimumSignificantDigits")?;
-        let max_sig_opt = get_opt_usize(vm, opts, "maximumSignificantDigits")?;
+    let min_frac_opt = get_opt_usize(vm, opts, "minimumFractionDigits")?;
+    let max_frac_opt = get_opt_usize(vm, opts, "maximumFractionDigits")?;
+    let min_sig_opt = get_opt_usize(vm, opts, "minimumSignificantDigits")?;
+    let max_sig_opt = get_opt_usize(vm, opts, "maximumSignificantDigits")?;
 
-        let rounding_increment = if super::check_options_arg(opts)? {
-            let val = vm.get_prop_ic(opts, "roundingIncrement", u32::MAX, 0)?;
-            if val.is_undefined() {
-                1usize
-            } else {
-                let n = vm.to_number_checked(val)?;
-                if !n.is_finite() || n.fract() != 0.0 || n < 1.0 || n > 5000.0 {
-                    return Err(EcmaError::RangeError(
-                        "Invalid roundingIncrement value".into(),
-                    ));
-                }
-                let ri = n as usize;
-                if !matches!(
-                    ri,
-                    1 | 2
-                        | 5
-                        | 10
-                        | 20
-                        | 25
-                        | 50
-                        | 100
-                        | 200
-                        | 250
-                        | 500
-                        | 1000
-                        | 2000
-                        | 2500
-                        | 5000
-                ) {
-                    return Err(EcmaError::RangeError(format!(
-                        "Invalid roundingIncrement value '{ri}'"
-                    )));
-                }
-                ri
-            }
-        } else {
+    let rounding_increment = if super::check_options_arg(opts)? {
+        let val = vm.get_prop_ic(opts, "roundingIncrement", u32::MAX, 0)?;
+        if val.is_undefined() {
             1usize
-        };
-        let rounding_mode =
-            get_opt_str(vm, opts, "roundingMode")?.unwrap_or_else(|| "halfExpand".to_owned());
-        if !matches!(
-            rounding_mode.as_str(),
-            "ceil"
-                | "floor"
-                | "expand"
-                | "trunc"
-                | "halfCeil"
-                | "halfFloor"
-                | "halfExpand"
-                | "halfTrunc"
-                | "halfEven"
-        ) {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid roundingMode value '{rounding_mode}'"
-            )));
+        } else {
+            let n = vm.to_number_checked(val)?;
+            if !n.is_finite() || n.fract() != 0.0 || n < 1.0 || n > 5000.0 {
+                return Err(EcmaError::RangeError(
+                    "Invalid roundingIncrement value".into(),
+                ));
+            }
+            let ri = n as usize;
+            if !matches!(
+                ri,
+                1 | 2 | 5 | 10 | 20 | 25 | 50 | 100 | 200 | 250 | 500 | 1000 | 2000 | 2500 | 5000
+            ) {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid roundingIncrement value '{ri}'"
+                )));
+            }
+            ri
         }
-        let rounding_priority =
-            get_opt_str(vm, opts, "roundingPriority")?.unwrap_or_else(|| "auto".to_owned());
-        if !matches!(
-            rounding_priority.as_str(),
-            "auto" | "morePrecision" | "lessPrecision"
-        ) {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid roundingPriority value '{rounding_priority}'"
-            )));
-        }
-        let trailing_zero_display =
-            get_opt_str(vm, opts, "trailingZeroDisplay")?.unwrap_or_else(|| "auto".to_owned());
-        if !matches!(trailing_zero_display.as_str(), "auto" | "stripIfInteger") {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid trailingZeroDisplay value '{trailing_zero_display}'"
-            )));
-        }
+    } else {
+        1usize
+    };
+    let rounding_mode =
+        get_opt_str(vm, opts, "roundingMode")?.unwrap_or_else(|| "halfExpand".to_owned());
+    if !matches!(
+        rounding_mode.as_str(),
+        "ceil"
+            | "floor"
+            | "expand"
+            | "trunc"
+            | "halfCeil"
+            | "halfFloor"
+            | "halfExpand"
+            | "halfTrunc"
+            | "halfEven"
+    ) {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid roundingMode value '{rounding_mode}'"
+        )));
+    }
+    let rounding_priority =
+        get_opt_str(vm, opts, "roundingPriority")?.unwrap_or_else(|| "auto".to_owned());
+    if !matches!(
+        rounding_priority.as_str(),
+        "auto" | "morePrecision" | "lessPrecision"
+    ) {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid roundingPriority value '{rounding_priority}'"
+        )));
+    }
+    let trailing_zero_display =
+        get_opt_str(vm, opts, "trailingZeroDisplay")?.unwrap_or_else(|| "auto".to_owned());
+    if !matches!(trailing_zero_display.as_str(), "auto" | "stripIfInteger") {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid trailingZeroDisplay value '{trailing_zero_display}'"
+        )));
+    }
 
-        if let Some(mn) = min_frac_opt
-            && mn > 100
-        {
-            return Err(EcmaError::RangeError(
-                "minimumFractionDigits is out of range".into(),
-            ));
+    if let Some(mn) = min_frac_opt
+        && mn > 100
+    {
+        return Err(EcmaError::RangeError(
+            "minimumFractionDigits is out of range".into(),
+        ));
+    }
+    if let Some(mx) = max_frac_opt
+        && mx > 100
+    {
+        return Err(EcmaError::RangeError(
+            "maximumFractionDigits is out of range".into(),
+        ));
+    }
+    if let Some(mn_s) = min_sig_opt
+        && !(1..=21).contains(&mn_s)
+    {
+        return Err(EcmaError::RangeError(
+            "minimumSignificantDigits is out of range".into(),
+        ));
+    }
+    if let Some(mx_s) = max_sig_opt
+        && !(1..=21).contains(&mx_s)
+    {
+        return Err(EcmaError::RangeError(
+            "maximumSignificantDigits is out of range".into(),
+        ));
+    }
+
+    let has_sd = min_sig_opt.is_some() || max_sig_opt.is_some();
+    let has_fd = min_frac_opt.is_some() || max_frac_opt.is_some();
+    let is_sig_mode = has_sd || rounding_priority != "auto";
+
+    if rounding_increment != 1 && (rounding_priority != "auto" || has_sd) {
+        return Err(EcmaError::TypeError(
+            "roundingIncrement cannot be used with significant digits or roundingPriority".into(),
+        ));
+    }
+
+    let default_frac = if style == "currency" && notation == "standard" {
+        currency.as_deref().map_or(2, |c| currency_info(c).2)
+    } else {
+        0
+    };
+    let default_max = if style == "currency" && notation == "standard" {
+        default_frac
+    } else if style == "percent" || (style == "currency" && notation == "compact") {
+        0
+    } else {
+        3
+    };
+    let min_frac = match (min_frac_opt, max_frac_opt) {
+        (Some(mn), _) => mn,
+        (None, Some(mx)) => default_frac.min(mx),
+        (None, None) => default_frac,
+    };
+    let max_frac = max_frac_opt.unwrap_or_else(|| {
+        if rounding_increment != 1 {
+            min_frac
+        } else {
+            default_max.max(min_frac)
         }
-        if let Some(mx) = max_frac_opt
-            && mx > 100
-        {
-            return Err(EcmaError::RangeError(
-                "maximumFractionDigits is out of range".into(),
+    });
+    if min_frac > max_frac {
+        return Err(EcmaError::RangeError(
+            "minimumFractionDigits is out of range".into(),
+        ));
+    }
+    if rounding_increment != 1 && min_frac != max_frac {
+        return Err(EcmaError::RangeError(
+                "maximumFractionDigits must equal minimumFractionDigits when roundingIncrement is not 1"
+                    .into(),
             ));
-        }
-        if let Some(mn_s) = min_sig_opt
-            && !(1..=21).contains(&mn_s)
-        {
+    }
+    let _ = has_fd;
+
+    let (min_sig, max_sig) = if is_sig_mode {
+        let mn = min_sig_opt.unwrap_or(1);
+        let mx = max_sig_opt.unwrap_or(21);
+        if mn > mx {
             return Err(EcmaError::RangeError(
                 "minimumSignificantDigits is out of range".into(),
             ));
         }
-        if let Some(mx_s) = max_sig_opt
-            && !(1..=21).contains(&mx_s)
-        {
-            return Err(EcmaError::RangeError(
-                "maximumSignificantDigits is out of range".into(),
-            ));
-        }
+        (Some(mn), Some(mx))
+    } else {
+        (None, None)
+    };
 
-        let has_sd = min_sig_opt.is_some() || max_sig_opt.is_some();
-        let has_fd = min_frac_opt.is_some() || max_frac_opt.is_some();
-        let is_sig_mode = has_sd || rounding_priority != "auto";
-
-        if rounding_increment != 1 && (rounding_priority != "auto" || has_sd) {
-            return Err(EcmaError::TypeError(
-                "roundingIncrement cannot be used with significant digits or roundingPriority"
-                    .into(),
-            ));
-        }
-
-        let default_frac = if style == "currency" && notation == "standard" {
-            currency.as_deref().map_or(2, |c| currency_info(c).2)
-        } else {
-            0
-        };
-        let default_max = if style == "currency" && notation == "standard" {
-            default_frac
-        } else if style == "percent" || (style == "currency" && notation == "compact") {
-            0
-        } else {
-            3
-        };
-        let min_frac = match (min_frac_opt, max_frac_opt) {
-            (Some(mn), _) => mn,
-            (None, Some(mx)) => default_frac.min(mx),
-            (None, None) => default_frac,
-        };
-        let max_frac = max_frac_opt.unwrap_or_else(|| {
-            if rounding_increment != 1 {
-                min_frac
-            } else {
-                default_max.max(min_frac)
-            }
-        });
-        if min_frac > max_frac {
-            return Err(EcmaError::RangeError(
-                "minimumFractionDigits is out of range".into(),
-            ));
-        }
-        if rounding_increment != 1 && min_frac != max_frac {
-            return Err(EcmaError::RangeError(
-                "maximumFractionDigits must equal minimumFractionDigits when roundingIncrement is not 1"
-                    .into(),
-            ));
-        }
-        let _ = has_fd;
-
-        let (min_sig, max_sig) = if is_sig_mode {
-            let mn = min_sig_opt.unwrap_or(1);
-            let mx = max_sig_opt.unwrap_or(21);
-            if mn > mx {
-                return Err(EcmaError::RangeError(
-                    "minimumSignificantDigits is out of range".into(),
-                ));
-            }
-            (Some(mn), Some(mx))
-        } else {
-            (None, None)
-        };
-
-        let compact_display_opt = get_opt_str(vm, opts, "compactDisplay")?;
-        let compact_display = if notation == "compact" {
-            let cd = compact_display_opt.unwrap_or_else(|| "short".to_owned());
-            if !matches!(cd.as_str(), "short" | "long") {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid compactDisplay value '{cd}'"
-                )));
-            }
-            Some(cd)
-        } else {
-            None
-        };
-
-        let ug_fallback = if notation == "compact" {
-            Some("min2")
-        } else {
-            Some("auto")
-        };
-        let use_grouping: Option<&'static str> = if check_options_arg(opts)? {
-            let val = vm.get_prop_ic(opts, "useGrouping", u32::MAX, 0)?;
-            if val.is_undefined() {
-                ug_fallback
-            } else if val.as_bool() == Some(true) {
-                Some("always")
-            } else if !vm.is_truthy(val) {
-                None
-            } else {
-                let prim = if val.as_handle().is_some_and(|h| {
-                    matches!(
-                        h.kind(),
-                        HeapKind::Object
-                            | HeapKind::Array
-                            | HeapKind::Function
-                            | HeapKind::NativeFn
-                    )
-                }) {
-                    vm.to_primitive_hint(val, "string")?
-                } else {
-                    val
-                };
-                if prim
-                    .as_handle()
-                    .is_some_and(|h| h.kind() == HeapKind::Symbol)
-                {
-                    return Err(EcmaError::TypeError(
-                        "Cannot convert a Symbol value to a string".into(),
-                    ));
-                }
-                let s = vm.format_value(prim);
-                match s.as_str() {
-                    "min2" => Some("min2"),
-                    "auto" => Some("auto"),
-                    "always" => Some("always"),
-                    "true" | "false" => ug_fallback,
-                    _ => {
-                        return Err(EcmaError::RangeError(format!(
-                            "Invalid useGrouping value '{s}'"
-                        )));
-                    }
-                }
-            }
-        } else {
-            ug_fallback
-        };
-
-        let sign_display =
-            get_opt_str(vm, opts, "signDisplay")?.unwrap_or_else(|| "auto".to_owned());
-        if !matches!(
-            sign_display.as_str(),
-            "auto" | "never" | "always" | "exceptZero" | "negative"
-        ) {
+    let compact_display_opt = get_opt_str(vm, opts, "compactDisplay")?;
+    let compact_display = if notation == "compact" {
+        let cd = compact_display_opt.unwrap_or_else(|| "short".to_owned());
+        if !matches!(cd.as_str(), "short" | "long") {
             return Err(EcmaError::RangeError(format!(
-                "Invalid signDisplay value '{sign_display}'"
+                "Invalid compactDisplay value '{cd}'"
             )));
         }
+        Some(cd)
+    } else {
+        None
+    };
 
+    let ug_fallback = if notation == "compact" {
+        Some("min2")
+    } else {
+        Some("auto")
+    };
+    let use_grouping: Option<&'static str> = if check_options_arg(opts)? {
+        let val = vm.get_prop_ic(opts, "useGrouping", u32::MAX, 0)?;
+        if val.is_undefined() {
+            ug_fallback
+        } else if val.as_bool() == Some(true) {
+            Some("always")
+        } else if !vm.is_truthy(val) {
+            None
+        } else {
+            let prim = if val.as_handle().is_some_and(|h| {
+                matches!(
+                    h.kind(),
+                    HeapKind::Object | HeapKind::Array | HeapKind::Function | HeapKind::NativeFn
+                )
+            }) {
+                vm.to_primitive_hint(val, "string")?
+            } else {
+                val
+            };
+            if prim
+                .as_handle()
+                .is_some_and(|h| h.kind() == HeapKind::Symbol)
+            {
+                return Err(EcmaError::TypeError(
+                    "Cannot convert a Symbol value to a string".into(),
+                ));
+            }
+            let s = vm.format_value(prim);
+            match s.as_str() {
+                "min2" => Some("min2"),
+                "auto" => Some("auto"),
+                "always" => Some("always"),
+                "true" | "false" => ug_fallback,
+                _ => {
+                    return Err(EcmaError::RangeError(format!(
+                        "Invalid useGrouping value '{s}'"
+                    )));
+                }
+            }
+        }
+    } else {
+        ug_fallback
+    };
+
+    let sign_display = get_opt_str(vm, opts, "signDisplay")?.unwrap_or_else(|| "auto".to_owned());
+    if !matches!(
+        sign_display.as_str(),
+        "auto" | "never" | "always" | "exceptZero" | "negative"
+    ) {
+        return Err(EcmaError::RangeError(format!(
+            "Invalid signDisplay value '{sign_display}'"
+        )));
+    }
+
+    Ok(NumberFormatData {
+        locale: loc.to_tag(),
+        lang: loc.language,
+        region: loc.region,
+        numbering_system,
+        style,
+        currency,
+        currency_display,
+        currency_sign,
+        unit,
+        unit_display,
+        min_int,
+        min_frac,
+        max_frac,
+        min_sig,
+        max_sig,
+        rounding_increment,
+        rounding_priority,
+        trailing_zero_display,
+        use_grouping,
+        notation,
+        compact_display,
+        sign_display,
+        rounding_mode,
+        bound_format: None,
+    })
+}
+
+pub(crate) fn format_bigint_locale(
+    vm: &mut Vm,
+    n: i128,
+    locales: JsValue,
+    options: JsValue,
+) -> EcmaResult<JsValue> {
+    let data = build_number_format_data(vm, locales, options)?;
+    let parts = format_number_parts_dec(&data, DecimalInput::from_i128(n));
+    let mut out = String::new();
+    for (_, v) in parts {
+        out.push_str(&v);
+    }
+    vm.heap.alloc_string(out)
+}
+
+fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> EcmaResult<()> {
+    let proto = vm.heap.alloc_object(Some(object_proto))?;
+    create_intl_ctor(vm, intl, "NumberFormat", proto, move |vm, this, args| {
+        let locales = args.first().copied().unwrap_or_else(JsValue::undefined);
+        let opts = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+        let data = build_number_format_data(vm, locales, opts)?;
         let should_chain = vm.active_new_target.is_none() && super::inherits_from(vm, this, proto);
         let is_already_initialized = this
             .as_handle()
@@ -1727,35 +1758,7 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
         } else {
             ctor_instance(vm, this, proto)?
         };
-        vm.heap.set_host_data(
-            obj,
-            Box::new(NumberFormatData {
-                locale: loc.to_tag(),
-                lang: loc.language,
-                region: loc.region,
-                numbering_system,
-                style,
-                currency,
-                currency_display,
-                currency_sign,
-                unit,
-                unit_display,
-                min_int,
-                min_frac,
-                max_frac,
-                min_sig,
-                max_sig,
-                rounding_increment,
-                rounding_priority,
-                trailing_zero_display,
-                use_grouping,
-                notation,
-                compact_display,
-                sign_display,
-                rounding_mode,
-                bound_format: None,
-            }),
-        )?;
+        vm.heap.set_host_data(obj, Box::new(data))?;
         if should_chain
             && let Some(th) = this.as_handle()
             && let Some(sym_key) = super::fallback_symbol_key(vm)

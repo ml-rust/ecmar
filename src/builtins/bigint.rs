@@ -195,14 +195,7 @@ fn bigint_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let n = receiver_bigint(vm, this)?;
     let locales = args.first().copied().unwrap_or_else(JsValue::undefined);
     let options = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let Some(intl) = vm.globals.get("Intl").copied() else {
-        return vm.heap.alloc_string(format_i128_radix(n, 10));
-    };
-    let nf_ctor = vm.get_prop_ic(intl, "NumberFormat", u32::MAX, 0)?;
-    let nf = vm.call_value(nf_ctor, JsValue::undefined(), &[locales, options])?;
-    let format_fn = vm.get_prop_ic(nf, "format", u32::MAX, 0)?;
-    let bi_val = vm.heap.alloc_bigint(n)?;
-    vm.call_value(format_fn, nf, &[bi_val])
+    super::intl::format_bigint_locale(vm, n, locales, options)
 }
 
 fn bigint_to_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

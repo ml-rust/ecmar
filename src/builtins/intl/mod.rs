@@ -14,6 +14,7 @@
 //! - `Intl.getCanonicalLocales(locales)` and `Intl.supportedValuesOf(key)`
 
 mod formatters;
+pub(crate) use formatters::format_bigint_locale;
 mod locale;
 mod segmenter;
 
@@ -454,7 +455,10 @@ pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<V
             .is_some_and(|h| matches!(h.kind(), HeapKind::Symbol | HeapKind::BigInt));
     let target = if is_primitive {
         if let Some(obj_ctor) = vm.globals.get("Object").copied() {
-            vm.call_value(obj_ctor, JsValue::undefined(), &[arg])?
+            let saved_nt = vm.active_new_target.take();
+            let res = vm.call_value(obj_ctor, JsValue::undefined(), &[arg]);
+            vm.active_new_target = saved_nt;
+            res?
         } else {
             arg
         }

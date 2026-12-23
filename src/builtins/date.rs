@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::HeapObject;
 use crate::property::HostData;
-use crate::value::{Handle, JsValue};
+use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
 /// Milliseconds per calendar day.
@@ -909,10 +909,95 @@ fn date_to_locale_string_impl(
     };
     let locales = args.first().copied().unwrap_or(JsValue::undefined());
     let options = args.get(1).copied().unwrap_or(JsValue::undefined());
+    let options = to_date_time_options(vm, options, default_kind)?;
     let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
     let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, options], None)?;
     let format_fn = vm.get_property(dtf, "format")?;
     vm.call_value(format_fn, dtf, &[this])
+}
+
+/// Implements ECMA-402 `ToDateTimeOptions(options, required, defaults)`.
+/// `default_kind`: `"all"` = any/all, `"date"` = date/date, `"time"` = time/time.
+fn to_date_time_options(vm: &mut Vm, options: JsValue, default_kind: &str) -> EcmaResult<JsValue> {
+    if options.is_null() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let (opts_handle, check_existing) = if options.is_undefined() {
+        (vm.heap.alloc_object(None)?, false)
+    } else {
+        let proto = options.as_handle().filter(|h| {
+            !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        });
+        (vm.heap.alloc_object(proto)?, proto.is_some())
+    };
+    let opts_val = JsValue::from_handle(opts_handle);
+    let (required_date, required_time, default_date, default_time) = match default_kind {
+        "date" => (true, false, true, false),
+        "time" => (false, true, false, true),
+        _ => (true, true, true, true),
+    };
+    let mut need_defaults = true;
+    if check_existing {
+        if required_date {
+            for prop in ["weekday", "year", "month", "day"] {
+                if !vm.get_property(opts_val, prop)?.is_undefined() {
+                    need_defaults = false;
+                }
+            }
+        }
+        if required_time {
+            for prop in [
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+            ] {
+                if !vm.get_property(opts_val, prop)?.is_undefined() {
+                    need_defaults = false;
+                }
+            }
+        }
+        let date_style = vm.get_property(opts_val, "dateStyle")?;
+        let time_style = vm.get_property(opts_val, "timeStyle")?;
+        if !date_style.is_undefined() || !time_style.is_undefined() {
+            need_defaults = false;
+        }
+    }
+    if need_defaults {
+        let numeric = vm.heap.alloc_string("numeric")?;
+        let data_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(true, true, true),
+        );
+        if default_date {
+            for prop in ["year", "month", "day"] {
+                let _ = vm.heap.define_property(
+                    opts_handle,
+                    prop,
+                    numeric,
+                    data_desc,
+                    &mut vm.shapes,
+                )?;
+            }
+        }
+        if default_time {
+            for prop in ["hour", "minute", "second"] {
+                let _ = vm.heap.define_property(
+                    opts_handle,
+                    prop,
+                    numeric,
+                    data_desc,
+                    &mut vm.shapes,
+                )?;
+            }
+        }
+    }
+    Ok(opts_val)
 }
 
 fn date_to_utc_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

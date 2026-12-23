@@ -76,6 +76,28 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         ro_desc,
         &mut vm.shapes,
     )?;
+    let gen_fn_ctor = vm.alloc_builtin(noop_gen_fn_ctor)?;
+    if let Some(ctor_h) = gen_fn_ctor.as_handle() {
+        let ctor_bag = vm.resolve_prop_target(ctor_h)?;
+        let _ = vm.heap.define_property(
+            ctor_bag,
+            "prototype",
+            JsValue::from_handle(gen_fn_proto),
+            PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
+            &mut vm.shapes,
+        )?;
+        let name_val = vm.heap.alloc_string("GeneratorFunction")?;
+        let _ = vm
+            .heap
+            .define_property(ctor_bag, "name", name_val, ro_desc, &mut vm.shapes)?;
+    }
+    let _ = vm.heap.define_property(
+        gen_fn_proto,
+        "constructor",
+        gen_fn_ctor,
+        ro_desc,
+        &mut vm.shapes,
+    )?;
     set_to_string_tag(vm, gen_fn_proto, "GeneratorFunction")?;
 
     define_method(vm, async_gen_proto, "next", 1.0, async_gen_next)?;
@@ -133,8 +155,36 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         ro_desc,
         &mut vm.shapes,
     )?;
+    let async_gen_fn_ctor = vm.alloc_builtin(noop_gen_fn_ctor)?;
+    if let Some(ctor_h) = async_gen_fn_ctor.as_handle() {
+        let ctor_bag = vm.resolve_prop_target(ctor_h)?;
+        let _ = vm.heap.define_property(
+            ctor_bag,
+            "prototype",
+            JsValue::from_handle(async_gen_fn_proto),
+            PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
+            &mut vm.shapes,
+        )?;
+        let name_val = vm.heap.alloc_string("AsyncGeneratorFunction")?;
+        let _ = vm
+            .heap
+            .define_property(ctor_bag, "name", name_val, ro_desc, &mut vm.shapes)?;
+    }
+    let _ = vm.heap.define_property(
+        async_gen_fn_proto,
+        "constructor",
+        async_gen_fn_ctor,
+        ro_desc,
+        &mut vm.shapes,
+    )?;
     set_to_string_tag(vm, async_gen_fn_proto, "AsyncGeneratorFunction")?;
     Ok(())
+}
+
+fn noop_gen_fn_ctor(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Err(EcmaError::TypeError(
+        "GeneratorFunction constructor is not supported".to_string(),
+    ))
 }
 
 fn async_iterator_this(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -144,9 +194,11 @@ fn async_iterator_this(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 /// Allocates a standard `{ value, done }` iterator result object.
 pub(crate) fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaResult<JsValue> {
     let shape = vm.iter_result_shape()?;
-    let obj = vm
-        .heap
-        .alloc_object_with_inline(vm.object_proto, shape, &[value, JsValue::from_bool(done)])?;
+    let obj = vm.heap.alloc_object_with_inline(
+        vm.object_proto,
+        shape,
+        &[value, JsValue::from_bool(done)],
+    )?;
     Ok(JsValue::from_handle(obj))
 }
 
