@@ -1588,7 +1588,7 @@ impl<'a> IrState<'a> {
     }
 
     fn is_bigint(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
-        let shifted = builder.ins().ushr_imm(val, 32);
+        let shifted = builder.ins().ushr_imm_u(val, 32);
         builder
             .ins()
             .icmp_imm_s(IntCC::Equal, shifted, BIGINT_HANDLE_PREFIX)
@@ -10891,6 +10891,7 @@ enum BitOp {
     UShr,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_bigint_binop_call(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
