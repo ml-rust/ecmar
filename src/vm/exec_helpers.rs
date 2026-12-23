@@ -1126,27 +1126,75 @@ impl Vm {
 
     /// Executes `OpCode::Instanceof` with a prototype-walk cycle guard.
     pub(super) fn exec_instanceof(&mut self, inst: JsValue, ctor: JsValue) -> EcmaResult<bool> {
-        let (Some(ih), Some(ch)) = (inst.as_handle(), ctor.as_handle()) else {
+        let Some(mut ch) = ctor.as_handle().filter(|h| {
+            !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        }) else {
+            return Err(EcmaError::TypeError(
+                "Right-hand side of 'instanceof' is not an object".into(),
+            ));
+        };
+        let is_fn_proto = self.function_proto == Some(ch);
+        if !is_fn_proto && !Self::is_callable_value(ctor) {
+            return Err(EcmaError::TypeError(
+                "Right-hand side of 'instanceof' is not callable".into(),
+            ));
+        }
+        // Unwrap Bound functions per ES2024 OrdinaryHasInstance.
+        for _ in 0..64 {
+            let next = match self.heap.get(ch) {
+                Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
+                    Some(NativeCallable::Bound { target, .. }) => target.as_handle(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(t) = next {
+                ch = t;
+            } else {
+                break;
+            }
+        }
+        let Some(ih) = inst.as_handle().filter(|h| {
+            !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        }) else {
             return Ok(false);
         };
-        let target_proto = match self.heap.get(ch) {
-            Some(HeapObject::Function(f)) => f.prototype,
+        let ctor_val = JsValue::from_handle(ch);
+        let proto_val = match self.heap.get(ch) {
+            Some(HeapObject::Function(f)) if f.props.is_none() => {
+                if let Some(ph) = f.prototype {
+                    JsValue::from_handle(ph)
+                } else {
+                    match self.ensure_fn_prototype(ch)? {
+                        Some(ph) => JsValue::from_handle(ph),
+                        None => JsValue::undefined(),
+                    }
+                }
+            }
             Some(HeapObject::NativeFn(id)) => match self.natives.get(id.0 as usize) {
                 Some(
                     NativeCallable::HostCtor { prototype, .. }
                     | NativeCallable::BuiltinCtor { prototype, .. },
-                ) => Some(*prototype),
-                Some(NativeCallable::Builtin(_, _)) => self
-                    .native_props
-                    .get(&id.0)
-                    .and_then(|bag| self.heap.get_own_property(*bag, "prototype", &self.shapes))
-                    .and_then(|v| v.as_handle()),
-                _ => None,
+                ) => JsValue::from_handle(*prototype),
+                _ => self.get_property(ctor_val, "prototype")?,
             },
-            _ => None,
+            _ => self.get_property(ctor_val, "prototype")?,
         };
-        let Some(target_proto) = target_proto else {
-            return Ok(false);
+        let Some(target_proto) = proto_val.as_handle().filter(|h| {
+            !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            )
+        }) else {
+            return Err(EcmaError::TypeError(
+                "Function has non-object prototype in instanceof check".into(),
+            ));
         };
         let mut cur = if ih.kind() == HeapKind::Proxy {
             crate::builtins::proxy_get_prototype_of(self, ih)?.as_handle()

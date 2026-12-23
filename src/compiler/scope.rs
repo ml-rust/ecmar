@@ -437,6 +437,13 @@ impl Compiler {
                         name_idx,
                         src: undef_reg,
                     });
+                    let ic_idx = c.cur_mut()?.add_ic()?;
+                    c.cur_mut()?.emit(OpCode::SetPropIc {
+                        obj: gt_reg,
+                        name_idx,
+                        val: undef_reg,
+                        ic_idx,
+                    });
                     let after = c.cur()?.code.len() as u32;
                     c.cur_mut()?.patch_jump(j_skip, after);
                     Ok(())
@@ -521,6 +528,7 @@ impl Compiler {
                 object,
                 body,
             } => self.compile_for_in_with_result(*kind, pattern, object, body, Some(result_reg)),
+            Stmt::Try(try_stmt) => self.compile_try_with_result(try_stmt, Some(result_reg)),
             Stmt::Block(stmts) => {
                 if let Some(desugared) = super::stmt::desugar_using_stmts(stmts) {
                     if !stmts.iter().all(stmt_has_empty_completion) {

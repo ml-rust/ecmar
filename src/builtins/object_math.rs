@@ -340,17 +340,9 @@ pub(crate) fn obj_proto_to_string(
                     depth += 1;
                 }
                 Some(th) if th.kind() == HeapKind::Array => break "Array",
-                Some(th) if th.kind() == HeapKind::Function => {
-                    break match vm.heap.get(th) {
-                        Some(HeapObject::Function(f)) if f.is_async && f.is_generator => {
-                            "AsyncGeneratorFunction"
-                        }
-                        Some(HeapObject::Function(f)) if f.is_generator => "GeneratorFunction",
-                        Some(HeapObject::Function(f)) if f.is_async => "AsyncFunction",
-                        _ => "Function",
-                    };
+                Some(th) if th.kind() == HeapKind::Function || th.kind() == HeapKind::NativeFn => {
+                    break "Function";
                 }
-                Some(th) if th.kind() == HeapKind::NativeFn => break "Function",
                 _ => break "Object",
             }
         }
@@ -902,6 +894,7 @@ fn fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     check_fn_receiver(this)?;
     let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let target_proto = this.as_handle().and_then(|th| get_proto_handle(vm, th));
     let bound_args = if args.len() > 1 {
         args[1..].to_vec()
     } else {
@@ -914,7 +907,7 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     if target_has_length {
         let target_len = vm.get_property(this, "length")?;
         if target_len.is_number() {
-            let n = target_len.as_f64().unwrap_or(0.0);
+            let n = target_len.as_number().unwrap_or(0.0);
             if n.is_infinite() && n.is_sign_positive() {
                 len = f64::INFINITY;
             } else if n.is_infinite() && n.is_sign_negative() {
@@ -941,6 +934,9 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         bound_args,
     })?;
     let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    if let Some(proto) = target_proto {
+        vm.native_protos.insert(id.0, proto);
+    }
     let bag = vm.resolve_prop_target(h)?;
     let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
     let _ = vm.heap.define_property(

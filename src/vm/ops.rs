@@ -2735,7 +2735,8 @@ impl Vm {
             };
             if is_hole {
                 let name = idx.to_string();
-                if let Some(setter_opt) = self.find_accessor_setter(self.array_proto, &name) {
+                let proto = self.effective_builtin_proto(handle, self.array_proto);
+                if let Some(setter_opt) = self.find_accessor_setter(proto, &name) {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
                         return Ok(());
@@ -2847,6 +2848,7 @@ impl Vm {
                     }
                     if let Some(HeapObject::Array(a)) = self.heap.get_mut(handle)
                         && let Some(slot) = a.get_mut(idx)
+                        && !slot.is_empty()
                     {
                         *slot = val;
                         return Ok(());

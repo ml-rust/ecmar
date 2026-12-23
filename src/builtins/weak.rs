@@ -8,13 +8,16 @@ use crate::heap::{
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
-/// Returns `true` if `val` may be used as a weak key or target.
-fn require_weak_target(val: JsValue, msg: &str) -> EcmaResult<Handle> {
+/// Returns the handle if `val` satisfies `CanBeHeldWeakly`.
+fn require_weak_target(vm: &Vm, val: JsValue, msg: &str) -> EcmaResult<Handle> {
     let Some(h) = val.as_handle() else {
         return Err(EcmaError::TypeError(msg.into()));
     };
     match h.kind() {
         HeapKind::String | HeapKind::BigInt => Err(EcmaError::TypeError(msg.into())),
+        HeapKind::Symbol if vm.symbol_registry.values().any(|&sh| sh == h) => {
+            Err(EcmaError::TypeError(msg.into()))
+        }
         _ => Ok(h),
     }
 }
@@ -77,13 +80,13 @@ fn wm_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
     };
+    let Some(HeapObject::WeakMap(wm)) = vm.heap.get(h) else {
+        return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
+    };
     let Some(kh) = args.first().copied().and_then(JsValue::as_handle) else {
         return Ok(JsValue::undefined());
     };
-    let found = match vm.heap.get(h) {
-        Some(HeapObject::WeakMap(wm)) => wm.entries.get(&kh).copied(),
-        _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
-    };
+    let found = wm.entries.get(&kh).copied();
     Ok(found.unwrap_or_else(JsValue::undefined))
 }
 
@@ -91,7 +94,11 @@ fn wm_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
     };
+    if !matches!(vm.heap.get(h), Some(HeapObject::WeakMap(_))) {
+        return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
+    }
     let kh = require_weak_target(
+        vm,
         args.first().copied().unwrap_or_else(JsValue::undefined),
         "Invalid value used as WeakMap key",
     )?;
@@ -117,6 +124,7 @@ fn wm_get_or_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
     }
     let kh = require_weak_target(
+        vm,
         args.first().copied().unwrap_or_else(JsValue::undefined),
         "Invalid value used as WeakMap key",
     )?;
@@ -143,7 +151,7 @@ fn wm_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
     }
     let key = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let kh = require_weak_target(key, "Invalid value used as WeakMap key")?;
+    let kh = require_weak_target(vm, key, "Invalid value used as WeakMap key")?;
     let callback = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if !Vm::is_callable_value(callback) {
         return Err(EcmaError::TypeError(
@@ -180,27 +188,26 @@ fn wm_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
     };
+    let Some(HeapObject::WeakMap(wm)) = vm.heap.get(h) else {
+        return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
+    };
     let Some(kh) = args.first().copied().and_then(JsValue::as_handle) else {
         return Ok(JsValue::from_bool(false));
     };
-    let has = match vm.heap.get(h) {
-        Some(HeapObject::WeakMap(wm)) => wm.entries.contains_key(&kh),
-        _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
-    };
-    Ok(JsValue::from_bool(has))
+    Ok(JsValue::from_bool(wm.entries.contains_key(&kh)))
 }
 
 fn wm_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
     };
+    let Some(HeapObject::WeakMap(wm)) = vm.heap.get_mut(h) else {
+        return Err(EcmaError::TypeError("Expected WeakMap receiver".into()));
+    };
     let Some(kh) = args.first().copied().and_then(JsValue::as_handle) else {
         return Ok(JsValue::from_bool(false));
     };
-    let removed = match vm.heap.get_mut(h) {
-        Some(HeapObject::WeakMap(wm)) => wm.entries.remove(&kh).is_some(),
-        _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
-    };
+    let removed = wm.entries.remove(&kh).is_some();
     if removed {
         vm.heap.shrink_accounting(WEAK_MAP_ENTRY_BYTES);
     }
@@ -233,7 +240,11 @@ fn ws_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected WeakSet receiver".into()));
     };
+    if !matches!(vm.heap.get(h), Some(HeapObject::WeakSet(_))) {
+        return Err(EcmaError::TypeError("Expected WeakSet receiver".into()));
+    }
     let kh = require_weak_target(
+        vm,
         args.first().copied().unwrap_or_else(JsValue::undefined),
         "Invalid value used in WeakSet",
     )?;
@@ -254,27 +265,26 @@ fn ws_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected WeakSet receiver".into()));
     };
+    let Some(HeapObject::WeakSet(ws)) = vm.heap.get(h) else {
+        return Err(EcmaError::TypeError("Expected WeakSet receiver".into()));
+    };
     let Some(kh) = args.first().copied().and_then(JsValue::as_handle) else {
         return Ok(JsValue::from_bool(false));
     };
-    let has = match vm.heap.get(h) {
-        Some(HeapObject::WeakSet(ws)) => ws.entries.contains(&kh),
-        _ => return Err(EcmaError::TypeError("Expected WeakSet receiver".into())),
-    };
-    Ok(JsValue::from_bool(has))
+    Ok(JsValue::from_bool(ws.entries.contains(&kh)))
 }
 
 fn ws_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected WeakSet receiver".into()));
     };
+    let Some(HeapObject::WeakSet(ws)) = vm.heap.get_mut(h) else {
+        return Err(EcmaError::TypeError("Expected WeakSet receiver".into()));
+    };
     let Some(kh) = args.first().copied().and_then(JsValue::as_handle) else {
         return Ok(JsValue::from_bool(false));
     };
-    let removed = match vm.heap.get_mut(h) {
-        Some(HeapObject::WeakSet(ws)) => ws.entries.remove(&kh),
-        _ => return Err(EcmaError::TypeError("Expected WeakSet receiver".into())),
-    };
+    let removed = ws.entries.remove(&kh);
     if removed {
         vm.heap.shrink_accounting(WEAK_SET_ENTRY_BYTES);
     }
@@ -290,6 +300,7 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, args| {
             let target = require_weak_target(
+                vm,
                 args.first().copied().unwrap_or_else(JsValue::undefined),
                 "WeakRef target must be an object",
             )?;
@@ -377,7 +388,13 @@ fn fr_register(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             "Expected FinalizationRegistry receiver".into(),
         ));
     };
+    if !matches!(vm.heap.get(h), Some(HeapObject::FinalizationRegistry(_))) {
+        return Err(EcmaError::TypeError(
+            "Expected FinalizationRegistry receiver".into(),
+        ));
+    }
     let target = require_weak_target(
+        vm,
         args.first().copied().unwrap_or_else(JsValue::undefined),
         "FinalizationRegistry target must be an object",
     )?;
@@ -385,6 +402,7 @@ fn fr_register(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let token = args.get(2).copied().filter(|v| !v.is_undefined());
     let token_h = match token {
         Some(t) => Some(require_weak_target(
+            vm,
             t,
             "FinalizationRegistry unregisterToken must be an object",
         )?),
@@ -412,7 +430,13 @@ fn fr_unregister(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             "Expected FinalizationRegistry receiver".into(),
         ));
     };
+    if !matches!(vm.heap.get(h), Some(HeapObject::FinalizationRegistry(_))) {
+        return Err(EcmaError::TypeError(
+            "Expected FinalizationRegistry receiver".into(),
+        ));
+    }
     let token_h = require_weak_target(
+        vm,
         args.first().copied().unwrap_or_else(JsValue::undefined),
         "FinalizationRegistry unregisterToken must be an object",
     )?;

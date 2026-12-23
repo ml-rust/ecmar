@@ -1322,73 +1322,6 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "Invalid localeMatcher value '{lm}'"
             )));
         }
-        let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "decimal".to_owned());
-        if !matches!(style.as_str(), "decimal" | "currency" | "percent" | "unit") {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid style value '{style}'"
-            )));
-        }
-        let currency = get_opt_str(vm, opts, "currency")?.map(|c| c.to_ascii_uppercase());
-        if let Some(c) = &currency
-            && (c.len() != 3 || !c.bytes().all(|b| b.is_ascii_alphabetic()))
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid currency code '{c}'"
-            )));
-        }
-        if style == "currency" && currency.is_none() {
-            return Err(EcmaError::TypeError(
-                "Currency code is required with currency style".into(),
-            ));
-        }
-        let currency = if style == "currency" { currency } else { None };
-        let unit = get_opt_str(vm, opts, "unit")?;
-        if let Some(u) = &unit
-            && !is_well_formed_unit_identifier(u)
-        {
-            return Err(EcmaError::RangeError(format!("Invalid unit '{u}'")));
-        }
-        if style == "unit" && unit.is_none() {
-            return Err(EcmaError::TypeError(
-                "Unit is required with unit style".into(),
-            ));
-        }
-        let currency_display =
-            get_opt_str(vm, opts, "currencyDisplay")?.unwrap_or_else(|| "symbol".to_owned());
-        if !matches!(
-            currency_display.as_str(),
-            "code" | "symbol" | "narrowSymbol" | "name"
-        ) {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid currencyDisplay value '{currency_display}'"
-            )));
-        }
-        let currency_sign =
-            get_opt_str(vm, opts, "currencySign")?.unwrap_or_else(|| "standard".to_owned());
-        if !matches!(currency_sign.as_str(), "standard" | "accounting") {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid currencySign value '{currency_sign}'"
-            )));
-        }
-        let notation = get_opt_str(vm, opts, "notation")?.unwrap_or_else(|| "standard".to_owned());
-        if !matches!(
-            notation.as_str(),
-            "standard" | "scientific" | "engineering" | "compact"
-        ) {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid notation value '{notation}'"
-            )));
-        }
-        let sign_display =
-            get_opt_str(vm, opts, "signDisplay")?.unwrap_or_else(|| "auto".to_owned());
-        if !matches!(
-            sign_display.as_str(),
-            "auto" | "never" | "always" | "exceptZero" | "negative"
-        ) {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid signDisplay value '{sign_display}'"
-            )));
-        }
         let nu_opt = get_opt_str(vm, opts, "numberingSystem")?;
         if let Some(nu) = &nu_opt
             && !super::locale::is_valid_unicode_type(nu)
@@ -1426,18 +1359,70 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
                 "latn".to_owned()
             }
         };
-        let compact_display_opt = get_opt_str(vm, opts, "compactDisplay")?;
-        let compact_display = if notation == "compact" {
-            let cd = compact_display_opt.unwrap_or_else(|| "short".to_owned());
-            if !matches!(cd.as_str(), "short" | "long") {
-                return Err(EcmaError::RangeError(format!(
-                    "Invalid compactDisplay value '{cd}'"
-                )));
-            }
-            Some(cd)
-        } else {
-            None
-        };
+        let style = get_opt_str(vm, opts, "style")?.unwrap_or_else(|| "decimal".to_owned());
+        if !matches!(style.as_str(), "decimal" | "currency" | "percent" | "unit") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid style value '{style}'"
+            )));
+        }
+        let currency = get_opt_str(vm, opts, "currency")?.map(|c| c.to_ascii_uppercase());
+        if let Some(c) = &currency
+            && (c.len() != 3 || !c.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid currency code '{c}'"
+            )));
+        }
+        if style == "currency" && currency.is_none() {
+            return Err(EcmaError::TypeError(
+                "Currency code is required with currency style".into(),
+            ));
+        }
+        let currency = if style == "currency" { currency } else { None };
+        let currency_display =
+            get_opt_str(vm, opts, "currencyDisplay")?.unwrap_or_else(|| "symbol".to_owned());
+        if !matches!(
+            currency_display.as_str(),
+            "code" | "symbol" | "narrowSymbol" | "name"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid currencyDisplay value '{currency_display}'"
+            )));
+        }
+        let currency_sign =
+            get_opt_str(vm, opts, "currencySign")?.unwrap_or_else(|| "standard".to_owned());
+        if !matches!(currency_sign.as_str(), "standard" | "accounting") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid currencySign value '{currency_sign}'"
+            )));
+        }
+        let unit = get_opt_str(vm, opts, "unit")?;
+        if let Some(u) = &unit
+            && !is_well_formed_unit_identifier(u)
+        {
+            return Err(EcmaError::RangeError(format!("Invalid unit '{u}'")));
+        }
+        if style == "unit" && unit.is_none() {
+            return Err(EcmaError::TypeError(
+                "Unit is required with unit style".into(),
+            ));
+        }
+        let unit_display =
+            get_opt_str(vm, opts, "unitDisplay")?.unwrap_or_else(|| "short".to_owned());
+        if !matches!(unit_display.as_str(), "short" | "narrow" | "long") {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid unitDisplay value '{unit_display}'"
+            )));
+        }
+        let notation = get_opt_str(vm, opts, "notation")?.unwrap_or_else(|| "standard".to_owned());
+        if !matches!(
+            notation.as_str(),
+            "standard" | "scientific" | "engineering" | "compact"
+        ) {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid notation value '{notation}'"
+            )));
+        }
         let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
         if !(1..=21).contains(&min_int) {
             return Err(EcmaError::RangeError(
@@ -1614,6 +1599,19 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             (None, None)
         };
 
+        let compact_display_opt = get_opt_str(vm, opts, "compactDisplay")?;
+        let compact_display = if notation == "compact" {
+            let cd = compact_display_opt.unwrap_or_else(|| "short".to_owned());
+            if !matches!(cd.as_str(), "short" | "long") {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid compactDisplay value '{cd}'"
+                )));
+            }
+            Some(cd)
+        } else {
+            None
+        };
+
         let ug_fallback = if notation == "compact" {
             Some("min2")
         } else {
@@ -1666,11 +1664,14 @@ fn install_number_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecm
             ug_fallback
         };
 
-        let unit_display =
-            get_opt_str(vm, opts, "unitDisplay")?.unwrap_or_else(|| "short".to_owned());
-        if !matches!(unit_display.as_str(), "short" | "narrow" | "long") {
+        let sign_display =
+            get_opt_str(vm, opts, "signDisplay")?.unwrap_or_else(|| "auto".to_owned());
+        if !matches!(
+            sign_display.as_str(),
+            "auto" | "never" | "always" | "exceptZero" | "negative"
+        ) {
             return Err(EcmaError::RangeError(format!(
-                "Invalid unitDisplay value '{unit_display}'"
+                "Invalid signDisplay value '{sign_display}'"
             )));
         }
 
@@ -2126,16 +2127,16 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     let _ = vm
         .heap
         .set_property(obj, "signDisplay", sd_s, &mut vm.shapes)?;
-    let rm_s = vm.heap.alloc_string(rounding_mode)?;
-    let _ = vm
-        .heap
-        .set_property(obj, "roundingMode", rm_s, &mut vm.shapes)?;
     let _ = vm.heap.set_property(
         obj,
         "roundingIncrement",
         JsValue::from_int(rounding_increment as i32),
         &mut vm.shapes,
     )?;
+    let rm_s = vm.heap.alloc_string(rounding_mode)?;
+    let _ = vm
+        .heap
+        .set_property(obj, "roundingMode", rm_s, &mut vm.shapes)?;
     let rp_s = vm.heap.alloc_string(rounding_priority)?;
     let _ = vm
         .heap
@@ -2195,23 +2196,81 @@ fn canonicalize_tz_offset(tz: &str, offset_min: i64) -> String {
     match lower.as_str() {
         "utc" => "UTC".to_owned(),
         "etc/utc" => "Etc/UTC".to_owned(),
+        "etc/uct" => "Etc/UCT".to_owned(),
+        "uct" => "UCT".to_owned(),
         "gmt" => "GMT".to_owned(),
-        "europe/london" => "Europe/London".to_owned(),
-        "asia/kuala_lumpur" => "Asia/Kuala_Lumpur".to_owned(),
-        "asia/singapore" => "Asia/Singapore".to_owned(),
-        "asia/shanghai" => "Asia/Shanghai".to_owned(),
-        "asia/tokyo" => "Asia/Tokyo".to_owned(),
-        "europe/berlin" => "Europe/Berlin".to_owned(),
-        "europe/paris" => "Europe/Paris".to_owned(),
-        "africa/abidjan" => "Africa/Abidjan".to_owned(),
-        "america/new_york" => "America/New_York".to_owned(),
-        "america/los_angeles" => "America/Los_Angeles".to_owned(),
-        "america/vancouver" => "America/Vancouver".to_owned(),
+        "gmt0" => "GMT0".to_owned(),
+        "gmt+0" => "GMT+0".to_owned(),
+        "gmt-0" => "GMT-0".to_owned(),
+        "cet" => "CET".to_owned(),
+        "cst6cdt" => "CST6CDT".to_owned(),
+        "eet" => "EET".to_owned(),
+        "est" => "EST".to_owned(),
+        "est5edt" => "EST5EDT".to_owned(),
+        "hst" => "HST".to_owned(),
+        "met" => "MET".to_owned(),
+        "mst" => "MST".to_owned(),
+        "mst7mdt" => "MST7MDT".to_owned(),
+        "pst8pdt" => "PST8PDT".to_owned(),
+        "wet" => "WET".to_owned(),
+        "gb" => "GB".to_owned(),
+        "gb-eire" => "GB-Eire".to_owned(),
+        "nz" => "NZ".to_owned(),
+        "nz-chat" => "NZ-CHAT".to_owned(),
+        "prc" => "PRC".to_owned(),
+        "roc" => "ROC".to_owned(),
+        "rok" => "ROK".to_owned(),
+        "w-su" => "W-SU".to_owned(),
+        "africa/dar_es_salaam" => "Africa/Dar_es_Salaam".to_owned(),
+        "america/argentina/comodrivadavia" => "America/Argentina/ComodRivadavia".to_owned(),
+        "america/knox_in" => "America/Knox_IN".to_owned(),
+        "america/port-au-prince" => "America/Port-au-Prince".to_owned(),
+        "america/port_of_spain" => "America/Port_of_Spain".to_owned(),
+        "antarctica/dumontdurville" => "Antarctica/DumontDUrville".to_owned(),
+        "antarctica/mcmurdo" => "Antarctica/McMurdo".to_owned(),
+        "australia/act" => "Australia/ACT".to_owned(),
+        "australia/lhi" => "Australia/LHI".to_owned(),
+        "australia/nsw" => "Australia/NSW".to_owned(),
+        "brazil/denoronha" => "Brazil/DeNoronha".to_owned(),
+        "chile/easterisland" => "Chile/EasterIsland".to_owned(),
+        "europe/isle_of_man" => "Europe/Isle_of_Man".to_owned(),
+        "mexico/bajanorte" => "Mexico/BajaNorte".to_owned(),
+        "mexico/bajasur" => "Mexico/BajaSur".to_owned(),
         _ => {
             if let Some(rest) = lower.strip_prefix("etc/gmt") {
                 format!("Etc/GMT{rest}")
+            } else if let Some(rest) = lower.strip_prefix("us/") {
+                let mut out = String::with_capacity(tz.len());
+                out.push_str("US/");
+                push_title_segment(&mut out, rest);
+                out
             } else {
-                tz.to_owned()
+                let mut out = String::with_capacity(tz.len());
+                for (i, seg) in lower.split('/').enumerate() {
+                    if i > 0 {
+                        out.push('/');
+                    }
+                    push_title_segment(&mut out, seg);
+                }
+                out
+            }
+        }
+    }
+}
+
+fn push_title_segment(out: &mut String, seg: &str) {
+    for (i, part) in seg.split('_').enumerate() {
+        if i > 0 {
+            out.push('_');
+        }
+        for (j, word) in part.split('-').enumerate() {
+            if j > 0 {
+                out.push('-');
+            }
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                out.extend(chars);
             }
         }
     }
@@ -3333,13 +3392,6 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
                 "Invalid hourCycle value '{hc}'"
             )));
         }
-        if let Some(fm) = get_opt_str(vm, opts, "formatMatcher")?
-            && !matches!(fm.as_str(), "basic" | "best fit")
-        {
-            return Err(EcmaError::RangeError(format!(
-                "Invalid formatMatcher value '{fm}'"
-            )));
-        }
         let raw_time_zone = get_opt_str(vm, opts, "timeZone")?.unwrap_or_else(|| "UTC".to_owned());
         let tz_offset_min = parse_tz_offset_minutes(&raw_time_zone)?;
         let time_zone = canonicalize_tz_offset(&raw_time_zone, tz_offset_min);
@@ -3429,6 +3481,13 @@ fn install_date_time_format(vm: &mut Vm, intl: Handle, object_proto: Handle) -> 
         {
             return Err(EcmaError::RangeError(format!(
                 "Invalid timeZoneName value '{tzn}'"
+            )));
+        }
+        if let Some(fm) = get_opt_str(vm, opts, "formatMatcher")?
+            && !matches!(fm.as_str(), "basic" | "best fit")
+        {
+            return Err(EcmaError::RangeError(format!(
+                "Invalid formatMatcher value '{fm}'"
             )));
         }
         let date_style = get_opt_str(vm, opts, "dateStyle")?;
@@ -4638,6 +4697,8 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
             None
         };
         let min_int = get_opt_usize(vm, opts, "minimumIntegerDigits")?.unwrap_or(1);
+        let min_frac_opt = get_opt_usize(vm, opts, "minimumFractionDigits")?;
+        let max_frac_opt = get_opt_usize(vm, opts, "maximumFractionDigits")?;
         let min_sig = get_opt_usize(vm, opts, "minimumSignificantDigits")?;
         let max_sig = get_opt_usize(vm, opts, "maximumSignificantDigits")?;
         let (min_frac, max_frac, min_sig, max_sig) = if min_sig.is_some() || max_sig.is_some() {
@@ -4648,8 +4709,8 @@ fn install_plural_rules(vm: &mut Vm, intl: Handle, object_proto: Handle) -> Ecma
                 Some(max_sig.unwrap_or(21)),
             )
         } else {
-            let mn = get_opt_usize(vm, opts, "minimumFractionDigits")?.unwrap_or(0);
-            let mx = get_opt_usize(vm, opts, "maximumFractionDigits")?.unwrap_or_else(|| 3.max(mn));
+            let mn = min_frac_opt.unwrap_or(0);
+            let mx = max_frac_opt.unwrap_or_else(|| 3.max(mn));
             (Some(mn), Some(mx), None, None)
         };
         let _ = get_opt_usize(vm, opts, "roundingIncrement")?;

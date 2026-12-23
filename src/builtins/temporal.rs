@@ -6318,6 +6318,27 @@ fn to_plain_month_day_data_with_overflow(
             }
             None
         };
+        // Per TC39 Temporal NonISOMonthDayToISOReferenceDate (Table 6):
+        // M01L/M12L never occur in the reference table; M02L/M08L/M09L/M10L/M11L
+        // never have day 30 in the reference table.
+        let missing_ref = matches!(target_mc.as_str(), "M01L" | "M12L")
+            || (day == 30
+                && matches!(
+                    target_mc.as_str(),
+                    "M02L" | "M08L" | "M09L" | "M10L" | "M11L"
+                ));
+        if missing_ref {
+            if overflow == "reject" {
+                return Err(EcmaError::RangeError(format!(
+                    "Invalid monthCode/day for {calendar}: {target_mc}-{day:02}"
+                )));
+            }
+            if let Some(non_leap_mc) = target_mc.strip_suffix('L')
+                && let Some(found) = find_ref(non_leap_mc)
+            {
+                return Ok(found);
+            }
+        }
         if let Some(found) = find_ref(&target_mc) {
             return Ok(found);
         }
@@ -7222,6 +7243,17 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
     define_method(vm, proto, "add", 1, |vm, this, args| {
         let a = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         let b = to_duration_data(vm, arg(args, 0))?;
+        if a.years != 0.0
+            || a.months != 0.0
+            || a.weeks != 0.0
+            || b.years != 0.0
+            || b.months != 0.0
+            || b.weeks != 0.0
+        {
+            return Err(EcmaError::RangeError(
+                "Duration with calendar units cannot be added".into(),
+            ));
+        }
         let total = duration_time_ns(&a, true)
             .checked_add(duration_time_ns(&b, true))
             .ok_or_else(|| EcmaError::RangeError("Duration out of range".into()))?;
@@ -7236,6 +7268,17 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
     define_method(vm, proto, "subtract", 1, |vm, this, args| {
         let a = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
         let b = to_duration_data(vm, arg(args, 0))?;
+        if a.years != 0.0
+            || a.months != 0.0
+            || a.weeks != 0.0
+            || b.years != 0.0
+            || b.months != 0.0
+            || b.weeks != 0.0
+        {
+            return Err(EcmaError::RangeError(
+                "Duration with calendar units cannot be subtracted".into(),
+            ));
+        }
         let total = duration_time_ns(&a, true)
             .checked_sub(duration_time_ns(&b, true))
             .ok_or_else(|| EcmaError::RangeError("Duration out of range".into()))?;
@@ -10674,6 +10717,32 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             )));
         }
         let opts = parse_diff_options(vm, arg(args, 1), "hour", "nanosecond", 0, 9)?;
+        if matches!(opts.largest_unit, "year" | "month" | "week" | "day")
+            && matches!(
+                opts.smallest_unit,
+                "hour" | "minute" | "second" | "millisecond" | "microsecond"
+            )
+            && az.epoch_ns != bz.epoch_ns
+        {
+            let abs_diff = (bz.epoch_ns - az.epoch_ns).unsigned_abs();
+            if abs_diff % (NS_PER_DAY as u128) != 0 {
+                let step: i128 = if bz.epoch_ns > az.epoch_ns { 1 } else { -1 };
+                let whole_days = (abs_diff / (NS_PER_DAY as u128)) as i128;
+                let next_day_end = az
+                    .epoch_ns
+                    .checked_add(step * (whole_days + 1) * NS_PER_DAY)
+                    .ok_or_else(|| {
+                        EcmaError::RangeError(
+                            "ZonedDateTime difference rounding out of range".into(),
+                        )
+                    })?;
+                if !(-MAX_INSTANT_NS..=MAX_INSTANT_NS).contains(&next_day_end) {
+                    return Err(EcmaError::RangeError(
+                        "ZonedDateTime difference rounding out of range".into(),
+                    ));
+                }
+            }
+        }
         let mut diff = bz.epoch_ns - az.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns
@@ -10700,6 +10769,32 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
             )));
         }
         let opts = parse_diff_options(vm, arg(args, 1), "hour", "nanosecond", 0, 9)?;
+        if matches!(opts.largest_unit, "year" | "month" | "week" | "day")
+            && matches!(
+                opts.smallest_unit,
+                "hour" | "minute" | "second" | "millisecond" | "microsecond"
+            )
+            && az.epoch_ns != bz.epoch_ns
+        {
+            let abs_diff = (bz.epoch_ns - az.epoch_ns).unsigned_abs();
+            if abs_diff % (NS_PER_DAY as u128) != 0 {
+                let step: i128 = if bz.epoch_ns > az.epoch_ns { 1 } else { -1 };
+                let whole_days = (abs_diff / (NS_PER_DAY as u128)) as i128;
+                let next_day_end = az
+                    .epoch_ns
+                    .checked_add(step * (whole_days + 1) * NS_PER_DAY)
+                    .ok_or_else(|| {
+                        EcmaError::RangeError(
+                            "ZonedDateTime difference rounding out of range".into(),
+                        )
+                    })?;
+                if !(-MAX_INSTANT_NS..=MAX_INSTANT_NS).contains(&next_day_end) {
+                    return Err(EcmaError::RangeError(
+                        "ZonedDateTime difference rounding out of range".into(),
+                    ));
+                }
+            }
+        }
         let mut diff = az.epoch_ns - bz.epoch_ns;
         if let Some(smallest_ns) = unit_to_ns(opts.smallest_unit) {
             let inc = smallest_ns

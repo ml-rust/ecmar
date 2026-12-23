@@ -2704,27 +2704,58 @@ impl Vm {
                     .get(proto_id as usize)
                     .is_some_and(|p| p.is_strict);
                 let val = self.read_reg(frame_idx, src);
-                if self.global_consts.contains(&name) && self.globals.contains_key(&name) {
-                    return Err(EcmaError::TypeError(format!(
-                        "Assignment to constant variable '{name}'"
-                    )));
-                }
-                if let Some(slot) = self.globals.get_mut(&name) {
-                    *slot = val;
-                } else if is_strict && frame_idx > 0 {
-                    return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
+                let with_target = {
+                    let stack = self
+                        .frames
+                        .get(frame_idx)
+                        .filter(|f| !f.with_stack.is_empty())
+                        .map(|f| f.with_stack.clone());
+                    if let Some(stack) = stack {
+                        let mut found = None;
+                        for obj in stack.into_iter().rev() {
+                            let has = if let Some(h) = obj.as_handle()
+                                && h.kind() == HeapKind::Proxy
+                            {
+                                let key = self.heap.alloc_string(&name)?;
+                                crate::builtins::proxy_has(self, h, key)?
+                            } else {
+                                self.has_property_str(obj, &name)
+                            };
+                            if has {
+                                found = Some(obj);
+                                break;
+                            }
+                        }
+                        found
+                    } else {
+                        None
+                    }
+                };
+                if let Some(target_obj) = with_target {
+                    self.set_property(target_obj, &name, val)?;
                 } else {
-                    self.globals.insert(name.clone(), val);
+                    if self.global_consts.contains(&name) && self.globals.contains_key(&name) {
+                        return Err(EcmaError::TypeError(format!(
+                            "Assignment to constant variable '{name}'"
+                        )));
+                    }
+                    if let Some(slot) = self.globals.get_mut(&name) {
+                        *slot = val;
+                    } else if is_strict && frame_idx > 0 {
+                        return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
+                    } else {
+                        self.globals.insert(name.clone(), val);
+                    }
+                    if let Some(gt) = self.global_this.as_handle()
+                        && self
+                            .heap
+                            .get_own_property(gt, &name, &self.shapes)
+                            .is_some()
+                    {
+                        let _ = self.heap.set_property(gt, &name, val, &mut self.shapes);
+                    }
+                    self.bump_global_epoch();
                 }
-                if let Some(gt) = self.global_this.as_handle()
-                    && self
-                        .heap
-                        .get_own_property(gt, &name, &self.shapes)
-                        .is_some()
-                {
-                    let _ = self.heap.set_property(gt, &name, val, &mut self.shapes);
-                }
-                self.bump_global_epoch();
             }
             OpCode::BoxLocal { reg } => self.exec_box_local(frame_idx, reg)?,
             OpCode::CloseLocal { reg } => {

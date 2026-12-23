@@ -1560,6 +1560,9 @@ impl Compiler {
             for p in &func.params {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
             }
+            if !func.is_arrow {
+                refs.insert("arguments");
+            }
             refs.into_iter().map(str::to_owned).collect()
         } else {
             Vec::new()
@@ -3528,8 +3531,19 @@ impl Compiler {
     }
 
     fn compile_try(&mut self, try_stmt: &TryStmt) -> EcmaResult<()> {
+        self.compile_try_with_result(try_stmt, None)
+    }
+
+    pub(super) fn compile_try_with_result(
+        &mut self,
+        try_stmt: &TryStmt,
+        result_reg: Option<u16>,
+    ) -> EcmaResult<()> {
         let has_finally = try_stmt.finally_body.is_some();
         let catch_reg = self.alloc_temp()?;
+        if let Some(r) = result_reg {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+        }
         let push_idx = self.cur_mut()?.emit(OpCode::PushTry {
             catch_target: u32::MAX,
             catch_reg,
@@ -3545,7 +3559,11 @@ impl Compiler {
 
         self.push_scope()?;
         for s in &try_stmt.block {
-            self.compile_stmt(s)?;
+            if let Some(r) = result_reg {
+                self.compile_script_stmt(s, r)?;
+            } else {
+                self.compile_stmt(s)?;
+            }
         }
         self.pop_scope()?;
         self.cur_mut()?.emit(OpCode::PopTry);
@@ -3559,24 +3577,23 @@ impl Compiler {
         let mut catch_target = u32::MAX;
         if let Some(catch_body) = &try_stmt.catch_body {
             catch_target = self.cur()?.code.len() as u32;
+            if let Some(r) = result_reg {
+                self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
+            }
             self.push_scope()?;
             if let Some(param) = &try_stmt.catch_param {
-                if self.cur()?.is_script {
-                    let name_idx = self.cur_mut()?.add_string_const(param)?;
-                    self.cur_mut()?.emit(OpCode::SetGlobal {
-                        name_idx,
-                        src: catch_reg,
-                    });
-                } else {
-                    let local_reg = self.declare_local(param, false)?;
-                    self.cur_mut()?.emit(OpCode::Move {
-                        dst: local_reg,
-                        src: catch_reg,
-                    });
-                }
+                let local_reg = self.declare_local(param, false)?;
+                self.cur_mut()?.emit(OpCode::Move {
+                    dst: local_reg,
+                    src: catch_reg,
+                });
             }
             for s in catch_body {
-                self.compile_stmt(s)?;
+                if let Some(r) = result_reg {
+                    self.compile_script_stmt(s, r)?;
+                } else {
+                    self.compile_stmt(s)?;
+                }
             }
             self.pop_scope()?;
             if has_finally {

@@ -1326,6 +1326,17 @@ impl Vm {
     }
 
     fn predeclare_script_fn_name(&mut self, name: &str, added: &mut bool) -> EcmaResult<()> {
+        if matches!(name, "NaN" | "Infinity" | "undefined")
+            && self.globals.contains_key(name)
+            && self
+                .global_this
+                .as_handle()
+                .is_none_or(|gt| self.heap.get_own_property(gt, name, &self.shapes).is_none())
+        {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot redefine non-configurable property '{name}'"
+            )));
+        }
         if let Some(gt) = self.global_this.as_handle()
             && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
             && !desc.attrs.configurable

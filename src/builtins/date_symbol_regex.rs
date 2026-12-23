@@ -2041,7 +2041,12 @@ const JS_WHITESPACE_CLASS_BODY: &str = "\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\
 const JS_WHITESPACE_CLASS: &str = "[\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}]";
 const JS_NON_WHITESPACE_CLASS: &str = "[^\\t\\x0B\\x0C\\x20\\xA0\\u{FEFF}\\r\\n\\u{2028}\\u{2029}\\u{1680}\\u{2000}-\\u{200A}\\u{202F}\\u{205F}\\u{3000}]";
 
-fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
+fn translate_js_pattern(
+    source: &str,
+    has_u_or_v: bool,
+    initial_multiline: bool,
+    initial_dot_all: bool,
+) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len() + 8);
     let mut i = 0;
@@ -2051,6 +2056,9 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
     let mut expecting_range_end = false;
     let mut after_range = false;
     let mut can_quantify = false;
+    let mut dot_all = initial_dot_all;
+    let mut multiline = initial_multiline;
+    let mut flag_stack: Vec<(bool, bool)> = Vec::new();
     while i < chars.len() {
         let ch = chars[i];
         if in_class {
@@ -2259,6 +2267,7 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                     i += 1;
                 }
                 '(' => {
+                    flag_stack.push((dot_all, multiline));
                     out.push('(');
                     i += 1;
                     can_quantify = false;
@@ -2296,6 +2305,16 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                                         j += 1;
                                     }
                                     if j < chars.len() && chars[j] == ':' {
+                                        let mut in_remove = false;
+                                        for &c in &chars[i..j] {
+                                            if c == '-' {
+                                                in_remove = true;
+                                            } else if c == 's' {
+                                                dot_all = !in_remove;
+                                            } else if c == 'm' {
+                                                multiline = !in_remove;
+                                            }
+                                        }
                                         for &c in &chars[i..=j] {
                                             out.push(c);
                                         }
@@ -2305,6 +2324,45 @@ fn translate_js_pattern(source: &str, has_u_or_v: bool) -> String {
                             }
                         }
                     }
+                }
+                ')' => {
+                    if let Some((prev_s, prev_m)) = flag_stack.pop() {
+                        dot_all = prev_s;
+                        multiline = prev_m;
+                    }
+                    out.push(')');
+                    can_quantify = true;
+                    i += 1;
+                }
+                '.' => {
+                    match (dot_all, has_u_or_v) {
+                        (true, true) => out.push_str(r"[\u{0000}-\u{10FFFF}]"),
+                        (true, false) => out.push_str(r"[\u{0000}-\u{FFFF}]"),
+                        (false, true) => out.push_str(r"[^\r\n\u{2028}\u{2029}]"),
+                        (false, false) => {
+                            out.push_str(r"[^\r\n\u{2028}\u{2029}\u{10000}-\u{10FFFF}]");
+                        }
+                    }
+                    can_quantify = true;
+                    i += 1;
+                }
+                '^' => {
+                    if multiline {
+                        out.push('^');
+                    } else {
+                        out.push_str(r"\A");
+                    }
+                    can_quantify = false;
+                    i += 1;
+                }
+                '$' => {
+                    if multiline {
+                        out.push('$');
+                    } else {
+                        out.push_str(r"\z");
+                    }
+                    can_quantify = false;
+                    i += 1;
                 }
                 '|' | '*' | '+' | '?' => {
                     out.push(ch);
@@ -6225,7 +6283,7 @@ fn build_effective_pattern(
     dot_all: bool,
     has_u_or_v: bool,
 ) -> String {
-    let translated = translate_js_pattern(source, has_u_or_v);
+    let translated = translate_js_pattern(source, has_u_or_v, multiline, dot_all);
     if !ignore_case && !multiline && !dot_all {
         return translated;
     }
