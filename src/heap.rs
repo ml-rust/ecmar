@@ -4782,25 +4782,30 @@ impl Heap {
                                     if let Some(gen_h) = cont.generator {
                                         worklist.push(gen_h);
                                     }
+                                    let extras = cont.frame.extras_or_default();
                                     for v in cont
                                         .regs
                                         .iter()
-                                        .chain(cont.frame.with_stack.iter())
-                                        .chain([&cont.frame.this_val, &cont.frame.new_target])
+                                        .chain(extras.with_stack.iter())
+                                        .chain([
+                                            &cont.frame.frame.this_val,
+                                            &cont.frame.frame.callee,
+                                            &extras.new_target,
+                                        ])
                                     {
                                         if let Some(h) = v.as_handle() {
                                             worklist.push(h);
                                         }
                                     }
-                                    for (_, _, exc) in &cont.frame.pending_throws {
+                                    for (_, _, exc) in &extras.pending_throws {
                                         if let Some(h) = exc.and_then(JsValue::as_handle) {
                                             worklist.push(h);
                                         }
                                     }
-                                    if let Some(ctx) = cont.frame.context {
+                                    if let Some(ctx) = cont.frame.frame.context() {
                                         worklist.push(ctx);
                                     }
-                                    for h in &cont.frame.try_stack {
+                                    for h in &extras.try_stack {
                                         if let Some(ctx) = h.context {
                                             worklist.push(ctx);
                                         }

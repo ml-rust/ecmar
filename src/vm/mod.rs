@@ -2,6 +2,7 @@
 
 mod exec;
 mod exec_helpers;
+mod frame;
 mod ops;
 mod promise;
 mod state;
@@ -10,8 +11,7 @@ mod state;
 pub(crate) use exec::f64_to_i32;
 #[cfg(feature = "jit")]
 pub(crate) use exec_helpers::FastJsComparator;
-#[cfg(feature = "jit")]
-pub(crate) use state::CallFrame;
+pub use frame::{FRAME_JIT, Frame, FrameStackRaw};
 #[cfg(feature = "jit")]
 pub(crate) use state::FrameExit;
 

@@ -13,7 +13,8 @@ use crate::heap::{
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{
-    AsyncContinuation, CallFrame, FrameExit, Microtask, NativeCallable, TryHandler, Vm,
+    AsyncContinuation, FRAME_ASYNC, FRAME_GENERATOR, Frame, FrameExit, Microtask, NativeCallable,
+    TryHandler, Vm,
 };
 
 enum GeneratorStep {
@@ -149,12 +150,13 @@ impl Vm {
 
     /// Executes `OpCode::PushContext`: allocates a context under the frame's current one.
     pub(crate) fn exec_push_context(&mut self, frame_idx: usize, slots: u16) -> EcmaResult<()> {
-        let parent = self.frames.get(frame_idx).and_then(|f| f.context);
+        let parent = self.frames.get(frame_idx).and_then(|f| f.context());
         let ctx = self.heap.alloc_context(parent, usize::from(slots))?;
         if let Some(f) = self.frames.get_mut(frame_idx) {
-            f.context = Some(ctx);
+            f.set_context(Some(ctx));
         }
         Ok(())
+        }
     }
 
     /// Executes `OpCode::PopContext`: restores the parent of the frame's current context.
@@ -162,30 +164,30 @@ impl Vm {
         let parent = self
             .frames
             .get(frame_idx)
-            .and_then(|f| f.context)
+            .and_then(|f| f.context())
             .and_then(|c| self.heap.context_parent(c));
         if let Some(f) = self.frames.get_mut(frame_idx) {
-            f.context = parent;
+            f.set_context(parent);
         }
     }
 
     /// Executes `OpCode::CopyContext`: swaps in a shallow copy of the frame's current context.
     pub(crate) fn exec_copy_context(&mut self, frame_idx: usize) -> EcmaResult<()> {
-        let Some(cur) = self.frames.get(frame_idx).and_then(|f| f.context) else {
+        let Some(cur) = self.frames.get(frame_idx).and_then(|f| f.context()) else {
             return Err(EcmaError::TypeError(
                 "CopyContext without an active context".into(),
             ));
         };
         let copy = self.heap.copy_context(cur)?;
         if let Some(f) = self.frames.get_mut(frame_idx) {
-            f.context = Some(copy);
+            f.set_context(Some(copy));
         }
         Ok(())
     }
 
     /// Resolves the context `depth` parent links above the frame's current context.
     fn frame_context_at(&self, frame_idx: usize, depth: u16) -> EcmaResult<crate::value::Handle> {
-        let cur = self.frames.get(frame_idx).and_then(|f| f.context);
+        let cur = self.frames.get(frame_idx).and_then(|f| f.context());
         self.heap.context_at(cur, depth).ok_or_else(|| {
             EcmaError::TypeError(format!(
                 "Context chain is shorter than depth {depth}: compiler and frame disagree"
@@ -854,7 +856,7 @@ impl Vm {
                 "Cannot convert undefined or null to object".into(),
             ));
         }
-        if let Some(f) = self.frames.get_mut(frame_idx) {
+        if let Some(f) = self.frames.extras_or_alloc(frame_idx) {
             f.with_stack.push(val);
         }
         Ok(())
@@ -871,7 +873,7 @@ impl Vm {
     ) -> EcmaResult<()> {
         let stack = self
             .frames
-            .get(frame_idx)
+            .extras(frame_idx)
             .map(|f| f.with_stack.clone())
             .unwrap_or_default();
         if stack.is_empty() {
@@ -1593,20 +1595,20 @@ impl Vm {
             Some(p) => (p.is_async, p.is_generator, p.is_arrow),
             None => return Err(EcmaError::TypeError("Missing child prototype".into())),
         };
-        let context = self.frames.get(frame_idx).and_then(|f| f.context);
+        let context = self.frames.get(frame_idx).and_then(|f| f.context());
         let bound_this = if is_arrow {
             self.frames.get(frame_idx).map(|f| f.this_val)
         } else {
             None
         };
-        let bound_new_target = if is_arrow {
-            self.frames.get(frame_idx).map(|f| f.new_target)
+        let bound_new_target = if is_arrow && self.frames.get(frame_idx).is_some() {
+            Some(self.frames.new_target(frame_idx))
         } else {
             None
         };
         let captured_with_stack = self
             .frames
-            .get(frame_idx)
+            .extras(frame_idx)
             .filter(|f| !f.with_stack.is_empty())
             .map(|f| Box::new(f.with_stack.clone()));
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
@@ -1917,18 +1919,24 @@ impl Vm {
                 ))
             }
             PromiseState::Pending => {
-                let Some(result_promise) = self.frames.get(frame_idx).and_then(|f| f.async_promise)
+                let Some(result_promise) =
+                    self.frames.extras(frame_idx).and_then(|f| f.async_promise)
                 else {
                     self.write_reg(frame_idx, dst, JsValue::undefined());
                     return Ok(None);
                 };
-                let Some(saved_frame) = self.frames.get(frame_idx).cloned() else {
+                let Some(mut frame) = self.frames.get(frame_idx).copied() else {
                     return Ok(None);
+                };
+                frame.extras = crate::vm::frame::NO_EXTRAS;
+                let saved_frame = crate::vm::state::SavedFrame {
+                    frame,
+                    extras: self.frames.extras(frame_idx).cloned(),
                 };
                 let saved_regs = self.frame_regs(frame_idx).to_vec();
                 let cont_id = self.next_async_id;
                 self.next_async_id = self.next_async_id.wrapping_add(1);
-                let generator = saved_frame.generator;
+                let generator = saved_frame.extras.as_ref().and_then(|e| e.generator);
                 self.async_continuations.insert(
                     cont_id,
                     AsyncContinuation {
@@ -1962,24 +1970,25 @@ impl Vm {
     fn save_generator_frame(
         &mut self,
         gen_h: Handle,
-        frame: CallFrame,
+        saved: crate::vm::state::SavedFrame,
         regs: Vec<JsValue>,
         yield_dst: u16,
     ) {
         if let Some(g) = self.heap.generator_mut(gen_h) {
-            g.ip = frame.ip;
+            let extras = saved.extras.unwrap_or_default();
+            g.ip = saved.frame.ip;
             g.regs = regs;
-            g.context = frame.context;
-            g.try_stack = if frame.try_stack.is_empty() {
+            g.context = saved.frame.context();
+            g.try_stack = if extras.try_stack.is_empty() {
                 Vec::new()
             } else {
-                frame
+                extras
                     .try_stack
                     .into_iter()
                     .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
                     .collect()
             };
-            g.pending_throws = frame.pending_throws;
+            g.pending_throws = extras.pending_throws;
             g.yield_dst = yield_dst;
             g.state = GeneratorState::SuspendedYield;
         }
@@ -2004,7 +2013,7 @@ impl Vm {
         }
         let body_res = (|| -> EcmaResult<()> {
             let gen_handle = cont.generator;
-            let frame_idx = self.push_frame_with_regs(cont.frame, &cont.regs)?;
+            let frame_idx = self.push_saved_frame_with_regs(cont.frame, &cont.regs)?;
             if is_fulfill {
                 if self.is_async_yield_star_await(frame_idx) && !Self::is_js_object(value) {
                     let err = EcmaError::TypeError("Iterator result is not an object".into());
@@ -2058,7 +2067,7 @@ impl Vm {
                 } else {
                     Vec::new()
                 };
-            let saved = self.pop_frame();
+            let saved = self.pop_frame_saved();
             match res {
                 Ok(FrameExit::Return(val)) => {
                     if let Some(gh) = gen_handle {
@@ -2391,24 +2400,12 @@ impl Vm {
                 _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
             };
 
-            let mut frame = CallFrame::new(proto_id, 0, regs_buf.len(), context, this_val);
+            let mut frame = Frame::new(proto_id, 0, regs_buf.len(), this_val);
             frame.ip = ip;
-            frame.try_stack = if try_stack_raw.is_empty() {
-                Vec::new()
-            } else {
-                try_stack_raw
-                    .into_iter()
-                    .map(|(catch_target, catch_reg, finally_target, context)| TryHandler {
-                        catch_target,
-                        catch_reg,
-                        finally_target,
-                        with_depth: 0,
-                        context,
-                    })
-                    .collect()
-            };
-            frame.pending_throws = pending_throws;
+            frame.set_context(context);
+            frame.flags = FRAME_GENERATOR;
             let async_promise = if is_async {
+                frame.flags |= FRAME_ASYNC;
                 let p = match self.heap.alloc_promise() {
                     Ok(p) => p,
                     Err(e) => {
@@ -2416,14 +2413,34 @@ impl Vm {
                         return Err(e);
                     }
                 };
-                frame.async_promise = Some(p);
                 Some(p)
             } else {
                 None
             };
-            frame.generator = Some(gen_h);
+            let extras = crate::vm::state::FrameExtras {
+                try_stack: try_stack_raw
+                    .into_iter()
+                    .map(
+                        |(catch_target, catch_reg, finally_target, context)| TryHandler {
+                            catch_target,
+                            catch_reg,
+                            finally_target,
+                            with_depth: 0,
+                            context,
+                        },
+                    )
+                    .collect(),
+                pending_throws,
+                async_promise,
+                generator: Some(gen_h),
+                ..crate::vm::state::FrameExtras::default()
+            };
+            let saved_frame = crate::vm::state::SavedFrame {
+                frame,
+                extras: Some(extras),
+            };
 
-            let frame_idx = match self.push_frame_with_regs(frame, &regs_buf) {
+            let frame_idx = match self.push_saved_frame_with_regs(saved_frame, &regs_buf) {
                 Ok(idx) => idx,
                 Err(e) => {
                     self.complete_generator(gen_h);
@@ -2465,7 +2482,7 @@ impl Vm {
             } else {
                 Vec::new()
             };
-            let saved = self.pop_frame();
+            let saved = self.pop_frame_saved();
             match res {
                 Ok(FrameExit::SuspendedYield { value, dst }) => {
                     if let Some(f) = saved {
@@ -3344,16 +3361,8 @@ impl Vm {
             if self.code_arena.allocated_bytes().saturating_mul(8)
                 >= self.code_arena.max_bytes().saturating_mul(7)
             {
-                let active_protos: crate::fxhash::FxHashSet<u32> = self
-                    .frames
-                    .iter()
-                    .map(|f| f.proto_id)
-                    .chain(
-                        self.jit_frames[..self.jit_frames_len]
-                            .iter()
-                            .map(|jf| jf.proto_id),
-                    )
-                    .collect();
+                let active_protos: crate::fxhash::FxHashSet<u32> =
+                    self.frames.iter().map(|f| f.proto_id).collect();
                 self.osr_unboxed_cache
                     .retain(|(pid, _), _| active_protos.contains(pid));
                 self.osr_boxed_cache
@@ -3414,7 +3423,7 @@ impl Vm {
                         if let Some(entry) = slot.as_mut() {
                             if let Some(new_fn) = installed {
                                 if let Some(old_fn) = entry.compiled.replace(new_fn)
-                                    && self.jit_frames_len > 0
+                                    && self.frames.has_jit_frames()
                                 {
                                     self.jit_retired_code.push(old_fn);
                                 }
@@ -3451,7 +3460,7 @@ impl Vm {
                         if let Some(entry) = self.osr_boxed_cache.get_mut(&okey) {
                             if let Some(new_fn) = installed
                                 && let Some(old_fn) = entry.compiled.replace(new_fn)
-                                && self.jit_frames_len > 0
+                                && self.frames.has_jit_frames()
                             {
                                 self.jit_retired_code.push(old_fn);
                             }
@@ -3482,7 +3491,7 @@ impl Vm {
                         if let Some(entry) = self.osr_unboxed_cache.get_mut(&okey) {
                             if let Some(new_fn) = installed
                                 && let Some(old_fn) = entry.compiled.replace(new_fn)
-                                && self.jit_frames_len > 0
+                                && self.frames.has_jit_frames()
                             {
                                 self.jit_retired_code.push(old_fn);
                             }
@@ -3530,9 +3539,13 @@ impl Vm {
         ) {
             return OsrOutcome::Skip;
         }
-        let Some(has_try) = self.frames.get(frame_idx).map(|f| !f.try_stack.is_empty()) else {
+        if self.frames.get(frame_idx).is_none() {
             return OsrOutcome::Skip;
         };
+        let has_try = self
+            .frames
+            .extras(frame_idx)
+            .is_some_and(|e| !e.try_stack.is_empty());
         if has_try {
             return OsrOutcome::Skip;
         }
@@ -4152,9 +4165,7 @@ impl Vm {
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let direct_targets_ptr = self.jit_direct_targets.as_ptr();
         let direct_targets_len = self.jit_direct_targets.len();
-        let jit_frames_ptr = self.jit_frames.as_mut_ptr();
-        let jit_frames_cap = self.jit_frames.len();
-        let jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+        let frame_stack = self.frames.prepare_jit(self.max_call_depth);
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
@@ -4197,9 +4208,7 @@ impl Vm {
             builtin_fn_bits: self.builtin_fn_bits,
             direct_targets_ptr,
             direct_targets_len,
-            jit_frames_ptr,
-            jit_frames_len_ptr,
-            jit_frames_cap,
+            frame_stack,
             reg_stack_base_ptr,
             reg_top_ptr,
             reg_stack_cap,
@@ -4613,7 +4622,6 @@ impl Vm {
             let use_sync_tier2 = self.sync_jit
                 || (has_osr
                     && self.frames.len() <= 1
-                    && self.jit_frames_len == 0
                     && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
                 self.poll_bg_compilations();
@@ -4668,7 +4676,7 @@ impl Vm {
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
                 if let Some(new_fn) = recompiled {
                     if let Some(old_fn) = entry.compiled.replace(new_fn)
-                        && self.jit_frames_len > 0
+                        && self.frames.has_jit_frames()
                     {
                         self.jit_retired_code.push(old_fn);
                     }
@@ -4787,22 +4795,34 @@ impl Vm {
         if disable_direct {
             self.disable_direct_call_target(proto_id);
         }
-        // Replace the child's shadow JitFrame with a real CallFrame at the same reg_base,
-        // preserving all register values the child already wrote in `self.reg_stack`.
-        let context = self
-            .jit_frames_len
-            .checked_sub(1)
-            .and_then(|i| self.jit_frames.get(i))
-            .and_then(|jf| JsValue::from_bits(jf.callee_bits).as_handle())
-            .and_then(|h| match self.heap.func(h) {
-                Some(f) => f.context(),
-                _ => None,
-            });
-        let frame_idx = self.frames.len();
-        let mut frame = CallFrame::new(proto_id, reg_base, reg_count, context, this_val);
-        frame.ip = resume_pc as usize;
-        self.frames.push(frame);
-        self.jit_frames_len = self.jit_frames_len.saturating_sub(1);
+        // Turn the child's JIT frame into an interpreter frame in place. The registers
+        // the child already wrote at `reg_base` stay as they are.
+        let top = self.frames.len().checked_sub(1).filter(|&i| {
+            self.frames
+                .get(i)
+                .is_some_and(|f| f.is_jit() && f.proto_id == proto_id && f.reg_base == reg_base)
+        });
+        let context = top
+            .and_then(|i| self.frames.get(i))
+            .and_then(|f| f.callee.as_handle())
+            .and_then(|h| self.heap.func(h))
+            .and_then(|f| f.context());
+        let frame_idx = match top.and_then(|i| self.frames.get_mut(i).map(|f| (i, f))) {
+            Some((idx, f)) => {
+                f.flags &= !crate::vm::FRAME_JIT;
+                f.ip = resume_pc as usize;
+                f.reg_count = reg_count;
+                f.this_val = this_val;
+                f.set_context(context);
+                idx
+            }
+            None => {
+                let mut frame = Frame::new(proto_id, reg_base, reg_count, this_val);
+                frame.ip = resume_pc as usize;
+                frame.set_context(context);
+                self.frames.push(frame)
+            }
+        };
         let res = self.run_frame_loop(frame_idx).map(|exit| match exit {
             FrameExit::Return(v) => v,
             FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
@@ -4887,7 +4907,9 @@ impl Vm {
         } else {
             None
         };
-        let frame = CallFrame::new(proto_id, 0, reg_count as usize, context, this_val);
+        let mut frame = Frame::new(proto_id, 0, reg_count as usize, this_val);
+        frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
+        frame.set_context(context);
 
         let typeof_bits = self.ensure_typeof_bits()?;
         let frame_idx = match self.push_frame(frame) {
@@ -4919,9 +4941,7 @@ impl Vm {
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let direct_targets_ptr = self.jit_direct_targets.as_ptr();
         let direct_targets_len = self.jit_direct_targets.len();
-        let jit_frames_ptr = self.jit_frames.as_mut_ptr();
-        let jit_frames_cap = self.jit_frames.len();
-        let jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+        let frame_stack = self.frames.prepare_jit(self.max_call_depth);
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
@@ -4958,9 +4978,7 @@ impl Vm {
             builtin_fn_bits: self.builtin_fn_bits,
             direct_targets_ptr,
             direct_targets_len,
-            jit_frames_ptr,
-            jit_frames_len_ptr,
-            jit_frames_cap,
+            frame_stack,
             reg_stack_base_ptr,
             reg_top_ptr,
             reg_stack_cap,
@@ -4999,26 +5017,22 @@ impl Vm {
                 if let Some(frame) = self.frames.get_mut(frame_idx) {
                     frame.ip = effective_pc as usize;
                 }
-                let saved_jit_frames_len = self.jit_frames_len;
+                // Push one record per inlined callee so the error's stack trace lists them.
+                let saved_len = self.frames.len();
                 if ctx.deopt_site_id != u32::MAX
                     && let Some(site) = compiled.deopt_sites().get(ctx.deopt_site_id as usize)
                     && site.frames.len() > 1
                 {
-                    let vm_depth = self.frames.len() as u32;
                     for df in &site.frames[1..] {
-                        if self.jit_frames_len >= self.jit_frames.len() {
-                            break;
-                        }
-                        self.jit_frames[self.jit_frames_len] = crate::jit::runtime::JitFrame {
-                            proto_id: df.proto_id,
-                            vm_frames_depth: vm_depth,
-                            ..crate::jit::runtime::JitFrame::default()
-                        };
-                        self.jit_frames_len += 1;
+                        let mut inlined = Frame::new(df.proto_id, self.reg_top, 0, this_val);
+                        inlined.flags = crate::vm::FRAME_JIT;
+                        self.frames.push(inlined);
                     }
                 }
                 let handled = self.handle_exception(frame_idx, &err);
-                self.jit_frames_len = saved_jit_frames_len;
+                while self.frames.len() > saved_len {
+                    self.frames.pop();
+                }
                 match handled {
                     Ok(true) => self.run_frame_loop(frame_idx).map(|exit| match exit {
                         FrameExit::Return(v) => v,
@@ -5168,7 +5182,7 @@ impl Vm {
         let typeof_bits = self.ensure_typeof_bits()?;
         self.heap.enable_fast_meta();
         self.ensure_jit_reg_headroom();
-        if self.jit_frames_len >= self.jit_frames.len() {
+        if self.frames.len() >= self.max_call_depth {
             return None;
         }
         if self.reg_top + reg_count > self.reg_stack.len() {
@@ -5189,18 +5203,12 @@ impl Vm {
         if let Some(regs) = self.reg_stack.get_mut(base..base + reg_count) {
             regs[2..].fill(JsValue::undefined());
         }
-        let saved_jit_frames_len = self.jit_frames_len;
-        if let Some(jf) = self.jit_frames.get_mut(saved_jit_frames_len) {
-            *jf = crate::jit::runtime::JitFrame {
-                proto_id,
-                reg_base: base as u32,
-                reg_count: reg_count as u32,
-                this_bits,
-                callee_bits: cmp_fn.to_bits(),
-                vm_frames_depth: self.frames.len() as u32,
-            };
-        }
-        self.jit_frames_len = saved_jit_frames_len + 1;
+        let saved_frames_len = self.frames.len();
+        let mut frame = Frame::new(proto_id, base, reg_count, effective_this);
+        frame.flags = crate::vm::FRAME_JIT;
+        frame.callee = cmp_fn;
+        frame.argc = 2;
+        self.frames.push(frame);
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
@@ -5210,9 +5218,7 @@ impl Vm {
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let direct_targets_ptr = self.jit_direct_targets.as_ptr();
         let direct_targets_len = self.jit_direct_targets.len();
-        let jit_frames_ptr = self.jit_frames.as_mut_ptr();
-        let jit_frames_cap = self.jit_frames.len();
-        let jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+        let frame_stack = self.frames.prepare_jit(self.max_call_depth);
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
@@ -5245,9 +5251,7 @@ impl Vm {
             builtin_fn_bits: self.builtin_fn_bits,
             direct_targets_ptr,
             direct_targets_len,
-            jit_frames_ptr,
-            jit_frames_len_ptr,
-            jit_frames_cap,
+            frame_stack,
             reg_stack_base_ptr,
             reg_top_ptr,
             reg_stack_cap,
@@ -5264,15 +5268,38 @@ impl Vm {
             compiled,
             reg_count,
             base,
-            saved_jit_frames_len,
+            saved_frames_len,
+            frame,
             ctx,
         })
     }
 
     #[cfg(feature = "jit")]
     pub(crate) fn finish_fast_cmp(&mut self, fast: FastJsComparator) {
-        self.jit_frames_len = fast.saved_jit_frames_len;
+        while self.frames.len() > fast.saved_frames_len {
+            self.frames.pop();
+        }
         self.reg_top = fast.base;
+    }
+
+    /// Calls `cmp_fn` through the general path while the comparator's JIT frame is hidden.
+    #[cfg(feature = "jit")]
+    fn call_fast_cmp_slow(
+        &mut self,
+        fast: &FastJsComparator,
+        cmp_fn: JsValue,
+        a: JsValue,
+        b: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let prev_top = self.reg_top;
+        while self.frames.len() > fast.saved_frames_len {
+            self.frames.pop();
+        }
+        self.reg_top = fast.base;
+        let res = self.call_value(cmp_fn, JsValue::undefined(), &[a, b]);
+        self.frames.push(fast.frame);
+        self.reg_top = prev_top;
+        res
     }
 
     #[cfg(feature = "jit")]
@@ -5295,14 +5322,7 @@ impl Vm {
                         .is_some_and(|c| std::sync::Arc::ptr_eq(c, &fast.compiled))
             });
         if !still_valid {
-            let prev_frames = self.jit_frames_len;
-            let prev_top = self.reg_top;
-            self.jit_frames_len = fast.saved_jit_frames_len;
-            self.reg_top = fast.base;
-            let res = self.call_value(cmp_fn, JsValue::undefined(), &[a, b]);
-            self.jit_frames_len = prev_frames;
-            self.reg_top = prev_top;
-            return res;
+            return self.call_fast_cmp_slow(fast, cmp_fn, a, b);
         }
         let base = fast.base;
         if let Some(regs) = self.reg_stack.get_mut(base..base + fast.reg_count) {
@@ -5324,9 +5344,7 @@ impl Vm {
             fast.ctx.fast_meta_len = fast_meta_len;
             fast.ctx.inline_slots_ptr = self.heap.inline_slots_raw();
             fast.ctx.slot_gen_ptr = self.heap.slot_gen_raw();
-            fast.ctx.jit_frames_ptr = self.jit_frames.as_mut_ptr();
-            fast.ctx.jit_frames_cap = self.jit_frames.len();
-            fast.ctx.jit_frames_len_ptr = std::ptr::addr_of_mut!(self.jit_frames_len);
+            fast.ctx.frame_stack = self.frames.prepare_jit(self.max_call_depth);
             fast.ctx.reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
         }
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(fast.proto_id);
@@ -5367,14 +5385,7 @@ impl Vm {
                 if disable_direct {
                     self.disable_direct_call_target(fast.proto_id);
                 }
-                let prev_frames = self.jit_frames_len;
-                let prev_top = self.reg_top;
-                self.jit_frames_len = fast.saved_jit_frames_len;
-                self.reg_top = fast.base;
-                let res = self.call_value(cmp_fn, JsValue::undefined(), &[a, b]);
-                self.jit_frames_len = prev_frames;
-                self.reg_top = prev_top;
-                res
+                self.call_fast_cmp_slow(fast, cmp_fn, a, b)
             }
         }
     }
@@ -5387,7 +5398,8 @@ pub(crate) struct FastJsComparator {
     compiled: std::sync::Arc<crate::jit::CompiledNativeFn>,
     reg_count: usize,
     base: usize,
-    saved_jit_frames_len: usize,
+    saved_frames_len: usize,
+    frame: Frame,
     ctx: crate::jit::JitContext,
 }
 

@@ -211,10 +211,10 @@ mod x86_64_impl {
     const OFF_REG_TOP_PTR: i32 = offset_of!(JitContext, reg_top_ptr) as i32;
     const OFF_DIRECT_TARGETS_PTR: i32 = offset_of!(JitContext, direct_targets_ptr) as i32;
     const OFF_DIRECT_TARGETS_LEN: i32 = offset_of!(JitContext, direct_targets_len) as i32;
-    const OFF_JIT_FRAMES_PTR: i32 = offset_of!(JitContext, jit_frames_ptr) as i32;
-    const OFF_JIT_FRAMES_LEN_PTR: i32 = offset_of!(JitContext, jit_frames_len_ptr) as i32;
-    const OFF_JIT_FRAMES_CAP: i32 = offset_of!(JitContext, jit_frames_cap) as i32;
-    const OFF_VM_FRAMES_DEPTH: i32 = offset_of!(JitContext, vm_frames_depth) as i32;
+    const OFF_FRAME_STACK: i32 = offset_of!(JitContext, frame_stack) as i32;
+    const OFF_FS_PTR: i32 = offset_of!(crate::vm::FrameStackRaw, ptr) as i32;
+    const OFF_FS_LEN: i32 = offset_of!(crate::vm::FrameStackRaw, len) as i32;
+    const OFF_FS_CAP: i32 = offset_of!(crate::vm::FrameStackRaw, cap) as i32;
     const OFF_GLOBAL_THIS_BITS: i32 = offset_of!(JitContext, global_this_bits) as i32;
 
     const OFF_DT_FN_PTR: i32 = offset_of!(DirectCallTarget, fn_ptr) as i32;
@@ -225,11 +225,15 @@ mod x86_64_impl {
     const SIZE_DIRECT_TARGET: usize = std::mem::size_of::<DirectCallTarget>();
 
     const OFF_JF_PROTO_ID: i32 = offset_of!(JitFrame, proto_id) as i32;
+    // One 32-bit store at this offset writes `flags` (low half) and `argc` (high half).
+    const OFF_JF_FLAGS_ARGC: i32 = offset_of!(JitFrame, flags) as i32;
+    const OFF_JF_IP: i32 = offset_of!(JitFrame, ip) as i32;
     const OFF_JF_REG_BASE: i32 = offset_of!(JitFrame, reg_base) as i32;
     const OFF_JF_REG_COUNT: i32 = offset_of!(JitFrame, reg_count) as i32;
-    const OFF_JF_THIS_BITS: i32 = offset_of!(JitFrame, this_bits) as i32;
-    const OFF_JF_CALLEE_BITS: i32 = offset_of!(JitFrame, callee_bits) as i32;
-    const OFF_JF_VM_FRAMES_DEPTH: i32 = offset_of!(JitFrame, vm_frames_depth) as i32;
+    const OFF_JF_THIS_VAL: i32 = offset_of!(JitFrame, this_val) as i32;
+    const OFF_JF_CALLEE: i32 = offset_of!(JitFrame, callee) as i32;
+    // One 64-bit store at this offset writes `extras` (low half) and `context` (high half).
+    const OFF_JF_EXTRAS_CONTEXT: i32 = offset_of!(JitFrame, extras) as i32;
     const SIZE_JIT_FRAME: usize = std::mem::size_of::<JitFrame>();
 
     const OFF_MATH_FLOOR: i32 = offset_of!(JitHelpers, math_floor) as i32;
@@ -1467,11 +1471,12 @@ mod x86_64_impl {
                 self.a.test_rr(Reg::Rdi, Reg::Rdi);
                 miss.push(self.a.jcc_rel32(Cond::E));
 
-                // 3. Guard `jit_frames_len < jit_frames_cap`, `caller_top + reg_count <= reg_stack_cap`,
+                // 3. Guard `frames.len < frames.cap`, `caller_top + reg_count <= reg_stack_cap`,
                 //    and `argc <= reg_count`.
-                self.a.mov_rm(Reg::R8, CTX, OFF_JIT_FRAMES_LEN_PTR);
+                self.a.mov_rm(Reg::R8, CTX, OFF_FRAME_STACK);
+                self.a.mov_rm(Reg::R10, Reg::R8, OFF_FS_CAP);
+                self.a.lea_rm(Reg::R8, Reg::R8, OFF_FS_LEN); // &frames.len
                 self.a.mov_rm(Reg::R9, Reg::R8, 0); // old_jf_len
-                self.a.mov_rm(Reg::R10, CTX, OFF_JIT_FRAMES_CAP);
                 self.a.cmp_rr(Reg::R9, Reg::R10);
                 miss.push(self.a.jcc_rel32(Cond::Ae));
 
@@ -1495,12 +1500,12 @@ mod x86_64_impl {
                 //   Rsi = &direct_targets[target_proto_id]
                 //   Rdi = target_fn_ptr
                 //   Rcx = target_reg_count (u32 zero-ext)
-                //   R8  = jit_frames_len_ptr
+                //   R8  = &frames.len
                 //   R9  = old_jf_len
                 //   R11 = caller_top
                 //   Rax = new_top
                 self.a.sub_ri64(Reg::Rsp, 128);
-                self.a.mov_mr(Reg::Rsp, 72, Reg::R8); // jit_frames_len_ptr
+                self.a.mov_mr(Reg::Rsp, 72, Reg::R8); // &frames.len
                 self.a.mov_mr(Reg::Rsp, 80, Reg::R9); // old_jf_len
                 self.a.mov_mr(Reg::Rsp, 96, Reg::R11); // caller_top
 
@@ -1555,8 +1560,10 @@ mod x86_64_impl {
                 let fill_done = self.a.pos();
                 self.a.patch_rel32(j_fill_done, fill_done);
 
-                // Push shadow JitFrame and bump jit_frames_len.
-                self.a.mov_rm(Reg::R11, CTX, OFF_JIT_FRAMES_PTR);
+                // Push a `Frame` with `FRAME_JIT` on the shared stack. Every field the
+                // runtime reads is written, because stack slots are reused.
+                self.a.mov_rm(Reg::R11, Reg::Rsp, 72); // &frames.len
+                self.a.mov_rm(Reg::R11, Reg::R11, OFF_FS_PTR - OFF_FS_LEN); // frames.ptr
                 self.a.mov_rr(Reg::R8, Reg::R9); // old_jf_len
                 self.a.mov_ri32(Reg::Rax, SIZE_JIT_FRAME as u32);
                 self.a.imul_rr32(Reg::R8, Reg::Rax);
@@ -1564,13 +1571,20 @@ mod x86_64_impl {
 
                 self.a.mov_ri32(Reg::Rax, target_proto_id);
                 self.a.mov_mr32(Reg::R11, OFF_JF_PROTO_ID, Reg::Rax);
+                self.a.mov_ri32(
+                    Reg::Rax,
+                    u32::from(crate::vm::FRAME_JIT) | (u32::from(argc) << 16),
+                );
+                self.a.mov_mr32(Reg::R11, OFF_JF_FLAGS_ARGC, Reg::Rax);
+                self.a.mov_ri32(Reg::Rax, 0);
+                self.a.mov_mr(Reg::R11, OFF_JF_IP, Reg::Rax);
                 self.a.mov_rm(Reg::Rax, Reg::Rsp, 96); // caller_top
-                self.a.mov_mr32(Reg::R11, OFF_JF_REG_BASE, Reg::Rax);
-                self.a.mov_mr32(Reg::R11, OFF_JF_REG_COUNT, Reg::Rcx);
+                self.a.mov_mr(Reg::R11, OFF_JF_REG_BASE, Reg::Rax);
+                self.a.mov_mr(Reg::R11, OFF_JF_REG_COUNT, Reg::Rcx);
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
-                self.a.mov_mr(Reg::R11, OFF_JF_CALLEE_BITS, Reg::Rax);
-                self.a.mov_rm32(Reg::Rax, CTX, OFF_VM_FRAMES_DEPTH);
-                self.a.mov_mr32(Reg::R11, OFF_JF_VM_FRAMES_DEPTH, Reg::Rax);
+                self.a.mov_mr(Reg::R11, OFF_JF_CALLEE, Reg::Rax);
+                self.a.mov_ri64(Reg::Rax, u64::MAX);
+                self.a.mov_mr(Reg::R11, OFF_JF_EXTRAS_CONTEXT, Reg::Rax);
 
                 // Compute effective `this` for sloppy vs strict mode.
                 if let Some(tr) = this_reg {
@@ -1598,18 +1612,18 @@ mod x86_64_impl {
                 self.a.patch_rel32(j_this_ready_strict, this_ready);
                 self.a.patch_rel32(j_this_ready_non_null, this_ready);
                 self.a.patch_rel32(j_this_ready_gt_undef, this_ready);
-                self.a.mov_mr(Reg::R11, OFF_JF_THIS_BITS, Reg::Rax);
+                self.a.mov_mr(Reg::R11, OFF_JF_THIS_VAL, Reg::Rax);
                 self.a.mov_mr(CTX, OFF_THIS_BITS, Reg::Rax);
 
-                // Bump jit_frames_len = old_jf_len + 1.
-                self.a.mov_rm(Reg::R8, Reg::Rsp, 72); // jit_frames_len_ptr
+                // Bump frames.len = old_jf_len + 1.
+                self.a.mov_rm(Reg::R8, Reg::Rsp, 72); // &frames.len
                 self.a.mov_rm(Reg::R9, Reg::Rsp, 80); // old_jf_len
                 self.a.add_ri64(Reg::R9, 1);
                 self.a.mov_mr(Reg::R8, 0, Reg::R9);
 
                 // Populate callee's dynamic JitContext fields.
-                // Direct-called callees have no `vm.frames` entry, so `frame_idx` MUST
-                // be `usize::MAX` (otherwise callee trampolines overwrite the caller's frame!).
+                // Direct-called callees run on a `FRAME_JIT` record. `frame_idx` MUST be
+                // `usize::MAX` so callee trampolines treat it as a shadow context.
                 self.a.mov_ri64(Reg::Rax, u64::MAX);
                 self.a.mov_mr(CTX, OFF_FRAME_IDX, Reg::Rax);
                 self.a.mov_mr(CTX, OFF_OSR_BUDGET, Reg::Rax);
@@ -1642,7 +1656,7 @@ mod x86_64_impl {
                 self.a.cmp_ri32(Reg::Rax, JIT_STATUS_OK_UNDEF);
                 let j_non_ok = self.a.jcc_rel32(Cond::A);
 
-                // Fast path: restore jit_frames_len, reg_top, and caller JitContext fields.
+                // Fast path: restore frames.len, reg_top, and caller JitContext fields.
                 self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
                 self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
                 self.a.mov_mr(Reg::R8, 0, Reg::R9);
@@ -1682,9 +1696,9 @@ mod x86_64_impl {
                 let j_ok_done = self.a.jmp_rel32();
 
                 // Slow path: child returned non-OK (bailout / error / fuel exhausted).
-                // Keep `jit_frames_len` and `reg_top` elevated while `jit_resume_child_in_place`
-                // finishes the child so `resume_direct_child_bailout` sees the child's shadow
-                // JitFrame (including its captured context) at `jit_frames[jit_frames_len - 1]`.
+                // Keep `frames.len` and `reg_top` elevated while `jit_resume_child_in_place`
+                // finishes the child, so `resume_direct_child_bailout` finds the child's
+                // `FRAME_JIT` record (including its captured context) on top of the stack.
                 let non_ok_pos = self.a.pos();
                 self.a.patch_rel32(j_non_ok, non_ok_pos);
 
@@ -1726,7 +1740,7 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::R10, Reg::R10, OFF_RESUME_CHILD_IN_PLACE);
                 self.a.call_r(Reg::R10);
 
-                // Restore caller jit_frames_len and reg_top now that child bailout has completed.
+                // Restore caller frames.len and reg_top now that child bailout has completed.
                 self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
                 self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
                 self.a.mov_mr(Reg::R8, 0, Reg::R9);

@@ -2590,9 +2590,7 @@ fn build_ir<'a>(
             offset_of!(JitContext, global_epoch_ptr),
             offset_of!(JitContext, proto_epoch_ptr),
             offset_of!(JitContext, array_props_len_ptr),
-            offset_of!(JitContext, jit_frames_ptr),
-            offset_of!(JitContext, jit_frames_len_ptr),
-            offset_of!(JitContext, jit_frames_cap),
+            offset_of!(JitContext, frame_stack),
             offset_of!(JitContext, reg_top_ptr),
         ] {
             let val =
@@ -2627,18 +2625,6 @@ fn build_ir<'a>(
                 .ins()
                 .store(MemFlagsData::trusted(), b_bits, child_ctx_ptr, off);
         }
-        let vm_frames_depth_init = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            offset_of!(JitContext, vm_frames_depth) as i32,
-        );
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            vm_frames_depth_init,
-            child_ctx_ptr,
-            offset_of!(JitContext, vm_frames_depth) as i32,
-        );
         let typeof_base = offset_of!(JitContext, typeof_bits);
         for i in 0..8usize {
             let off = (typeof_base + i * 8) as i32;
@@ -9436,6 +9422,7 @@ fn emit_call(
 
     if let (Some(target_proto_id), Some(child_slot)) = (expected_proto_id, state.child_ctx_slot) {
         use crate::jit::runtime::{DirectCallTarget, JitFrame};
+        use crate::vm::FrameStackRaw;
 
         let slow_blk = builder.create_block();
         let done_blk = builder.create_block();
@@ -9501,23 +9488,26 @@ fn emit_call(
             .ins()
             .brif(fn_ptr_non_null, guard_depth_blk, &[], slow_blk, &[]);
 
-        // 3. Guard `jit_frames_len < jit_frames_cap`, `caller_top + reg_count <= reg_stack_cap`,
+        // 3. Guard `frames.len < frames.cap`, `caller_top + reg_count <= reg_stack_cap`,
         //    and `argc <= reg_count`.
         builder.switch_to_block(guard_depth_blk);
-        let jf_len_ptr = builder.ins().load(
+        let frame_stack = builder.ins().load(
             state.ptr_ty,
             MemFlagsData::trusted(),
             state.ctx_ptr,
-            offset_of!(JitContext, jit_frames_len_ptr) as i32,
+            offset_of!(JitContext, frame_stack) as i32,
         );
+        let jf_len_ptr = builder
+            .ins()
+            .iadd_imm(frame_stack, offset_of!(FrameStackRaw, len) as i64);
         let old_jf_len = builder
             .ins()
             .load(state.ptr_ty, MemFlagsData::trusted(), jf_len_ptr, 0);
         let jf_cap = builder.ins().load(
             state.ptr_ty,
             MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, jit_frames_cap) as i32,
+            frame_stack,
+            offset_of!(FrameStackRaw, cap) as i32,
         );
         let depth_ok = builder
             .ins()
@@ -9645,12 +9635,13 @@ fn emit_call(
         builder.ins().jump(fill_hdr, &[]);
         builder.switch_to_block(fill_done);
 
-        // Push shadow JitFrame and bump `jit_frames_len` and `reg_top`.
+        // Push a `Frame` with `FRAME_JIT` onto the shared stack and bump `len` and `reg_top`.
+        // Every field the runtime reads is written, because stack slots are reused.
         let jf_ptr = builder.ins().load(
             state.ptr_ty,
             MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, jit_frames_ptr) as i32,
+            frame_stack,
+            offset_of!(FrameStackRaw, ptr) as i32,
         );
         let jf_stride = builder
             .ins()
@@ -9658,26 +9649,44 @@ fn emit_call(
         let jf_off = builder.ins().imul(old_jf_len, jf_stride);
         let jf_entry = builder.ins().iadd(jf_ptr, jf_off);
         let target_proto_v32 = builder.ins().iconst(types::I32, i64::from(target_proto_id));
-        let caller_top_32 = if state.ptr_ty == types::I32 {
-            caller_top
-        } else {
-            builder.ins().ireduce(types::I32, caller_top)
-        };
         builder.ins().store(
             MemFlagsData::trusted(),
             target_proto_v32,
             jf_entry,
             offset_of!(JitFrame, proto_id) as i32,
         );
+        let flags_v = builder
+            .ins()
+            .iconst(types::I16, i64::from(crate::vm::FRAME_JIT));
         builder.ins().store(
             MemFlagsData::trusted(),
-            caller_top_32,
+            flags_v,
+            jf_entry,
+            offset_of!(JitFrame, flags) as i32,
+        );
+        let argc_v16 = builder.ins().iconst(types::I16, i64::from(argc));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            argc_v16,
+            jf_entry,
+            offset_of!(JitFrame, argc) as i32,
+        );
+        let zero_ptr = builder.ins().iconst(state.ptr_ty, 0);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            zero_ptr,
+            jf_entry,
+            offset_of!(JitFrame, ip) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_top,
             jf_entry,
             offset_of!(JitFrame, reg_base) as i32,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
-            target_reg_count_32,
+            target_reg_count,
             jf_entry,
             offset_of!(JitFrame, reg_count) as i32,
         );
@@ -9685,25 +9694,26 @@ fn emit_call(
             MemFlagsData::trusted(),
             effective_this,
             jf_entry,
-            offset_of!(JitFrame, this_bits) as i32,
+            offset_of!(JitFrame, this_val) as i32,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
             callee_v,
             jf_entry,
-            offset_of!(JitFrame, callee_bits) as i32,
+            offset_of!(JitFrame, callee) as i32,
         );
-        let vm_frames_depth_v = builder.ins().load(
-            types::I32,
+        let no_extras_v = builder.ins().iconst(types::I32, i64::from(u32::MAX));
+        builder.ins().store(
             MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, vm_frames_depth) as i32,
+            no_extras_v,
+            jf_entry,
+            offset_of!(JitFrame, extras) as i32,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
-            vm_frames_depth_v,
+            no_extras_v,
             jf_entry,
-            offset_of!(JitFrame, vm_frames_depth) as i32,
+            offset_of!(JitFrame, context) as i32,
         );
         let new_jf_len = builder.ins().iadd(old_jf_len, one);
         builder
@@ -11668,7 +11678,7 @@ mod tests {
     use super::*;
     use crate::bytecode::Tier;
     use crate::jit::runtime::DEFAULT_JIT_HELPERS;
-    use crate::vm::{CallFrame, Vm, VmConfig};
+    use crate::vm::{Frame, Vm, VmConfig};
 
     fn make_proto(
         param_count: u16,
@@ -11715,7 +11725,7 @@ mod tests {
         let reg_count = proto.reg_count as usize;
         vm.protos.push(proto.clone());
         let frame_idx = vm
-            .push_frame(CallFrame::new(proto_id, 0, reg_count, None, this_val))
+            .push_frame(Frame::new(proto_id, 0, reg_count, this_val))
             .expect("push frame");
 
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
@@ -11738,9 +11748,7 @@ mod tests {
         vm.ensure_jit_reg_headroom();
         let direct_targets_ptr = vm.jit_direct_targets.as_ptr();
         let direct_targets_len = vm.jit_direct_targets.len();
-        let jit_frames_ptr = vm.jit_frames.as_mut_ptr();
-        let jit_frames_cap = vm.jit_frames.len();
-        let jit_frames_len_ptr = std::ptr::addr_of_mut!(vm.jit_frames_len);
+        let frame_stack = vm.frames.prepare_jit(vm.max_call_depth);
         let reg_stack_base_ptr = vm.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = vm.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(vm.reg_top);
@@ -11772,9 +11780,7 @@ mod tests {
             builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             direct_targets_ptr,
             direct_targets_len,
-            jit_frames_ptr,
-            jit_frames_len_ptr,
-            jit_frames_cap,
+            frame_stack,
             reg_stack_base_ptr,
             reg_top_ptr,
             reg_stack_cap,
@@ -12153,13 +12159,7 @@ mod tests {
         args: &[JsValue],
     ) -> JitOutcome {
         let frame_idx = vm
-            .push_frame(CallFrame::new(
-                proto_id,
-                0,
-                reg_count,
-                None,
-                JsValue::undefined(),
-            ))
+            .push_frame(Frame::new(proto_id, 0, reg_count, JsValue::undefined()))
             .expect("push frame");
         for (i, arg) in args.iter().enumerate() {
             vm.frame_regs_mut(frame_idx)[i] = *arg;
@@ -12177,9 +12177,7 @@ mod tests {
         vm.ensure_jit_reg_headroom();
         let direct_targets_ptr = vm.jit_direct_targets.as_ptr();
         let direct_targets_len = vm.jit_direct_targets.len();
-        let jit_frames_ptr = vm.jit_frames.as_mut_ptr();
-        let jit_frames_cap = vm.jit_frames.len();
-        let jit_frames_len_ptr = std::ptr::addr_of_mut!(vm.jit_frames_len);
+        let frame_stack = vm.frames.prepare_jit(vm.max_call_depth);
         let reg_stack_base_ptr = vm.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = vm.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(vm.reg_top);
@@ -12211,9 +12209,7 @@ mod tests {
             builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             direct_targets_ptr,
             direct_targets_len,
-            jit_frames_ptr,
-            jit_frames_len_ptr,
-            jit_frames_cap,
+            frame_stack,
             reg_stack_base_ptr,
             reg_top_ptr,
             reg_stack_cap,

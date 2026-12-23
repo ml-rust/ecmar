@@ -5,7 +5,10 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{GeneratorState, HeapObject};
 use crate::tier1::optimize_proto;
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::state::{CallFrame, FrameExit, NativeCallable, TryHandler, Vm};
+use crate::vm::state::{
+    FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExit, NativeCallable,
+    TryHandler, Vm,
+};
 
 fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
     match *op {
@@ -122,6 +125,46 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
     }
 }
 
+/// Register layout of a callee, read once per call.
+#[derive(Debug, Clone, Copy)]
+struct CallLayout {
+    reg_count: usize,
+    param_count: usize,
+    has_rest: bool,
+    arguments_reg: Option<u16>,
+    is_strict: bool,
+}
+
+/// Outcome of starting a bytecode function call.
+enum JsCallStart {
+    /// The callee ran to completion in native JIT code.
+    Done(JsValue),
+    /// The callee frame is pushed at this index with its arguments in place.
+    Pushed(usize),
+}
+
+/// Maximum argument count copied through a stack buffer instead of the argument pool.
+const INLINE_ARGS_CAP: usize = 8;
+
+/// Outcome of trying a call inside the current dispatch loop.
+enum FlatCall {
+    /// The callee frame is pushed at this index. The loop continues in it.
+    Pushed(usize),
+    /// The callee finished in native JIT code. Its result is in the destination register.
+    Done,
+    /// The callee needs the general call path.
+    Fallback,
+}
+
+/// Where a call opcode reads its arguments.
+#[derive(Clone, Copy)]
+enum ArgSource {
+    /// `argc` consecutive registers starting at `base`.
+    Regs { base: u16, argc: u16 },
+    /// Elements of the array held in this register.
+    Array(u16),
+}
+
 impl Vm {
     /// Executes a compiled top-level script prototype.
     pub(crate) fn run_script(&mut self, entry_id: u32) -> EcmaResult<JsValue> {
@@ -141,15 +184,19 @@ impl Vm {
             self.bump_global_epoch();
             v
         };
-        let mut frame = CallFrame::new(entry_id, 0, reg_count as usize, None, global_this);
+        let mut frame = Frame::new(entry_id, 0, reg_count as usize, global_this);
         let async_promise = if is_async {
-            let p = self.heap.alloc_promise()?;
-            frame.async_promise = Some(p);
-            Some(p)
+            frame.flags |= FRAME_ASYNC;
+            Some(self.heap.alloc_promise()?)
         } else {
             None
         };
         let frame_idx = self.push_frame(frame)?;
+        if let Some(p) = async_promise
+            && let Some(e) = self.frames.extras_or_alloc(frame_idx)
+        {
+            e.async_promise = Some(p);
+        }
         let res = self.run_frame_loop(frame_idx);
         let _ = self.pop_frame();
         match (res, async_promise) {
@@ -193,7 +240,7 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let is_direct_eval = std::mem::take(&mut self.direct_eval_call);
         self.consume_fuel()?;
-        let active_depth = self.frames.len() + self.active_jit_frames_len();
+        let active_depth = self.frames.len();
         if active_depth >= self.max_call_depth {
             return Err(EcmaError::RangeError(format!(
                 "maximum call stack size exceeded{}",
@@ -549,94 +596,16 @@ impl Vm {
         )
     }
 
-    fn call_js_function(
+    /// Builds the rest array and `arguments` object for a call, as the callee requests.
+    fn build_call_arg_objects(
         &mut self,
-        handle: crate::value::Handle,
-        this_val: JsValue,
+        handle: Handle,
         args: &[JsValue],
-        new_target: JsValue,
-    ) -> EcmaResult<JsValue> {
-        let (
-            proto_id,
-            context,
-            is_async,
-            is_generator,
-            bound_this,
-            bound_new_target,
-            is_derived_ctor,
-            captured_with_stack,
-        ) = match self.heap.func(handle) {
-            Some(f) => (
-                f.proto_id(),
-                f.context(),
-                f.is_async(),
-                f.is_generator(),
-                f.bound_this(),
-                f.bound_new_target(),
-                f.super_ctor().is_some(),
-                f.captured_with_stack()
-                    .map(<[JsValue]>::to_vec)
-                    .unwrap_or_default(),
-            ),
-            _ => return Err(EcmaError::TypeError("Invalid function".into())),
-        };
-        self.materialize_lazy_proto(proto_id)?;
-        let (reg_count, param_count, has_rest, arguments_reg, is_arrow, is_strict, is_class_ctor) =
-            match self.protos.get(proto_id as usize) {
-                Some(p) => (
-                    p.reg_count,
-                    p.param_count as usize,
-                    p.has_rest,
-                    p.arguments_reg,
-                    p.is_arrow,
-                    p.is_strict,
-                    p.is_class_ctor,
-                ),
-                None => return Err(EcmaError::TypeError("Missing function prototype".into())),
-            };
-        let effective_new_target = bound_new_target.unwrap_or(new_target);
-        if is_class_ctor && effective_new_target.is_undefined() {
-            return Err(EcmaError::TypeError(
-                "Class constructor cannot be invoked without 'new'".into(),
-            ));
-        }
-        let mut effective_this = bound_this.unwrap_or(this_val);
-        if is_derived_ctor {
-            effective_this = JsValue::empty();
-        } else if !is_arrow
-            && !is_strict
-            && effective_this.is_nullish()
-            && !self.global_this.is_undefined()
-        {
-            effective_this = self.global_this;
-        } else if !is_arrow
-            && !is_strict
-            && !effective_this.is_empty()
-            && !effective_this.is_nullish()
-            && !self.global_this.is_undefined()
-            && is_primitive_value(effective_this)
-            && let Ok(obj_ctor) = self.get_property(self.global_this, "Object")
-            && let Ok(boxed) = self.call_value(obj_ctor, JsValue::undefined(), &[effective_this])
-        {
-            effective_this = boxed;
-        }
-        if !is_generator {
-            #[cfg(feature = "jit")]
-            self.poll_bg_compilations();
-            self.maybe_promote_tier1(proto_id);
-            #[cfg(feature = "jit")]
-            if !is_async
-                && captured_with_stack.is_empty()
-                && effective_new_target.is_undefined()
-                && let Some(res) =
-                    self.try_exec_native_jit(proto_id, args, effective_this, context)
-            {
-                return res;
-            }
-        }
-        let rest_val = if has_rest {
-            let rest = if args.len() > param_count {
-                args[param_count..].to_vec()
+        layout: CallLayout,
+    ) -> EcmaResult<(Option<JsValue>, Option<JsValue>)> {
+        let rest_val = if layout.has_rest {
+            let rest = if args.len() > layout.param_count {
+                args[layout.param_count..].to_vec()
             } else {
                 Vec::new()
             };
@@ -644,201 +613,307 @@ impl Vm {
         } else {
             None
         };
-        let args_val = if arguments_reg.is_some() {
-            let ah = self.heap.alloc_object(self.object_proto)?;
-            self.heap
-                .set_host_data(ah, Box::new(crate::builtins::ArgumentsData))?;
-            let index_desc = crate::property::PropertyDescriptor::data(
-                crate::property::PropertyAttributes::new(true, true, true),
-            );
-            for (i, arg) in args.iter().copied().enumerate() {
-                let _ = self.heap.define_property(
-                    ah,
-                    &i.to_string(),
-                    arg,
-                    index_desc,
-                    &mut self.shapes,
-                )?;
-            }
-            let non_enum_wc = crate::property::PropertyDescriptor::data(
-                crate::property::PropertyAttributes::new(true, false, true),
-            );
+        if layout.arguments_reg.is_none() {
+            return Ok((rest_val, None));
+        }
+        let root_mark = self.save_roots();
+        if let Some(rv) = rest_val {
+            self.push_root(rv);
+        }
+        let args_val = self.build_arguments_object(handle, args, layout.is_strict);
+        self.restore_roots(root_mark);
+        Ok((rest_val, Some(args_val?)))
+    }
+
+    /// Allocates the `arguments` object for a call to `handle`.
+    fn build_arguments_object(
+        &mut self,
+        handle: Handle,
+        args: &[JsValue],
+        is_strict: bool,
+    ) -> EcmaResult<JsValue> {
+        let ah = self.heap.alloc_object(self.object_proto)?;
+        self.push_root(JsValue::from_handle(ah));
+        self.heap
+            .set_host_data(ah, Box::new(crate::builtins::ArgumentsData))?;
+        let index_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(true, true, true),
+        );
+        for (i, arg) in args.iter().copied().enumerate() {
             let _ = self.heap.define_property(
                 ah,
-                "length",
-                JsValue::from_f64(args.len() as f64),
-                non_enum_wc,
+                &i.to_string(),
+                arg,
+                index_desc,
                 &mut self.shapes,
             )?;
-            if let Some(arr_proto) = self.array_proto
-                && let Some(sym_ctor) = self.globals.get("Symbol").copied()
-                && let Ok(iter_sym) = self.get_property(sym_ctor, "iterator")
-                && iter_sym
-                    .as_handle()
-                    .is_some_and(|sh| self.heap.symbol(sh).is_some())
+        }
+        let non_enum_wc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(true, false, true),
+        );
+        let _ = self.heap.define_property(
+            ah,
+            "length",
+            JsValue::from_f64(args.len() as f64),
+            non_enum_wc,
+            &mut self.shapes,
+        )?;
+        if let Some(arr_proto) = self.array_proto
+            && let Some(sym_ctor) = self.globals.get("Symbol").copied()
+            && let Ok(iter_sym) = self.get_property(sym_ctor, "iterator")
+            && iter_sym
+                .as_handle()
+                .is_some_and(|sh| self.heap.symbol(sh).is_some())
+        {
+            let iter_key = self.to_property_key(iter_sym).into_owned();
+            if let Ok(arr_iter) = self.get_property(JsValue::from_handle(arr_proto), &iter_key)
+                && !arr_iter.is_undefined()
             {
-                let iter_key = self.to_property_key(iter_sym).into_owned();
-                if let Ok(arr_iter) = self.get_property(JsValue::from_handle(arr_proto), &iter_key)
-                    && !arr_iter.is_undefined()
-                {
-                    let _ = self.heap.define_property(
-                        ah,
-                        &iter_key,
-                        arr_iter,
-                        non_enum_wc,
-                        &mut self.shapes,
-                    )?;
-                }
-            }
-            if is_strict {
-                let throw_fn = match self.throw_type_error {
-                    Some(h) => JsValue::from_handle(h),
-                    None => {
-                        fn strict_args_callee_throw(
-                            _vm: &mut Vm,
-                            _this: JsValue,
-                            _args: &[JsValue],
-                        ) -> EcmaResult<JsValue> {
-                            Err(EcmaError::TypeError(
-                                "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them".into(),
-                            ))
-                        }
-                        let h = self.alloc_builtin(strict_args_callee_throw)?;
-                        self.throw_type_error = h.as_handle();
-                        h
-                    }
-                };
-                self.define_accessor(
-                    ah,
-                    "callee",
-                    Some(throw_fn),
-                    Some(throw_fn),
-                    crate::property::PropertyAttributes::new(false, false, false),
-                )?;
-            } else {
                 let _ = self.heap.define_property(
                     ah,
-                    "callee",
-                    JsValue::from_handle(handle),
+                    &iter_key,
+                    arr_iter,
                     non_enum_wc,
                     &mut self.shapes,
                 )?;
             }
-            Some(JsValue::from_handle(ah))
-        } else {
-            None
-        };
-
-        if is_generator {
-            let mut frame =
-                CallFrame::new(proto_id, 0, reg_count as usize, context, effective_this);
-            frame.new_target = effective_new_target;
-            frame.with_stack = captured_with_stack;
-            let frame_idx = self.push_frame(frame)?;
-            {
-                let regs = self.frame_regs_mut(frame_idx);
-                for i in 0..param_count {
-                    if let Some(slot) = regs.get_mut(i) {
-                        *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
-                    }
-                }
-                if let Some(rv) = rest_val
-                    && let Some(slot) = regs.get_mut(param_count)
-                {
-                    *slot = rv;
-                }
-                if let Some(reg) = arguments_reg
-                    && let Some(av) = args_val
-                    && let Some(slot) = regs.get_mut(reg as usize)
-                {
-                    *slot = av;
-                }
-            }
-            let res = self.run_frame_loop(frame_idx);
-            let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
-                self.frame_regs(frame_idx).to_vec()
-            } else {
-                Vec::new()
-            };
-            let saved = self.pop_frame();
-            let gen_obj = match res? {
-                FrameExit::SuspendedYield { dst, .. } => {
-                    let (ip, try_stack, pending_throws, saved_context) = match saved {
-                        Some(f) => (
-                            f.ip,
-                            f.try_stack
-                                .into_iter()
-                                .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
-                                .collect(),
-                            f.pending_throws,
-                            f.context,
-                        ),
-                        None => (0, Vec::new(), Vec::new(), None),
-                    };
-                    crate::heap::JsGenerator {
-                        proto_id,
-                        ip,
-                        regs: saved_regs,
-                        context: saved_context,
-                        this_val: effective_this,
-                        try_stack,
-                        pending_throws,
-                        yield_dst: dst,
-                        state: crate::heap::GeneratorState::SuspendedStart,
-                        is_async,
-                    }
-                }
-                FrameExit::Return(_) | FrameExit::SuspendedAsync(_) => {
-                    crate::heap::JsGenerator {
-                        proto_id,
-                        ip: 0,
-                        regs: Vec::new(),
-                        context: None,
-                        this_val: effective_this,
-                        try_stack: Vec::new(),
-                        pending_throws: Vec::new(),
-                        yield_dst: 0,
-                        state: crate::heap::GeneratorState::Completed,
-                        is_async,
-                    }
-                }
-            };
-            let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
-            return Ok(JsValue::from_handle(gh));
         }
-
-        let mut frame = CallFrame::new(proto_id, 0, reg_count as usize, context, effective_this);
-        frame.new_target = effective_new_target;
-        frame.is_derived_ctor = is_derived_ctor;
-        frame.with_stack = captured_with_stack;
-        let async_promise = if is_async {
-            let p = self.heap.alloc_promise()?;
-            frame.async_promise = Some(p);
-            Some(p)
+        if is_strict {
+            let throw_fn = match self.throw_type_error {
+                Some(h) => JsValue::from_handle(h),
+                None => {
+                    fn strict_args_callee_throw(
+                        _vm: &mut Vm,
+                        _this: JsValue,
+                        _args: &[JsValue],
+                    ) -> EcmaResult<JsValue> {
+                        Err(EcmaError::TypeError(
+                            "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them".into(),
+                        ))
+                    }
+                    let h = self.alloc_builtin(strict_args_callee_throw)?;
+                    self.throw_type_error = h.as_handle();
+                    h
+                }
+            };
+            self.define_accessor(
+                ah,
+                "callee",
+                Some(throw_fn),
+                Some(throw_fn),
+                crate::property::PropertyAttributes::new(false, false, false),
+            )?;
         } else {
-            None
-        };
+            let _ = self.heap.define_property(
+                ah,
+                "callee",
+                JsValue::from_handle(handle),
+                non_enum_wc,
+                &mut self.shapes,
+            )?;
+        }
+        Ok(JsValue::from_handle(ah))
+    }
 
+    /// Pushes the callee frame for `handle` and fills its parameter registers.
+    ///
+    /// Attaches extras only for `new.target`, a captured `with` stack, or an async promise.
+    #[allow(clippy::too_many_arguments)]
+    fn push_call_frame(
+        &mut self,
+        handle: Handle,
+        proto_id: u32,
+        context: Option<Handle>,
+        this_val: JsValue,
+        new_target: JsValue,
+        flags: u16,
+        args: &[JsValue],
+        layout: CallLayout,
+        arg_objects: (Option<JsValue>, Option<JsValue>),
+    ) -> EcmaResult<usize> {
+        let mut frame = Frame::new(proto_id, 0, layout.reg_count, this_val);
+        frame.flags = flags;
+        frame.callee = JsValue::from_handle(handle);
+        frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
+        frame.set_context(context);
         let frame_idx = self.push_frame(frame)?;
+        if !new_target.is_undefined()
+            && let Some(e) = self.frames.extras_or_alloc(frame_idx)
         {
-            let regs = self.frame_regs_mut(frame_idx);
-            for i in 0..param_count {
-                if let Some(slot) = regs.get_mut(i) {
-                    *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
-                }
-            }
-            if let Some(rv) = rest_val
-                && let Some(slot) = regs.get_mut(param_count)
-            {
-                *slot = rv;
-            }
-            if let Some(reg) = arguments_reg
-                && let Some(av) = args_val
-                && let Some(slot) = regs.get_mut(reg as usize)
-            {
-                *slot = av;
-            }
+            e.new_target = new_target;
         }
+        if let Some(f) = self.heap.func(handle)
+            && let Some(ws) = f.captured_with_stack()
+            && !ws.is_empty()
+            && let Some(e) = self.frames.extras_or_alloc(frame_idx)
+        {
+            e.with_stack.extend_from_slice(ws);
+        }
+        let (rest_val, args_val) = arg_objects;
+        let regs = self.frame_regs_mut(frame_idx);
+        let n = layout.param_count.min(regs.len());
+        for (i, slot) in regs[..n].iter_mut().enumerate() {
+            *slot = args.get(i).copied().unwrap_or_else(JsValue::undefined);
+        }
+        if let Some(rv) = rest_val
+            && let Some(slot) = regs.get_mut(layout.param_count)
+        {
+            *slot = rv;
+        }
+        if let Some(reg) = layout.arguments_reg
+            && let Some(av) = args_val
+            && let Some(slot) = regs.get_mut(reg as usize)
+        {
+            *slot = av;
+        }
+        Ok(frame_idx)
+    }
+
+    /// Starts a call to the non-generator bytecode function `handle`.
+    ///
+    /// Runs the callee in native JIT code when possible. Otherwise pushes its frame
+    /// and returns the frame index without running it.
+    fn start_js_call(
+        &mut self,
+        handle: Handle,
+        this_val: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> EcmaResult<JsCallStart> {
+        let (proto_id, context, is_async, bound_this, bound_new_target, is_derived_ctor, has_with) =
+            match self.heap.func(handle) {
+                Some(f) => (
+                    f.proto_id(),
+                    f.context(),
+                    f.is_async(),
+                    f.bound_this(),
+                    f.bound_new_target(),
+                    f.super_ctor().is_some(),
+                    f.captured_with_stack().is_some_and(|ws| !ws.is_empty()),
+                ),
+                _ => return Err(EcmaError::TypeError("Invalid function".into())),
+            };
+        self.materialize_lazy_proto(proto_id)?;
+        let Some((layout, is_arrow, is_class_ctor)) = self.call_layout(proto_id) else {
+            return Err(EcmaError::TypeError("Missing function prototype".into()));
+        };
+        let effective_new_target = bound_new_target.unwrap_or(new_target);
+        if is_class_ctor && effective_new_target.is_undefined() {
+            return Err(EcmaError::TypeError(
+                "Class constructor cannot be invoked without 'new'".into(),
+            ));
+        }
+        let effective_this =
+            self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, is_arrow, layout);
+        #[cfg(feature = "jit")]
+        self.poll_bg_compilations();
+        self.maybe_promote_tier1(proto_id);
+        #[cfg(feature = "jit")]
+        if !is_async
+            && !has_with
+            && effective_new_target.is_undefined()
+            && let Some(res) = self.try_exec_native_jit(proto_id, args, effective_this, context)
+        {
+            return res.map(JsCallStart::Done);
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = has_with;
+        let arg_objects = self.build_call_arg_objects(handle, args, layout)?;
+        let async_promise = if is_async {
+            Some(self.heap.alloc_promise()?)
+        } else {
+            None
+        };
+        let mut flags = 0;
+        if is_derived_ctor {
+            flags |= FRAME_DERIVED_CTOR;
+        }
+        if is_async {
+            flags |= FRAME_ASYNC;
+        }
+        let frame_idx = self.push_call_frame(
+            handle,
+            proto_id,
+            context,
+            effective_this,
+            effective_new_target,
+            flags,
+            args,
+            layout,
+            arg_objects,
+        )?;
+        if let Some(p) = async_promise
+            && let Some(e) = self.frames.extras_or_alloc(frame_idx)
+        {
+            e.async_promise = Some(p);
+        }
+        Ok(JsCallStart::Pushed(frame_idx))
+    }
+
+    /// Reads the register layout and call flags of `proto_id`.
+    #[inline]
+    fn call_layout(&self, proto_id: u32) -> Option<(CallLayout, bool, bool)> {
+        self.protos.get(proto_id as usize).map(|p| {
+            (
+                CallLayout {
+                    reg_count: p.reg_count as usize,
+                    param_count: p.param_count as usize,
+                    has_rest: p.has_rest,
+                    arguments_reg: p.arguments_reg,
+                    is_strict: p.is_strict,
+                },
+                p.is_arrow,
+                p.is_class_ctor,
+            )
+        })
+    }
+
+    /// Computes the callee `this` binding per OrdinaryCallBindThis.
+    fn call_this_value(
+        &mut self,
+        this_val: JsValue,
+        is_derived_ctor: bool,
+        is_arrow: bool,
+        layout: CallLayout,
+    ) -> JsValue {
+        if is_derived_ctor {
+            return JsValue::empty();
+        }
+        if is_arrow || layout.is_strict || self.global_this.is_undefined() {
+            return this_val;
+        }
+        if this_val.is_nullish() {
+            return self.global_this;
+        }
+        if !this_val.is_empty()
+            && is_primitive_value(this_val)
+            && let Ok(obj_ctor) = self.get_property(self.global_this, "Object")
+            && let Ok(boxed) = self.call_value(obj_ctor, JsValue::undefined(), &[this_val])
+        {
+            return boxed;
+        }
+        this_val
+    }
+
+    fn call_js_function(
+        &mut self,
+        handle: crate::value::Handle,
+        this_val: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let is_generator = match self.heap.func(handle) {
+            Some(f) => f.is_generator(),
+            _ => return Err(EcmaError::TypeError("Invalid function".into())),
+        };
+        if is_generator {
+            return self.call_generator_function(handle, this_val, args, new_target);
+        }
+        let frame_idx = match self.start_js_call(handle, this_val, args, new_target)? {
+            JsCallStart::Done(v) => return Ok(v),
+            JsCallStart::Pushed(idx) => idx,
+        };
+        let async_promise = self.frames.extras(frame_idx).and_then(|e| e.async_promise);
         let res = self.run_frame_loop(frame_idx);
         let _ = self.pop_frame();
 
@@ -864,6 +939,107 @@ impl Vm {
                 FrameExit::SuspendedYield { value, .. } => Ok(value),
             }
         }
+    }
+
+    /// Calls a generator function: runs its prologue and returns the generator object.
+    fn call_generator_function(
+        &mut self,
+        handle: Handle,
+        this_val: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let (proto_id, context, is_async, bound_this, bound_new_target, is_derived_ctor) =
+            match self.heap.func(handle) {
+                Some(f) => (
+                    f.proto_id(),
+                    f.context(),
+                    f.is_async(),
+                    f.bound_this(),
+                    f.bound_new_target(),
+                    f.super_ctor().is_some(),
+                ),
+                _ => return Err(EcmaError::TypeError("Invalid function".into())),
+            };
+        self.materialize_lazy_proto(proto_id)?;
+        let Some((layout, is_arrow, is_class_ctor)) = self.call_layout(proto_id) else {
+            return Err(EcmaError::TypeError("Missing function prototype".into()));
+        };
+        let effective_new_target = bound_new_target.unwrap_or(new_target);
+        if is_class_ctor && effective_new_target.is_undefined() {
+            return Err(EcmaError::TypeError(
+                "Class constructor cannot be invoked without 'new'".into(),
+            ));
+        }
+        let effective_this =
+            self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, is_arrow, layout);
+        let arg_objects = self.build_call_arg_objects(handle, args, layout)?;
+        let frame_idx = self.push_call_frame(
+            handle,
+            proto_id,
+            context,
+            effective_this,
+            effective_new_target,
+            FRAME_GENERATOR,
+            args,
+            layout,
+            arg_objects,
+        )?;
+        let res = self.run_frame_loop(frame_idx);
+        let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
+            self.frame_regs(frame_idx).to_vec()
+        } else {
+            Vec::new()
+        };
+        let saved = self.pop_frame_saved();
+        let gen_obj = match res? {
+            FrameExit::SuspendedYield { dst, .. } => {
+                let (ip, try_stack, pending_throws, saved_context) = match saved {
+                    Some(f) => {
+                        let extras = f.extras.unwrap_or_default();
+                        (
+                            f.frame.ip,
+                            extras
+                                .try_stack
+                                .into_iter()
+                                .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
+                                .collect(),
+                            extras.pending_throws,
+                            f.frame.context(),
+                        )
+                    }
+                    None => (0, Vec::new(), Vec::new(), None),
+                };
+                crate::heap::JsGenerator {
+                    proto_id,
+                    ip,
+                    regs: saved_regs,
+                    context: saved_context,
+                    this_val: effective_this,
+                    try_stack,
+                    pending_throws,
+                    yield_dst: dst,
+                    state: crate::heap::GeneratorState::SuspendedStart,
+                    is_async,
+                }
+            }
+            FrameExit::Return(_) | FrameExit::SuspendedAsync(_) => {
+                crate::heap::JsGenerator {
+                    proto_id,
+                    ip: 0,
+                    regs: Vec::new(),
+                    context: None,
+                    this_val: effective_this,
+                    try_stack: Vec::new(),
+                    pending_throws: Vec::new(),
+                    yield_dst: 0,
+                    state: crate::heap::GeneratorState::Completed,
+                    is_async,
+                }
+            }
+        };
+        let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
+        Ok(JsValue::from_handle(gh))
     }
 
     fn maybe_promote_tier1(&mut self, proto_id: u32) -> bool {
@@ -1030,24 +1206,73 @@ impl Vm {
         }
     }
 
-    pub(super) fn run_frame_loop(&mut self, frame_idx: usize) -> EcmaResult<FrameExit> {
+    /// Runs frame `entry_idx` until it returns, suspends, or throws.
+    ///
+    /// Calls to plain bytecode functions push a frame and continue in this loop.
+    /// Every frame above `entry_idx` is popped before this returns.
+    pub(super) fn run_frame_loop(&mut self, entry_idx: usize) -> EcmaResult<FrameExit> {
+        let res = self.run_frame_loop_inner(entry_idx);
+        while self.frames.len() > entry_idx + 1 {
+            let _ = self.pop_frame();
+        }
+        res
+    }
+
+    /// Returns `(proto_id, ip, reg_base, reg_end)` of frame `frame_idx`.
+    #[inline]
+    fn frame_cursor(&self, frame_idx: usize) -> Option<(u32, usize, usize, usize)> {
+        self.frames
+            .get(frame_idx)
+            .map(|f| (f.proto_id, f.ip, f.reg_base, f.reg_base + f.reg_count))
+    }
+
+    /// Pops flat child frame `frame_idx` and writes `val` into the caller's call destination.
+    ///
+    /// Returns the caller frame index.
+    fn flat_return(&mut self, frame_idx: usize, val: JsValue) -> usize {
+        let _ = self.pop_frame();
+        let caller = frame_idx - 1;
+        let dst = self.frames.get(caller).and_then(|f| {
+            let call_ip = f.ip.checked_sub(1)?;
+            match self.protos.get(f.proto_id as usize)?.code.get(call_ip)? {
+                OpCode::Call { dst, .. }
+                | OpCode::CallMethod { dst, .. }
+                | OpCode::CallSpread { dst, .. }
+                | OpCode::CallMethodSpread { dst, .. } => Some(*dst),
+                _ => None,
+            }
+        });
+        if let Some(dst) = dst {
+            self.write_reg(caller, dst, val);
+        }
+        caller
+    }
+
+    fn run_frame_loop_inner(&mut self, entry_idx: usize) -> EcmaResult<FrameExit> {
         let mut last_gc_inst = self.stats.instructions_executed;
         let mut gc_interval: u64 = 1024;
         let mut oom_retry_ip: Option<usize> = None;
-        let (proto_id, mut ip, reg_base, reg_count) = match self.frames.get(frame_idx) {
-            Some(f) => (f.proto_id, f.ip, f.reg_base, f.reg_count),
-            None => return Ok(FrameExit::Return(JsValue::undefined())),
+        let mut frame_idx = entry_idx;
+        let Some((mut proto_id, mut ip, mut reg_base, mut reg_end)) = self.frame_cursor(frame_idx)
+        else {
+            return Ok(FrameExit::Return(JsValue::undefined()));
         };
-        let reg_end = reg_base + reg_count;
         loop {
-            let op = match self
+            let Some(op) = self
                 .protos
                 .get(proto_id as usize)
                 .and_then(|p| p.code.get(ip))
                 .copied()
-            {
-                Some(op) => op,
-                None => return Ok(FrameExit::Return(JsValue::undefined())),
+            else {
+                if frame_idx == entry_idx {
+                    return Ok(FrameExit::Return(JsValue::undefined()));
+                }
+                frame_idx = self.flat_return(frame_idx, JsValue::undefined());
+                match self.frame_cursor(frame_idx) {
+                    Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                    None => return Ok(FrameExit::Return(JsValue::undefined())),
+                }
+                continue;
             };
             let cur_ip = ip;
             ip += 1;
@@ -1254,7 +1479,7 @@ impl Vm {
                     }
                 }
                 OpCode::SetGlobal { name_idx, src } => {
-                    if !self.frames[frame_idx].with_stack.is_empty() {
+                    if self.frames.has_with(frame_idx) {
                         self.frames[frame_idx].ip = ip;
                         let r = self.exec_one(frame_idx, proto_id, op);
                         ip = self.frames[frame_idx].ip;
@@ -1784,28 +2009,28 @@ impl Vm {
                     let is_hot = self.maybe_promote_tier1(proto_id);
                     #[cfg(feature = "jit")]
                     {
-                        let osr_err = if is_hot {
+                        let osr = if is_hot {
                             self.frames[frame_idx].ip = ip;
-                            match self.try_exec_osr(frame_idx, proto_id, target) {
-                                crate::vm::exec_helpers::OsrOutcome::Return(val) => {
-                                    return Ok(FrameExit::Return(val));
-                                }
-                                crate::vm::exec_helpers::OsrOutcome::Error(err) => Some(err),
-                                crate::vm::exec_helpers::OsrOutcome::Deopt => {
-                                    ip = self.frames[frame_idx].ip;
-                                    continue;
-                                }
-                                crate::vm::exec_helpers::OsrOutcome::Skip => None,
-                            }
+                            self.try_exec_osr(frame_idx, proto_id, target)
                         } else {
-                            None
+                            crate::vm::exec_helpers::OsrOutcome::Skip
                         };
-                        if let Some(err) = osr_err {
-                            ip = self.frames[frame_idx].ip;
-                            Err(err)
-                        } else {
-                            ip = target as usize;
-                            Ok(None)
+                        match osr {
+                            crate::vm::exec_helpers::OsrOutcome::Return(val) => {
+                                Ok(Some(FrameExit::Return(val)))
+                            }
+                            crate::vm::exec_helpers::OsrOutcome::Error(err) => {
+                                ip = self.frames[frame_idx].ip;
+                                Err(err)
+                            }
+                            crate::vm::exec_helpers::OsrOutcome::Deopt => {
+                                ip = self.frames[frame_idx].ip;
+                                continue;
+                            }
+                            crate::vm::exec_helpers::OsrOutcome::Skip => {
+                                ip = target as usize;
+                                Ok(None)
+                            }
                         }
                     }
                     #[cfg(not(feature = "jit"))]
@@ -1825,23 +2050,46 @@ impl Vm {
                             Err(EcmaError::ReferenceError(
                                 "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
                             ))
-                        } else if self.frames[frame_idx].is_derived_ctor {
-                            return Ok(FrameExit::Return(self.frames[frame_idx].this_val));
+                        } else if self.frames[frame_idx].is_derived_ctor() {
+                            Ok(Some(FrameExit::Return(self.frames[frame_idx].this_val)))
                         } else {
-                            return Ok(FrameExit::Return(val));
+                            Ok(Some(FrameExit::Return(val)))
                         }
                     } else {
-                        return Ok(FrameExit::Return(val));
+                        Ok(Some(FrameExit::Return(val)))
                     }
                 }
                 OpCode::Call { .. }
-                | OpCode::DirectCall { .. }
                 | OpCode::CallMethod { .. }
+                | OpCode::CallSpread { .. }
+                | OpCode::CallMethodSpread { .. } => {
+                    self.frames[frame_idx].ip = ip;
+                    match self.try_flat_call(frame_idx, op) {
+                        Ok(FlatCall::Pushed(callee_idx)) => {
+                            frame_idx = callee_idx;
+                            match self.frame_cursor(frame_idx) {
+                                Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                                None => return Ok(FrameExit::Return(JsValue::undefined())),
+                            }
+                            oom_retry_ip = None;
+                            continue;
+                        }
+                        Ok(FlatCall::Done) => {
+                            ip = self.frames[frame_idx].ip;
+                            Ok(None)
+                        }
+                        Ok(FlatCall::Fallback) => {
+                            let r = self.exec_call_op(frame_idx, op).map(|()| None);
+                            ip = self.frames[frame_idx].ip;
+                            r
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                OpCode::DirectCall { .. }
                 | OpCode::SuperCall { .. }
                 | OpCode::New { .. }
-                | OpCode::CallSpread { .. }
                 | OpCode::DirectCallSpread { .. }
-                | OpCode::CallMethodSpread { .. }
                 | OpCode::SuperCallSpread { .. }
                 | OpCode::NewSpread { .. } => {
                     self.frames[frame_idx].ip = ip;
@@ -1890,6 +2138,20 @@ impl Vm {
                     r
                 }
             };
+            let step = match step {
+                Ok(Some(FrameExit::Return(val))) if frame_idx > entry_idx => {
+                    frame_idx = self.flat_return(frame_idx, val);
+                    match self.frame_cursor(frame_idx) {
+                        Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                        None => return Ok(FrameExit::Return(val)),
+                    }
+                    Ok(None)
+                }
+                Ok(Some(_)) if frame_idx > entry_idx => Err(EcmaError::TypeError(
+                    "Cannot suspend a frame entered by a plain call".into(),
+                )),
+                other => other,
+            };
             match step {
                 Ok(Some(exit)) => return Ok(exit),
                 Ok(None) => {
@@ -1904,19 +2166,43 @@ impl Vm {
                         continue;
                     }
                     self.frames[frame_idx].ip = ip;
-                    if !self.handle_exception(frame_idx, &EcmaError::OutOfMemory)? {
-                        return Err(EcmaError::OutOfMemory);
+                    frame_idx = self.unwind_to_handler(entry_idx, frame_idx, &EcmaError::OutOfMemory)?;
+                    match self.frame_cursor(frame_idx) {
+                        Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                        None => return Err(EcmaError::OutOfMemory),
                     }
-                    ip = self.frames[frame_idx].ip;
                 }
                 Err(err) => {
                     self.frames[frame_idx].ip = ip;
-                    if !self.handle_exception(frame_idx, &err)? {
-                        return Err(err);
+                    frame_idx = self.unwind_to_handler(entry_idx, frame_idx, &err)?;
+                    match self.frame_cursor(frame_idx) {
+                        Some(c) => (proto_id, ip, reg_base, reg_end) = c,
+                        None => return Err(err),
                     }
-                    ip = self.frames[frame_idx].ip;
                 }
             }
+        }
+    }
+
+    /// Finds a handler for `err`, popping flat child frames down to `entry_idx`.
+    ///
+    /// Returns the frame index that resumes at its handler. Returns `err` when
+    /// no frame up to and including `entry_idx` handles it.
+    fn unwind_to_handler(
+        &mut self,
+        entry_idx: usize,
+        mut frame_idx: usize,
+        err: &EcmaError,
+    ) -> EcmaResult<usize> {
+        loop {
+            if self.handle_exception(frame_idx, err)? {
+                return Ok(frame_idx);
+            }
+            if frame_idx <= entry_idx {
+                return Err(err.clone());
+            }
+            let _ = self.pop_frame();
+            frame_idx -= 1;
         }
     }
 
@@ -2035,36 +2321,46 @@ impl Vm {
                 _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
             };
 
-            let mut frame = CallFrame::new(
+            let mut frame = Frame::new(
                 snapshot.proto_id,
                 0,
                 snapshot.regs.len(),
-                snapshot.context,
                 snapshot.this_val,
             );
             frame.ip = snapshot.ip;
-            frame.try_stack = snapshot
-                .try_stack
-                .into_iter()
-                .map(|(catch_target, catch_reg, finally_target, context)| TryHandler {
-                    catch_target,
-                    catch_reg,
-                    finally_target,
-                    with_depth: 0,
-                    context,
-                })
-                .collect();
-            frame.pending_throws = snapshot.pending_throws;
+            frame.set_context(snapshot.context);
+            frame.flags = FRAME_GENERATOR;
             let async_promise = if snapshot.is_async {
-                let p = self.heap.alloc_promise()?;
-                frame.async_promise = Some(p);
-                Some(p)
+                frame.flags |= FRAME_ASYNC;
+                Some(self.heap.alloc_promise()?)
             } else {
                 None
             };
-            frame.generator = Some(gen_h);
+            let extras = crate::vm::state::FrameExtras {
+                try_stack: snapshot
+                    .try_stack
+                    .into_iter()
+                    .map(
+                        |(catch_target, catch_reg, finally_target, context)| TryHandler {
+                            catch_target,
+                            catch_reg,
+                            finally_target,
+                            with_depth: 0,
+                            context,
+                        },
+                    )
+                    .collect(),
+                pending_throws: snapshot.pending_throws,
+                async_promise,
+                generator: Some(gen_h),
+                ..crate::vm::state::FrameExtras::default()
+            };
+            let saved_frame = crate::vm::state::SavedFrame {
+                frame,
+                extras: Some(extras),
+            };
 
-            let frame_idx = self.push_frame_with_regs(frame, &snapshot.regs)?;
+            let frame_idx = self.push_saved_frame_with_regs(saved_frame, &snapshot.regs)?;
             self.pending_exception = Some(return_val);
             let sentinel = EcmaError::Thrown(Self::GEN_RETURN_SENTINEL.to_owned());
             let handled = match self.handle_exception(frame_idx, &sentinel) {
@@ -2099,21 +2395,22 @@ impl Vm {
             } else {
                 Vec::new()
             };
-            let saved = self.pop_frame();
+            let saved = self.pop_frame_saved();
             match res {
                 Ok(FrameExit::SuspendedYield { value, dst }) => {
                     if let Some(f) = saved
                         && let Some(g) = self.heap.generator_mut(gen_h)
                     {
-                        g.ip = f.ip;
+                        let extras = f.extras.unwrap_or_default();
+                        g.ip = f.frame.ip;
                         g.regs = saved_regs;
-                        g.context = f.context;
-                        g.try_stack = f
+                        g.context = f.frame.context();
+                        g.try_stack = extras
                             .try_stack
                             .into_iter()
                             .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
                             .collect();
-                        g.pending_throws = f.pending_throws;
+                        g.pending_throws = extras.pending_throws;
                         g.yield_dst = dst;
                         g.state = GeneratorState::SuspendedYield;
                     }
@@ -2193,25 +2490,36 @@ impl Vm {
         ) {
             return Ok(false);
         }
+        if self
+            .frames
+            .extras(frame_idx)
+            .is_none_or(|e| e.try_stack.is_empty())
+        {
+            return Ok(false);
+        }
         if matches!(err, EcmaError::Thrown(s) if s == Self::GEN_RETURN_SENTINEL) {
             let saved_exc = self.pending_exception.take();
             loop {
                 let handler = self
                     .frames
-                    .get_mut(frame_idx)
+                    .extras_mut(frame_idx)
                     .and_then(|f| f.try_stack.pop());
                 let Some(h) = handler else {
                     self.pending_exception = saved_exc;
                     return Ok(false);
                 };
-                if let Some(f) = self.frames.get_mut(frame_idx) {
+                if let Some(f) = self.frames.extras_mut(frame_idx) {
                     f.with_stack.truncate(h.with_depth);
-                    f.context = h.context;
+                }
+                if let Some(f) = self.frames.get_mut(frame_idx) {
+                    f.set_context(h.context);
                 }
                 if h.finally_target != u32::MAX {
-                    if let Some(f) = self.frames.get_mut(frame_idx) {
+                    if let Some(f) = self.frames.extras_mut(frame_idx) {
                         f.pending_throws
                             .push((h.finally_target, err.clone(), saved_exc));
+                    }
+                    if let Some(f) = self.frames.get_mut(frame_idx) {
                         f.ip = h.finally_target as usize;
                     }
                     return Ok(true);
@@ -2220,37 +2528,43 @@ impl Vm {
         }
         let handler = self
             .frames
-            .get_mut(frame_idx)
+            .extras_mut(frame_idx)
             .and_then(|f| f.try_stack.pop());
         let Some(h) = handler else {
             return Ok(false);
         };
-        if let Some(f) = self.frames.get_mut(frame_idx) {
+        if let Some(f) = self.frames.extras_mut(frame_idx) {
             f.with_stack.truncate(h.with_depth);
-            f.context = h.context;
+        }
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            f.set_context(h.context);
         }
         if h.catch_target != u32::MAX {
             let val = self.error_to_js_value(err)?;
             self.write_reg(frame_idx, h.catch_reg, val);
+            if h.finally_target != u32::MAX
+                && let Some(f) = self.frames.extras_mut(frame_idx)
+            {
+                f.try_stack.push(TryHandler {
+                    catch_target: u32::MAX,
+                    catch_reg: 0,
+                    finally_target: h.finally_target,
+                    with_depth: h.with_depth,
+                    context: h.context,
+                });
+            }
             if let Some(f) = self.frames.get_mut(frame_idx) {
-                if h.finally_target != u32::MAX {
-                    f.try_stack.push(TryHandler {
-                        catch_target: u32::MAX,
-                        catch_reg: 0,
-                        finally_target: h.finally_target,
-                        with_depth: h.with_depth,
-                        context: h.context,
-                    });
-                }
                 f.ip = h.catch_target as usize;
             }
             return Ok(true);
         }
         if h.finally_target != u32::MAX {
             let saved_exc = self.pending_exception.take();
-            if let Some(f) = self.frames.get_mut(frame_idx) {
+            if let Some(f) = self.frames.extras_mut(frame_idx) {
                 f.pending_throws
                     .push((h.finally_target, err.clone(), saved_exc));
+            }
+            if let Some(f) = self.frames.get_mut(frame_idx) {
                 f.ip = h.finally_target as usize;
             }
             return Ok(true);
@@ -2258,11 +2572,135 @@ impl Vm {
         Ok(false)
     }
 
+    /// Copies `argc` registers starting at `base` into a pooled argument buffer.
+    fn take_reg_args(&mut self, frame_idx: usize, base: u16, argc: u16) -> Vec<JsValue> {
+        let mut args = self.arg_pool.pop().unwrap_or_default();
+        for i in 0..argc {
+            args.push(self.read_reg(frame_idx, base + i));
+        }
+        args
+    }
+
+    /// Returns an argument buffer to the pool.
+    fn give_args(&mut self, mut args: Vec<JsValue>) {
+        args.clear();
+        if self.arg_pool.len() < crate::vm::state::ARG_POOL_MAX {
+            self.arg_pool.push(args);
+        }
+    }
+
+    /// Tries to run a plain call to a bytecode function without Rust recursion.
+    ///
+    /// Handles `Call`, `CallMethod`, `CallSpread`, and `CallMethodSpread` with at most
+    /// `INLINE_ARGS_CAP` arguments to a non-async, non-generator closure. Any other
+    /// callee returns `FlatCall::Fallback` before any side effect.
+    #[inline(never)]
+    fn try_flat_call(&mut self, frame_idx: usize, op: OpCode) -> EcmaResult<FlatCall> {
+        let (dst, callee_reg, this_reg, src, call_ic) = match op {
+            OpCode::Call {
+                dst,
+                callee,
+                base,
+                argc,
+                call_ic_idx,
+            } => (
+                dst,
+                callee,
+                None,
+                ArgSource::Regs { base, argc },
+                Some(call_ic_idx),
+            ),
+            OpCode::CallMethod {
+                dst,
+                this_reg,
+                callee,
+                base,
+                argc,
+                call_ic_idx,
+            } => (
+                dst,
+                callee,
+                Some(this_reg),
+                ArgSource::Regs { base, argc },
+                Some(call_ic_idx),
+            ),
+            OpCode::CallSpread {
+                dst,
+                callee,
+                args_arr,
+            } => (dst, callee, None, ArgSource::Array(args_arr), None),
+            OpCode::CallMethodSpread {
+                dst,
+                this_reg,
+                callee,
+                args_arr,
+            } => (dst, callee, Some(this_reg), ArgSource::Array(args_arr), None),
+            _ => return Ok(FlatCall::Fallback),
+        };
+        let f = self.read_reg(frame_idx, callee_reg);
+        let Some(handle) = f.as_handle().filter(|h| h.kind() == HeapKind::Function) else {
+            return Ok(FlatCall::Fallback);
+        };
+        let eligible = matches!(
+            self.heap.get(handle),
+            Some(HeapObject::Function(func)) if !func.is_async && !func.is_generator
+        );
+        if !eligible {
+            return Ok(FlatCall::Fallback);
+        }
+        let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+        let n = match src {
+            ArgSource::Regs { base, argc } => {
+                let n = argc as usize;
+                if n > INLINE_ARGS_CAP {
+                    return Ok(FlatCall::Fallback);
+                }
+                for (i, slot) in buf[..n].iter_mut().enumerate() {
+                    *slot = self.read_reg(frame_idx, base + i as u16);
+                }
+                n
+            }
+            ArgSource::Array(reg) => {
+                let arr_v = self.read_reg(frame_idx, reg);
+                match arr_v.as_handle().and_then(|h| self.heap.get(h)) {
+                    Some(HeapObject::Array(vec)) if vec.len() <= INLINE_ARGS_CAP => {
+                        let len = vec.len();
+                        buf[..len].copy_from_slice(vec);
+                        len
+                    }
+                    Some(HeapObject::Array(_)) => return Ok(FlatCall::Fallback),
+                    _ => 0,
+                }
+            }
+        };
+        let this_val = match this_reg {
+            Some(r) => self.read_reg(frame_idx, r),
+            None => JsValue::undefined(),
+        };
+        if let Some(ic) = call_ic {
+            self.record_call_ic(self.frames[frame_idx].proto_id, ic, f);
+        }
+        self.direct_eval_call = false;
+        self.consume_fuel()?;
+        if self.frames.len() >= self.max_call_depth {
+            return Err(EcmaError::RangeError(format!(
+                "maximum call stack size exceeded{}",
+                self.format_stack_suffix()
+            )));
+        }
+        match self.start_js_call(handle, this_val, &buf[..n], JsValue::undefined())? {
+            JsCallStart::Done(v) => {
+                self.write_reg(frame_idx, dst, v);
+                Ok(FlatCall::Done)
+            }
+            JsCallStart::Pushed(idx) => Ok(FlatCall::Pushed(idx)),
+        }
+    }
+
     /// Executes call and constructor opcodes in a small stack frame so deep JS
     /// recursion does not keep `exec_one`'s large debug frame on the Rust stack.
     #[inline(never)]
     fn exec_call_op(&mut self, frame_idx: usize, op: OpCode) -> EcmaResult<()> {
-        const INLINE_ARGS_CAP: usize = 8;
         match op {
             OpCode::Call {
                 dst,
@@ -2281,11 +2719,10 @@ impl Vm {
                     }
                     self.call_value(f, JsValue::undefined(), &buf[..n])?
                 } else {
-                    let mut args = Vec::with_capacity(n);
-                    for i in 0..argc {
-                        args.push(self.read_reg(frame_idx, base + i));
-                    }
-                    self.call_value(f, JsValue::undefined(), &args)?
+                    let args = self.take_reg_args(frame_idx, base, argc);
+                    let res = self.call_value(f, JsValue::undefined(), &args);
+                    self.give_args(args);
+                    res?
                 };
                 self.write_reg(frame_idx, dst, out);
             }
@@ -2307,11 +2744,10 @@ impl Vm {
                     }
                     self.call_value(f, JsValue::undefined(), &buf[..n])
                 } else {
-                    let mut args = Vec::with_capacity(n);
-                    for i in 0..argc {
-                        args.push(self.read_reg(frame_idx, base + i));
-                    }
-                    self.call_value(f, JsValue::undefined(), &args)
+                    let args = self.take_reg_args(frame_idx, base, argc);
+                    let res = self.call_value(f, JsValue::undefined(), &args);
+                    self.give_args(args);
+                    res
                 };
                 self.direct_eval_call = false;
                 self.write_reg(frame_idx, dst, res?);
@@ -2335,11 +2771,10 @@ impl Vm {
                     }
                     self.call_value(f, this_val, &buf[..n])?
                 } else {
-                    let mut args = Vec::with_capacity(n);
-                    for i in 0..argc {
-                        args.push(self.read_reg(frame_idx, base + i));
-                    }
-                    self.call_value(f, this_val, &args)?
+                    let args = self.take_reg_args(frame_idx, base, argc);
+                    let res = self.call_value(f, this_val, &args);
+                    self.give_args(args);
+                    res?
                 };
                 self.write_reg(frame_idx, dst, out);
             }
@@ -2360,11 +2795,7 @@ impl Vm {
                         "Super constructor may only be called once".into(),
                     ));
                 }
-                let nt = self
-                    .frames
-                    .get(frame_idx)
-                    .map(|fr| fr.new_target)
-                    .unwrap_or_else(JsValue::undefined);
+                let nt = self.frames.new_target(frame_idx);
                 let f = nt
                     .as_handle()
                     .and_then(|start| {
@@ -2409,11 +2840,10 @@ impl Vm {
                     }
                     self.exec_new_with_target(f, &buf[..n], Some(nt))?
                 } else {
-                    let mut args = Vec::with_capacity(n);
-                    for i in 0..argc {
-                        args.push(self.read_reg(frame_idx, base + i));
-                    }
-                    self.exec_new_with_target(f, &args, Some(nt))?
+                    let args = self.take_reg_args(frame_idx, base, argc);
+                    let res = self.exec_new_with_target(f, &args, Some(nt));
+                    self.give_args(args);
+                    res?
                 };
                 if is_native_builtin
                     && !nt.is_undefined()
@@ -2447,11 +2877,10 @@ impl Vm {
                     }
                     self.exec_new(ctor, &buf[..n])?
                 } else {
-                    let mut args = Vec::with_capacity(n);
-                    for i in 0..argc {
-                        args.push(self.read_reg(frame_idx, base + i));
-                    }
-                    self.exec_new(ctor, &args)?
+                    let args = self.take_reg_args(frame_idx, base, argc);
+                    let res = self.exec_new(ctor, &args);
+                    self.give_args(args);
+                    res?
                 };
                 self.write_reg(frame_idx, dst, out);
             }
@@ -2470,8 +2899,11 @@ impl Vm {
                         self.call_value(f, JsValue::undefined(), &buf[..len])?
                     }
                     Some(vec) => {
-                        let args = vec.to_vec();
-                        self.call_value(f, JsValue::undefined(), &args)?
+                        let mut args = self.arg_pool.pop().unwrap_or_default();
+                        args.extend_from_slice(vec.as_slice());
+                        let res = self.call_value(f, JsValue::undefined(), &args);
+                        self.give_args(args);
+                        res?
                     }
                     _ => self.call_value(f, JsValue::undefined(), &[])?,
                 };
@@ -2493,8 +2925,11 @@ impl Vm {
                         self.call_value(f, JsValue::undefined(), &buf[..len])
                     }
                     Some(vec) => {
-                        let args = vec.to_vec();
-                        self.call_value(f, JsValue::undefined(), &args)
+                        let mut args = self.arg_pool.pop().unwrap_or_default();
+                        args.extend_from_slice(vec.as_slice());
+                        let res = self.call_value(f, JsValue::undefined(), &args);
+                        self.give_args(args);
+                        res
                     }
                     _ => self.call_value(f, JsValue::undefined(), &[]),
                 };
@@ -2518,8 +2953,11 @@ impl Vm {
                         self.call_value(f, this_val, &buf[..len])?
                     }
                     Some(vec) => {
-                        let args = vec.to_vec();
-                        self.call_value(f, this_val, &args)?
+                        let mut args = self.arg_pool.pop().unwrap_or_default();
+                        args.extend_from_slice(vec.as_slice());
+                        let res = self.call_value(f, this_val, &args);
+                        self.give_args(args);
+                        res?
                     }
                     _ => self.call_value(f, this_val, &[])?,
                 };
@@ -2541,11 +2979,7 @@ impl Vm {
                         "Super constructor may only be called once".into(),
                     ));
                 }
-                let nt = self
-                    .frames
-                    .get(frame_idx)
-                    .map(|fr| fr.new_target)
-                    .unwrap_or_else(JsValue::undefined);
+                let nt = self.frames.new_target(frame_idx);
                 let f = nt
                     .as_handle()
                     .and_then(|start| {
@@ -2591,8 +3025,11 @@ impl Vm {
                         self.exec_new_with_target(f, &buf[..len], Some(nt))?
                     }
                     Some(vec) => {
-                        let args = vec.to_vec();
-                        self.exec_new_with_target(f, &args, Some(nt))?
+                        let mut args = self.arg_pool.pop().unwrap_or_default();
+                        args.extend_from_slice(vec.as_slice());
+                        let res = self.exec_new_with_target(f, &args, Some(nt));
+                        self.give_args(args);
+                        res?
                     }
                     _ => self.exec_new_with_target(f, &[], Some(nt))?,
                 };
@@ -2628,8 +3065,11 @@ impl Vm {
                         self.exec_new(ctor, &buf[..len])?
                     }
                     Some(vec) => {
-                        let args = vec.to_vec();
-                        self.exec_new(ctor, &args)?
+                        let mut args = self.arg_pool.pop().unwrap_or_default();
+                        args.extend_from_slice(vec.as_slice());
+                        let res = self.exec_new(ctor, &args);
+                        self.give_args(args);
+                        res?
                     }
                     _ => self.exec_new(ctor, &[])?,
                 };
@@ -2686,11 +3126,7 @@ impl Vm {
                 self.write_reg(frame_idx, dst, t);
             }
             OpCode::LoadNewTarget { dst } => {
-                let nt = self
-                    .frames
-                    .get(frame_idx)
-                    .map(|f| f.new_target)
-                    .unwrap_or_else(JsValue::undefined);
+                let nt = self.frames.new_target(frame_idx);
                 self.write_reg(frame_idx, dst, nt);
             }
             OpCode::BindSuperThis { src } => {
@@ -2755,7 +3191,7 @@ impl Vm {
                 let with_target = {
                     let stack = self
                         .frames
-                        .get(frame_idx)
+                        .extras(frame_idx)
                         .filter(|f| !f.with_stack.is_empty())
                         .map(|f| f.with_stack.clone());
                     if let Some(stack) = stack {
@@ -3763,9 +4199,9 @@ impl Vm {
                 catch_reg,
                 finally_target,
             } => {
-                if let Some(f) = self.frames.get_mut(frame_idx) {
+                let context = self.frames.get(frame_idx).and_then(|f| f.context());
+                if let Some(f) = self.frames.extras_or_alloc(frame_idx) {
                     let with_depth = f.with_stack.len();
-                    let context = f.context;
                     f.try_stack.push(TryHandler {
                         catch_target,
                         catch_reg,
@@ -3776,7 +4212,7 @@ impl Vm {
                 }
             }
             OpCode::PopTry => {
-                if let Some(f) = self.frames.get_mut(frame_idx) {
+                if let Some(f) = self.frames.extras_mut(frame_idx) {
                     f.try_stack.pop();
                 }
             }
@@ -3784,7 +4220,7 @@ impl Vm {
                 self.exec_push_with(frame_idx, obj)?;
             }
             OpCode::PopWith => {
-                if let Some(f) = self.frames.get_mut(frame_idx) {
+                if let Some(f) = self.frames.extras_mut(frame_idx) {
                     f.with_stack.pop();
                 }
             }
@@ -3796,7 +4232,7 @@ impl Vm {
                 self.exec_has_with_prop(frame_idx, proto_id, dst, name_idx, out_obj)?;
             }
             OpCode::EndFinally { finally_target } => {
-                let pending = self.frames.get_mut(frame_idx).and_then(|f| {
+                let pending = self.frames.extras_mut(frame_idx).and_then(|f| {
                     if f.pending_throws
                         .last()
                         .is_some_and(|(t, _, _)| *t == finally_target)
