@@ -1289,16 +1289,6 @@ fn iterator_concat(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     let methods_arr = vm.heap.alloc_array(methods)?;
     let proto = iterator_helper_proto_handle(vm);
     let wrapper = vm.heap.alloc_object(proto)?;
-    let next_fn = vm.alloc_builtin(iterator_concat_next)?;
-    set_fn_meta(vm, next_fn, "next", 0)?;
-    let _ = vm
-        .heap
-        .set_property(wrapper, "next", next_fn, &mut vm.shapes)?;
-    let return_fn = vm.alloc_builtin(iterator_concat_return)?;
-    set_fn_meta(vm, return_fn, "return", 0)?;
-    let _ = vm
-        .heap
-        .set_property(wrapper, "return", return_fn, &mut vm.shapes)?;
     let _ = vm.heap.set_property(
         wrapper,
         ITER_CONCAT_ITEMS,
@@ -1730,6 +1720,14 @@ fn iterator_concat_return(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
 }
 
 fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(wh) = this.as_handle().filter(|h| h.kind() == HeapKind::Object)
+        && vm
+            .heap
+            .get_own_property(wh, ITER_CONCAT_ITEMS, &vm.shapes)
+            .is_some()
+    {
+        return iterator_concat_next(vm, this, _args);
+    }
     let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Iterator) else {
         return Err(EcmaError::TypeError(
             "next method called on incompatible Iterator".into(),
@@ -1778,6 +1776,14 @@ fn iter_next_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 }
 
 fn iter_return_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(wh) = this.as_handle().filter(|h| h.kind() == HeapKind::Object)
+        && vm
+            .heap
+            .get_own_property(wh, ITER_CONCAT_ITEMS, &vm.shapes)
+            .is_some()
+    {
+        return iterator_concat_return(vm, this, _args);
+    }
     let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Iterator) else {
         return Err(EcmaError::TypeError(
             "return method called on incompatible Iterator".into(),

@@ -1366,6 +1366,13 @@ fn format_duration_parts(
             parts.push(("literal", " ".to_owned(), Some(singular)));
         }
         let label = match unit_style {
+            "short" if idx == 3 => {
+                if mag == 1 {
+                    singular
+                } else {
+                    plural
+                }
+            }
             "short" => short,
             "narrow" => narrow,
             _ => {

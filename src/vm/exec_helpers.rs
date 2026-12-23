@@ -720,6 +720,15 @@ impl Vm {
         let Some(handle) = obj.as_handle() else {
             return Ok(false);
         };
+        let raw_key = if let Some(kh) = raw_key.as_handle()
+            && !matches!(
+                kh.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            ) {
+            self.with_temp_roots(&[obj], |vm| vm.to_primitive_hint(raw_key, "string"))?
+        } else {
+            raw_key
+        };
         let key_str = self.to_property_key(raw_key).into_owned();
         if let Some(proxy_h) = self.find_proto_proxy_for_has(handle, &key_str) {
             let key_val = if raw_key
@@ -2749,15 +2758,15 @@ impl Vm {
                     "Iterator result is not an object".into(),
                 ));
             }
-            let fast_done = self
-                .iter_result_shape
-                .zip(step.as_handle())
-                .and_then(|(expected, sh)| match self.heap.get(sh) {
-                    Some(HeapObject::Object(o)) if o.dict.is_none() && o.shape == expected => {
-                        self.heap.get_object_slot(sh, 1)
-                    }
-                    _ => None,
-                });
+            let fast_done =
+                self.iter_result_shape
+                    .zip(step.as_handle())
+                    .and_then(|(expected, sh)| match self.heap.get(sh) {
+                        Some(HeapObject::Object(o)) if o.dict.is_none() && o.shape == expected => {
+                            self.heap.get_object_slot(sh, 1)
+                        }
+                        _ => None,
+                    });
             let done_val = if let Some(v) = fast_done {
                 v
             } else {

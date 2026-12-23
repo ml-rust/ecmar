@@ -4142,6 +4142,15 @@ impl Vm {
         let Some(h) = obj.as_handle() else {
             return Ok(true);
         };
+        let key = if let Some(kh) = key.as_handle()
+            && !matches!(
+                kh.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            ) {
+            self.with_temp_roots(&[obj], |vm| vm.to_primitive_hint(key, "string"))?
+        } else {
+            key
+        };
         match h.kind() {
             HeapKind::Proxy => crate::builtins::proxy_delete_property(self, h, key),
             HeapKind::Array => {

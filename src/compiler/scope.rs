@@ -106,6 +106,9 @@ pub(super) struct FuncState {
     /// Frame-0 boolean registers tracking whether each top-level script lexical binding
     /// has been initialized (`false` while in TDZ, `true` after declaration executes).
     pub(super) script_tdz_flags: HashMap<String, u16>,
+    /// Top-level script-declared bindings (`var`, `function`, `let`, `const`, `class`)
+    /// that cannot be deleted by `delete ident`.
+    pub(super) script_non_deletable: HashSet<String>,
     /// Pointers (`*const FuncDecl as usize`) to block-level `FunctionDeclaration` AST nodes
     /// eligible for Annex B.3.3 hoisting in this sloppy-mode frame.
     pub(super) annex_b_fn_ptrs: HashSet<usize>,
@@ -160,6 +163,7 @@ impl FuncState {
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
             script_tdz_flags: HashMap::new(),
+            script_non_deletable: HashSet::new(),
             annex_b_fn_ptrs: HashSet::new(),
             annex_b_hoisted_names: Vec::new(),
         }
@@ -381,6 +385,7 @@ impl Compiler {
             compiler.predeclare_bindings(prog_body)?;
         } else {
             compiler.predeclare_script_tdz(prog_body);
+            compiler.predeclare_script_non_deletable(prog_body);
             compiler.init_script_tdz_flags()?;
             if !is_strict {
                 let empty_params = HashSet::new();
@@ -656,6 +661,148 @@ impl Compiler {
         self.funcs
             .last()
             .is_some_and(|state| state.is_script && state.script_tdz.contains(name))
+    }
+
+    pub(super) fn is_script_non_deletable(&self, name: &str) -> bool {
+        self.funcs
+            .first()
+            .is_some_and(|state| state.is_script && state.script_non_deletable.contains(name))
+    }
+
+    pub(super) fn predeclare_script_non_deletable(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            self.collect_script_non_deletable(stmt, true);
+        }
+    }
+
+    fn collect_script_non_deletable(&mut self, stmt: &Stmt, top_level: bool) {
+        match stmt {
+            Stmt::VarDecl { kind, pattern, .. } => {
+                let is_var = matches!(*kind, crate::ast::VarKind::Var);
+                if is_var || top_level {
+                    self.add_pattern_to_script_non_deletable(pattern);
+                }
+            }
+            Stmt::VarDeclList(decls) => {
+                for d in decls {
+                    self.collect_script_non_deletable(d, top_level);
+                }
+            }
+            Stmt::Function(f) if top_level => {
+                if let Some(name) = f.name.as_deref().filter(|n| !n.is_empty())
+                    && let Some(state) = self.funcs.last_mut()
+                {
+                    state.script_non_deletable.insert(name.to_owned());
+                }
+            }
+            Stmt::Class(c) if top_level => {
+                if let Some(name) = c.name.as_deref().filter(|n| !n.is_empty())
+                    && let Some(state) = self.funcs.last_mut()
+                {
+                    state.script_non_deletable.insert(name.to_owned());
+                }
+            }
+            Stmt::Block(body) => {
+                for s in body {
+                    self.collect_script_non_deletable(s, false);
+                }
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.collect_script_non_deletable(then_branch, false);
+                if let Some(alt) = else_branch {
+                    self.collect_script_non_deletable(alt, false);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Labeled { body, .. }
+            | Stmt::With { body, .. } => {
+                self.collect_script_non_deletable(body, false);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(crate::ast::ForInit::Vars(crate::ast::VarKind::Var, decls)) = init {
+                    for (pat, _) in decls {
+                        self.add_pattern_to_script_non_deletable(pat);
+                    }
+                }
+                self.collect_script_non_deletable(body, false);
+            }
+            Stmt::ForIn {
+                kind,
+                pattern,
+                body,
+                ..
+            }
+            | Stmt::ForOf {
+                kind,
+                pattern,
+                body,
+                ..
+            } => {
+                if matches!(kind, Some(crate::ast::VarKind::Var)) {
+                    self.add_pattern_to_script_non_deletable(pattern);
+                }
+                self.collect_script_non_deletable(body, false);
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    for s in &case.body {
+                        self.collect_script_non_deletable(s, false);
+                    }
+                }
+            }
+            Stmt::Try(t) => {
+                for s in &t.block {
+                    self.collect_script_non_deletable(s, false);
+                }
+                if let Some(c) = &t.catch_body {
+                    for s in c {
+                        self.collect_script_non_deletable(s, false);
+                    }
+                }
+                if let Some(f) = &t.finally_body {
+                    for s in f {
+                        self.collect_script_non_deletable(s, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add_pattern_to_script_non_deletable(&mut self, pattern: &crate::ast::Pattern) {
+        match pattern {
+            crate::ast::Pattern::Ident(name) => {
+                if let Some(state) = self.funcs.last_mut() {
+                    state.script_non_deletable.insert(name.clone());
+                }
+            }
+            crate::ast::Pattern::Array(elems) => {
+                for elem in elems {
+                    if let Some(pat) = &elem.pattern {
+                        self.add_pattern_to_script_non_deletable(pat);
+                    }
+                }
+            }
+            crate::ast::Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        crate::ast::ObjectPatProp::Key { pattern, .. } => {
+                            self.add_pattern_to_script_non_deletable(pattern);
+                        }
+                        crate::ast::ObjectPatProp::Rest(name) => {
+                            if let Some(state) = self.funcs.last_mut() {
+                                state.script_non_deletable.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn init_script_tdz_flags(&mut self) -> EcmaResult<()> {

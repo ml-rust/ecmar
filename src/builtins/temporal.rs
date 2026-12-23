@@ -12,6 +12,8 @@
 //! - `Temporal.ZonedDateTime`
 
 use std::any::Any;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{EcmaError, EcmaResult};
@@ -518,6 +520,254 @@ fn system_now_ns() -> i128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal TZif v1/v2/v3 reader for DST-aware IANA time zone offsets
+// ---------------------------------------------------------------------------
+
+struct TzData {
+    transitions: Vec<i64>,
+    type_indices: Vec<u8>,
+    offsets_ns: Vec<i128>,
+    default_offset_ns: i128,
+}
+
+impl TzData {
+    fn offset_ns_at(&self, epoch_ns: i128) -> i128 {
+        let sec_i128 = epoch_ns.div_euclid(NS_PER_SEC);
+        let sec = if sec_i128 < i128::from(i64::MIN) {
+            i64::MIN
+        } else if sec_i128 > i128::from(i64::MAX) {
+            i64::MAX
+        } else {
+            sec_i128 as i64
+        };
+        let idx = self.transitions.partition_point(|&t| t <= sec);
+        if idx == 0 {
+            return self.default_offset_ns;
+        }
+        self.type_indices
+            .get(idx - 1)
+            .and_then(|&ti| self.offsets_ns.get(usize::from(ti)))
+            .copied()
+            .unwrap_or(self.default_offset_ns)
+    }
+
+    fn local_to_epoch_ns(
+        &self,
+        date: &TemporalPlainDateData,
+        time: &TemporalPlainTimeData,
+        disambiguation: &str,
+    ) -> EcmaResult<i128> {
+        let local_ns = ymd_time_to_ns_unchecked(date, time)?;
+        let before_off = self.offset_ns_at(local_ns.saturating_sub(NS_PER_DAY));
+        let mid_off = self.offset_ns_at(local_ns);
+        let after_off = self.offset_ns_at(local_ns.saturating_add(NS_PER_DAY));
+        let candidates = [before_off, mid_off, after_off];
+        let mut matches: Vec<i128> = Vec::with_capacity(2);
+        for i in 0..candidates.len() {
+            let off = candidates[i];
+            if candidates[..i].contains(&off) {
+                continue;
+            }
+            if let Some(cand_ns) = local_ns.checked_sub(off)
+                && self.offset_ns_at(cand_ns) == off
+            {
+                matches.push(cand_ns);
+            }
+        }
+        matches.sort_unstable();
+        let chosen = match matches.as_slice() {
+            [one] => *one,
+            [first, second, ..] => match disambiguation {
+                "earlier" | "compatible" => *first,
+                "later" => *second,
+                _ => {
+                    return Err(EcmaError::RangeError(
+                        "Ambiguous local date-time in time zone".into(),
+                    ));
+                }
+            },
+            [] => match disambiguation {
+                "earlier" => local_ns.saturating_sub(after_off),
+                "later" | "compatible" => local_ns.saturating_sub(before_off),
+                _ => {
+                    return Err(EcmaError::RangeError(
+                        "Skipped local date-time in time zone".into(),
+                    ));
+                }
+            },
+        };
+        if chosen.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError(
+                "Instant is outside the representable range".into(),
+            ));
+        }
+        Ok(chosen)
+    }
+}
+
+fn read_be_u32(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_be_i32(data: &[u8], off: usize) -> Option<i32> {
+    let b = data.get(off..off + 4)?;
+    Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_be_i64(data: &[u8], off: usize) -> Option<i64> {
+    let b = data.get(off..off + 8)?;
+    Some(i64::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn parse_tzif_block(data: &[u8], start: usize, v2: bool) -> Option<(TzData, usize)> {
+    if data.get(start..start + 4)? != b"TZif" {
+        return None;
+    }
+    let isutcnt = read_be_u32(data, start + 20)? as usize;
+    let isstdcnt = read_be_u32(data, start + 24)? as usize;
+    let leapcnt = read_be_u32(data, start + 28)? as usize;
+    let timecnt = read_be_u32(data, start + 32)? as usize;
+    let typecnt = read_be_u32(data, start + 36)? as usize;
+    let charcnt = read_be_u32(data, start + 40)? as usize;
+    if typecnt == 0 {
+        return None;
+    }
+    let time_size = if v2 { 8usize } else { 4usize };
+    let mut pos = start.checked_add(44)?;
+    let trans_start = pos;
+    pos = pos.checked_add(timecnt.checked_mul(time_size)?)?;
+    let idx_start = pos;
+    pos = pos.checked_add(timecnt)?;
+    let ttinfo_start = pos;
+    pos = pos.checked_add(typecnt.checked_mul(6)?)?;
+    pos = pos.checked_add(charcnt)?;
+    pos = pos.checked_add(leapcnt.checked_mul(time_size + 4)?)?;
+    pos = pos.checked_add(isstdcnt)?;
+    pos = pos.checked_add(isutcnt)?;
+    if pos > data.len() {
+        return None;
+    }
+    let mut transitions = Vec::with_capacity(timecnt);
+    for i in 0..timecnt {
+        let t_off = trans_start + i * time_size;
+        let t = if v2 {
+            read_be_i64(data, t_off)?
+        } else {
+            i64::from(read_be_i32(data, t_off)?)
+        };
+        transitions.push(t);
+    }
+    let type_indices = data.get(idx_start..idx_start + timecnt)?.to_vec();
+    let mut offsets_ns = Vec::with_capacity(typecnt);
+    let mut default_offset_ns: Option<i128> = None;
+    for i in 0..typecnt {
+        let entry = ttinfo_start + i * 6;
+        let utoff = i128::from(read_be_i32(data, entry)?) * NS_PER_SEC;
+        let isdst = *data.get(entry + 4)?;
+        if default_offset_ns.is_none() && isdst == 0 {
+            default_offset_ns = Some(utoff);
+        }
+        offsets_ns.push(utoff);
+    }
+    let default_offset_ns = default_offset_ns.or_else(|| offsets_ns.first().copied())?;
+    Some((
+        TzData {
+            transitions,
+            type_indices,
+            offsets_ns,
+            default_offset_ns,
+        },
+        pos,
+    ))
+}
+
+fn parse_tzif(data: &[u8]) -> Option<TzData> {
+    if data.len() < 44 || data.get(..4)? != b"TZif" {
+        return None;
+    }
+    let version = *data.get(4)?;
+    let (v1, next) = parse_tzif_block(data, 0, false)?;
+    if (version == b'2' || version == b'3')
+        && let Some((v2, _)) = parse_tzif_block(data, next, true)
+    {
+        return Some(v2);
+    }
+    Some(v1)
+}
+
+fn load_tz_data(tz_id: &str) -> Option<Arc<TzData>> {
+    if tz_id.is_empty()
+        || tz_id.starts_with('/')
+        || tz_id.contains("..")
+        || tz_id.starts_with(['+', '-'])
+        || tz_id.eq_ignore_ascii_case("UTC")
+        || tz_id.eq_ignore_ascii_case("Etc/UTC")
+        || tz_id.eq_ignore_ascii_case("GMT")
+        || tz_id.eq_ignore_ascii_case("Z")
+    {
+        return None;
+    }
+    if tz_id.len() >= 7 && tz_id[..7].eq_ignore_ascii_case("Etc/GMT") {
+        return None;
+    }
+    static TZ_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<TzData>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = TZ_CACHE.lock()
+        && let Some(entry) = guard.get(tz_id)
+    {
+        return entry.clone();
+    }
+    let path = format!("/usr/share/zoneinfo/{tz_id}");
+    let parsed = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| parse_tzif(&bytes))
+        .map(Arc::new);
+    if let Ok(mut guard) = TZ_CACHE.lock() {
+        guard.insert(tz_id.to_string(), parsed.clone());
+    }
+    parsed
+}
+
+fn duration_ns_relative_to_zdt(
+    z: &TemporalZonedDateTimeData,
+    d: &TemporalDurationData,
+) -> EcmaResult<i128> {
+    let time_ns = duration_time_ns(d, false);
+    if let Some(tz) = load_tz_data(&z.time_zone) {
+        let start_ns = z.epoch_ns;
+        let has_date = d.years != 0.0 || d.months != 0.0 || d.weeks != 0.0 || d.days != 0.0;
+        let end_ns = if has_date {
+            let start_off = tz.offset_ns_at(start_ns);
+            let (start_date, start_time) = epoch_ns_to_date_time(start_ns, start_off, &z.calendar);
+            let end_date = add_date_duration(&start_date, d, "constrain")?;
+            let mid_ns = tz.local_to_epoch_ns(&end_date, &start_time, "compatible")?;
+            mid_ns
+                .checked_add(time_ns)
+                .ok_or_else(|| EcmaError::RangeError("Duration out of range".into()))?
+        } else {
+            start_ns
+                .checked_add(time_ns)
+                .ok_or_else(|| EcmaError::RangeError("Duration out of range".into()))?
+        };
+        if end_ns.abs() > MAX_INSTANT_NS {
+            return Err(EcmaError::RangeError(
+                "Duration out of range for relativeTo".into(),
+            ));
+        }
+        return Ok(end_ns - start_ns);
+    }
+    let off = parse_tz_offset_ns(&z.time_zone)?;
+    let (base, _) = epoch_ns_to_date_time(z.epoch_ns, off, &z.calendar);
+    let base_days = epoch_days_from_ymd(base.year, base.month, base.day);
+    let end = add_date_duration(&base, d, "constrain")?;
+    let days = epoch_days_from_ymd(end.year, end.month, end.day) - base_days;
+    Ok(i128::from(days) * NS_PER_DAY + time_ns)
 }
 
 // ---------------------------------------------------------------------------
@@ -5594,12 +5844,12 @@ fn validate_offset_matches_tz_annotation(s: &str) -> EcmaResult<()> {
     Ok(())
 }
 
-/// Converts a `relativeTo` JS value to `TemporalPlainDateData`, rejecting
-/// mismatched numeric UTC offsets against bracketed time zone annotations.
-fn to_relative_to_date_and_zdt_ns(
+/// Converts a `relativeTo` JS value to `(PlainDate, Option<ZonedDateTime>)`,
+/// rejecting mismatched numeric UTC offsets against bracketed time zone annotations.
+fn to_relative_to_full(
     vm: &mut Vm,
     val: JsValue,
-) -> EcmaResult<(TemporalPlainDateData, Option<i128>)> {
+) -> EcmaResult<(TemporalPlainDateData, Option<TemporalZonedDateTimeData>)> {
     if let Some(s) = vm.heap.as_str(val) {
         let (core, tz_ann, _) = strip_annotations(s.trim())?;
         if tz_ann.is_some() {
@@ -5608,12 +5858,22 @@ fn to_relative_to_date_and_zdt_ns(
             let raw_tz = raw_tz.ok_or_else(|| {
                 EcmaError::RangeError("Invalid time zone annotation in relativeTo".into())
             })?;
-            let (_, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
-            let off = offset_ns.unwrap_or(tz_off);
-            let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
+            let (tz_id, tz_off) = canonicalize_bare_tz_id(&raw_tz)?;
+            let epoch_ns = if let Some(off) = offset_ns {
+                ymd_time_to_epoch_ns(&date, &time, off)?
+            } else if let Some(tz_data) = load_tz_data(&tz_id) {
+                tz_data.local_to_epoch_ns(&date, &time, "compatible")?
+            } else {
+                ymd_time_to_epoch_ns(&date, &time, tz_off)?
+            };
             let midnight = TemporalPlainTimeData::default();
             let _start_of_day = ymd_time_to_epoch_ns(&date, &midnight, tz_off)?;
-            return Ok((date, Some(epoch_ns)));
+            let zdt = TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: tz_id,
+                calendar: date.calendar.clone(),
+            };
+            return Ok((date, Some(zdt)));
         }
         if has_utc_designator(core) {
             return Err(EcmaError::RangeError(format!(
@@ -5628,10 +5888,9 @@ fn to_relative_to_date_and_zdt_ns(
         }
         return Ok((date, None));
     }
-    let zdt_ns = val.as_handle().and_then(|h| {
-        vm.host_data::<TemporalZonedDateTimeData>(h)
-            .map(|z| z.epoch_ns)
-    });
+    let zdt_obj = val
+        .as_handle()
+        .and_then(|h| vm.host_data::<TemporalZonedDateTimeData>(h).cloned());
     let is_temporal_obj = val.as_handle().is_some_and(|h| {
         vm.host_data::<TemporalPlainDateData>(h).is_some()
             || vm.host_data::<TemporalPlainDateTimeData>(h).is_some()
@@ -5646,21 +5905,29 @@ fn to_relative_to_date_and_zdt_ns(
             Some(req_i32(vm, dv)?)
         };
         let hv = vm.get_property(val, "hour")?;
-        if !hv.is_undefined() {
-            let _ = to_integer_with_truncation_i32(vm, hv)?;
-        }
+        let hour = if hv.is_undefined() {
+            0u8
+        } else {
+            to_integer_with_truncation_i32(vm, hv)?.clamp(0, 23) as u8
+        };
         let usv = vm.get_property(val, "microsecond")?;
-        if !usv.is_undefined() {
-            let _ = to_integer_with_truncation_i32(vm, usv)?;
-        }
+        let microsecond = if usv.is_undefined() {
+            0u16
+        } else {
+            to_integer_with_truncation_i32(vm, usv)?.clamp(0, 999) as u16
+        };
         let msv = vm.get_property(val, "millisecond")?;
-        if !msv.is_undefined() {
-            let _ = to_integer_with_truncation_i32(vm, msv)?;
-        }
+        let millisecond = if msv.is_undefined() {
+            0u16
+        } else {
+            to_integer_with_truncation_i32(vm, msv)?.clamp(0, 999) as u16
+        };
         let minv = vm.get_property(val, "minute")?;
-        if !minv.is_undefined() {
-            let _ = to_integer_with_truncation_i32(vm, minv)?;
-        }
+        let minute = if minv.is_undefined() {
+            0u8
+        } else {
+            to_integer_with_truncation_i32(vm, minv)?.clamp(0, 59) as u8
+        };
         let mv = vm.get_property(val, "month")?;
         let month = if mv.is_undefined() {
             None
@@ -5669,23 +5936,27 @@ fn to_relative_to_date_and_zdt_ns(
         };
         let month_code = opt_prop_month_code(vm, val)?;
         let nsv = vm.get_property(val, "nanosecond")?;
-        if !nsv.is_undefined() {
-            let _ = to_integer_with_truncation_i32(vm, nsv)?;
-        }
+        let nanosecond = if nsv.is_undefined() {
+            0u16
+        } else {
+            to_integer_with_truncation_i32(vm, nsv)?.clamp(0, 999) as u16
+        };
         let pre_offset_ns = if let Some(off_s) = opt_prop_strict_offset_str(vm, val)? {
             Some(parse_numeric_utc_offset_ns(&off_s, true)?)
         } else {
             None
         };
         let sv = vm.get_property(val, "second")?;
-        if !sv.is_undefined() {
-            let _ = to_integer_with_truncation_i32(vm, sv)?;
-        }
+        let second = if sv.is_undefined() {
+            0u8
+        } else {
+            to_integer_with_truncation_i32(vm, sv)?.clamp(0, 59) as u8
+        };
         let tz_opt = opt_prop_tz_str(vm, val, "timeZone")?;
         let year = resolve_year_from_bag(vm, val, &calendar)?;
         let date = finalize_plain_date_fields(
             RawDateFields {
-                calendar,
+                calendar: calendar.clone(),
                 year,
                 month,
                 month_code,
@@ -5693,24 +5964,60 @@ fn to_relative_to_date_and_zdt_ns(
             },
             "constrain",
         )?;
-        if let Some(tz) = tz_opt {
-            let tz_off = parse_tz_id_offset_ns(&tz)?;
-            if let Some(off_ns) = pre_offset_ns
-                && off_ns != tz_off
-            {
-                return Err(EcmaError::RangeError(format!(
-                    "Offset does not match time zone {tz}"
-                )));
+        let zdt = if let Some(tz) = tz_opt {
+            let (tz_id, tz_off) = canonicalize_bare_tz_id(&tz)?;
+            let time = TemporalPlainTimeData {
+                hour,
+                minute,
+                second,
+                millisecond,
+                microsecond,
+                nanosecond,
+            };
+            let tz_data = load_tz_data(&tz_id);
+            if let Some(off_ns) = pre_offset_ns {
+                if let Some(td) = &tz_data {
+                    let cand = ymd_time_to_epoch_ns(&date, &time, off_ns)?;
+                    if td.offset_ns_at(cand) != off_ns {
+                        return Err(EcmaError::RangeError(format!(
+                            "Offset does not match time zone {tz}"
+                        )));
+                    }
+                } else if off_ns != tz_off {
+                    return Err(EcmaError::RangeError(format!(
+                        "Offset does not match time zone {tz}"
+                    )));
+                }
             }
-        }
-        return Ok((date, zdt_ns));
+            let epoch_ns = if let Some(off_ns) = pre_offset_ns {
+                ymd_time_to_epoch_ns(&date, &time, off_ns)?
+            } else if let Some(td) = tz_data {
+                td.local_to_epoch_ns(&date, &time, "compatible")?
+            } else {
+                ymd_time_to_epoch_ns(&date, &time, tz_off)?
+            };
+            Some(TemporalZonedDateTimeData {
+                epoch_ns,
+                time_zone: tz_id,
+                calendar,
+            })
+        } else {
+            zdt_obj
+        };
+        return Ok((date, zdt));
     }
     let date = to_plain_date_data(vm, val)?;
-    Ok((date, zdt_ns))
+    Ok((date, zdt_obj))
 }
 
-fn to_relative_to_date_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalPlainDateData> {
-    Ok(to_relative_to_date_and_zdt_ns(vm, val)?.0)
+/// Converts a `relativeTo` JS value to `TemporalPlainDateData`, rejecting
+/// mismatched numeric UTC offsets against bracketed time zone annotations.
+fn to_relative_to_date_and_zdt_ns(
+    vm: &mut Vm,
+    val: JsValue,
+) -> EcmaResult<(TemporalPlainDateData, Option<i128>)> {
+    let (d, z) = to_relative_to_full(vm, val)?;
+    Ok((d, z.map(|zdt| zdt.epoch_ns)))
 }
 
 /// Returns `true` if `s` (without leading `T`/`t` or date separator) is ambiguous
@@ -6493,6 +6800,16 @@ fn to_plain_month_day_data_with_overflow(
     if dv.is_undefined() {
         return Err(EcmaError::TypeError("Missing day property".into()));
     }
+    let iso_year = if calendar == ISO_CALENDAR {
+        let yv = vm.get_property(val, "year")?;
+        if yv.is_undefined() {
+            None
+        } else {
+            Some(to_integer_with_truncation_i32(vm, yv)?)
+        }
+    } else {
+        cal_year
+    };
     let month = month_res?;
     let raw_day = req_i32(vm, dv)?;
     if raw_day < 1 {
@@ -6511,7 +6828,7 @@ fn to_plain_month_day_data_with_overflow(
     } else if is_arithmetic_calendar(&calendar) {
         cal_days_in_month(&calendar, 1972, month)
     } else {
-        days_in_month(1972, month)
+        days_in_month(iso_year.unwrap_or(1972), month)
     };
     let day = if raw_day > i32::from(max_d) {
         if overflow == "reject" {
@@ -7113,12 +7430,7 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             let nb = duration_time_ns(&b, true);
             return Ok(JsValue::from_int(na.cmp(&nb) as i32));
         }
-        let base = to_relative_to_date_data(vm, rel_val)?;
-        let base_days = epoch_days_from_ymd(base.year, base.month, base.day);
-        let end_a = add_date_duration(&base, &a, "constrain")?;
-        let end_b = add_date_duration(&base, &b, "constrain")?;
-        let days_a = epoch_days_from_ymd(end_a.year, end_a.month, end_a.day) - base_days;
-        let days_b = epoch_days_from_ymd(end_b.year, end_b.month, end_b.day) - base_days;
+        let (base, rel_zdt) = to_relative_to_full(vm, rel_val)?;
         let time_ns_a = duration_time_ns(&a, false);
         let time_ns_b = duration_time_ns(&b, false);
         if time_ns_a.unsigned_abs() > MAX_INSTANT_NS as u128
@@ -7128,6 +7440,18 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                 "Duration out of range for relativeTo".into(),
             ));
         }
+        if let Some(z) = rel_zdt
+            && load_tz_data(&z.time_zone).is_some()
+        {
+            let na = duration_ns_relative_to_zdt(&z, &a)?;
+            let nb = duration_ns_relative_to_zdt(&z, &b)?;
+            return Ok(JsValue::from_int(na.cmp(&nb) as i32));
+        }
+        let base_days = epoch_days_from_ymd(base.year, base.month, base.day);
+        let end_a = add_date_duration(&base, &a, "constrain")?;
+        let end_b = add_date_duration(&base, &b, "constrain")?;
+        let days_a = epoch_days_from_ymd(end_a.year, end_a.month, end_a.day) - base_days;
+        let days_b = epoch_days_from_ymd(end_b.year, end_b.month, end_b.day) - base_days;
         let na = i128::from(days_a) * NS_PER_DAY + time_ns_a;
         let nb = i128::from(days_b) * NS_PER_DAY + time_ns_b;
         let end_days_a = i128::from(base_days) + na.div_euclid(NS_PER_DAY);
@@ -7602,6 +7926,22 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
                 validate_iso_datetime_ns(end_ns)?;
             }
         }
+        if rel_zdt_ns.is_some()
+            && largest_rank == 6
+            && smallest_rank <= 5
+            && d.years == 0.0
+            && d.months == 0.0
+            && d.weeks == 0.0
+        {
+            let time_ns = duration_time_ns(&d, false);
+            let rounded_time = round_i128_mode(time_ns, inc, r_mode);
+            let extra_days = rounded_time / NS_PER_DAY;
+            let rem_time = rounded_time - extra_days * NS_PER_DAY;
+            let mut out = balance_duration_from_ns(rem_time, NS_PER_HOUR);
+            let days = d.days as i128 + extra_days;
+            out.days = if days == 0 { 0.0 } else { days as f64 };
+            return alloc_with_data(vm, "Duration", out);
+        }
         let total = round_i128_mode(total_raw, inc, r_mode);
         let out = balance_duration_from_ns(total, largest_ns);
         alloc_with_data(vm, "Duration", out)
@@ -7615,11 +7955,8 @@ fn install_duration(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> Ecma
             ensure_options_object(opt)?;
             let rel_v = vm.get_property(opt, "relativeTo")?;
             let (rel, zdt_ns) = if !rel_v.is_undefined() {
-                let zdt_ns = rel_v.as_handle().and_then(|h| {
-                    vm.host_data::<TemporalZonedDateTimeData>(h)
-                        .map(|z| z.epoch_ns)
-                });
-                (Some(to_relative_to_date_data(vm, rel_v)?), zdt_ns)
+                let (d, zdt_ns) = to_relative_to_date_and_zdt_ns(vm, rel_v)?;
+                (Some(d), zdt_ns)
             } else {
                 (None, None)
             };
@@ -10231,11 +10568,27 @@ fn install_plain_month_day(vm: &mut Vm, temporal: Handle, object_proto: Handle) 
 // Temporal.ZonedDateTime
 // ---------------------------------------------------------------------------
 
+/// Converts a JS value to an `i128` using ECMA-262 `ToBigInt`.
+fn to_bigint(vm: &mut Vm, val: JsValue) -> EcmaResult<i128> {
+    let prim = vm.to_primitive_hint(val, "number")?;
+    if prim.is_undefined() || prim.is_null() || prim.as_int().is_some() || prim.as_f64().is_some() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert value to a BigInt".into(),
+        ));
+    }
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        return Err(EcmaError::TypeError(
+            "Cannot convert a Symbol value to a BigInt".into(),
+        ));
+    }
+    crate::builtins::bigint::to_bigint_value(vm, prim)
+}
+
 fn zoned_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let epoch_ns = vm
-        .heap
-        .as_bigint(arg(args, 0))
-        .ok_or_else(|| EcmaError::TypeError("ZonedDateTime expects a BigInt".into()))?;
+    let epoch_ns = to_bigint(vm, arg(args, 0))?;
     if epoch_ns.abs() > MAX_INSTANT_NS {
         return Err(EcmaError::RangeError(
             "epochNanoseconds out of range".into(),

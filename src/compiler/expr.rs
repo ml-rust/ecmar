@@ -783,39 +783,33 @@ impl Compiler {
                     value,
                     computed,
                 } => {
-                    let val_reg = self.alloc_temp()?;
-                    if let Some(super_ctx) = &home_super_ctx
-                        && let Expr::Function(func) = value
-                        && !func.is_arrow
-                    {
-                        if !computed
-                            && let Expr::String(name) = key
-                            && name != "__proto__"
-                            && func.name.as_deref().is_none_or(str::is_empty)
-                        {
-                            let mut named = func.clone();
-                            named.name = Some(name.to_owned());
-                            self.compile_func_value_with_super(
-                                &named,
-                                val_reg,
-                                Some(super_ctx.clone()),
-                            )?;
-                        } else {
-                            self.compile_func_value_with_super(
-                                func,
-                                val_reg,
-                                Some(super_ctx.clone()),
-                            )?;
-                        }
-                    } else if !computed
-                        && let Expr::String(name) = key
-                        && name != "__proto__"
-                    {
-                        self.compile_expr_named(value, val_reg, name)?;
-                    } else {
-                        self.compile_expr(value, val_reg)?;
-                    }
                     if !computed && let Expr::String(name) = key {
+                        let val_reg = self.alloc_temp()?;
+                        if let Some(super_ctx) = &home_super_ctx
+                            && let Expr::Function(func) = value
+                            && !func.is_arrow
+                        {
+                            if name != "__proto__" && func.name.as_deref().is_none_or(str::is_empty)
+                            {
+                                let mut named = func.clone();
+                                named.name = Some(name.to_owned());
+                                self.compile_func_value_with_super(
+                                    &named,
+                                    val_reg,
+                                    Some(super_ctx.clone()),
+                                )?;
+                            } else {
+                                self.compile_func_value_with_super(
+                                    func,
+                                    val_reg,
+                                    Some(super_ctx.clone()),
+                                )?;
+                            }
+                        } else if name != "__proto__" {
+                            self.compile_expr_named(value, val_reg, name)?;
+                        } else {
+                            self.compile_expr(value, val_reg)?;
+                        }
                         if name == "__proto__" {
                             self.cur_mut()?.emit(OpCode::DefineObjectProto {
                                 obj: dst,
@@ -823,6 +817,25 @@ impl Compiler {
                             });
                         } else {
                             let name_idx = self.cur_mut()?.add_string_const(name)?;
+                            let key_str_reg = self.alloc_temp()?;
+                            self.cur_mut()?.emit(OpCode::LoadConst {
+                                dst: key_str_reg,
+                                idx: name_idx,
+                            });
+                            let has_reg = self.alloc_temp()?;
+                            self.cur_mut()?.emit(OpCode::In {
+                                dst: has_reg,
+                                a: key_str_reg,
+                                b: dst,
+                            });
+                            let j_fast = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                                cond: has_reg,
+                                target: 0,
+                            });
+                            self.emit_define_data_prop(dst, name, val_reg, true, true, true)?;
+                            let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                            let fast_pc = self.cur()?.code.len() as u32;
+                            self.cur_mut()?.patch_jump(j_fast, fast_pc);
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::SetPropIc {
                                 obj: dst,
@@ -830,10 +843,36 @@ impl Compiler {
                                 val: val_reg,
                                 ic_idx,
                             });
+                            let end_pc = self.cur()?.code.len() as u32;
+                            self.cur_mut()?.patch_jump(j_end, end_pc);
                         }
                     } else {
+                        // ECMA-262 13.2.5.5: evaluate computed key and run ToPropertyKey
+                        // before evaluating the value expression.
                         let key_reg = self.alloc_temp()?;
                         self.compile_expr(key, key_reg)?;
+                        let dummy = self.alloc_temp()?;
+                        self.cur_mut()?.emit(OpCode::LoadBool {
+                            dst: dummy,
+                            val: false,
+                        });
+                        self.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                            obj: dummy,
+                            key: key_reg,
+                        });
+                        let val_reg = self.alloc_temp()?;
+                        if let Some(super_ctx) = &home_super_ctx
+                            && let Expr::Function(func) = value
+                            && !func.is_arrow
+                        {
+                            self.compile_func_value_with_super(
+                                func,
+                                val_reg,
+                                Some(super_ctx.clone()),
+                            )?;
+                        } else {
+                            self.compile_expr(value, val_reg)?;
+                        }
                         let is_anon = match value {
                             Expr::Function(func) => func.name.as_deref().is_none_or(str::is_empty),
                             Expr::Class(class) => {
@@ -856,11 +895,7 @@ impl Compiler {
                         if is_anon {
                             self.emit_set_fn_name_from_key(val_reg, key_reg, "")?;
                         }
-                        self.cur_mut()?.emit(OpCode::SetIndex {
-                            obj: dst,
-                            key: key_reg,
-                            val: val_reg,
-                        });
+                        self.emit_define_data_prop_key(dst, key_reg, val_reg, true, true, true)?;
                     }
                 }
                 ObjectProp::Accessor {
@@ -871,6 +906,17 @@ impl Compiler {
                 } => {
                     let key_reg = self.alloc_temp()?;
                     self.compile_expr(key, key_reg)?;
+                    if *computed {
+                        let dummy = self.alloc_temp()?;
+                        self.cur_mut()?.emit(OpCode::LoadBool {
+                            dst: dummy,
+                            val: false,
+                        });
+                        self.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                            obj: dummy,
+                            key: key_reg,
+                        });
+                    }
                     let fn_reg = self.alloc_temp()?;
                     let acc_super = home_super_ctx.clone();
                     let prefix = if *is_setter { "set " } else { "get " };
@@ -990,15 +1036,21 @@ impl Compiler {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let miss_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_miss, miss_pc);
-                    let frame_idx = self.funcs.len() - 1;
-                    let is_lexical = self.resolve_local_at(frame_idx, name).is_some()
-                        || self.resolve_upvalue_at(frame_idx, name).is_some();
-                    self.cur_mut()?.emit(OpCode::LoadBool {
-                        dst,
-                        val: !is_lexical,
-                    });
+                    if self.is_ident_non_deletable(name) {
+                        self.cur_mut()?.emit(OpCode::LoadBool { dst, val: false });
+                    } else {
+                        self.emit_delete_global_ident(name, dst)?;
+                    }
                     let end_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_end, end_pc);
+                    return Ok(());
+                }
+                Expr::Ident(name) => {
+                    if self.is_ident_non_deletable(name) {
+                        self.cur_mut()?.emit(OpCode::LoadBool { dst, val: false });
+                    } else {
+                        self.emit_delete_global_ident(name, dst)?;
+                    }
                     return Ok(());
                 }
                 Expr::Member {
@@ -1055,6 +1107,35 @@ impl Compiler {
             UnaryOp::Delete => OpCode::LoadBool { dst, val: true },
         };
         self.cur_mut()?.emit(inst);
+        Ok(())
+    }
+
+    fn is_ident_non_deletable(&mut self, name: &str) -> bool {
+        let frame_idx = self.funcs.len() - 1;
+        self.resolve_local_at(frame_idx, name).is_some()
+            || self.resolve_upvalue_at(frame_idx, name).is_some()
+            || self.is_script_non_deletable(name)
+            || (name == "arguments" && !self.cur().is_ok_and(|s| s.is_script))
+    }
+
+    fn emit_delete_global_ident(&mut self, name: &str, dst: u16) -> EcmaResult<()> {
+        let gt_reg = self.alloc_temp()?;
+        let gt_idx = self.cur_mut()?.add_string_const("globalThis")?;
+        self.cur_mut()?.emit(OpCode::GetGlobal {
+            dst: gt_reg,
+            name_idx: gt_idx,
+        });
+        let key_reg = self.alloc_temp()?;
+        let name_idx = self.cur_mut()?.add_string_const(name)?;
+        self.cur_mut()?.emit(OpCode::LoadConst {
+            dst: key_reg,
+            idx: name_idx,
+        });
+        self.cur_mut()?.emit(OpCode::DeleteProp {
+            dst,
+            obj: gt_reg,
+            key: key_reg,
+        });
         Ok(())
     }
 

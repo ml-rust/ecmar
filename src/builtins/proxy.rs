@@ -130,6 +130,11 @@ fn alloc_proxy(vm: &mut Vm, target: JsValue, handler: JsValue) -> EcmaResult<Han
 }
 
 fn proxy_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if vm.active_new_target.is_none_or(|nt| nt.is_undefined()) {
+        return Err(EcmaError::TypeError(
+            "Constructor Proxy requires 'new'".into(),
+        ));
+    }
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     let handler = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let h = alloc_proxy(vm, target, handler)?;
@@ -996,6 +1001,124 @@ pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<Str
     })
 }
 
+fn check_non_configurable_desc_compat(
+    vm: &mut Vm,
+    op: &str,
+    desc_obj: JsValue,
+    target_val: JsValue,
+    td: crate::property::PropertyDescriptor,
+    complete: bool,
+) -> EcmaResult<()> {
+    let cfg_key = vm.heap.alloc_string("configurable")?;
+    if vm.has_property(desc_obj, cfg_key) {
+        let cfg_val = vm.get_property(desc_obj, "configurable")?;
+        if vm.is_truthy(cfg_val) {
+            return Err(EcmaError::TypeError(format!(
+                "'{op}' on proxy: trap reported configurable for property which is non-configurable in the proxy target"
+            )));
+        }
+    }
+    let enum_key = vm.heap.alloc_string("enumerable")?;
+    let has_enum = vm.has_property(desc_obj, enum_key);
+    if has_enum || complete {
+        let e = if has_enum {
+            let v = vm.get_property(desc_obj, "enumerable")?;
+            vm.is_truthy(v)
+        } else {
+            false
+        };
+        if e != td.attrs.enumerable {
+            return Err(EcmaError::TypeError(format!(
+                "'{op}' on proxy: trap reported a different 'enumerable' from target when target is not configurable"
+            )));
+        }
+    }
+    let get_key = vm.heap.alloc_string("get")?;
+    let set_key = vm.heap.alloc_string("set")?;
+    let val_key = vm.heap.alloc_string("value")?;
+    let wr_key = vm.heap.alloc_string("writable")?;
+    let has_get = vm.has_property(desc_obj, get_key);
+    let has_set = vm.has_property(desc_obj, set_key);
+    let has_val = vm.has_property(desc_obj, val_key);
+    let has_wr = vm.has_property(desc_obj, wr_key);
+    let result_is_accessor = has_get || has_set;
+    let result_is_data = has_val || has_wr;
+    if result_is_accessor && result_is_data {
+        return Err(EcmaError::TypeError(
+            "Invalid property descriptor. Cannot both specify accessors and a value or a writable attribute".into(),
+        ));
+    }
+    match td.kind {
+        PropertyKind::Data => {
+            if result_is_accessor {
+                return Err(EcmaError::TypeError(format!(
+                    "'{op}' on proxy: trap reported a different descriptor type when target is not configurable"
+                )));
+            }
+            if has_wr {
+                let w_val = vm.get_property(desc_obj, "writable")?;
+                let w_bool = vm.is_truthy(w_val);
+                if td.attrs.writable && !w_bool {
+                    return Err(EcmaError::TypeError(format!(
+                        "'{op}' on proxy: trap reported non-configurable and non-writable for property which is writable in the proxy target"
+                    )));
+                }
+                if !td.attrs.writable && w_bool {
+                    return Err(EcmaError::TypeError(format!(
+                        "'{op}' on proxy: trap reported non-configurable non-writable property as writable"
+                    )));
+                }
+            }
+            if !td.attrs.writable && (has_val || complete) {
+                let desc_val = if has_val {
+                    vm.get_property(desc_obj, "value")?
+                } else {
+                    JsValue::undefined()
+                };
+                if !same_value(vm, target_val, desc_val) {
+                    return Err(EcmaError::TypeError(format!(
+                        "'{op}' on proxy: trap must report the same value for the non-writable, non-configurable property"
+                    )));
+                }
+            }
+        }
+        PropertyKind::Accessor { getter, setter } => {
+            if (complete && !result_is_accessor) || (!complete && result_is_data) {
+                return Err(EcmaError::TypeError(format!(
+                    "'{op}' on proxy: trap reported a different descriptor type when target is not configurable"
+                )));
+            }
+            if has_get || complete {
+                let target_get = getter.unwrap_or_else(JsValue::undefined);
+                let result_get = if has_get {
+                    vm.get_property(desc_obj, "get")?
+                } else {
+                    JsValue::undefined()
+                };
+                if !same_value(vm, target_get, result_get) {
+                    return Err(EcmaError::TypeError(format!(
+                        "'{op}' on proxy: trap reported different getters for a currently non-configurable property"
+                    )));
+                }
+            }
+            if has_set || complete {
+                let target_set = setter.unwrap_or_else(JsValue::undefined);
+                let result_set = if has_set {
+                    vm.get_property(desc_obj, "set")?
+                } else {
+                    JsValue::undefined()
+                };
+                if !same_value(vm, target_set, result_set) {
+                    return Err(EcmaError::TypeError(format!(
+                        "'{op}' on proxy: trap reported different setters for a currently non-configurable property"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Dispatches `Proxy` `getOwnPropertyDescriptor` trap or forwards to `target`.
 pub(crate) fn proxy_get_own_descriptor(
     vm: &mut Vm,
@@ -1044,29 +1167,22 @@ pub(crate) fn proxy_get_own_descriptor(
                         ));
                     }
                 }
-                Some((_, desc_opt)) => {
-                    if is_non_configurable(&desc_opt) && result_configurable {
-                        return Err(EcmaError::TypeError(
-                            "'getOwnPropertyDescriptor' on proxy: trap reported configurable for property which is non-configurable in the proxy target".into(),
-                        ));
-                    }
-                    if !is_non_configurable(&desc_opt) && !result_configurable {
+                Some((target_val, desc_opt)) => {
+                    if is_non_configurable(&desc_opt) {
+                        if let Some(td) = desc_opt {
+                            check_non_configurable_desc_compat(
+                                vm,
+                                "getOwnPropertyDescriptor",
+                                out,
+                                target_val,
+                                td,
+                                true,
+                            )?;
+                        }
+                    } else if !result_configurable {
                         return Err(EcmaError::TypeError(
                             "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable for property which is configurable in the proxy target".into(),
                         ));
-                    }
-                    if is_non_configurable(&desc_opt)
-                        && !result_configurable
-                        && let Some(td) = desc_opt
-                        && matches!(td.kind, PropertyKind::Data)
-                        && td.attrs.writable
-                    {
-                        let writable_val = vm.get_property(out, "writable")?;
-                        if !writable_val.is_undefined() && !vm.is_truthy(writable_val) {
-                            return Err(EcmaError::TypeError(
-                                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for property which is writable in the proxy target".into(),
-                            ));
-                        }
                     }
                 }
             }
@@ -1131,41 +1247,15 @@ pub(crate) fn proxy_define_property(
                     }
                     Some((target_val, desc_opt)) => {
                         if is_non_configurable(&desc_opt) {
-                            if !cfg_val.is_undefined() && vm.is_truthy(cfg_val) {
-                                return Err(EcmaError::TypeError(
-                                    "'defineProperty' on proxy: trap returned truish for redefining non-configurable property as configurable".into(),
-                                ));
-                            }
-                            if let Some(td) = desc_opt
-                                && matches!(td.kind, PropertyKind::Data)
-                            {
-                                let writable_key = vm.heap.alloc_string("writable")?;
-                                let has_writable = vm.has_property(desc, writable_key);
-                                if has_writable {
-                                    let w_val = vm.get_property(desc, "writable")?;
-                                    let w_bool = vm.is_truthy(w_val);
-                                    if td.attrs.writable && !w_bool {
-                                        return Err(EcmaError::TypeError(
-                                            "'defineProperty' on proxy: trap returned truish for defining non-configurable writable property as non-writable".into(),
-                                        ));
-                                    }
-                                    if !td.attrs.writable && w_bool {
-                                        return Err(EcmaError::TypeError(
-                                            "'defineProperty' on proxy: trap returned truish for defining non-configurable non-writable property as writable".into(),
-                                        ));
-                                    }
-                                }
-                                if !td.attrs.writable {
-                                    let value_key = vm.heap.alloc_string("value")?;
-                                    if vm.has_property(desc, value_key) {
-                                        let desc_val = vm.get_property(desc, "value")?;
-                                        if !same_value(vm, target_val, desc_val) {
-                                            return Err(EcmaError::TypeError(
-                                                "'defineProperty' on proxy: trap returned truish for changing value of non-configurable non-writable property".into(),
-                                            ));
-                                        }
-                                    }
-                                }
+                            if let Some(td) = desc_opt {
+                                check_non_configurable_desc_compat(
+                                    vm,
+                                    "defineProperty",
+                                    desc,
+                                    target_val,
+                                    td,
+                                    false,
+                                )?;
                             }
                         } else if setting_config_false {
                             return Err(EcmaError::TypeError(

@@ -4972,13 +4972,20 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                                 .get_own_property(p, "__ecmar_del_length", &vm.shapes)
                                 .is_some()
                         }),
-                        "prototype" => matches!(
-                            vm.natives.get(id.0 as usize),
-                            Some(
-                                crate::vm::NativeCallable::HostCtor { .. }
-                                    | crate::vm::NativeCallable::BuiltinCtor { .. }
-                            )
-                        ),
+                        "prototype" => {
+                            vm.globals
+                                .get("Proxy")
+                                .copied()
+                                .and_then(JsValue::as_handle)
+                                != Some(h)
+                                && matches!(
+                                    vm.natives.get(id.0 as usize),
+                                    Some(
+                                        crate::vm::NativeCallable::HostCtor { .. }
+                                            | crate::vm::NativeCallable::BuiltinCtor { .. }
+                                    )
+                                )
+                        }
                         _ => false,
                     }
             }

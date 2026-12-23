@@ -3,9 +3,11 @@
 use crate::builtins::bigint::to_bigint_value;
 use crate::builtins::iterator::{collect_iterable, next_iterator_value};
 use crate::error::{EcmaError, EcmaResult};
+use std::cell::RefCell;
+
 use crate::heap::{
     ArrayIterKind, Heap, HeapObject, IteratorSource, JsArrayBuffer, JsDataView, JsIterator,
-    JsTypedArray, TypedArrayKind,
+    JsTypedArray, PromiseState, TypedArrayKind,
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
@@ -2630,6 +2632,7 @@ fn typed_array_subarray(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
 fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (h, ta) = require_ta_raw(vm, this)?;
+    ensure_ta_writable(vm, ta)?;
     let src = args.first().copied().unwrap_or_else(JsValue::undefined);
     let offset = if let Some(v) = args.get(1).copied().filter(|v| !v.is_undefined()) {
         let n = to_integer_or_infinity(vm, v)?;
@@ -2646,7 +2649,6 @@ fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let Some(target_len) = typed_array_current_length(&vm.heap, ta) else {
         return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
     };
-    ensure_ta_writable(vm, ta)?;
     if let Some(sh) = src.as_handle()
         && let Some(src_ta) = match vm.heap.get(sh) {
             Some(HeapObject::TypedArray(src_ta)) => Some(*src_ta),
@@ -4191,6 +4193,17 @@ fn require_waitable_atomics_ta(vm: &Vm, val: JsValue) -> EcmaResult<(Handle, JsT
     Ok((h, ta, len))
 }
 
+struct WaitAsyncEntry {
+    vm_addr: usize,
+    buffer: Handle,
+    byte_pos: usize,
+    promise: Handle,
+}
+
+thread_local! {
+    static WAIT_ASYNC_WAITERS: RefCell<Vec<WaitAsyncEntry>> = const { RefCell::new(Vec::new()) };
+}
+
 fn atomics_notify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let ta_val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let (_h, ta, len) = require_waitable_atomics_ta(vm, ta_val)?;
@@ -4199,7 +4212,7 @@ fn atomics_notify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Err(EcmaError::RangeError("Atomics index out of bounds".into()));
     }
     let count_val = args.get(2).copied().unwrap_or_else(JsValue::undefined);
-    let _c = if count_val.is_undefined() {
+    let c = if count_val.is_undefined() {
         f64::INFINITY
     } else {
         to_integer_or_infinity(vm, count_val)?.max(0.0)
@@ -4210,7 +4223,50 @@ fn atomics_notify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     ) {
         return Ok(JsValue::from_int(0));
     }
-    Ok(JsValue::from_int(0))
+    let max_wake = if c <= 0.0 {
+        0usize
+    } else if c.is_infinite() {
+        usize::MAX
+    } else {
+        c.min(usize::MAX as f64) as usize
+    };
+    if max_wake == 0 {
+        return Ok(JsValue::from_int(0));
+    }
+    let vm_addr = (vm as *const Vm) as usize;
+    let byte_pos = ta.byte_offset + idx * ta.kind.byte_width();
+    let to_wake: Vec<Handle> = WAIT_ASYNC_WAITERS.with(|cell| {
+        let mut waiters = cell.borrow_mut();
+        let mut woken = Vec::new();
+        let mut remaining = max_wake;
+        let mut i = 0;
+        while i < waiters.len() && remaining > 0 {
+            if waiters[i].vm_addr == vm_addr
+                && waiters[i].buffer == ta.buffer
+                && waiters[i].byte_pos == byte_pos
+            {
+                let entry = waiters.remove(i);
+                woken.push(entry.promise);
+                remaining -= 1;
+            } else {
+                i += 1;
+            }
+        }
+        woken
+    });
+    let mut woken_count = 0usize;
+    for ph in to_wake {
+        let is_pending = matches!(
+            vm.heap.get(ph),
+            Some(HeapObject::Promise(p)) if matches!(p.state, PromiseState::Pending)
+        );
+        if is_pending {
+            let ok_str = vm.heap.alloc_string("ok")?;
+            vm.fulfill_promise(ph, ok_str);
+            woken_count += 1;
+        }
+    }
+    Ok(JsValue::from_f64(woken_count as f64))
 }
 
 fn atomics_wait(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -4320,6 +4376,17 @@ fn atomics_wait_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
             }
             let s = vm.heap.alloc_string("timed-out")?;
             vm.fulfill_promise(ph, s);
+        } else {
+            let vm_addr = (vm as *const Vm) as usize;
+            let byte_pos = ta.byte_offset + idx * ta.kind.byte_width();
+            WAIT_ASYNC_WAITERS.with(|cell| {
+                cell.borrow_mut().push(WaitAsyncEntry {
+                    vm_addr,
+                    buffer: ta.buffer,
+                    byte_pos,
+                    promise: ph,
+                });
+            });
         }
         let _ = vm
             .heap

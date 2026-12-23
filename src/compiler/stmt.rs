@@ -1944,10 +1944,38 @@ impl Compiler {
     }
 
     /// Defines an own data property with explicit attributes on `obj_reg`.
-    fn emit_define_data_prop(
+    pub(super) fn emit_define_data_prop(
         &mut self,
         obj_reg: u16,
         prop_name: &str,
+        val_reg: u16,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+    ) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let key_reg = c.alloc_temp()?;
+            let pname_idx = c.cur_mut()?.add_string_const(prop_name)?;
+            c.cur_mut()?.emit(OpCode::LoadConst {
+                dst: key_reg,
+                idx: pname_idx,
+            });
+            c.emit_define_data_prop_key(
+                obj_reg,
+                key_reg,
+                val_reg,
+                writable,
+                enumerable,
+                configurable,
+            )
+        })
+    }
+
+    /// Defines an own data property with a dynamic key register and explicit attributes on `obj_reg`.
+    pub(super) fn emit_define_data_prop_key(
+        &mut self,
+        obj_reg: u16,
+        key_reg: u16,
         val_reg: u16,
         writable: bool,
         enumerable: bool,
@@ -2029,10 +2057,9 @@ impl Compiler {
                 dst: arg0,
                 src: obj_reg,
             });
-            let pname_idx = c.cur_mut()?.add_string_const(prop_name)?;
-            c.cur_mut()?.emit(OpCode::LoadConst {
+            c.cur_mut()?.emit(OpCode::Move {
                 dst: arg1,
-                idx: pname_idx,
+                src: key_reg,
             });
             c.cur_mut()?.emit(OpCode::Move {
                 dst: arg2,
@@ -2720,6 +2747,15 @@ impl Compiler {
                 if let Some(key_expr) = &method.computed_key {
                     let key_reg = c.alloc_temp()?;
                     c.compile_expr(key_expr, key_reg)?;
+                    let dummy = c.alloc_temp()?;
+                    c.cur_mut()?.emit(OpCode::LoadBool {
+                        dst: dummy,
+                        val: false,
+                    });
+                    c.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                        obj: dummy,
+                        key: key_reg,
+                    });
                     let prefix = match method.kind {
                         MethodKind::Normal => "",
                         MethodKind::Getter => "get ",

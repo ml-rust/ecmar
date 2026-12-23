@@ -8,7 +8,7 @@ mod date_symbol_regex;
 mod disposable;
 mod error_builtins;
 mod eval_fn;
-mod generator;
+pub(crate) mod generator;
 mod install;
 mod intl;
 mod iterator;

@@ -1301,6 +1301,13 @@ fn unit_label<'a>(unit: &'a str, display: &str, lang: &str, singular: bool) -> &
             ("nanosecond", false) => "nanoseconds",
             _ => unit_short_label(unit),
         },
+        "short" if unit == "day" => {
+            if singular {
+                "day"
+            } else {
+                "days"
+            }
+        }
         "narrow" => match unit {
             "year" => "y",
             "month" => "m",

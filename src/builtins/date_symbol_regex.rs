@@ -1310,14 +1310,13 @@ fn regexp_symbol_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let s = to_string_checked(vm, s_raw)?;
     let s_val = vm.heap.alloc_string(&s)?;
 
-    let global_val = get_regexp_prop(vm, this, "global")?;
-    let global = vm.is_truthy(global_val);
-    if !global {
+    let flags_val = get_regexp_flags(vm, this)?;
+    let flags = to_string_checked(vm, flags_val)?;
+    if !flags.contains('g') {
         return regexp_exec_abstract(vm, this, s_val);
     }
 
-    let unicode_val = get_regexp_prop(vm, this, "unicode")?;
-    let full_unicode = vm.is_truthy(unicode_val);
+    let full_unicode = flags.contains('u') || flags.contains('v');
     set_last_index_strict(vm, this, JsValue::from_int(0))?;
     let mut matches = Vec::new();
     loop {
