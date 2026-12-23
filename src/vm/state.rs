@@ -1356,6 +1356,7 @@ impl Vm {
         use crate::ast::{ObjectPatProp, Pattern};
         match pattern {
             Pattern::Ident(name) => {
+                self.globals.remove(name);
                 self.global_consts.insert(name.clone());
             }
             Pattern::Array(elems) => {
@@ -1372,6 +1373,7 @@ impl Vm {
                             self.collect_script_const_pattern(pattern);
                         }
                         ObjectPatProp::Rest(name) => {
+                            self.globals.remove(name);
                             self.global_consts.insert(name.clone());
                         }
                     }
