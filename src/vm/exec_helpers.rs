@@ -1883,9 +1883,8 @@ impl Vm {
         if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
             let (_changed, ext) = caller.record_construct_ic(
                 pc,
-                callee_bits,
+                (callee_bits, prototype_bits),
                 target_proto_id,
-                prototype_bits,
                 crate::ShapeId::ROOT,
                 epoch,
                 is_derived,
@@ -1987,9 +1986,8 @@ impl Vm {
         if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
             let (_changed, ext) = caller.record_construct_ic(
                 pc,
-                callee_bits,
+                (callee_bits, prototype_bits),
                 parent_proto_id,
-                prototype_bits,
                 crate::ShapeId::ROOT,
                 epoch,
                 false,

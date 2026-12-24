@@ -1596,9 +1596,8 @@ impl FunctionProto {
     pub fn record_construct_ic(
         &mut self,
         pc: u32,
-        callee_bits: u64,
+        (callee_bits, prototype_bits): (u64, u64),
         proto_id: u32,
-        prototype_bits: u64,
         initial_shape: crate::shape::ShapeId,
         proto_epoch: u64,
         is_derived: bool,
