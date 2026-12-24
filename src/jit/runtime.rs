@@ -864,7 +864,9 @@ pub extern "C" fn jit_instanceof(
         JsValue::undefined().to_bits(),
         pc,
         &[lhs, rhs],
-        |vm, _proto_id| Ok(JsValue::from_bool(vm.exec_instanceof(lhs, rhs)?).to_bits()),
+        |vm, proto_id| {
+            Ok(JsValue::from_bool(vm.exec_instanceof_ic(proto_id, pc, lhs, rhs)?).to_bits())
+        },
     )
 }
 

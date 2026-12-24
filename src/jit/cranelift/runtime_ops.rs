@@ -942,6 +942,156 @@ fn emit_for_in_has_key(
     state.write_reg(builder, dst, out_v, pc + 1)?;
     Some(false)
 }
+/// Lowers `OpCode::Instanceof` with up to 4 inline `(shape, proto, ctor) -> bool` IC entries
+/// guarded by `proto_epoch`. Falls back to the cold `jit_instanceof` helper on miss.
+fn emit_instanceof(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    a: u16,
+    b: u16,
+) -> Option<bool> {
+    let va = state.read_reg(builder, a, pc)?;
+    let vb = state.read_reg(builder, b, pc)?;
+
+    let ic_opt = state
+        .proto
+        .instanceof_ic(pc)
+        .filter(|ic| ic.proto_epoch == state.cur_proto_epoch && ic.count > 0);
+    let Some(ic) = ic_opt else {
+        let pc_v = imm32(builder, pc);
+        let res = call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, instanceof),
+            state.sigs.instanceof,
+            &[state.ctx_ptr, va, vb, pc_v],
+        )?;
+        state.write_reg(builder, dst, res, pc + 1)?;
+        return Some(false);
+    };
+
+    let known_fact = state.get_shape_fact(va);
+    let mut entries = Vec::with_capacity(ic.count as usize);
+    for slot in &ic.entries[..ic.count as usize] {
+        if let Some(entry) = slot {
+            if let Some(fact) = known_fact
+                && entry.receiver_shape != fact.shape
+            {
+                continue;
+            }
+            entries.push(*entry);
+        }
+    }
+    if entries.is_empty() {
+        let pc_v = imm32(builder, pc);
+        let res = call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, instanceof),
+            state.sigs.instanceof,
+            &[state.ctx_ptr, va, vb, pc_v],
+        )?;
+        state.write_reg(builder, dst, res, pc + 1)?;
+        return Some(false);
+    }
+
+    let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+    let done_blk = builder.create_block();
+    builder.append_block_param(done_blk, types::I64);
+
+    // Guard global proto_epoch once for all entries.
+    let epoch_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, proto_epoch_ptr) as i32,
+    );
+    let cur_epoch = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+    let epoch_ok = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, cur_epoch, ic.proto_epoch as i64);
+    let check_blk = builder.create_block();
+    builder.ins().brif(epoch_ok, check_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_blk);
+    let (hdr, recv_shape_opt) = if let Some(fact) = known_fact {
+        (fact.hdr_ptr, None)
+    } else {
+        let (_, hdr, shape) = emit_arena_object_hdr(
+            builder,
+            state,
+            va,
+            slow_blk,
+            crate::gc::header::CellFlags::DICT_MODE.bits(),
+        );
+        (hdr, Some(shape))
+    };
+    let recv_proto = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+
+    for (i, entry) in entries.iter().enumerate() {
+        let ctor_want = builder.ins().iconst(types::I64, entry.ctor_bits as i64);
+        let ctor_ok = builder.ins().icmp(IntCC::Equal, vb, ctor_want);
+        let proto_ok = builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            recv_proto,
+            i64::from(entry.receiver_proto_idx()),
+        );
+        let mut matched = builder.ins().band(ctor_ok, proto_ok);
+        if let Some(recv_shape) = recv_shape_opt {
+            let shape_ok = builder.ins().icmp_imm_s(
+                IntCC::Equal,
+                recv_shape,
+                i64::from(entry.receiver_shape.0),
+            );
+            matched = builder.ins().band(matched, shape_ok);
+        }
+        let res_bits = builder
+            .ins()
+            .iconst(types::I64, TAG_BOOL | i64::from(entry.result));
+        let next_blk = if i + 1 < entries.len() {
+            builder.create_block()
+        } else {
+            slow_blk
+        };
+        builder.ins().brif(
+            matched,
+            done_blk,
+            &[BlockArg::Value(res_bits)],
+            next_blk,
+            &[],
+        );
+        if i + 1 < entries.len() {
+            builder.switch_to_block(next_blk);
+        }
+    }
+
+    builder.switch_to_block(slow_blk);
+    let pc_v = imm32(builder, pc);
+    let slow_res = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, instanceof),
+        state.sigs.instanceof,
+        &[state.ctx_ptr, va, vb, pc_v],
+    )?;
+    builder.ins().jump(done_blk, &[BlockArg::Value(slow_res)]);
+
+    builder.switch_to_block(done_blk);
+    state.clear_shape_facts();
+    let out_v = builder.block_params(done_blk)[0];
+    state.write_reg(builder, dst, out_v, pc + 1)?;
+    Some(false)
+}
 /// Lowers `OpCode::ToString`. A string operand passes through inline.
 fn emit_to_string(
     builder: &mut FunctionBuilder<'_>,
@@ -1393,21 +1543,7 @@ pub(super) fn emit(
             ic_idx,
             Private::Has { dst },
         ),
-        OpCode::Instanceof { dst, a, b } => {
-            let va = state.read_reg(builder, a, pc)?;
-            let vb = state.read_reg(builder, b, pc)?;
-            let pc_v = imm32(builder, pc);
-            let res = call_helper(
-                builder,
-                state,
-                pc,
-                offset_of!(JitHelpers, instanceof),
-                state.sigs.instanceof,
-                &[state.ctx_ptr, va, vb, pc_v],
-            )?;
-            state.write_reg(builder, dst, res, pc + 1)?;
-            Some(false)
-        }
+        OpCode::Instanceof { dst, a, b } => emit_instanceof(builder, state, pc, dst, a, b),
         OpCode::New {
             dst,
             callee,

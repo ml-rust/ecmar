@@ -2549,7 +2549,10 @@ fn apply_define_property_with_array(
             .heap
             .remove_property(target, "__ecmar_del_length", &mut vm.shapes)?;
     }
-    if vm.heap.is_prototype_cell(target) {
+    if vm.heap.is_prototype_cell(target)
+        || key == "prototype"
+        || vm.symbol_has_instance_str.as_deref() == Some(key)
+    {
         vm.on_proto_mutated(target);
     }
     Ok(())

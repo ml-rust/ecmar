@@ -6004,7 +6004,28 @@ impl Vm {
                     cleared_call_ic = true;
                 }
             }
-            if cleared_call_ic {
+            let mut cleared_instanceof_ic = false;
+            for (_, ic) in &mut proto.instanceof_ics {
+                let n = ic.count as usize;
+                let has_dead = ic.entries[..n].iter().any(|slot| {
+                    slot.is_some_and(|entry| {
+                        let ctor_dead = JsValue::from_bits(entry.ctor_bits)
+                            .as_handle()
+                            .is_some_and(|h| !self.heap.is_live(h));
+                        let proto_dead =
+                            entry.receiver_proto.is_some_and(|h| !self.heap.is_live(h));
+                        ctor_dead || proto_dead
+                    })
+                });
+                if has_dead {
+                    ic.clear();
+                    cleared_instanceof_ic = true;
+                }
+            }
+            if cleared_instanceof_ic {
+                cleared_proto_ic = true;
+            }
+            if cleared_call_ic || cleared_instanceof_ic {
                 proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                 #[cfg(feature = "jit")]
                 {

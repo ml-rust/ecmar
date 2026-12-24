@@ -3378,6 +3378,7 @@ impl Vm {
                             .heap
                             .set_property(bag, "prototype", val, &mut self.shapes)?;
                     }
+                    self.bump_proto_epoch();
                     return Ok(());
                 }
                 let (props, fn_proto, fn_has_null_proto, is_async, is_generator) =
@@ -3455,7 +3456,9 @@ impl Vm {
                 let _ = self
                     .heap
                     .set_property(props_handle, name, val, &mut self.shapes)?;
-                if self.heap.is_prototype_cell(handle) || self.heap.is_prototype_cell(props_handle)
+                if self.heap.is_prototype_cell(handle)
+                    || self.heap.is_prototype_cell(props_handle)
+                    || self.symbol_has_instance_str.as_deref() == Some(name)
                 {
                     self.on_proto_mutated(handle);
                 }
@@ -3495,6 +3498,7 @@ impl Vm {
                             *prototype = ph;
                             self.mark_native_dirty(nid);
                             self.mark_proto_chain_as_prototype(ph);
+                            self.bump_proto_epoch();
                             return Ok(());
                         }
                     }
@@ -3558,7 +3562,10 @@ impl Vm {
                         }
                     };
                     let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
-                    if self.heap.is_prototype_cell(handle) || self.heap.is_prototype_cell(bag) {
+                    if self.heap.is_prototype_cell(handle)
+                        || self.heap.is_prototype_cell(bag)
+                        || self.symbol_has_instance_str.as_deref() == Some(name)
+                    {
                         self.on_proto_mutated(handle);
                     }
                 }

@@ -1422,6 +1422,86 @@ impl Vm {
         None
     }
 
+    /// Executes `OpCode::Instanceof` and records an inline cache entry at `(proto_id, pc)`
+    /// when both operands satisfy the ordinary non-dict object + default `Symbol.hasInstance` rules.
+    pub(crate) fn exec_instanceof_ic(
+        &mut self,
+        proto_id: u32,
+        pc: u32,
+        inst: JsValue,
+        ctor: JsValue,
+    ) -> EcmaResult<bool> {
+        let _ = self.ensure_has_instance_key();
+        let plain_res = self.try_instanceof_plain(inst, ctor);
+        let result = match plain_res {
+            Some(found) => found,
+            None => self.exec_instanceof(inst, ctor)?,
+        };
+        if let Some(ih) = inst.as_handle().filter(|h| h.kind() == HeapKind::Object)
+            && let Some(obj) = self.heap.obj(ih)
+            && !obj.is_dict()
+            && let Some(has_inst_key) = self.symbol_has_instance_key
+            && let Some(ch) = ctor.as_handle()
+        {
+            let receiver_shape = obj.shape();
+            let receiver_proto = obj.proto();
+            let cacheable = match ch.kind() {
+                HeapKind::Function => plain_res.is_some(),
+                HeapKind::NativeFn => {
+                    if let Some(id) = self.heap.native_fn(ch) {
+                        let nid = id.0;
+                        let is_ctor = matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::HostCtor { .. }
+                                    | NativeCallable::BuiltinCtor { .. }
+                            )
+                        );
+                        let has_own_override = self.native_props.get(&nid).is_some_and(|&bag| {
+                            self.heap
+                                .get_property_descriptor_key(bag, has_inst_key, &self.shapes)
+                                .is_some()
+                                || self
+                                    .heap
+                                    .get_property_descriptor_key(
+                                        bag,
+                                        self.prototype_key,
+                                        &self.shapes,
+                                    )
+                                    .is_some()
+                        });
+                        let default_proto = !self.native_null_protos.contains(&nid)
+                            && match self.native_protos.get(&nid).copied() {
+                                None => true,
+                                Some(p) => self.function_proto == Some(p),
+                            };
+                        is_ctor && !has_own_override && default_proto
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if cacheable {
+                let entry = crate::ic::InstanceofIcEntry {
+                    receiver_shape,
+                    receiver_proto,
+                    ctor_bits: ctor.to_bits(),
+                    result,
+                };
+                let epoch = self.proto_epoch;
+                let added = self
+                    .protos
+                    .get_mut(proto_id as usize)
+                    .map_or(0, |p| p.record_instanceof_ic(pc, epoch, entry).1);
+                if added > 0 {
+                    self.add_proto_external_bytes(proto_id as usize, added);
+                }
+                self.mark_proto_ic_young(proto_id);
+            }
+        }
+        Ok(result)
+    }
     /// Executes `OpCode::Instanceof` with `Symbol.hasInstance` dispatch (ES2024 §13.10.2)
     /// and a prototype-walk cycle guard.
     pub(crate) fn exec_instanceof(&mut self, inst: JsValue, ctor: JsValue) -> EcmaResult<bool> {

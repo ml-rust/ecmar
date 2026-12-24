@@ -1174,6 +1174,8 @@ pub struct FunctionProto {
     pub ic_epoch: u32,
     /// Per-PC `GetIndex`/`SetIndex` receiver-kind bitmask (`IDX_FB_*`), lazily allocated.
     pub index_feedback: Vec<u16>,
+    /// Lazily populated per-PC `instanceof` inline caches `(pc, ic)`.
+    pub instanceof_ics: Vec<(u32, crate::ic::InstanceofIc)>,
     /// Whether this prototype contains at least one `OpCode::LoopBack` (populated at Tier-1 promotion).
     pub has_loop: bool,
     /// Deferred AST body awaiting first-call bytecode compilation.
@@ -1223,6 +1225,7 @@ impl Default for FunctionProto {
             hotness: 0,
             ic_epoch: 0,
             index_feedback: Vec::new(),
+            instanceof_ics: Vec::new(),
             has_loop: false,
             lazy_body: None,
             eval_allow_super_property: false,
@@ -1379,6 +1382,7 @@ impl FunctionProto {
             + self.ics_heap_bytes()
             + self.call_ics.capacity() * std::mem::size_of::<crate::ic::CallIc>()
             + self.index_feedback.capacity() * std::mem::size_of::<u16>()
+            + self.instanceof_ics.capacity() * std::mem::size_of::<(u32, crate::ic::InstanceofIc)>()
     }
 
     /// Builds a minimal snapshot for background JIT compilation, sharing immutable `Arc` data
@@ -1405,6 +1409,11 @@ impl FunctionProto {
         } else {
             self.index_feedback.clone()
         };
+        let instanceof_ics = if self.instanceof_ics.is_empty() {
+            Vec::new()
+        } else {
+            self.instanceof_ics.clone()
+        };
         Self {
             name: None,
             param_count: self.param_count,
@@ -1428,6 +1437,7 @@ impl FunctionProto {
             hotness: self.hotness,
             ic_epoch: self.ic_epoch,
             index_feedback,
+            instanceof_ics,
             has_loop: self.has_loop,
             call_flags: self.call_flags & !CALL_FLAG_LAZY,
             lazy_body: None,
@@ -1469,6 +1479,41 @@ impl FunctionProto {
             return (true, added_bytes);
         }
         (false, added_bytes)
+    }
+
+    /// Looks up the `instanceof` inline cache for bytecode index `pc`.
+    #[inline]
+    pub fn instanceof_ic(&self, pc: u32) -> Option<&crate::ic::InstanceofIc> {
+        self.instanceof_ics
+            .iter()
+            .find(|(p, _)| *p == pc)
+            .map(|(_, ic)| ic)
+    }
+
+    /// Records an `InstanceofIcEntry` at `pc` for `proto_epoch`.
+    /// Returns `(changed, added_heap_bytes)`.
+    pub fn record_instanceof_ic(
+        &mut self,
+        pc: u32,
+        proto_epoch: u64,
+        entry: crate::ic::InstanceofIcEntry,
+    ) -> (bool, usize) {
+        if let Some((_, ic)) = self.instanceof_ics.iter_mut().find(|(p, _)| *p == pc) {
+            let changed = ic.record(proto_epoch, entry);
+            if changed {
+                self.ic_epoch = self.ic_epoch.wrapping_add(1);
+            }
+            return (changed, 0);
+        }
+        let old_cap = self.instanceof_ics.capacity();
+        let mut ic = crate::ic::InstanceofIc::EMPTY;
+        ic.record(proto_epoch, entry);
+        self.instanceof_ics.push((pc, ic));
+        let new_cap = self.instanceof_ics.capacity();
+        let added =
+            new_cap.saturating_sub(old_cap) * std::mem::size_of::<(u32, crate::ic::InstanceofIc)>();
+        self.ic_epoch = self.ic_epoch.wrapping_add(1);
+        (true, added)
     }
 
     /// Computes [`FunctionProto::observes_lexical_this`] for a compiled body.

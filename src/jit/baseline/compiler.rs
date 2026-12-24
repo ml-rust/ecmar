@@ -2461,7 +2461,77 @@ mod x86_64_impl {
             self.a.patch_rel32(is_bi, done_pos);
         }
 
-        fn emit_instanceof(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
+        fn emit_instanceof(
+            &mut self,
+            pc: u32,
+            dst: u16,
+            a_reg: u16,
+            b_reg: u16,
+            ic: Option<&crate::ic::InstanceofIc>,
+        ) {
+            if let Some(ic) = ic
+                && ic.proto_epoch != u64::MAX
+                && let Some(entry) = ic.entries[0]
+            {
+                let mut miss = Vec::new();
+
+                // Guard global proto_epoch.
+                self.a.mov_rm(Reg::R9, CTX, OFF_PROTO_EPOCH_PTR);
+                self.a.mov_rm(Reg::R9, Reg::R9, 0);
+                self.a.mov_ri64(Reg::R10, ic.proto_epoch);
+                self.a.cmp_rr(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                // Guard constructor identity.
+                self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
+                self.a.mov_ri64(Reg::R10, entry.ctor_bits);
+                self.a.cmp_rr(Reg::Rcx, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                // Guard receiver is a non-dict HeapKind::Object matching shape and direct proto.
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
+                self.emit_guard_handle_prefix(OBJECT_HANDLE_PREFIX, &mut miss);
+                self.emit_arena_hdr(&mut miss);
+                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+                self.a.and_rr32(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
+                self.a.mov_ri32(Reg::R10, entry.receiver_shape.0);
+                self.a.cmp_rr32(Reg::Rcx, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_PROTO);
+                self.a.mov_ri32(Reg::R10, entry.receiver_proto_idx());
+                self.a.cmp_rr32(Reg::Rcx, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                let res_bits = TAG_BOOL | u64::from(entry.result);
+                self.a.mov_ri64(Reg::Rax, res_bits);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                let j_done = self.a.jmp_rel32();
+
+                let slow_pos = self.a.pos();
+                for p in miss {
+                    self.a.patch_rel32(p, slow_pos);
+                }
+                self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+                self.a.mov_rr(Reg::Rdi, CTX);
+                self.a.mov_rm(Reg::Rsi, REGS, reg_off(a_reg));
+                self.a.mov_rm(Reg::Rdx, REGS, reg_off(b_reg));
+                self.a.mov_ri32(Reg::Rcx, pc);
+                self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+                self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_INSTANCEOF);
+                self.a.call_r(Reg::Rax);
+                reload_cached_ptrs(&mut self.a);
+                self.emit_check_has_error(pc);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+
+                let done_pos = self.a.pos();
+                self.a.patch_rel32(j_done, done_pos);
+                return;
+            }
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rr(Reg::Rdi, CTX);
             self.a.mov_rm(Reg::Rsi, REGS, reg_off(a_reg));
@@ -3283,7 +3353,9 @@ mod x86_64_impl {
                 }
                 OpCode::UShr { dst, a, b } => e.emit_ushr(pc, dst, a, b),
                 OpCode::BitNot { dst, src } => e.emit_bit_not(pc, dst, src),
-                OpCode::Instanceof { dst, a, b } => e.emit_instanceof(pc, dst, a, b),
+                OpCode::Instanceof { dst, a, b } => {
+                    e.emit_instanceof(pc, dst, a, b, proto.instanceof_ic(pc));
+                }
                 OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
                     e.emit_smi_cmp_f64(pc, dst, a, b, Cond::L, Cond::B);
                 }

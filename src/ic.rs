@@ -6,6 +6,86 @@ use crate::value::{Handle, HeapKind, JsValue};
 /// Maximum number of entries cached in polymorphic state before megamorphic fallback.
 pub const MAX_POLY_ENTRIES: usize = 4;
 
+/// Cached `instanceof` lookup entry keyed by receiver shape, direct prototype, and constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceofIcEntry {
+    /// Expected hidden class of the ordinary non-dict receiver (`HeapKind::Object`).
+    pub receiver_shape: ShapeId,
+    /// Expected direct prototype handle of the receiver (`None` when `null` proto).
+    pub receiver_proto: Option<Handle>,
+    /// Weak raw NaN-boxed `JsValue` bits of the constructor handle.
+    pub ctor_bits: u64,
+    /// Cached `OrdinaryHasInstance` boolean result.
+    pub result: bool,
+}
+
+impl InstanceofIcEntry {
+    /// Returns the arena header `word1_proto` value (`0` when `receiver_proto` is `None`).
+    #[inline]
+    pub const fn receiver_proto_idx(&self) -> u32 {
+        match self.receiver_proto {
+            Some(h) => h.index(),
+            None => 0,
+        }
+    }
+}
+
+/// Inline cache for a single `OpCode::Instanceof` site (up to [`MAX_POLY_ENTRIES`] entries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceofIc {
+    /// `Vm::proto_epoch` at which all entries in this IC were validated (`u64::MAX` when empty/cleared).
+    pub proto_epoch: u64,
+    /// Number of valid entries in `entries`.
+    pub count: u8,
+    /// Cached `(receiver_shape, receiver_proto, ctor_bits) -> result` entries.
+    pub entries: [Option<InstanceofIcEntry>; MAX_POLY_ENTRIES],
+}
+
+impl InstanceofIc {
+    /// Empty or GC-cleared `instanceof` IC.
+    pub const EMPTY: Self = Self {
+        proto_epoch: u64::MAX,
+        count: 0,
+        entries: [None; MAX_POLY_ENTRIES],
+    };
+
+    /// Clears all cached entries and resets `proto_epoch` to the invalid sentinel.
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::EMPTY;
+    }
+
+    /// Records `entry` at `proto_epoch`. If the stored epoch differs, resets first.
+    /// Returns `true` if the IC state changed.
+    pub fn record(&mut self, proto_epoch: u64, entry: InstanceofIcEntry) -> bool {
+        if self.proto_epoch != proto_epoch {
+            self.proto_epoch = proto_epoch;
+            self.count = 0;
+            self.entries = [None; MAX_POLY_ENTRIES];
+        }
+        let n = self.count as usize;
+        for slot in &mut self.entries[..n] {
+            if let Some(existing) = slot
+                && existing.receiver_shape == entry.receiver_shape
+                && existing.receiver_proto == entry.receiver_proto
+                && existing.ctor_bits == entry.ctor_bits
+            {
+                if existing.result == entry.result {
+                    return false;
+                }
+                existing.result = entry.result;
+                return true;
+            }
+        }
+        if n < MAX_POLY_ENTRIES {
+            self.entries[n] = Some(entry);
+            self.count = (n + 1) as u8;
+            return true;
+        }
+        false
+    }
+}
+
 /// State of an inline property cache site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IcState {

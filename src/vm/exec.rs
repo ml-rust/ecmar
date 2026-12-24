@@ -4051,7 +4051,11 @@ impl Vm {
             OpCode::Instanceof { dst, a, b } => {
                 let inst = self.read_reg(frame_idx, a);
                 let ctor = self.read_reg(frame_idx, b);
-                let found = self.exec_instanceof(inst, ctor)?;
+                let pc = self
+                    .frames
+                    .get(frame_idx)
+                    .map_or(0, |f| f.ip.saturating_sub(1)) as u32;
+                let found = self.exec_instanceof_ic(proto_id, pc, inst, ctor)?;
                 self.write_reg(frame_idx, dst, JsValue::from_bool(found));
             }
             OpCode::Neg { dst, src } => {
