@@ -5175,6 +5175,7 @@ impl Vm {
         // so the caller guard rejects them. Native code cannot run the watchdog closure.
         let has_try_or_with = (proto.call_flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0;
         let has_new_target = (proto.call_flags & crate::bytecode::CALL_FLAG_USES_NEW_TARGET) != 0;
+        let has_super_call = (proto.call_flags & crate::bytecode::CALL_FLAG_USES_SUPER_CALL) != 0;
         let base_eligible = self.watchdog.is_none()
             && !proto.is_generator
             && !proto.is_async
@@ -5214,7 +5215,7 @@ impl Vm {
             param_count: u32::from(proto.param_count),
             is_strict: u32::from(proto.is_strict || proto.is_arrow),
             has_rest: u32::from(proto.has_rest),
-            uses_new_target: u32::from(has_new_target),
+            uses_new_target: u32::from(has_new_target || has_super_call),
             global_ics_ptr,
             global_ics_len,
         };
