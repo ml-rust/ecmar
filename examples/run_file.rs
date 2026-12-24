@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_cranelift_compile_ns as f64 / 1_000_000.0,
         );
         eprintln!(
-            "jit_slow: construct={} super={} bound={} apply={} iter={} gen={} concat_n={}",
+            "jit_slow: construct={} super={} bound={} apply={} iter={} gen={} concat_n={} bg_inst={} bg_disc={} bg_pe_disc={}",
             s.jit_slow_construct,
             s.jit_slow_super_call,
             s.jit_slow_bound_call,
@@ -64,6 +64,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_slow_iter_step,
             s.jit_slow_gen_resume,
             s.jit_slow_concat_n,
+            s.jit_bg_installed,
+            s.jit_bg_discarded,
+            s.jit_bg_proto_epoch_discards,
         );
         for info in realm.largest_optimized_fns(5) {
             eprintln!(

@@ -3856,7 +3856,7 @@ impl Compiler {
         for &r in &tdz_regs {
             self.set_local_tdz(r, false);
         }
-        let iter_reg = self.alloc_temp()?;
+        let iter_reg = self.cur_mut()?.alloc_pinned_reg()?;
         self.cur_mut()?.emit(OpCode::GetIterator {
             dst: iter_reg,
             src: src_reg,

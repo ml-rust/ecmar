@@ -4270,9 +4270,14 @@ impl Vm {
         self.iteration_intact = bits;
     }
 
-    /// Registers an array iterator in the direct-mapped fast cursor table.
+    /// Registers an array iterator in the direct-mapped fast cursor table at `index`.
     #[inline]
-    pub(crate) fn record_fast_array_iter(&mut self, iter_h: Handle, array_h: Handle) {
+    pub(crate) fn record_fast_array_iter_at(
+        &mut self,
+        iter_h: Handle,
+        array_h: Handle,
+        index: u32,
+    ) {
         let slot = (iter_h.index() as usize) & (crate::heap::FAST_ARRAY_ITER_SLOTS - 1);
         let prev = self.fast_array_iters[slot];
         if prev.iter_bits != 0 {
@@ -4281,9 +4286,15 @@ impl Vm {
         self.fast_array_iters[slot] = crate::heap::FastArrayIter {
             iter_bits: JsValue::from_handle(iter_h).to_bits(),
             array_bits: JsValue::from_handle(array_h).to_bits(),
-            index: 0,
+            index,
             _pad: 0,
         };
+    }
+
+    /// Registers an array iterator in the direct-mapped fast cursor table.
+    #[inline]
+    pub(crate) fn record_fast_array_iter(&mut self, iter_h: Handle, array_h: Handle) {
+        self.record_fast_array_iter_at(iter_h, array_h, 0);
     }
 
     #[inline]

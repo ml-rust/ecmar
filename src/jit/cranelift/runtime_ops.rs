@@ -2616,14 +2616,13 @@ pub(super) fn emit_fast_iter_get_return(
     let slow_iter = *builder.block_params(slow_blk).first()?;
     let name_v = imm32(builder, u32::from(name_idx));
     let ic_v = imm32(builder, u32::from(ic_idx));
-    let pc_v = imm32(builder, pc);
     let ret_val = call_helper(
         builder,
         state,
         pc,
         offset_of!(JitHelpers, get_prop),
         state.sigs.get_prop,
-        &[state.ctx_ptr, slow_iter, name_v, ic_v, pc_v],
+        &[state.ctx_ptr, slow_iter, name_v, ic_v],
     )?;
     state.write_reg(builder, dst, ret_val, pc + 1)?;
     builder.ins().jump(done_blk, &[]);

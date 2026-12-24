@@ -1026,7 +1026,11 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     } else {
         vm.native_null_protos.insert(id.0);
     }
-    let bag = vm.resolve_prop_target(h)?;
+    // Brand-new bound function has never been exposed to JS, so no IC can cache a
+    // prototype lookup on it; allocate its prop bag without bumping global proto_epoch.
+    let bag = vm.heap.alloc_object(vm.object_proto)?;
+    vm.native_props.insert(id.0, bag);
+    vm.mark_native_prop_dirty(id.0);
     let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
     let _ = vm.heap.define_property(
         bag,

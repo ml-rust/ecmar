@@ -322,6 +322,24 @@ impl FuncState {
         Ok(reg)
     }
 
+    /// Allocates a register that will not be recycled by `restore_regs` in the current scope
+    /// (while frame size stays small), keeping fast-iterator registers dedicated.
+    pub(super) fn alloc_pinned_reg(&mut self) -> EcmaResult<u16> {
+        let reg = self.max_reg.max(self.next_reg);
+        if reg == u16::MAX {
+            return Err(EcmaError::RangeError("Register frame overflow".into()));
+        }
+        let after = reg + 1;
+        self.max_reg = after;
+        self.next_reg = after;
+        if after < 256 {
+            for scope in &mut self.scopes {
+                scope.local_watermark = scope.local_watermark.max(after);
+            }
+        }
+        Ok(reg)
+    }
+
     pub(super) fn restore_regs(&mut self, saved: u16) {
         let local_watermark = self.scopes.last().map_or(0, |s| s.local_watermark);
         self.next_reg = saved.max(local_watermark);

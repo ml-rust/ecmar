@@ -144,7 +144,7 @@ impl Compiler {
         kind: Option<VarKind>,
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
-        let iter_reg = self.alloc_temp()?;
+        let iter_reg = self.cur_mut()?.alloc_pinned_reg()?;
         self.cur_mut()?.emit(OpCode::GetIterator {
             dst: iter_reg,
             src: arr_reg,

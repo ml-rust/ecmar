@@ -1550,6 +1550,12 @@ fn collect_fast_iter_regs(proto: &FunctionProto) -> Vec<u16> {
                 }
                 let _ = this_reg;
             }
+            OpCode::PushTry { catch_reg, .. } => {
+                if candidates.contains(&catch_reg) && !disallowed.contains(&catch_reg) {
+                    disallowed.push(catch_reg);
+                }
+            }
+            OpCode::EndFinally { .. } => {}
             _ => {
                 for r in uses.iter_ones() {
                     let r = r as u16;
@@ -3762,11 +3768,7 @@ fn build_ir<'a>(
     let tmp_f64_b = builder.declare_var(types::F64);
     let tmp_bool = builder.declare_var(types::I8);
     let tmp_i64 = builder.declare_var(types::I64);
-    let fast_iter_regs = if osr_entry.is_none() {
-        collect_fast_iter_regs(proto)
-    } else {
-        Vec::new()
-    };
+    let fast_iter_regs = collect_fast_iter_regs(proto);
     let fast_iters: Vec<FastIterSlot> = fast_iter_regs
         .into_iter()
         .map(|iter_reg| FastIterSlot {
@@ -3885,9 +3887,127 @@ fn build_ir<'a>(
         let z8 = builder.ins().iconst(types::I8, 0);
         let z32 = builder.ins().iconst(types::I32, 0);
         let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-        builder.def_var(slot.kind_var, z8);
-        builder.def_var(slot.arr_var, undef);
-        builder.def_var(slot.idx_var, z32);
+        let is_live = live_at
+            .get(start_pc)
+            .is_some_and(|m| m.contains(slot.iter_reg as usize));
+        if osr_entry.is_some() && is_live {
+            let iter_v = if let Some(Some(var)) = val_vars.get(slot.iter_reg as usize) {
+                builder.use_var(*var)
+            } else {
+                builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    regs_ptr,
+                    (usize::from(slot.iter_reg) * 8) as i32,
+                )
+            };
+            let intact_ptr = builder.ins().load(
+                ptr_ty,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                offset_of!(JitContext, iteration_intact_ptr) as i32,
+            );
+            let intact = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), intact_ptr, 0);
+            let arr_bit = builder
+                .ins()
+                .band_imm_s(intact, i64::from(crate::vm::Vm::ITER_INTACT_ARRAY));
+            let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, arr_bit, 0);
+            let ap_ptr = builder.ins().load(
+                ptr_ty,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                offset_of!(JitContext, array_props_len_ptr) as i32,
+            );
+            let ap_len = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
+            let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
+            let env_ok = builder.ins().band(arr_intact, no_props);
+
+            let table_check = builder.create_block();
+            let hit_blk = builder.create_block();
+            let miss_blk = builder.create_block();
+            let next_blk = builder.create_block();
+            builder.ins().brif(env_ok, table_check, &[], miss_blk, &[]);
+
+            builder.switch_to_block(table_check);
+            builder.seal_block(table_check);
+            let table_ptr = builder.ins().load(
+                ptr_ty,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                offset_of!(JitContext, fast_array_iters_ptr) as i32,
+            );
+            let slot_idx_64 = builder
+                .ins()
+                .band_imm_s(iter_v, (crate::heap::FAST_ARRAY_ITER_SLOTS - 1) as i64);
+            let slot_idx_ptr = if ptr_ty == types::I32 {
+                builder.ins().ireduce(types::I32, slot_idx_64)
+            } else {
+                slot_idx_64
+            };
+            let entry_size = builder.ins().iconst(
+                ptr_ty,
+                std::mem::size_of::<crate::heap::FastArrayIter>() as i64,
+            );
+            let entry_off = builder.ins().imul(slot_idx_ptr, entry_size);
+            let entry_ptr = builder.ins().iadd(table_ptr, entry_off);
+            let slot_iter = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                entry_ptr,
+                offset_of!(crate::heap::FastArrayIter, iter_bits) as i32,
+            );
+            let slot_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, slot_iter, 0);
+            let slot_eq = builder.ins().icmp(IntCC::Equal, slot_iter, iter_v);
+            let slot_hit = builder.ins().band(slot_nz, slot_eq);
+            builder.ins().brif(slot_hit, hit_blk, &[], miss_blk, &[]);
+
+            builder.switch_to_block(hit_blk);
+            builder.seal_block(hit_blk);
+            let arr_v = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                entry_ptr,
+                offset_of!(crate::heap::FastArrayIter, array_bits) as i32,
+            );
+            let idx_v = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                entry_ptr,
+                offset_of!(crate::heap::FastArrayIter, index) as i32,
+            );
+            let zero_i64 = builder.ins().iconst(types::I64, 0);
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                zero_i64,
+                entry_ptr,
+                offset_of!(crate::heap::FastArrayIter, iter_bits) as i32,
+            );
+            let kind_arr = builder
+                .ins()
+                .iconst(types::I8, i64::from(crate::jit::runtime::FAST_ITER_ARRAY));
+            builder.def_var(slot.kind_var, kind_arr);
+            builder.def_var(slot.arr_var, arr_v);
+            builder.def_var(slot.idx_var, idx_v);
+            builder.ins().jump(next_blk, &[]);
+
+            builder.switch_to_block(miss_blk);
+            builder.seal_block(miss_blk);
+            builder.def_var(slot.kind_var, z8);
+            builder.def_var(slot.arr_var, undef);
+            builder.def_var(slot.idx_var, z32);
+            builder.ins().jump(next_blk, &[]);
+
+            builder.switch_to_block(next_blk);
+            builder.seal_block(next_blk);
+        } else {
+            builder.def_var(slot.kind_var, z8);
+            builder.def_var(slot.arr_var, undef);
+            builder.def_var(slot.idx_var, z32);
+        }
     }
     builder.ins().jump(start_block, &[]);
 

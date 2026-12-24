@@ -306,3 +306,53 @@ for (let w = 0; w < 100; w++) {
     );
     Ok(())
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn recreated_bind_and_apply_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    realm.eval(
+        r#"
+function outer(base, n) {
+  function f(a, b) {
+    return a + b;
+  }
+  const g = f.bind(null, base);
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    s += g(i) + f.apply(null, [i, base]);
+  }
+  return s;
+}
+for (let w = 0; w < 60; w++) {
+  outer(1, 30);
+}
+"#,
+    )?;
+    let before_bound = realm.stats().jit_slow_bound_call;
+    let before_apply = realm.stats().jit_slow_apply;
+    let r1 = realm.eval("outer(1, 2000)")?;
+    let r2 = realm.eval("outer(5, 2000)")?;
+    let delta_bound = realm
+        .stats()
+        .jit_slow_bound_call
+        .saturating_sub(before_bound);
+    let delta_apply = realm.stats().jit_slow_apply.saturating_sub(before_apply);
+    // 2 * sum_{i=0}^{1999} (i + 1) = 2 * 2001000 = 4002000
+    assert_eq!(realm.format_value(r1), "4002000");
+    // 2 * sum_{i=0}^{1999} (i + 5) = 2 * 2009000 = 4018000
+    assert_eq!(realm.format_value(r2), "4018000");
+    assert!(
+        delta_bound < 40,
+        "expected < 40 slow bound call entries (< 1% of 4000), got {delta_bound}"
+    );
+    assert!(
+        delta_apply < 40,
+        "expected < 40 slow apply entries (< 1% of 4000), got {delta_apply}"
+    );
+    Ok(())
+}

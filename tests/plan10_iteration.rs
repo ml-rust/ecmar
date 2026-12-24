@@ -352,7 +352,7 @@ function sumForOf(a) {
   }
   return s;
 }
-for (let w = 0; w < 100; w++) {
+for (let w = 0; w < 1000; w++) {
   sumForOf(arr);
 }
 "#,
@@ -375,4 +375,138 @@ total
         "expected < 20 slow iter_step entries (< 1% of 2000 steps), got {delta}"
     );
     Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn pair_destructure_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    realm.eval(
+        r#"
+var p = [1, 2];
+function row() {
+  var s = 0;
+  for (var i = 0; i < 30; i++) {
+    var [c, d] = p;
+    s += c + d;
+  }
+  return s;
+}
+for (var w = 0; w < 20; w++) {
+  row();
+}
+"#,
+    )?;
+    let before = realm.stats().jit_slow_iter_step;
+    let out = realm.eval(
+        r#"
+var total = 0;
+for (var i = 0; i < 200; i++) {
+  total += row();
+}
+total
+"#,
+    )?;
+    let after = realm.stats().jit_slow_iter_step;
+    let delta = after.saturating_sub(before);
+    // 200 * 30 * (1 + 2) = 18000
+    assert_eq!(realm.format_value(out), "18000");
+    assert!(
+        delta < 60,
+        "expected < 60 slow iter_step entries (< 1% of 6000 destructures), got {delta}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn osr_for_of_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    let before = realm.stats().jit_slow_iter_step;
+    let out = realm.eval(
+        r#"
+function osrSum() {
+  var a = new Array(2000).fill(1);
+  var s = 0;
+  for (var x of a) {
+    s += x;
+  }
+  return s;
+}
+osrSum()
+"#,
+    )?;
+    let after = realm.stats().jit_slow_iter_step;
+    let delta = after.saturating_sub(before);
+    assert_eq!(realm.format_value(out), "2000");
+    assert!(
+        delta < 20,
+        "expected < 20 slow iter_step entries (< 1% of 2000 steps), got {delta}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn osr_for_of_exception_and_break_close_iterator() -> EcmaResult<()> {
+    let src = r#"
+        function runThrow() {
+            var closed = 0;
+            var it = {
+                i: 0,
+                [Symbol.iterator]() { return this; },
+                next() {
+                    if (this.i++ < 2000) return { value: this.i, done: false };
+                    return { done: true };
+                },
+                return() {
+                    closed++;
+                    return { done: true };
+                }
+            };
+            var threw = false;
+            var sum = 0;
+            try {
+                for (var x of it) {
+                    sum += x;
+                    if (x === 1500) throw new Error("boom");
+                }
+            } catch (e) {
+                threw = e.message === "boom";
+            }
+            return threw + ":" + closed + ":" + sum;
+        }
+        function runBreak() {
+            var closed = 0;
+            var it = {
+                i: 0,
+                [Symbol.iterator]() { return this; },
+                next() {
+                    if (this.i++ < 2000) return { value: this.i, done: false };
+                    return { done: true };
+                },
+                return() {
+                    closed++;
+                    return { done: true };
+                }
+            };
+            var sum = 0;
+            for (var x of it) {
+                sum += x;
+                if (x === 1500) break;
+            }
+            return closed + ":" + sum;
+        }
+        runThrow() + "|" + runBreak();
+    "#;
+    // sum(1..=1500) = 1500 * 1501 / 2 = 1125750
+    assert_all_modes(src, "true:1:1125750|1:1125750")
 }

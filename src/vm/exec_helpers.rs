@@ -4268,7 +4268,12 @@ impl Vm {
                     crate::jit::bg::BgJobKind::WholeFn { proto_id } => {
                         if let Some(Some(entry)) = self.jit_table.get_mut(*proto_id as usize) {
                             entry.recompile_count = entry.recompile_count.saturating_add(1);
-                            if entry.recompile_count >= MAX_JIT_RECOMPILES && res.optimize {
+                            let limit = if entry.tier == JitCodeTier::Baseline {
+                                8
+                            } else {
+                                MAX_JIT_RECOMPILES
+                            };
+                            if entry.recompile_count >= limit && res.optimize {
                                 entry.optimized = true;
                             }
                         }
@@ -4287,7 +4292,12 @@ impl Vm {
                         };
                         if let Some(entry) = entry {
                             entry.recompile_count = entry.recompile_count.saturating_add(1);
-                            if entry.recompile_count >= MAX_JIT_RECOMPILES && res.optimize {
+                            let limit = if !entry.optimized {
+                                8
+                            } else {
+                                MAX_JIT_RECOMPILES
+                            };
+                            if entry.recompile_count >= limit && res.optimize {
                                 entry.optimized = true;
                             }
                         }
@@ -4338,7 +4348,7 @@ impl Vm {
                     .is_some_and(|entry| {
                         entry.disabled
                             || (entry.optimized && !res.optimize)
-                            || res.ic_epoch < entry.compiled_ic_epoch
+                            || (entry.optimized && res.ic_epoch < entry.compiled_ic_epoch)
                     }),
                 crate::jit::bg::BgJobKind::Osr {
                     proto_id,
@@ -4355,7 +4365,7 @@ impl Vm {
                     entry.is_some_and(|e| {
                         e.disabled
                             || (e.optimized && !res.optimize)
-                            || res.ic_epoch < e.compiled_ic_epoch
+                            || (e.optimized && res.ic_epoch < e.compiled_ic_epoch)
                     })
                 }
             };
@@ -4600,13 +4610,6 @@ impl Vm {
         if self.frames.get(frame_idx).is_none() {
             return OsrOutcome::Skip;
         };
-        let has_try = self
-            .frames
-            .extras(frame_idx)
-            .is_some_and(|e| !e.try_stack.is_empty());
-        if has_try {
-            return OsrOutcome::Skip;
-        }
         let boxed_key: Option<Box<[u16]>> = None;
         let Some((proto_ic_epoch, is_large_fn)) = self
             .protos
@@ -4853,7 +4856,11 @@ impl Vm {
             } else if needs_tier_up {
                 let mut osr_boxed = boxed.to_vec();
                 osr_boxed.extend(self.collect_captured_local_regs(proto_id));
-                if !self.sync_jit {
+                let use_sync_tier2 = self.sync_jit
+                    || (!is_large_fn
+                        && self.frames.len() <= 1
+                        && self.can_spend_sync_tier2_budget());
+                if !use_sync_tier2 {
                     self.enqueue_bg_compile(
                         crate::jit::bg::BgJobKind::Osr {
                             proto_id,
@@ -5259,7 +5266,11 @@ impl Vm {
                 }
             } else if needs_tier_up {
                 let osr_boxed = self.collect_captured_local_regs(proto_id);
-                if !self.sync_jit {
+                let use_sync_tier2 = self.sync_jit
+                    || (!is_large_fn
+                        && self.frames.len() <= 1
+                        && self.can_spend_sync_tier2_budget());
+                if !use_sync_tier2 {
                     self.enqueue_bg_compile(
                         crate::jit::bg::BgJobKind::Osr {
                             proto_id,
@@ -5450,6 +5461,19 @@ impl Vm {
         };
         self.heap.enable_fast_meta();
         self.ensure_jit_reg_headroom();
+        if (self.iteration_intact & Self::ITER_INTACT_ARRAY) != 0 && self.array_props.is_empty() {
+            let end = reg_base.saturating_add(reg_count).min(self.reg_stack.len());
+            for idx in reg_base..end {
+                if let Some(iter_h) = self.reg_stack[idx].as_handle()
+                    && iter_h.kind() == HeapKind::Iterator
+                    && let Some(it) = self.heap.iterator(iter_h)
+                    && let crate::heap::IteratorSource::Array { array, index } = it.source
+                    && let Ok(idx_u32) = u32::try_from(index)
+                {
+                    self.record_fast_array_iter_at(iter_h, array, idx_u32);
+                }
+            }
+        }
         let tier_up_capped = is_unopt_osr && !is_large_fn;
         let baseline_osr_budget = if tier_up_capped {
             BASELINE_OSR_TIER_UP_SLICE
@@ -5531,7 +5555,11 @@ impl Vm {
                 restore_frame(self, resume_pc);
                 if tier_up_capped && ctx_baseline_osr_budget == 0 && ctx_fuel != 0 {
                     self.add_proto_backedge_work(proto_id, BASELINE_OSR_TIER_UP_SLICE as u32);
-                    if !self.sync_jit {
+                    let use_sync_tier2 = self.sync_jit
+                        || (!is_large_fn
+                            && self.frames.len() <= 1
+                            && self.can_spend_sync_tier2_budget());
+                    if !use_sync_tier2 {
                         let should_enqueue = match &boxed_key {
                             Some(boxed) => self
                                 .osr_boxed_cache
@@ -5759,6 +5787,17 @@ impl Vm {
         }
         let idx = proto_id as usize;
         if self.jit_table.get(idx).and_then(Option::as_ref).is_some() {
+            return;
+        }
+        if self
+            .osr_unboxed_cache
+            .iter()
+            .any(|(&(p, _), e)| p == proto_id && e.optimized)
+            || self
+                .osr_boxed_cache
+                .iter()
+                .any(|(&(p, _, _), e)| p == proto_id && e.optimized)
+        {
             return;
         }
         // If this function already ran via Baseline OSR, let its next call
