@@ -1819,6 +1819,87 @@ impl Vm {
         self.exec_new_with_target(ctor, args, None)
     }
 
+    /// Executes `OpCode::New` at `(caller_proto_id, pc)` and updates its [`crate::ic::ConstructIc`].
+    pub(crate) fn exec_new_at_site(
+        &mut self,
+        caller_proto_id: u32,
+        pc: u32,
+        ctor: JsValue,
+        args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        let candidate = ctor
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::Function)
+            .and_then(|ch| {
+                let func = self.heap.func(ch)?;
+                let proto_id = func.proto_id();
+                let is_derived = func.super_ctor().is_some();
+                let is_non_ctor = func.is_async()
+                    || func.is_generator()
+                    || self.is_non_ctor_closure(func)
+                    || self
+                        .protos
+                        .get(proto_id as usize)
+                        .is_some_and(|p| p.is_arrow || p.is_async || p.is_generator);
+                if is_derived || is_non_ctor {
+                    None
+                } else {
+                    Some((ch, proto_id))
+                }
+            });
+        let result = self.exec_new_with_target(ctor, args, None)?;
+        let Some((ch, target_proto_id)) = candidate else {
+            if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
+                caller.clear_construct_ic(pc);
+            }
+            return Ok(result);
+        };
+        let proto_handle = self
+            .heap
+            .func(ch)
+            .and_then(|f| f.prototype())
+            .filter(|h| h.kind() == HeapKind::Object);
+        let Some(ph) = proto_handle else {
+            if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
+                caller.clear_construct_ic(pc);
+            }
+            return Ok(result);
+        };
+        let callee_bits = ctor.to_bits();
+        let prototype_bits = JsValue::from_handle(ph).to_bits();
+        let epoch = self.proto_epoch;
+        let result_slots = result
+            .as_handle()
+            .filter(|rh| rh.kind() == HeapKind::Object)
+            .and_then(|rh| {
+                let obj = self.heap.obj(rh)?;
+                if obj.proto() == Some(ph) {
+                    Some(self.shapes.get(obj.shape())?.slot_count())
+                } else {
+                    None
+                }
+            });
+        let mut added = 0usize;
+        if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
+            let (_changed, ext) = caller.record_construct_ic(
+                pc,
+                callee_bits,
+                target_proto_id,
+                prototype_bits,
+                crate::ShapeId::ROOT,
+                epoch,
+            );
+            added = ext;
+            if let Some(slots) = result_slots {
+                caller.observe_construct_slot_count(pc, callee_bits, slots);
+            }
+        }
+        if added > 0 {
+            self.add_proto_external_bytes(caller_proto_id as usize, added);
+        }
+        Ok(result)
+    }
+
     /// Executes constructor invocation with an optional explicit `new.target`.
     pub(crate) fn exec_new_with_target(
         &mut self,

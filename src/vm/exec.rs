@@ -3115,6 +3115,8 @@ impl Vm {
                 base,
                 argc,
             } => {
+                let caller_proto_id = self.frames[frame_idx].proto_id;
+                let pc = self.frames[frame_idx].ip.saturating_sub(1) as u32;
                 let ctor = self.read_reg(frame_idx, callee);
                 let n = argc as usize;
                 let out = if n <= INLINE_ARGS_CAP {
@@ -3122,10 +3124,10 @@ impl Vm {
                     for (i, slot) in buf[..n].iter_mut().enumerate() {
                         *slot = self.read_reg(frame_idx, base + i as u16);
                     }
-                    self.exec_new(ctor, &buf[..n])?
+                    self.exec_new_at_site(caller_proto_id, pc, ctor, &buf[..n])?
                 } else {
                     let args = self.take_reg_args(frame_idx, base, argc);
-                    let res = self.exec_new(ctor, &args);
+                    let res = self.exec_new_at_site(caller_proto_id, pc, ctor, &args);
                     self.give_args(args);
                     res?
                 };

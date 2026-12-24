@@ -66,6 +66,106 @@ impl DictReadIc {
     }
 }
 
+/// Maximum number of constructor instances sampled to learn `ConstructIc::learned_slot_cap`.
+pub const MAX_CONSTRUCT_SAMPLES: u8 = 4;
+
+/// Maximum learned property slot count cached on a [`ConstructIc`].
+pub const MAX_CONSTRUCT_SLOT_CAP: usize = 64;
+
+/// Inline cache for a single `OpCode::New` site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstructIc {
+    /// Weak raw NaN-boxed `JsValue` bits of the constructor handle (`0` when empty/cleared).
+    pub callee_bits: u64,
+    /// `FunctionProto` index of the cached constructor.
+    pub proto_id: u32,
+    /// Weak raw NaN-boxed `JsValue` bits of the constructor's `prototype` object (`0` when empty/cleared).
+    pub prototype_bits: u64,
+    /// Initial hidden class of newly constructed ordinary instances.
+    pub initial_shape: ShapeId,
+    /// Learned final property count from the first few constructed instances.
+    pub learned_slot_cap: u16,
+    /// Number of instances observed for learning `learned_slot_cap`.
+    pub samples: u8,
+    /// `Vm::proto_epoch` at which this IC was validated (`u64::MAX` when empty/cleared).
+    pub proto_epoch: u64,
+}
+
+impl ConstructIc {
+    /// Empty or GC-cleared construct IC.
+    pub const EMPTY: Self = Self {
+        callee_bits: 0,
+        proto_id: 0,
+        prototype_bits: 0,
+        initial_shape: ShapeId::ROOT,
+        learned_slot_cap: 0,
+        samples: 0,
+        proto_epoch: u64::MAX,
+    };
+
+    /// Returns `true` if this IC holds a live validated constructor target.
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        self.callee_bits != 0 && self.prototype_bits != 0 && self.proto_epoch != u64::MAX
+    }
+
+    /// Clears this IC to [`Self::EMPTY`].
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::EMPTY;
+    }
+
+    /// Returns the arena header `word1_proto` index for the cached constructor prototype.
+    #[inline]
+    pub fn prototype_idx(&self) -> u32 {
+        JsValue::from_bits(self.prototype_bits)
+            .as_handle()
+            .map_or(0, Handle::index)
+    }
+
+    /// Records a constructor target. Preserves `learned_slot_cap` when the same target and epoch hit.
+    /// Returns `true` if the IC target changed.
+    pub fn record(
+        &mut self,
+        callee_bits: u64,
+        proto_id: u32,
+        prototype_bits: u64,
+        initial_shape: ShapeId,
+        proto_epoch: u64,
+    ) -> bool {
+        if self.callee_bits == callee_bits
+            && self.proto_id == proto_id
+            && self.prototype_bits == prototype_bits
+            && self.initial_shape == initial_shape
+            && self.proto_epoch == proto_epoch
+        {
+            return false;
+        }
+        self.callee_bits = callee_bits;
+        self.proto_id = proto_id;
+        self.prototype_bits = prototype_bits;
+        self.initial_shape = initial_shape;
+        self.learned_slot_cap = 0;
+        self.samples = 0;
+        self.proto_epoch = proto_epoch;
+        true
+    }
+
+    /// Observes a constructed instance's final slot count during warmup.
+    /// Returns `true` if `learned_slot_cap` increased.
+    pub fn observe_slot_count(&mut self, slot_count: usize) -> bool {
+        if !self.is_valid() || self.samples >= MAX_CONSTRUCT_SAMPLES {
+            return false;
+        }
+        self.samples = self.samples.saturating_add(1);
+        let capped = slot_count.min(MAX_CONSTRUCT_SLOT_CAP) as u16;
+        if capped > self.learned_slot_cap {
+            self.learned_slot_cap = capped;
+            return true;
+        }
+        false
+    }
+}
 /// Inline cache for a single `OpCode::Instanceof` site (up to [`MAX_POLY_ENTRIES`] entries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstanceofIc {

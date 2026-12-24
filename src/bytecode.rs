@@ -1178,6 +1178,8 @@ pub struct FunctionProto {
     pub instanceof_ics: Vec<(u32, crate::ic::InstanceofIc)>,
     /// Lazily populated per-IC-index dictionary-read inline caches `(ic_idx, ic)`.
     pub dict_read_ics: Vec<(u32, crate::ic::DictReadIc)>,
+    /// Lazily populated per-PC construct inline caches `(pc, ic)`.
+    pub construct_ics: Vec<(u32, crate::ic::ConstructIc)>,
     /// Whether this prototype contains at least one `OpCode::LoopBack` (populated at Tier-1 promotion).
     pub has_loop: bool,
     /// Deferred AST body awaiting first-call bytecode compilation.
@@ -1229,6 +1231,7 @@ impl Default for FunctionProto {
             index_feedback: Vec::new(),
             instanceof_ics: Vec::new(),
             dict_read_ics: Vec::new(),
+            construct_ics: Vec::new(),
             has_loop: false,
             lazy_body: None,
             eval_allow_super_property: false,
@@ -1387,6 +1390,7 @@ impl FunctionProto {
             + self.index_feedback.capacity() * std::mem::size_of::<u16>()
             + self.instanceof_ics.capacity() * std::mem::size_of::<(u32, crate::ic::InstanceofIc)>()
             + self.dict_read_ics.capacity() * std::mem::size_of::<(u32, crate::ic::DictReadIc)>()
+            + self.construct_ics.capacity() * std::mem::size_of::<(u32, crate::ic::ConstructIc)>()
     }
 
     /// Builds a minimal snapshot for background JIT compilation, sharing immutable `Arc` data
@@ -1423,6 +1427,11 @@ impl FunctionProto {
         } else {
             self.dict_read_ics.clone()
         };
+        let construct_ics = if self.construct_ics.is_empty() {
+            Vec::new()
+        } else {
+            self.construct_ics.clone()
+        };
         Self {
             name: None,
             param_count: self.param_count,
@@ -1448,6 +1457,7 @@ impl FunctionProto {
             index_feedback,
             instanceof_ics,
             dict_read_ics,
+            construct_ics,
             has_loop: self.has_loop,
             call_flags: self.call_flags & !CALL_FLAG_LAZY,
             lazy_body: None,
@@ -1526,6 +1536,86 @@ impl FunctionProto {
         (true, added)
     }
 
+    /// Looks up the construct inline cache for bytecode index `pc`.
+    #[inline]
+    pub fn construct_ic(&self, pc: u32) -> Option<&crate::ic::ConstructIc> {
+        self.construct_ics
+            .iter()
+            .find(|(p, _)| *p == pc)
+            .map(|(_, ic)| ic)
+    }
+
+    /// Records a [`crate::ic::ConstructIc`] target at `pc`.
+    /// Returns `(changed, added_heap_bytes)`.
+    pub fn record_construct_ic(
+        &mut self,
+        pc: u32,
+        callee_bits: u64,
+        proto_id: u32,
+        prototype_bits: u64,
+        initial_shape: crate::shape::ShapeId,
+        proto_epoch: u64,
+    ) -> (bool, usize) {
+        if let Some((_, ic)) = self.construct_ics.iter_mut().find(|(p, _)| *p == pc) {
+            let changed = ic.record(
+                callee_bits,
+                proto_id,
+                prototype_bits,
+                initial_shape,
+                proto_epoch,
+            );
+            if changed {
+                self.ic_epoch = self.ic_epoch.wrapping_add(1);
+            }
+            return (changed, 0);
+        }
+        let old_cap = self.construct_ics.capacity();
+        let mut ic = crate::ic::ConstructIc::EMPTY;
+        ic.record(
+            callee_bits,
+            proto_id,
+            prototype_bits,
+            initial_shape,
+            proto_epoch,
+        );
+        self.construct_ics.push((pc, ic));
+        let new_cap = self.construct_ics.capacity();
+        let added =
+            new_cap.saturating_sub(old_cap) * std::mem::size_of::<(u32, crate::ic::ConstructIc)>();
+        self.ic_epoch = self.ic_epoch.wrapping_add(1);
+        (true, added)
+    }
+
+    /// Observes a constructed instance's final slot count for `pc` / `callee_bits`.
+    pub fn observe_construct_slot_count(
+        &mut self,
+        pc: u32,
+        callee_bits: u64,
+        slot_count: usize,
+    ) -> bool {
+        if let Some((_, ic)) = self.construct_ics.iter_mut().find(|(p, _)| *p == pc)
+            && ic.callee_bits == callee_bits
+        {
+            let grew = ic.observe_slot_count(slot_count);
+            if grew {
+                self.ic_epoch = self.ic_epoch.wrapping_add(1);
+            }
+            return grew;
+        }
+        false
+    }
+
+    /// Clears the construct inline cache at `pc` if present.
+    pub fn clear_construct_ic(&mut self, pc: u32) -> bool {
+        if let Some((_, ic)) = self.construct_ics.iter_mut().find(|(p, _)| *p == pc)
+            && ic.is_valid()
+        {
+            ic.clear();
+            self.ic_epoch = self.ic_epoch.wrapping_add(1);
+            return true;
+        }
+        false
+    }
     /// Looks up the dictionary-read inline cache for property IC index `ic_idx`.
     #[inline]
     pub fn dict_read_ic(&self, ic_idx: u32) -> Option<&crate::ic::DictReadIc> {

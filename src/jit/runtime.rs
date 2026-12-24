@@ -931,7 +931,11 @@ pub extern "C" fn jit_construct(
         JsValue::undefined().to_bits(),
         pc,
         roots,
-        |vm, _proto_id| Ok(vm.exec_new(callee, &roots[1..])?.to_bits()),
+        |vm, proto_id| {
+            Ok(vm
+                .exec_new_at_site(proto_id, pc, callee, &roots[1..])?
+                .to_bits())
+        },
     )
 }
 

@@ -6038,10 +6038,25 @@ impl Vm {
                     cleared_dict_ic = true;
                 }
             }
-            if cleared_instanceof_ic || cleared_dict_ic {
+            let mut cleared_construct_ic = false;
+            for (_, ic) in &mut proto.construct_ics {
+                if ic.is_valid() {
+                    let callee_dead = JsValue::from_bits(ic.callee_bits)
+                        .as_handle()
+                        .is_some_and(|h| !self.heap.is_live(h));
+                    let proto_dead = JsValue::from_bits(ic.prototype_bits)
+                        .as_handle()
+                        .is_some_and(|h| !self.heap.is_live(h));
+                    if callee_dead || proto_dead {
+                        ic.clear();
+                        cleared_construct_ic = true;
+                    }
+                }
+            }
+            if cleared_instanceof_ic || cleared_dict_ic || cleared_construct_ic {
                 cleared_proto_ic = true;
             }
-            if cleared_call_ic || cleared_instanceof_ic || cleared_dict_ic {
+            if cleared_call_ic || cleared_instanceof_ic || cleared_dict_ic || cleared_construct_ic {
                 proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                 #[cfg(feature = "jit")]
                 {
