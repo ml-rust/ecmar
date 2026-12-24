@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::fxhash::{FxHashMap, FxHasher};
 
-/// Maximum default byte budget for cached scripts (32 MiB).
-pub(crate) const MAX_SCRIPT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum default byte budget for cached scripts (64 MiB).
+pub(crate) const MAX_SCRIPT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Compilation entry kind distinguishing cache keys that share identical source text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -251,7 +251,7 @@ impl ScriptCache {
         entry.metadata_bytes
     }
 
-    /// Computes the byte cap for a given `max_heap_bytes` (`0` means unbounded -> 32 MiB).
+    /// Computes the byte cap for a given `max_heap_bytes` (`0` means unbounded -> 64 MiB).
     #[inline]
     pub(crate) fn cap_for_heap(max_heap_bytes: usize) -> usize {
         if max_heap_bytes == 0 {

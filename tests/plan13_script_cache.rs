@@ -754,7 +754,7 @@ fn script_cache_evicts_under_small_heap_limit() -> EcmaResult<()> {
         ..VmConfig::default()
     };
     let mut realm = new_realm(cfg, false)?;
-    let cap = (32 * 1024 * 1024).min(realm.max_heap_bytes() / 8);
+    let cap = (64 * 1024 * 1024).min(realm.max_heap_bytes() / 8);
     let pad = "a".repeat(4096);
     for i in 0..100 {
         let src = format!(

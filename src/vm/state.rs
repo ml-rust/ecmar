@@ -4448,18 +4448,19 @@ impl Vm {
 
     /// Evicts unused cached scripts (one-shot first, then oldest `last_used`) until
     /// total cached bytes fit under the cap (or no evictable entries remain).
+    /// Returns the number of evicted entries.
     fn evict_script_cache_with_liveness(
         &mut self,
         live_mask: Option<&[bool]>,
         force_all_unused: bool,
-    ) {
+    ) -> usize {
         if self.script_cache.is_empty() {
-            return;
+            return 0;
         }
         let cap = self.script_cache_cap();
         let mut total = self.script_cache_total_bytes();
         if !force_all_unused && total <= cap {
-            return;
+            return 0;
         }
         let target = if force_all_unused {
             0
@@ -4472,6 +4473,7 @@ impl Vm {
                 Some(mask) => mask.get(pid as usize).copied().unwrap_or(false),
                 None => self.frames.iter().any(|f| f.proto_id == pid),
             });
+        let mut evicted = 0usize;
         for (id, proto_ids, meta_bytes) in candidates {
             if !force_all_unused && total <= target {
                 break;
@@ -4482,11 +4484,13 @@ impl Vm {
             }
             if self.script_cache.remove(id) > 0 {
                 total = total.saturating_sub(freed);
+                evicted = evicted.saturating_add(1);
                 self.stats.script_cache_evictions =
                     self.stats.script_cache_evictions.saturating_add(1);
             }
         }
         self.sync_script_cache_bytes();
+        evicted
     }
 
     /// Fast cap check after inserting a new script into the cache.
@@ -7502,17 +7506,17 @@ impl Vm {
             .retain(|cid, _| live_continuations.contains(cid));
         let heap_before = self.heap.live_bytes().saturating_add(reclaimed);
         let ext_before = self.heap.external_bytes();
+        let max_heap = self.heap.max_heap_bytes();
+        let high_heap =
+            max_heap > 0 && self.heap.live_bytes() > max_heap.saturating_mul(7) / 8;
         let script_cap = self.script_cache_cap();
-        let under_pressure = self
-            .heap
-            .live_bytes()
-            .saturating_add(self.heap.external_bytes())
-            > script_cap;
-        if !self.script_cache.is_empty()
-            && (under_pressure || self.script_cache_total_bytes() > script_cap)
+        let evicted_scripts = if !self.script_cache.is_empty()
+            && (high_heap || self.script_cache_total_bytes() > script_cap)
         {
-            self.evict_script_cache_with_liveness(Some(&live_protos), under_pressure);
-        }
+            self.evict_script_cache_with_liveness(Some(&live_protos), high_heap)
+        } else {
+            0
+        };
         // Pin all prototypes belonging to remaining live ScriptCache entries (plus their
         // transitive `MakeClosure` children such as lazily materialized functions).
         if !self.script_cache.is_empty() {
@@ -7567,6 +7571,9 @@ impl Vm {
         self.stats.gc_full_count = self.stats.gc_full_count.saturating_add(1);
         self.stats.gc_full_time_ns = self.stats.gc_full_time_ns.saturating_add(elapsed_ns);
         self.stats.gc_last_full_live_bytes = self.heap.live_bytes();
+        if high_heap && evicted_scripts > 0 {
+            return reclaimed.saturating_add(self.collect_garbage_with_reason(reason));
+        }
         reclaimed
     }
 
@@ -7952,7 +7959,12 @@ impl Vm {
         if self.heap.over_limit() {
             self.collect_garbage_with_reason(GcReason::OverLimit);
             if self.heap.over_limit() {
-                return Err(EcmaError::OutOfMemory);
+                if self.evict_script_cache_with_liveness(None, true) > 0 {
+                    self.collect_garbage_with_reason(GcReason::OverLimit);
+                }
+                if self.heap.over_limit() {
+                    return Err(EcmaError::OutOfMemory);
+                }
             }
         }
         Ok(())

@@ -351,3 +351,55 @@ fn full_gc_trigger_scales_with_live_bytes_not_limit() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+/// 7. Plan 14 Item C: once live_bytes exceeds 7/8 of `max_heap_bytes` after a full GC,
+///    all unused cached scripts are evicted to free memory before hitting OOM.
+#[test]
+fn high_heap_over_seven_eighths_evicts_unused_scripts() -> EcmaResult<()> {
+    let max_heap_bytes = 16 * 1024 * 1024;
+    let config = VmConfig {
+        max_heap_bytes,
+        ..VmConfig::default()
+    };
+    let mut realm = new_realm(config, false)?;
+    let _ = realm.eval(
+        r#"
+        globalThis.WARM_SRC = "(function(){ function f(x){ return x + 1; } return f; })()";
+        var f1 = (0, eval)(globalThis.WARM_SRC);
+        f1(1);
+        var f2 = (0, eval)(globalThis.WARM_SRC);
+        f2(2);
+        f1 = null;
+        f2 = null;
+        "#,
+    )?;
+    realm.collect_garbage();
+    assert_eq!(
+        realm.stats().script_cache_evictions,
+        0,
+        "expected 0 evictions while heap is well below 7/8 of max_heap_bytes"
+    );
+
+    // Push live_bytes above 7/8 * 16 MiB = 14 MiB.
+    let _ = realm.eval(
+        r#"
+        globalThis.PRESSURE = [];
+        for (var i = 0; i < 15; i++) {
+            globalThis.PRESSURE.push(new Uint8Array(1024 * 1024));
+        }
+        "#,
+    )?;
+    assert!(
+        realm.live_bytes() > max_heap_bytes * 7 / 8,
+        "expected live_bytes > {} (7/8 cap), got {}",
+        max_heap_bytes * 7 / 8,
+        realm.live_bytes()
+    );
+    realm.collect_garbage();
+    let stats = realm.stats();
+    assert!(
+        stats.script_cache_evictions >= 1,
+        "expected unused warm script evicted when live_bytes > 7/8 max_heap_bytes, got {stats:?}"
+    );
+    Ok(())
+}
