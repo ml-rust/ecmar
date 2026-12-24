@@ -112,6 +112,21 @@ impl ConstructIc {
         self.callee_bits != 0 && self.prototype_bits != 0 && self.proto_epoch != u64::MAX
     }
 
+    /// Returns the cached `prototype_bits` if this IC is valid, matches `(callee_bits, proto_epoch)`,
+    /// and has finished sampling `learned_slot_cap`.
+    #[inline]
+    pub const fn settled_prototype_bits(&self, callee_bits: u64, proto_epoch: u64) -> Option<u64> {
+        if self.is_valid()
+            && self.callee_bits == callee_bits
+            && self.proto_epoch == proto_epoch
+            && self.samples >= MAX_CONSTRUCT_SAMPLES
+        {
+            Some(self.prototype_bits)
+        } else {
+            None
+        }
+    }
+
     /// Clears this IC to [`Self::EMPTY`].
     #[inline]
     pub fn clear(&mut self) {

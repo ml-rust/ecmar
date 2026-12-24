@@ -1827,6 +1827,26 @@ impl Vm {
         ctor: JsValue,
         args: &[JsValue],
     ) -> EcmaResult<JsValue> {
+        let result = self.exec_new_with_target(ctor, args, None)?;
+        let callee_bits = ctor.to_bits();
+        let epoch = self.proto_epoch;
+        if let Some(cached_proto_bits) = self
+            .protos
+            .get(caller_proto_id as usize)
+            .and_then(|caller| caller.construct_ic(pc))
+            .and_then(|ic| ic.settled_prototype_bits(callee_bits, epoch))
+        {
+            let current_proto_bits = ctor
+                .as_handle()
+                .filter(|h| h.kind() == HeapKind::Function)
+                .and_then(|ch| self.heap.func(ch))
+                .and_then(|f| f.prototype())
+                .filter(|h| h.kind() == HeapKind::Object)
+                .map(|h| JsValue::from_handle(h).to_bits());
+            if current_proto_bits == Some(cached_proto_bits) {
+                return Ok(result);
+            }
+        }
         let candidate = ctor
             .as_handle()
             .filter(|h| h.kind() == HeapKind::Function)
@@ -1847,7 +1867,6 @@ impl Vm {
                     Some((ch, proto_id, is_derived))
                 }
             });
-        let result = self.exec_new_with_target(ctor, args, None)?;
         let Some((ch, target_proto_id, is_derived)) = candidate else {
             if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
                 caller.clear_construct_ic(pc);
@@ -1865,9 +1884,7 @@ impl Vm {
             }
             return Ok(result);
         };
-        let callee_bits = ctor.to_bits();
         let prototype_bits = JsValue::from_handle(ph).to_bits();
-        let epoch = self.proto_epoch;
         let result_slots = result
             .as_handle()
             .filter(|rh| rh.kind() == HeapKind::Object)
@@ -1919,6 +1936,41 @@ impl Vm {
                 _ => None,
             })
             .unwrap_or(false);
+        let result = self.exec_new_with_target(parent_ctor, args, Some(new_target))?;
+        if is_native_builtin
+            && !new_target.is_undefined()
+            && let Some(new_h) = result.as_handle()
+            && new_h.kind() == HeapKind::Object
+            && let Some(op) = self
+                .get_property(new_target, "prototype")
+                .ok()
+                .and_then(|v| v.as_handle())
+                .filter(|h| h.kind() == HeapKind::Object)
+            && let Some(mut no) = self.heap.obj_mut(new_h)
+            && no.proto() != Some(op)
+        {
+            no.set_proto(Some(op));
+            self.mark_proto_chain_as_prototype(op);
+        }
+        let callee_bits = parent_ctor.to_bits();
+        let epoch = self.proto_epoch;
+        if let Some(cached_proto_bits) = self
+            .protos
+            .get(caller_proto_id as usize)
+            .and_then(|caller| caller.construct_ic(pc))
+            .and_then(|ic| ic.settled_prototype_bits(callee_bits, epoch))
+        {
+            let current_nt_proto_bits = new_target
+                .as_handle()
+                .filter(|h| h.kind() == HeapKind::Function)
+                .and_then(|h| self.heap.func(h))
+                .and_then(|f| f.prototype())
+                .filter(|h| h.kind() == HeapKind::Object)
+                .map(|h| JsValue::from_handle(h).to_bits());
+            if current_nt_proto_bits == Some(cached_proto_bits) {
+                return Ok(result);
+            }
+        }
         let candidate = parent_ctor
             .as_handle()
             .filter(|h| h.kind() == HeapKind::Function)
@@ -1946,31 +1998,13 @@ impl Vm {
                     .filter(|h| h.kind() == HeapKind::Object)?;
                 Some((proto_id, nt_proto))
             });
-        let result = self.exec_new_with_target(parent_ctor, args, Some(new_target))?;
-        if is_native_builtin
-            && !new_target.is_undefined()
-            && let Some(new_h) = result.as_handle()
-            && new_h.kind() == HeapKind::Object
-            && let Some(op) = self
-                .get_property(new_target, "prototype")
-                .ok()
-                .and_then(|v| v.as_handle())
-                .filter(|h| h.kind() == HeapKind::Object)
-            && let Some(mut no) = self.heap.obj_mut(new_h)
-            && no.proto() != Some(op)
-        {
-            no.set_proto(Some(op));
-            self.mark_proto_chain_as_prototype(op);
-        }
         let Some((parent_proto_id, nt_proto)) = candidate else {
             if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
                 caller.clear_construct_ic(pc);
             }
             return Ok(result);
         };
-        let callee_bits = parent_ctor.to_bits();
         let prototype_bits = JsValue::from_handle(nt_proto).to_bits();
-        let epoch = self.proto_epoch;
         let result_slots = result
             .as_handle()
             .filter(|rh| rh.kind() == HeapKind::Object)

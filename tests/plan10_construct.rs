@@ -141,6 +141,33 @@ ok + "|" + tags;
 }
 
 #[test]
+fn construct_replaced_prototype_after_ic_settled() -> EcmaResult<()> {
+    let script = r#"
+function C(x) {
+  this.x = x;
+}
+const p0 = { kind: "p0" };
+const p1 = { kind: "p1" };
+C.prototype = p0;
+let ok = true;
+for (let i = 0; i < 16; i++) {
+  const inst = new C(i);
+  ok = ok && Object.getPrototypeOf(inst) === p0 && inst.kind === "p0" && inst.x === i;
+}
+C.prototype = p1;
+for (let i = 0; i < 16; i++) {
+  const inst = new C(i);
+  ok = ok && Object.getPrototypeOf(inst) === p1 && inst.kind === "p1" && inst.x === i;
+}
+C.prototype = null;
+const fallback = new C(99);
+ok = ok && Object.getPrototypeOf(fallback) === Object.prototype && fallback.x === 99;
+ok;
+"#;
+    assert_all_modes(script, "true")
+}
+
+#[test]
 fn construct_return_value_overrides() -> EcmaResult<()> {
     let script = r#"
 const overrideObj = { kind: "obj" };
