@@ -530,6 +530,11 @@ fn obj_proto_define_accessor(
     let target_h = resolve_define_target(vm, this, "Object.defineProperty")?;
     if let Some(target_h) = target_h {
         apply_define_property(vm, target_h, &key, JsValue::from_handle(desc_obj))?;
+        if let Some(orig_h) = this.as_handle()
+            && orig_h != target_h
+        {
+            vm.on_proto_mutated(orig_h);
+        }
     }
     Ok(JsValue::undefined())
 }
@@ -2971,6 +2976,11 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
             ensure_fn_meta_prop(vm, target, target_h, &key)?;
             apply_define_property(vm, target_h, &key, desc)?;
         }
+        if let Some(orig_h) = target.as_handle()
+            && orig_h != target_h
+        {
+            vm.on_proto_mutated(orig_h);
+        }
     }
     Ok(target)
 }
@@ -4040,6 +4050,11 @@ fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
                     }
                 } else {
                     apply_define_property(vm, target_h, &key, desc_val)?;
+                }
+                if let Some(orig_h) = target.as_handle()
+                    && orig_h != target_h
+                {
+                    vm.on_proto_mutated(orig_h);
                 }
             }
         }

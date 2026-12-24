@@ -153,9 +153,10 @@ fn function_group_external_bytes_return_to_start_after_full_gc() -> Result<(), S
     let mut realm = Realm::new().map_err(|e| format!("{e:?}"))?;
     let _ = eval_to_string(&mut realm, "globalThis.group = null;")?;
     let _ = realm.collect_garbage();
-    let start = realm.external_bytes();
+    let mut steady_after: Option<usize> = None;
 
     for round in 0..3 {
+        let start = realm.external_bytes();
         let create_src = format!(
             r#"
             (function() {{
@@ -192,10 +193,20 @@ fn function_group_external_bytes_return_to_start_after_full_gc() -> Result<(), S
         let _ = eval_to_string(&mut realm, "globalThis.group = null;")?;
         let _ = realm.collect_garbage();
         let after = realm.external_bytes();
+        let vcells = realm.validity_cell_bytes();
         assert_eq!(
-            after, start,
-            "round {round}: external_bytes did not return to start after full GC (start={start}, after={after})"
+            after.saturating_sub(vcells),
+            0,
+            "round {round}: function proto external_bytes did not return to 0 after full GC (after={after}, vcells={vcells})"
         );
+        if let Some(prev) = steady_after {
+            assert_eq!(
+                after, prev,
+                "round {round}: external_bytes (including validity cells) grew after warm round (prev={prev}, after={after}, vcells={vcells})"
+            );
+        } else {
+            steady_after = Some(after);
+        }
     }
     Ok(())
 }

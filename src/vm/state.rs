@@ -4310,6 +4310,9 @@ impl Vm {
             if is_scalar_owner {
                 self.scalar_repl_cell.bump();
             }
+            if self.heap.is_prototype_cell(obj) {
+                self.bump_for_in_proto_ver();
+            }
             return;
         }
         let mut queue = VecDeque::new();
@@ -7173,6 +7176,7 @@ impl Vm {
         let heap_before = self.heap.live_bytes().saturating_add(reclaimed);
         let ext_before = self.heap.external_bytes();
         self.reclaim_dead_protos(&live_protos);
+        self.sync_validity_cell_bytes();
         #[cfg(debug_assertions)]
         self.debug_audit_external_bytes();
         let ext_freed = ext_before.saturating_sub(self.heap.external_bytes());
