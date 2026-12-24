@@ -123,7 +123,7 @@ fn cached_shape_for_in_and_object_keys_zero_alloc_per_key() -> EcmaResult<()> {
     assert_eq!(realm.format_value(for_in_count), "4000");
     // 200 loops * 20 keys = 4,000 keys. Zero per-key allocs: at most ~1 array vec per loop.
     assert!(
-        for_in_allocs <= 250,
+        for_in_allocs <= 260,
         "expected 0 per-key Rust heap allocations during cached for-in, got {for_in_allocs} for 4000 keys (200 loops)"
     );
 

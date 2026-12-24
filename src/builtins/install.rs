@@ -256,6 +256,12 @@ pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
     let Some(obj_proto) = vm.cur_realm.object_proto else {
         return Ok(());
     };
+    // Preserve the embedder's user heap headroom across deferred intrinsic allocation,
+    // matching `Realm::with_config`'s eager bootstrap accounting.
+    let prev_cap = vm.heap.max_heap_bytes();
+    let before_live = vm.heap.live_bytes();
+    vm.heap
+        .set_max_heap_bytes(prev_cap.saturating_add(4 * 1024 * 1024));
     let res = match bit {
         LAZY_TEMPORAL => {
             install_lazy_group(vm, LAZY_INTL)?;
@@ -292,6 +298,8 @@ pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
         }
         _ => Ok(()),
     };
+    let delta = vm.heap.live_bytes().saturating_sub(before_live);
+    vm.heap.set_max_heap_bytes(prev_cap.saturating_add(delta));
     if res.is_ok() {
         vm.bump_global_epoch();
     } else {

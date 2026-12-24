@@ -11488,6 +11488,11 @@ mod code_cache_limit_tests {
         }
         assert!(compiled_fn_count(realm.vm()) > 0);
 
+        // Mark compiled entries used so the initial clean-up clears `used = false`
+        // rather than evicting entries already marked unused during setup.
+        for entry in realm.vm_mut().jit_table.iter_mut().flatten() {
+            entry.used = true;
+        }
         // Initial clean-up clears `used = false` and records current full_gc_runs.
         realm.vm_mut().code_cache_full = true;
         realm.vm_mut().code_reclaim_ran_for_full_gc = None;
