@@ -21,6 +21,13 @@ use crate::gc::header::{encode_word1, word1_proto, word1_storage};
 use crate::gc::{Arena, CellFlags, Gc, HEADER_WORDS};
 use crate::value::{Handle, JsValue};
 
+/// Sentinel stored in header word 1's proto half when a function's
+/// `[[Prototype]]` is explicitly set to `null`.
+///
+/// Distinct from `0` (default `Function.prototype`) so JIT inline proto-IC
+/// checks (`word1_proto == 0`) miss without extra instructions.
+pub(crate) const PROTO_NULL_SENTINEL: u32 = u32::MAX;
+
 /// Word holding the `prototype` and `props` handles.
 const PROTOTYPE_PROPS: u32 = HEADER_WORDS;
 /// Word holding the `super_ctor` handle and the state bits.
@@ -246,7 +253,10 @@ pub(super) fn visit_edges<V: super::host::CellEdgeVisitor>(
 ) {
     use super::host::{EdgeDesc, RangeKind};
     let word1 = arena.read(cell, 1);
-    visitor.edge(EdgeDesc::Internal("prototype"), word1_proto(word1));
+    let proto = word1_proto(word1);
+    if proto != PROTO_NULL_SENTINEL {
+        visitor.edge(EdgeDesc::Internal("prototype"), proto);
+    }
     visitor.edge(EdgeDesc::Internal("context"), word1_storage(word1));
     let prototype_props = arena.read(cell, PROTOTYPE_PROPS);
     visitor.edge(EdgeDesc::Internal("fn_prototype"), prototype_props as u32);

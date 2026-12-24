@@ -948,6 +948,7 @@ impl Vm {
                     return None;
                 }
                 match func {
+                    Some(f) if f.has_null_proto() => None,
                     Some(f) => f.proto().or(self.function_proto).or(self.object_proto),
                     _ => self.function_proto.or(self.object_proto),
                 }
@@ -1025,7 +1026,11 @@ impl Vm {
                     {
                         return None;
                     }
-                    cur = f.proto().or(self.function_proto).or(self.object_proto);
+                    cur = if f.has_null_proto() {
+                        None
+                    } else {
+                        f.proto().or(self.function_proto).or(self.object_proto)
+                    };
                 }
                 _ => break,
             }
@@ -1113,6 +1118,7 @@ impl Vm {
                     return true;
                 }
                 match func {
+                    Some(f) if f.has_null_proto() => None,
                     Some(f) => f.proto().or(self.function_proto).or(self.object_proto),
                     _ => self.function_proto.or(self.object_proto),
                 }
@@ -1264,7 +1270,11 @@ impl Vm {
                     {
                         return true;
                     }
-                    cur = f.proto().or(self.function_proto).or(self.object_proto);
+                    cur = if f.has_null_proto() {
+                        None
+                    } else {
+                        f.proto().or(self.function_proto).or(self.object_proto)
+                    };
                 }
                 Some(CellRef::NativeFn(id)) => {
                     let nid = id.0;
@@ -1273,12 +1283,15 @@ impl Vm {
                     {
                         return true;
                     }
-                    cur = self
-                        .native_protos
-                        .get(&nid)
-                        .copied()
-                        .or(self.function_proto)
-                        .or(self.object_proto);
+                    cur = if self.native_null_protos.contains(&nid) {
+                        None
+                    } else {
+                        self.native_protos
+                            .get(&nid)
+                            .copied()
+                            .or(self.function_proto)
+                            .or(self.object_proto)
+                    };
                 }
                 _ => break,
             }
@@ -1329,6 +1342,9 @@ impl Vm {
                 if has_own {
                     return false;
                 }
+            }
+            if f.has_null_proto() {
+                return false;
             }
             match f.proto() {
                 Some(parent) => cur = parent,
@@ -1428,7 +1444,7 @@ impl Vm {
         let skip_has_instance = self
             .heap
             .func(ch)
-            .is_some_and(|f| f.props().is_none() && f.proto().is_none());
+            .is_some_and(|f| f.props().is_none() && f.proto().is_none() && !f.has_null_proto());
         if !skip_has_instance
             && let Some(has_inst_key) = has_inst_key
             && !self.inherits_default_has_instance(ch, has_inst_key)

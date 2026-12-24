@@ -1097,6 +1097,9 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         HeapKind::Context => None,
         HeapKind::Function => match vm.heap.func(h) {
             Some(f) => {
+                if f.has_null_proto() {
+                    return None;
+                }
                 let default = f
                     .proto()
                     .or(if f.is_async() && f.is_generator() {
@@ -4808,10 +4811,11 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
                 o.set_proto(proto);
             }
             Some(CellMut::Function(mut f)) => {
-                f.set_proto(proto);
                 if proto.is_some() {
+                    f.set_proto(proto);
                     vm.instance_protos.remove(&th);
                 } else {
+                    f.set_null_proto();
                     vm.instance_protos.insert(th, None);
                 }
             }

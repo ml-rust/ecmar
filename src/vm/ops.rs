@@ -590,7 +590,10 @@ impl Vm {
                 } else {
                     matches!(
                         self.heap.func(handle),
-                        Some(f) if f.props().is_none() && f.proto() == entry.expected_proto
+                        Some(f)
+                            if f.props().is_none()
+                                && !f.has_null_proto()
+                                && f.proto() == entry.expected_proto
                     )
                 }
             }
@@ -1972,18 +1975,26 @@ impl Vm {
                     }
                     return Ok(JsValue::undefined());
                 }
-                let (props, fn_proto, fn_proto_id, is_async, is_generator, has_ctor_proto) =
-                    match self.heap.func(handle) {
-                        Some(f) => (
-                            f.props(),
-                            f.proto(),
-                            f.proto_id(),
-                            f.is_async(),
-                            f.is_generator(),
-                            f.has_lazy_proto() || f.prototype().is_some(),
-                        ),
-                        _ => return Ok(JsValue::undefined()),
-                    };
+                let (
+                    props,
+                    fn_proto,
+                    fn_has_null_proto,
+                    fn_proto_id,
+                    is_async,
+                    is_generator,
+                    has_ctor_proto,
+                ) = match self.heap.func(handle) {
+                    Some(f) => (
+                        f.props(),
+                        f.proto(),
+                        f.has_null_proto(),
+                        f.proto_id(),
+                        f.is_async(),
+                        f.is_generator(),
+                        f.has_lazy_proto() || f.prototype().is_some(),
+                    ),
+                    _ => return Ok(JsValue::undefined()),
+                };
                 let is_virtual = name == "name"
                     || name == "length"
                     || ((name == "caller" || name == "arguments")
@@ -2057,10 +2068,14 @@ impl Vm {
                         .map_or(0, |p| p.param_count as i32);
                     return Ok(JsValue::from_int(param_count));
                 }
-                let walk_proto = fn_proto
-                    .or_else(|| self.fn_default_proto(is_async, is_generator))
-                    .or(self.object_proto);
-                if props.is_none() && !is_virtual {
+                let walk_proto = if fn_has_null_proto {
+                    None
+                } else {
+                    fn_proto
+                        .or_else(|| self.fn_default_proto(is_async, is_generator))
+                        .or(self.object_proto)
+                };
+                if walk_proto.is_some() && props.is_none() && !is_virtual {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
                         return res;
@@ -2143,7 +2158,9 @@ impl Vm {
                         };
                         return Ok(JsValue::from_int(len));
                     }
-                    if let Some(cp) = self.native_protos.get(&nid).copied() {
+                    if self.native_null_protos.contains(&nid) {
+                        next_proto = None;
+                    } else if let Some(cp) = self.native_protos.get(&nid).copied() {
                         next_proto = Some(cp);
                     }
                 }
@@ -3363,16 +3380,27 @@ impl Vm {
                     }
                     return Ok(());
                 }
-                let (props, fn_proto, is_async, is_generator) = match self.heap.func(handle) {
-                    Some(f) => (f.props(), f.proto(), f.is_async(), f.is_generator()),
-                    _ => return Ok(()),
-                };
+                let (props, fn_proto, fn_has_null_proto, is_async, is_generator) =
+                    match self.heap.func(handle) {
+                        Some(f) => (
+                            f.props(),
+                            f.proto(),
+                            f.has_null_proto(),
+                            f.is_async(),
+                            f.is_generator(),
+                        ),
+                        _ => return Ok(()),
+                    };
                 let setter_opt = match props.and_then(|p| self.find_own_accessor_setter(p, name)) {
                     Some(found) => found,
                     None => self.find_accessor_setter(
-                        fn_proto
-                            .or_else(|| self.fn_default_proto(is_async, is_generator))
-                            .or(self.object_proto),
+                        if fn_has_null_proto {
+                            None
+                        } else {
+                            fn_proto
+                                .or_else(|| self.fn_default_proto(is_async, is_generator))
+                                .or(self.object_proto)
+                        },
                         name,
                     ),
                 };

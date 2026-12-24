@@ -638,10 +638,20 @@ impl<'a> FnView<'a> {
         self.field(HandleField::SuperCtor)
     }
 
-    /// Returns the custom `[[Prototype]]` handle.
+    /// Returns the custom `[[Prototype]]` handle (`None` for both default and explicit `null`).
     #[inline]
     pub fn proto(self) -> Option<Handle> {
-        handle_from_cell(self.gc, self.gc.proto(self.cell))
+        let raw = self.gc.proto(self.cell);
+        if raw == fn_cell::PROTO_NULL_SENTINEL {
+            return None;
+        }
+        handle_from_cell(self.gc, raw)
+    }
+
+    /// Returns whether the function's `[[Prototype]]` was explicitly set to `null`.
+    #[inline]
+    pub fn has_null_proto(self) -> bool {
+        self.gc.proto(self.cell) == fn_cell::PROTO_NULL_SENTINEL
     }
 
     /// Returns the bound `this` of an arrow function.
@@ -793,16 +803,29 @@ impl FnViewMut<'_> {
         fn_cell::set_handle_field(self.gc, self.cell, HandleField::SuperCtor, ctor);
     }
 
-    /// Returns the custom `[[Prototype]]` handle.
+    /// Returns the custom `[[Prototype]]` handle (`None` for both default and explicit `null`).
     #[inline]
     pub fn proto(&self) -> Option<Handle> {
         self.view().proto()
+    }
+
+    /// Returns whether the function's `[[Prototype]]` was explicitly set to `null`.
+    #[inline]
+    pub fn has_null_proto(&self) -> bool {
+        self.view().has_null_proto()
     }
 
     /// Sets the custom `[[Prototype]]` handle.
     #[inline]
     pub fn set_proto(&mut self, proto: Option<Handle>) {
         self.gc.set_proto(self.cell, proto.map_or(0, Handle::index));
+    }
+
+    /// Marks the function's `[[Prototype]]` as explicitly `null` (distinct from default `0`).
+    #[inline]
+    pub fn set_null_proto(&mut self) {
+        self.gc
+            .set_proto_raw(self.cell, fn_cell::PROTO_NULL_SENTINEL);
     }
 
     /// Sets the bound `this` of an arrow function.

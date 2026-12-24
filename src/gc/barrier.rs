@@ -68,6 +68,12 @@ impl Gc {
         }
     }
 
+    /// Sets the proto field of `owner` to a non-handle sentinel without running the write barrier.
+    pub fn set_proto_raw(&mut self, owner: u32, proto: u32) {
+        let w1 = self.arena.read(owner, 1);
+        self.arena.write(owner, 1, word1_with_proto(w1, proto));
+    }
+
     /// Sets the out-of-line storage handle of `owner`.
     pub fn set_storage(&mut self, owner: u32, storage: u32) {
         let w1 = self.arena.read(owner, 1);

@@ -5248,7 +5248,11 @@ impl Vm {
                 }
                 HeapKind::Function => {
                     if let Some(mut f) = self.heap.func_mut(snap.target) {
-                        f.set_proto(snap.proto);
+                        if snap.proto.is_some() {
+                            f.set_proto(snap.proto);
+                        } else {
+                            f.set_null_proto();
+                        }
                     }
                     if snap.proto.is_some() {
                         self.instance_protos.remove(&snap.target);
