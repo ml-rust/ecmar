@@ -759,26 +759,79 @@ impl Vm {
     }
 
     #[inline]
+    fn try_load_proto_shape_slot(
+        &self,
+        handle: Handle,
+        proto_id: u32,
+        ic_idx: u16,
+    ) -> Option<JsValue> {
+        if handle.kind() != HeapKind::Object {
+            return None;
+        }
+        let ic = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.ic(ic_idx as usize))?;
+        let count = ic.proto_count();
+        let recv = self.heap.obj(handle)?;
+        if recv.is_dict() {
+            return None;
+        }
+        let recv_shape = recv.shape();
+        let proto_h = recv.proto()?;
+        if proto_h.kind() != HeapKind::Object {
+            return None;
+        }
+        let proto_obj = self.heap.obj(proto_h)?;
+        if proto_obj.is_dict() {
+            return None;
+        }
+        let proto_shape = proto_obj.shape();
+        for slot in &ic.proto_entries()[..count] {
+            if let Some(entry) = slot.as_ref()
+                && entry.getter.is_none()
+                && entry.receiver_kind == HeapKind::Object
+                && entry.receiver_shape == recv_shape
+                && entry.proto_shape == Some(proto_shape)
+            {
+                if proto_shape.has_accessor()
+                    && self
+                        .shapes
+                        .slot_attrs(proto_shape, entry.holder_slot)
+                        .is_accessor()
+                {
+                    return None;
+                }
+                return self.heap.get_object_slot(proto_h, entry.holder_slot);
+            }
+        }
+        None
+    }
+
+    #[inline]
     fn try_hit_proto_data_ic(
         &mut self,
         handle: Handle,
         proto_id: u32,
         ic_idx: u16,
     ) -> Option<JsValue> {
-        let (receiver_kind, receiver_shape, holder_handle, holder_slot) = {
-            let entry = self.find_matching_proto_ic(handle, proto_id, ic_idx)?;
-            if entry.getter.is_some() {
-                return None;
-            }
-            (
-                entry.receiver_kind,
-                entry.receiver_shape,
-                entry.holder_handle,
-                entry.holder_slot,
-            )
-        };
-        let val =
-            if receiver_kind == HeapKind::Function && holder_handle.kind() == HeapKind::Function {
+        let fast1 = self
+            .find_matching_proto_ic(handle, proto_id, ic_idx)
+            .and_then(|entry| {
+                if entry.getter.is_some() || entry.holder_handle.index() == 0 {
+                    return None;
+                }
+                Some((
+                    entry.receiver_kind,
+                    entry.receiver_shape,
+                    entry.holder_handle,
+                    entry.holder_slot,
+                ))
+            });
+        if let Some((receiver_kind, receiver_shape, holder_handle, holder_slot)) = fast1 {
+            let val = if receiver_kind == HeapKind::Function
+                && holder_handle.kind() == HeapKind::Function
+            {
                 let bag = self.heap.func(handle)?.props()?;
                 let bag_obj = self.heap.obj(bag)?;
                 if bag_obj.is_dict() || bag_obj.shape() != receiver_shape {
@@ -806,6 +859,10 @@ impl Vm {
                     _ => return None,
                 }
             };
+            self.stats.ic_hits += 1;
+            return Some(val);
+        }
+        let val = self.try_load_proto_shape_slot(handle, proto_id, ic_idx)?;
         self.stats.ic_hits += 1;
         Some(val)
     }
@@ -826,6 +883,7 @@ impl Vm {
             receiver_kind: HeapKind::Function,
             receiver_shape: bag_shape,
             expected_proto: fn_proto,
+            proto_shape: None,
             holder_handle: handle,
             holder_slot: slot,
             getter: None,
@@ -891,11 +949,23 @@ impl Vm {
             },
             _ => (None, false, None),
         };
+        let proto_shape = if handle.kind() == HeapKind::Object
+            && getter.is_none()
+            && Some(holder_handle) == expected_proto
+        {
+            self.heap
+                .obj(holder_handle)
+                .filter(|o| !o.is_dict())
+                .map(|o| o.shape())
+        } else {
+            None
+        };
         let cell = self.validity_cell_guard_for(expected_proto);
         let entry = crate::ic::ProtoIcEntry {
             receiver_kind: handle.kind(),
             receiver_shape,
             expected_proto,
+            proto_shape,
             holder_handle,
             holder_slot,
             getter,
@@ -1048,24 +1118,30 @@ impl Vm {
             }
         }
         // Prototype-chain data-slot fast path.
-        let (holder_handle, holder_slot) = {
-            let entry = self.find_matching_proto_ic(handle, proto_id, ic_idx)?;
-            if entry.getter.is_some() {
-                return None;
-            }
-            (entry.holder_handle, entry.holder_slot)
-        };
-        let val = match self.heap.obj(holder_handle) {
-            Some(h) if !h.is_dict() => {
-                if h.shape().has_accessor()
-                    && self.shapes.slot_attrs(h.shape(), holder_slot).is_accessor()
-                {
+        if let Some((holder_handle, holder_slot)) = self
+            .find_matching_proto_ic(handle, proto_id, ic_idx)
+            .and_then(|entry| {
+                if entry.getter.is_some() || entry.holder_handle.index() == 0 {
                     return None;
                 }
-                self.heap.get_object_slot(holder_handle, holder_slot)?
-            }
-            _ => return None,
-        };
+                Some((entry.holder_handle, entry.holder_slot))
+            })
+        {
+            let val = match self.heap.obj(holder_handle) {
+                Some(h) if !h.is_dict() => {
+                    if h.shape().has_accessor()
+                        && self.shapes.slot_attrs(h.shape(), holder_slot).is_accessor()
+                    {
+                        return None;
+                    }
+                    self.heap.get_object_slot(holder_handle, holder_slot)?
+                }
+                _ => return None,
+            };
+            self.stats.ic_hits += 1;
+            return Some(val);
+        }
+        let val = self.try_load_proto_shape_slot(handle, proto_id, ic_idx)?;
         self.stats.ic_hits += 1;
         Some(val)
     }

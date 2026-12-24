@@ -104,7 +104,7 @@ impl ConstructIc {
     /// Empty or GC-cleared construct IC.
     pub const EMPTY: Self = Self {
         callee_bits: 0,
-        proto_id: 0,
+        proto_id: u32::MAX,
         prototype_bits: 0,
         initial_shape: ShapeId::ROOT,
         learned_slot_cap: 0,
@@ -119,6 +119,20 @@ impl ConstructIc {
         self.callee_bits != 0
             && self.prototype_bits != 0
             && self.cell.as_ref().is_some_and(ValidityCellGuard::is_valid)
+    }
+
+    /// Returns `true` if this IC has a recorded `proto_id` target (survives reload after GC clears weak handles).
+    #[inline]
+    pub const fn has_proto_target(&self) -> bool {
+        self.proto_id != u32::MAX
+    }
+
+    /// Clears weak GC handles while preserving reload-surviving `proto_id`, shape, and slot-cap metadata.
+    #[inline]
+    pub fn clear_weak_handles(&mut self) {
+        self.callee_bits = 0;
+        self.prototype_bits = 0;
+        self.cell = None;
     }
 
     /// Returns the cached `prototype_bits` if this IC is valid, matches `callee_bits`,
@@ -177,12 +191,17 @@ impl ConstructIc {
         {
             return false;
         }
+        let same_proto = self.proto_id == proto_id
+            && self.initial_shape == initial_shape
+            && self.is_derived == is_derived;
         self.callee_bits = callee_bits;
         self.proto_id = proto_id;
         self.prototype_bits = prototype_bits;
         self.initial_shape = initial_shape;
-        self.learned_slot_cap = 0;
-        self.samples = 0;
+        if !same_proto {
+            self.learned_slot_cap = 0;
+            self.samples = 0;
+        }
         self.is_derived = is_derived;
         self.cell = Some(cell);
         true
@@ -302,6 +321,8 @@ pub struct ProtoIcEntry {
     pub receiver_shape: ShapeId,
     /// Expected direct prototype handle of the receiver (relevant for `HeapKind::Object`).
     pub expected_proto: Option<Handle>,
+    /// Shape of the direct prototype for reload-surviving 1-hop data reads (when `holder_handle == expected_proto`).
+    pub proto_shape: Option<ShapeId>,
     /// Prototype object handle that holds the cached property.
     pub holder_handle: Handle,
     /// Slot index inside `holder_handle`'s slot vector.
@@ -414,6 +435,9 @@ impl LiveProtoIc {
             && entry.getter_proto_id.is_none()
             && entry.fast_getter_id.is_none()
         {
+            return Self::empty();
+        }
+        if entry.holder_handle.index() == 0 {
             return Self::empty();
         }
         let Some(guard) = entry.cell.as_ref() else {
@@ -612,6 +636,42 @@ impl PropertyIc {
         self.proto_count as usize
     }
 
+    /// Sweeps dead weak handles from prototype-chain entries while preserving
+    /// reload-surviving 1-hop `proto_shape` data entries. Returns `true` if any
+    /// handle was cleared or entry removed.
+    pub fn sweep_proto_handles(&mut self, mut is_live: impl FnMut(Handle) -> bool) -> bool {
+        let mut changed = false;
+        let mut write = 0usize;
+        let count = self.proto_count as usize;
+        for i in 0..count {
+            let Some(mut entry) = self.proto_entries[i].take() else {
+                continue;
+            };
+            let holder_dead =
+                entry.holder_handle.index() != 0 && !is_live(entry.holder_handle);
+            let expected_proto_dead = entry.expected_proto.is_some_and(|h| !is_live(h));
+            let getter_dead = entry
+                .getter
+                .and_then(JsValue::as_handle)
+                .is_some_and(|h| !is_live(h));
+            if holder_dead || expected_proto_dead || getter_dead {
+                changed = true;
+                if entry.proto_shape.is_some() && entry.getter.is_none() {
+                    entry.expected_proto = None;
+                    entry.holder_handle = Handle::new(HeapKind::Object, 0);
+                    entry.cell = None;
+                    self.proto_entries[write] = Some(entry);
+                    write += 1;
+                }
+            } else {
+                self.proto_entries[write] = Some(entry);
+                write += 1;
+            }
+        }
+        self.proto_count = write as u8;
+        changed
+    }
+
     /// Records a prototype-chain cache entry for this site (up to [`MAX_POLY_ENTRIES`]).
     ///
     /// Returns `true` when the cached entries were newly populated or updated.
@@ -632,7 +692,10 @@ impl PropertyIc {
             if let Some(existing) = slot
                 && existing.receiver_kind == entry.receiver_kind
                 && existing.receiver_shape == entry.receiver_shape
-                && existing.expected_proto == entry.expected_proto
+                && (existing.expected_proto == entry.expected_proto
+                    || (existing.expected_proto.is_none()
+                        && existing.proto_shape.is_some()
+                        && existing.proto_shape == entry.proto_shape))
             {
                 if *existing == entry {
                     return false;

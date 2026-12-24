@@ -1767,9 +1767,134 @@ fn emit_construct(
     let ic_opt = state
         .proto
         .construct_ic(pc)
-        .filter(|ic| ic.is_valid())
+        .filter(|ic| ic.has_proto_target())
         .cloned();
-    if let Some(ic) = ic_opt
+    if let Some(ic) = ic_opt.as_ref()
+        && !ic.is_derived
+        && usize::from(ic.learned_slot_cap) <= INLINE_PROP_SLOTS
+    {
+        // Reload-surviving path: match callee by `proto_id` and read `prototype`
+        // dynamically from the constructor function cell (no embedded object handles).
+        crate::jit::record_embedded_proto_id(
+            &mut state.embedded_proto_ids.borrow_mut(),
+            ic.proto_id,
+        );
+        let (_fn_off, fn_hdr) =
+            emit_arena_kind_hdr(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, slow_blk);
+        let fn_proto_id = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
+        let pid_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, fn_proto_id, i64::from(ic.proto_id));
+        let fn_flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), fn_hdr, 7);
+        let direct_bit = builder
+            .ins()
+            .band_imm_s(fn_flags, i64::from(crate::heap::FN_FLAG_DIRECT.bits()));
+        let is_direct = builder.ins().icmp_imm_s(IntCC::NotEqual, direct_bit, 0);
+        let super_ctor_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            fn_hdr,
+            super::FN_SUPER_CTOR_OFFSET,
+        );
+        let is_non_derived = builder.ins().icmp_imm_s(IntCC::Equal, super_ctor_idx, 0);
+        let props_bag_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            fn_hdr,
+            super::FN_PROTOTYPE_OFFSET + 4,
+        );
+        let no_props_bag = builder.ins().icmp_imm_s(IntCC::Equal, props_bag_idx, 0);
+        let fn_ok1 = builder.ins().band(pid_ok, is_direct);
+        let fn_ok2 = builder.ins().band(is_non_derived, no_props_bag);
+        let fn_ok = builder.ins().band(fn_ok1, fn_ok2);
+        let ic_proto_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(fn_ok, ic_proto_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(ic_proto_blk);
+        let proto_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            fn_hdr,
+            super::FN_PROTOTYPE_OFFSET,
+        );
+        let has_proto = builder.ins().icmp_imm_s(IntCC::NotEqual, proto_idx, 0);
+        let ic_check_target_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(has_proto, ic_check_target_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(ic_check_target_blk);
+        let dt_len = load_ctx_word(
+            builder,
+            state,
+            state.ptr_ty,
+            offset_of!(JitContext, direct_targets_len),
+        );
+        let proto_idx_v = builder.ins().iconst(state.ptr_ty, i64::from(ic.proto_id));
+        let in_bounds = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, proto_idx_v, dt_len);
+        let ic_load_dt_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(in_bounds, ic_load_dt_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(ic_load_dt_blk);
+        let dt_ptr = load_ctx_word(
+            builder,
+            state,
+            state.ptr_ty,
+            offset_of!(JitContext, direct_targets_ptr),
+        );
+        let dt_stride = builder
+            .ins()
+            .iconst(state.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
+        let dt_off = builder.ins().imul(proto_idx_v, dt_stride);
+        let target_ptr = builder.ins().iadd(dt_ptr, dt_off);
+        let ctor_fn_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, construct_fn_ptr) as i32,
+        );
+        let has_ctor = builder.ins().icmp_imm_s(IntCC::NotEqual, ctor_fn_ptr, 0);
+        let ic_alloc_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(has_ctor, ic_alloc_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(ic_alloc_blk);
+        let proto_word = builder.ins().uextend(types::I64, proto_idx);
+        let inst_val = emit_inline_object_with_proto(
+            builder,
+            state,
+            ic.initial_shape.0,
+            Some(proto_word),
+            &[],
+            slow_blk,
+        )?;
+        super::emit_direct_call_sequence_ext(
+            builder,
+            state,
+            pc,
+            callee_v,
+            inst_val,
+            &arg_vals,
+            None,
+            Some(ic.proto_id),
+            true,
+            true,
+            false,
+            slow_blk,
+            done_blk,
+        )?;
+    } else if let Some(ic) = ic_opt.filter(crate::ic::ConstructIc::is_valid)
         && ic.prototype_idx() != 0
         && let Some(guard) = ic.cell.as_ref()
     {

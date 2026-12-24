@@ -588,6 +588,7 @@ impl Vm {
                         receiver_kind: HeapKind::Object,
                         receiver_shape: shape,
                         expected_proto: None,
+                        proto_shape: None,
                         holder_handle: gh,
                         holder_slot: 0,
                         getter: Some(g),

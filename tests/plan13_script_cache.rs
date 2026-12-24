@@ -762,3 +762,58 @@ fn script_cache_evicts_under_small_heap_limit() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+/// 12. Reloading a class-based hot loop after GC preserves >= 90% IC hit rate
+///     and hits `ScriptCache` on the second load.
+#[test]
+fn reload_ic_hit_rate_above_90_percent() -> EcmaResult<()> {
+    let body = r#"
+        (() => {
+            class Vec2 {
+                constructor(x, y) { this.x = x; this.y = y; }
+                dot(o) { return this.x * o.x + this.y * o.y; }
+                scale(k) { this.x *= k; this.y *= k; return this; }
+            }
+            const a = new Vec2(1, 2);
+            const b = new Vec2(3, 4);
+            let sum = 0;
+            for (let i = 0; i < 10000; i++) {
+                sum += a.dot(b);
+                b.scale(1);
+            }
+            return sum;
+        })()
+    "#;
+    let body_lit = format!("{body:?}");
+    let driver = format!("globalThis.__plan13_vec2_src = {body_lit}; (0, eval)(globalThis.__plan13_vec2_src)");
+    let reload = "(0, eval)(globalThis.__plan13_vec2_src)";
+
+    let mut realm = new_realm(VmConfig::default(), cfg!(feature = "jit"))?;
+    let r1 = realm.eval(&driver)?;
+    let v1 = realm.format_value(r1);
+    assert_eq!(v1, "110000");
+
+    let _ = realm.vm_mut().collect_garbage();
+    let _ = realm.vm_mut().collect_garbage();
+
+    let before = realm.stats();
+    let r2 = realm.eval(reload)?;
+    let after = realm.stats();
+    assert_eq!(realm.format_value(r2), v1);
+
+    let hits = after.ic_hits.saturating_sub(before.ic_hits);
+    let misses = after.ic_misses.saturating_sub(before.ic_misses);
+    let total = hits + misses;
+    let cache_hits = after
+        .script_cache_hits
+        .saturating_sub(before.script_cache_hits);
+    assert!(
+        cache_hits >= 1,
+        "expected script_cache_hits delta >= 1, got {cache_hits}"
+    );
+    assert!(
+        total > 0 && hits * 100 >= total * 90,
+        "expected reload IC hit rate >= 90%, got hits={hits} misses={misses} total={total}"
+    );
+    Ok(())
+}

@@ -1311,6 +1311,7 @@ impl Vm {
                     receiver_kind: HeapKind::Object,
                     receiver_shape: home_shape,
                     expected_proto: home_proto,
+                    proto_shape: None,
                     holder_handle: holder_h,
                     holder_slot,
                     getter: None,

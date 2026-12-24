@@ -6736,18 +6736,7 @@ impl Vm {
                     let Some(crate::ic::IcSlot::Full(ic)) = proto.ic_slot_mut(ic_idx) else {
                         continue;
                     };
-                    let proto_dead = ic.proto_entries()[..ic.proto_count()].iter().any(|slot| {
-                        slot.as_ref().is_some_and(|entry| {
-                            let holder_dead = !self.heap.is_live(entry.holder_handle);
-                            let expected_proto_dead =
-                                entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
-                            let getter_dead = entry
-                                .getter
-                                .and_then(JsValue::as_handle)
-                                .is_some_and(|h| !self.heap.is_live(h));
-                            holder_dead || expected_proto_dead || getter_dead
-                        })
-                    });
+                    let proto_changed = ic.sweep_proto_handles(|h| self.heap.is_live(h));
                     let setter_dead = ic.setter_entries()[..ic.setter_count()].iter().any(|slot| {
                         slot.as_ref().is_some_and(|entry| {
                             let expected_proto_dead =
@@ -6767,13 +6756,13 @@ impl Vm {
                                     entry.proto.is_some_and(|h| !self.heap.is_live(h))
                                 })
                             });
-                    if proto_dead || setter_dead {
+                    if setter_dead {
                         ic.clear_proto();
                     }
                     if tr_dead {
                         ic.clear_transitions();
                     }
-                    (proto_dead || setter_dead, tr_dead)
+                    (proto_changed || setter_dead, tr_dead)
                 };
                 if clear_proto_or_setter {
                     if let Some(live) = proto.live_proto_ics.get_mut(ic_idx) {
@@ -6867,7 +6856,7 @@ impl Vm {
             }
             let mut cleared_construct_ic = false;
             for (_, ic) in &mut proto.construct_ics {
-                if ic.is_valid() {
+                if ic.callee_bits != 0 || ic.prototype_bits != 0 {
                     let callee_dead = JsValue::from_bits(ic.callee_bits)
                         .as_handle()
                         .is_some_and(|h| !self.heap.is_live(h));
@@ -6875,7 +6864,10 @@ impl Vm {
                         .as_handle()
                         .is_some_and(|h| !self.heap.is_live(h));
                     if callee_dead || proto_dead {
-                        ic.clear();
+                        ic.clear_weak_handles();
+                        if !ic.has_proto_target() || ic.is_derived {
+                            ic.clear();
+                        }
                         cleared_construct_ic = true;
                     }
                 }
