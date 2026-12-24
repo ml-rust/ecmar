@@ -874,6 +874,9 @@ pub struct Vm {
     pub(crate) regexp_proto_has_custom_replace: bool,
     /// Cached `(proto_epoch, is_clean)` result for `is_virtual_alloc_proto_clean`.
     pub(crate) virtual_alloc_clean_cache: std::cell::Cell<(u64, bool)>,
+    /// Cached `(proto_epoch, is_clean)` result for `object_proto` having no enumerable keys
+    /// and no `Proxy` along its prototype chain.
+    pub(crate) for_in_object_proto_clean: std::cell::Cell<(u64, bool)>,
     /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
     pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
     /// Native and host-registered callables.
@@ -1330,6 +1333,7 @@ impl Vm {
             regexp_proto_replace_epoch: u64::MAX,
             regexp_proto_has_custom_replace: false,
             virtual_alloc_clean_cache: std::cell::Cell::new((u64::MAX, false)),
+            for_in_object_proto_clean: std::cell::Cell::new((u64::MAX, false)),
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
             free_natives: Vec::new(),

@@ -1608,12 +1608,14 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         ));
     }
     if let Some(h) = target.as_handle()
-        && let Some((shape, len)) = plain_object_fast_shape(vm, h)
+        && h.kind() == HeapKind::Object
+        && let Some(shape) = vm.heap.obj(h).filter(|o| !o.is_dict()).map(|o| o.shape())
     {
-        let mut vals = vm.heap.take_reusable_array_vec(len);
-        for key in &vm.shapes.keys(shape)[..len] {
+        let keys = vm.shapes.enum_keys_arc(shape);
+        let mut vals = vm.heap.take_reusable_array_vec(keys.len());
+        for &key in keys.iter() {
             vals.push(JsValue::from_handle(
-                vm.heap.alloc_str_from_key(&vm.shapes.key_name(*key))?,
+                vm.heap.alloc_str_from_property_key(key, &vm.shapes.atoms)?,
             ));
         }
         let arr = vm.heap.alloc_array(vals)?;

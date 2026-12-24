@@ -3100,6 +3100,63 @@ impl Heap {
         Ok(JsValue::from_handle(self.alloc_str_from_key(key)?))
     }
 
+    /// Formats `n` as decimal ASCII on the stack and allocates it inline (zero Rust heap alloc).
+    #[inline]
+    pub(crate) fn alloc_u32_str(&mut self, mut n: u32) -> EcmaResult<Handle> {
+        let mut buf = [0u8; 10];
+        let mut pos = buf.len();
+        if n == 0 {
+            pos -= 1;
+            buf[pos] = b'0';
+        } else {
+            while n > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        self.alloc_inline_ascii(&buf[pos..])
+    }
+
+    /// Allocates a JS string from a [`crate::atom::PropertyKey`] without allocating a Rust
+    /// `String` for canonical array indices, inline strings, or shared interned atoms.
+    #[inline]
+    pub fn alloc_str_from_property_key(
+        &mut self,
+        key: crate::atom::PropertyKey,
+        atoms: &crate::atom::AtomTable,
+    ) -> EcmaResult<Handle> {
+        match key {
+            crate::atom::PropertyKey::Index(i) => self.alloc_u32_str(i),
+            crate::atom::PropertyKey::String(atom) => {
+                let s = atoms.str(atom);
+                if s.starts_with(UTF16_KEY_PREFIX) {
+                    return self.alloc_str_from_key(s);
+                }
+                if let Some(inline) = InlineStr::new(s) {
+                    return self.alloc_js_string(JsString::Inline(inline));
+                }
+                if let Some(arc) = atoms.arc_str(atom) {
+                    let is_ascii = arc.is_ascii();
+                    let utf16_len = if is_ascii {
+                        arc.len()
+                    } else {
+                        arc.encode_utf16().count()
+                    } as u32;
+                    return self.alloc_js_string(JsString::Shared {
+                        text: arc,
+                        utf16_len,
+                        is_ascii,
+                    });
+                }
+                self.alloc_str(s)
+            }
+            crate::atom::PropertyKey::Symbol(atom) | crate::atom::PropertyKey::Private(atom) => {
+                self.alloc_str_from_key(atoms.str(atom))
+            }
+        }
+    }
+
     /// Concatenates two heap string handles, allocating a lazy [`JsString::Cons`] node when
     /// the combined byte length meets [`CONS_MIN_BYTES`] and no surrogate pair forms at the join.
     pub fn alloc_cons_string(&mut self, left: Handle, right: Handle) -> EcmaResult<Handle> {

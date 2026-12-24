@@ -428,8 +428,82 @@ impl Vm {
         EcmaError::TypeError(msg)
     }
 
+    /// Returns `true` when `proto` and its entire prototype chain contain no proxies
+    /// and no enumerable non-symbol, non-private keys (zero heap allocation).
+    fn proto_chain_has_no_enum_keys(&self, proto: Option<Handle>) -> bool {
+        let Some(start) = proto else {
+            return true;
+        };
+        let is_object_proto = self.object_proto == Some(start);
+        if is_object_proto {
+            let (cached_epoch, cached_clean) = self.for_in_object_proto_clean.get();
+            if cached_epoch == self.proto_epoch {
+                return cached_clean;
+            }
+        }
+        let mut cur = Some(start);
+        let mut clean = true;
+        let mut depth = 0usize;
+        while let Some(h) = cur {
+            if depth >= 64 {
+                clean = false;
+                break;
+            }
+            depth += 1;
+            if h.kind() != HeapKind::Object {
+                clean = false;
+                break;
+            }
+            let Some(obj) = self.heap.obj(h) else {
+                clean = false;
+                break;
+            };
+            if let Some(dict) = obj.dict() {
+                if dict.entries.iter().any(|(k, _, desc)| {
+                    desc.is_none_or(|d| d.attrs.enumerable)
+                        && matches!(
+                            *k,
+                            crate::atom::PropertyKey::Index(_)
+                                | crate::atom::PropertyKey::String(_)
+                        )
+                }) {
+                    clean = false;
+                    break;
+                }
+            } else if self.shapes.has_enum_keys(obj.shape()) {
+                clean = false;
+                break;
+            }
+            cur = obj.proto();
+        }
+        if is_object_proto {
+            self.for_in_object_proto_clean
+                .set((self.proto_epoch, clean));
+        }
+        clean
+    }
+
     /// Returns the array of enumerable keys of `o`.
     pub(super) fn op_object_keys(&mut self, o: JsValue) -> EcmaResult<JsValue> {
+        if let Some(h) = o.as_handle()
+            && h.kind() == HeapKind::Object
+            && let Some((shape, proto)) = self
+                .heap
+                .obj(h)
+                .filter(|obj| !obj.is_dict())
+                .map(|obj| (obj.shape(), obj.proto()))
+            && self.proto_chain_has_no_enum_keys(proto)
+        {
+            let keys = self.shapes.enum_keys_arc(shape);
+            let mut vals = self.heap.take_reusable_array_vec(keys.len());
+            for &k in keys.iter() {
+                vals.push(JsValue::from_handle(
+                    self.heap
+                        .alloc_str_from_property_key(k, &self.shapes.atoms)?,
+                ));
+            }
+            return Ok(JsValue::from_handle(self.heap.alloc_array(vals)?));
+        }
         let keys = if let Some(h) = o.as_handle()
             && h.kind() == HeapKind::Proxy
         {
@@ -437,7 +511,7 @@ impl Vm {
         } else {
             self.for_in_keys(o)?
         };
-        let mut vals = Vec::with_capacity(keys.len());
+        let mut vals = self.heap.take_reusable_array_vec(keys.len());
         for k in keys {
             vals.push(self.heap.alloc_string_from_key(&k)?);
         }
@@ -493,27 +567,33 @@ impl Vm {
 
     /// Checks whether string `key` still exists on `obj` or its prototype chain.
     pub(super) fn op_for_in_has_key(&mut self, obj: JsValue, key: JsValue) -> bool {
-        let Some(key_str) = self.heap.as_str(key).map(|s| s.into_owned()) else {
-            return false;
-        };
         if obj.is_nullish() {
             return false;
         }
+        let str_len = obj
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::String)
+            .and_then(|h| {
+                self.heap.flatten_string_info(h).map(|(s, is_ascii)| {
+                    if is_ascii {
+                        s.len()
+                    } else {
+                        s.encode_utf16().count()
+                    }
+                })
+            });
+        let Some(key_str) = self.heap.as_str(key) else {
+            return false;
+        };
         if let Some(h) = obj.as_handle() {
             return match h.kind() {
                 HeapKind::Proxy => true,
                 HeapKind::String => {
-                    if let Ok(idx) = key_str.parse::<usize>()
-                        && let Some((s, is_ascii)) = self.heap.flatten_string_info(h)
+                    if let Some(len) = str_len
+                        && let Ok(idx) = key_str.parse::<usize>()
+                        && idx < len
                     {
-                        let len = if is_ascii {
-                            s.len()
-                        } else {
-                            s.encode_utf16().count()
-                        };
-                        if idx < len {
-                            return true;
-                        }
+                        return true;
                     }
                     self.has_property_str_unified(obj, &key_str)
                 }

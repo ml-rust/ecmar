@@ -14,6 +14,7 @@
 //! Code that only holds a `ShapeId` (fast-meta, ICs, JIT guards) reads them in O(1).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::atom::{AtomTable, PropertyKey};
 use crate::error::{EcmaError, EcmaResult};
@@ -342,6 +343,8 @@ pub struct Shape {
     has_proto_key: bool,
     /// Cached outgoing transitions keyed by added property key and attributes.
     transitions: ShapeTransitions,
+    /// Cached own enumerable keys in ECMAScript order: indices ascending, then strings.
+    enum_cache: Option<Arc<[PropertyKey]>>,
 }
 
 impl Shape {
@@ -390,6 +393,7 @@ impl ShapeTable {
             own_count: 0,
             has_proto_key: false,
             transitions: ShapeTransitions::default(),
+            enum_cache: None,
         };
         Self {
             shapes: vec![root],
@@ -481,6 +485,75 @@ impl ShapeTable {
         self.atoms.name(key)
     }
 
+    /// Returns whether `id` has at least one enumerable own non-symbol, non-private key.
+    #[inline]
+    pub fn has_enum_keys(&self, id: ShapeId) -> bool {
+        let Some(shape) = self.shapes.get(id.index()) else {
+            return false;
+        };
+        if let Some(cached) = &shape.enum_cache {
+            return !cached.is_empty();
+        }
+        let Some(desc) = self.descriptors.get(shape.desc_id as usize) else {
+            return false;
+        };
+        let end = (shape.own_count as usize).min(desc.keys.len());
+        desc.keys[..end]
+            .iter()
+            .zip(&desc.attrs[..end])
+            .any(|(&k, &a)| {
+                a.enumerable() && matches!(k, PropertyKey::Index(_) | PropertyKey::String(_))
+            })
+    }
+
+    /// Returns the cached enumerable own keys of `id` in ECMAScript order:
+    /// canonical array-index keys ascending first, then string keys in insertion order.
+    /// Excludes non-enumerable, symbol, and private keys.
+    #[inline]
+    pub fn enum_keys_arc(&mut self, id: ShapeId) -> Arc<[PropertyKey]> {
+        if let Some(shape) = self.shapes.get(id.index())
+            && let Some(cached) = &shape.enum_cache
+        {
+            return Arc::clone(cached);
+        }
+        let cached = self.compute_enum_keys(id);
+        if let Some(shape) = self.shapes.get_mut(id.index()) {
+            shape.enum_cache = Some(Arc::clone(&cached));
+        }
+        cached
+    }
+
+    fn compute_enum_keys(&self, id: ShapeId) -> Arc<[PropertyKey]> {
+        let Some((desc, end)) = self.desc_of(id) else {
+            return Arc::from([]);
+        };
+        if end == 0 {
+            return Arc::from([]);
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        let mut strings: Vec<PropertyKey> = Vec::new();
+        for (&k, &a) in desc.keys[..end].iter().zip(&desc.attrs[..end]) {
+            if !a.enumerable() {
+                continue;
+            }
+            match k {
+                PropertyKey::Index(i) => indices.push(i),
+                PropertyKey::String(_) => strings.push(k),
+                PropertyKey::Symbol(_) | PropertyKey::Private(_) => {}
+            }
+        }
+        if indices.is_empty() {
+            return Arc::from(strings);
+        }
+        indices.sort_unstable();
+        let mut out = Vec::with_capacity(indices.len() + strings.len());
+        for i in indices {
+            out.push(PropertyKey::Index(i));
+        }
+        out.extend(strings);
+        Arc::from(out)
+    }
+
     /// Transitions `shape` by adding a default-attribute `key`.
     ///
     /// Returns `(target_shape_id, slot_offset, is_new_slot)`, or [`EcmaError::OutOfMemory`]
@@ -562,6 +635,7 @@ impl ShapeTable {
             own_count: slot + 1,
             has_proto_key: parent_has_proto_key || is_proto_key,
             transitions: ShapeTransitions::default(),
+            enum_cache: None,
         };
         self.shapes.push(child);
 
