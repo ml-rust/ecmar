@@ -1482,6 +1482,19 @@ struct IrState<'a> {
     fuel_exhausted_block: Block,
     bailout_block: Block,
     error_block: Block,
+    deopt_stubs:
+        std::cell::RefCell<std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>>,
+    error_stubs: std::cell::RefCell<std::collections::HashMap<u32, Block>>,
+    error_flush_stubs:
+        std::cell::RefCell<std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DeoptRegVal {
+    I32(Value),
+    F64(Value),
+    LocalF64(Value),
+    Boxed(Value),
 }
 
 impl<'a> IrState<'a> {
@@ -1621,13 +1634,124 @@ impl<'a> IrState<'a> {
         );
     }
 
-    fn jump_deopt(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
-        let target_pc = self.current_deopt_rewind_pc.get().unwrap_or(pc);
-        self.emit_flush_regs(builder, self.live_mask(target_pc));
+    fn collect_flush_vals(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        mask: u64,
+    ) -> Vec<(u16, DeoptRegVal)> {
+        if mask == 0 {
+            return Vec::new();
+        }
+        let active_i32 = self.active_i32_mask.get();
+        let active_f64 = self.active_f64_mask.get();
+        let local_f64_dirty = self.local_f64_dirty.get();
+        let mut out = Vec::new();
+        for (r, &maybe_var) in self.val_vars.iter().enumerate() {
+            let Some(var) = maybe_var else {
+                continue;
+            };
+            if r < 64
+                && (mask & (1u64 << r)) != 0
+                && !self.boxed_mask.get(r).copied().unwrap_or(false)
+            {
+                let drv = if (active_i32 & (1u64 << r)) != 0
+                    && let Some(i32_var) = self.i32_vars.get(r).copied().flatten()
+                {
+                    DeoptRegVal::I32(builder.use_var(i32_var))
+                } else if (active_f64 & (1u64 << r)) != 0
+                    && let Some(f64_var) = self.f64_vars.get(r).copied().flatten()
+                {
+                    DeoptRegVal::F64(builder.use_var(f64_var))
+                } else if (local_f64_dirty & (1u64 << r)) != 0
+                    && let Some(fv) = self.local_f64[r].get()
+                {
+                    DeoptRegVal::LocalF64(fv)
+                } else {
+                    DeoptRegVal::Boxed(builder.use_var(var))
+                };
+                out.push((r as u16, drv));
+            }
+        }
+        out
+    }
+
+    fn emit_flush_reg_vals(&self, builder: &mut FunctionBuilder<'_>, vals: &[(u16, DeoptRegVal)]) {
+        if vals.is_empty() {
+            return;
+        }
+        let regs_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        for &(r, drv) in vals {
+            let val = match drv {
+                DeoptRegVal::I32(iv) => self.box_i32(builder, iv),
+                DeoptRegVal::F64(fv) => self.box_f64_or_smi(builder, fv),
+                DeoptRegVal::LocalF64(fv) => self.box_f64(builder, fv),
+                DeoptRegVal::Boxed(v) => v,
+            };
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), val, regs_ptr, i32::from(r) * 8);
+        }
+    }
+
+    fn emit_cold_exit_stub(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        target_pc: u32,
+        mask: u64,
+        dest_block: Block,
+        cache: &std::cell::RefCell<
+            std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>,
+        >,
+    ) {
+        let vals = self.collect_flush_vals(builder, mask);
+        let key = (target_pc, vals);
+        if let Some(&stub) = cache.borrow().get(&key) {
+            builder.ins().jump(stub, &[]);
+            return;
+        }
+        let stub = builder.create_block();
+        builder.set_cold_block(stub);
+        builder.ins().jump(stub, &[]);
+        builder.switch_to_block(stub);
+        self.emit_flush_reg_vals(builder, &key.1);
         let pc_v = builder.ins().iconst(types::I32, i64::from(target_pc));
+        builder.ins().jump(dest_block, &[BlockArg::Value(pc_v)]);
+        cache.borrow_mut().insert(key, stub);
+    }
+
+    fn error_stub_for_pc(&self, builder: &mut FunctionBuilder<'_>, pc: u32) -> Block {
+        if let Some(&stub) = self.error_stubs.borrow().get(&pc) {
+            return stub;
+        }
+        let prev = builder.current_block();
+        let stub = builder.create_block();
+        builder.set_cold_block(stub);
+        builder.switch_to_block(stub);
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
         builder
             .ins()
-            .jump(self.bailout_block, &[BlockArg::Value(pc_v)]);
+            .jump(self.error_block, &[BlockArg::Value(pc_v)]);
+        if let Some(p) = prev {
+            builder.switch_to_block(p);
+        }
+        self.error_stubs.borrow_mut().insert(pc, stub);
+        stub
+    }
+
+    fn jump_deopt(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
+        let target_pc = self.current_deopt_rewind_pc.get().unwrap_or(pc);
+        self.emit_cold_exit_stub(
+            builder,
+            target_pc,
+            self.live_mask(target_pc),
+            self.bailout_block,
+            &self.deopt_stubs,
+        );
     }
 
     fn check_helper_error(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
@@ -1643,11 +1767,30 @@ impl<'a> IrState<'a> {
         let ok = builder.create_block();
         builder.ins().brif(is_err, err_prep, &[], ok, &[]);
         builder.switch_to_block(err_prep);
-        self.emit_flush_regs(builder, self.live_mask(pc));
-        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
-        builder
-            .ins()
-            .jump(self.error_block, &[BlockArg::Value(pc_v)]);
+        self.emit_cold_exit_stub(
+            builder,
+            pc,
+            self.live_mask(pc),
+            self.error_block,
+            &self.error_flush_stubs,
+        );
+        builder.switch_to_block(ok);
+    }
+
+    /// Checks `JitContext::has_error` after a helper call whose caller already
+    /// flushed `live_mask(pc)` to `regs_ptr`, jumping straight to a per-PC cold
+    /// stub without re-flushing live registers.
+    fn check_helper_error_flushed(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
+        let has_err = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, has_error) as i32,
+        );
+        let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
+        let err_stub = self.error_stub_for_pc(builder, pc);
+        let ok = builder.create_block();
+        builder.ins().brif(is_err, err_stub, &[], ok, &[]);
         builder.switch_to_block(ok);
     }
 
@@ -1889,46 +2032,8 @@ impl<'a> IrState<'a> {
     }
 
     fn emit_flush_regs(&self, builder: &mut FunctionBuilder<'_>, mask: u64) {
-        if mask == 0 {
-            return;
-        }
-        let regs_ptr = builder.ins().load(
-            self.ptr_ty,
-            MemFlagsData::trusted(),
-            self.ctx_ptr,
-            offset_of!(JitContext, regs_ptr) as i32,
-        );
-        let active_i32 = self.active_i32_mask.get();
-        let active_f64 = self.active_f64_mask.get();
-        let local_f64_dirty = self.local_f64_dirty.get();
-        for (r, &maybe_var) in self.val_vars.iter().enumerate() {
-            let Some(var) = maybe_var else {
-                continue;
-            };
-            if (mask & (1u64 << r)) != 0 && !self.boxed_mask.get(r).copied().unwrap_or(false) {
-                let val = if (active_i32 & (1u64 << r)) != 0
-                    && let Some(i32_var) = self.i32_vars.get(r).copied().flatten()
-                {
-                    let iv = builder.use_var(i32_var);
-                    self.box_i32(builder, iv)
-                } else if (active_f64 & (1u64 << r)) != 0
-                    && let Some(f64_var) = self.f64_vars.get(r).copied().flatten()
-                {
-                    let fv = builder.use_var(f64_var);
-                    self.box_f64_or_smi(builder, fv)
-                } else if r < 64
-                    && (local_f64_dirty & (1u64 << r)) != 0
-                    && let Some(fv) = self.local_f64[r].get()
-                {
-                    self.box_f64(builder, fv)
-                } else {
-                    builder.use_var(var)
-                };
-                builder
-                    .ins()
-                    .store(MemFlagsData::trusted(), val, regs_ptr, (r * 8) as i32);
-            }
-        }
+        let vals = self.collect_flush_vals(builder, mask);
+        self.emit_flush_reg_vals(builder, &vals);
     }
 
     fn is_int(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
@@ -3105,6 +3210,9 @@ fn build_ir<'a>(
         fuel_exhausted_block,
         bailout_block,
         error_block,
+        deopt_stubs: std::cell::RefCell::new(std::collections::HashMap::new()),
+        error_stubs: std::cell::RefCell::new(std::collections::HashMap::new()),
+        error_flush_stubs: std::cell::RefCell::new(std::collections::HashMap::new()),
     };
 
     // Emit single pre-header type guard block per typed loop.
@@ -4131,7 +4239,7 @@ fn emit_context_op(
         fn_ptr,
         &[state.ctx_ptr, op_v, slots_v],
     );
-    state.check_helper_error(builder, pc + 1);
+    state.check_helper_error_flushed(builder, pc + 1);
     state.reload_fast_meta(builder);
     Some(false)
 }
@@ -4192,7 +4300,7 @@ fn emit_single_op_fallback(
 
     builder.switch_to_block(cont_bb);
     builder.seal_block(cont_bb);
-    state.check_helper_error(builder, pc + 1);
+    state.check_helper_error_flushed(builder, pc + 1);
     state.reload_fast_meta(builder);
     if let Some(dst) = dst_opt
         && !state.boxed_mask.get(dst as usize).copied().unwrap_or(false)
@@ -7976,7 +8084,7 @@ fn emit_get_prop(
         );
         let val = *builder.inst_results(inst).first()?;
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         state.write_reg(builder, dst, val, pc + 1)?;
         return Some(false);
@@ -9250,8 +9358,8 @@ fn emit_get_prop(
     );
     let slow_val = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
-    state.check_helper_error(builder, pc + 1);
-    // Reset after check_helper_error so slow-helper errors preserve inlined_site_id.
+    state.check_helper_error_flushed(builder, pc + 1);
+    // Reset after check_helper_error_flushed so slow-helper errors preserve inlined_site_id.
     let no_site = builder.ins().iconst(types::I32, i64::from(u32::MAX as i32));
     builder.ins().store(
         MemFlagsData::trusted(),
@@ -9302,7 +9410,7 @@ fn emit_get_super_prop_ic(
         );
         let val = *builder.inst_results(inst).first()?;
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         state.write_reg(builder, dst, val, pc + 1)?;
         return Some(false);
@@ -9526,7 +9634,7 @@ fn emit_get_super_prop_ic(
     );
     let slow_val = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
-    state.check_helper_error(builder, pc + 1);
+    state.check_helper_error_flushed(builder, pc + 1);
     state.reload_fast_meta(builder);
     builder.def_var(state.tmp_i64, slow_val);
     builder.ins().jump(done_block, &[]);
@@ -9602,7 +9710,7 @@ fn emit_set_prop(
             &[state.ctx_ptr, obj_v, name_v, val_v, ic_v],
         );
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         return Some(false);
     }
@@ -9872,7 +9980,7 @@ fn emit_set_prop(
         &[state.ctx_ptr, obj_v, name_v, val_v, ic_v],
     );
     state.reload_fuel(builder);
-    state.check_helper_error(builder, pc + 1);
+    state.check_helper_error_flushed(builder, pc + 1);
     state.reload_fast_meta(builder);
     builder.ins().jump(done_block, &[]);
 
@@ -10862,7 +10970,7 @@ fn emit_get_index(
         );
         let slow_val = *builder.inst_results(inst).first()?;
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         if use_local_f64 {
             let is_i = state.is_int(builder, slow_val);
@@ -11244,7 +11352,7 @@ fn emit_get_index(
             .call_indirect(state.sigs.get_index, fn_ptr, &[state.ctx_ptr, obj_v, key_v]);
     let slow_val = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
-    state.check_helper_error(builder, pc + 1);
+    state.check_helper_error_flushed(builder, pc + 1);
     state.reload_fast_meta(builder);
     if use_local_f64 {
         let is_i = state.is_int(builder, slow_val);
@@ -11564,7 +11672,7 @@ fn emit_set_index(
             &[state.ctx_ptr, obj_v, key_v, val_v],
         );
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         builder.ins().jump(done_block, &[]);
 
@@ -11934,7 +12042,7 @@ fn emit_set_index(
         &[state.ctx_ptr, obj_v, key_v, val_v],
     );
     state.reload_fuel(builder);
-    state.check_helper_error(builder, pc + 1);
+    state.check_helper_error_flushed(builder, pc + 1);
     state.reload_fast_meta(builder);
     builder.ins().jump(done_block, &[]);
 
@@ -12432,7 +12540,7 @@ fn emit_call(
             let slow_ret = *builder.inst_results(call_inst).first()?;
             state.reload_fuel(builder);
             state.reload_fast_meta(builder);
-            state.check_helper_error(builder, pc + 1);
+            state.check_helper_error_flushed(builder, pc + 1);
             state.write_reg(builder, dst, slow_ret, pc + 1)?;
             builder.ins().jump(done_blk, &[]);
 
@@ -13089,7 +13197,7 @@ fn emit_call(
             let slow_ret = *builder.inst_results(call_inst).first()?;
             state.reload_fuel(builder);
             state.reload_fast_meta(builder);
-            state.check_helper_error(builder, pc + 1);
+            state.check_helper_error_flushed(builder, pc + 1);
             builder.def_var(state.tmp_i64, slow_ret);
             builder.ins().jump(done_blk, &[]);
 
@@ -13195,8 +13303,8 @@ fn emit_call(
         let slow_ret = *builder.inst_results(call_inst).first()?;
         state.reload_fuel(builder);
         state.reload_fast_meta(builder);
-        state.check_helper_error(builder, pc + 1);
-        // Reset after check_helper_error so slow-helper errors preserve inlined_site_id.
+        state.check_helper_error_flushed(builder, pc + 1);
+        // Reset after check_helper_error_flushed so slow-helper errors preserve inlined_site_id.
         let no_site = builder.ins().iconst(types::I32, i64::from(u32::MAX as i32));
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -13341,7 +13449,7 @@ fn emit_call(
         );
         let slow_ret = *builder.inst_results(inst).first()?;
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         builder.def_var(state.tmp_i64, slow_ret);
         builder.ins().jump(done_blk, &[]);
@@ -13452,7 +13560,7 @@ fn emit_call(
         );
         let slow_ret = *builder.inst_results(inst).first()?;
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         builder.def_var(state.tmp_i64, slow_ret);
         builder.ins().jump(done_blk, &[]);
@@ -13496,7 +13604,7 @@ fn emit_call(
         );
         let fast_ret = *builder.inst_results(inst).first()?;
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         builder.def_var(state.tmp_i64, fast_ret);
         builder.ins().jump(done_blk, &[]);
@@ -13533,7 +13641,7 @@ fn emit_call(
         );
         let slow_ret = *builder.inst_results(inst).first()?;
         state.reload_fuel(builder);
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
         builder.def_var(state.tmp_i64, slow_ret);
         builder.ins().jump(done_blk, &[]);
@@ -13575,7 +13683,7 @@ fn emit_call(
     );
     let ret = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
-    state.check_helper_error(builder, pc + 1);
+    state.check_helper_error_flushed(builder, pc + 1);
     state.reload_fast_meta(builder);
     state.write_reg(builder, dst, ret, pc + 1)?;
     Some(false)

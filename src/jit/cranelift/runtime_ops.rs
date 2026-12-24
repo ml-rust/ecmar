@@ -138,7 +138,7 @@ pub(super) fn call_helper(
         state.jump_deopt(builder, pc);
         builder.switch_to_block(ok);
     } else {
-        state.check_helper_error(builder, pc + 1);
+        state.check_helper_error_flushed(builder, pc + 1);
     }
     // Empties cached typed-array views on this edge: user code can detach or
     // resize their buffers.
