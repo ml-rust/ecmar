@@ -2598,8 +2598,7 @@ fn resolve_define_target(
     }
 }
 
-const ARRAY_SPARSE_LEN_KEY: &str = "\u{0001}__sym_sparse_len";
-const MAX_DENSE_ARRAY_LEN: usize = 65_536;
+use crate::vm::{MAX_DENSE_ARRAY_LEN, SPARSE_LEN_KEY};
 
 fn f64_to_uint32(n: f64) -> u32 {
     if !n.is_finite() || n == 0.0 {
@@ -2688,10 +2687,7 @@ fn get_array_length_and_writable(vm: &Vm, array_h: Handle) -> (u32, bool) {
         .and_then(|bag| vm.heap.get_property_descriptor(bag, "length", &vm.shapes))
         .is_none_or(|(_, d)| d.attrs.writable);
     let len = bag_opt
-        .and_then(|bag| {
-            vm.heap
-                .get_own_property(bag, ARRAY_SPARSE_LEN_KEY, &vm.shapes)
-        })
+        .and_then(|bag| vm.heap.get_own_property(bag, SPARSE_LEN_KEY, &vm.shapes))
         .map_or_else(
             || match vm.heap.array(array_h) {
                 Some(a) => a.len() as u32,
@@ -2703,7 +2699,8 @@ fn get_array_length_and_writable(vm: &Vm, array_h: Handle) -> (u32, bool) {
 }
 
 fn set_array_backing_length(vm: &mut Vm, array_h: Handle, new_len: usize) -> EcmaResult<()> {
-    if new_len <= MAX_DENSE_ARRAY_LEN {
+    let cur_len = vm.heap.array_len(array_h).unwrap_or(0);
+    if new_len <= MAX_DENSE_ARRAY_LEN || new_len <= cur_len {
         if let Some(mut a) = vm.heap.array_mut(array_h) {
             if new_len < a.len() {
                 a.truncate(new_len);
@@ -2714,7 +2711,10 @@ fn set_array_backing_length(vm: &mut Vm, array_h: Handle, new_len: usize) -> Ecm
         if let Some(bag) = existing_prop_bag(vm, array_h) {
             let _ = vm
                 .heap
-                .remove_property(bag, ARRAY_SPARSE_LEN_KEY, &mut vm.shapes)?;
+                .remove_property(bag, SPARSE_LEN_KEY, &mut vm.shapes)?;
+            if vm.array_bag_is_empty(bag) {
+                vm.remove_array_prop_bag(array_h);
+            }
         }
     } else {
         if let Some(mut a) = vm.heap.array_mut(array_h)
@@ -2725,7 +2725,7 @@ fn set_array_backing_length(vm: &mut Vm, array_h: Handle, new_len: usize) -> Ecm
         let bag = vm.resolve_prop_target(array_h)?;
         let _ = vm.heap.set_property(
             bag,
-            ARRAY_SPARSE_LEN_KEY,
+            SPARSE_LEN_KEY,
             Vm::number_to_value(new_len as f64),
             &mut vm.shapes,
         )?;

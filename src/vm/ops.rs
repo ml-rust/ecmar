@@ -9,11 +9,14 @@ use crate::vm::state::{ArrayPropBag, NativeCallable, SYMBOL_KEY_PREFIX, Vm, form
 
 /// Hidden key in `array_props` storing logical length for sparse arrays.
 /// Uses `SYMBOL_KEY_PREFIX` so `own_keys` skips it automatically.
-const SPARSE_LEN_KEY: &str = "\u{0001}__sym_sparse_len";
+pub(crate) const SPARSE_LEN_KEY: &str = "\u{0001}__sym_sparse_len";
 
-/// Maximum dense backing vector length grown automatically by index assignment
-/// or `arr.length = n`; larger lengths/indices spill into `array_props`.
-const MAX_DENSE_ARRAY_LEN: usize = 65_536;
+/// Maximum dense backing vector length allocated eagerly by `new Array(n)` or
+/// grown across a gap; sequential writes and dense fills grow past this cap.
+pub(crate) const MAX_DENSE_ARRAY_LEN: usize = 65_536;
+
+/// Maximum jump past `elems.len()` that stays dense when growing above `MAX_DENSE_ARRAY_LEN`.
+const DENSE_GROW_SLACK: usize = 1024;
 
 /// Result of querying a single own property on any `HeapKind` without walking
 /// its prototype chain.
@@ -4470,6 +4473,149 @@ impl Vm {
         Ok(())
     }
 
+    /// Returns the number of own property entries stored in `bag`, or `0` if unavailable.
+    #[inline]
+    fn array_bag_prop_count(&self, bag: Handle) -> usize {
+        let Some(o) = self.heap.obj(bag) else {
+            return 0;
+        };
+        if let Some(dict) = o.dict() {
+            dict.entries.len()
+        } else {
+            self.shapes.keys(o.shape()).len()
+        }
+    }
+
+    /// Promotes a sparse `ArrayPropBag`-backed array to a dense `Vec<JsValue>` when
+    /// it has no non-default index descriptors, fits the heap budget, and (if
+    /// `require_density` is `true`) at least 1/8 of its logical length is present.
+    ///
+    /// Preserves all non-index properties in `bag` and removes `bag` entirely if empty,
+    /// restoring `FAST_META_ARRAY` so JIT dense fast paths re-activate.
+    pub(crate) fn try_promote_sparse_array_to_dense(
+        &mut self,
+        handle: Handle,
+        require_density: bool,
+    ) -> EcmaResult<bool> {
+        let bag = if self.array_props_len > 0 {
+            match self.array_props.get(&handle).copied() {
+                Some(ArrayPropBag::Obj(b)) => b,
+                None => return Ok(false),
+            }
+        } else {
+            return Ok(false);
+        };
+        let sparse_len = match self
+            .heap
+            .get_own_property(bag, SPARSE_LEN_KEY, &self.shapes)
+            .and_then(|v| v.as_number().or_else(|| v.as_int().map(f64::from)))
+            .filter(|n| n.is_finite() && *n >= 0.0)
+        {
+            Some(n) => n as usize,
+            None => return Ok(false),
+        };
+        let Some(cur_len) = self.heap.array_len(handle) else {
+            return Ok(false);
+        };
+        let logical_len = cur_len.max(sparse_len);
+
+        let mut plain_indices: Vec<(u32, JsValue)> = Vec::new();
+        {
+            let Some(o) = self.heap.obj(bag) else {
+                return Ok(false);
+            };
+            if o.frozen() || !o.extensible() {
+                return Ok(false);
+            }
+            if let Some(dict) = o.dict() {
+                for &(k, v, desc_opt) in &dict.entries {
+                    if let PropertyKey::Index(i) = k
+                        && i < u32::MAX
+                    {
+                        if let Some(d) = desc_opt
+                            && (!matches!(d.kind, PropertyKind::Data)
+                                || !d.attrs.writable
+                                || !d.attrs.enumerable
+                                || !d.attrs.configurable)
+                        {
+                            return Ok(false);
+                        }
+                        plain_indices.push((i, v));
+                    }
+                }
+            } else {
+                let shape = o.shape();
+                let keys = self.shapes.keys(shape);
+                for (slot, &k) in keys.iter().enumerate() {
+                    if let PropertyKey::Index(i) = k
+                        && i < u32::MAX
+                    {
+                        let attrs = self.shapes.slot_attrs(shape, slot as u32);
+                        if !attrs.writable() || !attrs.enumerable() || !attrs.configurable() {
+                            return Ok(false);
+                        }
+                        if let Some(v) = self.heap.get_object_slot(bag, slot as u32) {
+                            plain_indices.push((i, v));
+                        }
+                    }
+                }
+            }
+        }
+
+        if logical_len > cur_len {
+            let grow = (logical_len - cur_len).saturating_mul(crate::heap::VALUE_BYTES);
+            if self.heap.check_budget(grow).is_err() {
+                return Ok(false);
+            }
+        }
+
+        if require_density {
+            let mut present = self
+                .heap
+                .array(handle)
+                .map_or(0usize, |a| a.iter().filter(|v| !v.is_empty()).count());
+            if !plain_indices.is_empty() {
+                let arr_opt = self.heap.array(handle);
+                for &(idx, _) in &plain_indices {
+                    let already_dense = arr_opt
+                        .as_ref()
+                        .and_then(|a| a.get(idx as usize))
+                        .is_some_and(|v| !v.is_empty());
+                    if !already_dense {
+                        present = present.saturating_add(1);
+                    }
+                }
+            }
+            if present.saturating_mul(8) < logical_len {
+                return Ok(false);
+            }
+        }
+
+        self.heap.update_array_elems(handle, |a| {
+            if a.len() < logical_len {
+                a.resize(logical_len, JsValue::empty());
+            }
+            for &(idx, val) in &plain_indices {
+                if let Some(slot) = a.get_mut(idx as usize) {
+                    *slot = val;
+                }
+            }
+        });
+        for (idx, _) in plain_indices {
+            let _ =
+                self.heap
+                    .remove_property_key(bag, PropertyKey::Index(idx), &mut self.shapes)?;
+        }
+        let _ = self
+            .heap
+            .remove_property(bag, SPARSE_LEN_KEY, &mut self.shapes)?;
+        if self.array_bag_is_empty(bag) {
+            self.remove_array_prop_bag(handle);
+        }
+        self.heap.refresh_fast_meta(handle);
+        Ok(true)
+    }
+
     /// Deletes array-index entries in `bag` with index `>= new_len` in descending order.
     ///
     /// Stops at the highest non-configurable index and returns `Some(idx + 1)` so the
@@ -4577,7 +4723,8 @@ impl Vm {
             None
         };
         let effective_len = blocked_len.unwrap_or(new_len);
-        if effective_len <= MAX_DENSE_ARRAY_LEN {
+        let cur_dense_len = self.heap.array_len(handle).unwrap_or(0);
+        if effective_len <= MAX_DENSE_ARRAY_LEN || effective_len <= cur_dense_len {
             self.heap.update_array_elems(handle, |a| {
                 if effective_len < a.len() {
                     a.truncate(effective_len);
@@ -4591,6 +4738,9 @@ impl Vm {
                 let _ = self
                     .heap
                     .remove_property(bag, SPARSE_LEN_KEY, &mut self.shapes)?;
+                if self.array_bag_is_empty(bag) {
+                    self.remove_array_prop_bag(handle);
+                }
             }
         } else {
             self.heap.update_array_elems(handle, |a| {
@@ -4769,9 +4919,12 @@ impl Vm {
             }
             return Ok(());
         }
-        if idx >= MAX_DENSE_ARRAY_LEN
-            || (idx >= cur_len.saturating_add(4096) && idx > cur_len.saturating_mul(2))
-        {
+        let spill_to_sparse = if idx < MAX_DENSE_ARRAY_LEN {
+            idx >= cur_len.saturating_add(4096) && idx > cur_len.saturating_mul(2)
+        } else {
+            idx > cur_len.saturating_add(DENSE_GROW_SLACK)
+        };
+        if spill_to_sparse {
             let bag = self.resolve_prop_target(handle)?;
             if !bag_updated {
                 let name = idx.to_string();
@@ -4782,6 +4935,13 @@ impl Vm {
             let _ = self
                 .heap
                 .set_property(bag, SPARSE_LEN_KEY, len_val, &mut self.shapes)?;
+            let est_present = cur_len.saturating_add(self.array_bag_prop_count(bag));
+            if est_present.saturating_mul(8) >= new_len
+                && (est_present.saturating_sub(1).saturating_mul(8) < new_len
+                    || (est_present & 0x3ff) == 0)
+            {
+                let _ = self.try_promote_sparse_array_to_dense(handle, true)?;
+            }
             return Ok(());
         }
         if idx >= cur_len {
@@ -4796,6 +4956,30 @@ impl Vm {
                 *slot = val;
             }
         });
+        let new_dense_len = cur_len.max(idx + 1);
+        if self.array_props_len > 0
+            && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+            && let Some(sparse_len) = self
+                .heap
+                .get_own_property(bag, SPARSE_LEN_KEY, &self.shapes)
+                .and_then(|v| v.as_number().or_else(|| v.as_int().map(f64::from)))
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n as usize)
+        {
+            if new_dense_len >= sparse_len {
+                let _ = self
+                    .heap
+                    .remove_property(bag, SPARSE_LEN_KEY, &mut self.shapes)?;
+                if self.array_bag_is_empty(bag) {
+                    self.remove_array_prop_bag(handle);
+                }
+            } else if new_dense_len.saturating_add(1).saturating_mul(8) >= sparse_len
+                && (cur_len.saturating_add(1).saturating_mul(8) < sparse_len
+                    || (new_dense_len & 0x3ff) == 0)
+            {
+                let _ = self.try_promote_sparse_array_to_dense(handle, true)?;
+            }
+        }
         self.heap.refresh_fast_meta(handle);
         Ok(())
     }

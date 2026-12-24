@@ -2286,6 +2286,25 @@ impl Heap {
         }
     }
 
+    /// Restores an array cell's shape word from `FAST_META_SLOW` back to `FAST_META_ARRAY`
+    /// (or `FAST_META_INLINE_ARRAY` if inline) after removing its property bag.
+    #[inline]
+    pub(crate) fn mark_array_fast(&mut self, handle: Handle) {
+        if handle.kind() != HeapKind::Array {
+            return;
+        }
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.shape(cell) != FAST_META_SLOW {
+            return;
+        }
+        let shape = if self.gc.flags(cell).contains(arena_store::ARRAY_FLAG_INLINE) {
+            FAST_META_INLINE_ARRAY
+        } else {
+            FAST_META_ARRAY
+        };
+        self.gc.set_shape(cell, shape);
+    }
+
     /// Copies shape, inline slots, and overflow slots from `src` into `dst`.
     #[inline]
     pub(crate) fn clone_object_slots_into(&mut self, src: Handle, dst: Handle, shape: ShapeId) {

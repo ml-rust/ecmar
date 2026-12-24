@@ -236,7 +236,7 @@ fn array_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             return Err(EcmaError::RangeError("Invalid array length".into()));
         }
         let len = n as usize;
-        if len > 65_536 {
+        if len > crate::vm::MAX_DENSE_ARRAY_LEN {
             let h = vm.heap.alloc_array(Vec::new())?;
             vm.set_array_sparse_length(h, len)?;
             return Ok(JsValue::from_handle(h));
@@ -4472,6 +4472,31 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             }
         }
         return Ok(this);
+    }
+    if let Some(h) = array_handle(vm, this) {
+        let len = vm.array_logical_len(h);
+        let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+        let start = match args.get(1) {
+            Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+            _ => 0,
+        };
+        let end = match args.get(2) {
+            Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+            _ => len,
+        };
+        let fill_count = end.saturating_sub(start);
+        if fill_count > 0
+            && fill_count.saturating_mul(8) >= len
+            && !is_array_frozen(vm, h)
+            && vm.try_promote_sparse_array_to_dense(h, false)?
+        {
+            if let Some(mut a) = vm.heap.array_mut(h) {
+                for slot in a.iter_mut().take(end).skip(start) {
+                    *slot = val;
+                }
+            }
+            return Ok(this);
+        }
     }
     let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;

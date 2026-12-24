@@ -4497,6 +4497,34 @@ impl Vm {
         self.heap.write_barrier(obj.index() as usize);
     }
 
+    /// Returns `true` if `bag` has no own properties and retains default extensibility flags.
+    #[inline]
+    pub(crate) fn array_bag_is_empty(&self, bag: Handle) -> bool {
+        let Some(o) = self.heap.obj(bag) else {
+            return false;
+        };
+        if o.frozen() || !o.extensible() {
+            return false;
+        }
+        if let Some(dict) = o.dict() {
+            dict.entries.is_empty()
+        } else {
+            self.shapes.keys(o.shape()).is_empty()
+        }
+    }
+
+    /// Removes `obj` from `self.array_props`, updates `array_props_len`, and restores
+    /// array fast meta so JIT fast paths re-activate.
+    #[inline]
+    pub(crate) fn remove_array_prop_bag(&mut self, obj: Handle) {
+        if self.array_props.remove(&obj).is_some() {
+            self.array_props_len = self.array_props.len() as u64;
+            if obj.kind() == crate::value::HeapKind::Array {
+                self.heap.mark_array_fast(obj);
+            }
+        }
+    }
+
     /// Attaches a `this`-receiving host method onto an object, function, or prototype.
     pub fn register_host_method(
         &mut self,
