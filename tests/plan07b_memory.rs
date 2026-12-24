@@ -199,3 +199,77 @@ fn function_group_external_bytes_return_to_start_after_full_gc() -> Result<(), S
     }
     Ok(())
 }
+
+#[test]
+fn large_function_delta_external_bytes_return_to_start_after_full_gc() -> Result<(), String> {
+    let mut realm = Realm::new().map_err(|e| format!("{e:?}"))?;
+    let _ = eval_to_string(&mut realm, "globalThis.largeFn = null;")?;
+    let _ = realm.collect_garbage();
+    let start = realm.external_bytes();
+
+    // Build a large function exercising:
+    // - many own-property IC sites (inline MonoOwn -> boxed Full)
+    // - prototype IC (lazy live_proto_ics allocation)
+    // - prototype setter IC
+    // - shape-transition IC
+    // - index_feedback vector growth
+    let mut body = String::with_capacity(1_000 * 24 + 512);
+    body.push_str(
+        "let s = 0;\n\
+         s += protoObj.protoProp;\n\
+         setterObj.acc = 1;\n\
+         const fresh = {}; fresh.t0 = 1; fresh.t1 = 2; s += fresh.t0 + fresh.t1;\n\
+         s += arr[0];\n",
+    );
+    for i in 0..500 {
+        let _ = writeln!(body, "s += o.p{i};");
+    }
+    body.push_str("return s;");
+
+    let mut o1 = String::from("{");
+    let mut o2 = String::from("{ extra: 1, ");
+    for i in 0..500 {
+        let _ = write!(o1, "p{i}: 1,");
+        let _ = write!(o2, "p{i}: 2,");
+    }
+    o1.push('}');
+    o2.push('}');
+
+    let src = format!(
+        r#"
+        (function() {{
+            const base = {{ protoProp: 5 }};
+            const protoObj = Object.create(base);
+            const setterObj = {{ _v: 0, set acc(v) {{ this._v = v; }} }};
+            const arr = [1, 2, 3];
+            const o1 = {o1};
+            const o2 = {o2};
+            globalThis.largeFn = function(o, protoObj, setterObj, arr) {{
+                {body}
+            }};
+            const r1 = globalThis.largeFn(o1, protoObj, setterObj, arr);
+            const r2 = globalThis.largeFn(o2, protoObj, setterObj, arr);
+            return r1 + "," + r2 + "," + setterObj._v;
+        }})();
+        "#
+    );
+    let out = eval_to_string(&mut realm, &src)?;
+    assert_eq!(out, "509,1009,1");
+
+    // Full GC while live triggers debug_audit_external_bytes against the running totals.
+    let _ = realm.collect_garbage();
+    let alive = realm.external_bytes();
+    assert!(
+        alive > start,
+        "expected external_bytes to grow while largeFn is live (start={start}, alive={alive})"
+    );
+
+    let _ = eval_to_string(&mut realm, "globalThis.largeFn = null;")?;
+    let _ = realm.collect_garbage();
+    let after = realm.external_bytes();
+    assert_eq!(
+        after, start,
+        "external_bytes did not return to start after full GC (start={start}, after={after})"
+    );
+    Ok(())
+}

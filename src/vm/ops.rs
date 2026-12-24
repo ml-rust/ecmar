@@ -815,19 +815,25 @@ impl Vm {
             fast_getter_id: None,
             proto_epoch: self.proto_epoch,
         };
+        let mut ext_delta = 0usize;
         let recorded = if let Some(proto) = self.protos.get_mut(proto_id as usize)
-            && proto
-                .ic_mut(ic_idx as usize)
-                .is_some_and(|ic| ic.record_proto(entry))
+            && let Some((ic, ic_delta)) = proto.ic_mut_with_delta(ic_idx as usize)
         {
-            proto.ensure_live_proto_ics();
-            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-            true
+            ext_delta += ic_delta;
+            if ic.record_proto(entry) {
+                ext_delta += proto.ensure_live_proto_ics();
+                proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
+        if ext_delta > 0 {
+            self.add_proto_external_bytes(proto_id as usize, ext_delta);
+        }
         if recorded {
-            self.sync_proto_external_bytes(proto_id as usize);
             self.mark_proto_ic_young(proto_id);
         }
     }
@@ -879,16 +885,20 @@ impl Vm {
             proto_epoch: self.proto_epoch,
         };
         let mut recorded_proto_ic = false;
+        let mut ext_delta = 0usize;
         if let Some(proto) = self.protos.get_mut(proto_id as usize) {
             let (prev_count, prev_entry) = proto
                 .ic(ic_idx as usize)
                 .map_or((0, None), |ic| (ic.proto_count(), ic.proto_entry()));
             let prev_live = proto.live_proto_ics.get(ic_idx as usize).copied();
-            if proto
-                .ic_mut(ic_idx as usize)
-                .is_some_and(|ic| ic.record_proto(entry))
-            {
-                proto.ensure_live_proto_ics();
+            let recorded = if let Some((ic, ic_delta)) = proto.ic_mut_with_delta(ic_idx as usize) {
+                ext_delta += ic_delta;
+                ic.record_proto(entry)
+            } else {
+                false
+            };
+            if recorded {
+                ext_delta += proto.ensure_live_proto_ics();
                 recorded_proto_ic = true;
                 let new_count = proto.ic(ic_idx as usize).map_or(0, |ic| ic.proto_count());
                 let new_live =
@@ -923,8 +933,10 @@ impl Vm {
                 }
             }
         }
+        if ext_delta > 0 {
+            self.add_proto_external_bytes(proto_id as usize, ext_delta);
+        }
         if recorded_proto_ic {
-            self.sync_proto_external_bytes(proto_id as usize);
             self.mark_proto_ic_young(proto_id);
         }
     }
@@ -955,18 +967,24 @@ impl Vm {
             setter_proto_id,
             proto_epoch: self.proto_epoch,
         };
+        let mut ext_delta = 0usize;
         let recorded = if let Some(proto) = self.protos.get_mut(proto_id as usize)
-            && proto
-                .ic_mut(ic_idx as usize)
-                .is_some_and(|ic| ic.record_proto_setter(entry))
+            && let Some((ic, ic_delta)) = proto.ic_mut_with_delta(ic_idx as usize)
         {
-            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-            true
+            ext_delta += ic_delta;
+            if ic.record_proto_setter(entry) {
+                proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
+        if ext_delta > 0 {
+            self.add_proto_external_bytes(proto_id as usize, ext_delta);
+        }
         if recorded {
-            self.sync_proto_external_bytes(proto_id as usize);
             self.mark_proto_ic_young(proto_id);
         }
     }
@@ -1118,18 +1136,19 @@ impl Vm {
         if self.shapes.slot_attrs(shape, slot).is_accessor() {
             return;
         }
-        let changed = if let Some(proto) = self.protos.get_mut(proto_id as usize)
-            && proto
-                .ic_slot_mut(ic_idx as usize)
-                .is_some_and(|ic| ic.record(shape, slot))
+        let ext_delta = if let Some(proto) = self.protos.get_mut(proto_id as usize)
+            && let Some(ic) = proto.ic_slot_mut(ic_idx as usize)
         {
-            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-            true
+            let (changed, delta) = ic.record_with_delta(shape, slot);
+            if changed {
+                proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            }
+            delta
         } else {
-            false
+            0
         };
-        if changed {
-            self.sync_proto_external_bytes(proto_id as usize);
+        if ext_delta > 0 {
+            self.add_proto_external_bytes(proto_id as usize, ext_delta);
         }
     }
 
@@ -2816,36 +2835,40 @@ impl Vm {
                 }
                 let proto_epoch = self.proto_epoch;
                 let mut marked_young = false;
-                let mut ic_changed = false;
+                let mut ext_delta = 0usize;
                 if cacheable
                     && !bump_proto
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
                     && let Some(ic) = proto.ic_slot_mut(ic_idx as usize)
                 {
-                    let mut changed = ic.record(new_shape, slot);
+                    let (mut changed, d1) = ic.record_with_delta(new_shape, slot);
+                    ext_delta += d1;
                     if still_plain
                         && name != "__proto__"
                         && let Some((old_shape, old_slot_len)) = pre_transition
                         && new_shape != old_shape
                         && new_slot_len == old_slot_len + 1
-                        && ic.record_transition(crate::ic::TransitionIcEntry {
-                            old_shape,
-                            new_shape,
-                            slot: old_slot_len,
-                            proto: obj_proto,
-                            proto_epoch,
-                        })
                     {
-                        changed = true;
-                        marked_young = obj_proto.is_some();
+                        let (trans_changed, d2) =
+                            ic.record_transition_with_delta(crate::ic::TransitionIcEntry {
+                                old_shape,
+                                new_shape,
+                                slot: old_slot_len,
+                                proto: obj_proto,
+                                proto_epoch,
+                            });
+                        ext_delta += d2;
+                        if trans_changed {
+                            changed = true;
+                            marked_young = obj_proto.is_some();
+                        }
                     }
                     if changed {
                         proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-                        ic_changed = true;
                     }
                 }
-                if ic_changed {
-                    self.sync_proto_external_bytes(proto_id as usize);
+                if ext_delta > 0 {
+                    self.add_proto_external_bytes(proto_id as usize, ext_delta);
                 }
                 if marked_young {
                     self.mark_proto_ic_young(proto_id);
@@ -3062,36 +3085,40 @@ impl Vm {
                 }
                 let proto_epoch = self.proto_epoch;
                 let mut marked_young = false;
-                let mut ic_changed = false;
+                let mut ext_delta = 0usize;
                 if cacheable
                     && !bump_proto
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
                     && let Some(ic) = proto.ic_slot_mut(ic_idx as usize)
                 {
-                    let mut changed = ic.record(new_shape, slot);
+                    let (mut changed, d1) = ic.record_with_delta(new_shape, slot);
+                    ext_delta += d1;
                     if still_plain
                         && name != "__proto__"
                         && let Some((old_shape, old_slot_len)) = pre_transition
                         && new_shape != old_shape
                         && new_slot_len == old_slot_len + 1
-                        && ic.record_transition(crate::ic::TransitionIcEntry {
-                            old_shape,
-                            new_shape,
-                            slot: old_slot_len,
-                            proto: obj_proto,
-                            proto_epoch,
-                        })
                     {
-                        changed = true;
-                        marked_young = obj_proto.is_some();
+                        let (trans_changed, d2) =
+                            ic.record_transition_with_delta(crate::ic::TransitionIcEntry {
+                                old_shape,
+                                new_shape,
+                                slot: old_slot_len,
+                                proto: obj_proto,
+                                proto_epoch,
+                            });
+                        ext_delta += d2;
+                        if trans_changed {
+                            changed = true;
+                            marked_young = obj_proto.is_some();
+                        }
                     }
                     if changed {
                         proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-                        ic_changed = true;
                     }
                 }
-                if ic_changed {
-                    self.sync_proto_external_bytes(proto_id as usize);
+                if ext_delta > 0 {
+                    self.add_proto_external_bytes(proto_id as usize, ext_delta);
                 }
                 if marked_young {
                     self.mark_proto_ic_young(proto_id);

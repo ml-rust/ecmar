@@ -1879,6 +1879,60 @@ impl Vm {
         }
     }
 
+    /// Adds an O(1) byte delta to `self.proto_external_bytes[proto_id]` and
+    /// `self.heap`'s `external_bytes`.
+    #[inline]
+    pub(crate) fn add_proto_external_bytes(&mut self, proto_id: usize, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if proto_id >= self.proto_external_bytes.len() {
+            self.proto_external_bytes.resize(proto_id + 1, 0);
+        }
+        self.proto_external_bytes[proto_id] =
+            self.proto_external_bytes[proto_id].saturating_add(delta);
+        self.heap.add_external_bytes(delta);
+    }
+
+    /// Subtracts and clears tracked external bytes for a reclaimed prototype in O(1).
+    #[inline]
+    fn clear_proto_external_bytes(&mut self, proto_id: usize) {
+        let Some(slot) = self.proto_external_bytes.get_mut(proto_id) else {
+            return;
+        };
+        let old_bytes = *slot;
+        if old_bytes == 0 {
+            return;
+        }
+        *slot = 0;
+        self.heap.sub_external_bytes(old_bytes);
+    }
+
+    /// Verifies that every live prototype's incrementally tracked external byte count
+    /// matches a fresh full recomputation and that their sum equals `self.heap.external_bytes()`.
+    #[cfg(debug_assertions)]
+    fn debug_audit_external_bytes(&self) {
+        let mut tracked_sum = 0usize;
+        for &pid_u32 in &self.live_protos {
+            let pid = pid_u32 as usize;
+            let Some(proto) = self.protos.get(pid) else {
+                continue;
+            };
+            let actual = proto.external_memory_bytes();
+            let tracked = self.proto_external_bytes.get(pid).copied().unwrap_or(0);
+            debug_assert_eq!(
+                tracked, actual,
+                "proto {pid} external_bytes drift: tracked={tracked}, actual={actual}"
+            );
+            tracked_sum = tracked_sum.saturating_add(tracked);
+        }
+        let heap_ext = self.heap.external_bytes();
+        debug_assert_eq!(
+            tracked_sum, heap_ext,
+            "total external_bytes drift: sum(proto_external_bytes)={tracked_sum}, heap.external_bytes()={heap_ext}"
+        );
+    }
+
     /// Allocates a single prototype slot, reusing a dead ID from [`Vm::free_protos`] if available.
     #[cfg(all(test, feature = "jit"))]
     pub(crate) fn alloc_proto(&mut self, proto: FunctionProto) -> u32 {
@@ -5833,7 +5887,7 @@ impl Vm {
                 proto.clear_dead();
                 reclaimed_any = true;
             }
-            self.sync_proto_external_bytes(pid);
+            self.clear_proto_external_bytes(pid);
             if let Some(row) = self.proto_str_cache.get_mut(pid)
                 && (!row.is_empty() || row.capacity() > 0)
             {
@@ -6232,6 +6286,8 @@ impl Vm {
         let heap_before = self.heap.live_bytes().saturating_add(reclaimed);
         let ext_before = self.heap.external_bytes();
         self.reclaim_dead_protos(&live_protos);
+        #[cfg(debug_assertions)]
+        self.debug_audit_external_bytes();
         let ext_freed = ext_before.saturating_sub(self.heap.external_bytes());
         if ext_freed > 0 {
             self.heap.update_full_trigger_after_external_reclaim(

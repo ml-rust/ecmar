@@ -530,18 +530,19 @@ impl Vm {
             && !attrs.is_accessor()
             && let Some(v) = self.heap.get_object_slot(bag, slot)
         {
-            let changed = if let Some(proto) = self.protos.get_mut(proto_id as usize)
-                && proto
-                    .ic_slot_mut(ic_idx as usize)
-                    .is_some_and(|ic| ic.record(shape, slot))
+            let ext_delta = if let Some(proto) = self.protos.get_mut(proto_id as usize)
+                && let Some(ic) = proto.ic_slot_mut(ic_idx as usize)
             {
-                proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-                true
+                let (changed, delta) = ic.record_with_delta(shape, slot);
+                if changed {
+                    proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                }
+                delta
             } else {
-                false
+                0
             };
-            if changed {
-                self.sync_proto_external_bytes(proto_id as usize);
+            if ext_delta > 0 {
+                self.add_proto_external_bytes(proto_id as usize, ext_delta);
             }
             return Ok(v);
         }
@@ -649,18 +650,19 @@ impl Vm {
             && attrs.is_writable_data()
             && self.heap.set_object_slot_in_place(bag, slot, val)
         {
-            let changed = if let Some(proto) = self.protos.get_mut(proto_id as usize)
-                && proto
-                    .ic_slot_mut(ic_idx as usize)
-                    .is_some_and(|ic| ic.record(shape, slot))
+            let ext_delta = if let Some(proto) = self.protos.get_mut(proto_id as usize)
+                && let Some(ic) = proto.ic_slot_mut(ic_idx as usize)
             {
-                proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-                true
+                let (changed, delta) = ic.record_with_delta(shape, slot);
+                if changed {
+                    proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                }
+                delta
             } else {
-                false
+                0
             };
-            if changed {
-                self.sync_proto_external_bytes(proto_id as usize);
+            if ext_delta > 0 {
+                self.add_proto_external_bytes(proto_id as usize, ext_delta);
             }
             return Ok(());
         }

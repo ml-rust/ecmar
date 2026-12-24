@@ -534,22 +534,37 @@ impl IcSlot {
         }
     }
 
+    /// Promotes this slot to [`IcSlot::Full`] if needed and returns a mutable reference
+    /// together with the newly allocated heap bytes (`size_of::<PropertyIc>()` if newly
+    /// boxed, otherwise `0`).
+    ///
+    /// Any existing [`IcSlot::MonoOwn`] entry is preserved in the newly allocated [`PropertyIc`].
+    #[inline]
+    pub fn as_full_mut_with_delta(&mut self) -> (&mut PropertyIc, usize) {
+        let mut delta = 0;
+        loop {
+            match self {
+                Self::Full(ic) => return (ic, delta),
+                Self::Empty => {
+                    *self = Self::Full(Box::default());
+                    delta = std::mem::size_of::<PropertyIc>();
+                }
+                Self::MonoOwn(entry) => {
+                    let mut full = Box::<PropertyIc>::default();
+                    full.record(entry.shape, entry.slot);
+                    *self = Self::Full(full);
+                    delta = std::mem::size_of::<PropertyIc>();
+                }
+            }
+        }
+    }
+
     /// Promotes this slot to [`IcSlot::Full`] if needed and returns a mutable reference.
     ///
     /// Any existing [`IcSlot::MonoOwn`] entry is preserved in the newly allocated [`PropertyIc`].
     #[inline]
     pub fn as_full_mut(&mut self) -> &mut PropertyIc {
-        loop {
-            match self {
-                Self::Full(ic) => return ic,
-                Self::Empty => *self = Self::Full(Box::default()),
-                Self::MonoOwn(entry) => {
-                    let mut full = Box::<PropertyIc>::default();
-                    full.record(entry.shape, entry.slot);
-                    *self = Self::Full(full);
-                }
-            }
-        }
+        self.as_full_mut_with_delta().0
     }
 
     /// Returns the current cache state for this slot.
@@ -592,24 +607,35 @@ impl IcSlot {
         }
     }
 
+    /// Records an own-property shape-to-slot mapping and returns `(changed, added_heap_bytes)`.
+    ///
+    /// Stays inline for the first shape; promotes to [`IcSlot::Full`] on the second shape.
+    #[inline]
+    pub fn record_with_delta(&mut self, shape: ShapeId, slot: u32) -> (bool, usize) {
+        match self {
+            Self::Empty => {
+                *self = Self::MonoOwn(IcEntry { shape, slot });
+                (true, 0)
+            }
+            Self::MonoOwn(entry) if entry.shape == shape => {
+                entry.slot = slot;
+                (false, 0)
+            }
+            Self::MonoOwn(_) => {
+                let (ic, delta) = self.as_full_mut_with_delta();
+                (ic.record(shape, slot), delta)
+            }
+            Self::Full(ic) => (ic.record(shape, slot), 0),
+        }
+    }
+
     /// Records an own-property shape-to-slot mapping.
     ///
     /// Stays inline for the first shape; promotes to [`IcSlot::Full`] on the second shape.
     /// Returns `true` when a new monomorphic or polymorphic entry was added.
     #[inline]
     pub fn record(&mut self, shape: ShapeId, slot: u32) -> bool {
-        match self {
-            Self::Empty => {
-                *self = Self::MonoOwn(IcEntry { shape, slot });
-                true
-            }
-            Self::MonoOwn(entry) if entry.shape == shape => {
-                entry.slot = slot;
-                false
-            }
-            Self::MonoOwn(_) => self.as_full_mut().record(shape, slot),
-            Self::Full(ic) => ic.record(shape, slot),
-        }
+        self.record_with_delta(shape, slot).0
     }
 
     /// Returns the first cached prototype-chain entry, if any.
@@ -666,10 +692,18 @@ impl IcSlot {
         self.as_full_mut().record_proto_setter(entry)
     }
 
+    /// Records a shape-transition entry, promoting to [`IcSlot::Full`] on demand,
+    /// and returns `(changed, added_heap_bytes)`.
+    #[inline]
+    pub fn record_transition_with_delta(&mut self, entry: TransitionIcEntry) -> (bool, usize) {
+        let (ic, delta) = self.as_full_mut_with_delta();
+        (ic.record_transition(entry), delta)
+    }
+
     /// Records a shape-transition entry, promoting to [`IcSlot::Full`] on demand.
     #[inline]
     pub fn record_transition(&mut self, entry: TransitionIcEntry) -> bool {
-        self.as_full_mut().record_transition(entry)
+        self.record_transition_with_delta(entry).0
     }
 
     /// Clears all cached prototype-chain getter/data and setter entries, if allocated.

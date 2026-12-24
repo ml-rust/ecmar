@@ -1242,10 +1242,18 @@ impl FunctionProto {
         self.ics.get(idx).and_then(IcSlot::as_full)
     }
 
+    /// Promotes the slot at `idx` to a full heap-allocated cache if needed and returns it
+    /// together with the newly allocated heap bytes (`size_of::<PropertyIc>()` if newly
+    /// boxed, otherwise `0`).
+    #[inline]
+    pub fn ic_mut_with_delta(&mut self, idx: usize) -> Option<(&mut crate::ic::PropertyIc, usize)> {
+        self.ics.get_mut(idx).map(IcSlot::as_full_mut_with_delta)
+    }
+
     /// Promotes the slot at `idx` to a full heap-allocated cache if needed and returns it.
     #[inline]
     pub fn ic_mut(&mut self, idx: usize) -> Option<&mut crate::ic::PropertyIc> {
-        self.ics.get_mut(idx).map(IcSlot::as_full_mut)
+        self.ic_mut_with_delta(idx).map(|(ic, _)| ic)
     }
 
     /// Returns the slice of inline cache slots.
@@ -1274,12 +1282,16 @@ impl FunctionProto {
 
     /// Lazily allocates `live_proto_ics` on first prototype IC entry.
     /// Once allocated, the backing slice is never resized or moved until `clear_dead`.
+    /// Returns the number of newly allocated heap bytes (`0` if already allocated or empty).
     #[inline]
-    pub(crate) fn ensure_live_proto_ics(&mut self) {
+    pub(crate) fn ensure_live_proto_ics(&mut self) -> usize {
         if self.live_proto_ics.is_empty() && !self.ics.is_empty() {
-            self.live_proto_ics =
-                vec![crate::ic::LiveProtoIc::EMPTY; self.ics.len()].into_boxed_slice();
+            let slice = vec![crate::ic::LiveProtoIc::EMPTY; self.ics.len()].into_boxed_slice();
+            let bytes = slice.len() * std::mem::size_of::<crate::ic::LiveProtoIc>();
+            self.live_proto_ics = slice;
+            return bytes;
         }
+        0
     }
 
     /// Returns total heap bytes owned by inline cache slots and boxed `PropertyIc` entries.
@@ -1373,24 +1385,28 @@ impl FunctionProto {
     }
 
     /// Records an `IDX_FB_*` receiver-kind bit at `pc`.
-    /// Returns `true` when a previously unseen bit was added.
-    pub fn record_index_feedback(&mut self, pc: usize, bit: u16) -> bool {
+    /// Returns `(changed, added_heap_bytes)`.
+    pub fn record_index_feedback(&mut self, pc: usize, bit: u16) -> (bool, usize) {
         if pc >= self.code.len() {
-            return false;
+            return (false, 0);
         }
+        let mut added_bytes = 0;
         if self.index_feedback.len() < self.code.len() {
+            let old_cap = self.index_feedback.capacity();
             self.index_feedback
                 .reserve_exact(self.code.len() - self.index_feedback.len());
             self.index_feedback.resize(self.code.len(), 0);
+            let new_cap = self.index_feedback.capacity();
+            added_bytes = new_cap.saturating_sub(old_cap) * std::mem::size_of::<u16>();
         }
         let prev = self.index_feedback[pc];
         let next = prev | bit;
         if next != prev {
             self.index_feedback[pc] = next;
             self.ic_epoch = self.ic_epoch.wrapping_add(1);
-            return true;
+            return (true, added_bytes);
         }
-        false
+        (false, added_bytes)
     }
 
     /// Computes [`FunctionProto::observes_lexical_this`] for a compiled body.
