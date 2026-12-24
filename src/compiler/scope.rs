@@ -469,7 +469,7 @@ impl FuncState {
         }
     }
 
-    pub(super) fn finish(mut self) -> FunctionProto {
+    pub(super) fn finish(mut self, finished: &[FunctionProto]) -> FunctionProto {
         let open_scopes = self.scopes.clone();
         for scope in &open_scopes {
             self.patch_ctx_slots(scope);
@@ -479,6 +479,17 @@ impl FuncState {
             .iter()
             .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
         let observes_lexical_this = FunctionProto::code_observes_lexical_this(&self.code);
+        let code_flags = FunctionProto::compute_code_call_flags(
+            &self.code,
+            self.is_derived_ctor,
+            self.eval_allow_super_call,
+            |child_id| {
+                finished.get(child_id as usize).is_some_and(|child| {
+                    child.is_arrow
+                        && (child.call_flags & crate::bytecode::CALL_FLAG_USES_NEW_TARGET) != 0
+                })
+            },
+        );
         self.code.shrink_to_fit();
         self.constants.shrink_to_fit();
         self.ics.shrink_to_fit();
@@ -507,6 +518,7 @@ impl FuncState {
         proto.eval_in_class_field_init = self.eval_in_class_field_init;
         proto.eval_param_names = self.eval_param_names;
         proto.eval_class_env = self.eval_class_env;
+        proto.call_flags = code_flags;
         proto.set_ics(self.ics);
         proto.sync_call_flags();
         proto
@@ -646,7 +658,9 @@ impl Compiler {
                 continue;
             }
             let entry_id = compiler.finished.len() as u32;
-            compiler.finished.push(entry_state.finish());
+            compiler
+                .finished
+                .push(entry_state.finish(&compiler.finished));
             return Ok((compiler.finished, entry_id));
         }
         Err(EcmaError::SyntaxError(

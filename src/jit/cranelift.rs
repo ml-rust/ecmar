@@ -4786,13 +4786,8 @@ fn emit_op(
         }
         OpCode::Return { src } => {
             let val = state.read_reg(builder, src, pc)?;
-            if state.proto.eval_allow_super_call
-                || state.proto.code.iter().any(|op| {
-                    matches!(
-                        op,
-                        OpCode::SuperCall { .. } | OpCode::SuperCallSpread { .. }
-                    )
-                })
+            if !state.proto.is_arrow
+                && (state.proto.call_flags & crate::bytecode::CALL_FLAG_USES_SUPER_CALL) != 0
             {
                 let is_override = emit_is_ctor_object_override(builder, val);
                 let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_UNDEFINED);
@@ -5249,14 +5244,7 @@ fn emit_load_this(
         offset_of!(JitContext, this_bits) as i32,
     );
     if state.proto.eval_allow_super_call
-        || state.proto.code.iter().any(|op| {
-            matches!(
-                op,
-                OpCode::SuperCall { .. }
-                    | OpCode::SuperCallSpread { .. }
-                    | OpCode::BindSuperThis { .. }
-            )
-        })
+        || (state.proto.call_flags & crate::bytecode::CALL_FLAG_USES_SUPER_CALL) != 0
     {
         let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
         let empty_blk = builder.create_block();

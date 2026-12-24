@@ -6376,23 +6376,14 @@ impl Vm {
     }
 
     /// Returns `true` when `proto_id` may read `new.target` directly, via `super()`,
-    /// via direct `eval`, or through a nested closure (such as an arrow function).
+    /// via direct `eval`, or through a nested arrow closure.
     #[cfg(feature = "jit")]
     fn proto_needs_new_target(&self, proto_id: u32) -> bool {
-        let Some(proto) = self.protos.get(proto_id as usize) else {
-            return false;
-        };
-        if proto.eval_allow_new_target || proto.eval_allow_super_call {
-            return true;
-        }
-        proto.code.iter().any(|op| {
-            matches!(
-                op,
-                OpCode::LoadNewTarget { .. }
-                    | OpCode::SuperCall { .. }
-                    | OpCode::SuperCallSpread { .. }
-                    | OpCode::MakeClosure { .. }
-            )
+        self.protos.get(proto_id as usize).is_some_and(|proto| {
+            (proto.call_flags
+                & (crate::bytecode::CALL_FLAG_USES_NEW_TARGET
+                    | crate::bytecode::CALL_FLAG_USES_SUPER_CALL))
+                != 0
         })
     }
 

@@ -2082,6 +2082,9 @@ impl Compiler {
             proto.eval_allow_new_target = eval_allow_new_target;
             proto.eval_in_class_field_init = eval_in_class_field_init;
             proto.eval_param_names = eval_param_names;
+            if func.is_arrow && eval_allow_new_target {
+                proto.call_flags |= crate::bytecode::CALL_FLAG_USES_NEW_TARGET;
+            }
             proto.sync_call_flags();
             let expected_arg_count = func
                 .params
@@ -2166,7 +2169,7 @@ impl Compiler {
         self.capture_hints
             .insert(hint_key, finished_state.final_capture_plan());
         let proto_id = self.finished.len() as u32;
-        self.finished.push(finished_state.finish());
+        self.finished.push(finished_state.finish(&self.finished));
 
         let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         let expected_arg_count = func
@@ -2677,7 +2680,7 @@ impl Compiler {
                 plan = next;
                 continue;
             }
-            return Ok((compiled_state.finish(), compiler.finished));
+            return Ok((compiled_state.finish(&compiler.finished), compiler.finished));
         }
         Err(EcmaError::SyntaxError(
             "Internal compiler error: captured-variable analysis did not converge".into(),
@@ -3174,6 +3177,7 @@ impl Compiler {
             proto.eval_allow_new_target = true;
             if super_binding.is_some() {
                 proto.eval_allow_super_call = true;
+                proto.call_flags |= crate::bytecode::CALL_FLAG_USES_SUPER_CALL;
             }
         }
 

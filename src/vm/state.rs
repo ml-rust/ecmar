@@ -2242,6 +2242,7 @@ impl Vm {
             slot.template_sites = compiled.template_sites;
             slot.has_loop = compiled.has_loop;
             slot.observes_lexical_this = compiled.observes_lexical_this;
+            slot.call_flags = compiled.call_flags;
             slot.lazy_body = None;
             slot.sync_call_flags();
         }
@@ -4755,28 +4756,8 @@ impl Vm {
         // without `new` still throws, while non-derived constructors populate
         // `construct_fn_ptr`. Arrows that capture `this` never carry `FN_FLAG_DIRECT`,
         // so the caller guard rejects them. Native code cannot run the watchdog closure.
-        let mut has_try_or_with = false;
-        let mut has_super_call = proto.eval_allow_super_call;
-        let mut has_new_target = proto.eval_allow_new_target;
-        for op in proto.code.iter() {
-            match op {
-                OpCode::PushTry { .. }
-                | OpCode::PopTry
-                | OpCode::EndFinally { .. }
-                | OpCode::PushWith { .. }
-                | OpCode::PopWith => {
-                    has_try_or_with = true;
-                    break;
-                }
-                OpCode::SuperCall { .. } | OpCode::SuperCallSpread { .. } => {
-                    has_super_call = true;
-                }
-                OpCode::LoadNewTarget { .. } | OpCode::MakeClosure { .. } => {
-                    has_new_target = true;
-                }
-                _ => {}
-            }
-        }
+        let has_try_or_with = (proto.call_flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0;
+        let has_new_target = (proto.call_flags & crate::bytecode::CALL_FLAG_USES_NEW_TARGET) != 0;
         let base_eligible = self.watchdog.is_none()
             && !proto.is_generator
             && !proto.is_async
@@ -4805,7 +4786,6 @@ impl Vm {
         } else {
             std::ptr::null()
         };
-        let _ = has_super_call;
         let (global_ics_ptr, global_ics_len) = self
             .proto_global_ic
             .get(idx)

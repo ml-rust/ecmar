@@ -1129,6 +1129,17 @@ pub const CALL_FLAG_LAZY: u32 = 1 << 7;
 pub const CALL_FLAG_HAS_LOOP: u32 = 1 << 8;
 /// `FunctionProto::call_flags`: function has been promoted to Tier-1 bytecode.
 pub const CALL_FLAG_TIER1: u32 = 1 << 9;
+/// `FunctionProto::call_flags`: function reads `new.target` directly, contains a
+/// direct `eval`, or creates a child arrow closure that observes lexical `new.target`.
+pub const CALL_FLAG_USES_NEW_TARGET: u32 = 1 << 10;
+/// `FunctionProto::call_flags`: function contains `super(...)`, `BindSuperThis`, a
+/// direct `eval` where `super()` is legal, or is a derived constructor body.
+pub const CALL_FLAG_USES_SUPER_CALL: u32 = 1 << 11;
+/// `FunctionProto::call_flags`: function contains `try`/`finally`/`with` opcodes.
+pub const CALL_FLAG_HAS_TRY_OR_WITH: u32 = 1 << 12;
+/// Mask of `CALL_FLAG_*` bits computed from bytecode that `sync_call_flags` preserves.
+const CALL_FLAG_CODE_MASK: u32 =
+    CALL_FLAG_USES_NEW_TARGET | CALL_FLAG_USES_SUPER_CALL | CALL_FLAG_HAS_TRY_OR_WITH;
 
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]
@@ -1257,10 +1268,12 @@ impl Default for FunctionProto {
 }
 
 impl FunctionProto {
-    /// Recomputes `call_flags` from the prototype's current fields.
+    /// Recomputes `call_flags` from the prototype's current fields while
+    /// preserving bytecode-derived flags (`CALL_FLAG_USES_NEW_TARGET`,
+    /// `CALL_FLAG_USES_SUPER_CALL`, `CALL_FLAG_HAS_TRY_OR_WITH`).
     #[inline]
     pub fn sync_call_flags(&mut self) {
-        let mut flags = 0u32;
+        let mut flags = self.call_flags & CALL_FLAG_CODE_MASK;
         if self.is_async {
             flags |= CALL_FLAG_ASYNC;
         }
@@ -1716,6 +1729,52 @@ impl FunctionProto {
                     | OpCode::DirectCallSpread { .. }
             )
         })
+    }
+
+    /// Scans `code` once at compile time to compute [`CALL_FLAG_USES_NEW_TARGET`],
+    /// [`CALL_FLAG_USES_SUPER_CALL`], and [`CALL_FLAG_HAS_TRY_OR_WITH`].
+    pub(crate) fn compute_code_call_flags(
+        code: &[OpCode],
+        is_derived_ctor: bool,
+        eval_allow_super_call: bool,
+        mut child_uses_new_target: impl FnMut(u32) -> bool,
+    ) -> u32 {
+        let mut flags = 0u32;
+        for op in code {
+            match *op {
+                OpCode::LoadNewTarget { .. } => {
+                    flags |= CALL_FLAG_USES_NEW_TARGET;
+                }
+                OpCode::DirectCall { .. } | OpCode::DirectCallSpread { .. } => {
+                    flags |= CALL_FLAG_USES_NEW_TARGET;
+                    if eval_allow_super_call {
+                        flags |= CALL_FLAG_USES_SUPER_CALL;
+                    }
+                }
+                OpCode::MakeClosure { proto_id, .. } => {
+                    if child_uses_new_target(proto_id) {
+                        flags |= CALL_FLAG_USES_NEW_TARGET;
+                    }
+                }
+                OpCode::SuperCall { .. }
+                | OpCode::SuperCallSpread { .. }
+                | OpCode::BindSuperThis { .. } => {
+                    flags |= CALL_FLAG_USES_SUPER_CALL;
+                }
+                OpCode::PushTry { .. }
+                | OpCode::PopTry
+                | OpCode::EndFinally { .. }
+                | OpCode::PushWith { .. }
+                | OpCode::PopWith => {
+                    flags |= CALL_FLAG_HAS_TRY_OR_WITH;
+                }
+                _ => {}
+            }
+        }
+        if is_derived_ctor {
+            flags |= CALL_FLAG_USES_SUPER_CALL;
+        }
+        flags
     }
 
     /// Returns `true` when this prototype has been hollowed out by GC reclamation.
