@@ -6067,6 +6067,255 @@ impl Vm {
             _ => Ok(true),
         }
     }
+
+    /// Coerces `[base..base+count]` in `frame_idx` via `ToString` left-to-right
+    /// and concatenates them into a single inline, flat, or UTF-16 string.
+    pub(crate) fn concat_n(
+        &mut self,
+        frame_idx: usize,
+        base: u16,
+        count: u16,
+    ) -> EcmaResult<JsValue> {
+        let count_usize = count as usize;
+        if count_usize == 0 {
+            return Ok(JsValue::from_handle(self.heap.alloc_str("")?));
+        }
+        let mut stack_vals = [JsValue::undefined(); 16];
+        let mut heap_vals;
+        let vals: &[JsValue] = if count_usize <= stack_vals.len() {
+            for (i, slot) in stack_vals[..count_usize].iter_mut().enumerate() {
+                *slot = self.read_reg(frame_idx, base.saturating_add(i as u16));
+            }
+            &stack_vals[..count_usize]
+        } else {
+            heap_vals = Vec::with_capacity(count_usize);
+            for i in 0..count_usize {
+                heap_vals.push(self.read_reg(frame_idx, base.saturating_add(i as u16)));
+            }
+            &heap_vals
+        };
+        self.concat_n_values(vals)
+    }
+
+    /// Coerces `values` via `ToString` left-to-right and concatenates them into a
+    /// single inline (`<= INLINE_STR_MAX_BYTES`), flat (no cons rope), or UTF-16 string.
+    pub(crate) fn concat_n_values(&mut self, values: &[JsValue]) -> EcmaResult<JsValue> {
+        use crate::heap::{INLINE_STR_MAX_BYTES, JsString};
+
+        if values.is_empty() {
+            return Ok(JsValue::from_handle(self.heap.alloc_str("")?));
+        }
+
+        #[derive(Clone, Copy)]
+        enum ConcatPart {
+            Int(i32),
+            Static(&'static str),
+            Str(Handle),
+        }
+
+        let saved_roots = self.save_roots();
+        let res = (|| {
+            let mut stack_parts = [ConcatPart::Static(""); 16];
+            let mut heap_parts;
+            let parts: &mut [ConcatPart] = if values.len() <= stack_parts.len() {
+                &mut stack_parts[..values.len()]
+            } else {
+                heap_parts = vec![ConcatPart::Static(""); values.len()];
+                &mut heap_parts
+            };
+
+            // Step 1: left-to-right ToString coercion with rooting of string handles.
+            for (slot, &v) in parts.iter_mut().zip(values.iter()) {
+                *slot = if let Some(n) = v.as_int() {
+                    ConcatPart::Int(n)
+                } else if let Some(b) = v.as_bool() {
+                    ConcatPart::Static(if b { "true" } else { "false" })
+                } else if v.is_null() {
+                    ConcatPart::Static("null")
+                } else if v.is_undefined() {
+                    ConcatPart::Static("undefined")
+                } else if let Some(h) = v.as_handle() {
+                    match h.kind() {
+                        HeapKind::String => {
+                            self.push_root(v);
+                            ConcatPart::Str(h)
+                        }
+                        HeapKind::Symbol => {
+                            return Err(EcmaError::TypeError(
+                                "Cannot convert a Symbol value to a string".into(),
+                            ));
+                        }
+                        _ => {
+                            let s_val = self.op_to_string(v)?;
+                            self.push_root(s_val);
+                            let sh = s_val.as_handle().ok_or_else(|| {
+                                EcmaError::TypeError("Expected string conversion result".into())
+                            })?;
+                            ConcatPart::Str(sh)
+                        }
+                    }
+                } else {
+                    let s_val = self.op_to_string(v)?;
+                    self.push_root(s_val);
+                    let sh = s_val.as_handle().ok_or_else(|| {
+                        EcmaError::TypeError("Expected string conversion result".into())
+                    })?;
+                    ConcatPart::Str(sh)
+                };
+            }
+
+            // Step 2: flatten cons strings, detect UTF-16, and compute exact length.
+            let mut has_utf16 = false;
+            let mut all_ascii = true;
+            let mut total_bytes = 0usize;
+            let mut num_buf = [0u8; 12];
+            for part in parts.iter() {
+                match *part {
+                    ConcatPart::Int(n) => {
+                        let len = fmt_i32_to_stack(n, &mut num_buf);
+                        total_bytes = total_bytes
+                            .checked_add(len)
+                            .ok_or_else(|| EcmaError::RangeError("Invalid string length".into()))?;
+                    }
+                    ConcatPart::Static(s) => {
+                        total_bytes = total_bytes
+                            .checked_add(s.len())
+                            .ok_or_else(|| EcmaError::RangeError("Invalid string length".into()))?;
+                    }
+                    ConcatPart::Str(h) => {
+                        if let Some((text, is_ascii)) = self.heap.flatten_string_info(h) {
+                            all_ascii &= is_ascii;
+                            total_bytes = total_bytes.checked_add(text.len()).ok_or_else(|| {
+                                EcmaError::RangeError("Invalid string length".into())
+                            })?;
+                        } else {
+                            has_utf16 = true;
+                        }
+                    }
+                }
+            }
+
+            if has_utf16 {
+                let mut total_units = 0usize;
+                for part in parts.iter() {
+                    let u = match *part {
+                        ConcatPart::Int(n) => fmt_i32_to_stack(n, &mut num_buf),
+                        ConcatPart::Static(s) => s.len(),
+                        ConcatPart::Str(h) => self.heap.js_string(h).map_or(0, JsString::utf16_len),
+                    };
+                    total_units = total_units
+                        .checked_add(u)
+                        .ok_or_else(|| EcmaError::RangeError("Invalid string length".into()))?;
+                }
+                let mut out = Vec::with_capacity(total_units);
+                for part in parts.iter() {
+                    match *part {
+                        ConcatPart::Int(n) => {
+                            let len = fmt_i32_to_stack(n, &mut num_buf);
+                            out.extend(num_buf[..len].iter().map(|&b| u16::from(b)));
+                        }
+                        ConcatPart::Static(s) => {
+                            out.extend(s.bytes().map(u16::from));
+                        }
+                        ConcatPart::Str(h) => {
+                            if let Some(js_str) = self.heap.js_string(h) {
+                                match js_str {
+                                    JsString::Utf16 { units } => out.extend_from_slice(units),
+                                    other => {
+                                        if let Some(text) = other.as_flat_str() {
+                                            out.extend(text.encode_utf16());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(JsValue::from_handle(self.heap.alloc_utf16_string_vec(out)?));
+            }
+
+            if total_bytes <= INLINE_STR_MAX_BYTES {
+                let mut buf = [0u8; INLINE_STR_MAX_BYTES];
+                let mut pos = 0usize;
+                for part in parts.iter() {
+                    match *part {
+                        ConcatPart::Int(n) => {
+                            let len = fmt_i32_to_stack(n, &mut num_buf);
+                            buf[pos..pos + len].copy_from_slice(&num_buf[..len]);
+                            pos += len;
+                        }
+                        ConcatPart::Static(s) => {
+                            let bytes = s.as_bytes();
+                            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+                            pos += bytes.len();
+                        }
+                        ConcatPart::Str(h) => {
+                            if let Some(text) =
+                                self.heap.js_string(h).and_then(JsString::as_flat_str)
+                            {
+                                let bytes = text.as_bytes();
+                                buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+                                pos += bytes.len();
+                            }
+                        }
+                    }
+                }
+                let handle = if all_ascii {
+                    self.heap.alloc_inline_ascii(&buf[..pos])?
+                } else {
+                    let s = std::str::from_utf8(&buf[..pos])
+                        .map_err(|_| EcmaError::TypeError("Invalid UTF-8 string bytes".into()))?;
+                    self.heap.alloc_str(s)?
+                };
+                return Ok(JsValue::from_handle(handle));
+            }
+
+            let mut out = String::with_capacity(total_bytes);
+            for part in parts.iter() {
+                match *part {
+                    ConcatPart::Int(n) => {
+                        let len = fmt_i32_to_stack(n, &mut num_buf);
+                        if let Ok(s) = std::str::from_utf8(&num_buf[..len]) {
+                            out.push_str(s);
+                        }
+                    }
+                    ConcatPart::Static(s) => out.push_str(s),
+                    ConcatPart::Str(h) => {
+                        if let Some(text) = self.heap.js_string(h).and_then(JsString::as_flat_str) {
+                            out.push_str(text);
+                        }
+                    }
+                }
+            }
+            self.heap.alloc_string(out)
+        })();
+        self.restore_roots(saved_roots);
+        res
+    }
+}
+
+/// Formats `n` as decimal ASCII bytes into `buf`, returning byte count.
+#[inline]
+pub(crate) fn fmt_i32_to_stack(n: i32, buf: &mut [u8; 12]) -> usize {
+    if n == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let neg = n < 0;
+    let mut val = n.unsigned_abs();
+    let mut pos = buf.len();
+    while val != 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    let len = buf.len() - pos;
+    buf.copy_within(pos.., 0);
+    len
 }
 
 #[cfg(test)]

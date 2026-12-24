@@ -898,6 +898,9 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::BitNot { dst, src }
         | OpCode::Typeof { dst, src }
         | OpCode::ToString { dst, src } => valid_reg(dst) && valid_reg(src),
+        OpCode::ConcatN { dst, base, count } => {
+            valid_reg(dst) && (usize::from(base) + usize::from(count) <= reg_count)
+        }
         OpCode::GetPropIc { dst, obj, .. } => valid_reg(dst) && valid_reg(obj),
         OpCode::SetPropIc { obj, val, .. } | OpCode::DefineOwnPropIc { obj, val, .. } => {
             valid_reg(obj) && valid_reg(val)
@@ -1207,6 +1210,7 @@ struct HelperSigs {
     alloc_ctor_instance: SigRef,
     materialize_iter: SigRef,
     collection_iter_next: SigRef,
+    concat_n: SigRef,
 }
 
 impl HelperSigs {
@@ -1422,6 +1426,8 @@ impl HelperSigs {
                 &[ptr_ty, types::I32, types::I64, ptr_ty, ptr_ty, types::I32],
                 types::I32,
             )),
+            concat_n: builder
+                .import_signature(mk(&[ptr_ty, ptr_ty, types::I32, types::I32], types::I64)),
             context_op: builder.import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I32)),
             make_closure: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             load_new_target: builder.import_signature(mk(&[ptr_ty], types::I64)),
@@ -3102,6 +3108,12 @@ fn op_use_def(op: OpCode, all_mask: &RegSet, uses: &mut RegSet, defs: &mut RegSe
         | OpCode::Yield { dst, src }
         | OpCode::GetSuperBase { dst, home: src } => {
             uses.insert(src as usize);
+            defs.insert(dst as usize);
+        }
+        OpCode::ConcatN { dst, base, count } => {
+            for i in 0..count {
+                uses.insert(base.saturating_add(i) as usize);
+            }
             defs.insert(dst as usize);
         }
         OpCode::ObjectKeys {
@@ -4837,6 +4849,7 @@ fn emit_op(
         | OpCode::ObjectRest { .. }
         | OpCode::ArraySlice { .. }
         | OpCode::ToString { .. }
+        | OpCode::ConcatN { .. }
         | OpCode::DeleteProp { .. }
         | OpCode::In { .. }
         | OpCode::Pow { .. }

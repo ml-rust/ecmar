@@ -897,38 +897,62 @@ impl Compiler {
     }
 
     fn compile_template(&mut self, parts: &[String], exprs: &[Expr], dst: u16) -> EcmaResult<()> {
-        let first = parts.first().map(String::as_str).unwrap_or("");
-        let first_idx = self.cur_mut()?.add_string_const(first)?;
-        self.cur_mut()?.emit(OpCode::LoadConst {
-            dst,
-            idx: first_idx,
-        });
-        for (i, expr) in exprs.iter().enumerate() {
-            let tmp = self.alloc_temp()?;
-            self.compile_expr(expr, tmp)?;
-            self.cur_mut()?
-                .emit(OpCode::ToString { dst: tmp, src: tmp });
-            self.cur_mut()?.emit(OpCode::Add {
+        if exprs.is_empty() {
+            let first = parts.first().map(String::as_str).unwrap_or("");
+            let first_idx = self.cur_mut()?.add_string_const(first)?;
+            self.cur_mut()?.emit(OpCode::LoadConst {
                 dst,
-                a: dst,
-                b: tmp,
+                idx: first_idx,
             });
-            if let Some(chunk) = parts.get(i + 1)
-                && !chunk.is_empty()
+            return Ok(());
+        }
+        let non_empty_quasis = parts.iter().filter(|p| !p.is_empty()).count();
+        let count = non_empty_quasis
+            .checked_add(exprs.len())
+            .ok_or_else(|| EcmaError::SyntaxError("Template literal has too many parts".into()))?;
+        let count_u16 = u16::try_from(count)
+            .map_err(|_| EcmaError::SyntaxError("Template literal has too many parts".into()))?;
+        self.with_saved_regs(|this| {
+            let base = this.alloc_temp()?;
+            for _ in 1..count_u16 {
+                this.alloc_temp()?;
+            }
+            let mut slot = 0u16;
+            if let Some(first) = parts.first()
+                && !first.is_empty()
             {
-                let c_idx = self.cur_mut()?.add_string_const(chunk)?;
-                self.cur_mut()?.emit(OpCode::LoadConst {
-                    dst: tmp,
-                    idx: c_idx,
+                let idx = this.cur_mut()?.add_string_const(first)?;
+                this.cur_mut()?.emit(OpCode::LoadConst {
+                    dst: base + slot,
+                    idx,
                 });
-                self.cur_mut()?.emit(OpCode::Add {
+                slot += 1;
+            }
+            for (i, expr) in exprs.iter().enumerate() {
+                this.compile_expr(expr, base + slot)?;
+                slot += 1;
+                if let Some(chunk) = parts.get(i + 1)
+                    && !chunk.is_empty()
+                {
+                    let idx = this.cur_mut()?.add_string_const(chunk)?;
+                    this.cur_mut()?.emit(OpCode::LoadConst {
+                        dst: base + slot,
+                        idx,
+                    });
+                    slot += 1;
+                }
+            }
+            if count_u16 == 1 {
+                this.cur_mut()?.emit(OpCode::ToString { dst, src: base });
+            } else {
+                this.cur_mut()?.emit(OpCode::ConcatN {
                     dst,
-                    a: dst,
-                    b: tmp,
+                    base,
+                    count: count_u16,
                 });
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn compile_unary(&mut self, op: UnaryOp, arg: &Expr, dst: u16) -> EcmaResult<()> {

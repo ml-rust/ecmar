@@ -1280,6 +1280,46 @@ fn emit_to_string(
     Some(false)
 }
 
+/// Lowers `OpCode::ConcatN` to a single `JitHelpers::concat_n` call.
+fn emit_concat_n(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    base: u16,
+    count: u16,
+) -> Option<bool> {
+    let args_ptr = if count == 0 {
+        builder.ins().iconst(state.ptr_ty, 0)
+    } else {
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            u32::from(count) * 8,
+            3,
+        ));
+        let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+        for i in 0..count {
+            let v = state.read_reg(builder, base.saturating_add(i), pc)?;
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), v, ptr, i32::from(i) * 8);
+        }
+        ptr
+    };
+    let count_v = imm32(builder, u32::from(count));
+    let pc_v = imm32(builder, pc);
+    let out = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, concat_n),
+        state.sigs.concat_n,
+        &[state.ctx_ptr, args_ptr, count_v, pc_v],
+    )?;
+    state.write_reg(builder, dst, out, pc + 1)?;
+    Some(false)
+}
+
 /// Lowers `OpCode::New`.
 #[allow(clippy::too_many_arguments)]
 fn emit_construct(
@@ -2697,6 +2737,7 @@ pub(super) fn emit(
             emit_get_iterator(builder, state, pc, dst, src, is_async)
         }
         OpCode::ToString { dst, src } => emit_to_string(builder, state, pc, dst, src),
+        OpCode::ConcatN { dst, base, count } => emit_concat_n(builder, state, pc, dst, base, count),
         OpCode::ArrayPush { arr, val } => emit_runtime_op(
             builder,
             state,

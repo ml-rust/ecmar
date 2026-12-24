@@ -80,6 +80,7 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::BitNot { dst, .. }
         | OpCode::Typeof { dst, .. }
         | OpCode::ToString { dst, .. }
+        | OpCode::ConcatN { dst, .. }
         | OpCode::Call { dst, .. }
         | OpCode::DirectCall { dst, .. }
         | OpCode::CallMethod { dst, .. }
@@ -4067,6 +4068,10 @@ impl Vm {
             OpCode::ToString { dst, src } => {
                 let val = self.read_reg(frame_idx, src);
                 let out = self.op_to_string(val)?;
+                self.write_reg(frame_idx, dst, out);
+            }
+            OpCode::ConcatN { dst, base, count } => {
+                let out = self.concat_n(frame_idx, base, count)?;
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::Jump { target } => {

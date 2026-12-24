@@ -428,6 +428,7 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
         | OpCode::BitNot { dst, .. }
         | OpCode::Typeof { dst, .. }
         | OpCode::ToString { dst, .. }
+        | OpCode::ConcatN { dst, .. }
         | OpCode::Lt { dst, .. }
         | OpCode::LessInt { dst, .. }
         | OpCode::LtEq { dst, .. }
@@ -2104,7 +2105,9 @@ fn string_valued_regs(proto: &FunctionProto, header: usize, back_pc: usize) -> u
                 {
                     strings |= reg_bit(dst);
                 }
-                OpCode::Typeof { dst, .. } | OpCode::ToString { dst, .. } => {
+                OpCode::Typeof { dst, .. }
+                | OpCode::ToString { dst, .. }
+                | OpCode::ConcatN { dst, .. } => {
                     strings |= reg_bit(dst);
                 }
                 OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b }

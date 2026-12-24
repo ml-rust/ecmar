@@ -17,6 +17,8 @@ pub(crate) use exec_helpers::IterStep;
 #[cfg(feature = "jit")]
 pub(crate) use frame::{FRAME_DERIVED_CTOR, FRAME_NEW_TARGET_IS_CALLEE, NO_CONTEXT, NO_EXTRAS};
 pub use frame::{FRAME_JIT, Frame, FrameStackRaw};
+#[cfg(feature = "jit")]
+pub(crate) use ops::fmt_i32_to_stack;
 pub(crate) use ops::{MAX_DENSE_ARRAY_LEN, SPARSE_LEN_KEY};
 #[cfg(feature = "jit")]
 pub(crate) use runtime_ops::RuntimeOp;

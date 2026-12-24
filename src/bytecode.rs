@@ -699,6 +699,15 @@ pub enum OpCode {
         /// Operand register.
         src: u16,
     },
+    /// Coerces `[base..base+count]` via `ToString` left-to-right and concatenates them in one allocation.
+    ConcatN {
+        /// Destination register.
+        dst: u16,
+        /// First operand register.
+        base: u16,
+        /// Number of consecutive operand registers.
+        count: u16,
+    },
     /// Unconditional forward/arbitrary jump.
     Jump {
         /// Target instruction index.

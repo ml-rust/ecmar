@@ -481,6 +481,8 @@ pub struct JitHelpers {
     /// Steps a non-allocated `Map`/`Set` iterator directly without a `JsIterator` or result object.
     pub collection_iter_next:
         extern "C" fn(*mut JitContext, u32, u64, *mut u32, *mut u64, u32) -> u32,
+    /// Coerces and concatenates `count` values at `args_ptr` into a single inline, flat, or UTF-16 string.
+    pub concat_n: extern "C" fn(*mut JitContext, *const u64, u32, u32) -> u64,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -547,7 +549,56 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     alloc_ctor_instance: jit_alloc_ctor_instance,
     materialize_iter: jit_materialize_iter,
     collection_iter_next: jit_collection_iter_next,
+    concat_n: jit_concat_n,
 };
+
+/// Coerces and concatenates `count` values at `args_ptr` into a single inline, flat, or UTF-16 string.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_concat_n(
+    ctx: *mut JitContext,
+    args_ptr: *const u64,
+    count: u32,
+    _pc: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    if count == 0 {
+        return with_ctx_vm_gc_retry(
+            ctx,
+            JsValue::undefined().to_bits(),
+            &[],
+            |vm, _frame_idx, _proto_id| Ok(JsValue::from_handle(vm.heap.alloc_str("")?).to_bits()),
+        );
+    }
+    if args_ptr.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: Caller guarantees `args_ptr` points to `count` valid `u64`-encoded `JsValue` slots.
+    let raw = unsafe { std::slice::from_raw_parts(args_ptr, count as usize) };
+    with_ctx_vm_gc_retry(
+        ctx,
+        JsValue::undefined().to_bits(),
+        &[],
+        |vm, _frame_idx, _proto_id| {
+            let mut stack_vals = [JsValue::undefined(); 16];
+            let mut heap_vals;
+            let vals: &[JsValue] = if raw.len() <= stack_vals.len() {
+                for (dst, &bits) in stack_vals.iter_mut().zip(raw.iter()) {
+                    *dst = JsValue::from_bits(bits);
+                }
+                &stack_vals[..raw.len()]
+            } else {
+                heap_vals = Vec::with_capacity(raw.len());
+                for &bits in raw {
+                    heap_vals.push(JsValue::from_bits(bits));
+                }
+                &heap_vals
+            };
+            Ok(vm.concat_n_values(vals)?.to_bits())
+        },
+    )
+}
 
 /// Allocates a dense rest-parameter array containing `count` values from `args_ptr`.
 ///
@@ -2519,7 +2570,7 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                     && ha.kind() == crate::value::HeapKind::String
                 {
                     let mut num_buf = [0u8; 12];
-                    let num_len = fmt_i32_to_stack(bi, &mut num_buf);
+                    let num_len = crate::vm::fmt_i32_to_stack(bi, &mut num_buf);
                     flat_str(ha).and_then(|(sa, a_ascii)| {
                         let total = sa.len() + num_len;
                         if total <= crate::heap::INLINE_STR_MAX_BYTES {
@@ -2601,7 +2652,7 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                     && ha.kind() == crate::value::HeapKind::String
                 {
                     let mut num_buf = [0u8; 12];
-                    let num_len = fmt_i32_to_stack(bi, &mut num_buf);
+                    let num_len = crate::vm::fmt_i32_to_stack(bi, &mut num_buf);
                     let inline_buf = vm.heap.flatten_string_info(ha).and_then(|(sa, _)| {
                         let total = sa.len() + num_len;
                         if total <= crate::heap::INLINE_STR_MAX_BYTES {
@@ -2815,30 +2866,6 @@ pub extern "C" fn jit_resume_child_in_place(
         }
     }
 }
-/// Formats `n` as decimal ASCII bytes into `buf`, returning byte count.
-#[inline]
-fn fmt_i32_to_stack(n: i32, buf: &mut [u8; 12]) -> usize {
-    if n == 0 {
-        buf[0] = b'0';
-        return 1;
-    }
-    let neg = n < 0;
-    let mut val = n.unsigned_abs();
-    let mut pos = buf.len();
-    while val != 0 {
-        pos -= 1;
-        buf[pos] = b'0' + (val % 10) as u8;
-        val /= 10;
-    }
-    if neg {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    let len = buf.len() - pos;
-    buf.copy_within(pos.., 0);
-    len
-}
-
 /// Fast path for `Array.prototype.push(value)` on a plain mutable array.
 ///
 /// Returns the new array length as a NaN-boxed Smi, or `TAG_EMPTY` on any guard miss
