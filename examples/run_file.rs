@@ -1,5 +1,5 @@
 //! Run one trusted JavaScript file, print its console messages and its last value.
-use ecmar::{Realm, VmConfig};
+use ecmar::{JsValue, PropertyAttributes, Realm, VmConfig};
 use std::{env, error::Error, fs};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -27,7 +27,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("NOJIT").is_some() {
         realm.set_jit_enabled(false);
     }
-    let result = realm.eval(&source).map(|value| realm.format_value(value));
+    if env::var_os("MULTI_REALM").is_some() {
+        realm.register_host_fn(
+            "__createRealm",
+            Box::new(|vm, _args| {
+                let id = vm.create_realm()?;
+                let g = vm.realm_global(id).unwrap_or_else(JsValue::undefined);
+                let obj = vm.heap.alloc_object(vm.object_proto())?;
+                vm.define_property(obj, "global", g, PropertyAttributes::DATA_DEFAULT)?;
+                let eval_fn = vm.alloc_host_fn(Box::new(move |vm, args| {
+                    let src = args
+                        .first()
+                        .copied()
+                        .map(|v| vm.format_value(v))
+                        .unwrap_or_default();
+                    vm.eval_in_realm(id, &src)
+                }))?;
+                vm.define_property(obj, "eval", eval_fn, PropertyAttributes::DATA_DEFAULT)?;
+                Ok(JsValue::from_handle(obj))
+            }),
+        )?;
+    }
+    let mut skip_console = 0usize;
+    let result = if env::var_os("SECOND_REALM").is_some() {
+        let r1 = realm.create_realm()?;
+        let _ = realm.eval_in_realm(r1, &source)?;
+        let _ = realm.drain_microtasks();
+        skip_console = realm.console_output().len();
+        let r2 = realm.create_realm()?;
+        realm
+            .eval_in_realm(r2, &source)
+            .map(|value| realm.format_value(value))
+    } else {
+        realm.eval(&source).map(|value| realm.format_value(value))
+    };
     let outcome = result.and_then(|value| {
         realm.drain_microtasks()?;
         Ok(value)
@@ -113,7 +146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
         }
     }
-    for entry in realm.console_output() {
+    for entry in realm.console_output().iter().skip(skip_console) {
         println!("{}", entry.message);
     }
     println!("Result: {}", outcome?);
