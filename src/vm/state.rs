@@ -1119,7 +1119,7 @@ pub struct Vm {
     /// Cached property key for `"prototype"`.
     pub(crate) prototype_key: crate::PropertyKey,
     /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
-    pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
+    pub(crate) proto_global_ic: Vec<Vec<crate::ic::GlobalIcSlot>>,
     /// Native and host-registered callables.
     pub(crate) natives: Vec<NativeCallable>,
     /// Free-list of tombstoned indices in [`Vm::natives`] available for reuse.
@@ -1189,6 +1189,8 @@ pub struct Vm {
     pub(crate) symbol_descriptions: FxHashMap<u64, Option<String>>,
     /// Weak map from `Symbol.id` to its single live heap cell (not rooted during GC).
     pub(crate) symbol_cells: FxHashMap<u64, Handle>,
+    /// Shared well-known `Symbol.*` values reused across all realms (ECMA-262 §6.1.5.1).
+    pub(crate) well_known_symbols: FxHashMap<&'static str, JsValue>,
     /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
     pub(crate) native_props: FxHashMap<u32, Handle>,
     /// Per-native-function custom `[[Prototype]]` set via `Object.setPrototypeOf`.
@@ -1564,6 +1566,7 @@ impl Vm {
             symbol_reverse_registry: FxHashMap::default(),
             symbol_descriptions: FxHashMap::default(),
             symbol_cells: FxHashMap::default(),
+            well_known_symbols: FxHashMap::default(),
             native_props: FxHashMap::default(),
             native_protos: FxHashMap::default(),
             native_null_protos: crate::fxhash::FxHashSet::default(),
@@ -5258,7 +5261,7 @@ impl Vm {
     /// Returns raw pointer and length for `proto_global_ic[proto_id]`.
     #[cfg(feature = "jit")]
     #[inline]
-    pub(crate) fn global_ic_raw(&self, proto_id: u32) -> (*const GlobalIcEntry, usize) {
+    pub(crate) fn global_ic_raw(&self, proto_id: u32) -> (*const crate::ic::GlobalIcSlot, usize) {
         match self.proto_global_ic.get(proto_id as usize) {
             Some(row) if !row.is_empty() => (row.as_ptr(), row.len()),
             _ => (std::ptr::null(), 0),
@@ -5965,6 +5968,9 @@ impl Vm {
             if let Some(state) = &slot.state {
                 state.trace_roots(&mut f);
             }
+        }
+        for &val in self.well_known_symbols.values() {
+            f("well_known_symbol", val);
         }
         if let Some(nt) = self.active_new_target
             && nt.as_handle().is_some()
@@ -7248,7 +7254,19 @@ impl Vm {
             });
         }
         self.stats.gc_runs = self.heap.gc_runs();
+        self.bump_all_realms_global_epoch();
+    }
+
+    /// Bumps `global_epoch` on the active realm and every inactive realm so
+    /// cross-realm `proto_global_ic` entries cannot retain stale handles after GC.
+    pub(crate) fn bump_all_realms_global_epoch(&mut self) {
         self.bump_global_epoch();
+        for slot in &mut self.realms {
+            if let Some(state) = slot.state.as_deref_mut() {
+                self.next_global_epoch = self.next_global_epoch.wrapping_add(1).max(1);
+                state.global_epoch = self.next_global_epoch;
+            }
+        }
     }
 
     /// Hollows out unreachable `FunctionProto`s and drops their cached constant strings,
@@ -8696,6 +8714,7 @@ mod tests {
             .proto_global_ic
             .iter()
             .flat_map(|row| row.iter())
+            .flat_map(|s| [s.e0, s.e1])
             .any(|e| e.epoch == vm.cur_realm.global_epoch && e.value.as_int() == Some(10));
         assert!(has_current_entry);
         assert!(vm.cur_realm.global_epoch >= epoch_before_first_call);
@@ -8727,6 +8746,7 @@ mod tests {
             .proto_global_ic
             .iter()
             .flat_map(|row| row.iter())
+            .flat_map(|s| [s.e0, s.e1])
             .any(|e| e.epoch == vm.cur_realm.global_epoch);
         assert!(!stale_match);
         let fifth = vm.eval_source("readG()")?;
@@ -9601,12 +9621,13 @@ mod tests {
         let live_proto_ic = std::mem::size_of::<crate::ic::LiveProtoIc>();
         let call_ic = std::mem::size_of::<crate::ic::CallIc>();
         let global_ic_entry = std::mem::size_of::<GlobalIcEntry>();
+        let global_ic_slot = std::mem::size_of::<crate::ic::GlobalIcSlot>();
         let function_proto = std::mem::size_of::<FunctionProto>();
         eprintln!(
             "IcSlot={ic_slot} PropertyIc={property_ic} IcEntry={property_ic_entry} \
              ProtoIcEntry={proto_ic_entry} TransitionIcEntry={transition_ic_entry} \
              LiveProtoIc={live_proto_ic} CallIc={call_ic} GlobalIcEntry={global_ic_entry} \
-             FunctionProto={function_proto}"
+             GlobalIcSlot={global_ic_slot} FunctionProto={function_proto}"
         );
         assert!(ic_slot <= 16, "IcSlot must be <= 16 bytes, got {ic_slot}");
     }

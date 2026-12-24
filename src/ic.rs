@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::shape::ShapeId;
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::{ValidityCell, ValidityCellGuard, invalid_cell_version_ptr};
+use crate::vm::{GlobalIcEntry, ValidityCell, ValidityCellGuard, invalid_cell_version_ptr};
 
 /// Maximum number of entries cached in polymorphic state before megamorphic fallback.
 pub const MAX_POLY_ENTRIES: usize = 4;
@@ -1422,4 +1422,29 @@ impl CallIc {
             true
         }
     }
+}
+
+/// Two-entry MRU slot in the epoch-gated `GetGlobal` inline cache so scripts
+/// shared across two realms do not thrash a single entry per bytecode site.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalIcSlot {
+    /// Most recently hit `(epoch, value)` pair.
+    pub e0: GlobalIcEntry,
+    /// Second most recently hit `(epoch, value)` pair.
+    pub e1: GlobalIcEntry,
+}
+
+impl GlobalIcSlot {
+    /// Empty slot with both epochs set to `0` and values set to `undefined`.
+    pub const EMPTY: Self = Self {
+        e0: GlobalIcEntry {
+            epoch: 0,
+            value: JsValue::undefined(),
+        },
+        e1: GlobalIcEntry {
+            epoch: 0,
+            value: JsValue::undefined(),
+        },
+    };
 }

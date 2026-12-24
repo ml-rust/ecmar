@@ -7,6 +7,7 @@ use std::slice;
 use crate::error::{EcmaError, EcmaResult};
 use crate::gc::AllocCursor;
 use crate::heap::FastSlotMeta;
+use crate::ic::GlobalIcSlot;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{BuiltinFn, GlobalIcEntry, IterStep, NativeCallable, RuntimeOp, Vm};
 
@@ -31,7 +32,7 @@ pub struct DirectCallTarget {
     /// `1` if the callee references `new.target` (`CALL_FLAG_USES_NEW_TARGET`).
     pub uses_new_target: u32,
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
-    pub global_ics_ptr: *const GlobalIcEntry,
+    pub global_ics_ptr: *const GlobalIcSlot,
     /// Number of entries in `global_ics_ptr`.
     pub global_ics_len: usize,
 }
@@ -110,7 +111,7 @@ pub struct JitContext {
     pub fast_array_iters_ptr: *mut crate::heap::FastArrayIter,
 
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
-    pub global_ics_ptr: *const GlobalIcEntry,
+    pub global_ics_ptr: *const GlobalIcSlot,
     /// Number of entries in `global_ics_ptr`.
     pub global_ics_len: usize,
     /// Number of native inline-cache hits accumulated during this JIT execution.
@@ -670,7 +671,10 @@ pub extern "C" fn jit_alloc_rest_array(
     };
     vm.restore_roots(mark);
     match res {
-        Ok(h) => JsValue::from_handle(h).to_bits(),
+        Ok(h) => {
+            vm.stamp_non_root_proto(h, vm.cur_realm.array_proto);
+            JsValue::from_handle(h).to_bits()
+        }
         Err(err) => {
             record_error(ctx, err);
             empty_bits
@@ -1557,16 +1561,17 @@ pub extern "C" fn jit_get_global(
                     .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
                 if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
                     if row.len() < const_len {
-                        row.resize(
-                            const_len,
-                            GlobalIcEntry {
-                                epoch: 0,
-                                value: JsValue::undefined(),
-                            },
-                        );
+                        row.resize(const_len, GlobalIcSlot::EMPTY);
                     }
                     if let Some(slot) = row.get_mut(n_idx) {
-                        *slot = GlobalIcEntry { epoch, value: val };
+                        if slot.e0.epoch == epoch {
+                            slot.e0.value = val;
+                        } else if slot.e1.epoch == epoch {
+                            slot.e1.value = val;
+                        } else {
+                            slot.e1 = slot.e0;
+                            slot.e0 = GlobalIcEntry { epoch, value: val };
+                        }
                     }
                 }
             }
@@ -2633,7 +2638,9 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
                 other => other,
             };
             vm.restore_roots(saved);
-            Ok(JsValue::from_handle(res?).to_bits())
+            let h = res?;
+            vm.stamp_non_root_proto(h, vm.cur_realm.array_proto);
+            Ok(JsValue::from_handle(h).to_bits())
         },
     )
 }
@@ -3597,6 +3604,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                 items.push(val);
             }
             if ok && let Ok(arr_h) = vm.heap.alloc_array(items) {
+                vm.stamp_non_root_proto(arr_h, vm.cur_realm.array_proto);
                 vm.set_regexp_match(
                     arr_h,
                     u32::try_from(m0_start).unwrap_or(u32::MAX),

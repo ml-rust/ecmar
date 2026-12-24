@@ -27,7 +27,7 @@ use crate::gc::size_class::SizeClass;
 use crate::heap::{
     ARRAY_FLAG_INLINE, FAST_ARRAY_ITER_SLOTS, FAST_META_INLINE_ARRAY, FAST_META_SLOW,
     FN_CELL_WORDS, FN_FLAG_DIRECT, FN_STATE_HAS_EVAL_ID, FN_STATE_LAZY_PROTO, FN_STATE_OFFSET,
-    FastArrayIter, inline_array_cell_words,
+    FN_STATE_REALM_SHIFT, FastArrayIter, inline_array_cell_words,
 };
 use crate::jit::ir::{ObjectLiteralInitAction, VirtualAllocKind};
 use crate::jit::runtime::{
@@ -516,7 +516,15 @@ pub(super) fn emit_make_closure(
             load_ctx_word(builder, state, ptr_ty, offset_of!(JitContext, frame_stack));
         let cursors_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
         let fs_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, frame_stack, 0);
+        let realm_idx = load_ctx_word(
+            builder,
+            state,
+            types::I32,
+            offset_of!(JitContext, realm_index),
+        );
+        let is_root_realm = builder.ins().icmp_imm_s(IntCC::Equal, realm_idx, 0);
         let enabled = builder.ins().band(cursors_ok, fs_ok);
+        let enabled = builder.ins().band(enabled, is_root_realm);
         builder.ins().brif(enabled, ready, &[], slow, &[]);
 
         builder.switch_to_block(ready);
@@ -790,7 +798,15 @@ pub(super) fn emit_inline_array(
         ptr_ty,
         base + offset_of!(JitAllocState, cursors),
     );
-    let enabled = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
+    let cursors_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
+    let realm_idx = load_ctx_word(
+        builder,
+        state,
+        types::I32,
+        offset_of!(JitContext, realm_index),
+    );
+    let is_root_realm = builder.ins().icmp_imm_s(IntCC::Equal, realm_idx, 0);
+    let enabled = builder.ins().band(cursors_ok, is_root_realm);
     let ready = builder.create_block();
     builder.ins().brif(enabled, ready, &[], slow, &[]);
     builder.switch_to_block(ready);
@@ -1912,9 +1928,28 @@ fn emit_construct(
             super::FN_PROTOTYPE_OFFSET + 4,
         );
         let no_props_bag = builder.ins().icmp_imm_s(IntCC::Equal, props_bag_idx, 0);
+        let fn_state = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            fn_hdr,
+            FN_STATE_OFFSET,
+        );
+        let fn_realm_idx = builder
+            .ins()
+            .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
+        let ctx_realm_idx = load_ctx_word(
+            builder,
+            state,
+            types::I32,
+            offset_of!(JitContext, realm_index),
+        );
+        let same_realm = builder
+            .ins()
+            .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
         let fn_ok1 = builder.ins().band(pid_ok, is_direct);
         let fn_ok2 = builder.ins().band(is_non_derived, no_props_bag);
         let fn_ok = builder.ins().band(fn_ok1, fn_ok2);
+        let fn_ok = builder.ins().band(fn_ok, same_realm);
         let ic_proto_blk = builder.create_block();
         builder.ins().brif(fn_ok, ic_proto_blk, &[], slow_blk, &[]);
 
@@ -2137,7 +2172,26 @@ fn emit_construct(
             super::FN_SUPER_CTOR_OFFSET,
         );
         let is_non_derived = builder.ins().icmp_imm_s(IntCC::Equal, super_ctor_idx, 0);
+        let fn_state = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            fn_hdr,
+            FN_STATE_OFFSET,
+        );
+        let fn_realm_idx = builder
+            .ins()
+            .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
+        let ctx_realm_idx = load_ctx_word(
+            builder,
+            state,
+            types::I32,
+            offset_of!(JitContext, realm_index),
+        );
+        let same_realm = builder
+            .ins()
+            .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
         let is_direct = builder.ins().band(is_direct, is_non_derived);
+        let is_direct = builder.ins().band(is_direct, same_realm);
         builder
             .ins()
             .brif(is_direct, check_target_blk, &[], slow_blk, &[]);

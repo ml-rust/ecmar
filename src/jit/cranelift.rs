@@ -38,6 +38,7 @@ use crate::jit::runtime::{
     CONTEXT_OP_COPY, CONTEXT_OP_POP, CONTEXT_OP_PUSH, JitContext, JitHelpers, SINGLE_OP_BAILOUT,
     SINGLE_OP_RETURN,
 };
+use crate::ic::GlobalIcSlot;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::GlobalIcEntry;
 
@@ -5974,7 +5975,9 @@ fn emit_get_global(
     let slow_block = builder.create_block();
     builder.set_cold_block(slow_block);
     let check_epoch_block = builder.create_block();
-    let hit_block = builder.create_block();
+    let check_e1_block = builder.create_block();
+    let hit0_block = builder.create_block();
+    let hit1_block = builder.create_block();
     let done_block = builder.create_block();
 
     let ics_len = builder.ins().load(
@@ -6009,28 +6012,49 @@ fn emit_get_global(
     );
     let byte_off = builder.ins().iconst(
         state.ptr_ty,
-        (usize::from(name_idx) * std::mem::size_of::<GlobalIcEntry>()) as i64,
+        (usize::from(name_idx) * std::mem::size_of::<GlobalIcSlot>()) as i64,
     );
-    let entry_ptr = builder.ins().iadd(ics_ptr, byte_off);
-    let entry_epoch = builder.ins().load(
+    let slot_ptr = builder.ins().iadd(ics_ptr, byte_off);
+    let e0_epoch = builder.ins().load(
         types::I64,
         MemFlagsData::trusted(),
-        entry_ptr,
-        offset_of!(GlobalIcEntry, epoch) as i32,
+        slot_ptr,
+        (offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, epoch)) as i32,
     );
     let nonzero_epoch = builder.ins().icmp_imm_s(IntCC::NotEqual, cur_epoch, 0);
-    let same_epoch = builder.ins().icmp(IntCC::Equal, entry_epoch, cur_epoch);
-    let hit = builder.ins().band(nonzero_epoch, same_epoch);
-    builder.ins().brif(hit, hit_block, &[], slow_block, &[]);
+    let same_e0 = builder.ins().icmp(IntCC::Equal, e0_epoch, cur_epoch);
+    let hit0 = builder.ins().band(nonzero_epoch, same_e0);
+    builder.ins().brif(hit0, hit0_block, &[], check_e1_block, &[]);
 
-    builder.switch_to_block(hit_block);
-    let cached_val = builder.ins().load(
+    builder.switch_to_block(check_e1_block);
+    let e1_epoch = builder.ins().load(
         types::I64,
         MemFlagsData::trusted(),
-        entry_ptr,
-        offset_of!(GlobalIcEntry, value) as i32,
+        slot_ptr,
+        (offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, epoch)) as i32,
     );
-    builder.def_var(state.tmp_i64, cached_val);
+    let same_e1 = builder.ins().icmp(IntCC::Equal, e1_epoch, cur_epoch);
+    let hit1 = builder.ins().band(nonzero_epoch, same_e1);
+    builder.ins().brif(hit1, hit1_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(hit0_block);
+    let cached_val0 = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        (offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, value)) as i32,
+    );
+    builder.def_var(state.tmp_i64, cached_val0);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(hit1_block);
+    let cached_val1 = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        (offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, value)) as i32,
+    );
+    builder.def_var(state.tmp_i64, cached_val1);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
@@ -15624,7 +15648,26 @@ fn emit_call(
             builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(target_proto_id));
+        let fn_state = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            fn_hdr,
+            FN_STATE_OFFSET,
+        );
+        let fn_realm_idx = builder
+            .ins()
+            .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
+        let ctx_realm_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, realm_index) as i32,
+        );
+        let same_realm = builder
+            .ins()
+            .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
         let fn_ok = builder.ins().band(is_direct, proto_ok);
+        let fn_ok = builder.ins().band(fn_ok, same_realm);
         builder.ins().brif(fn_ok, body_blk, &[], slow_blk, &[]);
 
         builder.switch_to_block(body_blk);

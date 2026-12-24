@@ -340,11 +340,13 @@ fn sloppy_this_function_ctor_indirect_eval_use_callee_realm() -> EcmaResult<()> 
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn shared_script_cache_two_realms_alternating() -> EcmaResult<()> {
-    let mut realm = Realm::new()?;
-    let r1 = realm.create_realm()?;
-    let r2 = realm.create_realm()?;
+    let configs = [
+        ("interp", false, 10_000, false, 10_000),
+        ("default_jit", true, 200, false, 50),
+        ("hot50_sync", true, 50, true, 50),
+        ("nobase_sync_hot50", true, 50, true, u32::MAX),
+    ];
 
     let script = r#"
         var g = (typeof g === "number") ? g + 1 : 1;
@@ -365,12 +367,23 @@ fn shared_script_cache_two_realms_alternating() -> EcmaResult<()> {
         run();
     "#;
 
-    for i in 1..=60u32 {
-        let a = realm.eval_in_realm(r1, script)?;
-        let b = realm.eval_in_realm(r2, script)?;
-        let expected = format!("{},6,true,true,true", 10 + i);
-        assert_eq!(realm.format_value(a), expected);
-        assert_eq!(realm.format_value(b), expected);
+    for (mode, jit_enabled, hot_threshold, sync_jit, baseline_threshold) in configs {
+        let mut config = VmConfig::default();
+        config.hot_threshold = hot_threshold;
+        config.baseline_threshold = baseline_threshold;
+        config.sync_jit = sync_jit;
+        let mut realm = Realm::with_config(config)?;
+        realm.set_jit_enabled(jit_enabled);
+        let r1 = realm.create_realm()?;
+        let r2 = realm.create_realm()?;
+
+        for i in 1..=60u32 {
+            let a = realm.eval_in_realm(r1, script)?;
+            let b = realm.eval_in_realm(r2, script)?;
+            let expected = format!("{},6,true,true,true", 10 + i);
+            assert_eq!(realm.format_value(a), expected, "mode={mode} r1 iter={i}");
+            assert_eq!(realm.format_value(b), expected, "mode={mode} r2 iter={i}");
+        }
     }
     Ok(())
 }

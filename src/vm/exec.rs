@@ -1769,9 +1769,15 @@ impl Vm {
                         .proto_global_ic
                         .get(p_idx)
                         .and_then(|row| row.get(n_idx))
-                        .copied()
-                        .filter(|e| e.epoch == epoch)
-                        .map(|e| e.value);
+                        .and_then(|s| {
+                            if s.e0.epoch == epoch {
+                                Some(s.e0.value)
+                            } else if s.e1.epoch == epoch {
+                                Some(s.e1.value)
+                            } else {
+                                None
+                            }
+                        });
                     let res = if let Some(v) = cached {
                         Ok(v)
                     } else {
@@ -1800,15 +1806,17 @@ impl Vm {
                             let const_len = constants.len().max(n_idx + 1);
                             let row = &mut self.proto_global_ic[p_idx];
                             if row.len() < const_len {
-                                row.resize(
-                                    const_len,
-                                    crate::vm::GlobalIcEntry {
-                                        epoch: 0,
-                                        value: JsValue::undefined(),
-                                    },
-                                );
+                                row.resize(const_len, crate::ic::GlobalIcSlot::EMPTY);
                             }
-                            row[n_idx] = crate::vm::GlobalIcEntry { epoch, value: v };
+                            let slot = &mut row[n_idx];
+                            if slot.e0.epoch == epoch {
+                                slot.e0.value = v;
+                            } else if slot.e1.epoch == epoch {
+                                slot.e1.value = v;
+                            } else {
+                                slot.e1 = slot.e0;
+                                slot.e0 = crate::vm::GlobalIcEntry { epoch, value: v };
+                            }
                         }
                         r
                     };

@@ -110,15 +110,21 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             ("isConcatSpreadable", "Symbol.isConcatSpreadable"),
         ];
         for (prop, desc) in well_known {
-            let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
-            vm.symbol_descriptions.insert(id, Some(desc.into()));
-            let h = vm.heap.alloc(HeapObject::Symbol(JsSymbol {
-                id,
-                description: Some(desc.into()),
-            }))?;
-            let val = JsValue::from_handle(h);
-            vm.symbol_cells.insert(id, h);
-            if prop == "replace" {
+            let val = if let Some(&existing) = vm.well_known_symbols.get(prop) {
+                existing
+            } else {
+                let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
+                vm.symbol_descriptions.insert(id, Some(desc.into()));
+                let h = vm.heap.alloc(HeapObject::Symbol(JsSymbol {
+                    id,
+                    description: Some(desc.into()),
+                }))?;
+                let val = JsValue::from_handle(h);
+                vm.symbol_cells.insert(id, h);
+                vm.well_known_symbols.insert(prop, val);
+                val
+            };
+            if prop == "replace" && vm.symbol_replace_key.is_none() {
                 vm.symbol_replace_key = Some(vm.to_property_key(val).into_owned());
             }
             vm.set_native_prop(nid, prop, val)?;

@@ -203,6 +203,7 @@ mod x86_64_impl {
         SINGLE_OP_RETURN,
     };
     use crate::value::{Handle, HeapKind, JsValue};
+    use crate::ic::GlobalIcSlot;
     use crate::vm::GlobalIcEntry;
 
     const MAX_BASELINE_CODE_LEN: usize = 8192;
@@ -342,9 +343,15 @@ mod x86_64_impl {
     const OFF_LP_FAST_GETTER_ID: i32 = offset_of!(LiveProtoIc, fast_getter_id) as i32;
     const OFF_LP_RECV_SHAPE: i32 = offset_of!(LiveProtoIc, receiver_shape) as i32;
 
-    const OFF_GIC_EPOCH: i32 = offset_of!(GlobalIcEntry, epoch) as i32;
-    const OFF_GIC_VALUE: i32 = offset_of!(GlobalIcEntry, value) as i32;
-    const SIZE_GLOBAL_IC: usize = std::mem::size_of::<GlobalIcEntry>();
+    const OFF_GIC_E0_EPOCH: i32 =
+        (offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, epoch)) as i32;
+    const OFF_GIC_E0_VALUE: i32 =
+        (offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, value)) as i32;
+    const OFF_GIC_E1_EPOCH: i32 =
+        (offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, epoch)) as i32;
+    const OFF_GIC_E1_VALUE: i32 =
+        (offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, value)) as i32;
+    const SIZE_GLOBAL_IC: usize = std::mem::size_of::<GlobalIcSlot>();
 
     #[inline]
     fn reg_off(reg: u16) -> i32 {
@@ -733,11 +740,21 @@ mod x86_64_impl {
 
             let byte_off = (usize::from(name_idx) * SIZE_GLOBAL_IC) as i32;
             self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_PTR);
-            self.a.mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_EPOCH);
+            self.a.mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_E0_EPOCH);
+            self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
+            let j_hit0 = self.a.jcc_rel32(Cond::E);
+
+            self.a.mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_E1_EPOCH);
             self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
             let s3 = self.a.jcc_rel32(Cond::Ne);
 
-            self.a.mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_VALUE);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_E1_VALUE);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let j_done1 = self.a.jmp_rel32();
+
+            let hit0_pos = self.a.pos();
+            self.a.patch_rel32(j_hit0, hit0_pos);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_E0_VALUE);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
             let j_done = self.a.jmp_rel32();
 
@@ -763,6 +780,7 @@ mod x86_64_impl {
 
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_done1, done_pos);
         }
 
         fn emit_set_global(&mut self, pc: u32, name_idx: u16, src: u16) {

@@ -23,6 +23,7 @@ use crate::jit::runtime::{
     JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
 };
 use crate::value::{HeapKind, JsValue};
+use crate::ic::GlobalIcSlot;
 use crate::vm::GlobalIcEntry;
 
 const MAX_BASELINE_ARM64_CODE_LEN: usize = 16_384;
@@ -620,9 +621,11 @@ const OFF_FM_LEN: usize = offset_of!(FastSlotMeta, len);
 const OFF_FM_PROTO_INDEX: usize = offset_of!(FastSlotMeta, proto_index);
 const OFF_FM_DATA_PTR: usize = offset_of!(FastSlotMeta, data_ptr);
 
-const OFF_GIC_EPOCH: usize = offset_of!(GlobalIcEntry, epoch);
-const OFF_GIC_VALUE: usize = offset_of!(GlobalIcEntry, value);
-const SIZE_GLOBAL_IC: usize = std::mem::size_of::<GlobalIcEntry>();
+const OFF_GIC_E0_EPOCH: usize = offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, epoch);
+const OFF_GIC_E0_VALUE: usize = offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, value);
+const OFF_GIC_E1_EPOCH: usize = offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, epoch);
+const OFF_GIC_E1_VALUE: usize = offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, value);
+const SIZE_GLOBAL_IC: usize = std::mem::size_of::<GlobalIcSlot>();
 
 #[inline]
 fn reg_off(reg: u16) -> usize {
@@ -1324,11 +1327,21 @@ impl Arm64BaselineEmitter {
 
         let byte_off = usize::from(name_idx) * SIZE_GLOBAL_IC;
         self.a.ldr_u64(Reg::X0, CTX, OFF_GLOBAL_ICS_PTR);
-        self.a.ldr_u64(Reg::X1, Reg::X0, byte_off + OFF_GIC_EPOCH);
+        self.a.ldr_u64(Reg::X1, Reg::X0, byte_off + OFF_GIC_E0_EPOCH);
+        self.a.cmp_rr(Reg::X1, Reg::X2);
+        let j_hit0 = self.a.b_cond_rel19(Cond::Eq);
+
+        self.a.ldr_u64(Reg::X1, Reg::X0, byte_off + OFF_GIC_E1_EPOCH);
         self.a.cmp_rr(Reg::X1, Reg::X2);
         let s3 = self.a.b_cond_rel19(Cond::Ne);
 
-        self.a.ldr_u64(Reg::X0, Reg::X0, byte_off + OFF_GIC_VALUE);
+        self.a.ldr_u64(Reg::X0, Reg::X0, byte_off + OFF_GIC_E1_VALUE);
+        self.a.str_u64(Reg::X0, REGS, reg_off(dst));
+        let j_done1 = self.a.b_rel26();
+
+        let hit0_pos = self.a.pos();
+        self.patch_b19(j_hit0, hit0_pos);
+        self.a.ldr_u64(Reg::X0, Reg::X0, byte_off + OFF_GIC_E0_VALUE);
         self.a.str_u64(Reg::X0, REGS, reg_off(dst));
         let j_done = self.a.b_rel26();
 
@@ -1354,6 +1367,7 @@ impl Arm64BaselineEmitter {
 
         let done_pos = self.a.pos();
         self.patch_b26(j_done, done_pos);
+        self.patch_b26(j_done1, done_pos);
     }
 
     fn emit_set_global(&mut self, pc: u32, name_idx: u16, src: u16) {
