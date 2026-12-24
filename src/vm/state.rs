@@ -4250,10 +4250,10 @@ impl Vm {
                     },
                 );
                 self.heap.mark_as_prototype(parent);
-            } else if let Some(pnode) = self.proto_cells.get_mut(&parent) {
-                if !pnode.dependants.contains(&child) {
-                    pnode.dependants.push(child);
-                }
+            } else if let Some(pnode) = self.proto_cells.get_mut(&parent)
+                && !pnode.dependants.contains(&child)
+            {
+                pnode.dependants.push(child);
             }
             if parent_existed {
                 break;
@@ -4286,9 +4286,7 @@ impl Vm {
     /// Returns the validity cell for `String.prototype`, creating it on demand.
     #[inline]
     #[cfg(feature = "jit")]
-    pub(crate) fn string_proto_cell(
-        &mut self,
-    ) -> Option<std::sync::Arc<crate::vm::ValidityCell>> {
+    pub(crate) fn string_proto_cell(&mut self) -> Option<std::sync::Arc<crate::vm::ValidityCell>> {
         let sp = self.string_proto?;
         Some(self.validity_cell_for(sp))
     }
@@ -4307,8 +4305,7 @@ impl Vm {
     /// Does nothing if `obj` is not tracked in `self.proto_cells` (except bumping
     /// `scalar_repl_cell` if `obj` is `Object.prototype` or `Array.prototype`).
     pub(crate) fn invalidate_proto(&mut self, obj: Handle) {
-        let is_scalar_owner =
-            Some(obj) == self.object_proto || Some(obj) == self.array_proto;
+        let is_scalar_owner = Some(obj) == self.object_proto || Some(obj) == self.array_proto;
         if !self.proto_cells.contains_key(&obj) {
             if is_scalar_owner {
                 self.scalar_repl_cell.bump();

@@ -1224,10 +1224,7 @@ impl Vm {
                 .filter(|h| !h.is_dict())
                 .and_then(|h| {
                     if h.shape().has_accessor()
-                        && self
-                            .shapes
-                            .slot_attrs(h.shape(), holder_slot)
-                            .is_accessor()
+                        && self.shapes.slot_attrs(h.shape(), holder_slot).is_accessor()
                     {
                         return None;
                     }
@@ -1324,11 +1321,15 @@ impl Vm {
                     let prev_count = proto_meta
                         .ic(ic_idx as usize)
                         .map_or(0, |ic| ic.proto_count());
-                    let prev_live_ok = proto_meta.live_proto_ics.get(ic_idx as usize).is_some_and(|p| {
-                        p.expected_version != u32::MAX
-                            && p.getter_proto_id == new_live.getter_proto_id
-                            && p.fast_getter_id == new_live.fast_getter_id
-                    });
+                    let prev_live_ok =
+                        proto_meta
+                            .live_proto_ics
+                            .get(ic_idx as usize)
+                            .is_some_and(|p| {
+                                p.expected_version != u32::MAX
+                                    && p.getter_proto_id == new_live.getter_proto_id
+                                    && p.fast_getter_id == new_live.fast_getter_id
+                            });
                     let recorded = if let Some((ic, ic_delta)) =
                         proto_meta.ic_mut_with_delta(ic_idx as usize)
                     {

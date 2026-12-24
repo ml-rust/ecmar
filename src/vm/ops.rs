@@ -772,33 +772,35 @@ impl Vm {
                 entry.holder_slot,
             )
         };
-        let val = if receiver_kind == HeapKind::Function
-            && holder_handle.kind() == HeapKind::Function
-        {
-            let bag = self.heap.func(handle)?.props()?;
-            let bag_obj = self.heap.obj(bag)?;
-            if bag_obj.is_dict() || bag_obj.shape() != receiver_shape {
-                return None;
-            }
-            if bag_obj.shape().has_accessor()
-                && self.shapes.slot_attrs(bag_obj.shape(), holder_slot).is_accessor()
-            {
-                return None;
-            }
-            self.heap.get_object_slot(bag, holder_slot)?
-        } else {
-            match self.heap.obj(holder_handle) {
-                Some(h) if !h.is_dict() => {
-                    if h.shape().has_accessor()
-                        && self.shapes.slot_attrs(h.shape(), holder_slot).is_accessor()
-                    {
-                        return None;
-                    }
-                    self.heap.get_object_slot(holder_handle, holder_slot)?
+        let val =
+            if receiver_kind == HeapKind::Function && holder_handle.kind() == HeapKind::Function {
+                let bag = self.heap.func(handle)?.props()?;
+                let bag_obj = self.heap.obj(bag)?;
+                if bag_obj.is_dict() || bag_obj.shape() != receiver_shape {
+                    return None;
                 }
-                _ => return None,
-            }
-        };
+                if bag_obj.shape().has_accessor()
+                    && self
+                        .shapes
+                        .slot_attrs(bag_obj.shape(), holder_slot)
+                        .is_accessor()
+                {
+                    return None;
+                }
+                self.heap.get_object_slot(bag, holder_slot)?
+            } else {
+                match self.heap.obj(holder_handle) {
+                    Some(h) if !h.is_dict() => {
+                        if h.shape().has_accessor()
+                            && self.shapes.slot_attrs(h.shape(), holder_slot).is_accessor()
+                        {
+                            return None;
+                        }
+                        self.heap.get_object_slot(holder_handle, holder_slot)?
+                    }
+                    _ => return None,
+                }
+            };
         self.stats.ic_hits += 1;
         Some(val)
     }
@@ -2845,9 +2847,9 @@ impl Vm {
                         .and_then(|p| p.ic_slot(ic_idx as usize))
                         .and_then(|ic| ic.lookup_transition(shape, obj_proto))
                         .map(|t| (t.old_shape, t.new_shape, t.slot))
-                    && self.heap.transition_object_slot(
-                        handle, old_shape, new_shape, slot, val, obj_proto,
-                    )
+                    && self
+                        .heap
+                        .transition_object_slot(handle, old_shape, new_shape, slot, val, obj_proto)
                 {
                     self.stats.ic_hits += 1;
                     self.sync_global_this_write(handle, name, val);
@@ -3045,9 +3047,9 @@ impl Vm {
                         .and_then(|p| p.ic_slot(ic_idx as usize))
                         .and_then(|ic| ic.lookup_transition(shape, obj_proto))
                         .map(|t| (t.old_shape, t.new_shape, t.slot))
-                    && self.heap.transition_object_slot(
-                        handle, old_shape, new_shape, slot, val, obj_proto,
-                    )
+                    && self
+                        .heap
+                        .transition_object_slot(handle, old_shape, new_shape, slot, val, obj_proto)
                 {
                     self.stats.ic_hits += 1;
                     self.sync_global_this_write(handle, name, val);

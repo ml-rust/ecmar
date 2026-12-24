@@ -516,9 +516,9 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        ));
+        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
         let dummy_guard = crate::vm::ValidityCellGuard::capture(dummy_cell);
         self.compile_with_boxed(proto, &[], &[], &dummy_guard, None, true, true, true, None)
     }
@@ -757,7 +757,7 @@ impl JitCompiler {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn emit_machine_code<'a>(
         &mut self,
         main: ProtoView<'a>,
@@ -3665,11 +3665,7 @@ fn build_ir<'a>(
     object_proto_clean: bool,
     has_fuel_limit: bool,
     optimize: bool,
-) -> Option<(
-    Vec<DeoptSite>,
-    Vec<u32>,
-    Vec<crate::vm::ValidityCellGuard>,
-)> {
+) -> Option<(Vec<DeoptSite>, Vec<u32>, Vec<crate::vm::ValidityCellGuard>)> {
     let proto = main.proto;
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -7606,9 +7602,10 @@ fn emit_inlined_pure_callee(
                                     ARRAY_HANDLE_PREFIX,
                                     slow_blk,
                                 );
-                                let shape = builder
-                                    .ins()
-                                    .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+                                let shape =
+                                    builder
+                                        .ins()
+                                        .load(types::I32, MemFlagsData::trusted(), hdr, 0);
                                 let not_slow = builder.ins().icmp_imm_s(
                                     IntCC::NotEqual,
                                     shape,
@@ -7652,9 +7649,10 @@ fn emit_inlined_pure_callee(
                                     want_kind_prefix,
                                     slow_blk,
                                 );
-                                let shape = builder
-                                    .ins()
-                                    .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+                                let shape =
+                                    builder
+                                        .ins()
+                                        .load(types::I32, MemFlagsData::trusted(), hdr, 0);
                                 let not_slow = builder.ins().icmp_imm_s(
                                     IntCC::NotEqual,
                                     shape,
@@ -9952,10 +9950,9 @@ fn emit_get_prop(
                 let cell_ptr = builder
                     .ins()
                     .iconst(state.ptr_ty, guard.version_ptr() as i64);
-                let cur_ver =
-                    builder
-                        .ins()
-                        .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                let cur_ver = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
                 let eq = builder
                     .ins()
                     .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
@@ -10496,9 +10493,7 @@ fn emit_get_prop(
             builder.ins().iconst(types::I8, 1)
         };
         let recv_check = builder.create_block();
-        builder
-            .ins()
-            .brif(ver_ok, recv_check, &[], slow_block, &[]);
+        builder.ins().brif(ver_ok, recv_check, &[], slow_block, &[]);
 
         builder.switch_to_block(recv_check);
         let holder_check = builder.create_block();
@@ -10638,13 +10633,8 @@ fn emit_get_prop(
             }
             kind => {
                 if let Some(want_kind_prefix) = builtin_proto_handle_prefix(kind) {
-                    let (_recv_off, recv_hdr) = emit_arena_kind_hdr(
-                        builder,
-                        state,
-                        obj_v,
-                        want_kind_prefix,
-                        slow_block,
-                    );
+                    let (_recv_off, recv_hdr) =
+                        emit_arena_kind_hdr(builder, state, obj_v, want_kind_prefix, slow_block);
                     let shape =
                         builder
                             .ins()
@@ -11136,9 +11126,7 @@ fn emit_get_super_prop_ic(
     );
     let ver_ok = builder.ins().icmp(IntCC::Equal, cur_ver, want_ver);
     let recv_check = builder.create_block();
-    builder
-        .ins()
-        .brif(ver_ok, recv_check, &[], slow_block, &[]);
+    builder.ins().brif(ver_ok, recv_check, &[], slow_block, &[]);
 
     // 2. Guard home is a non-dict Object matching cached shape and direct proto.
     builder.switch_to_block(recv_check);
@@ -11726,10 +11714,9 @@ fn emit_set_prop(
                 let cell_ptr = builder
                     .ins()
                     .iconst(state.ptr_ty, guard.version_ptr() as i64);
-                let cur_ver =
-                    builder
-                        .ins()
-                        .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                let cur_ver = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
                 let eq = builder
                     .ins()
                     .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
@@ -17451,9 +17438,9 @@ mod tests {
         });
         let protos = vec![caller, callee];
         let mut compiler = JitCompiler::new().expect("create compiler");
-        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        ));
+        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
         let dummy_guard = crate::vm::ValidityCellGuard::capture(dummy_cell);
         let compiled = compiler
             .compile_with_boxed(

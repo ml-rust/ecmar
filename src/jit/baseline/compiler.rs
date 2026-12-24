@@ -923,7 +923,8 @@ mod x86_64_impl {
                                 self.emit_guard_handle_prefix(ARRAY_HANDLE_PREFIX, &mut miss);
                                 self.emit_arena_hdr(&mut miss);
                                 self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
-                                self.a.cmp_ri32(Reg::Rcx, crate::heap::FAST_META_SLOW as i32);
+                                self.a
+                                    .cmp_ri32(Reg::Rcx, crate::heap::FAST_META_SLOW as i32);
                                 miss.push(self.a.jcc_rel32(Cond::E));
                                 self.a.mov_rm(Reg::R9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                                 self.a.mov_rm(Reg::R9, Reg::R9, 0);
@@ -941,7 +942,8 @@ mod x86_64_impl {
                                 self.emit_guard_handle_prefix(REGEXP_HANDLE_PREFIX, &mut miss);
                                 self.emit_arena_hdr(&mut miss);
                                 self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
-                                self.a.cmp_ri32(Reg::Rcx, crate::heap::FAST_META_SLOW as i32);
+                                self.a
+                                    .cmp_ri32(Reg::Rcx, crate::heap::FAST_META_SLOW as i32);
                                 miss.push(self.a.jcc_rel32(Cond::E));
                                 self.a.mov_rm(Reg::R9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                                 self.a.mov_rm(Reg::R9, Reg::R9, 0);
@@ -964,8 +966,7 @@ mod x86_64_impl {
                             self.a.mov_ri32(Reg::R10, guard.version);
                             self.a.cmp_rr32(Reg::R9, Reg::R10);
                             miss.push(self.a.jcc_rel32(Cond::Ne));
-                            self.validity_cells
-                                .push(std::sync::Arc::clone(&guard.cell));
+                            self.validity_cells.push(std::sync::Arc::clone(&guard.cell));
                         }
 
                         if let Some(fg_id) = entry.fast_getter_id
@@ -2493,8 +2494,7 @@ mod x86_64_impl {
                     self.a.mov_ri32(Reg::R10, guard.version);
                     self.a.cmp_rr32(Reg::R9, Reg::R10);
                     miss.push(self.a.jcc_rel32(Cond::Ne));
-                    self.validity_cells
-                        .push(std::sync::Arc::clone(&guard.cell));
+                    self.validity_cells.push(std::sync::Arc::clone(&guard.cell));
                 }
                 if let Some(guard) = entry.ctor_cell.as_ref() {
                     self.a.mov_ri64(Reg::R9, guard.version_ptr() as u64);
@@ -2502,8 +2502,7 @@ mod x86_64_impl {
                     self.a.mov_ri32(Reg::R10, guard.version);
                     self.a.cmp_rr32(Reg::R9, Reg::R10);
                     miss.push(self.a.jcc_rel32(Cond::Ne));
-                    self.validity_cells
-                        .push(std::sync::Arc::clone(&guard.cell));
+                    self.validity_cells.push(std::sync::Arc::clone(&guard.cell));
                 }
 
                 // Guard constructor identity.

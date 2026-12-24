@@ -543,7 +543,9 @@ impl Vm {
         {
             let packed = match proto {
                 None => Self::FOR_IN_NO_PROTO << 28,
-                Some(p) if p.index() <= Self::FOR_IN_MAX_PROTO_IDX && ver <= Self::FOR_IN_MAX_VER => {
+                Some(p)
+                    if p.index() <= Self::FOR_IN_MAX_PROTO_IDX && ver <= Self::FOR_IN_MAX_VER =>
+                {
                     ((p.index() as u64) << 28) | (ver as u64)
                 }
                 Some(_) => {
@@ -579,7 +581,9 @@ impl Vm {
             let ver = self.for_in_proto_ver;
             let expected_packed = match ob.proto() {
                 None => Self::FOR_IN_NO_PROTO << 28,
-                Some(p) if p.index() <= Self::FOR_IN_MAX_PROTO_IDX && ver <= Self::FOR_IN_MAX_VER => {
+                Some(p)
+                    if p.index() <= Self::FOR_IN_MAX_PROTO_IDX && ver <= Self::FOR_IN_MAX_VER =>
+                {
                     ((p.index() as u64) << 28) | (ver as u64)
                 }
                 Some(_) => return self.op_for_in_has_key(obj, key),

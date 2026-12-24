@@ -1505,7 +1505,8 @@ impl Arm64BaselineEmitter {
                             self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
                             self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
                             self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
-                            self.a.mov_imm64(Reg::X10, u64::from(crate::heap::FAST_META_SLOW));
+                            self.a
+                                .mov_imm64(Reg::X10, u64::from(crate::heap::FAST_META_SLOW));
                             self.a.cmp_w(Reg::X9, Reg::X10);
                             miss.push(self.a.b_cond_rel19(Cond::Eq));
                             self.a.ldr_u64(Reg::X9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
@@ -1527,7 +1528,8 @@ impl Arm64BaselineEmitter {
                             self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
                             self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
                             self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
-                            self.a.mov_imm64(Reg::X10, u64::from(crate::heap::FAST_META_SLOW));
+                            self.a
+                                .mov_imm64(Reg::X10, u64::from(crate::heap::FAST_META_SLOW));
                             self.a.cmp_w(Reg::X9, Reg::X10);
                             miss.push(self.a.b_cond_rel19(Cond::Eq));
                             self.a.ldr_u64(Reg::X9, CTX, OFF_ARRAY_PROPS_LEN_PTR);

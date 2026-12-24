@@ -669,9 +669,10 @@ pub(super) fn emit_object_literal(
         let ver = builder
             .ins()
             .load(types::I32, MemFlagsData::trusted(), ver_ptr, 0);
-        let same = builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, ver, state.scalar_repl_guard.version as i64);
+        let same =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, ver, state.scalar_repl_guard.version as i64);
         state.record_validity_cell(state.scalar_repl_guard);
         let guarded = builder.create_block();
         builder.ins().brif(same, guarded, &[], slow, &[]);
@@ -1119,10 +1120,9 @@ fn emit_for_in_has_key(
     let max_proto = builder
         .ins()
         .iconst(types::I32, FOR_IN_MAX_PROTO_IDX as i64);
-    let proto_ok =
-        builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, cur_proto_idx, max_proto);
+    let proto_ok = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, cur_proto_idx, max_proto);
     let ver_ptr = builder.ins().load(
         state.ptr_ty,
         MemFlagsData::trusted(),
@@ -1186,10 +1186,7 @@ fn emit_instanceof(
     let va = state.read_reg(builder, a, pc)?;
     let vb = state.read_reg(builder, b, pc)?;
 
-    let ic_opt = state
-        .proto
-        .instanceof_ic(pc)
-        .filter(|ic| ic.count > 0);
+    let ic_opt = state.proto.instanceof_ic(pc).filter(|ic| ic.count > 0);
     let Some(ic) = ic_opt else {
         let pc_v = imm32(builder, pc);
         let res = call_helper(
@@ -1212,10 +1209,7 @@ fn emit_instanceof(
         {
             continue;
         }
-        if entry
-            .proto_cell
-            .as_ref()
-            .is_some_and(|g| !g.is_valid())
+        if entry.proto_cell.as_ref().is_some_and(|g| !g.is_valid())
             || entry.ctor_cell.as_ref().is_some_and(|g| !g.is_valid())
         {
             continue;
@@ -1246,16 +1240,28 @@ fn emit_instanceof(
     let mut cell_ok = builder.ins().iconst(types::I8, 1);
     for entry in &entries {
         if let Some(guard) = entry.proto_cell.as_ref() {
-            let ptr = builder.ins().iconst(state.ptr_ty, guard.version_ptr() as i64);
-            let cur_v = builder.ins().load(types::I32, MemFlagsData::trusted(), ptr, 0);
-            let eq = builder.ins().icmp_imm_s(IntCC::Equal, cur_v, guard.version as i64);
+            let ptr = builder
+                .ins()
+                .iconst(state.ptr_ty, guard.version_ptr() as i64);
+            let cur_v = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), ptr, 0);
+            let eq = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, cur_v, guard.version as i64);
             cell_ok = builder.ins().band(cell_ok, eq);
             state.record_validity_cell(guard);
         }
         if let Some(guard) = entry.ctor_cell.as_ref() {
-            let ptr = builder.ins().iconst(state.ptr_ty, guard.version_ptr() as i64);
-            let cur_v = builder.ins().load(types::I32, MemFlagsData::trusted(), ptr, 0);
-            let eq = builder.ins().icmp_imm_s(IntCC::Equal, cur_v, guard.version as i64);
+            let ptr = builder
+                .ins()
+                .iconst(state.ptr_ty, guard.version_ptr() as i64);
+            let cur_v = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), ptr, 0);
+            let eq = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, cur_v, guard.version as i64);
             cell_ok = builder.ins().band(cell_ok, eq);
             state.record_validity_cell(guard);
         }

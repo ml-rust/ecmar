@@ -232,8 +232,14 @@ impl InstanceofIc {
         let n = self.count as usize;
         for i in 0..n {
             if let Some(existing) = self.entries[i].take()
-                && existing.proto_cell.as_ref().is_none_or(ValidityCellGuard::is_valid)
-                && existing.ctor_cell.as_ref().is_none_or(ValidityCellGuard::is_valid)
+                && existing
+                    .proto_cell
+                    .as_ref()
+                    .is_none_or(ValidityCellGuard::is_valid)
+                && existing
+                    .ctor_cell
+                    .as_ref()
+                    .is_none_or(ValidityCellGuard::is_valid)
             {
                 self.entries[write] = Some(existing);
                 write += 1;
@@ -417,14 +423,8 @@ impl LiveProtoIc {
             Some(h) => h.index(),
             None => crate::heap::FAST_META_NO_PROTO,
         };
-        let getter_proto_id = match entry.getter_proto_id {
-            Some(id) => id,
-            None => u32::MAX,
-        };
-        let fast_getter_id = match entry.fast_getter_id {
-            Some(id) => id,
-            None => u32::MAX,
-        };
+        let getter_proto_id = entry.getter_proto_id.unwrap_or(u32::MAX);
+        let fast_getter_id = entry.fast_getter_id.unwrap_or(u32::MAX);
         Self {
             cell_ptr: guard.version_ptr() as usize,
             expected_version: guard.version,
@@ -502,11 +502,11 @@ impl PropertyIc {
             state: IcState::Uninitialized,
             entries: [EMPTY; MAX_POLY_ENTRIES],
             len: 0,
-            proto_entries:         [const { None }; MAX_POLY_ENTRIES],
+            proto_entries: [const { None }; MAX_POLY_ENTRIES],
             proto_count: 0,
-            setter_entries:         [const { None }; MAX_POLY_ENTRIES],
+            setter_entries: [const { None }; MAX_POLY_ENTRIES],
             setter_count: 0,
-            transitions:         [const { None }; MAX_POLY_ENTRIES],
+            transitions: [const { None }; MAX_POLY_ENTRIES],
             transition_count: 0,
         }
     }
@@ -654,9 +654,9 @@ impl PropertyIc {
     /// Clears all cached prototype-chain getter/data and setter entries for this site.
     #[inline]
     pub fn clear_proto(&mut self) {
-        self.proto_entries =         [const { None }; MAX_POLY_ENTRIES];
+        self.proto_entries = [const { None }; MAX_POLY_ENTRIES];
         self.proto_count = 0;
-        self.setter_entries =         [const { None }; MAX_POLY_ENTRIES];
+        self.setter_entries = [const { None }; MAX_POLY_ENTRIES];
         self.setter_count = 0;
     }
 
@@ -732,7 +732,7 @@ impl PropertyIc {
     /// Clears only the cached prototype-chain setter entries for this site.
     #[inline]
     pub fn clear_proto_setters(&mut self) {
-        self.setter_entries =         [const { None }; MAX_POLY_ENTRIES];
+        self.setter_entries = [const { None }; MAX_POLY_ENTRIES];
         self.setter_count = 0;
     }
 

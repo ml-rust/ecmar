@@ -4181,10 +4181,9 @@ impl Vm {
                 boxed_key,
             } => {
                 let entry = match boxed_key {
-                    Some(boxed) => {
-                        self.osr_boxed_cache
-                            .get(&(*proto_id, *entry_pc, boxed.clone()))
-                    }
+                    Some(boxed) => self
+                        .osr_boxed_cache
+                        .get(&(*proto_id, *entry_pc, boxed.clone())),
                     None => self.osr_unboxed_cache.get(&(*proto_id, *entry_pc)),
                 };
                 entry.is_some_and(|e| {
@@ -11648,7 +11647,9 @@ mod code_cache_limit_tests {
             hot_threshold: 16,
             ..Default::default()
         })?;
-        realm.eval("function target(x) { let s = 0; for (let i = 0; i < 4; i++) s += x + i; return s; }")?;
+        realm.eval(
+            "function target(x) { let s = 0; for (let i = 0; i < 4; i++) s += x + i; return s; }",
+        )?;
         let pid = realm
             .vm()
             .protos
