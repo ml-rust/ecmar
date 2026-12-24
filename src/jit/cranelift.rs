@@ -1457,6 +1457,11 @@ struct IrState<'a> {
     active_loop_idx: Cell<Option<usize>>,
     hoisted_ta_vars: Vec<Vec<HoistedTaSlot>>,
     local_ta_cache: std::cell::RefCell<Vec<LocalTaEntry>>,
+    shape_facts: std::cell::RefCell<std::collections::HashMap<Value, KnownObjFact>>,
+    block_pred_counts: Vec<u32>,
+    pred_edge_facts: std::cell::RefCell<
+        std::collections::HashMap<Block, Option<std::collections::HashMap<Value, KnownObjFact>>>,
+    >,
     block_starts: Vec<bool>,
     preheader_by_header: Vec<Option<Block>>,
     wrapping_i32_ops: Vec<Option<WrappingFusion>>,
@@ -1487,6 +1492,15 @@ struct IrState<'a> {
     error_stubs: std::cell::RefCell<std::collections::HashMap<u32, Block>>,
     error_flush_stubs:
         std::cell::RefCell<std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>>,
+}
+
+#[derive(Clone, Copy)]
+struct KnownObjFact {
+    shape: crate::shape::ShapeId,
+    cell_idx: Value,
+    hdr_ptr: Value,
+    /// True only if `DICT_MODE | IS_PROTOTYPE | FROZEN` were all verified zero.
+    not_proto_frozen: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1558,6 +1572,55 @@ impl<'a> IrState<'a> {
         // Keep `local_const_smi`: helper calls cannot mutate local registers in this frame,
         // and block boundaries still clear both via `clear_local_ta_cache`.
         self.local_ta_cache.borrow_mut().clear();
+        self.clear_shape_facts();
+    }
+
+    fn clear_shape_facts(&self) {
+        self.shape_facts.borrow_mut().clear();
+    }
+
+    fn record_shape_fact(&self, obj_v: Value, fact: KnownObjFact) {
+        self.shape_facts.borrow_mut().insert(obj_v, fact);
+    }
+
+    fn get_shape_fact(&self, obj_v: Value) -> Option<KnownObjFact> {
+        self.shape_facts.borrow().get(&obj_v).copied()
+    }
+
+    /// Removes all facts with `shape` for every value (two SSA values may alias one object).
+    fn invalidate_shape(&self, shape: crate::shape::ShapeId) {
+        self.shape_facts
+            .borrow_mut()
+            .retain(|_, f| f.shape != shape);
+    }
+
+    /// Records the current block's end facts along an outgoing edge to `target_blk`.
+    /// If more than one edge targets `target_blk`, the entry is poisoned to `None`.
+    fn record_edge_facts(&self, target_blk: Block) {
+        let mut edges = self.pred_edge_facts.borrow_mut();
+        match edges.get_mut(&target_blk) {
+            Some(slot) => {
+                *slot = None;
+            }
+            None => {
+                let snap = self.shape_facts.borrow().clone();
+                edges.insert(target_blk, Some(snap));
+            }
+        }
+    }
+
+    /// Initializes `shape_facts` on entry to bytecode block `pc` (`blk`).
+    /// Single-predecessor blocks inherit their sole predecessor's end facts;
+    /// multi-predecessor / entry / exception blocks clear everything.
+    fn enter_block_facts(&self, pc: usize, blk: Block) {
+        let saved = self.pred_edge_facts.borrow_mut().remove(&blk);
+        if self.block_pred_counts.get(pc).copied().unwrap_or(2) == 1
+            && let Some(Some(facts)) = saved
+        {
+            *self.shape_facts.borrow_mut() = facts;
+        } else {
+            self.clear_shape_facts();
+        }
     }
 
     fn clear_local_ta_cache(&self) {
@@ -1724,23 +1787,14 @@ impl<'a> IrState<'a> {
         cache.borrow_mut().insert(key, stub);
     }
 
-    fn error_stub_for_pc(&self, builder: &mut FunctionBuilder<'_>, pc: u32) -> Block {
+    fn error_stub_for_pc(&self, builder: &mut FunctionBuilder<'_>, pc: u32) -> (Block, bool) {
         if let Some(&stub) = self.error_stubs.borrow().get(&pc) {
-            return stub;
+            return (stub, false);
         }
-        let prev = builder.current_block();
         let stub = builder.create_block();
         builder.set_cold_block(stub);
-        builder.switch_to_block(stub);
-        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
-        builder
-            .ins()
-            .jump(self.error_block, &[BlockArg::Value(pc_v)]);
-        if let Some(p) = prev {
-            builder.switch_to_block(p);
-        }
         self.error_stubs.borrow_mut().insert(pc, stub);
-        stub
+        (stub, true)
     }
 
     fn jump_deopt(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
@@ -1788,9 +1842,16 @@ impl<'a> IrState<'a> {
             offset_of!(JitContext, has_error) as i32,
         );
         let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
-        let err_stub = self.error_stub_for_pc(builder, pc);
+        let (err_stub, is_new) = self.error_stub_for_pc(builder, pc);
         let ok = builder.create_block();
         builder.ins().brif(is_err, err_stub, &[], ok, &[]);
+        if is_new {
+            builder.switch_to_block(err_stub);
+            let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+            builder
+                .ins()
+                .jump(self.error_block, &[BlockArg::Value(pc_v)]);
+        }
         builder.switch_to_block(ok);
     }
 
@@ -2433,6 +2494,138 @@ impl<'a> IrState<'a> {
     }
 }
 
+fn compute_block_pred_counts(code: &[OpCode], osr_entry: Option<usize>) -> Vec<u32> {
+    let len = code.len();
+    let mut preds = vec![0u32; len];
+    if len == 0 {
+        return preds;
+    }
+    preds[0] = 2;
+    if let Some(pc) = osr_entry
+        && pc < len
+    {
+        preds[pc] = 2;
+    }
+    for (idx, op) in code.iter().enumerate() {
+        match *op {
+            OpCode::Jump { target } | OpCode::LoopBack { target } => {
+                if let Some(slot) = preds.get_mut(target as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            OpCode::JumpIfFalse { target, .. }
+            | OpCode::JumpIfTrue { target, .. }
+            | OpCode::JumpIfNullish { target, .. }
+            | OpCode::JumpIfUndef { target, .. } => {
+                if let Some(slot) = preds.get_mut(target as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+                if let Some(slot) = preds.get_mut(idx + 1) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            OpCode::PushTry {
+                catch_target,
+                finally_target,
+                ..
+            } => {
+                if catch_target != u32::MAX
+                    && let Some(slot) = preds.get_mut(catch_target as usize)
+                {
+                    *slot = 2;
+                }
+                if finally_target != u32::MAX
+                    && let Some(slot) = preds.get_mut(finally_target as usize)
+                {
+                    *slot = 2;
+                }
+                if let Some(slot) = preds.get_mut(idx + 1) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            OpCode::Return { .. } | OpCode::Throw { .. } => {}
+            _ => {
+                if let Some(slot) = preds.get_mut(idx + 1) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+        }
+    }
+    preds
+}
+
+/// Returns `true` if a later property access in the same basic block reads or writes
+/// `obj_reg` before `obj_reg` is overwritten or control flow / a call occurs.
+fn has_later_prop_access_in_block(
+    proto: &FunctionProto,
+    start_pc: usize,
+    obj_reg: u16,
+    block_starts: &[bool],
+) -> bool {
+    let mut pc = start_pc;
+    while pc < proto.code.len() {
+        if block_starts.get(pc).copied().unwrap_or(true) {
+            return false;
+        }
+        match proto.code[pc] {
+            OpCode::GetPropIc { obj, dst, .. } => {
+                if obj == obj_reg {
+                    return true;
+                }
+                if dst == obj_reg {
+                    return false;
+                }
+            }
+            OpCode::SetPropIc { obj, .. }
+            | OpCode::DefineOwnPropIc { obj, .. }
+            | OpCode::SetPrivate { obj, .. } => {
+                if obj == obj_reg {
+                    return true;
+                }
+            }
+            OpCode::GetPrivate { obj, dst, .. } | OpCode::HasPrivate { obj, dst, .. } => {
+                if obj == obj_reg {
+                    return true;
+                }
+                if dst == obj_reg {
+                    return false;
+                }
+            }
+            OpCode::Move { dst, .. }
+            | OpCode::LoadConst { dst, .. }
+            | OpCode::LoadSmi { dst, .. }
+            | OpCode::LoadUndef { dst }
+            | OpCode::LoadNull { dst }
+            | OpCode::LoadBool { dst, .. }
+            | OpCode::LoadThis { dst }
+            | OpCode::Add { dst, .. }
+            | OpCode::Sub { dst, .. }
+            | OpCode::Mul { dst, .. }
+            | OpCode::Div { dst, .. }
+            | OpCode::Mod { dst, .. }
+            | OpCode::Neg { dst, .. }
+            | OpCode::BitAnd { dst, .. }
+            | OpCode::BitOr { dst, .. }
+            | OpCode::BitXor { dst, .. }
+            | OpCode::Shl { dst, .. }
+            | OpCode::Shr { dst, .. }
+            | OpCode::UShr { dst, .. }
+            | OpCode::GetIndex { dst, .. }
+            | OpCode::LoadCtx { dst, .. }
+            | OpCode::LoadCtxChecked { dst, .. }
+            | OpCode::GetGlobal { dst, .. } => {
+                if dst == obj_reg {
+                    return false;
+                }
+            }
+            OpCode::Nop | OpCode::SetIndex { .. } => {}
+            _ => return false,
+        }
+        pc += 1;
+    }
+    false
+}
+
 fn collect_block_starts(code: &[OpCode], osr_entry: Option<usize>) -> HashSet<usize> {
     let mut starts = HashSet::new();
     starts.insert(0);
@@ -2909,12 +3102,16 @@ fn build_ir<'a>(
     builder.set_cold_block(error_block);
 
     let mut starts = collect_block_starts(&proto.code, osr_entry);
+    let mut block_pred_counts = compute_block_pred_counts(&proto.code, osr_entry);
     // A built-in iterator jumps past the two property reads of a `for-of` head.
     for pc in 0..proto.code.len() {
         if let Some(site) =
             crate::vm::Vm::match_for_of_at_loop_start(&proto.code, &proto.constants, pc)
         {
             starts.insert(site.after_pc as usize);
+            if let Some(slot) = block_pred_counts.get_mut(site.after_pc as usize) {
+                *slot = 2;
+            }
         }
     }
     let mut block_starts = vec![false; proto.code.len()];
@@ -3185,6 +3382,9 @@ fn build_ir<'a>(
         active_loop_idx: Cell::new(None),
         hoisted_ta_vars,
         local_ta_cache: std::cell::RefCell::new(Vec::new()),
+        shape_facts: std::cell::RefCell::new(std::collections::HashMap::new()),
+        block_pred_counts,
+        pred_edge_facts: std::cell::RefCell::new(std::collections::HashMap::new()),
         block_starts,
         preheader_by_header,
         wrapping_i32_ops: ir_analysis.wrapping_i32_ops,
@@ -3437,11 +3637,13 @@ fn build_ir<'a>(
                 } else {
                     blk
                 };
+                state.record_edge_facts(fall_target);
                 builder.ins().jump(fall_target, &[]);
             }
             state.clear_all_local_f64();
             state.clear_local_ta_cache();
             builder.switch_to_block(blk);
+            state.enter_block_facts(idx, blk);
         } else if block_terminated {
             idx += 1;
             continue;
@@ -4021,6 +4223,7 @@ fn emit_op(
             } else {
                 blocks.get(target_usize).copied().flatten()?
             };
+            state.record_edge_facts(blk);
             builder.ins().jump(blk, &[]);
             Some(true)
         }
@@ -5552,6 +5755,8 @@ fn emit_inlined_pure_callee(
         b.block_params(join_blk)[0]
     };
 
+    let mut callee_facts: std::collections::HashMap<Value, KnownObjFact> =
+        std::collections::HashMap::new();
     let mut terminated = false;
     for (pc, op) in callee.code.iter().enumerate() {
         if let Some(blk) = target_blocks.get(pc).copied().flatten() {
@@ -5559,6 +5764,7 @@ fn emit_inlined_pure_callee(
                 builder.ins().jump(blk, &[]);
             }
             builder.switch_to_block(blk);
+            callee_facts.clear();
             terminated = false;
         }
         if terminated {
@@ -6270,8 +6476,38 @@ fn emit_inlined_pure_callee(
                     } else {
                         None
                     };
+                    let fact_entry = if !entries.is_empty() {
+                        callee_facts.get(&obj_v).copied().and_then(|fact| {
+                            entries
+                                .iter()
+                                .find(|e| e.shape == fact.shape)
+                                .map(|e| (fact, *e))
+                        })
+                    } else {
+                        None
+                    };
                     let own_miss = proto_b.unwrap_or(slow_blk);
-                    if !entries.is_empty() {
+                    if let Some((fact, entry)) = fact_entry {
+                        let slot = emit_arena_slot_addr(
+                            builder,
+                            state,
+                            fact.cell_idx,
+                            fact.hdr_ptr,
+                            entry.slot,
+                            slow_blk,
+                        );
+                        let val = builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            slot.hdr,
+                            slot.off,
+                        );
+                        state.bump_ic_hit(builder);
+                        builder
+                            .ins()
+                            .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
+                    } else if !entries.is_empty() {
+                        let mono_record = entries.len() == 1 && proto_ic.is_none();
                         let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
                             builder,
                             state,
@@ -6317,6 +6553,17 @@ fn emit_inlined_pure_callee(
                                 slot.hdr,
                                 slot.off,
                             );
+                            if mono_record {
+                                callee_facts.insert(
+                                    obj_v,
+                                    KnownObjFact {
+                                        shape: entry.shape,
+                                        cell_idx: cell_off,
+                                        hdr_ptr,
+                                        not_proto_frozen: false,
+                                    },
+                                );
+                            }
                             state.bump_ic_hit(builder);
                             builder
                                 .ins()
@@ -6802,39 +7049,16 @@ fn emit_inlined_pure_callee(
                     terminated = true;
                 } else {
                     let obj_v = read_local(builder, obj);
-                    let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
-                        builder,
-                        state,
-                        obj_v,
-                        slow_blk,
-                        crate::gc::header::CellFlags::DICT_MODE.bits(),
-                    );
-                    let slot_len = builder.ins().load(
-                        types::I32,
-                        MemFlagsData::trusted(),
-                        hdr_ptr,
-                        (16 + INLINE_PROP_SLOTS * 8) as i32,
-                    );
-                    let priv_done = builder.create_block();
-                    builder.append_block_param(priv_done, types::I64);
-                    for entry in entries {
-                        let shape_ok = builder.ins().icmp_imm_s(
-                            IntCC::Equal,
-                            actual_shape,
-                            i64::from(entry.shape.0 as i32),
-                        );
-                        let in_range = builder.ins().icmp_imm_s(
-                            IntCC::UnsignedGreaterThan,
-                            slot_len,
-                            i64::from(entry.slot),
-                        );
-                        let hit = builder.ins().band(shape_ok, in_range);
-                        let hit_b = builder.create_block();
-                        let next_b = builder.create_block();
-                        builder.ins().brif(hit, hit_b, &[], next_b, &[]);
-                        builder.switch_to_block(hit_b);
+                    if let Some(fact) = callee_facts.get(&obj_v).copied()
+                        && let Some(entry) = entries.iter().find(|e| e.shape == fact.shape)
+                    {
                         let slot = emit_arena_slot_addr(
-                            builder, state, cell_off, hdr_ptr, entry.slot, slow_blk,
+                            builder,
+                            state,
+                            fact.cell_idx,
+                            fact.hdr_ptr,
+                            entry.slot,
+                            slow_blk,
                         );
                         let val = builder.ins().load(
                             types::I64,
@@ -6843,15 +7067,59 @@ fn emit_inlined_pure_callee(
                             slot.off,
                         );
                         state.bump_ic_hit(builder);
-                        builder
-                            .ins()
-                            .jump(priv_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
-                        builder.switch_to_block(next_b);
+                        write_local(builder, dst, val);
+                    } else {
+                        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
+                            builder,
+                            state,
+                            obj_v,
+                            slow_blk,
+                            crate::gc::header::CellFlags::DICT_MODE.bits(),
+                        );
+                        let slot_len = builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted(),
+                            hdr_ptr,
+                            (16 + INLINE_PROP_SLOTS * 8) as i32,
+                        );
+                        let priv_done = builder.create_block();
+                        builder.append_block_param(priv_done, types::I64);
+                        for entry in entries {
+                            let shape_ok = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                actual_shape,
+                                i64::from(entry.shape.0 as i32),
+                            );
+                            let in_range = builder.ins().icmp_imm_s(
+                                IntCC::UnsignedGreaterThan,
+                                slot_len,
+                                i64::from(entry.slot),
+                            );
+                            let hit = builder.ins().band(shape_ok, in_range);
+                            let hit_b = builder.create_block();
+                            let next_b = builder.create_block();
+                            builder.ins().brif(hit, hit_b, &[], next_b, &[]);
+                            builder.switch_to_block(hit_b);
+                            let slot = emit_arena_slot_addr(
+                                builder, state, cell_off, hdr_ptr, entry.slot, slow_blk,
+                            );
+                            let val = builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                slot.hdr,
+                                slot.off,
+                            );
+                            state.bump_ic_hit(builder);
+                            builder
+                                .ins()
+                                .jump(priv_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
+                            builder.switch_to_block(next_b);
+                        }
+                        builder.ins().jump(slow_blk, &[]);
+                        builder.switch_to_block(priv_done);
+                        let val = builder.block_params(priv_done)[0];
+                        write_local(builder, dst, val);
                     }
-                    builder.ins().jump(slow_blk, &[]);
-                    builder.switch_to_block(priv_done);
-                    let val = builder.block_params(priv_done)[0];
-                    write_local(builder, dst, val);
                 }
             }
             OpCode::Return { src } => {
@@ -8070,6 +8338,109 @@ fn emit_get_prop(
         state.proto.constants.get(name_idx as usize),
         Some(crate::bytecode::Constant::String(s)) if s.as_ref() == "prototype"
     );
+
+    // Reuse an existing shape fact to skip tag, kind, header, flags, len, and shape checks.
+    if !is_length
+        && !is_prototype
+        && !ic_entries.is_empty()
+        && let Some(fact) = state.get_shape_fact(obj_v)
+        && let Some(entry) = ic_entries.iter().find(|e| e.shape == fact.shape)
+    {
+        if (entry.slot as usize) < INLINE_PROP_SLOTS {
+            let val = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                fact.hdr_ptr,
+                (16 + entry.slot * 8) as i32,
+            );
+            state.bump_ic_hit(builder);
+            state.write_reg(builder, dst, val, pc + 1)?;
+            return Some(false);
+        } else if state.caller_proto_id != u32::MAX {
+            let miss_block = builder.create_block();
+            builder.set_cold_block(miss_block);
+            let slot = emit_arena_slot_addr(
+                builder,
+                state,
+                fact.cell_idx,
+                fact.hdr_ptr,
+                entry.slot,
+                miss_block,
+            );
+            let val = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+            let hit_cont = builder.create_block();
+            builder.ins().jump(hit_cont, &[]);
+            builder.switch_to_block(miss_block);
+            state.jump_deopt(builder, pc);
+            builder.switch_to_block(hit_cont);
+            state.bump_ic_hit(builder);
+            state.write_reg(builder, dst, val, pc + 1)?;
+            return Some(false);
+        }
+    }
+
+    // For a monomorphic own-data IC followed by another access to the same register in the
+    // same basic block, deopt on miss so the shape fact stays live without a 2-pred join.
+    if !is_length
+        && !is_prototype
+        && !has_any_proto
+        && ic_entries.len() == 1
+        && state.caller_proto_id != u32::MAX
+        && has_later_prop_access_in_block(state.proto, (pc + 1) as usize, obj, &state.block_starts)
+        && let Some(entry) = ic_entries.first()
+    {
+        let miss_block = builder.create_block();
+        builder.set_cold_block(miss_block);
+        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
+            builder,
+            state,
+            obj_v,
+            miss_block,
+            crate::gc::header::CellFlags::DICT_MODE.bits(),
+        );
+        let actual_len = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            hdr_ptr,
+            (16 + INLINE_PROP_SLOTS * 8) as i32,
+        );
+        let want_shape = builder.ins().iconst(types::I32, i64::from(entry.shape.0));
+        let slot_const = builder.ins().iconst(types::I32, i64::from(entry.slot));
+        let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, want_shape);
+        let slot_ok = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, slot_const, actual_len);
+        let hit = builder.ins().band(shape_ok, slot_ok);
+        let hit_block = builder.create_block();
+        builder.ins().brif(hit, hit_block, &[], miss_block, &[]);
+
+        builder.switch_to_block(hit_block);
+        let slot = emit_arena_slot_addr(builder, state, cell_off, hdr_ptr, entry.slot, miss_block);
+        let val = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+        let hit_cont = builder.create_block();
+        builder.ins().jump(hit_cont, &[]);
+
+        builder.switch_to_block(miss_block);
+        state.jump_deopt(builder, pc);
+
+        builder.switch_to_block(hit_cont);
+        state.record_shape_fact(
+            obj_v,
+            KnownObjFact {
+                shape: entry.shape,
+                cell_idx: cell_off,
+                hdr_ptr,
+                not_proto_frozen: false,
+            },
+        );
+        state.bump_ic_hit(builder);
+        state.write_reg(builder, dst, val, pc + 1)?;
+        return Some(false);
+    }
 
     if !is_length && !is_prototype && ic_entries.is_empty() && !has_any_proto {
         state.emit_flush_regs(builder, state.live_mask(pc));
@@ -9697,6 +10068,109 @@ fn emit_set_prop(
         poly_setter_entries.retain(|e| e.proto_epoch == ep);
     }
 
+    // Reuse an existing shape fact when `DICT_MODE | IS_PROTOTYPE | FROZEN` were all verified 0.
+    if !ic_entries.is_empty()
+        && let Some(fact) = state.get_shape_fact(obj_v)
+        && fact.not_proto_frozen
+        && let Some(entry) = ic_entries.iter().find(|e| e.shape == fact.shape)
+    {
+        if (entry.slot as usize) < INLINE_PROP_SLOTS {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                val_v,
+                fact.hdr_ptr,
+                (16 + entry.slot * 8) as i32,
+            );
+            emit_arena_write_barrier(builder, state, fact.cell_idx, fact.hdr_ptr, val_v);
+            state.bump_ic_hit(builder);
+            return Some(false);
+        } else if state.caller_proto_id != u32::MAX {
+            let miss_block = builder.create_block();
+            builder.set_cold_block(miss_block);
+            let slot = emit_arena_slot_addr(
+                builder,
+                state,
+                fact.cell_idx,
+                fact.hdr_ptr,
+                entry.slot,
+                miss_block,
+            );
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), val_v, slot.hdr, slot.off);
+            emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, val_v);
+            let hit_cont = builder.create_block();
+            builder.ins().jump(hit_cont, &[]);
+            builder.switch_to_block(miss_block);
+            state.jump_deopt(builder, pc);
+            builder.switch_to_block(hit_cont);
+            state.bump_ic_hit(builder);
+            return Some(false);
+        }
+    }
+
+    // For a monomorphic own-data store followed by another access to the same register in
+    // the same basic block, deopt on miss so the shape fact stays live without a 2-pred join.
+    if ic_entries.len() == 1
+        && poly_transition_entries.is_empty()
+        && poly_setter_entries.is_empty()
+        && state.caller_proto_id != u32::MAX
+        && has_later_prop_access_in_block(state.proto, (pc + 1) as usize, obj, &state.block_starts)
+        && let Some(entry) = ic_entries.first()
+    {
+        let miss_block = builder.create_block();
+        builder.set_cold_block(miss_block);
+        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
+            builder,
+            state,
+            obj_v,
+            miss_block,
+            crate::gc::header::CellFlags::DICT_MODE.bits()
+                | crate::gc::header::CellFlags::IS_PROTOTYPE.bits()
+                | crate::gc::header::CellFlags::FROZEN.bits(),
+        );
+        let actual_len = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            hdr_ptr,
+            (16 + INLINE_PROP_SLOTS * 8) as i32,
+        );
+        let want_shape = builder.ins().iconst(types::I32, i64::from(entry.shape.0));
+        let slot_const = builder.ins().iconst(types::I32, i64::from(entry.slot));
+        let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, want_shape);
+        let slot_ok = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, slot_const, actual_len);
+        let hit = builder.ins().band(shape_ok, slot_ok);
+        let hit_block = builder.create_block();
+        builder.ins().brif(hit, hit_block, &[], miss_block, &[]);
+
+        builder.switch_to_block(hit_block);
+        let slot = emit_arena_slot_addr(builder, state, cell_off, hdr_ptr, entry.slot, miss_block);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), val_v, slot.hdr, slot.off);
+        emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, val_v);
+        let hit_cont = builder.create_block();
+        builder.ins().jump(hit_cont, &[]);
+
+        builder.switch_to_block(miss_block);
+        state.jump_deopt(builder, pc);
+
+        builder.switch_to_block(hit_cont);
+        state.record_shape_fact(
+            obj_v,
+            KnownObjFact {
+                shape: entry.shape,
+                cell_idx: cell_off,
+                hdr_ptr,
+                not_proto_frozen: true,
+            },
+        );
+        state.bump_ic_hit(builder);
+        return Some(false);
+    }
+
     if ic_entries.is_empty() && poly_transition_entries.is_empty() && poly_setter_entries.is_empty()
     {
         state.emit_flush_regs(builder, state.live_mask(pc));
@@ -9854,6 +10328,7 @@ fn emit_set_prop(
                         .ins()
                         .store(MemFlagsData::trusted(), new_shape_v, hdr_ptr, 0);
                     emit_arena_write_barrier(builder, state, cell_off, hdr_ptr, val_v);
+                    state.invalidate_shape(tr.old_shape);
                     state.bump_ic_hit(builder);
                     builder.ins().jump(done_block, &[]);
                 } else {
@@ -15162,6 +15637,7 @@ fn emit_loop_back(
     target: u32,
 ) -> Option<bool> {
     let blk = blocks.get(target as usize).copied().flatten()?;
+    state.record_edge_facts(blk);
     if !state.has_fuel_limit {
         builder.ins().jump(blk, &[]);
         return Some(true);
@@ -15223,6 +15699,8 @@ fn emit_cond_branch_with_loop_edges(
         next_block?
     };
 
+    state.record_edge_facts(target_dest);
+    state.record_edge_facts(fall_dest);
     if !target_exits && !fall_exits {
         builder.ins().brif(cond, target_dest, &[], fall_dest, &[]);
         return Some(true);

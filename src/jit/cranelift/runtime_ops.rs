@@ -590,6 +590,38 @@ fn emit_private(
     }
     let done = builder.create_block();
 
+    if !entries.is_empty()
+        && let Some(fact) = state.get_shape_fact(obj_v)
+        && let Some(entry) = entries.iter().find(|e| e.shape == fact.shape)
+    {
+        if let Private::Has { dst } = access {
+            let present = builder.ins().iconst(
+                types::I64,
+                crate::value::JsValue::from_bool(entry.slot != u32::MAX).to_bits() as i64,
+            );
+            state.bump_ic_hit(builder);
+            state.write_reg(builder, dst, present, pc + 1)?;
+            return Some(false);
+        } else if (entry.slot as usize) < INLINE_PROP_SLOTS {
+            let off = (16 + entry.slot * 8) as i32;
+            if let Some(v) = val_v {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), v, fact.hdr_ptr, off);
+                emit_arena_write_barrier(builder, state, fact.cell_idx, fact.hdr_ptr, v);
+                state.bump_ic_hit(builder);
+                return Some(false);
+            } else if let Private::Get { dst } = access {
+                let v = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), fact.hdr_ptr, off);
+                state.bump_ic_hit(builder);
+                state.write_reg(builder, dst, v, pc + 1)?;
+                return Some(false);
+            }
+        }
+    }
+
     if entries.is_empty() {
         builder.ins().jump(slow, &[]);
     } else {
