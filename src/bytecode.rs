@@ -1180,6 +1180,8 @@ pub struct FunctionProto {
     pub dict_read_ics: Vec<(u32, crate::ic::DictReadIc)>,
     /// Lazily populated per-PC construct inline caches `(pc, ic)`.
     pub construct_ics: Vec<(u32, crate::ic::ConstructIc)>,
+    /// Lazily populated per-call-IC-index bound-call metadata `(call_ic_idx, ic)`.
+    pub bound_call_ics: Vec<(u16, crate::ic::BoundCallIc)>,
     /// Whether this prototype contains at least one `OpCode::LoopBack` (populated at Tier-1 promotion).
     pub has_loop: bool,
     /// Deferred AST body awaiting first-call bytecode compilation.
@@ -1232,6 +1234,7 @@ impl Default for FunctionProto {
             instanceof_ics: Vec::new(),
             dict_read_ics: Vec::new(),
             construct_ics: Vec::new(),
+            bound_call_ics: Vec::new(),
             has_loop: false,
             lazy_body: None,
             eval_allow_super_property: false,
@@ -1391,6 +1394,34 @@ impl FunctionProto {
             + self.instanceof_ics.capacity() * std::mem::size_of::<(u32, crate::ic::InstanceofIc)>()
             + self.dict_read_ics.capacity() * std::mem::size_of::<(u32, crate::ic::DictReadIc)>()
             + self.construct_ics.capacity() * std::mem::size_of::<(u32, crate::ic::ConstructIc)>()
+            + self.bound_call_ics.capacity() * std::mem::size_of::<(u16, crate::ic::BoundCallIc)>()
+    }
+
+    /// Returns the cached bound-call metadata for `call_ic_idx`, if present.
+    #[inline]
+    pub fn bound_call_ic(&self, call_ic_idx: u16) -> Option<crate::ic::BoundCallIc> {
+        self.bound_call_ics
+            .iter()
+            .find(|(idx, _)| *idx == call_ic_idx)
+            .map(|(_, ic)| *ic)
+    }
+
+    /// Inserts or replaces the cached bound-call metadata for `call_ic_idx`.
+    pub fn set_bound_call_ic(&mut self, call_ic_idx: u16, entry: crate::ic::BoundCallIc) {
+        if let Some((_, existing)) = self
+            .bound_call_ics
+            .iter_mut()
+            .find(|(idx, _)| *idx == call_ic_idx)
+        {
+            *existing = entry;
+            return;
+        }
+        self.bound_call_ics.push((call_ic_idx, entry));
+    }
+
+    /// Removes any cached bound-call metadata for `call_ic_idx`.
+    pub fn clear_bound_call_ic(&mut self, call_ic_idx: u16) {
+        self.bound_call_ics.retain(|(idx, _)| *idx != call_ic_idx);
     }
 
     /// Builds a minimal snapshot for background JIT compilation, sharing immutable `Arc` data
@@ -1432,6 +1463,11 @@ impl FunctionProto {
         } else {
             self.construct_ics.clone()
         };
+        let bound_call_ics = if self.bound_call_ics.is_empty() {
+            Vec::new()
+        } else {
+            self.bound_call_ics.clone()
+        };
         Self {
             name: None,
             param_count: self.param_count,
@@ -1458,6 +1494,7 @@ impl FunctionProto {
             instanceof_ics,
             dict_read_ics,
             construct_ics,
+            bound_call_ics,
             has_loop: self.has_loop,
             call_flags: self.call_flags & !CALL_FLAG_LAZY,
             lazy_body: None,
@@ -1694,6 +1731,7 @@ impl FunctionProto {
         self.live_proto_ics = Box::new([]);
         self.call_ics = Vec::new();
         self.template_sites = Vec::new();
+        self.bound_call_ics = Vec::new();
         self.index_feedback = Vec::new();
         self.lazy_body = None;
         self.call_flags &= !CALL_FLAG_LAZY;

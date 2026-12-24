@@ -563,15 +563,19 @@ pub extern "C" fn jit_alloc_rest_array(
     } else {
         &[]
     };
-    let mut elems = Vec::with_capacity(raw.len());
-    for &bits in raw {
-        elems.push(JsValue::from_bits(bits));
-    }
     let mark = vm.save_roots();
-    for &v in &elems {
-        vm.push_root(v);
+    for &bits in raw {
+        vm.push_root(JsValue::from_bits(bits));
     }
-    let res = vm.heap.alloc_array(elems);
+    let res = if raw.len() <= crate::heap::INLINE_ARRAY_CAP {
+        vm.heap.alloc_inline_array_bits(raw)
+    } else {
+        let mut elems = Vec::with_capacity(raw.len());
+        for &bits in raw {
+            elems.push(JsValue::from_bits(bits));
+        }
+        vm.heap.alloc_array(elems)
+    };
     vm.restore_roots(mark);
     match res {
         Ok(h) => JsValue::from_handle(h).to_bits(),

@@ -3809,6 +3809,25 @@ impl Heap {
         self.alloc(HeapObject::Array(elements))
     }
 
+    /// Allocates a small inline-stored dense array (`bits.len() <= INLINE_ARRAY_CAP`)
+    /// directly in the arena without allocating a backing `Vec`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn alloc_inline_array_bits(&mut self, bits: &[u64]) -> EcmaResult<Handle> {
+        debug_assert!(bits.len() <= arena_store::INLINE_ARRAY_CAP);
+        let len = bits.len() as u32;
+        let init = CellInit::new(HeapKind::Array as u8)
+            .with_shape(FAST_META_INLINE_ARRAY)
+            .with_flags(CellFlags::EXTENSIBLE.with(arena_store::ARRAY_FLAG_INLINE));
+        let cell = self.alloc_arena_cell(arena_store::inline_array_cell_words(len), init)?;
+        self.gc
+            .write_raw(cell, 1, crate::gc::header::encode_word1(0, len));
+        for (i, &b) in bits.iter().enumerate() {
+            self.gc
+                .write_value(cell, crate::gc::header::HEADER_WORDS + i as u32, b);
+        }
+        Ok(Handle::new(HeapKind::Array, cell))
+    }
+
     /// Allocates a pending promise object.
     pub fn alloc_promise(&mut self) -> EcmaResult<Handle> {
         self.alloc(HeapObject::Promise(Box::new(JsPromise {

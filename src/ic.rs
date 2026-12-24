@@ -1046,8 +1046,32 @@ pub enum CallTarget {
         /// NaN-boxed handle bits of the observed callee.
         callee_bits: u64,
     },
+    /// Exactly one `Function.prototype.bind` wrapper targeting a JS [`crate::bytecode::FunctionProto`].
+    BoundFn {
+        /// NaN-boxed handle bits of the bound function (`HeapKind::NativeFn`).
+        callee_bits: u64,
+        /// `proto_id` of the underlying JS function target.
+        target_proto_id: u32,
+    },
     /// Multiple distinct targets or an untagged callable were observed.
     Polymorphic,
+}
+
+/// Cached direct-call metadata for a monomorphic `Function.prototype.bind` call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundCallIc {
+    /// NaN-boxed handle bits of the bound wrapper (`HeapKind::NativeFn`).
+    pub callee_bits: u64,
+    /// `proto_id` of the underlying JS function target.
+    pub target_proto_id: u32,
+    /// NaN-boxed handle bits of the underlying JS function target (`HeapKind::Function`).
+    pub target_bits: u64,
+    /// Bound `this` argument passed to the target.
+    pub bound_this_bits: u64,
+    /// Number of inline bound arguments stored in `bound_args` (`0..=4`).
+    pub bound_argc: u8,
+    /// Inline bound arguments prepended before call-site arguments.
+    pub bound_args: [u64; 4],
 }
 
 /// Inline call-site feedback tracking the observed callee target and invocation count.
@@ -1143,6 +1167,32 @@ impl CallIc {
                 fast_id: prev_id,
                 callee_bits: prev_bits,
             } if prev_id == fast_id && prev_bits == callee_bits => false,
+            CallTarget::Polymorphic => false,
+            _ => {
+                self.target = CallTarget::Polymorphic;
+                self.call_count = self.call_count.saturating_add(1);
+                true
+            }
+        }
+    }
+
+    /// Records a call to a `Function.prototype.bind` wrapper targeting a JS function.
+    ///
+    /// Returns `true` when `target` transitioned (caller should bump `ic_epoch`).
+    pub fn record_bound_fn(&mut self, callee_bits: u64, target_proto_id: u32) -> bool {
+        match self.target {
+            CallTarget::Uninitialized => {
+                self.target = CallTarget::BoundFn {
+                    callee_bits,
+                    target_proto_id,
+                };
+                self.call_count = self.call_count.saturating_add(1);
+                true
+            }
+            CallTarget::BoundFn {
+                callee_bits: prev_bits,
+                target_proto_id: prev_pid,
+            } if prev_bits == callee_bits && prev_pid == target_proto_id => false,
             CallTarget::Polymorphic => false,
             _ => {
                 self.target = CallTarget::Polymorphic;

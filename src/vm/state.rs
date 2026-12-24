@@ -3577,6 +3577,7 @@ impl Vm {
             Builtin(crate::ic::BuiltinId),
             HostMethod { native_id: u32, callee_bits: u64 },
             FastHost { fast_id: u32, callee_bits: u64 },
+            BoundFn(crate::ic::BoundCallIc),
             Other,
         }
         let update = match callee.as_handle() {
@@ -3631,6 +3632,100 @@ impl Vm {
                             callee_bits: bits,
                         }
                     }
+                    Some(NativeCallable::Bound { .. }) => {
+                        let callee_bits = callee.to_bits();
+                        if matches!(
+                            target,
+                            crate::ic::CallTarget::BoundFn {
+                                callee_bits: prev_bits,
+                                ..
+                            } if prev_bits == callee_bits
+                        ) {
+                            return;
+                        }
+                        // Unwrap up to 4 chained `bind` wrappers (innermost `this` wins,
+                        // earlier bound args precede later ones per ECMA-262).
+                        let mut cur = callee;
+                        let mut bound_this = JsValue::undefined();
+                        let mut arg_chunks: Vec<&[JsValue]> = Vec::new();
+                        let mut total_bound_args = 0usize;
+                        let mut hops = 0u8;
+                        let mut valid_chain = true;
+                        while let Some(h) = cur.as_handle() {
+                            if h.kind() != HeapKind::NativeFn {
+                                break;
+                            }
+                            let Some(nid) = self.heap.native_fn(h) else {
+                                valid_chain = false;
+                                break;
+                            };
+                            match self.natives.get(nid.0 as usize) {
+                                Some(NativeCallable::Bound {
+                                    target: inner_target,
+                                    this_arg,
+                                    bound_args,
+                                }) => {
+                                    hops = hops.saturating_add(1);
+                                    if hops > 4 {
+                                        valid_chain = false;
+                                        break;
+                                    }
+                                    total_bound_args =
+                                        total_bound_args.saturating_add(bound_args.len());
+                                    if total_bound_args > 4 {
+                                        valid_chain = false;
+                                        break;
+                                    }
+                                    bound_this = *this_arg;
+                                    arg_chunks.push(bound_args.as_slice());
+                                    cur = *inner_target;
+                                }
+                                _ => {
+                                    valid_chain = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let bound_info = if valid_chain
+                            && let Some(th) = cur.as_handle()
+                            && th.kind() == HeapKind::Function
+                            && let Some(f) = self.heap.func(th)
+                            && !f.is_async()
+                            && !f.is_generator()
+                            && f.bound_new_target().is_none_or(|v| v.is_undefined())
+                            && f.super_ctor().is_none()
+                            && f.captured_with_stack().is_none_or(|ws| ws.is_empty())
+                        {
+                            let tpid = f.proto_id();
+                            self.protos
+                                .get(tpid as usize)
+                                .filter(|tp| tp.arguments_reg.is_none() && !tp.is_class_ctor)
+                                .map(|_| {
+                                    let mut bound_args = [0u64; 4];
+                                    let mut pos = 0usize;
+                                    for chunk in arg_chunks.into_iter().rev() {
+                                        for &v in chunk {
+                                            bound_args[pos] = v.to_bits();
+                                            pos += 1;
+                                        }
+                                    }
+                                    crate::ic::BoundCallIc {
+                                        callee_bits,
+                                        target_proto_id: tpid,
+                                        target_bits: cur.to_bits(),
+                                        bound_this_bits: bound_this.to_bits(),
+                                        bound_argc: pos as u8,
+                                        bound_args,
+                                    }
+                                })
+                        } else {
+                            None
+                        };
+                        match bound_info {
+                            Some(info) => CallIcUpdate::BoundFn(info),
+                            None => CallIcUpdate::Other,
+                        }
+                    }
                     _ => CallIcUpdate::Other,
                 }
             }
@@ -3653,7 +3748,23 @@ impl Vm {
                 fast_id,
                 callee_bits,
             } => (ic.record_fast_host(fast_id, callee_bits), true),
-            CallIcUpdate::Other => (ic.record_other(), false),
+            CallIcUpdate::BoundFn(info) => {
+                let changed = ic.record_bound_fn(info.callee_bits, info.target_proto_id);
+                if matches!(ic.target, crate::ic::CallTarget::BoundFn { .. }) {
+                    proto.set_bound_call_ic(call_ic_idx, info);
+                    (changed, true)
+                } else {
+                    proto.clear_bound_call_ic(call_ic_idx);
+                    (changed, false)
+                }
+            }
+            CallIcUpdate::Other => {
+                let changed = ic.record_other();
+                if changed {
+                    proto.clear_bound_call_ic(call_ic_idx);
+                }
+                (changed, false)
+            }
         };
         if transitioned {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
@@ -5995,7 +6106,7 @@ impl Vm {
                 }
             }
             let mut cleared_call_ic = false;
-            for call_ic in &mut proto.call_ics {
+            for (call_ic_idx, call_ic) in proto.call_ics.iter_mut().enumerate() {
                 let dead_callee = match call_ic.target {
                     crate::ic::CallTarget::HostMethod { callee_bits, .. }
                     | crate::ic::CallTarget::FastHost { callee_bits, .. } => {
@@ -6003,9 +6114,40 @@ impl Vm {
                             .as_handle()
                             .is_some_and(|h| !self.heap.is_live(h))
                     }
+                    crate::ic::CallTarget::BoundFn { callee_bits, .. } => {
+                        let wrapper_dead = JsValue::from_bits(callee_bits)
+                            .as_handle()
+                            .is_some_and(|h| !self.heap.is_live(h));
+                        let extra_dead = proto
+                            .bound_call_ics
+                            .iter()
+                            .find(|(idx, _)| usize::from(*idx) == call_ic_idx)
+                            .is_some_and(|(_, info)| {
+                                let target_dead = JsValue::from_bits(info.target_bits)
+                                    .as_handle()
+                                    .is_some_and(|h| !self.heap.is_live(h));
+                                let this_dead = JsValue::from_bits(info.bound_this_bits)
+                                    .as_handle()
+                                    .is_some_and(|h| !self.heap.is_live(h));
+                                let arg_dead = info.bound_args[..usize::from(info.bound_argc)]
+                                    .iter()
+                                    .any(|&bits| {
+                                        JsValue::from_bits(bits)
+                                            .as_handle()
+                                            .is_some_and(|h| !self.heap.is_live(h))
+                                    });
+                                target_dead || this_dead || arg_dead
+                            });
+                        wrapper_dead || extra_dead
+                    }
                     _ => false,
                 };
                 if dead_callee {
+                    if matches!(call_ic.target, crate::ic::CallTarget::BoundFn { .. }) {
+                        proto
+                            .bound_call_ics
+                            .retain(|(idx, _)| usize::from(*idx) != call_ic_idx);
+                    }
                     call_ic.target = crate::ic::CallTarget::Uninitialized;
                     cleared_call_ic = true;
                 }
