@@ -2213,8 +2213,7 @@ fn find_object_literal_inits(
                     break;
                 }
                 let Some(tr) = proto
-                    .ics
-                    .get(ic_idx as usize)
+                    .ic_slot(ic_idx as usize)
                     .and_then(|ic| ic.transition_entry())
                 else {
                     break;
@@ -2283,41 +2282,13 @@ fn find_object_literal_inits(
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::bytecode::Tier;
 
     fn make_proto(reg_count: u16, code: Vec<OpCode>, constants: Vec<Constant>) -> FunctionProto {
-        FunctionProto {
-            name: None,
-            param_count: 0,
-            has_rest: false,
-            reg_count,
-            is_async: false,
-            is_generator: false,
-            is_arrow: false,
-            observes_lexical_this: false,
-            is_strict: false,
-            is_class_ctor: false,
-            arguments_reg: None,
-            code: std::sync::Arc::new(code),
-            constants: std::sync::Arc::new(constants),
-            const_keys: std::sync::Arc::from(Vec::new()),
-            ics: Vec::new(),
-            live_proto_ics: Box::new([]),
-            call_ics: Vec::new(),
-            template_sites: Vec::new(),
-            tier: Tier::Tier0,
-            hotness: 0,
-            ic_epoch: 0,
-            index_feedback: Vec::new(),
-            has_loop: false,
-            lazy_body: None,
-            eval_allow_super_property: false,
-            eval_allow_super_call: false,
-            eval_allow_new_target: false,
-            eval_in_class_field_init: false,
-            eval_param_names: Vec::new(),
-            eval_class_env: None,
-        }
+        let mut proto = FunctionProto::default();
+        proto.reg_count = reg_count;
+        proto.code = std::sync::Arc::new(code);
+        proto.constants = std::sync::Arc::new(constants);
+        proto
     }
 
     #[test]

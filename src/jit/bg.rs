@@ -70,12 +70,15 @@ pub struct BgCompileJob {
     pub optimize: bool,
     /// Generation counter for `kind.proto_id()` when the snapshot was captured.
     pub proto_gen: u32,
-    /// Cloned snapshot of the main function prototype.
+    /// Minimal snapshot of the main function prototype (immutable `Arc`s shared, feedback copied).
     pub main: FunctionProto,
     /// Target VM's `main.live_proto_ics.as_ptr() as usize` (`0` if empty; never dereferenced by worker).
     pub main_live_proto_ics_base: usize,
-    /// Cloned snapshots of reachable monomorphic callees paired with `(proto_gen, live_proto_ics_base)`.
-    pub callees: FxHashMap<u32, (FunctionProto, u32, usize)>,
+    /// Target VM's `main.live_proto_ics.len()` for bounds checks without cloning `live_proto_ics`.
+    pub main_live_proto_ics_len: usize,
+    /// Minimal snapshots of reachable monomorphic callees paired with
+    /// `(proto_gen, live_proto_ics_base, live_proto_ics_len)`.
+    pub callees: FxHashMap<u32, (FunctionProto, u32, usize, usize)>,
     /// Extra boxed local registers (e.g. lazily captured or active frame-boxed locals).
     pub extra_boxed: Box<[u16]>,
     /// Owning VM's `proto_epoch` when the snapshot was captured.
@@ -291,12 +294,16 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         let main_view = ProtoView {
             proto: &job.main,
             live_proto_ics_base: job.main_live_proto_ics_base,
+            live_proto_ics_len: job.main_live_proto_ics_len,
         };
         let lookup = |pid: u32| {
-            job.callees.get(&pid).map(|(proto, _, base)| ProtoView {
-                proto,
-                live_proto_ics_base: *base,
-            })
+            job.callees
+                .get(&pid)
+                .map(|(proto, _, base, len)| ProtoView {
+                    proto,
+                    live_proto_ics_base: *base,
+                    live_proto_ics_len: *len,
+                })
         };
 
         let t0 = Instant::now();
@@ -327,7 +334,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         let callee_live_bases = job
             .callees
             .iter()
-            .map(|(&pid, (_, proto_gen, base))| (pid, *proto_gen, *base))
+            .map(|(&pid, (_, proto_gen, base, _))| (pid, *proto_gen, *base))
             .collect();
         let result = BgCompileResult {
             kind: job.kind,

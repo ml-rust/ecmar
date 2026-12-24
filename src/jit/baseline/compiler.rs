@@ -777,8 +777,7 @@ mod x86_64_impl {
             let mut j_done = Vec::new();
             let mut miss = Vec::new();
             if let Some(entries) = proto
-                .ics
-                .get(usize::from(ic_idx))
+                .ic_slot(usize::from(ic_idx))
                 .filter(|ic| ic.state() != IcState::Megamorphic && !ic.entries().is_empty())
                 .map(|ic| ic.entries())
                 .filter(|entries| {
@@ -844,8 +843,7 @@ mod x86_64_impl {
                     }
                 }
             } else if let Some(entry) = proto
-                .ics
-                .get(usize::from(ic_idx))
+                .ic_slot(usize::from(ic_idx))
                 .and_then(|ic| ic.proto_entry())
             {
                 let is_fast_getter = entry.getter.is_some() && entry.fast_getter_id.is_some();
@@ -1084,8 +1082,7 @@ mod x86_64_impl {
             let mut j_done = Vec::new();
             let mut miss = Vec::new();
             if let Some(entries) = proto
-                .ics
-                .get(usize::from(ic_idx))
+                .ic_slot(usize::from(ic_idx))
                 .filter(|ic| ic.state() != IcState::Megamorphic && !ic.entries().is_empty())
                 .map(|ic| ic.entries())
                 .filter(|entries| {

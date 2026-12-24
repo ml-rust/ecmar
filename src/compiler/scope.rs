@@ -29,10 +29,10 @@ pub(super) fn next_super_name() -> String {
 
 use crate::ast::{ClassField, ClassMethod, Expr, Program, Stmt};
 use crate::bytecode::{
-    Constant, EvalClassEnv, EvalPrivateName, FunctionProto, LazyCapture, OpCode, TemplateSite, Tier,
+    Constant, EvalClassEnv, EvalPrivateName, FunctionProto, LazyCapture, OpCode, TemplateSite,
 };
 use crate::error::{EcmaError, EcmaResult};
-use crate::ic::PropertyIc;
+use crate::ic::IcSlot;
 
 /// Tracks a local binding inside the current function frame.
 #[derive(Debug, Clone)]
@@ -134,7 +134,7 @@ pub(super) struct FuncState {
     pub(super) arguments_reg: Option<u16>,
     pub(super) code: Vec<OpCode>,
     pub(super) constants: Vec<Constant>,
-    pub(super) ics: Vec<PropertyIc>,
+    pub(super) ics: Vec<IcSlot>,
     pub(super) call_ics: Vec<crate::ic::CallIc>,
     pub(super) template_sites: Vec<TemplateSite>,
     pub(super) locals: Vec<Local>,
@@ -377,7 +377,7 @@ impl FuncState {
         if idx == u16::MAX {
             return Ok(u16::MAX);
         }
-        self.ics.push(PropertyIc::new());
+        self.ics.push(IcSlot::Empty);
         Ok(idx)
     }
 
@@ -437,42 +437,36 @@ impl FuncState {
             .iter()
             .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
         let observes_lexical_this = FunctionProto::code_observes_lexical_this(&self.code);
-        FunctionProto {
-            observes_lexical_this,
-            name: self.name,
-            param_count: self.param_count,
-            has_rest: self.has_rest,
-            reg_count: self.max_reg.max(1),
-            is_async: self.is_async,
-            is_generator: self.is_generator,
-            is_arrow: self.is_arrow,
-            is_strict: self.is_strict,
-            is_class_ctor: false,
-            arguments_reg: self.arguments_reg,
-            code: std::sync::Arc::new(self.code),
-            constants: std::sync::Arc::new(self.constants),
-            const_keys: std::sync::Arc::from(Vec::new()),
-            live_proto_ics: if self.ics.is_empty() {
-                Box::new([])
-            } else {
-                vec![crate::ic::LiveProtoIc::EMPTY; self.ics.len()].into_boxed_slice()
-            },
-            ics: self.ics,
-            call_ics: self.call_ics,
-            template_sites: self.template_sites,
-            tier: Tier::Tier0,
-            hotness: 0,
-            ic_epoch: 0,
-            index_feedback: Vec::new(),
-            has_loop,
-            lazy_body: None,
-            eval_allow_super_property: self.eval_allow_super_property,
-            eval_allow_super_call: self.eval_allow_super_call,
-            eval_allow_new_target: self.eval_allow_new_target,
-            eval_in_class_field_init: self.eval_in_class_field_init,
-            eval_param_names: self.eval_param_names,
-            eval_class_env: self.eval_class_env,
-        }
+        self.code.shrink_to_fit();
+        self.constants.shrink_to_fit();
+        self.ics.shrink_to_fit();
+        self.call_ics.shrink_to_fit();
+        self.template_sites.shrink_to_fit();
+        self.eval_param_names.shrink_to_fit();
+        let mut proto = FunctionProto::default();
+        proto.observes_lexical_this = observes_lexical_this;
+        proto.name = self.name;
+        proto.param_count = self.param_count;
+        proto.has_rest = self.has_rest;
+        proto.reg_count = self.max_reg.max(1);
+        proto.is_async = self.is_async;
+        proto.is_generator = self.is_generator;
+        proto.is_arrow = self.is_arrow;
+        proto.is_strict = self.is_strict;
+        proto.arguments_reg = self.arguments_reg;
+        proto.code = std::sync::Arc::new(self.code);
+        proto.constants = std::sync::Arc::new(self.constants);
+        proto.call_ics = self.call_ics;
+        proto.template_sites = self.template_sites;
+        proto.has_loop = has_loop;
+        proto.eval_allow_super_property = self.eval_allow_super_property;
+        proto.eval_allow_super_call = self.eval_allow_super_call;
+        proto.eval_allow_new_target = self.eval_allow_new_target;
+        proto.eval_in_class_field_init = self.eval_in_class_field_init;
+        proto.eval_param_names = self.eval_param_names;
+        proto.eval_class_env = self.eval_class_env;
+        proto.set_ics(self.ics);
+        proto
     }
 }
 

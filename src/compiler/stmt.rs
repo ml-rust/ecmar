@@ -2061,45 +2061,27 @@ impl Compiler {
             }
             let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
             let has_rest = func.params.last().is_some_and(|p| p.is_rest);
-            let proto = crate::bytecode::FunctionProto {
+            let mut proto = crate::bytecode::FunctionProto::default();
+            proto.name = func.name.clone();
+            proto.param_count = param_count;
+            proto.has_rest = has_rest;
+            proto.reg_count = 1;
+            proto.is_arrow = func.is_arrow;
+            proto.observes_lexical_this = true;
+            proto.is_strict = is_strict;
+            proto.lazy_body = Some(Box::new(crate::bytecode::LazyFunctionBody {
                 name: func.name.clone(),
-                param_count,
-                has_rest,
-                reg_count: 1,
-                is_async: false,
-                is_generator: false,
+                params: func.params.clone(),
+                body: func.body.clone(),
                 is_arrow: func.is_arrow,
-                observes_lexical_this: true,
                 is_strict,
-                is_class_ctor: false,
-                arguments_reg: None,
-                code: std::sync::Arc::new(Vec::new()),
-                constants: std::sync::Arc::new(Vec::new()),
-                const_keys: std::sync::Arc::from(Vec::new()),
-                ics: Vec::new(),
-                live_proto_ics: Box::new([]),
-                call_ics: Vec::new(),
-                template_sites: Vec::new(),
-                tier: crate::bytecode::Tier::Tier0,
-                hotness: 0,
-                ic_epoch: 0,
-                index_feedback: Vec::new(),
-                has_loop: false,
-                lazy_body: Some(Box::new(crate::bytecode::LazyFunctionBody {
-                    name: func.name.clone(),
-                    params: func.params.clone(),
-                    body: func.body.clone(),
-                    is_arrow: func.is_arrow,
-                    is_strict,
-                    captures,
-                })),
-                eval_allow_super_property,
-                eval_allow_super_call,
-                eval_allow_new_target,
-                eval_in_class_field_init,
-                eval_param_names,
-                eval_class_env: None,
-            };
+                captures,
+            }));
+            proto.eval_allow_super_property = eval_allow_super_property;
+            proto.eval_allow_super_call = eval_allow_super_call;
+            proto.eval_allow_new_target = eval_allow_new_target;
+            proto.eval_in_class_field_init = eval_in_class_field_init;
+            proto.eval_param_names = eval_param_names;
             let expected_arg_count = func
                 .params
                 .iter()

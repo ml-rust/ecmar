@@ -167,6 +167,8 @@ pub struct ProtoView<'a> {
     pub proto: &'a FunctionProto,
     /// Target VM's `proto.live_proto_ics.as_ptr() as usize` (`0` when empty).
     pub live_proto_ics_base: usize,
+    /// Target VM's `proto.live_proto_ics.len()` (bounds check without cloning the slice).
+    pub live_proto_ics_len: usize,
 }
 
 impl<'a> ProtoView<'a> {
@@ -181,6 +183,7 @@ impl<'a> ProtoView<'a> {
         Self {
             proto,
             live_proto_ics_base,
+            live_proto_ics_len: proto.live_proto_ics.len(),
         }
     }
 
@@ -188,7 +191,7 @@ impl<'a> ProtoView<'a> {
     #[inline]
     fn live_proto_ic_addr(&self, ic_idx: u16) -> Option<usize> {
         let idx = ic_idx as usize;
-        if self.live_proto_ics_base == 0 || idx >= self.proto.live_proto_ics.len() {
+        if self.live_proto_ics_base == 0 || idx >= self.live_proto_ics_len {
             return None;
         }
         let off = idx.checked_mul(std::mem::size_of::<crate::ic::LiveProtoIc>())?;
@@ -761,15 +764,25 @@ impl JitCompiler {
             return None;
         };
 
+        let ir_insts = self.ctx.func.dfg.num_insts();
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
-        let compiled = self.ctx.compile(isa, &mut trap_sink).ok()?;
-        Some((
-            compiled.code_buffer().to_vec(),
-            deopt_sites,
-            embedded_proto_ids,
-        ))
+        let code_bytes = self
+            .ctx
+            .compile(isa, &mut trap_sink)
+            .ok()
+            .map(|compiled| compiled.code_buffer().to_vec());
+        if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
+            self.shrink_buffers();
+        }
+        let code_bytes = code_bytes?;
+        Some((code_bytes, deopt_sites, embedded_proto_ids))
     }
 }
+
+/// Cranelift IR instruction count above which [`JitCompiler::shrink_buffers`] is called right
+/// after compilation so regalloc2/mach-buffer scratch allocations from large functions are not
+/// retained across subsequent compiles on either worker or main threads.
+pub(crate) const CRANELIFT_SHRINK_IR_INST_THRESHOLD: usize = 512;
 
 /// Returns `true` when `proto` can be compiled profitably by the Cranelift backend.
 pub fn is_eligible(proto: &FunctionProto) -> bool {
@@ -1421,6 +1434,7 @@ struct IrState<'a> {
     deopt_sites: std::cell::RefCell<Vec<DeoptSite>>,
     embedded_proto_ids: std::cell::RefCell<Vec<u32>>,
     live_proto_ics_base: usize,
+    live_proto_ics_len: usize,
     lookup_callee: &'a dyn Fn(u32) -> Option<ProtoView<'a>>,
     object_proto_clean: bool,
     ptr_ty: types::Type,
@@ -3030,6 +3044,7 @@ fn build_ir<'a>(
             ids
         }),
         live_proto_ics_base: main.live_proto_ics_base,
+        live_proto_ics_len: main.live_proto_ics_len,
         lookup_callee,
         object_proto_clean,
         ptr_ty,
@@ -5105,7 +5120,7 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
                     proto.constants.get(name_idx as usize),
                     Some(Constant::String(s)) if s.as_ref() == "length"
                 );
-                let has_ic = proto.ics.get(ic_idx as usize).is_some_and(|ic| {
+                let has_ic = proto.ic_slot(ic_idx as usize).is_some_and(|ic| {
                     !ic.entries().is_empty()
                         || ic.proto_entry().is_some_and(|e| {
                             e.getter.is_none()
@@ -5124,8 +5139,7 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
                 is_length || has_ic
             }
             OpCode::GetPrivate { ic_idx, .. } => proto
-                .ics
-                .get(ic_idx as usize)
+                .ic_slot(ic_idx as usize)
                 .is_some_and(|ic| !ic.entries().is_empty()),
             _ => false,
         };
@@ -6081,7 +6095,7 @@ fn emit_inlined_pure_callee(
                     builder
                         .ins()
                         .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(smi)]);
-                } else if let Some(ic) = callee.ics.get(ic_idx as usize) {
+                } else if let Some(ic) = callee.ic_slot(ic_idx as usize) {
                     let entries = ic.entries();
                     let proto_ic = ic.proto_entry().filter(|e| {
                         e.getter.is_none()
@@ -6634,8 +6648,7 @@ fn emit_inlined_pure_callee(
                 dst, obj, ic_idx, ..
             } => {
                 let entries = callee
-                    .ics
-                    .get(ic_idx as usize)
+                    .ic_slot(ic_idx as usize)
                     .map(|ic| ic.entries())
                     .unwrap_or(&[]);
                 if entries.is_empty() {
@@ -7841,7 +7854,7 @@ fn emit_get_prop(
     ic_idx: u16,
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
-    let ic = state.proto.ics.get(ic_idx as usize);
+    let ic = state.proto.ic_slot(ic_idx as usize);
     let raw_ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);
     let ic_entries = if state.is_large_fn && !state.optimize {
         &raw_ic_entries[..raw_ic_entries.len().min(1)]
@@ -7849,7 +7862,7 @@ fn emit_get_prop(
         raw_ic_entries
     };
     let mut poly_proto_entries: Vec<crate::ic::ProtoIcEntry> = Vec::new();
-    if let Some(ic) = ic {
+    if let Some(ic) = ic.and_then(|s| s.as_full()) {
         let count = ic.proto_count();
         for slot in &ic.proto_entries()[..count] {
             let Some(e) = *slot else { continue };
@@ -8335,6 +8348,7 @@ fn emit_get_prop(
         let live_ic_ptr = ProtoView {
             proto: state.proto,
             live_proto_ics_base: state.live_proto_ics_base,
+            live_proto_ics_len: state.live_proto_ics_len,
         }
         .live_proto_ic_addr(ic_idx)
         .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
@@ -8660,6 +8674,7 @@ fn emit_get_prop(
                 ProtoView {
                     proto: state.proto,
                     live_proto_ics_base: state.live_proto_ics_base,
+                    live_proto_ics_len: state.live_proto_ics_len,
                 }
                 .live_proto_ic_addr(ic_idx)
             })
@@ -9280,6 +9295,7 @@ fn emit_get_super_prop_ic(
     let live_ic_addr = ProtoView {
         proto: state.proto,
         live_proto_ics_base: state.live_proto_ics_base,
+        live_proto_ics_len: state.live_proto_ics_len,
     }
     .live_proto_ic_addr(ic_idx);
 
@@ -9545,7 +9561,7 @@ fn emit_set_prop(
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
     let val_v = state.read_reg(builder, val, pc)?;
-    let ic = state.proto.ics.get(ic_idx as usize);
+    let ic = state.proto.ic_slot(ic_idx as usize);
     let raw_ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);
     let ic_entries = if state.is_large_fn && !state.optimize {
         &raw_ic_entries[..raw_ic_entries.len().min(1)]
@@ -9558,7 +9574,7 @@ fn emit_set_prop(
         offset_of!(JitHelpers, set_prop)
     };
     let mut poly_transition_entries: Vec<crate::ic::TransitionIcEntry> = Vec::new();
-    if let Some(ic) = ic {
+    if let Some(ic) = ic.and_then(|s| s.as_full()) {
         for slot in &ic.transition_entries()[..ic.transition_count()] {
             if let Some(e) = *slot {
                 poly_transition_entries.push(e);
@@ -9570,7 +9586,7 @@ fn emit_set_prop(
         poly_transition_entries.retain(|e| e.proto_epoch == ep);
     }
     let mut poly_setter_entries: Vec<crate::ic::ProtoSetterIcEntry> = Vec::new();
-    if !define_own && let Some(ic) = ic {
+    if !define_own && let Some(ic) = ic.and_then(|s| s.as_full()) {
         for slot in &ic.setter_entries()[..ic.setter_count()] {
             if let Some(e) = *slot
                 && e.setter_proto_id.is_some()
@@ -15161,7 +15177,6 @@ fn emit_branch_undef(
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::bytecode::Tier;
     use crate::jit::runtime::DEFAULT_JIT_HELPERS;
     use crate::vm::{Frame, Vm, VmConfig};
 
@@ -15171,38 +15186,12 @@ mod tests {
         code: Vec<OpCode>,
         constants: Vec<Constant>,
     ) -> FunctionProto {
-        FunctionProto {
-            name: None,
-            param_count,
-            has_rest: false,
-            reg_count,
-            is_async: false,
-            is_generator: false,
-            is_arrow: false,
-            observes_lexical_this: false,
-            is_strict: false,
-            is_class_ctor: false,
-            arguments_reg: None,
-            code: std::sync::Arc::new(code),
-            constants: std::sync::Arc::new(constants),
-            const_keys: std::sync::Arc::from(Vec::new()),
-            ics: Vec::new(),
-            live_proto_ics: Box::new([]),
-            call_ics: Vec::new(),
-            template_sites: Vec::new(),
-            tier: Tier::Tier0,
-            hotness: 0,
-            ic_epoch: 0,
-            index_feedback: Vec::new(),
-            has_loop: false,
-            lazy_body: None,
-            eval_allow_super_property: false,
-            eval_allow_super_call: false,
-            eval_allow_new_target: false,
-            eval_in_class_field_init: false,
-            eval_param_names: Vec::new(),
-            eval_class_env: None,
-        }
+        let mut proto = FunctionProto::default();
+        proto.param_count = param_count;
+        proto.reg_count = reg_count;
+        proto.code = std::sync::Arc::new(code);
+        proto.constants = std::sync::Arc::new(constants);
+        proto
     }
 
     fn run_proto(proto: FunctionProto, args: &[JsValue], this_val: JsValue) -> (Vm, JitOutcome) {
@@ -15766,7 +15755,7 @@ mod tests {
             ],
             vec![Constant::String(std::sync::Arc::from("x"))],
         );
-        get_proto.ics.push(ic.clone());
+        get_proto.push_ic_for_test(ic.clone());
 
         let mut set_proto = make_proto(
             2,
@@ -15782,7 +15771,7 @@ mod tests {
             ],
             vec![Constant::String(std::sync::Arc::from("x"))],
         );
-        set_proto.ics.push(ic);
+        set_proto.push_ic_for_test(ic);
 
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
         let get_fn = compiler.compile(&get_proto).expect("compile get_prop");

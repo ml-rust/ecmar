@@ -308,6 +308,18 @@ impl Realm {
         self.vm.heap.live_bytes()
     }
 
+    /// Returns tracked off-heap function data bytes (counted in the full-GC trigger only).
+    #[inline]
+    pub fn external_bytes(&self) -> usize {
+        self.vm.external_bytes()
+    }
+
+    /// Returns total heap bytes owned by inline property caches across all live prototypes.
+    #[inline]
+    pub fn total_ic_memory_bytes(&self) -> usize {
+        self.vm.total_ic_memory_bytes()
+    }
+
     /// Returns a read-only snapshot of internal VM and GC memory usage.
     #[inline]
     pub fn memory_breakdown(&self) -> crate::vm::MemoryBreakdown {

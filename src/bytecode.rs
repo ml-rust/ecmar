@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::ic::PropertyIc;
+use crate::ic::IcSlot;
 
 /// Execution tier of a compiled function prototype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1136,7 +1136,7 @@ pub struct FunctionProto {
     /// opcodes never hash a name at run time. Empty until loaded.
     pub const_keys: std::sync::Arc<[Option<crate::atom::PropertyKey>]>,
     /// Inline property caches indexed by `ic_idx`.
-    pub ics: Vec<PropertyIc>,
+    ics: Vec<IcSlot>,
     /// Pointer-stable live mirrors of prototype IC entries, indexed by `ic_idx`.
     pub live_proto_ics: Box<[crate::ic::LiveProtoIc]>,
     /// Call-site feedback inline caches indexed by `call_ic_idx`.
@@ -1174,7 +1174,204 @@ pub(crate) static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCod
 pub(crate) static EMPTY_PROTO_CONSTANTS: std::sync::LazyLock<std::sync::Arc<Vec<Constant>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(Vec::new()));
 
+impl Default for FunctionProto {
+    fn default() -> Self {
+        Self {
+            name: None,
+            param_count: 0,
+            has_rest: false,
+            reg_count: 0,
+            is_async: false,
+            is_generator: false,
+            is_arrow: false,
+            observes_lexical_this: false,
+            is_strict: false,
+            is_class_ctor: false,
+            arguments_reg: None,
+            code: std::sync::Arc::clone(&EMPTY_PROTO_CODE),
+            constants: std::sync::Arc::clone(&EMPTY_PROTO_CONSTANTS),
+            const_keys: std::sync::Arc::from(Vec::new()),
+            ics: Vec::new(),
+            live_proto_ics: Box::new([]),
+            call_ics: Vec::new(),
+            template_sites: Vec::new(),
+            tier: Tier::Tier0,
+            hotness: 0,
+            ic_epoch: 0,
+            index_feedback: Vec::new(),
+            has_loop: false,
+            lazy_body: None,
+            eval_allow_super_property: false,
+            eval_allow_super_call: false,
+            eval_allow_new_target: false,
+            eval_in_class_field_init: false,
+            eval_param_names: Vec::new(),
+            eval_class_env: None,
+        }
+    }
+}
+
 impl FunctionProto {
+    /// Returns the number of inline cache slots on this prototype.
+    #[inline]
+    pub fn ic_count(&self) -> usize {
+        self.ics.len()
+    }
+
+    /// Returns `true` when this prototype has at least one inline cache slot.
+    #[inline]
+    pub fn has_ics(&self) -> bool {
+        !self.ics.is_empty()
+    }
+
+    /// Returns an immutable reference to the compact inline cache slot at `idx`.
+    #[inline]
+    pub fn ic_slot(&self, idx: usize) -> Option<&IcSlot> {
+        self.ics.get(idx)
+    }
+
+    /// Returns a mutable reference to the compact inline cache slot at `idx`.
+    #[inline]
+    pub fn ic_slot_mut(&mut self, idx: usize) -> Option<&mut IcSlot> {
+        self.ics.get_mut(idx)
+    }
+
+    /// Returns the heap-allocated full cache at `idx`, if promoted.
+    #[inline]
+    pub fn ic(&self, idx: usize) -> Option<&crate::ic::PropertyIc> {
+        self.ics.get(idx).and_then(IcSlot::as_full)
+    }
+
+    /// Promotes the slot at `idx` to a full heap-allocated cache if needed and returns it.
+    #[inline]
+    pub fn ic_mut(&mut self, idx: usize) -> Option<&mut crate::ic::PropertyIc> {
+        self.ics.get_mut(idx).map(IcSlot::as_full_mut)
+    }
+
+    /// Returns the slice of inline cache slots.
+    #[inline]
+    pub fn ics_slice(&self) -> &[IcSlot] {
+        &self.ics
+    }
+
+    /// Returns a mutable slice of inline cache slots.
+    #[inline]
+    pub fn ics_slice_mut(&mut self) -> &mut [IcSlot] {
+        &mut self.ics
+    }
+
+    /// Replaces this prototype's inline cache vector.
+    #[inline]
+    pub(crate) fn set_ics(&mut self, ics: Vec<IcSlot>) {
+        self.ics = ics;
+    }
+
+    /// Moves `compiled`'s inline cache slots into `self`.
+    #[inline]
+    pub(crate) fn take_ics_from(&mut self, compiled: &mut FunctionProto) {
+        self.ics = std::mem::take(&mut compiled.ics);
+    }
+
+    /// Lazily allocates `live_proto_ics` on first prototype IC entry.
+    /// Once allocated, the backing slice is never resized or moved until `clear_dead`.
+    #[inline]
+    pub(crate) fn ensure_live_proto_ics(&mut self) {
+        if self.live_proto_ics.is_empty() && !self.ics.is_empty() {
+            self.live_proto_ics =
+                vec![crate::ic::LiveProtoIc::EMPTY; self.ics.len()].into_boxed_slice();
+        }
+    }
+
+    /// Returns total heap bytes owned by inline cache slots and boxed `PropertyIc` entries.
+    #[inline]
+    pub fn ics_heap_bytes(&self) -> usize {
+        let slots = self.ics.capacity() * std::mem::size_of::<IcSlot>();
+        let boxes: usize = self.ics.iter().map(IcSlot::heap_bytes).sum();
+        let live = self.live_proto_ics.len() * std::mem::size_of::<crate::ic::LiveProtoIc>();
+        slots + boxes + live
+    }
+
+    /// Returns heap bytes held by inline property caches on this prototype.
+    #[inline]
+    pub(crate) fn ic_memory_bytes(&self) -> usize {
+        self.ics_heap_bytes()
+    }
+
+    /// Returns total off-heap memory owned by this prototype's bytecode, constants, and caches.
+    #[inline]
+    pub(crate) fn external_memory_bytes(&self) -> usize {
+        self.code.capacity() * std::mem::size_of::<OpCode>()
+            + self.constants.capacity() * std::mem::size_of::<Constant>()
+            + self.const_keys.len() * std::mem::size_of::<Option<crate::atom::PropertyKey>>()
+            + self.ics_heap_bytes()
+            + self.call_ics.capacity() * std::mem::size_of::<crate::ic::CallIc>()
+            + self.index_feedback.capacity() * std::mem::size_of::<u16>()
+    }
+
+    /// Builds a minimal snapshot for background JIT compilation, sharing immutable `Arc` data
+    /// and copying only the feedback fields read by Cranelift.
+    #[cfg(feature = "jit")]
+    pub fn snapshot_for_bg_jit(&self) -> Self {
+        let ics_end = self
+            .ics
+            .iter()
+            .rposition(|s| !s.is_empty())
+            .map_or(0, |i| i + 1);
+        let ics = if ics_end == 0 {
+            Vec::new()
+        } else {
+            self.ics[..ics_end].to_vec()
+        };
+        let call_ics = if self.call_ics.is_empty() {
+            Vec::new()
+        } else {
+            self.call_ics.clone()
+        };
+        let index_feedback = if self.index_feedback.is_empty() {
+            Vec::new()
+        } else {
+            self.index_feedback.clone()
+        };
+        Self {
+            name: None,
+            param_count: self.param_count,
+            has_rest: self.has_rest,
+            reg_count: self.reg_count,
+            is_async: self.is_async,
+            is_generator: self.is_generator,
+            is_arrow: self.is_arrow,
+            observes_lexical_this: self.observes_lexical_this,
+            is_strict: self.is_strict,
+            is_class_ctor: self.is_class_ctor,
+            arguments_reg: self.arguments_reg,
+            code: std::sync::Arc::clone(&self.code),
+            constants: std::sync::Arc::clone(&self.constants),
+            const_keys: std::sync::Arc::clone(&self.const_keys),
+            ics,
+            live_proto_ics: Box::new([]),
+            call_ics,
+            template_sites: Vec::new(),
+            tier: self.tier,
+            hotness: self.hotness,
+            ic_epoch: self.ic_epoch,
+            index_feedback,
+            has_loop: self.has_loop,
+            lazy_body: None,
+            eval_allow_super_property: self.eval_allow_super_property,
+            eval_allow_super_call: self.eval_allow_super_call,
+            eval_allow_new_target: self.eval_allow_new_target,
+            eval_in_class_field_init: self.eval_in_class_field_init,
+            eval_param_names: Vec::new(),
+            eval_class_env: None,
+        }
+    }
+
+    /// Appends a full `PropertyIc` slot for unit tests.
+    #[cfg(all(test, feature = "jit"))]
+    pub(crate) fn push_ic_for_test(&mut self, ic: crate::ic::PropertyIc) {
+        self.ics.push(IcSlot::Full(Box::new(ic)));
+    }
+
     /// Records an `IDX_FB_*` receiver-kind bit at `pc`.
     /// Returns `true` when a previously unseen bit was added.
     pub fn record_index_feedback(&mut self, pc: usize, bit: u16) -> bool {
@@ -1182,6 +1379,8 @@ impl FunctionProto {
             return false;
         }
         if self.index_feedback.len() < self.code.len() {
+            self.index_feedback
+                .reserve_exact(self.code.len() - self.index_feedback.len());
             self.index_feedback.resize(self.code.len(), 0);
         }
         let prev = self.index_feedback[pc];

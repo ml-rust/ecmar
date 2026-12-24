@@ -61,7 +61,7 @@ pub use heap::{
     DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId, RetainEdge, RetainEdgeKind,
     format_retaining_path,
 };
-pub use ic::{IcEntry, IcState, IcStats, PropertyIc};
+pub use ic::{IcEntry, IcSlot, IcState, IcStats, PropertyIc};
 pub use modules::ModuleLoader;
 pub use property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 pub use runtime::Realm;

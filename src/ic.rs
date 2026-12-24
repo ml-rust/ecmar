@@ -165,7 +165,6 @@ pub struct PropertyIc {
     state: IcState,
     entries: [IcEntry; MAX_POLY_ENTRIES],
     len: u8,
-    stats: IcStats,
     proto_entries: [Option<ProtoIcEntry>; MAX_POLY_ENTRIES],
     proto_count: u8,
     setter_entries: [Option<ProtoSetterIcEntry>; MAX_POLY_ENTRIES],
@@ -191,7 +190,6 @@ impl PropertyIc {
             state: IcState::Uninitialized,
             entries: [EMPTY; MAX_POLY_ENTRIES],
             len: 0,
-            stats: IcStats { hits: 0, misses: 0 },
             proto_entries: [None; MAX_POLY_ENTRIES],
             proto_count: 0,
             setter_entries: [None; MAX_POLY_ENTRIES],
@@ -435,12 +433,6 @@ impl PropertyIc {
         self.state
     }
 
-    /// Returns cache hit/miss telemetry for this site.
-    #[inline]
-    pub const fn stats(&self) -> IcStats {
-        self.stats
-    }
-
     /// Returns the active cached shape-to-slot entries.
     #[inline]
     pub fn entries(&self) -> &[IcEntry] {
@@ -459,19 +451,16 @@ impl PropertyIc {
 
     /// Looks up `shape` in this cache.
     #[inline]
-    pub fn lookup(&mut self, shape: ShapeId) -> Option<u32> {
+    pub fn lookup(&self, shape: ShapeId) -> Option<u32> {
         if self.state == IcState::Megamorphic {
-            self.stats.misses += 1;
             return None;
         }
         let len = self.len as usize;
         for entry in &self.entries[..len] {
             if entry.shape == shape {
-                self.stats.hits += 1;
                 return Some(entry.slot);
             }
         }
-        self.stats.misses += 1;
         None
     }
 
@@ -509,6 +498,202 @@ impl PropertyIc {
                 }
             }
             IcState::Megamorphic => false,
+        }
+    }
+}
+
+/// Compact 16-byte inline cache slot stored per property access site on `FunctionProto`.
+///
+/// Cold sites stay [`IcSlot::Empty`] (0 heap bytes). Monomorphic own-property data sites
+/// stay inline in [`IcSlot::MonoOwn`] (0 heap bytes). A heap-allocated [`PropertyIc`] box
+/// is created only on the first polymorphic, megamorphic, prototype, setter, or transition entry.
+#[derive(Debug, Clone, Default)]
+pub enum IcSlot {
+    /// No feedback recorded yet.
+    #[default]
+    Empty,
+    /// Single own-property data slot cached inline without heap allocation.
+    MonoOwn(IcEntry),
+    /// Full heap-allocated cache for polymorphic, megamorphic, prototype, setter, or transition feedback.
+    Full(Box<PropertyIc>),
+}
+
+impl IcSlot {
+    /// Returns `true` when this slot holds no feedback.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Returns a reference to the heap-allocated [`PropertyIc`], if promoted.
+    #[inline]
+    pub fn as_full(&self) -> Option<&PropertyIc> {
+        match self {
+            Self::Full(ic) => Some(ic),
+            Self::Empty | Self::MonoOwn(_) => None,
+        }
+    }
+
+    /// Promotes this slot to [`IcSlot::Full`] if needed and returns a mutable reference.
+    ///
+    /// Any existing [`IcSlot::MonoOwn`] entry is preserved in the newly allocated [`PropertyIc`].
+    #[inline]
+    pub fn as_full_mut(&mut self) -> &mut PropertyIc {
+        loop {
+            match self {
+                Self::Full(ic) => return ic,
+                Self::Empty => *self = Self::Full(Box::default()),
+                Self::MonoOwn(entry) => {
+                    let mut full = Box::<PropertyIc>::default();
+                    full.record(entry.shape, entry.slot);
+                    *self = Self::Full(full);
+                }
+            }
+        }
+    }
+
+    /// Returns the current cache state for this slot.
+    #[inline]
+    pub fn state(&self) -> IcState {
+        match self {
+            Self::Empty => IcState::Uninitialized,
+            Self::MonoOwn(_) => IcState::Monomorphic,
+            Self::Full(ic) => ic.state(),
+        }
+    }
+
+    /// Returns the active cached own-property shape-to-slot entries.
+    #[inline]
+    pub fn entries(&self) -> &[IcEntry] {
+        match self {
+            Self::Empty => &[],
+            Self::MonoOwn(entry) => std::slice::from_ref(entry),
+            Self::Full(ic) => ic.entries(),
+        }
+    }
+
+    /// Returns the sole cached own-property entry when monomorphic.
+    #[inline]
+    pub fn monomorphic_entry(&self) -> Option<IcEntry> {
+        match self {
+            Self::Empty => None,
+            Self::MonoOwn(entry) => Some(*entry),
+            Self::Full(ic) => ic.monomorphic_entry(),
+        }
+    }
+
+    /// Looks up `shape` in this slot without allocating.
+    #[inline]
+    pub fn lookup(&self, shape: ShapeId) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::MonoOwn(entry) => (entry.shape == shape).then_some(entry.slot),
+            Self::Full(ic) => ic.lookup(shape),
+        }
+    }
+
+    /// Records an own-property shape-to-slot mapping.
+    ///
+    /// Stays inline for the first shape; promotes to [`IcSlot::Full`] on the second shape.
+    /// Returns `true` when a new monomorphic or polymorphic entry was added.
+    #[inline]
+    pub fn record(&mut self, shape: ShapeId, slot: u32) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::MonoOwn(IcEntry { shape, slot });
+                true
+            }
+            Self::MonoOwn(entry) if entry.shape == shape => {
+                entry.slot = slot;
+                false
+            }
+            Self::MonoOwn(_) => self.as_full_mut().record(shape, slot),
+            Self::Full(ic) => ic.record(shape, slot),
+        }
+    }
+
+    /// Returns the first cached prototype-chain entry, if any.
+    #[inline]
+    pub fn proto_entry(&self) -> Option<ProtoIcEntry> {
+        self.as_full().and_then(PropertyIc::proto_entry)
+    }
+
+    /// Returns the number of populated prototype-chain cache entries.
+    #[inline]
+    pub fn proto_count(&self) -> usize {
+        self.as_full().map_or(0, PropertyIc::proto_count)
+    }
+
+    /// Returns the first cached shape-transition entry, if any.
+    #[inline]
+    pub fn transition_entry(&self) -> Option<TransitionIcEntry> {
+        self.as_full().and_then(PropertyIc::transition_entry)
+    }
+
+    /// Looks up a cached shape-transition entry without allocating.
+    #[inline]
+    pub fn lookup_transition(
+        &self,
+        old_shape: ShapeId,
+        proto: Option<Handle>,
+        proto_epoch: u64,
+    ) -> Option<TransitionIcEntry> {
+        self.as_full()
+            .and_then(|ic| ic.lookup_transition(old_shape, proto, proto_epoch))
+    }
+
+    /// Looks up a cached prototype-chain setter without allocating.
+    #[inline]
+    pub fn lookup_proto_setter(
+        &self,
+        receiver_shape: ShapeId,
+        expected_proto: Option<Handle>,
+        proto_epoch: u64,
+    ) -> Option<ProtoSetterIcEntry> {
+        self.as_full()
+            .and_then(|ic| ic.lookup_proto_setter(receiver_shape, expected_proto, proto_epoch))
+    }
+
+    /// Records a prototype-chain entry, promoting to [`IcSlot::Full`] on demand.
+    #[inline]
+    pub fn record_proto(&mut self, entry: ProtoIcEntry) -> bool {
+        self.as_full_mut().record_proto(entry)
+    }
+
+    /// Records a prototype-chain setter entry, promoting to [`IcSlot::Full`] on demand.
+    #[inline]
+    pub fn record_proto_setter(&mut self, entry: ProtoSetterIcEntry) -> bool {
+        self.as_full_mut().record_proto_setter(entry)
+    }
+
+    /// Records a shape-transition entry, promoting to [`IcSlot::Full`] on demand.
+    #[inline]
+    pub fn record_transition(&mut self, entry: TransitionIcEntry) -> bool {
+        self.as_full_mut().record_transition(entry)
+    }
+
+    /// Clears all cached prototype-chain getter/data and setter entries, if allocated.
+    #[inline]
+    pub fn clear_proto(&mut self) {
+        if let Self::Full(ic) = self {
+            ic.clear_proto();
+        }
+    }
+
+    /// Clears all cached shape-transition entries, if allocated.
+    #[inline]
+    pub fn clear_transitions(&mut self) {
+        if let Self::Full(ic) = self {
+            ic.clear_transitions();
+        }
+    }
+
+    /// Returns heap bytes owned by this slot's boxed [`PropertyIc`] (0 if inline or empty).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Full(_) => std::mem::size_of::<PropertyIc>(),
+            Self::Empty | Self::MonoOwn(_) => 0,
         }
     }
 }

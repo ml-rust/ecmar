@@ -1181,7 +1181,7 @@ impl Vm {
             && let Some(entry) = self
                 .protos
                 .get(proto_id as usize)
-                .and_then(|p| p.ics.get(ic_idx as usize))
+                .and_then(|p| p.ic(ic_idx as usize))
                 .and_then(|ic| {
                     let count = ic.proto_count();
                     ic.proto_entries()[..count]
@@ -1298,19 +1298,17 @@ impl Vm {
                 let mut recorded_proto_ic = false;
                 if let Some(proto_meta) = self.protos.get_mut(proto_id as usize) {
                     let prev_count = proto_meta
-                        .ics
-                        .get(ic_idx as usize)
+                        .ic(ic_idx as usize)
                         .map_or(0, |ic| ic.proto_count());
                     let prev_live = proto_meta.live_proto_ics.get(ic_idx as usize).copied();
                     if proto_meta
-                        .ics
-                        .get_mut(ic_idx as usize)
+                        .ic_mut(ic_idx as usize)
                         .is_some_and(|ic| ic.record_proto(entry))
                     {
+                        proto_meta.ensure_live_proto_ics();
                         recorded_proto_ic = true;
                         let new_count = proto_meta
-                            .ics
-                            .get(ic_idx as usize)
+                            .ic(ic_idx as usize)
                             .map_or(0, |ic| ic.proto_count());
                         let new_live = crate::ic::LiveProtoIc::from_entry(&entry);
                         let in_place = prev_count == 1
@@ -1329,6 +1327,7 @@ impl Vm {
                     }
                 }
                 if recorded_proto_ic {
+                    self.sync_proto_external_bytes(proto_id as usize);
                     self.mark_proto_ic_young(proto_id);
                 }
             }
@@ -1375,10 +1374,16 @@ impl Vm {
         } else {
             crate::bytecode::IDX_FB_OTHER
         };
-        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+        let changed = if let Some(proto) = self.protos.get_mut(proto_id as usize)
             && proto.record_index_feedback(pc, bit)
         {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.sync_proto_external_bytes(proto_id as usize);
         }
     }
 

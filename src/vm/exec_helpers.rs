@@ -530,13 +530,18 @@ impl Vm {
             && !attrs.is_accessor()
             && let Some(v) = self.heap.get_object_slot(bag, slot)
         {
-            if let Some(proto) = self.protos.get_mut(proto_id as usize)
+            let changed = if let Some(proto) = self.protos.get_mut(proto_id as usize)
                 && proto
-                    .ics
-                    .get_mut(ic_idx as usize)
+                    .ic_slot_mut(ic_idx as usize)
                     .is_some_and(|ic| ic.record(shape, slot))
             {
                 proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                true
+            } else {
+                false
+            };
+            if changed {
+                self.sync_proto_external_bytes(proto_id as usize);
             }
             return Ok(v);
         }
@@ -574,8 +579,8 @@ impl Vm {
         };
         let slot = self
             .protos
-            .get_mut(proto_id as usize)
-            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+            .get(proto_id as usize)
+            .and_then(|p| p.ic_slot(ic_idx as usize))
             .and_then(|ic| ic.lookup(shape))?;
         let v = self.heap.get_object_slot(bag, slot)?;
         self.stats.ic_hits += 1;
@@ -602,8 +607,8 @@ impl Vm {
         };
         let Some(slot) = self
             .protos
-            .get_mut(proto_id as usize)
-            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+            .get(proto_id as usize)
+            .and_then(|p| p.ic_slot(ic_idx as usize))
             .and_then(|ic| ic.lookup(shape))
         else {
             return false;
@@ -644,13 +649,18 @@ impl Vm {
             && attrs.is_writable_data()
             && self.heap.set_object_slot_in_place(bag, slot, val)
         {
-            if let Some(proto) = self.protos.get_mut(proto_id as usize)
+            let changed = if let Some(proto) = self.protos.get_mut(proto_id as usize)
                 && proto
-                    .ics
-                    .get_mut(ic_idx as usize)
+                    .ic_slot_mut(ic_idx as usize)
                     .is_some_and(|ic| ic.record(shape, slot))
             {
                 proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                true
+            } else {
+                false
+            };
+            if changed {
+                self.sync_proto_external_bytes(proto_id as usize);
             }
             return Ok(());
         }
@@ -3674,11 +3684,12 @@ impl Vm {
             return;
         };
         let main_live_proto_ics_base = Self::proto_live_ics_base(main_proto);
+        let main_live_proto_ics_len = main_proto.live_proto_ics.len();
         let ic_epoch = main_proto.ic_epoch;
-        let main = main_proto.clone();
+        let main = main_proto.snapshot_for_bg_jit();
         let mut callees: crate::fxhash::FxHashMap<
             u32,
-            (crate::bytecode::FunctionProto, u32, usize),
+            (crate::bytecode::FunctionProto, u32, usize, usize),
         > = crate::fxhash::FxHashMap::default();
         for call_ic in &main.call_ics {
             if let crate::ic::CallTarget::JsProto { proto_id } = call_ic.target
@@ -3688,14 +3699,15 @@ impl Vm {
                 callees.insert(
                     proto_id,
                     (
-                        cp.clone(),
+                        cp.snapshot_for_bg_jit(),
                         self.proto_gen(proto_id),
                         Self::proto_live_ics_base(cp),
+                        cp.live_proto_ics.len(),
                     ),
                 );
             }
         }
-        for prop_ic in &main.ics {
+        for prop_ic in main.ics_slice() {
             if let Some(proto_entry) = prop_ic.proto_entry()
                 && let Some(g_pid) = proto_entry.getter_proto_id
                 && !callees.contains_key(&g_pid)
@@ -3704,9 +3716,10 @@ impl Vm {
                 callees.insert(
                     g_pid,
                     (
-                        gp.clone(),
+                        gp.snapshot_for_bg_jit(),
                         self.proto_gen(g_pid),
                         Self::proto_live_ics_base(gp),
+                        gp.live_proto_ics.len(),
                     ),
                 );
             }
@@ -3722,6 +3735,7 @@ impl Vm {
             proto_gen,
             main,
             main_live_proto_ics_base,
+            main_live_proto_ics_len,
             callees,
             extra_boxed: extra_boxed.into_boxed_slice(),
             proto_epoch: self.proto_epoch,
@@ -6182,7 +6196,7 @@ impl Vm {
             self.protos.get(proto_id as usize).map(|p| {
                 (
                     p.code.len() <= 64 && p.reg_count <= 32,
-                    !p.ics.is_empty() && p.ic_epoch == 0,
+                    p.has_ics() && p.ic_epoch == 0,
                     p.ic_epoch,
                 )
             })?;
@@ -9724,8 +9738,9 @@ mod jit_deopt_tests {
                 priority,
                 optimize: false,
                 proto_gen: 0,
-                main: proto.clone(),
+                main: proto.snapshot_for_bg_jit(),
                 main_live_proto_ics_base: 0,
+                main_live_proto_ics_len: 0,
                 callees: crate::fxhash::FxHashMap::default(),
                 extra_boxed: Box::new([]),
                 proto_epoch: 0,

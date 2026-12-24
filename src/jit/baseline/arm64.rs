@@ -1379,8 +1379,7 @@ impl Arm64BaselineEmitter {
         let mut j_done = None;
         let mut miss = Vec::new();
         if let Some(entry) = proto
-            .ics
-            .get(usize::from(ic_idx))
+            .ic_slot(usize::from(ic_idx))
             .and_then(|ic| ic.monomorphic_entry())
             && entry.slot.checked_mul(8).is_some()
         {
@@ -1423,8 +1422,7 @@ impl Arm64BaselineEmitter {
             self.a.str_u64(Reg::X0, REGS, reg_off(dst));
             j_done = Some(self.a.b_rel26());
         } else if let Some(entry) = proto
-            .ics
-            .get(usize::from(ic_idx))
+            .ic_slot(usize::from(ic_idx))
             .and_then(|ic| ic.proto_entry())
         {
             let is_fast_getter = entry.getter.is_some() && entry.fast_getter_id.is_some();
@@ -1645,8 +1643,7 @@ impl Arm64BaselineEmitter {
         let mut j_done = None;
         let mut miss = Vec::new();
         if let Some(entry) = proto
-            .ics
-            .get(usize::from(ic_idx))
+            .ic_slot(usize::from(ic_idx))
             .and_then(|ic| ic.monomorphic_entry())
             && entry.slot.checked_mul(8).is_some()
         {
@@ -2461,7 +2458,6 @@ pub(crate) fn compile_baseline_arm64_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bytecode::Tier;
 
     fn words(code: &[u8]) -> Vec<u32> {
         code.as_chunks::<4>()
@@ -2511,117 +2507,92 @@ mod tests {
 
     #[test]
     fn arm64_baseline_compiles_realistic_proto() {
-        let proto = FunctionProto {
-            name: Some("arm64_smoke".to_owned()),
-            param_count: 1,
-            has_rest: false,
-            reg_count: 8,
-            is_async: false,
-            is_generator: false,
-            is_arrow: false,
-            observes_lexical_this: false,
-            is_strict: false,
-            is_class_ctor: false,
-            arguments_reg: None,
-            code: std::sync::Arc::new(vec![
-                OpCode::LoadSmi { dst: 1, val: 0 },
-                OpCode::LoadConst { dst: 2, idx: 0 },
-                OpCode::LoadConst { dst: 3, idx: 1 },
-                OpCode::LoadThis { dst: 4 },
-                OpCode::GetGlobal {
-                    dst: 5,
-                    name_idx: 0,
-                },
-                OpCode::SetGlobal {
-                    name_idx: 0,
-                    src: 1,
-                },
-                OpCode::NewObject { dst: 5 },
-                OpCode::SetPropIc {
-                    obj: 5,
-                    name_idx: 0,
-                    val: 1,
-                    ic_idx: 0,
-                },
-                OpCode::GetPropIc {
-                    dst: 6,
-                    obj: 5,
-                    name_idx: 0,
-                    ic_idx: 0,
-                },
-                OpCode::NewArray {
-                    dst: 7,
-                    start: 1,
-                    count: 2,
-                },
-                OpCode::SetIndex {
-                    obj: 7,
-                    key: 1,
-                    val: 2,
-                },
-                OpCode::GetIndex {
-                    dst: 6,
-                    obj: 7,
-                    key: 1,
-                },
-                OpCode::Mul { dst: 1, a: 1, b: 2 },
-                OpCode::Neg { dst: 1, src: 1 },
-                OpCode::Not { dst: 6, src: 1 },
-                OpCode::StrictEq { dst: 6, a: 1, b: 2 },
-                OpCode::Typeof { dst: 6, src: 3 },
-                OpCode::Lt { dst: 6, a: 1, b: 0 },
-                OpCode::JumpIfFalse {
-                    cond: 6,
-                    target: 23,
-                },
-                OpCode::AddInt { dst: 1, a: 1, b: 2 },
-                OpCode::IncLocal { dst: 1 },
-                OpCode::PushTry {
-                    catch_target: 25,
-                    catch_reg: 5,
-                    finally_target: u32::MAX,
-                },
-                OpCode::Call {
-                    dst: 5,
-                    callee: 4,
-                    base: 1,
-                    argc: 1,
-                    call_ic_idx: 0,
-                },
-                OpCode::CallMethod {
-                    dst: 5,
-                    this_reg: 4,
-                    callee: 4,
-                    base: 1,
-                    argc: 1,
-                    call_ic_idx: 0,
-                },
-                OpCode::LoopBack { target: 17 },
-                OpCode::PopTry,
-                OpCode::Return { src: 1 },
-            ]),
-            constants: std::sync::Arc::new(vec![
-                Constant::Number(1.0),
-                Constant::String("hello".into()),
-            ]),
-            const_keys: std::sync::Arc::from(Vec::new()),
-            ics: Vec::new(),
-            live_proto_ics: Box::new([]),
-            call_ics: Vec::new(),
-            template_sites: Vec::new(),
-            tier: Tier::Tier0,
-            hotness: 0,
-            ic_epoch: 0,
-            index_feedback: Vec::new(),
-            has_loop: true,
-            lazy_body: None,
-            eval_allow_super_property: false,
-            eval_allow_super_call: false,
-            eval_allow_new_target: false,
-            eval_in_class_field_init: false,
-            eval_param_names: Vec::new(),
-            eval_class_env: None,
-        };
+        let mut proto = FunctionProto::default();
+        proto.name = Some("arm64_smoke".to_owned());
+        proto.param_count = 1;
+        proto.reg_count = 8;
+        proto.has_loop = true;
+        proto.constants = std::sync::Arc::new(vec![
+            Constant::Number(1.0),
+            Constant::String("hello".into()),
+        ]);
+        proto.code = std::sync::Arc::new(vec![
+            OpCode::LoadSmi { dst: 1, val: 0 },
+            OpCode::LoadConst { dst: 2, idx: 0 },
+            OpCode::LoadConst { dst: 3, idx: 1 },
+            OpCode::LoadThis { dst: 4 },
+            OpCode::GetGlobal {
+                dst: 5,
+                name_idx: 0,
+            },
+            OpCode::SetGlobal {
+                name_idx: 0,
+                src: 1,
+            },
+            OpCode::NewObject { dst: 5 },
+            OpCode::SetPropIc {
+                obj: 5,
+                name_idx: 0,
+                val: 1,
+                ic_idx: 0,
+            },
+            OpCode::GetPropIc {
+                dst: 6,
+                obj: 5,
+                name_idx: 0,
+                ic_idx: 0,
+            },
+            OpCode::NewArray {
+                dst: 7,
+                start: 1,
+                count: 2,
+            },
+            OpCode::SetIndex {
+                obj: 7,
+                key: 1,
+                val: 2,
+            },
+            OpCode::GetIndex {
+                dst: 6,
+                obj: 7,
+                key: 1,
+            },
+            OpCode::Mul { dst: 1, a: 1, b: 2 },
+            OpCode::Neg { dst: 1, src: 1 },
+            OpCode::Not { dst: 6, src: 1 },
+            OpCode::StrictEq { dst: 6, a: 1, b: 2 },
+            OpCode::Typeof { dst: 6, src: 3 },
+            OpCode::Lt { dst: 6, a: 1, b: 0 },
+            OpCode::JumpIfFalse {
+                cond: 6,
+                target: 23,
+            },
+            OpCode::AddInt { dst: 1, a: 1, b: 2 },
+            OpCode::IncLocal { dst: 1 },
+            OpCode::PushTry {
+                catch_target: 25,
+                catch_reg: 5,
+                finally_target: u32::MAX,
+            },
+            OpCode::Call {
+                dst: 5,
+                callee: 4,
+                base: 1,
+                argc: 1,
+                call_ic_idx: 0,
+            },
+            OpCode::CallMethod {
+                dst: 5,
+                this_reg: 4,
+                callee: 4,
+                base: 1,
+                argc: 1,
+                call_ic_idx: 0,
+            },
+            OpCode::LoopBack { target: 17 },
+            OpCode::PopTry,
+            OpCode::Return { src: 1 },
+        ]);
 
         let compiled = compile_baseline_arm64_bytes(&proto, &[1]);
         assert!(compiled.is_some());

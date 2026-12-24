@@ -2015,7 +2015,10 @@ pub struct Heap {
     /// Non-arena bytes charged via `grow_accounting` / `shrink_accounting` and
     /// large side-table payloads (strings, arrays, buffers, maps, sets).
     side_bytes: usize,
-    /// Live-byte level at which the next full GC runs. Always `<= max_heap_bytes`.
+    /// Off-heap function data bytes (bytecode, constants, inline caches) that contribute
+    /// only to the full-GC trigger and never to `max_heap_bytes` / OOM checks.
+    external_bytes: usize,
+    /// Live-byte level at which the next full GC runs.
     next_full_trigger: usize,
     gc_runs: u64,
     full_gc_runs: u64,
@@ -2048,6 +2051,7 @@ impl Heap {
             tables: arena_store::SideTables::new(),
             max_heap_bytes,
             side_bytes: 0,
+            external_bytes: 0,
             next_full_trigger: Self::initial_full_trigger(0, max_heap_bytes),
             gc_runs: 0,
             full_gc_runs: 0,
@@ -2344,6 +2348,57 @@ impl Heap {
         (self.gc.live_bytes() as usize).saturating_add(self.side_bytes)
     }
 
+    /// Returns tracked off-heap function data bytes (counted in the full-GC trigger only).
+    #[inline]
+    pub const fn external_bytes(&self) -> usize {
+        self.external_bytes
+    }
+
+    /// Replaces the tracked external-bytes counter.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn set_external_bytes(&mut self, bytes: usize) {
+        self.external_bytes = bytes;
+    }
+
+    /// Adds `delta` to the tracked external-bytes counter.
+    #[inline]
+    pub(crate) fn add_external_bytes(&mut self, delta: usize) {
+        self.external_bytes = self.external_bytes.saturating_add(delta);
+    }
+
+    /// Subtracts `delta` from the tracked external-bytes counter.
+    #[inline]
+    pub(crate) fn sub_external_bytes(&mut self, delta: usize) {
+        debug_assert!(
+            delta <= self.external_bytes,
+            "external_bytes underflow: delta={delta} > external_bytes={}",
+            self.external_bytes
+        );
+        self.external_bytes = self.external_bytes.saturating_sub(delta);
+    }
+
+    /// Returns `live_bytes + external_bytes`, used solely for full-GC triggering.
+    #[inline]
+    fn full_trigger_bytes(&self) -> usize {
+        self.live_bytes().saturating_add(self.external_bytes)
+    }
+
+    /// Recomputes `next_full_trigger` after dead prototypes release external bytes.
+    pub(crate) fn update_full_trigger_after_external_reclaim(
+        &mut self,
+        heap_reclaimed: usize,
+        ext_reclaimed: usize,
+        total_before: usize,
+    ) {
+        self.next_full_trigger = Self::trigger_after_full_gc(
+            self.full_trigger_bytes(),
+            heap_reclaimed.saturating_add(ext_reclaimed),
+            total_before,
+            self.max_heap_bytes,
+        );
+    }
+
     /// Returns the configured maximum heap limit in bytes.
     #[inline]
     pub const fn max_heap_bytes(&self) -> usize {
@@ -2355,7 +2410,8 @@ impl Heap {
     pub fn set_max_heap_bytes(&mut self, max_heap_bytes: usize) {
         self.max_heap_bytes = max_heap_bytes;
         let live = self.live_bytes();
-        self.next_full_trigger = Self::initial_full_trigger(live, max_heap_bytes);
+        self.next_full_trigger =
+            Self::initial_full_trigger(live.saturating_add(self.external_bytes), max_heap_bytes);
         self.gc
             .set_heap_budget(max_heap_bytes.saturating_sub(live) as u64);
     }
@@ -2481,7 +2537,7 @@ impl Heap {
     #[inline]
     pub(crate) fn can_minor_collect(&self) -> bool {
         self.max_heap_bytes > 0
-            && self.live_bytes() < self.next_full_trigger
+            && self.full_trigger_bytes() < self.next_full_trigger
             && !self.arena_pressure()
             && self.nursery_full()
     }
@@ -2495,7 +2551,7 @@ impl Heap {
     pub fn should_collect(&self) -> bool {
         self.max_heap_bytes > 0
             && (self.nursery_full()
-                || self.live_bytes() >= self.next_full_trigger
+                || self.full_trigger_bytes() >= self.next_full_trigger
                 || self.arena_pressure())
     }
 
@@ -3861,7 +3917,8 @@ impl Heap {
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn array_push_fast(&mut self, handle: Handle, val: JsValue) -> Option<i32> {
-        if self.max_heap_bytes > 0 && self.live_bytes().saturating_add(8) >= self.next_full_trigger
+        if self.max_heap_bytes > 0
+            && self.full_trigger_bytes().saturating_add(8) >= self.next_full_trigger
         {
             return None;
         }
@@ -5359,10 +5416,11 @@ impl Heap {
             .saturating_add(freed_side);
         self.gc_runs = self.gc_runs.saturating_add(1);
         self.full_gc_runs = self.full_gc_runs.saturating_add(1);
+        let ext_before = self.external_bytes;
         self.next_full_trigger = Self::trigger_after_full_gc(
-            self.live_bytes(),
+            self.live_bytes().saturating_add(ext_before),
             reclaimed,
-            total_before,
+            total_before.saturating_add(ext_before),
             self.max_heap_bytes,
         );
         (reclaimed, pending_finalizations)

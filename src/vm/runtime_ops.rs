@@ -569,8 +569,8 @@ impl Vm {
         if let Some(shape) = shape
             && let Some(slot) = self
                 .protos
-                .get_mut(proto_id as usize)
-                .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                .get(proto_id as usize)
+                .and_then(|p| p.ic_slot(ic_idx as usize))
                 .and_then(|ic| ic.lookup(shape))
         {
             self.stats.ic_hits += 1;
@@ -584,13 +584,18 @@ impl Vm {
             } else {
                 u32::MAX
             };
-            if let Some(proto) = self.protos.get_mut(proto_id as usize)
+            let changed = if let Some(proto) = self.protos.get_mut(proto_id as usize)
                 && proto
-                    .ics
-                    .get_mut(ic_idx as usize)
+                    .ic_slot_mut(ic_idx as usize)
                     .is_some_and(|ic| ic.record(shape, slot))
             {
                 proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                true
+            } else {
+                false
+            };
+            if changed {
+                self.sync_proto_external_bytes(proto_id as usize);
             }
         }
         Ok(JsValue::from_bool(has))

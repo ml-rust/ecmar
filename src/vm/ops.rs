@@ -686,7 +686,7 @@ impl Vm {
         let ic = self
             .protos
             .get(proto_id as usize)
-            .and_then(|p| p.ics.get(ic_idx as usize))?;
+            .and_then(|p| p.ic(ic_idx as usize))?;
         let count = ic.proto_count();
         for slot in &ic.proto_entries()[..count] {
             if let Some(entry) = *slot
@@ -815,13 +815,19 @@ impl Vm {
             fast_getter_id: None,
             proto_epoch: self.proto_epoch,
         };
-        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+        let recorded = if let Some(proto) = self.protos.get_mut(proto_id as usize)
             && proto
-                .ics
-                .get_mut(ic_idx as usize)
+                .ic_mut(ic_idx as usize)
                 .is_some_and(|ic| ic.record_proto(entry))
         {
+            proto.ensure_live_proto_ics();
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if recorded {
+            self.sync_proto_external_bytes(proto_id as usize);
             self.mark_proto_ic_young(proto_id);
         }
     }
@@ -875,20 +881,16 @@ impl Vm {
         let mut recorded_proto_ic = false;
         if let Some(proto) = self.protos.get_mut(proto_id as usize) {
             let (prev_count, prev_entry) = proto
-                .ics
-                .get(ic_idx as usize)
+                .ic(ic_idx as usize)
                 .map_or((0, None), |ic| (ic.proto_count(), ic.proto_entry()));
             let prev_live = proto.live_proto_ics.get(ic_idx as usize).copied();
             if proto
-                .ics
-                .get_mut(ic_idx as usize)
+                .ic_mut(ic_idx as usize)
                 .is_some_and(|ic| ic.record_proto(entry))
             {
+                proto.ensure_live_proto_ics();
                 recorded_proto_ic = true;
-                let new_count = proto
-                    .ics
-                    .get(ic_idx as usize)
-                    .map_or(0, |ic| ic.proto_count());
+                let new_count = proto.ic(ic_idx as usize).map_or(0, |ic| ic.proto_count());
                 let new_live =
                     if entry.receiver_kind == HeapKind::Object && !entry.getter_has_context {
                         crate::ic::LiveProtoIc::from_entry(&entry)
@@ -922,6 +924,7 @@ impl Vm {
             }
         }
         if recorded_proto_ic {
+            self.sync_proto_external_bytes(proto_id as usize);
             self.mark_proto_ic_young(proto_id);
         }
     }
@@ -952,13 +955,18 @@ impl Vm {
             setter_proto_id,
             proto_epoch: self.proto_epoch,
         };
-        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+        let recorded = if let Some(proto) = self.protos.get_mut(proto_id as usize)
             && proto
-                .ics
-                .get_mut(ic_idx as usize)
+                .ic_mut(ic_idx as usize)
                 .is_some_and(|ic| ic.record_proto_setter(entry))
         {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if recorded {
+            self.sync_proto_external_bytes(proto_id as usize);
             self.mark_proto_ic_young(proto_id);
         }
     }
@@ -980,8 +988,8 @@ impl Vm {
             };
             if let Some(slot) = self
                 .protos
-                .get_mut(proto_id as usize)
-                .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                .get(proto_id as usize)
+                .and_then(|p| p.ic_slot(ic_idx as usize))
                 .and_then(|ic| ic.lookup(shape))
             {
                 let val = match self.heap.obj(handle) {
@@ -1047,8 +1055,8 @@ impl Vm {
         let proto_epoch = self.proto_epoch;
         let (slot_opt, tr_opt) = match self
             .protos
-            .get_mut(proto_id as usize)
-            .and_then(|p| p.ics.get_mut(ic_idx as usize))
+            .get(proto_id as usize)
+            .and_then(|p| p.ic_slot(ic_idx as usize))
         {
             Some(ic) => {
                 let s = ic.lookup(shape);
@@ -1110,13 +1118,18 @@ impl Vm {
         if self.shapes.slot_attrs(shape, slot).is_accessor() {
             return;
         }
-        if let Some(proto) = self.protos.get_mut(proto_id as usize)
+        let changed = if let Some(proto) = self.protos.get_mut(proto_id as usize)
             && proto
-                .ics
-                .get_mut(ic_idx as usize)
+                .ic_slot_mut(ic_idx as usize)
                 .is_some_and(|ic| ic.record(shape, slot))
         {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.sync_proto_external_bytes(proto_id as usize);
         }
     }
 
@@ -1172,8 +1185,8 @@ impl Vm {
                     // Fast path: check inline cache for own property slot hit.
                     if let Some(slot) = self
                         .protos
-                        .get_mut(proto_id as usize)
-                        .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                        .get(proto_id as usize)
+                        .and_then(|p| p.ic_slot(ic_idx as usize))
                         .and_then(|ic| ic.lookup(shape))
                     {
                         self.stats.ic_hits += 1;
@@ -2736,8 +2749,8 @@ impl Vm {
                     && !frozen
                     && let Some(slot) = self
                         .protos
-                        .get_mut(proto_id as usize)
-                        .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                        .get(proto_id as usize)
+                        .and_then(|p| p.ic_slot(ic_idx as usize))
                         .and_then(|ic| ic.lookup(shape))
                 {
                     self.stats.ic_hits += 1;
@@ -2753,7 +2766,7 @@ impl Vm {
                     && let Some(tr) = self
                         .protos
                         .get(proto_id as usize)
-                        .and_then(|p| p.ics.get(ic_idx as usize))
+                        .and_then(|p| p.ic_slot(ic_idx as usize))
                         .and_then(|ic| ic.lookup_transition(shape, obj_proto, self.proto_epoch))
                     && self.heap.transition_object_slot(
                         handle,
@@ -2803,10 +2816,11 @@ impl Vm {
                 }
                 let proto_epoch = self.proto_epoch;
                 let mut marked_young = false;
+                let mut ic_changed = false;
                 if cacheable
                     && !bump_proto
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
-                    && let Some(ic) = proto.ics.get_mut(ic_idx as usize)
+                    && let Some(ic) = proto.ic_slot_mut(ic_idx as usize)
                 {
                     let mut changed = ic.record(new_shape, slot);
                     if still_plain
@@ -2827,7 +2841,11 @@ impl Vm {
                     }
                     if changed {
                         proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                        ic_changed = true;
                     }
+                }
+                if ic_changed {
+                    self.sync_proto_external_bytes(proto_id as usize);
                 }
                 if marked_young {
                     self.mark_proto_ic_young(proto_id);
@@ -2915,8 +2933,8 @@ impl Vm {
                     && !frozen
                     && let Some(slot) = self
                         .protos
-                        .get_mut(proto_id as usize)
-                        .and_then(|p| p.ics.get_mut(ic_idx as usize))
+                        .get(proto_id as usize)
+                        .and_then(|p| p.ic_slot(ic_idx as usize))
                         .and_then(|ic| ic.lookup(shape))
                 {
                     self.stats.ic_hits += 1;
@@ -2932,7 +2950,7 @@ impl Vm {
                     && let Some(setter_entry) = self
                         .protos
                         .get(proto_id as usize)
-                        .and_then(|p| p.ics.get(ic_idx as usize))
+                        .and_then(|p| p.ic_slot(ic_idx as usize))
                         .and_then(|ic| ic.lookup_proto_setter(shape, obj_proto, self.proto_epoch))
                 {
                     self.stats.ic_hits += 1;
@@ -2943,7 +2961,7 @@ impl Vm {
                     && let Some(tr) = self
                         .protos
                         .get(proto_id as usize)
-                        .and_then(|p| p.ics.get(ic_idx as usize))
+                        .and_then(|p| p.ic_slot(ic_idx as usize))
                         .and_then(|ic| ic.lookup_transition(shape, obj_proto, self.proto_epoch))
                     && self.heap.transition_object_slot(
                         handle,
@@ -3044,10 +3062,11 @@ impl Vm {
                 }
                 let proto_epoch = self.proto_epoch;
                 let mut marked_young = false;
+                let mut ic_changed = false;
                 if cacheable
                     && !bump_proto
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
-                    && let Some(ic) = proto.ics.get_mut(ic_idx as usize)
+                    && let Some(ic) = proto.ic_slot_mut(ic_idx as usize)
                 {
                     let mut changed = ic.record(new_shape, slot);
                     if still_plain
@@ -3068,7 +3087,11 @@ impl Vm {
                     }
                     if changed {
                         proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                        ic_changed = true;
                     }
+                }
+                if ic_changed {
+                    self.sync_proto_external_bytes(proto_id as usize);
                 }
                 if marked_young {
                     self.mark_proto_ic_young(proto_id);
@@ -5788,7 +5811,7 @@ mod proto_ic_tests {
         let _reclaimed = realm.collect_garbage();
         let vm = realm.vm();
         let has_stale_entry = vm.protos.iter().any(|p| {
-            p.ics.iter().any(|ic| {
+            p.ics_slice().iter().any(|ic| {
                 ic.proto_entry()
                     .is_some_and(|e| !vm.heap.is_live(e.holder_handle))
             })

@@ -779,6 +779,8 @@ pub struct Vm {
     pub(crate) proto_generations: Vec<u32>,
     /// Indices of currently live slots in [`Vm::protos`].
     pub(crate) live_protos: Vec<u32>,
+    /// Tracked external-memory bytes per `proto_id` (parallel to [`Vm::protos`]).
+    pub(crate) proto_external_bytes: Vec<usize>,
     /// Prototype IDs whose inline caches may reference a young GC cell.
     pub(crate) ic_young_protos: Vec<u32>,
     /// Dedup bit-vec indexed by `proto_id` for [`Vm::ic_young_protos`].
@@ -1246,6 +1248,7 @@ impl Vm {
             pinned_dead_protos: Vec::new(),
             proto_generations: Vec::new(),
             live_protos: Vec::new(),
+            proto_external_bytes: Vec::new(),
             ic_young_protos: Vec::new(),
             ic_young_seen: Vec::new(),
             globals: FxHashMap::default(),
@@ -1705,10 +1708,48 @@ impl Vm {
         }
     }
 
+    /// Returns tracked off-heap function data bytes (counted in the full-GC trigger only).
+    #[inline]
+    pub fn external_bytes(&self) -> usize {
+        self.heap.external_bytes()
+    }
+
+    /// Returns total heap bytes owned by inline property caches across all live prototypes.
+    #[inline]
+    pub fn total_ic_memory_bytes(&self) -> usize {
+        self.live_protos
+            .iter()
+            .filter_map(|&pid| self.protos.get(pid as usize))
+            .map(FunctionProto::ic_memory_bytes)
+            .sum()
+    }
+
+    /// Synchronizes `self.heap`'s `external_bytes` with the current heap memory owned by
+    /// `self.protos[proto_id]`.
+    pub(crate) fn sync_proto_external_bytes(&mut self, proto_id: usize) {
+        let Some(proto) = self.protos.get(proto_id) else {
+            return;
+        };
+        let new_bytes = proto.external_memory_bytes();
+        if proto_id >= self.proto_external_bytes.len() {
+            self.proto_external_bytes.resize(proto_id + 1, 0);
+        }
+        let old_bytes = self.proto_external_bytes[proto_id];
+        if new_bytes == old_bytes {
+            return;
+        }
+        self.proto_external_bytes[proto_id] = new_bytes;
+        if new_bytes > old_bytes {
+            self.heap.add_external_bytes(new_bytes - old_bytes);
+        } else {
+            self.heap.sub_external_bytes(old_bytes - new_bytes);
+        }
+    }
+
     /// Allocates a single prototype slot, reusing a dead ID from [`Vm::free_protos`] if available.
     #[cfg(all(test, feature = "jit"))]
     pub(crate) fn alloc_proto(&mut self, proto: FunctionProto) -> u32 {
-        if let Some(pid) = self.free_protos.pop() {
+        let pid = if let Some(pid) = self.free_protos.pop() {
             let idx = pid as usize;
             if let Some(slot) = self.protos.get_mut(idx) {
                 *slot = proto;
@@ -1723,7 +1764,9 @@ impl Vm {
             }
             self.live_protos.push(pid);
             pid
-        }
+        };
+        self.sync_proto_external_bytes(pid as usize);
+        pid
     }
 
     /// Rebases `MakeClosure` prototype IDs in `new_protos`, installs them into `self.protos`
@@ -1765,7 +1808,9 @@ impl Vm {
             }
             self.live_protos.reserve(count as usize);
             for offset in 0..count {
-                self.live_protos.push(base_id + offset);
+                let pid = base_id + offset;
+                self.live_protos.push(pid);
+                self.sync_proto_external_bytes(pid as usize);
             }
             return ProtoRemap::Base(base_id);
         }
@@ -1798,6 +1843,7 @@ impl Vm {
                     }
                 }
             }
+            self.sync_proto_external_bytes(pid as usize);
         }
         ProtoRemap::Map(map)
     }
@@ -1833,12 +1879,12 @@ impl Vm {
             }
         }
         if let Some(slot) = self.protos.get_mut(proto_id as usize) {
+            slot.take_ics_from(&mut compiled);
             slot.reg_count = compiled.reg_count;
             slot.arguments_reg = compiled.arguments_reg;
             slot.code = compiled.code;
             slot.constants = compiled.constants;
             slot.const_keys = const_keys;
-            slot.ics = compiled.ics;
             slot.live_proto_ics = compiled.live_proto_ics;
             slot.call_ics = compiled.call_ics;
             slot.template_sites = compiled.template_sites;
@@ -1846,6 +1892,7 @@ impl Vm {
             slot.observes_lexical_this = compiled.observes_lexical_this;
             slot.lazy_body = None;
         }
+        self.sync_proto_external_bytes(proto_id as usize);
         self.stats.lazy_compilations += 1;
         Ok(())
     }
@@ -5454,44 +5501,57 @@ impl Vm {
             if proto.is_dead() {
                 continue;
             }
-            for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
-                let proto_dead = ic.proto_entries()[..ic.proto_count()].iter().any(|slot| {
-                    slot.is_some_and(|entry| {
-                        let holder_dead = !self.heap.is_live(entry.holder_handle);
-                        let expected_proto_dead =
-                            entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
-                        let getter_dead = entry
-                            .getter
-                            .and_then(JsValue::as_handle)
-                            .is_some_and(|h| !self.heap.is_live(h));
-                        holder_dead || expected_proto_dead || getter_dead
-                    })
-                });
-                let setter_dead = ic.setter_entries()[..ic.setter_count()].iter().any(|slot| {
-                    slot.is_some_and(|entry| {
-                        let expected_proto_dead =
-                            entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
-                        let setter_dead = entry
-                            .setter
-                            .as_handle()
-                            .is_some_and(|h| !self.heap.is_live(h));
-                        expected_proto_dead || setter_dead
-                    })
-                });
-                if proto_dead || setter_dead {
-                    ic.clear_proto();
+            for ic_idx in 0..proto.ic_count() {
+                let (clear_proto_or_setter, clear_tr) = {
+                    let Some(crate::ic::IcSlot::Full(ic)) = proto.ic_slot_mut(ic_idx) else {
+                        continue;
+                    };
+                    let proto_dead = ic.proto_entries()[..ic.proto_count()].iter().any(|slot| {
+                        slot.is_some_and(|entry| {
+                            let holder_dead = !self.heap.is_live(entry.holder_handle);
+                            let expected_proto_dead =
+                                entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
+                            let getter_dead = entry
+                                .getter
+                                .and_then(JsValue::as_handle)
+                                .is_some_and(|h| !self.heap.is_live(h));
+                            holder_dead || expected_proto_dead || getter_dead
+                        })
+                    });
+                    let setter_dead = ic.setter_entries()[..ic.setter_count()].iter().any(|slot| {
+                        slot.is_some_and(|entry| {
+                            let expected_proto_dead =
+                                entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
+                            let setter_dead = entry
+                                .setter
+                                .as_handle()
+                                .is_some_and(|h| !self.heap.is_live(h));
+                            expected_proto_dead || setter_dead
+                        })
+                    });
+                    let tr_dead =
+                        ic.transition_entries()[..ic.transition_count()]
+                            .iter()
+                            .any(|slot| {
+                                slot.is_some_and(|entry| {
+                                    entry.proto.is_some_and(|h| !self.heap.is_live(h))
+                                })
+                            });
+                    if proto_dead || setter_dead {
+                        ic.clear_proto();
+                    }
+                    if tr_dead {
+                        ic.clear_transitions();
+                    }
+                    (proto_dead || setter_dead, tr_dead)
+                };
+                if clear_proto_or_setter {
                     if let Some(live) = proto.live_proto_ics.get_mut(ic_idx) {
                         *live = crate::ic::LiveProtoIc::EMPTY;
                     }
                     cleared_proto_ic = true;
                 }
-                let tr_dead = ic.transition_entries()[..ic.transition_count()]
-                    .iter()
-                    .any(|slot| {
-                        slot.is_some_and(|entry| entry.proto.is_some_and(|h| !self.heap.is_live(h)))
-                    });
-                if tr_dead {
-                    ic.clear_transitions();
+                if clear_tr {
                     cleared_proto_ic = true;
                 }
             }
@@ -5625,6 +5685,7 @@ impl Vm {
                 proto.clear_dead();
                 reclaimed_any = true;
             }
+            self.sync_proto_external_bytes(pid);
             if let Some(row) = self.proto_str_cache.get_mut(pid)
                 && (!row.is_empty() || row.capacity() > 0)
             {
@@ -6017,7 +6078,17 @@ impl Vm {
         self.gc_roots_scratch = roots;
         self.async_continuations
             .retain(|cid, _| live_continuations.contains(cid));
+        let heap_before = self.heap.live_bytes().saturating_add(reclaimed);
+        let ext_before = self.heap.external_bytes();
         self.reclaim_dead_protos(&live_protos);
+        let ext_freed = ext_before.saturating_sub(self.heap.external_bytes());
+        if ext_freed > 0 {
+            self.heap.update_full_trigger_after_external_reclaim(
+                reclaimed,
+                ext_freed,
+                heap_before.saturating_add(ext_before),
+            );
+        }
         self.reclaim_dead_natives(&live_natives);
         self.finish_gc_sweep(pending_finalizers, false);
         let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -7618,5 +7689,25 @@ mod tests {
                 + after_buf.gc_req_code_reclaim
         );
         Ok(())
+    }
+
+    #[test]
+    fn cache_type_sizes_within_limits() {
+        let ic_slot = std::mem::size_of::<crate::ic::IcSlot>();
+        let property_ic = std::mem::size_of::<crate::ic::PropertyIc>();
+        let property_ic_entry = std::mem::size_of::<crate::ic::IcEntry>();
+        let proto_ic_entry = std::mem::size_of::<crate::ic::ProtoIcEntry>();
+        let transition_ic_entry = std::mem::size_of::<crate::ic::TransitionIcEntry>();
+        let live_proto_ic = std::mem::size_of::<crate::ic::LiveProtoIc>();
+        let call_ic = std::mem::size_of::<crate::ic::CallIc>();
+        let global_ic_entry = std::mem::size_of::<GlobalIcEntry>();
+        let function_proto = std::mem::size_of::<FunctionProto>();
+        eprintln!(
+            "IcSlot={ic_slot} PropertyIc={property_ic} IcEntry={property_ic_entry} \
+             ProtoIcEntry={proto_ic_entry} TransitionIcEntry={transition_ic_entry} \
+             LiveProtoIc={live_proto_ic} CallIc={call_ic} GlobalIcEntry={global_ic_entry} \
+             FunctionProto={function_proto}"
+        );
+        assert!(ic_slot <= 16, "IcSlot must be <= 16 bytes, got {ic_slot}");
     }
 }

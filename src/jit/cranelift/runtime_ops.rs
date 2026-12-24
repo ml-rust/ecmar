@@ -574,8 +574,7 @@ fn emit_private(
     };
     let entries = state
         .proto
-        .ics
-        .get(ic_idx as usize)
+        .ic_slot(ic_idx as usize)
         .map(|ic| ic.entries())
         .unwrap_or(&[]);
     let slow = builder.create_block();
