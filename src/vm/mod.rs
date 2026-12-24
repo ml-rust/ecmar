@@ -33,5 +33,5 @@ pub(crate) use state::{
 pub use state::{
     ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
     FastHostSpec, GlobalIcEntry, HostFn, HostMethodFn, MAX_CONSOLE_ENTRIES, MemoryBreakdown,
-    Microtask, MinorGcProfile, OwnPropertySnapshot, Vm, VmConfig, VmStats,
+    Microtask, MinorGcProfile, OptFnCodeSize, OwnPropertySnapshot, Vm, VmConfig, VmStats,
 };

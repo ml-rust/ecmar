@@ -296,6 +296,31 @@ pub enum ConsoleLevel {
     Error,
 }
 
+/// Native code size summary for a single Cranelift-compiled function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptFnCodeSize {
+    /// Function prototype identifier.
+    pub proto_id: u32,
+    /// Function name, or `"<anon>"` for unnamed functions.
+    pub name: String,
+    /// Number of bytecode instructions in the function prototype.
+    pub ops: usize,
+    /// Size of generated native machine code in bytes.
+    pub code_bytes: usize,
+}
+
+impl OptFnCodeSize {
+    /// Returns generated machine code bytes per bytecode instruction (`0.0` if `ops == 0`).
+    #[inline]
+    pub fn bytes_per_op(&self) -> f64 {
+        if self.ops == 0 {
+            0.0
+        } else {
+            self.code_bytes as f64 / self.ops as f64
+        }
+    }
+}
+
 /// Captured console output entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleEntry {
@@ -328,6 +353,8 @@ pub struct VmStats {
     pub jit_fg_compile_ns: u64,
     /// Background worker nanoseconds for completed jobs received by this VM.
     pub jit_bg_compile_ns: u64,
+    /// Total nanoseconds spent in Cranelift compilation (foreground + background, excluding baseline).
+    pub jit_cranelift_compile_ns: u64,
     /// Background Tier-2 compilations successfully installed.
     pub jit_bg_installed: u64,
     /// Background Tier-2 compilations discarded (stale generation, disabled JIT/entry, or missing slot).
@@ -6338,6 +6365,45 @@ impl Vm {
         stats.fn_ids_total = self.protos.len();
         stats.fn_ids_live = self.live_protos.len();
         stats
+    }
+
+    /// Returns up to `limit` largest Cranelift-compiled functions, sorted descending by code size.
+    pub fn largest_optimized_fns(&self, limit: usize) -> Vec<OptFnCodeSize> {
+        #[cfg(feature = "jit")]
+        {
+            let mut entries: Vec<OptFnCodeSize> = self
+                .jit_table
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    let entry = slot.as_ref()?;
+                    if entry.tier == JitCodeTier::Baseline {
+                        return None;
+                    }
+                    let compiled = entry.compiled.as_ref()?;
+                    let proto = self.protos.get(idx)?;
+                    let proto_id = u32::try_from(idx).ok()?;
+                    Some(OptFnCodeSize {
+                        proto_id,
+                        name: proto.name.as_deref().unwrap_or("<anon>").to_string(),
+                        ops: proto.code.len(),
+                        code_bytes: compiled.code_size(),
+                    })
+                })
+                .collect();
+            entries.sort_unstable_by(|a, b| {
+                b.code_bytes
+                    .cmp(&a.code_bytes)
+                    .then_with(|| a.proto_id.cmp(&b.proto_id))
+            });
+            entries.truncate(limit);
+            entries
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = limit;
+            Vec::new()
+        }
     }
 
     /// Returns the number of dead function IDs currently pinned because live or retired

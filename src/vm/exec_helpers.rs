@@ -3799,6 +3799,10 @@ impl Vm {
             self.bg_in_flight = self.bg_in_flight.saturating_sub(1);
             self.stats.jit_bg_compile_ns =
                 self.stats.jit_bg_compile_ns.saturating_add(res.compile_ns);
+            self.stats.jit_cranelift_compile_ns = self
+                .stats
+                .jit_cranelift_compile_ns
+                .saturating_add(res.compile_ns);
             let pid = res.kind.proto_id();
             if self.proto_gen(pid) != res.proto_gen {
                 self.stats.jit_bg_discarded += 1;
@@ -4339,6 +4343,8 @@ impl Vm {
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_cranelift_compile_ns =
+                            self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
                         let compiled = match outcome {
                             crate::jit::CompileOutcome::Compiled(f) => {
                                 self.record_cranelift_code_size(op_count, f.code_size());
@@ -4416,6 +4422,8 @@ impl Vm {
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_cranelift_compile_ns =
+                            self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
                         self.record_sync_tier2_ns(fg_ns);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
@@ -4493,6 +4501,8 @@ impl Vm {
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_cranelift_compile_ns =
+                            self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
                                 self.record_cranelift_code_size(op_count, new_fn.code_size());
@@ -4737,6 +4747,8 @@ impl Vm {
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_cranelift_compile_ns =
+                            self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
                         let compiled = match outcome {
                             crate::jit::CompileOutcome::Compiled(f) => {
                                 self.record_cranelift_code_size(op_count, f.code_size());
@@ -4813,6 +4825,8 @@ impl Vm {
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_fg_compile_ns =
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_cranelift_compile_ns =
+                            self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
                         self.record_sync_tier2_ns(fg_ns);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
@@ -4888,9 +4902,10 @@ impl Vm {
                                 .map(std::sync::Arc::new),
                             _ => crate::jit::CompileOutcome::Unsupported,
                         };
-                        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(
-                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
+                        let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_cranelift_compile_ns =
+                            self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
                                 self.record_cranelift_code_size(op_count, new_fn.code_size());
@@ -5492,6 +5507,10 @@ impl Vm {
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(elapsed_ns);
             self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(elapsed_ns);
+            self.stats.jit_cranelift_compile_ns = self
+                .stats
+                .jit_cranelift_compile_ns
+                .saturating_add(elapsed_ns);
             if optimize {
                 self.record_sync_tier2_ns(elapsed_ns);
             }
@@ -5586,6 +5605,8 @@ impl Vm {
         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
         self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
+        self.stats.jit_cranelift_compile_ns =
+            self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
         let compiled = match outcome {
             crate::jit::CompileOutcome::Compiled(c) => {
                 self.record_cranelift_code_size(op_count, c.code_size());
@@ -10769,6 +10790,61 @@ mod code_cache_limit_tests {
             realm.vm().code_reclaim_ran_for_full_gc,
             Some(full_gc_before + 1)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn largest_optimized_fns_reports_sorted_cranelift_entries() -> EcmaResult<()> {
+        let cfg = VmConfig {
+            sync_jit: true,
+            baseline_threshold: u32::MAX,
+            hot_threshold: 4,
+            jit_loop_free_threshold: 4,
+            ..VmConfig::default()
+        };
+        let mut realm = crate::Realm::with_config(cfg)?;
+        let src = r#"
+            function small(x) {
+                let s = x;
+                for (let i = 0; i < 4; i++) s = (s + i) | 0;
+                return s;
+            }
+            function bigger(x) {
+                let s = x;
+                for (let i = 0; i < 8; i++) {
+                    s = (s + i * 3) | 0;
+                    s = (s ^ (i + 1)) | 0;
+                    s = (s + (x & 7)) | 0;
+                    s = (s - (i & 3)) | 0;
+                }
+                return s;
+            }
+            let acc = 0;
+            for (let i = 0; i < 40; i++) {
+                acc += small(i);
+                acc += bigger(i);
+            }
+            acc;
+        "#;
+        let _ = realm.eval(src)?;
+
+        let top = realm.largest_optimized_fns(5);
+        assert!(
+            !top.is_empty(),
+            "expected at least one Cranelift-compiled function"
+        );
+        for info in &top {
+            assert!(info.code_bytes > 0, "expected code_bytes > 0 for {info:?}");
+            assert!(info.ops > 0, "expected ops > 0 for {info:?}");
+            assert!(info.bytes_per_op() > 0.0);
+        }
+        for pair in top.windows(2) {
+            assert!(
+                pair[0].code_bytes >= pair[1].code_bytes,
+                "expected descending code_bytes order: {top:?}"
+            );
+        }
+        assert!(realm.stats().jit_cranelift_compile_ns > 0);
         Ok(())
     }
 }

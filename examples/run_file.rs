@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .saturating_add(s.jit_compile_failures)
             .saturating_add(s.jit_compiles_failed_no_room);
         eprintln!(
-            "jit_code_bytes_in_use={} jit_compiles_skipped_no_room={} jit_compiles_failed_no_room={} jit_code_cleanups={} jit_code_evicted_fns={} jit_code_slabs_released={} jit_baseline_compiles={} jit_tier1_compiles={} jit_tier2_compiles={} jit_compile_failures={} jit_total_compiles={}",
+            "jit_code_bytes_in_use={} jit_compiles_skipped_no_room={} jit_compiles_failed_no_room={} jit_code_cleanups={} jit_code_evicted_fns={} jit_code_slabs_released={} jit_baseline_compiles={} jit_tier1_compiles={} jit_tier2_compiles={} jit_compile_failures={} jit_total_compiles={} jit_cranelift_compile_ms={:.2}",
             s.jit_code_bytes_in_use,
             s.jit_compiles_skipped_no_room,
             s.jit_compiles_failed_no_room,
@@ -53,7 +53,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_tier2_compiles,
             s.jit_compile_failures,
             total,
+            s.jit_cranelift_compile_ns as f64 / 1_000_000.0,
         );
+        for info in realm.largest_optimized_fns(5) {
+            eprintln!(
+                "jit_opt_fn proto={} name={} ops={} code_bytes={} bytes_per_op={:.1}",
+                info.proto_id,
+                info.name,
+                info.ops,
+                info.code_bytes,
+                info.bytes_per_op(),
+            );
+        }
     }
     for entry in realm.console_output() {
         println!("{}", entry.message);

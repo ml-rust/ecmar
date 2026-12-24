@@ -6,7 +6,7 @@ use crate::modules::ModuleLoader;
 use crate::property::{HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
-use crate::vm::{ConsoleEntry, HostFn, HostMethodFn, Vm, VmConfig, VmStats};
+use crate::vm::{ConsoleEntry, HostFn, HostMethodFn, OptFnCodeSize, Vm, VmConfig, VmStats};
 pub use crate::vm::{FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec};
 
 /// A JavaScript environment with its own global variables and heap.
@@ -357,6 +357,12 @@ impl Realm {
     #[inline]
     pub fn stats(&self) -> VmStats {
         self.vm.stats()
+    }
+
+    /// Returns up to `limit` largest Cranelift-compiled functions, sorted descending by code size.
+    #[inline]
+    pub fn largest_optimized_fns(&self, limit: usize) -> Vec<OptFnCodeSize> {
+        self.vm.largest_optimized_fns(limit)
     }
 
     /// Returns the number of dead function IDs currently pinned because live or retired
