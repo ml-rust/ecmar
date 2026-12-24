@@ -6884,6 +6884,14 @@ impl Vm {
                         *live = crate::ic::LiveProtoIc::empty();
                     }
                     cleared_proto_ic = true;
+                } else if let Some(live) = proto.live_proto_ics.get_mut(ic_idx)
+                    && live.getter_bits != 0
+                    && JsValue::from_bits(live.getter_bits)
+                        .as_handle()
+                        .is_some_and(|h| !self.heap.is_live(h))
+                {
+                    *live = crate::ic::LiveProtoIc::empty();
+                    cleared_proto_ic = true;
                 }
                 if clear_tr {
                     cleared_proto_ic = true;

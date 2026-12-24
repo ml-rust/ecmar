@@ -392,6 +392,9 @@ pub struct LiveProtoIc {
     pub fast_getter_id: u32,
     /// Expected receiver `ShapeId` (`receiver_shape.0`).
     pub receiver_shape: u32,
+    /// NaN-boxed `JsValue` bits of the getter closure (`0` when not a JS getter).
+    /// Weakly held: cleared on GC sweep if the closure is collected.
+    pub getter_bits: u64,
     /// Keeps the `ValidityCell` alive as long as `cell_ptr` points to it.
     pub cell: Option<Arc<ValidityCell>>,
 }
@@ -406,6 +409,7 @@ impl PartialEq for LiveProtoIc {
             && self.getter_proto_id == other.getter_proto_id
             && self.fast_getter_id == other.fast_getter_id
             && self.receiver_shape == other.receiver_shape
+            && self.getter_bits == other.getter_bits
     }
 }
 
@@ -424,6 +428,7 @@ impl LiveProtoIc {
             getter_proto_id: u32::MAX,
             fast_getter_id: u32::MAX,
             receiver_shape: 0,
+            getter_bits: 0,
             cell: None,
         }
     }
@@ -449,6 +454,7 @@ impl LiveProtoIc {
         };
         let getter_proto_id = entry.getter_proto_id.unwrap_or(u32::MAX);
         let fast_getter_id = entry.fast_getter_id.unwrap_or(u32::MAX);
+        let getter_bits = entry.getter.map_or(0, JsValue::to_bits);
         Self {
             cell_ptr: guard.version_ptr() as usize,
             expected_version: guard.version,
@@ -458,6 +464,7 @@ impl LiveProtoIc {
             getter_proto_id,
             fast_getter_id,
             receiver_shape: entry.receiver_shape.0,
+            getter_bits,
             cell: Some(Arc::clone(&guard.cell)),
         }
     }

@@ -10648,7 +10648,7 @@ fn emit_get_prop(
                 state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, fast_ret);
                 builder.ins().jump(done_block, &[]);
-            } else if let Some((getter_val, g_pid)) = direct_getter {
+            } else if let Some((_getter_val, g_pid)) = direct_getter {
                 let live_gpid = builder.ins().load(
                     types::I32,
                     MemFlagsData::trusted(),
@@ -10661,9 +10661,18 @@ fn emit_get_prop(
                 let g_ok_blk = builder.create_block();
                 builder.ins().brif(gpid_ok, g_ok_blk, &[], slow_block, &[]);
                 builder.switch_to_block(g_ok_blk);
-                let callee_v = builder
+                let callee_v = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    lp,
+                    offset_of!(crate::ic::LiveProtoIc, getter_bits) as i32,
+                );
+                let callee_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, callee_v, 0);
+                let call_blk = builder.create_block();
+                builder
                     .ins()
-                    .iconst(types::I64, getter_val.to_bits() as i64);
+                    .brif(callee_nz, call_blk, &[], slow_block, &[]);
+                builder.switch_to_block(call_blk);
                 emit_direct_call_sequence(
                     builder,
                     state,
@@ -11195,7 +11204,7 @@ fn emit_get_prop(
         } else if let Some(getter_val) = entry.getter
             && let Some(g_pid) = entry.getter_proto_id
         {
-            if let Some(lp) = live_ic_ptr {
+            let callee_v = if let Some(lp) = live_ic_ptr {
                 let live_gpid = builder.ins().load(
                     types::I32,
                     MemFlagsData::trusted(),
@@ -11210,10 +11219,24 @@ fn emit_get_prop(
                     .ins()
                     .brif(gpid_ok, getter_ok_blk, &[], slow_block, &[]);
                 builder.switch_to_block(getter_ok_blk);
-            }
-            let callee_v = builder
-                .ins()
-                .iconst(types::I64, getter_val.to_bits() as i64);
+                let callee_v = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    lp,
+                    offset_of!(crate::ic::LiveProtoIc, getter_bits) as i32,
+                );
+                let callee_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, callee_v, 0);
+                let call_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(callee_nz, call_blk, &[], slow_block, &[]);
+                builder.switch_to_block(call_blk);
+                callee_v
+            } else {
+                builder
+                    .ins()
+                    .iconst(types::I64, getter_val.to_bits() as i64)
+            };
             emit_direct_call_sequence(
                 builder,
                 state,

@@ -974,14 +974,13 @@ impl Vm {
             fast_getter_id,
             cell,
         };
-        let new_live = if entry.receiver_kind == HeapKind::Object && !entry.getter_has_context {
+        let new_live = if entry.receiver_kind == HeapKind::Object {
             crate::ic::LiveProtoIc::from_entry(&entry)
         } else {
             crate::ic::LiveProtoIc::empty()
         };
-        let is_obj_plain_getter =
-            entry.receiver_kind == HeapKind::Object && !entry.getter_has_context;
-        let entry_sig = (entry.receiver_kind, entry.getter.is_some(), false);
+        let is_obj_plain_getter = entry.receiver_kind == HeapKind::Object;
+        let entry_sig = (entry.receiver_kind, entry.getter.is_some());
         let mut recorded_proto_ic = false;
         let mut ext_delta = 0usize;
         if let Some(proto) = self.protos.get_mut(proto_id as usize) {
@@ -989,7 +988,7 @@ impl Vm {
                 (
                     ic.proto_count(),
                     ic.proto_entry()
-                        .map(|e| (e.receiver_kind, e.getter.is_some(), e.getter_has_context)),
+                        .map(|e| (e.receiver_kind, e.getter.is_some())),
                 )
             });
             let prev_live_ok = proto.live_proto_ics.get(ic_idx as usize).is_some_and(|p| {
