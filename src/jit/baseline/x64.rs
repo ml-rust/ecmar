@@ -100,6 +100,10 @@ pub enum Cond {
     P = 0xA,
     /// Parity odd / ordered (`PF = 0`).
     Np = 0xB,
+    /// Sign / negative (`SF = 1`).
+    S = 0x8,
+    /// Not sign / non-negative (`SF = 0`).
+    Ns = 0x9,
     /// Signed overflow (`OF = 1`).
     O = 0x0,
     /// No signed overflow (`OF = 0`).
@@ -410,6 +414,25 @@ impl X64Asm {
         self.emit_modrm(0b11, 3, dst);
     }
 
+    /// `not dst_32` (32-bit bitwise invert).
+    pub fn not_r32(&mut self, dst: Reg) {
+        self.emit_rex_b(false, dst);
+        self.emit_u8(0xF7);
+        self.emit_modrm(0b11, 2, dst);
+    }
+
+    /// `cdq` (sign-extend `eax` into `edx:eax`).
+    pub fn cdq(&mut self) {
+        self.emit_u8(0x99);
+    }
+
+    /// `idiv src_32` (signed divide `edx:eax` by `src_32`; quotient in `eax`, remainder in `edx`).
+    pub fn idiv_r32(&mut self, src: Reg) {
+        self.emit_rex_b(false, src);
+        self.emit_u8(0xF7);
+        self.emit_modrm(0b11, 7, src);
+    }
+
     /// `shl dst, imm8` (64-bit).
     pub fn shl_ri8(&mut self, dst: Reg, imm: u8) {
         self.emit_rex_b(true, dst);
@@ -424,6 +447,27 @@ impl X64Asm {
         self.emit_u8(0xC1);
         self.emit_modrm(0b11, 5, dst);
         self.emit_u8(imm);
+    }
+
+    /// `shl dst_32, cl` (32-bit shift left; count masked to 5 bits by hardware).
+    pub fn shl_cl32(&mut self, dst: Reg) {
+        self.emit_rex_b(false, dst);
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 4, dst);
+    }
+
+    /// `shr dst_32, cl` (32-bit logical shift right; count masked to 5 bits by hardware).
+    pub fn shr_cl32(&mut self, dst: Reg) {
+        self.emit_rex_b(false, dst);
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 5, dst);
+    }
+
+    /// `sar dst_32, cl` (32-bit arithmetic shift right; count masked to 5 bits by hardware).
+    pub fn sar_cl32(&mut self, dst: Reg) {
+        self.emit_rex_b(false, dst);
+        self.emit_u8(0xD3);
+        self.emit_modrm(0b11, 7, dst);
     }
 
     /// `jmp rel32`; returns byte offset of the 4-byte displacement to patch.
@@ -494,12 +538,30 @@ impl X64Asm {
         self.emit_modrm(0b11, dst.idx(), src);
     }
 
+    /// `cvtsi2sd dst_xmm, src_r64` (signed 64-bit int to `f64`).
+    pub fn cvtsi2sd_xr64(&mut self, dst: Xmm, src: Reg) {
+        self.emit_u8(0xF2);
+        self.emit_rex_b(true, src);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_modrm(0b11, dst.idx(), src);
+    }
+
     /// `cvttsd2si dst_r32, src_xmm` (truncate `f64` to signed 32-bit int; returns `i32::MIN` on NaN/Inf/out-of-range).
     pub fn cvttsd2si_r32x(&mut self, dst: Reg, src: Xmm) {
         self.emit_u8(0xF2);
         if dst.hi() != 0 {
             self.emit_u8(0x40 | (dst.hi() << 2));
         }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(0xC0 | (dst.low() << 3) | (src.idx() & 7));
+    }
+
+    /// `cvttsd2si dst_r64, src_xmm` (truncate `f64` to signed 64-bit int; returns `i64::MIN` on NaN/Inf/out-of-range).
+    pub fn cvttsd2si_r64x(&mut self, dst: Reg, src: Xmm) {
+        self.emit_u8(0xF2);
+        self.emit_u8(0x48 | (dst.hi() << 2));
         self.emit_u8(0x0F);
         self.emit_u8(0x2C);
         self.emit_u8(0xC0 | (dst.low() << 3) | (src.idx() & 7));

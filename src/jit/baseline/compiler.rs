@@ -209,13 +209,16 @@ mod x86_64_impl {
     const TAG_BOOL: u64 = 0xfffa_0000_0000_0000;
     const TAG_NULL: u64 = 0xfffb_0000_0000_0000;
     const TAG_UNDEFINED: u64 = 0xfffc_0000_0000_0000;
+    const TAG_HANDLE: u64 = 0xfffd_0000_0000_0000;
     const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
     const STRING_HANDLE_PREFIX: u64 = 0xfffd_0000;
     const OBJECT_HANDLE_PREFIX: u64 = 0xfffd_0001;
     const ARRAY_HANDLE_PREFIX: u64 = 0xfffd_0002;
     const FUNCTION_HANDLE_PREFIX: u64 = 0xfffd_0003;
+    const SYMBOL_HANDLE_PREFIX: u64 = 0xfffd_0008;
     const TYPED_ARRAY_HANDLE_PREFIX: u64 = 0xfffd_000a;
     const REGEXP_HANDLE_PREFIX: u64 = 0xfffd_000b;
+    const BIGINT_HANDLE_PREFIX: u64 = 0xfffd_0012;
 
     // Fixed callee-saved register assignments matching the System V ABI contract.
     const CTX: Reg = Reg::Rbx;
@@ -323,6 +326,7 @@ mod x86_64_impl {
     const OFF_NEW_ARRAY: i32 = offset_of!(JitHelpers, new_array) as i32;
     const OFF_STR_EQ: i32 = offset_of!(JitHelpers, str_eq) as i32;
     const OFF_BARRIER_CELL: i32 = offset_of!(JitHelpers, barrier_cell) as i32;
+    const OFF_INSTANCEOF: i32 = offset_of!(JitHelpers, instanceof) as i32;
 
     const OFF_LP_EPOCH: i32 = offset_of!(LiveProtoIc, proto_epoch) as i32;
     const OFF_LP_EXPECTED_PROTO: i32 = offset_of!(LiveProtoIc, expected_proto_idx) as i32;
@@ -2261,11 +2265,13 @@ mod x86_64_impl {
             let mut f64_miss = Vec::new();
             self.emit_unbox_reg_xmm(Reg::Rax, Xmm::Xmm0, &mut f64_miss);
             self.emit_unbox_reg_xmm(Reg::Rcx, Xmm::Xmm1, &mut f64_miss);
-            self.a.cvttsd2si_r32x(Reg::Rax, Xmm::Xmm0);
-            self.a.cmp_ri32(Reg::Rax, i32::MIN);
+            // 64-bit truncate keeps all finite `i32` and `u32` (`>= 2^31`) values exact.
+            self.a.mov_ri64(Reg::R9, i64::MIN as u64);
+            self.a.cvttsd2si_r64x(Reg::Rax, Xmm::Xmm0);
+            self.a.cmp_rr(Reg::Rax, Reg::R9);
             let j_ovf_a = self.a.jcc_rel32(Cond::E);
-            self.a.cvttsd2si_r32x(Reg::Rcx, Xmm::Xmm1);
-            self.a.cmp_ri32(Reg::Rcx, i32::MIN);
+            self.a.cvttsd2si_r64x(Reg::Rcx, Xmm::Xmm1);
+            self.a.cmp_rr(Reg::Rcx, Reg::R9);
             let j_ovf_b = self.a.jcc_rel32(Cond::E);
             emit_op(&mut self.a);
             self.emit_store_smi_rax(dst);
@@ -2282,6 +2288,191 @@ mod x86_64_impl {
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
             self.a.patch_rel32(j_f64_done, done_pos);
+        }
+
+        fn emit_ushr(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
+            let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
+            self.a.shr_cl32(Reg::Rax);
+            self.a.test_rr32(Reg::Rax, Reg::Rax);
+            let j_smi_big = self.a.jcc_rel32(Cond::S);
+            self.emit_store_smi_rax(dst);
+            let j_smi_done = self.a.jmp_rel32();
+
+            let f64_pos = self.a.pos();
+            self.a.patch_rel32(s1, f64_pos);
+            self.a.patch_rel32(s2, f64_pos);
+            let mut f64_miss = Vec::new();
+            self.emit_unbox_reg_xmm(Reg::Rax, Xmm::Xmm0, &mut f64_miss);
+            self.emit_unbox_reg_xmm(Reg::Rcx, Xmm::Xmm1, &mut f64_miss);
+            self.a.mov_ri64(Reg::R9, i64::MIN as u64);
+            self.a.cvttsd2si_r64x(Reg::Rax, Xmm::Xmm0);
+            self.a.cmp_rr(Reg::Rax, Reg::R9);
+            let j_ovf_a = self.a.jcc_rel32(Cond::E);
+            self.a.cvttsd2si_r64x(Reg::Rcx, Xmm::Xmm1);
+            self.a.cmp_rr(Reg::Rcx, Reg::R9);
+            let j_ovf_b = self.a.jcc_rel32(Cond::E);
+            self.a.shr_cl32(Reg::Rax);
+            self.a.test_rr32(Reg::Rax, Reg::Rax);
+            let j_f64_big = self.a.jcc_rel32(Cond::S);
+            self.emit_store_smi_rax(dst);
+            let j_f64_done = self.a.jmp_rel32();
+
+            let big_pos = self.a.pos();
+            self.a.patch_rel32(j_smi_big, big_pos);
+            self.a.patch_rel32(j_f64_big, big_pos);
+            // `rax` is zero-extended u32 in `[2^31, 2^32 - 1]`; exact in f64.
+            self.a.cvtsi2sd_xr64(Xmm::Xmm0, Reg::Rax);
+            self.a.movq_rx(Reg::Rax, Xmm::Xmm0);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let j_big_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in f64_miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.a.patch_rel32(j_ovf_a, slow_pos);
+            self.a.patch_rel32(j_ovf_b, slow_pos);
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_smi_done, done_pos);
+            self.a.patch_rel32(j_f64_done, done_pos);
+            self.a.patch_rel32(j_big_done, done_pos);
+        }
+
+        fn emit_bit_not(&mut self, pc: u32, dst: u16, src: u16) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(src));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
+            self.a.not_r32(Reg::Rax);
+            self.emit_store_smi_rax(dst);
+            let j_done = self.a.jmp_rel32();
+
+            let f64_pos = self.a.pos();
+            self.a.patch_rel32(s1, f64_pos);
+            let mut f64_miss = Vec::new();
+            self.emit_unbox_reg_xmm(Reg::Rax, Xmm::Xmm0, &mut f64_miss);
+            self.a.mov_ri64(Reg::R9, i64::MIN as u64);
+            self.a.cvttsd2si_r64x(Reg::Rax, Xmm::Xmm0);
+            self.a.cmp_rr(Reg::Rax, Reg::R9);
+            let j_ovf = self.a.jcc_rel32(Cond::E);
+            self.a.not_r32(Reg::Rax);
+            self.emit_store_smi_rax(dst);
+            let j_f64_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in f64_miss {
+                self.a.patch_rel32(p, slow_pos);
+            }
+            self.a.patch_rel32(j_ovf, slow_pos);
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_f64_done, done_pos);
+        }
+
+        fn emit_mod(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
+            let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
+            // `a % 0` produces NaN -> slow path.
+            self.a.test_rr32(Reg::Rcx, Reg::Rcx);
+            let s_zero = self.a.jcc_rel32(Cond::E);
+            // `i32::MIN % -1` traps on `idiv` (and yields `-0.0` in JS) -> slow path.
+            self.a.cmp_ri32(Reg::Rax, i32::MIN);
+            let not_min = self.a.jcc_rel32(Cond::Ne);
+            self.a.cmp_ri32(Reg::Rcx, -1);
+            let s_ovf = self.a.jcc_rel32(Cond::E);
+            let do_div = self.a.pos();
+            self.a.patch_rel32(not_min, do_div);
+            // Save dividend in R8 to detect `-0.0` when `a < 0 && a % b == 0`.
+            self.a.mov_rr(Reg::R8, Reg::Rax);
+            self.a.cdq();
+            self.a.idiv_r32(Reg::Rcx);
+            self.a.test_rr32(Reg::Rdx, Reg::Rdx);
+            let rem_nonzero = self.a.jcc_rel32(Cond::Ne);
+            self.a.test_rr32(Reg::R8, Reg::R8);
+            let neg_zero = self.a.jcc_rel32(Cond::S);
+            let store_pos = self.a.pos();
+            self.a.patch_rel32(rem_nonzero, store_pos);
+            self.a.mov_rr(Reg::Rax, Reg::Rdx);
+            self.emit_store_smi_rax(dst);
+            let j_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            self.a.patch_rel32(s1, slow_pos);
+            self.a.patch_rel32(s2, slow_pos);
+            self.a.patch_rel32(s_zero, slow_pos);
+            self.a.patch_rel32(s_ovf, slow_pos);
+            self.a.patch_rel32(neg_zero, slow_pos);
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
+        }
+
+        fn emit_prepare_index_key(&mut self, pc: u32, obj: u16, key: u16) {
+            // Reject null/undefined `obj` so the slow path throws TypeError.
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+            self.a.mov_ri64(Reg::Rdx, TAG_NULL);
+            self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+            let obj_null = self.a.jcc_rel32(Cond::E);
+            self.a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
+            self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+            let obj_undef = self.a.jcc_rel32(Cond::E);
+
+            // `key` needs no coercion when it is not a handle (f64/int/bool/null/undefined)
+            // or is already a String, Symbol, or BigInt handle.
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(key));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            self.a.mov_rr(Reg::Rcx, Reg::Rax);
+            self.a.and_rr(Reg::Rcx, Reg::R9);
+            self.a.mov_ri64(Reg::Rdx, TAG_HANDLE);
+            self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
+            let not_handle = self.a.jcc_rel32(Cond::Ne);
+
+            self.a.shr_ri8(Reg::Rax, 32);
+            self.a.mov_ri32(Reg::Rdx, STRING_HANDLE_PREFIX as u32);
+            self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+            let is_str = self.a.jcc_rel32(Cond::E);
+            self.a.mov_ri32(Reg::Rdx, SYMBOL_HANDLE_PREFIX as u32);
+            self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+            let is_sym = self.a.jcc_rel32(Cond::E);
+            self.a.mov_ri32(Reg::Rdx, BIGINT_HANDLE_PREFIX as u32);
+            self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+            let is_bi = self.a.jcc_rel32(Cond::E);
+
+            let slow_pos = self.a.pos();
+            self.a.patch_rel32(obj_null, slow_pos);
+            self.a.patch_rel32(obj_undef, slow_pos);
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(not_handle, done_pos);
+            self.a.patch_rel32(is_str, done_pos);
+            self.a.patch_rel32(is_sym, done_pos);
+            self.a.patch_rel32(is_bi, done_pos);
+        }
+
+        fn emit_instanceof(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(a_reg));
+            self.a.mov_rm(Reg::Rdx, REGS, reg_off(b_reg));
+            self.a.mov_ri32(Reg::Rcx, pc);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_INSTANCEOF);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_has_error(pc);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
         fn emit_f64_div(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
@@ -2420,64 +2611,51 @@ mod x86_64_impl {
         fn emit_strict_eq(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16, invert: bool) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
-            self.a.mov_ri64(Reg::R10, TAG_INT);
-            self.a.mov_ri64(Reg::R11, TAG_UNDEFINED);
 
+            // Equal raw NaN-boxed bits: always equal unless float NaN.
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            let not_eq = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_ri64(Reg::R9, TAG_BASE_MASK);
+            self.a.cmp_rr(Reg::Rax, Reg::R9);
+            let eq_non_f64 = self.a.jcc_rel32(Cond::Ae);
+            self.a.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm0);
+            let eq_nan = self.a.jcc_rel32(Cond::P);
+            let true_pos = self.a.pos();
+            self.a.patch_rel32(eq_non_f64, true_pos);
+            self.emit_load_bits(dst, JsValue::from_bool(!invert).to_bits());
+            let j_true_done = self.a.jmp_rel32();
+
+            // Unequal raw bits (`rax != rcx`).
+            let not_eq_pos = self.a.pos();
+            self.a.patch_rel32(not_eq, not_eq_pos);
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
             self.a.mov_rr(Reg::Rdx, Reg::Rax);
             self.a.and_rr(Reg::Rdx, Reg::R9);
+            self.a.mov_rr(Reg::R8, Reg::Rcx);
+            self.a.and_rr(Reg::R8, Reg::R9);
+            self.a.mov_ri64(Reg::R10, TAG_HANDLE);
+
+            let mut false_patches = Vec::new();
+            let mut slow_patches = Vec::new();
+
             self.a.cmp_rr(Reg::Rdx, Reg::R10);
-            let s1 = self.a.jcc_rel32(Cond::B);
-            self.a.cmp_rr(Reg::Rdx, Reg::R11);
-            let s2 = self.a.jcc_rel32(Cond::G);
-            // Unsigned check for tag > TAG_UNDEFINED: since TAG_INT..=TAG_UNDEFINED
-            // are contiguous 0xfff9..=0xfffc and TAG_HANDLE=0xfffd, TAG_EMPTY=0xfffe,
-            // signed `Cond::G` handles 0xfffd/0xfffe > 0xfffc? Both are negative in i64
-            // and 0xfffd > 0xfffc in signed i64 as well! Wait: for a positive double
-            // 0x0000..0x7ff8, signed compare against 0xfff9_... (negative) would fail
-            // `Cond::B` (unsigned <) cleanly because we jump to slow on `Cond::B`!
-            // Better: use `Cond::G` only after checking `TAG_HANDLE` with `>=`:
-            // Actually `cmp rdx, r11; jg slow` is exact for 0xfffd..0xffff because
-            // -3 > -4 and -1 > -4 in signed two's complement, and all non-tagged values
-            // (< 0xfff9_...) already exited at `Cond::B`!
+            let a_not_handle = self.a.jcc_rel32(Cond::Ne);
+            // Both operands are handles iff `r8 == TAG_HANDLE`.
+            self.a.cmp_rr(Reg::R8, Reg::R10);
+            false_patches.push(self.a.jcc_rel32(Cond::Ne));
 
-            self.a.mov_rr(Reg::Rdx, Reg::Rcx);
-            self.a.and_rr(Reg::Rdx, Reg::R9);
-            self.a.cmp_rr(Reg::Rdx, Reg::R10);
-            let s3 = self.a.jcc_rel32(Cond::B);
-            self.a.cmp_rr(Reg::Rdx, Reg::R11);
-            let s4 = self.a.jcc_rel32(Cond::G);
-
-            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
-            self.emit_store_bool(dst, if invert { Cond::Ne } else { Cond::E });
-            let j_done = self.a.jmp_rel32();
-
-            let slow_pos = self.a.pos();
-            self.a.patch_rel32(s1, slow_pos);
-            self.a.patch_rel32(s2, slow_pos);
-            self.a.patch_rel32(s3, slow_pos);
-            self.a.patch_rel32(s4, slow_pos);
-
-            // Fast string equality when both operands are `HeapKind::String` handles.
             self.a.mov_rr(Reg::Rdx, Reg::Rax);
             self.a.shr_ri8(Reg::Rdx, 32);
+            self.a.mov_rr(Reg::R8, Reg::Rcx);
+            self.a.shr_ri8(Reg::R8, 32);
+
+            // Both `String` handles -> `str_eq` helper.
             self.a.mov_ri32(Reg::R10, STRING_HANDLE_PREFIX as u32);
             self.a.cmp_rr(Reg::Rdx, Reg::R10);
-            let ns1 = self.a.jcc_rel32(Cond::Ne);
-            self.a.mov_rr(Reg::Rdx, Reg::Rcx);
-            self.a.shr_ri8(Reg::Rdx, 32);
-            self.a.cmp_rr(Reg::Rdx, Reg::R10);
-            let ns2 = self.a.jcc_rel32(Cond::Ne);
-
-            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
-            let str_ne = self.a.jcc_rel32(Cond::Ne);
-            self.a
-                .mov_ri64(Reg::Rax, JsValue::from_bool(!invert).to_bits());
-            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
-            let j_str_same = self.a.jmp_rel32();
-
-            let str_ne_pos = self.a.pos();
-            self.a.patch_rel32(str_ne, str_ne_pos);
+            let not_str_a = self.a.jcc_rel32(Cond::Ne);
+            self.a.cmp_rr(Reg::R8, Reg::R10);
+            false_patches.push(self.a.jcc_rel32(Cond::Ne));
             // `str_eq` cannot allocate or throw: no fuel flush / pointer reload needed.
             self.a.mov_rr(Reg::Rdi, CTX);
             self.a.mov_rr(Reg::Rsi, Reg::Rax);
@@ -2489,15 +2667,53 @@ mod x86_64_impl {
             self.emit_store_bool(dst, if invert { Cond::E } else { Cond::Ne });
             let j_str_done = self.a.jmp_rel32();
 
-            let fallback_pos = self.a.pos();
-            self.a.patch_rel32(ns1, fallback_pos);
-            self.a.patch_rel32(ns2, fallback_pos);
+            // Both `BigInt` handles -> slow path; all other distinct handle pairs are unequal.
+            let not_str_pos = self.a.pos();
+            self.a.patch_rel32(not_str_a, not_str_pos);
+            self.a.mov_ri32(Reg::R10, BIGINT_HANDLE_PREFIX as u32);
+            self.a.cmp_rr(Reg::Rdx, Reg::R10);
+            false_patches.push(self.a.jcc_rel32(Cond::Ne));
+            self.a.cmp_rr(Reg::R8, Reg::R10);
+            slow_patches.push(self.a.jcc_rel32(Cond::E));
+            false_patches.push(self.a.jmp_rel32());
+
+            // At least one operand is not a handle.
+            let not_both_handle_pos = self.a.pos();
+            self.a.patch_rel32(a_not_handle, not_both_handle_pos);
+            // Non-handle vs handle is always unequal.
+            self.a.cmp_rr(Reg::R8, Reg::R10);
+            false_patches.push(self.a.jcc_rel32(Cond::E));
+            // Bool/null/undefined vs any distinct non-handle is always unequal.
+            self.a.mov_ri64(Reg::R10, TAG_BOOL);
+            self.a.cmp_rr(Reg::Rdx, Reg::R10);
+            false_patches.push(self.a.jcc_rel32(Cond::Ae));
+            self.a.cmp_rr(Reg::R8, Reg::R10);
+            false_patches.push(self.a.jcc_rel32(Cond::Ae));
+            // Distinct `TAG_INT` pair is always unequal; remaining involves `f64`.
+            self.a.mov_ri64(Reg::R10, TAG_INT);
+            self.a.cmp_rr(Reg::Rdx, Reg::R10);
+            slow_patches.push(self.a.jcc_rel32(Cond::Ne));
+            self.a.cmp_rr(Reg::R8, Reg::R10);
+            slow_patches.push(self.a.jcc_rel32(Cond::Ne));
+
+            let false_pos = self.a.pos();
+            self.a.patch_rel32(eq_nan, false_pos);
+            for p in false_patches {
+                self.a.patch_rel32(p, false_pos);
+            }
+            self.emit_load_bits(dst, JsValue::from_bool(invert).to_bits());
+            let j_false_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            for p in slow_patches {
+                self.a.patch_rel32(p, slow_pos);
+            }
             self.emit_single_op(pc);
 
             let done_pos = self.a.pos();
-            self.a.patch_rel32(j_done, done_pos);
-            self.a.patch_rel32(j_str_same, done_pos);
+            self.a.patch_rel32(j_true_done, done_pos);
             self.a.patch_rel32(j_str_done, done_pos);
+            self.a.patch_rel32(j_false_done, done_pos);
         }
 
         fn emit_new_object(&mut self, pc: u32, dst: u16) {
@@ -2670,24 +2886,45 @@ mod x86_64_impl {
         fn emit_neg(&mut self, pc: u32, dst: u16, src: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(src));
             self.a.mov_ri64(Reg::R9, TAG_MASK);
-            let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
+            let not_int = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             // `-0` must yield `-0.0` (f64) and `-i32::MIN` overflows i32.
             self.a.test_rr32(Reg::Rax, Reg::Rax);
-            let s2 = self.a.jcc_rel32(Cond::E);
+            let s_zero = self.a.jcc_rel32(Cond::E);
             self.a.cmp_ri32(Reg::Rax, i32::MIN);
-            let s3 = self.a.jcc_rel32(Cond::E);
+            let s_min = self.a.jcc_rel32(Cond::E);
             self.a.neg_r32(Reg::Rax);
             self.emit_store_smi_rax(dst);
             let j_done = self.a.jmp_rel32();
 
+            let f64_pos = self.a.pos();
+            self.a.patch_rel32(not_int, f64_pos);
+            self.a.mov_ri64(Reg::R9, TAG_BASE_MASK);
+            self.a.cmp_rr(Reg::Rax, Reg::R9);
+            let not_f64 = self.a.jcc_rel32(Cond::Ae);
+            // Canonicalize NaN rather than flipping its sign bit.
+            self.a.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm0);
+            let is_nan = self.a.jcc_rel32(Cond::P);
+            self.a.mov_ri64(Reg::R9, 1u64 << 63);
+            self.a.xor_rr(Reg::Rax, Reg::R9);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let j_f64_done = self.a.jmp_rel32();
+
+            let nan_pos = self.a.pos();
+            self.a.patch_rel32(is_nan, nan_pos);
+            self.emit_load_bits(dst, CANONICAL_NAN);
+            let j_nan_done = self.a.jmp_rel32();
+
             let slow_pos = self.a.pos();
-            self.a.patch_rel32(s1, slow_pos);
-            self.a.patch_rel32(s2, slow_pos);
-            self.a.patch_rel32(s3, slow_pos);
+            self.a.patch_rel32(s_zero, slow_pos);
+            self.a.patch_rel32(s_min, slow_pos);
+            self.a.patch_rel32(not_f64, slow_pos);
             self.emit_single_op(pc);
 
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_f64_done, done_pos);
+            self.a.patch_rel32(j_nan_done, done_pos);
         }
 
         fn emit_mul(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
@@ -2928,7 +3165,7 @@ mod x86_64_impl {
                     val,
                     ic_idx,
                 } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx, true),
-                OpCode::PrepareIndexKey { .. } => e.emit_single_op(pc),
+                OpCode::PrepareIndexKey { obj, key } => e.emit_prepare_index_key(pc, obj, key),
                 OpCode::GetIndex { dst, obj, key } => e.emit_get_index(proto, pc, dst, obj, key),
                 OpCode::SetIndex { obj, key, val } => e.emit_set_index(proto, pc, obj, key, val),
                 OpCode::Call {
@@ -3018,6 +3255,7 @@ mod x86_64_impl {
                 }
                 OpCode::Mul { dst, a, b } => e.emit_mul(pc, dst, a, b),
                 OpCode::Div { dst, a, b } => e.emit_f64_div(pc, dst, a, b),
+                OpCode::Mod { dst, a, b } => e.emit_mod(pc, dst, a, b),
                 OpCode::BitOr { dst, a, b } => {
                     e.emit_smi_binary_bit_f64(pc, dst, a, b, |asm| {
                         asm.or_rr32(Reg::Rax, Reg::Rcx);
@@ -3033,6 +3271,19 @@ mod x86_64_impl {
                         asm.xor_rr32(Reg::Rax, Reg::Rcx);
                     });
                 }
+                OpCode::Shl { dst, a, b } => {
+                    e.emit_smi_binary_bit_f64(pc, dst, a, b, |asm| {
+                        asm.shl_cl32(Reg::Rax);
+                    });
+                }
+                OpCode::Shr { dst, a, b } => {
+                    e.emit_smi_binary_bit_f64(pc, dst, a, b, |asm| {
+                        asm.sar_cl32(Reg::Rax);
+                    });
+                }
+                OpCode::UShr { dst, a, b } => e.emit_ushr(pc, dst, a, b),
+                OpCode::BitNot { dst, src } => e.emit_bit_not(pc, dst, src),
+                OpCode::Instanceof { dst, a, b } => e.emit_instanceof(pc, dst, a, b),
                 OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
                     e.emit_smi_cmp_f64(pc, dst, a, b, Cond::L, Cond::B);
                 }

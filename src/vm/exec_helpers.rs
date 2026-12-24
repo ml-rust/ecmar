@@ -5287,8 +5287,7 @@ impl Vm {
         let extra_boxed = self.collect_captured_local_regs(proto_id);
         let Some(op_count) = self.protos.get(idx).map(|p| {
             if (p.call_flags
-                & (crate::bytecode::CALL_FLAG_HAS_REST
-                    | crate::bytecode::CALL_FLAG_HAS_ARGUMENTS))
+                & (crate::bytecode::CALL_FLAG_HAS_REST | crate::bytecode::CALL_FLAG_HAS_ARGUMENTS))
                 != 0
             {
                 usize::MAX

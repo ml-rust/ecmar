@@ -783,11 +783,8 @@ impl Vm {
                 "Class constructor cannot be invoked without 'new'".into(),
             ));
         }
-        let effective_this = self.call_this_value(
-            bound_this.unwrap_or(this_val),
-            is_derived_ctor,
-            call_flags,
-        );
+        let effective_this =
+            self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, call_flags);
         #[cfg(feature = "jit")]
         self.poll_bg_compilations();
         self.maybe_promote_tier1(proto_id);
@@ -867,7 +864,8 @@ impl Vm {
         if is_derived_ctor {
             return JsValue::empty();
         }
-        if (call_flags & (crate::bytecode::CALL_FLAG_ARROW | crate::bytecode::CALL_FLAG_STRICT)) != 0
+        if (call_flags & (crate::bytecode::CALL_FLAG_ARROW | crate::bytecode::CALL_FLAG_STRICT))
+            != 0
             || self.global_this.is_undefined()
         {
             return this_val;
@@ -974,11 +972,8 @@ impl Vm {
                 "Class constructor cannot be invoked without 'new'".into(),
             ));
         }
-        let effective_this = self.call_this_value(
-            bound_this.unwrap_or(this_val),
-            is_derived_ctor,
-            call_flags,
-        );
+        let effective_this =
+            self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, call_flags);
         let arg_objects = self.build_call_arg_objects(handle, args, layout)?;
         let frame_idx = self.push_call_frame(
             handle,

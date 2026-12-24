@@ -5559,9 +5559,18 @@ fn emit_inlined_pure_callee(
             }
             OpCode::Mod { dst, a, b } => {
                 let va = read_local(builder, a);
-                let ia = unbox_i32_or_slow(builder, va);
                 let vb = read_local(builder, b);
-                let ib = unbox_i32_or_slow(builder, vb);
+                let tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+                let ma = builder.ins().band(va, tag_mask);
+                let mb = builder.ins().band(vb, tag_mask);
+                let is_a_int = builder.ins().icmp_imm_s(IntCC::Equal, ma, TAG_INT);
+                let is_b_int = builder.ins().icmp_imm_s(IntCC::Equal, mb, TAG_INT);
+                let both_int = builder.ins().band(is_a_int, is_b_int);
+                let int_blk = builder.create_block();
+                builder.ins().brif(both_int, int_blk, &[], slow_blk, &[]);
+                builder.switch_to_block(int_blk);
+                let ia = builder.ins().ireduce(types::I32, va);
+                let ib = builder.ins().ireduce(types::I32, vb);
                 let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, ib, 0);
                 let is_min = builder
                     .ins()
@@ -5573,6 +5582,12 @@ fn emit_inlined_pure_callee(
                 builder.ins().brif(bad, slow_blk, &[], ok_blk, &[]);
                 builder.switch_to_block(ok_blk);
                 let rem = builder.ins().srem(ia, ib);
+                let rem_zero = builder.ins().icmp_imm_s(IntCC::Equal, rem, 0);
+                let ia_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, ia, 0);
+                let neg_zero = builder.ins().band(rem_zero, ia_neg);
+                let box_blk = builder.create_block();
+                builder.ins().brif(neg_zero, slow_blk, &[], box_blk, &[]);
+                builder.switch_to_block(box_blk);
                 let boxed = box_i32(builder, rem);
                 write_local(builder, dst, boxed);
             }
