@@ -1,13 +1,16 @@
 //! Inline property caches (ICs) accelerating shape-to-slot lookups.
 
+use std::sync::Arc;
+
 use crate::shape::ShapeId;
 use crate::value::{Handle, HeapKind, JsValue};
+use crate::vm::{ValidityCell, ValidityCellGuard, invalid_cell_version_ptr};
 
 /// Maximum number of entries cached in polymorphic state before megamorphic fallback.
 pub const MAX_POLY_ENTRIES: usize = 4;
 
 /// Cached `instanceof` lookup entry keyed by receiver shape, direct prototype, and constructor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceofIcEntry {
     /// Expected hidden class of the ordinary non-dict receiver (`HeapKind::Object`).
     pub receiver_shape: ShapeId,
@@ -17,6 +20,10 @@ pub struct InstanceofIcEntry {
     pub ctor_bits: u64,
     /// Cached `OrdinaryHasInstance` boolean result.
     pub result: bool,
+    /// Validity cell for `receiver_proto` (`None` when `receiver_proto` is `None`).
+    pub proto_cell: Option<ValidityCellGuard>,
+    /// Validity cell for the constructor object (`prototype` / `[Symbol.hasInstance]`).
+    pub ctor_cell: Option<ValidityCellGuard>,
 }
 
 impl InstanceofIcEntry {
@@ -73,7 +80,7 @@ pub const MAX_CONSTRUCT_SAMPLES: u8 = 4;
 pub const MAX_CONSTRUCT_SLOT_CAP: usize = 64;
 
 /// Inline cache for a single `OpCode::New` site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstructIc {
     /// Weak raw NaN-boxed `JsValue` bits of the constructor handle (`0` when empty/cleared).
     pub callee_bits: u64,
@@ -89,8 +96,8 @@ pub struct ConstructIc {
     pub samples: u8,
     /// `true` when the cached constructor is a derived class constructor.
     pub is_derived: bool,
-    /// `Vm::proto_epoch` at which this IC was validated (`u64::MAX` when empty/cleared).
-    pub proto_epoch: u64,
+    /// Validity cell for the constructor object (`prototype` mutations invalidate this IC).
+    pub cell: Option<ValidityCellGuard>,
 }
 
 impl ConstructIc {
@@ -103,22 +110,23 @@ impl ConstructIc {
         learned_slot_cap: 0,
         samples: 0,
         is_derived: false,
-        proto_epoch: u64::MAX,
+        cell: None,
     };
 
     /// Returns `true` if this IC holds a live validated constructor target.
     #[inline]
-    pub const fn is_valid(&self) -> bool {
-        self.callee_bits != 0 && self.prototype_bits != 0 && self.proto_epoch != u64::MAX
+    pub fn is_valid(&self) -> bool {
+        self.callee_bits != 0
+            && self.prototype_bits != 0
+            && self.cell.as_ref().is_some_and(ValidityCellGuard::is_valid)
     }
 
-    /// Returns the cached `prototype_bits` if this IC is valid, matches `(callee_bits, proto_epoch)`,
+    /// Returns the cached `prototype_bits` if this IC is valid, matches `callee_bits`,
     /// and has finished sampling `learned_slot_cap`.
     #[inline]
-    pub const fn settled_prototype_bits(&self, callee_bits: u64, proto_epoch: u64) -> Option<u64> {
+    pub fn settled_prototype_bits(&self, callee_bits: u64) -> Option<u64> {
         if self.is_valid()
             && self.callee_bits == callee_bits
-            && self.proto_epoch == proto_epoch
             && self.samples >= MAX_CONSTRUCT_SAMPLES
         {
             Some(self.prototype_bits)
@@ -149,7 +157,7 @@ impl ConstructIc {
             .map_or(0, Handle::index)
     }
 
-    /// Records a constructor target. Preserves `learned_slot_cap` when the same target and epoch hit.
+    /// Records a constructor target. Preserves `learned_slot_cap` when the same target and cell hit.
     /// Returns `true` if the IC target changed.
     pub fn record(
         &mut self,
@@ -157,14 +165,14 @@ impl ConstructIc {
         proto_id: u32,
         prototype_bits: u64,
         initial_shape: ShapeId,
-        proto_epoch: u64,
+        cell: ValidityCellGuard,
         is_derived: bool,
     ) -> bool {
         if self.callee_bits == callee_bits
             && self.proto_id == proto_id
             && self.prototype_bits == prototype_bits
             && self.initial_shape == initial_shape
-            && self.proto_epoch == proto_epoch
+            && self.cell.as_ref() == Some(&cell)
             && self.is_derived == is_derived
         {
             return false;
@@ -176,7 +184,7 @@ impl ConstructIc {
         self.learned_slot_cap = 0;
         self.samples = 0;
         self.is_derived = is_derived;
-        self.proto_epoch = proto_epoch;
+        self.cell = Some(cell);
         true
     }
 
@@ -196,10 +204,8 @@ impl ConstructIc {
     }
 }
 /// Inline cache for a single `OpCode::Instanceof` site (up to [`MAX_POLY_ENTRIES`] entries).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceofIc {
-    /// `Vm::proto_epoch` at which all entries in this IC were validated (`u64::MAX` when empty/cleared).
-    pub proto_epoch: u64,
     /// Number of valid entries in `entries`.
     pub count: u8,
     /// Cached `(receiver_shape, receiver_proto, ctor_bits) -> result` entries.
@@ -209,42 +215,50 @@ pub struct InstanceofIc {
 impl InstanceofIc {
     /// Empty or GC-cleared `instanceof` IC.
     pub const EMPTY: Self = Self {
-        proto_epoch: u64::MAX,
         count: 0,
-        entries: [None; MAX_POLY_ENTRIES],
+        entries: [const { None }; MAX_POLY_ENTRIES],
     };
 
-    /// Clears all cached entries and resets `proto_epoch` to the invalid sentinel.
+    /// Clears all cached entries.
     #[inline]
     pub fn clear(&mut self) {
         *self = Self::EMPTY;
     }
 
-    /// Records `entry` at `proto_epoch`. If the stored epoch differs, resets first.
+    /// Records `entry`. Stale entries (whose validity cell changed) are pruned first.
     /// Returns `true` if the IC state changed.
-    pub fn record(&mut self, proto_epoch: u64, entry: InstanceofIcEntry) -> bool {
-        if self.proto_epoch != proto_epoch {
-            self.proto_epoch = proto_epoch;
-            self.count = 0;
-            self.entries = [None; MAX_POLY_ENTRIES];
-        }
+    pub fn record(&mut self, entry: InstanceofIcEntry) -> bool {
+        let mut write = 0usize;
         let n = self.count as usize;
-        for slot in &mut self.entries[..n] {
+        for i in 0..n {
+            if let Some(existing) = self.entries[i].take()
+                && existing.proto_cell.as_ref().is_none_or(ValidityCellGuard::is_valid)
+                && existing.ctor_cell.as_ref().is_none_or(ValidityCellGuard::is_valid)
+            {
+                self.entries[write] = Some(existing);
+                write += 1;
+            }
+        }
+        self.count = write as u8;
+        for slot in &mut self.entries[..write] {
             if let Some(existing) = slot
                 && existing.receiver_shape == entry.receiver_shape
                 && existing.receiver_proto == entry.receiver_proto
                 && existing.ctor_bits == entry.ctor_bits
             {
-                if existing.result == entry.result {
+                if existing.result == entry.result
+                    && existing.proto_cell == entry.proto_cell
+                    && existing.ctor_cell == entry.ctor_cell
+                {
                     return false;
                 }
-                existing.result = entry.result;
+                *existing = entry;
                 return true;
             }
         }
-        if n < MAX_POLY_ENTRIES {
-            self.entries[n] = Some(entry);
-            self.count = (n + 1) as u8;
+        if write < MAX_POLY_ENTRIES {
+            self.entries[write] = Some(entry);
+            self.count = (write + 1) as u8;
             return true;
         }
         false
@@ -274,7 +288,7 @@ pub struct IcEntry {
 }
 
 /// Cached prototype-chain property lookup entry for a site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtoIcEntry {
     /// Expected heap kind of the receiver.
     pub receiver_kind: HeapKind,
@@ -294,12 +308,20 @@ pub struct ProtoIcEntry {
     pub getter_has_context: bool,
     /// Index into `Vm::fast_getters` when `getter` is a `NativeCallable::HostGetterFast`.
     pub fast_getter_id: Option<u32>,
-    /// Global prototype epoch at which this entry was recorded.
-    pub proto_epoch: u64,
+    /// Validity cell protecting `expected_proto`'s chain.
+    pub cell: Option<ValidityCellGuard>,
+}
+
+impl ProtoIcEntry {
+    /// Returns `true` if the entry's validity cell has not changed.
+    #[inline]
+    pub fn is_cell_valid(&self) -> bool {
+        self.cell.as_ref().is_none_or(ValidityCellGuard::is_valid)
+    }
 }
 
 /// Cached prototype-chain accessor setter entry for a property store site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtoSetterIcEntry {
     /// Expected hidden class of the receiver (`HeapKind::Object`).
     pub receiver_shape: ShapeId,
@@ -309,18 +331,28 @@ pub struct ProtoSetterIcEntry {
     pub setter: JsValue,
     /// Prototype id of `setter` when it is an unbound, non-async, non-generator JS function.
     pub setter_proto_id: Option<u32>,
-    /// Global prototype epoch at which this entry was recorded.
-    pub proto_epoch: u64,
+    /// Validity cell protecting `expected_proto`'s chain.
+    pub cell: Option<ValidityCellGuard>,
+}
+
+impl ProtoSetterIcEntry {
+    /// Returns `true` if the entry's validity cell has not changed.
+    #[inline]
+    pub fn is_cell_valid(&self) -> bool {
+        self.cell.as_ref().is_none_or(ValidityCellGuard::is_valid)
+    }
 }
 
 /// Pointer-stable `#[repr(C)]` live mirror of [`ProtoIcEntry`] read directly by JIT code
 /// so fresh `Object.create(proto)` instances update `expected_proto_idx`/`holder_idx` in place
 /// without recompiling.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct LiveProtoIc {
-    /// Global prototype epoch at which this entry was recorded (`u64::MAX` when empty/cleared).
-    pub proto_epoch: u64,
+    /// Raw address of the validity cell's `u32` version word (points to `INVALID_CELL_VERSION` when empty).
+    pub cell_ptr: usize,
+    /// Expected version of `*cell_ptr` (`u32::MAX` when empty/cleared).
+    pub expected_version: u32,
     /// Expected direct prototype handle index (`FAST_META_NO_PROTO` when `None`).
     pub expected_proto_idx: u32,
     /// Prototype holder handle index.
@@ -333,29 +365,54 @@ pub struct LiveProtoIc {
     pub fast_getter_id: u32,
     /// Expected receiver `ShapeId` (`receiver_shape.0`).
     pub receiver_shape: u32,
+    /// Keeps the `ValidityCell` alive as long as `cell_ptr` points to it.
+    pub cell: Option<Arc<ValidityCell>>,
 }
 
+impl PartialEq for LiveProtoIc {
+    fn eq(&self, other: &Self) -> bool {
+        self.cell_ptr == other.cell_ptr
+            && self.expected_version == other.expected_version
+            && self.expected_proto_idx == other.expected_proto_idx
+            && self.holder_idx == other.holder_idx
+            && self.holder_slot == other.holder_slot
+            && self.getter_proto_id == other.getter_proto_id
+            && self.fast_getter_id == other.fast_getter_id
+            && self.receiver_shape == other.receiver_shape
+    }
+}
+
+impl Eq for LiveProtoIc {}
+
 impl LiveProtoIc {
-    /// Sentinel value representing an empty or GC-cleared prototype IC slot.
-    pub const EMPTY: Self = Self {
-        proto_epoch: u64::MAX,
-        expected_proto_idx: 0,
-        holder_idx: 0,
-        holder_slot: 0,
-        getter_proto_id: u32::MAX,
-        fast_getter_id: u32::MAX,
-        receiver_shape: 0,
-    };
+    /// Returns an empty or GC-cleared prototype IC slot.
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            cell_ptr: invalid_cell_version_ptr() as usize,
+            expected_version: u32::MAX,
+            expected_proto_idx: 0,
+            holder_idx: 0,
+            holder_slot: 0,
+            getter_proto_id: u32::MAX,
+            fast_getter_id: u32::MAX,
+            receiver_shape: 0,
+            cell: None,
+        }
+    }
 
     /// Builds a live mirror from a recorded [`ProtoIcEntry`].
     #[inline]
-    pub const fn from_entry(entry: &ProtoIcEntry) -> Self {
+    pub fn from_entry(entry: &ProtoIcEntry) -> Self {
         if entry.getter.is_some()
             && entry.getter_proto_id.is_none()
             && entry.fast_getter_id.is_none()
         {
-            return Self::EMPTY;
+            return Self::empty();
         }
+        let Some(guard) = entry.cell.as_ref() else {
+            return Self::empty();
+        };
         let expected_proto_idx = match entry.expected_proto {
             Some(h) => h.index(),
             None => crate::heap::FAST_META_NO_PROTO,
@@ -369,19 +426,21 @@ impl LiveProtoIc {
             None => u32::MAX,
         };
         Self {
-            proto_epoch: entry.proto_epoch,
+            cell_ptr: guard.version_ptr() as usize,
+            expected_version: guard.version,
             expected_proto_idx,
             holder_idx: entry.holder_handle.index(),
             holder_slot: entry.holder_slot,
             getter_proto_id,
             fast_getter_id,
             receiver_shape: entry.receiver_shape.0,
+            cell: Some(Arc::clone(&guard.cell)),
         }
     }
 }
 
 /// Cached shape-transition entry for adding a new own property (inline or overflow) to an ordinary object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransitionIcEntry {
     /// Receiver shape before adding the property.
     pub old_shape: ShapeId,
@@ -391,8 +450,16 @@ pub struct TransitionIcEntry {
     pub slot: u32,
     /// Receiver's immediate `[[Prototype]]` handle (`None` for `null` prototype).
     pub proto: Option<Handle>,
-    /// `Vm::proto_epoch` when this transition was proved safe.
-    pub proto_epoch: u64,
+    /// Validity cell protecting `proto`'s chain (`None` when `proto` is `None`).
+    pub cell: Option<ValidityCellGuard>,
+}
+
+impl TransitionIcEntry {
+    /// Returns `true` if the entry's validity cell has not changed.
+    #[inline]
+    pub fn is_cell_valid(&self) -> bool {
+        self.cell.as_ref().is_none_or(ValidityCellGuard::is_valid)
+    }
 }
 
 /// Hit/miss counters for an inline cache site or aggregated across a VM.
@@ -435,19 +502,19 @@ impl PropertyIc {
             state: IcState::Uninitialized,
             entries: [EMPTY; MAX_POLY_ENTRIES],
             len: 0,
-            proto_entries: [None; MAX_POLY_ENTRIES],
+            proto_entries:         [const { None }; MAX_POLY_ENTRIES],
             proto_count: 0,
-            setter_entries: [None; MAX_POLY_ENTRIES],
+            setter_entries:         [const { None }; MAX_POLY_ENTRIES],
             setter_count: 0,
-            transitions: [None; MAX_POLY_ENTRIES],
+            transitions:         [const { None }; MAX_POLY_ENTRIES],
             transition_count: 0,
         }
     }
 
     /// Returns the first cached shape-transition entry, if any.
     #[inline]
-    pub const fn transition_entry(&self) -> Option<TransitionIcEntry> {
-        self.transitions[0]
+    pub fn transition_entry(&self) -> Option<&TransitionIcEntry> {
+        self.transitions[0].as_ref()
     }
 
     /// Returns all polymorphic shape-transition cache slots.
@@ -462,20 +529,19 @@ impl PropertyIc {
         self.transition_count as usize
     }
 
-    /// Looks up a cached shape-transition entry matching shape, prototype, and epoch.
+    /// Looks up a cached shape-transition entry matching shape and prototype with a valid cell.
     #[inline]
     pub fn lookup_transition(
         &self,
         old_shape: ShapeId,
         proto: Option<Handle>,
-        proto_epoch: u64,
-    ) -> Option<TransitionIcEntry> {
+    ) -> Option<&TransitionIcEntry> {
         let count = self.transition_count as usize;
         for slot in &self.transitions[..count] {
-            if let Some(entry) = *slot
-                && entry.proto_epoch == proto_epoch
+            if let Some(entry) = slot.as_ref()
                 && entry.old_shape == old_shape
                 && entry.proto == proto
+                && entry.is_cell_valid()
             {
                 return Some(entry);
             }
@@ -488,18 +554,18 @@ impl PropertyIc {
     /// Returns `true` when the cached entries were newly populated or updated.
     #[inline]
     pub fn record_transition(&mut self, entry: TransitionIcEntry) -> bool {
+        let mut write = 0usize;
         let count = self.transition_count as usize;
-        if count > 0
-            && self.transitions[..count]
-                .iter()
-                .all(|slot| slot.is_some_and(|e| e.proto_epoch != entry.proto_epoch))
-        {
-            self.transitions = [None; MAX_POLY_ENTRIES];
-            self.transitions[0] = Some(entry);
-            self.transition_count = 1;
-            return true;
+        for i in 0..count {
+            if let Some(existing) = self.transitions[i].take()
+                && existing.is_cell_valid()
+            {
+                self.transitions[write] = Some(existing);
+                write += 1;
+            }
         }
-        for slot in &mut self.transitions[..count] {
+        self.transition_count = write as u8;
+        for slot in &mut self.transitions[..write] {
             if let Some(existing) = slot
                 && existing.old_shape == entry.old_shape
                 && existing.proto == entry.proto
@@ -511,9 +577,9 @@ impl PropertyIc {
                 return true;
             }
         }
-        if count < MAX_POLY_ENTRIES {
-            self.transitions[count] = Some(entry);
-            self.transition_count = (count + 1) as u8;
+        if write < MAX_POLY_ENTRIES {
+            self.transitions[write] = Some(entry);
+            self.transition_count = (write + 1) as u8;
             true
         } else {
             self.transitions[MAX_POLY_ENTRIES - 1] = Some(entry);
@@ -524,14 +590,14 @@ impl PropertyIc {
     /// Clears all cached shape-transition entries for this site.
     #[inline]
     pub fn clear_transitions(&mut self) {
-        self.transitions = [None; MAX_POLY_ENTRIES];
+        self.transitions = [const { None }; MAX_POLY_ENTRIES];
         self.transition_count = 0;
     }
 
     /// Returns the first cached prototype-chain entry, if any.
     #[inline]
-    pub const fn proto_entry(&self) -> Option<ProtoIcEntry> {
-        self.proto_entries[0]
+    pub fn proto_entry(&self) -> Option<&ProtoIcEntry> {
+        self.proto_entries[0].as_ref()
     }
 
     /// Returns all polymorphic prototype-chain cache slots.
@@ -551,19 +617,18 @@ impl PropertyIc {
     /// Returns `true` when the cached entries were newly populated or updated.
     #[inline]
     pub fn record_proto(&mut self, entry: ProtoIcEntry) -> bool {
+        let mut write = 0usize;
         let count = self.proto_count as usize;
-        // If all existing entries are from an older prototype epoch, reset cleanly.
-        if count > 0
-            && self.proto_entries[..count]
-                .iter()
-                .all(|slot| slot.is_some_and(|e| e.proto_epoch != entry.proto_epoch))
-        {
-            self.proto_entries = [None; MAX_POLY_ENTRIES];
-            self.proto_entries[0] = Some(entry);
-            self.proto_count = 1;
-            return true;
+        for i in 0..count {
+            if let Some(existing) = self.proto_entries[i].take()
+                && existing.is_cell_valid()
+            {
+                self.proto_entries[write] = Some(existing);
+                write += 1;
+            }
         }
-        for slot in &mut self.proto_entries[..count] {
+        self.proto_count = write as u8;
+        for slot in &mut self.proto_entries[..write] {
             if let Some(existing) = slot
                 && existing.receiver_kind == entry.receiver_kind
                 && existing.receiver_shape == entry.receiver_shape
@@ -576,9 +641,9 @@ impl PropertyIc {
                 return true;
             }
         }
-        if count < MAX_POLY_ENTRIES {
-            self.proto_entries[count] = Some(entry);
-            self.proto_count = (count + 1) as u8;
+        if write < MAX_POLY_ENTRIES {
+            self.proto_entries[write] = Some(entry);
+            self.proto_count = (write + 1) as u8;
             true
         } else {
             self.proto_entries[MAX_POLY_ENTRIES - 1] = Some(entry);
@@ -589,9 +654,9 @@ impl PropertyIc {
     /// Clears all cached prototype-chain getter/data and setter entries for this site.
     #[inline]
     pub fn clear_proto(&mut self) {
-        self.proto_entries = [None; MAX_POLY_ENTRIES];
+        self.proto_entries =         [const { None }; MAX_POLY_ENTRIES];
         self.proto_count = 0;
-        self.setter_entries = [None; MAX_POLY_ENTRIES];
+        self.setter_entries =         [const { None }; MAX_POLY_ENTRIES];
         self.setter_count = 0;
     }
 
@@ -607,20 +672,19 @@ impl PropertyIc {
         self.setter_count as usize
     }
 
-    /// Looks up a cached prototype-chain setter matching receiver shape, prototype, and epoch.
+    /// Looks up a cached prototype-chain setter matching receiver shape and prototype with a valid cell.
     #[inline]
     pub fn lookup_proto_setter(
         &self,
         receiver_shape: ShapeId,
         expected_proto: Option<Handle>,
-        proto_epoch: u64,
-    ) -> Option<ProtoSetterIcEntry> {
+    ) -> Option<&ProtoSetterIcEntry> {
         let count = self.setter_count as usize;
         for slot in &self.setter_entries[..count] {
-            if let Some(entry) = *slot
-                && entry.proto_epoch == proto_epoch
+            if let Some(entry) = slot.as_ref()
                 && entry.receiver_shape == receiver_shape
                 && entry.expected_proto == expected_proto
+                && entry.is_cell_valid()
             {
                 return Some(entry);
             }
@@ -633,18 +697,18 @@ impl PropertyIc {
     /// Returns `true` when the cached entries were newly populated or updated.
     #[inline]
     pub fn record_proto_setter(&mut self, entry: ProtoSetterIcEntry) -> bool {
+        let mut write = 0usize;
         let count = self.setter_count as usize;
-        if count > 0
-            && self.setter_entries[..count]
-                .iter()
-                .all(|slot| slot.is_some_and(|e| e.proto_epoch != entry.proto_epoch))
-        {
-            self.setter_entries = [None; MAX_POLY_ENTRIES];
-            self.setter_entries[0] = Some(entry);
-            self.setter_count = 1;
-            return true;
+        for i in 0..count {
+            if let Some(existing) = self.setter_entries[i].take()
+                && existing.is_cell_valid()
+            {
+                self.setter_entries[write] = Some(existing);
+                write += 1;
+            }
         }
-        for slot in &mut self.setter_entries[..count] {
+        self.setter_count = write as u8;
+        for slot in &mut self.setter_entries[..write] {
             if let Some(existing) = slot
                 && existing.receiver_shape == entry.receiver_shape
                 && existing.expected_proto == entry.expected_proto
@@ -656,9 +720,9 @@ impl PropertyIc {
                 return true;
             }
         }
-        if count < MAX_POLY_ENTRIES {
-            self.setter_entries[count] = Some(entry);
-            self.setter_count = (count + 1) as u8;
+        if write < MAX_POLY_ENTRIES {
+            self.setter_entries[write] = Some(entry);
+            self.setter_count = (write + 1) as u8;
             true
         } else {
             false
@@ -668,7 +732,7 @@ impl PropertyIc {
     /// Clears only the cached prototype-chain setter entries for this site.
     #[inline]
     pub fn clear_proto_setters(&mut self) {
-        self.setter_entries = [None; MAX_POLY_ENTRIES];
+        self.setter_entries =         [const { None }; MAX_POLY_ENTRIES];
         self.setter_count = 0;
     }
 
@@ -885,7 +949,7 @@ impl IcSlot {
 
     /// Returns the first cached prototype-chain entry, if any.
     #[inline]
-    pub fn proto_entry(&self) -> Option<ProtoIcEntry> {
+    pub fn proto_entry(&self) -> Option<&ProtoIcEntry> {
         self.as_full().and_then(PropertyIc::proto_entry)
     }
 
@@ -897,7 +961,7 @@ impl IcSlot {
 
     /// Returns the first cached shape-transition entry, if any.
     #[inline]
-    pub fn transition_entry(&self) -> Option<TransitionIcEntry> {
+    pub fn transition_entry(&self) -> Option<&TransitionIcEntry> {
         self.as_full().and_then(PropertyIc::transition_entry)
     }
 
@@ -907,10 +971,9 @@ impl IcSlot {
         &self,
         old_shape: ShapeId,
         proto: Option<Handle>,
-        proto_epoch: u64,
-    ) -> Option<TransitionIcEntry> {
+    ) -> Option<&TransitionIcEntry> {
         self.as_full()
-            .and_then(|ic| ic.lookup_transition(old_shape, proto, proto_epoch))
+            .and_then(|ic| ic.lookup_transition(old_shape, proto))
     }
 
     /// Looks up a cached prototype-chain setter without allocating.
@@ -919,10 +982,9 @@ impl IcSlot {
         &self,
         receiver_shape: ShapeId,
         expected_proto: Option<Handle>,
-        proto_epoch: u64,
-    ) -> Option<ProtoSetterIcEntry> {
+    ) -> Option<&ProtoSetterIcEntry> {
         self.as_full()
-            .and_then(|ic| ic.lookup_proto_setter(receiver_shape, expected_proto, proto_epoch))
+            .and_then(|ic| ic.lookup_proto_setter(receiver_shape, expected_proto))
     }
 
     /// Records a prototype-chain entry, promoting to [`IcSlot::Full`] on demand.

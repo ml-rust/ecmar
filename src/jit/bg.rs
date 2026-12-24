@@ -13,6 +13,7 @@ use crate::fxhash::FxHashMap;
 
 use crate::bytecode::FunctionProto;
 use crate::jit::cranelift::{DeoptSite, JitCompiler, ProtoView};
+use crate::vm::ValidityCellGuard;
 
 /// Maximum number of pending jobs retained in the global background compile queue.
 pub const MAX_BG_QUEUE_LEN: usize = 128;
@@ -81,8 +82,10 @@ pub struct BgCompileJob {
     pub callees: FxHashMap<u32, (FunctionProto, u32, usize, usize)>,
     /// Extra boxed local registers (e.g. lazily captured or active frame-boxed locals).
     pub extra_boxed: Box<[u16]>,
-    /// Owning VM's `proto_epoch` when the snapshot was captured.
-    pub proto_epoch: u64,
+    /// Owning VM's `scalar_repl_cell` snapshot for `emit_virtual_alloc` / inline object alloc.
+    pub scalar_repl_guard: ValidityCellGuard,
+    /// Owning VM's `String.prototype` validity cell snapshot for `charCodeAt` intrinsic.
+    pub string_proto_guard: Option<ValidityCellGuard>,
     /// `main.ic_epoch` when the snapshot was captured.
     pub ic_epoch: u32,
     /// Whether `Object.prototype` was clean when the snapshot was captured.
@@ -101,8 +104,6 @@ pub struct BgCompileResult {
     pub proto_gen: u32,
     /// `main.ic_epoch` at snapshot time.
     pub ic_epoch: u32,
-    /// Owning VM's `proto_epoch` at snapshot time.
-    pub proto_epoch: u64,
     /// Target VM's `main.live_proto_ics.as_ptr() as usize` at snapshot time.
     pub main_live_proto_ics_base: usize,
     /// Target VM's `(proto_id, proto_gen, live_proto_ics_base)` for every snapshotted callee.
@@ -111,6 +112,8 @@ pub struct BgCompileResult {
     pub compiled: Option<(Vec<u8>, Vec<u16>, Vec<DeoptSite>)>,
     /// Function `proto_id` constants embedded in the compiled machine code.
     pub embedded_proto_ids: Vec<u32>,
+    /// Exact `(cell, version)` dependencies recorded while compiling this job.
+    pub validity_cells: Vec<ValidityCellGuard>,
     /// Wall-clock compile time in nanoseconds.
     pub compile_ns: u64,
     /// `true` when the job was evicted from a full queue before compiling.
@@ -201,11 +204,11 @@ impl BgCompilePool {
                 optimize: evicted_job.optimize,
                 proto_gen: evicted_job.proto_gen,
                 ic_epoch: evicted_job.ic_epoch,
-                proto_epoch: evicted_job.proto_epoch,
                 main_live_proto_ics_base: evicted_job.main_live_proto_ics_base,
                 callee_live_bases: Vec::new(),
                 compiled: None,
                 embedded_proto_ids: Vec::new(),
+                validity_cells: Vec::new(),
                 compile_ns: 0,
                 evicted: true,
             });
@@ -307,22 +310,24 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         };
 
         let t0 = Instant::now();
-        let (compiled, embedded_proto_ids) = match compiler.compile_bytes_with_view(
+        let (compiled, embedded_proto_ids, validity_cells) = match compiler.compile_bytes_with_view(
             main_view,
             caller_proto_id,
             entry_pc,
             &job.extra_boxed,
             &lookup,
-            job.proto_epoch,
+            &job.scalar_repl_guard,
+            job.string_proto_guard.as_ref(),
             job.object_proto_clean,
             job.has_fuel_limit,
             job.optimize,
         ) {
-            Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids)) => (
+            Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids, validity_cells)) => (
                 Some((code_bytes, boxed_regs, deopt_sites)),
                 embedded_proto_ids,
+                validity_cells,
             ),
-            None => (None, Vec::new()),
+            None => (None, Vec::new(), Vec::new()),
         };
         let compile_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         dirty = true;
@@ -341,11 +346,11 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             optimize: job.optimize,
             proto_gen: job.proto_gen,
             ic_epoch: job.ic_epoch,
-            proto_epoch: job.proto_epoch,
             main_live_proto_ics_base: job.main_live_proto_ics_base,
             callee_live_bases,
             compiled,
             embedded_proto_ids,
+            validity_cells,
             compile_ns,
             evicted: false,
         };

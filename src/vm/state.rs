@@ -369,7 +369,7 @@ pub struct VmStats {
     pub jit_baseline_rejected: u64,
     /// Number of background compile jobs evicted from a full queue.
     pub jit_bg_evicted: u64,
-    /// Number of background compile jobs discarded due to `proto_epoch` invalidation.
+    /// Number of background compile jobs discarded due to validity-cell invalidation.
     pub jit_bg_proto_epoch_discards: u64,
     /// Number of failed JIT compilation attempts.
     pub jit_compile_failures: u64,
@@ -1012,8 +1012,18 @@ pub struct Vm {
     pub(crate) active_new_target: Option<JsValue>,
     /// Monotonic epoch incremented on every global mutation and GC run.
     pub(crate) global_epoch: u64,
-    /// Monotonic epoch incremented on prototype-chain mutation or IC weak-clear.
-    pub(crate) proto_epoch: u64,
+    /// Live count of allocated [`crate::vm::ValidityCell`] instances across VM and JIT code.
+    pub(crate) validity_cell_live_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Validity cell bytes currently accounted in `heap` external bytes.
+    pub(crate) accounted_validity_cell_bytes: usize,
+    /// Weak map from prototype handle to its validity cell and direct dependants.
+    pub(crate) proto_cells: FxHashMap<Handle, ProtoCellNode>,
+    /// Dedicated validity cell guarding `Object.prototype` and `Array.prototype` having
+    /// no setters or read-only data properties (scalar replacement / inline object alloc).
+    pub(crate) scalar_repl_cell: std::sync::Arc<crate::vm::ValidityCell>,
+    /// Version bumped only when a tracked prototype cell is invalidated or reclaimed;
+    /// used by the `for..in` snapshot register pair alongside the receiver's direct prototype.
+    pub(crate) for_in_proto_ver: u32,
     /// Bitmask of unmodified built-in iteration protocols (`ITER_INTACT_*`).
     /// Bit `ITER_GUARD_INIT` is set once watched prototypes have been flagged.
     pub(crate) iteration_intact: u8,
@@ -1028,15 +1038,15 @@ pub struct Vm {
     pub(crate) symbol_has_instance_str: Option<String>,
     /// Cached property key for `"prototype"`.
     pub(crate) prototype_key: crate::PropertyKey,
-    /// Last `proto_epoch` at which `RegExp.prototype[Symbol.replace]` was checked.
-    pub(crate) regexp_proto_replace_epoch: u64,
+    /// Last `regexp_proto` validity-cell version at which `RegExp.prototype[Symbol.replace]` was checked.
+    pub(crate) regexp_proto_replace_ver: u32,
     /// Whether `RegExp.prototype` defines a callable `[Symbol.replace]`.
     pub(crate) regexp_proto_has_custom_replace: bool,
-    /// Cached `(proto_epoch, is_clean)` result for `is_virtual_alloc_proto_clean`.
-    pub(crate) virtual_alloc_clean_cache: std::cell::Cell<(u64, bool)>,
-    /// Cached `(proto_epoch, is_clean)` result for `object_proto` having no enumerable keys
-    /// and no `Proxy` along its prototype chain.
-    pub(crate) for_in_object_proto_clean: std::cell::Cell<(u64, bool)>,
+    /// Cached `(scalar_repl_cell.version(), is_clean)` result for `is_virtual_alloc_proto_clean`.
+    pub(crate) virtual_alloc_clean_cache: std::cell::Cell<(u32, bool)>,
+    /// Cached `(object_proto_cell.version(), is_clean)` result for `object_proto` having no
+    /// enumerable keys and no `Proxy` along its prototype chain.
+    pub(crate) for_in_object_proto_clean: std::cell::Cell<(u32, bool)>,
     /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
     pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
     /// Native and host-registered callables.
@@ -1410,6 +1420,13 @@ pub(crate) struct JitTableEntry {
     pub(crate) used: bool,
 }
 
+/// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
+pub(crate) struct ProtoCellNode {
+    pub(crate) cell: std::sync::Arc<crate::vm::ValidityCell>,
+    /// Handles whose direct `[[Prototype]]` points to this handle (weak; pruned on GC).
+    pub(crate) dependants: Vec<Handle>,
+}
+
 /// Entry in `Vm::osr_unboxed_cache` / `Vm::osr_boxed_cache`.
 #[cfg(feature = "jit")]
 pub(crate) struct OsrCacheEntry {
@@ -1450,8 +1467,15 @@ impl Vm {
         let mut shapes = ShapeTable::new();
         let wk = crate::vm::wellknown::WellKnown::new(&mut shapes.atoms);
         let prototype_key = shapes.atoms.key("prototype");
+        let validity_cell_live_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scalar_repl_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(
+            std::sync::Arc::clone(&validity_cell_live_count),
+        ));
+        let mut heap = Heap::new(config.max_heap_bytes);
+        let initial_cell_bytes = crate::vm::VALIDITY_CELL_BYTES;
+        heap.add_external_bytes(initial_cell_bytes);
         Self {
-            heap: Heap::new(config.max_heap_bytes),
+            heap,
             shapes,
             wk,
             key_scratch: String::new(),
@@ -1482,7 +1506,11 @@ impl Vm {
             global_this_sealed: false,
             active_new_target: None,
             global_epoch: 1,
-            proto_epoch: 0,
+            validity_cell_live_count,
+            accounted_validity_cell_bytes: initial_cell_bytes,
+            proto_cells: FxHashMap::default(),
+            scalar_repl_cell,
+            for_in_proto_ver: 1,
             iteration_intact: 0,
             fast_array_iters: [crate::heap::FastArrayIter::default();
                 crate::heap::FAST_ARRAY_ITER_SLOTS],
@@ -1492,10 +1520,10 @@ impl Vm {
             symbol_has_instance_key: None,
             symbol_has_instance_str: None,
             prototype_key,
-            regexp_proto_replace_epoch: u64::MAX,
+            regexp_proto_replace_ver: 0,
             regexp_proto_has_custom_replace: false,
-            virtual_alloc_clean_cache: std::cell::Cell::new((u64::MAX, false)),
-            for_in_object_proto_clean: std::cell::Cell::new((u64::MAX, false)),
+            virtual_alloc_clean_cache: std::cell::Cell::new((0, false)),
+            for_in_object_proto_clean: std::cell::Cell::new((0, false)),
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
             free_natives: Vec::new(),
@@ -1986,29 +2014,48 @@ impl Vm {
 
     /// Sets a custom `[[Prototype]]` for a non-`Object` cell in `instance_protos`
     /// and marks the entry dirty so minor GC roots the newly written value.
-    /// Also updates header word 0 (`FAST_META_SLOW`) for `Array`, `Map`, and `Set`
-    /// so JIT fast paths reject custom prototypes in a single load.
+    /// Updates the custom `[[Prototype]]` side-table for a non-`Object` built-in instance,
+    /// updates header word 0 (`FAST_META_SLOW`) so JIT proto-IC fast paths reject custom
+    /// prototypes in a single load, and notifies validity cells if `obj` is itself a prototype.
     #[inline]
     pub(crate) fn set_instance_proto(&mut self, obj: Handle, proto: Option<Handle>) {
         let default_proto = match obj.kind() {
             HeapKind::Array => self.array_proto,
             HeapKind::Map => self.map_proto,
             HeapKind::Set => self.set_proto,
+            HeapKind::RegExp => self.regexp_proto,
+            HeapKind::DataView => self.data_view_proto,
+            HeapKind::Promise => self.promise_proto,
+            HeapKind::ArrayBuffer => self.array_buffer_proto,
+            HeapKind::SharedArrayBuffer => self.shared_array_buffer_proto,
+            HeapKind::WeakMap => self.weak_map_proto,
+            HeapKind::WeakSet => self.weak_set_proto,
+            HeapKind::WeakRef => self.weak_ref_proto,
+            HeapKind::FinalizationRegistry => self.finalization_registry_proto,
+            HeapKind::TypedArray => None,
             _ => {
-                self.instance_protos.insert(obj, proto);
+                let old_proto = self.instance_protos.insert(obj, proto).flatten();
                 if proto.is_some() {
                     self.dirty_instance_protos.insert(obj);
+                }
+                if old_proto != proto {
+                    self.on_set_prototype_of(obj, old_proto, proto);
                 }
                 return;
             }
         };
-        if proto == default_proto {
+        let old_proto = if self.instance_protos.contains_key(&obj) {
+            self.instance_protos.get(&obj).copied().flatten()
+        } else {
+            default_proto
+        };
+        if proto == default_proto && obj.kind() != HeapKind::TypedArray {
             self.instance_protos.remove(&obj);
             if !self.array_props.contains_key(&obj) {
                 match obj.kind() {
                     HeapKind::Array => self.heap.mark_array_fast(obj),
                     HeapKind::Map | HeapKind::Set => self.heap.mark_collection_fast(obj),
-                    _ => {}
+                    _ => self.heap.mark_builtin_fast(obj),
                 }
             }
         } else {
@@ -2019,8 +2066,11 @@ impl Vm {
             match obj.kind() {
                 HeapKind::Array => self.heap.mark_array_slow(obj),
                 HeapKind::Map | HeapKind::Set => self.heap.mark_collection_slow(obj),
-                _ => {}
+                _ => self.heap.mark_builtin_slow(obj),
             }
+        }
+        if old_proto != proto {
+            self.on_set_prototype_of(obj, old_proto, proto);
         }
     }
 
@@ -3505,7 +3555,6 @@ impl Vm {
                 let h = self.heap.alloc_object(self.object_proto)?;
                 self.native_props.insert(native_id, h);
                 self.mark_native_prop_dirty(native_id);
-                self.bump_proto_epoch();
                 h
             }
         };
@@ -4076,10 +4125,232 @@ impl Vm {
         }
     }
 
-    /// Advances `proto_epoch` to invalidate cached prototype-chain inline cache entries.
+    /// Returns the total approximate bytes held by live [`crate::vm::ValidityCell`] instances.
     #[inline]
-    pub(crate) fn bump_proto_epoch(&mut self) {
-        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+    pub fn validity_cell_bytes(&self) -> usize {
+        self.validity_cell_live_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            * crate::vm::VALIDITY_CELL_BYTES
+    }
+
+    /// Reconciles `heap`'s external-bytes total with [`Self::validity_cell_bytes`].
+    #[inline]
+    pub(crate) fn sync_validity_cell_bytes(&mut self) {
+        let cur = self.validity_cell_bytes();
+        let prev = self.accounted_validity_cell_bytes;
+        if cur > prev {
+            self.heap.add_external_bytes(cur - prev);
+            self.accounted_validity_cell_bytes = cur;
+        } else if prev > cur {
+            self.heap.sub_external_bytes(prev - cur);
+            self.accounted_validity_cell_bytes = cur;
+        }
+    }
+
+    /// Returns the direct `[[Prototype]]` handle of `h`, or `None` if null or unknown.
+    #[inline]
+    pub(crate) fn direct_proto_of(&self, h: Handle) -> Option<Handle> {
+        match h.kind() {
+            HeapKind::Object => self.heap.obj(h)?.proto(),
+            HeapKind::Function => self
+                .heap
+                .func(h)
+                .and_then(|f| f.proto())
+                .or(self.function_proto),
+            HeapKind::NativeFn => {
+                let nid = self.heap.native_fn(h)?.0;
+                if self.native_null_protos.contains(&nid) {
+                    None
+                } else {
+                    self.native_protos
+                        .get(&nid)
+                        .copied()
+                        .or(self.function_proto)
+                }
+            }
+            HeapKind::Array => self.effective_builtin_proto(h, self.array_proto),
+            HeapKind::Map => self.effective_builtin_proto(h, self.map_proto),
+            HeapKind::Set => self.effective_builtin_proto(h, self.set_proto),
+            HeapKind::RegExp => self.effective_builtin_proto(h, self.regexp_proto),
+            HeapKind::DataView => self.effective_builtin_proto(h, self.data_view_proto),
+            HeapKind::Promise => self.effective_builtin_proto(h, self.promise_proto),
+            HeapKind::ArrayBuffer => self.effective_builtin_proto(h, self.array_buffer_proto),
+            HeapKind::SharedArrayBuffer => {
+                self.effective_builtin_proto(h, self.shared_array_buffer_proto)
+            }
+            HeapKind::WeakMap => self.effective_builtin_proto(h, self.weak_map_proto),
+            HeapKind::WeakSet => self.effective_builtin_proto(h, self.weak_set_proto),
+            HeapKind::WeakRef => self.effective_builtin_proto(h, self.weak_ref_proto),
+            HeapKind::FinalizationRegistry => {
+                self.effective_builtin_proto(h, self.finalization_registry_proto)
+            }
+            HeapKind::TypedArray => self.instance_protos.get(&h).copied().flatten(),
+            _ => None,
+        }
+    }
+
+    /// Returns the existing [`crate::vm::ValidityCell`] for `proto` or allocates one,
+    /// registering `proto` in each ancestor prototype's `dependants` list (cycle-safe).
+    /// Creating a cell for an object becoming a prototype for the first time bumps NO cells.
+    pub(crate) fn validity_cell_for(
+        &mut self,
+        proto: Handle,
+    ) -> std::sync::Arc<crate::vm::ValidityCell> {
+        if let Some(node) = self.proto_cells.get(&proto) {
+            return std::sync::Arc::clone(&node.cell);
+        }
+        let cell = std::sync::Arc::new(crate::vm::ValidityCell::new(std::sync::Arc::clone(
+            &self.validity_cell_live_count,
+        )));
+        self.proto_cells.insert(
+            proto,
+            ProtoCellNode {
+                cell: std::sync::Arc::clone(&cell),
+                dependants: Vec::new(),
+            },
+        );
+        self.heap.mark_as_prototype(proto);
+        // Walk ancestors and register each node as a dependant of its direct prototype.
+        let mut child = proto;
+        let mut cur = self.direct_proto_of(child);
+        let mut visited = crate::fxhash::FxHashSet::default();
+        visited.insert(proto);
+        while let Some(parent) = cur {
+            if !visited.insert(parent) || visited.len() > 64 {
+                break;
+            }
+            let parent_existed = self.proto_cells.contains_key(&parent);
+            if !parent_existed {
+                let pcell = std::sync::Arc::new(crate::vm::ValidityCell::new(
+                    std::sync::Arc::clone(&self.validity_cell_live_count),
+                ));
+                self.proto_cells.insert(
+                    parent,
+                    ProtoCellNode {
+                        cell: pcell,
+                        dependants: vec![child],
+                    },
+                );
+                self.heap.mark_as_prototype(parent);
+            } else if let Some(pnode) = self.proto_cells.get_mut(&parent) {
+                if !pnode.dependants.contains(&child) {
+                    pnode.dependants.push(child);
+                }
+            }
+            if parent_existed {
+                break;
+            }
+            child = parent;
+            cur = self.direct_proto_of(child);
+        }
+        self.sync_validity_cell_bytes();
+        cell
+    }
+
+    /// Captures a [`crate::vm::ValidityCellGuard`] for `proto` (`None` returns `None`).
+    #[inline]
+    pub(crate) fn validity_cell_guard_for(
+        &mut self,
+        proto: Option<Handle>,
+    ) -> Option<crate::vm::ValidityCellGuard> {
+        let h = proto?;
+        let cell = self.validity_cell_for(h);
+        Some(crate::vm::ValidityCellGuard::capture(cell))
+    }
+
+    /// Captures a [`crate::vm::ValidityCellGuard`] for `self.scalar_repl_cell`.
+    #[inline]
+    #[cfg(feature = "jit")]
+    pub(crate) fn scalar_repl_guard(&self) -> crate::vm::ValidityCellGuard {
+        crate::vm::ValidityCellGuard::capture(std::sync::Arc::clone(&self.scalar_repl_cell))
+    }
+
+    /// Returns the validity cell for `String.prototype`, creating it on demand.
+    #[inline]
+    #[cfg(feature = "jit")]
+    pub(crate) fn string_proto_cell(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::vm::ValidityCell>> {
+        let sp = self.string_proto?;
+        Some(self.validity_cell_for(sp))
+    }
+
+    /// Bumps `for_in_proto_ver`, skipping `0`.
+    #[inline]
+    fn bump_for_in_proto_ver(&mut self) {
+        self.for_in_proto_ver = self.for_in_proto_ver.wrapping_add(1);
+        if self.for_in_proto_ver == 0 {
+            self.for_in_proto_ver = 1;
+        }
+    }
+
+    /// Invalidates `obj`'s validity cell and every transitive dependant via BFS (cycle-safe).
+    ///
+    /// Does nothing if `obj` is not tracked in `self.proto_cells` (except bumping
+    /// `scalar_repl_cell` if `obj` is `Object.prototype` or `Array.prototype`).
+    pub(crate) fn invalidate_proto(&mut self, obj: Handle) {
+        let is_scalar_owner =
+            Some(obj) == self.object_proto || Some(obj) == self.array_proto;
+        if !self.proto_cells.contains_key(&obj) {
+            if is_scalar_owner {
+                self.scalar_repl_cell.bump();
+            }
+            return;
+        }
+        let mut queue = VecDeque::new();
+        let mut visited = crate::fxhash::FxHashSet::default();
+        queue.push_back(obj);
+        visited.insert(obj);
+        let mut hit_scalar = is_scalar_owner;
+        while let Some(cur) = queue.pop_front() {
+            if Some(cur) == self.object_proto || Some(cur) == self.array_proto {
+                hit_scalar = true;
+            }
+            if let Some(node) = self.proto_cells.get(&cur) {
+                node.cell.bump();
+                for &dep in &node.dependants {
+                    if visited.insert(dep) {
+                        queue.push_back(dep);
+                    }
+                }
+            }
+        }
+        if hit_scalar {
+            self.scalar_repl_cell.bump();
+        }
+        self.bump_for_in_proto_ver();
+    }
+
+    /// Handles a `[[Prototype]]` change on `obj`.
+    ///
+    /// Does nothing if `obj` is not tracked in `self.proto_cells` (zero bumps for plain
+    /// objects that are nobody's prototype).
+    pub(crate) fn on_set_prototype_of(
+        &mut self,
+        obj: Handle,
+        old_proto: Option<Handle>,
+        new_proto: Option<Handle>,
+    ) {
+        if old_proto == new_proto {
+            return;
+        }
+        if !self.proto_cells.contains_key(&obj) {
+            return;
+        }
+        if let Some(old_p) = old_proto
+            && let Some(old_node) = self.proto_cells.get_mut(&old_p)
+        {
+            old_node.dependants.retain(|&d| d != obj);
+        }
+        if let Some(new_p) = new_proto {
+            let _ = self.validity_cell_for(new_p);
+            if let Some(new_node) = self.proto_cells.get_mut(&new_p)
+                && !new_node.dependants.contains(&obj)
+            {
+                new_node.dependants.push(obj);
+            }
+        }
+        self.invalidate_proto(obj);
     }
 
     /// `iteration_intact` bit: `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next` intact.
@@ -4093,10 +4364,11 @@ impl Vm {
     /// `iteration_intact` bit: watched prototypes have been flagged and bits initialized.
     pub(crate) const ITER_GUARD_INIT: u8 = 1 << 7;
 
-    /// Advances `proto_epoch` and recomputes `iteration_intact` when `handle` is watched.
+    /// Invalidates `handle`'s validity cell (if tracked) and updates `iteration_intact`
+    /// and `fn_call_bits`/`fn_apply_bits` when watched.
     #[inline]
     pub(crate) fn on_proto_mutated(&mut self, handle: Handle) {
-        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        self.invalidate_proto(handle);
         if self.heap.is_iter_watched(handle) {
             self.recompute_iteration_intact();
         }
@@ -4110,6 +4382,9 @@ impl Vm {
                     == Some(handle);
             if is_fp {
                 self.sync_fn_call_apply_bits();
+                if is_fp && handle != fp {
+                    self.invalidate_proto(fp);
+                }
             }
         }
     }
@@ -4472,8 +4747,8 @@ impl Vm {
                 self.mark_native_prop_dirty(nid);
                 if self.heap.is_prototype_cell(obj) {
                     self.heap.mark_as_prototype(bag);
+                    self.invalidate_proto(obj);
                 }
-                self.bump_proto_epoch();
                 Ok(bag)
             }
             crate::value::HeapKind::Function => {
@@ -4490,7 +4765,7 @@ impl Vm {
                 }
                 if self.heap.is_prototype_cell(obj) {
                     self.heap.mark_as_prototype(bag);
-                    self.bump_proto_epoch();
+                    self.invalidate_proto(obj);
                 }
                 Ok(bag)
             }
@@ -5380,7 +5655,7 @@ impl Vm {
     /// When anything changed, removes added keys, restores deleted/modified keys
     /// (including keys that were made non-configurable or objects that were frozen
     /// after the snapshot), restores the prototype and flags, and updates all
-    /// dependent VM/JIT caches (`proto_epoch`, `iteration_intact`,
+    /// dependent VM/JIT caches (validity cells, `iteration_intact`,
     /// `fn_call_bits`/`fn_apply_bits`, and `global_epoch` if targeting the global object).
     pub fn restore_own_properties(&mut self, snap: &OwnPropertySnapshot) -> EcmaResult<()> {
         fn same_value_bits(a: JsValue, b: JsValue) -> bool {
@@ -5537,7 +5812,7 @@ impl Vm {
             }
         }
 
-        self.bump_proto_epoch();
+        self.invalidate_proto(snap.target);
         self.recompute_iteration_intact();
         #[cfg(feature = "jit")]
         self.sync_fn_call_apply_bits();
@@ -6169,7 +6444,7 @@ impl Vm {
                         continue;
                     };
                     let proto_dead = ic.proto_entries()[..ic.proto_count()].iter().any(|slot| {
-                        slot.is_some_and(|entry| {
+                        slot.as_ref().is_some_and(|entry| {
                             let holder_dead = !self.heap.is_live(entry.holder_handle);
                             let expected_proto_dead =
                                 entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
@@ -6181,7 +6456,7 @@ impl Vm {
                         })
                     });
                     let setter_dead = ic.setter_entries()[..ic.setter_count()].iter().any(|slot| {
-                        slot.is_some_and(|entry| {
+                        slot.as_ref().is_some_and(|entry| {
                             let expected_proto_dead =
                                 entry.expected_proto.is_some_and(|h| !self.heap.is_live(h));
                             let setter_dead = entry
@@ -6195,7 +6470,7 @@ impl Vm {
                         ic.transition_entries()[..ic.transition_count()]
                             .iter()
                             .any(|slot| {
-                                slot.is_some_and(|entry| {
+                                slot.as_ref().is_some_and(|entry| {
                                     entry.proto.is_some_and(|h| !self.heap.is_live(h))
                                 })
                             });
@@ -6209,7 +6484,7 @@ impl Vm {
                 };
                 if clear_proto_or_setter {
                     if let Some(live) = proto.live_proto_ics.get_mut(ic_idx) {
-                        *live = crate::ic::LiveProtoIc::EMPTY;
+                        *live = crate::ic::LiveProtoIc::empty();
                     }
                     cleared_proto_ic = true;
                 }
@@ -6272,7 +6547,7 @@ impl Vm {
             for (_, ic) in &mut proto.instanceof_ics {
                 let n = ic.count as usize;
                 let has_dead = ic.entries[..n].iter().any(|slot| {
-                    slot.is_some_and(|entry| {
+                    slot.as_ref().is_some_and(|entry| {
                         let ctor_dead = JsValue::from_bits(entry.ctor_bits)
                             .as_handle()
                             .is_some_and(|h| !self.heap.is_live(h));
@@ -6340,9 +6615,24 @@ impl Vm {
         ic_young.clear();
         self.ic_young_protos = ic_young;
         self.clear_minor_root_dirty();
-        if cleared_proto_ic {
-            self.bump_proto_epoch();
+        let _ = cleared_proto_ic;
+        // Sweep weak `proto_cells`: bump and drop dead prototypes so reused handle slots
+        // can never match stale caches or compiled guards.
+        let mut bumped_dead_cell = false;
+        self.proto_cells.retain(|&h, node| {
+            if self.heap.is_live(h) {
+                node.dependants.retain(|d| self.heap.is_live(*d));
+                true
+            } else {
+                node.cell.bump();
+                bumped_dead_cell = true;
+                false
+            }
+        });
+        if bumped_dead_cell {
+            self.bump_for_in_proto_ver();
         }
+        self.sync_validity_cell_bytes();
         for (callback, held_value) in pending_finalizers {
             self.microtasks.push_back(Microtask::RunFinalizer {
                 callback,
@@ -6610,7 +6900,6 @@ impl Vm {
             self.free_protos.retain(|&p| (p as usize) < len);
             #[cfg(feature = "jit")]
             self.pinned_dead_protos.retain(|&p| (p as usize) < len);
-            self.bump_proto_epoch();
         }
         let _ = reclaimed_any;
     }

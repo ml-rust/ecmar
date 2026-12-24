@@ -218,8 +218,15 @@ pub struct DeoptSite {
     pub frames: Vec<DeoptFrame>,
 }
 
-/// Raw compiled machine-code bytes, boxed registers, deopt table, and embedded `proto_id`s.
-pub type CompiledBytes = (Vec<u8>, Vec<u16>, Vec<DeoptSite>, Vec<u32>);
+/// Raw compiled machine-code bytes, boxed registers, deopt table, embedded `proto_id`s,
+/// and recorded validity cell guards.
+pub type CompiledBytes = (
+    Vec<u8>,
+    Vec<u16>,
+    Vec<DeoptSite>,
+    Vec<u32>,
+    Vec<crate::vm::ValidityCellGuard>,
+);
 
 /// Native machine code compiled from an eligible [`FunctionProto`].
 #[derive(Debug)]
@@ -229,6 +236,7 @@ pub struct CompiledNativeFn {
     boxed_regs: Vec<u16>,
     deopt_sites: Vec<DeoptSite>,
     embedded_proto_ids: Box<[u32]>,
+    validity_cells: Box<[std::sync::Arc<crate::vm::ValidityCell>]>,
 }
 
 impl CompiledNativeFn {
@@ -288,6 +296,7 @@ impl CompiledNativeFn {
             boxed_regs,
             deopt_sites,
             embedded_proto_ids: Box::new([]),
+            validity_cells: Box::new([]),
         })
     }
 
@@ -295,6 +304,16 @@ impl CompiledNativeFn {
     #[inline]
     pub fn with_embedded_proto_ids(mut self, embedded_proto_ids: Vec<u32>) -> Self {
         self.embedded_proto_ids = embedded_proto_ids.into_boxed_slice();
+        self
+    }
+
+    /// Attaches the validity cells whose version pointers are baked into this machine code.
+    #[inline]
+    pub fn with_validity_cells(
+        mut self,
+        validity_cells: Vec<std::sync::Arc<crate::vm::ValidityCell>>,
+    ) -> Self {
+        self.validity_cells = validity_cells.into_boxed_slice();
         self
     }
 
@@ -497,7 +516,11 @@ impl JitCompiler {
         if !is_eligible(proto) {
             return None;
         }
-        self.compile_with_boxed(proto, &[], &[], 0, true, true, true, None)
+        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ));
+        let dummy_guard = crate::vm::ValidityCellGuard::capture(dummy_cell);
+        self.compile_with_boxed(proto, &[], &[], &dummy_guard, None, true, true, true, None)
     }
 
     /// Compiles `proto` with additional local registers `extra_boxed` forced to use heap cells
@@ -508,7 +531,8 @@ impl JitCompiler {
         proto: &FunctionProto,
         extra_boxed: &[u16],
         protos: &[FunctionProto],
-        cur_proto_epoch: u64,
+        scalar_repl_guard: &crate::vm::ValidityCellGuard,
+        string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
@@ -518,7 +542,8 @@ impl JitCompiler {
             proto,
             extra_boxed,
             protos,
-            cur_proto_epoch,
+            scalar_repl_guard,
+            string_proto_guard,
             object_proto_clean,
             has_fuel_limit,
             optimize,
@@ -534,7 +559,8 @@ impl JitCompiler {
         proto: &FunctionProto,
         extra_boxed: &[u16],
         protos: &[FunctionProto],
-        cur_proto_epoch: u64,
+        scalar_repl_guard: &crate::vm::ValidityCellGuard,
+        string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
@@ -549,14 +575,15 @@ impl JitCompiler {
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
         let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
-        let Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids)) = self
+        let Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids, validity_cells)) = self
             .compile_bytes_with_view(
                 ProtoView::from_live(proto),
                 caller_proto_id,
                 None,
                 extra_boxed,
                 &lookup,
-                cur_proto_epoch,
+                scalar_repl_guard,
+                string_proto_guard,
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
@@ -571,7 +598,9 @@ impl JitCompiler {
             deopt_sites,
             arena,
         ) {
-            CompileOutcome::Compiled(c) => c.with_embedded_proto_ids(embedded_proto_ids),
+            CompileOutcome::Compiled(c) => c
+                .with_embedded_proto_ids(embedded_proto_ids)
+                .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect()),
             CompileOutcome::Unsupported => return CompileOutcome::Unsupported,
             CompileOutcome::NoRoom => return CompileOutcome::NoRoom,
         };
@@ -593,7 +622,8 @@ impl JitCompiler {
         entry_pc: u32,
         initial_boxed: &[u16],
         protos: &[FunctionProto],
-        cur_proto_epoch: u64,
+        scalar_repl_guard: &crate::vm::ValidityCellGuard,
+        string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
@@ -604,7 +634,8 @@ impl JitCompiler {
             entry_pc,
             initial_boxed,
             protos,
-            cur_proto_epoch,
+            scalar_repl_guard,
+            string_proto_guard,
             object_proto_clean,
             has_fuel_limit,
             optimize,
@@ -621,7 +652,8 @@ impl JitCompiler {
         entry_pc: u32,
         initial_boxed: &[u16],
         protos: &[FunctionProto],
-        cur_proto_epoch: u64,
+        scalar_repl_guard: &crate::vm::ValidityCellGuard,
+        string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
@@ -633,14 +665,15 @@ impl JitCompiler {
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
         let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
-        let Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids)) = self
+        let Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids, validity_cells)) = self
             .compile_bytes_with_view(
                 ProtoView::from_live(proto),
                 caller_proto_id,
                 Some(entry_pc),
                 initial_boxed,
                 &lookup,
-                cur_proto_epoch,
+                scalar_repl_guard,
+                string_proto_guard,
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
@@ -655,7 +688,9 @@ impl JitCompiler {
             deopt_sites,
             arena,
         ) {
-            CompileOutcome::Compiled(c) => c.with_embedded_proto_ids(embedded_proto_ids),
+            CompileOutcome::Compiled(c) => c
+                .with_embedded_proto_ids(embedded_proto_ids)
+                .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect()),
             CompileOutcome::Unsupported => return CompileOutcome::Unsupported,
             CompileOutcome::NoRoom => return CompileOutcome::NoRoom,
         };
@@ -680,7 +715,8 @@ impl JitCompiler {
         entry_pc: Option<u32>,
         extra_boxed: &[u16],
         lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
-        cur_proto_epoch: u64,
+        scalar_repl_guard: &'a crate::vm::ValidityCellGuard,
+        string_proto_guard: Option<&'a crate::vm::ValidityCellGuard>,
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
@@ -699,18 +735,26 @@ impl JitCompiler {
             None => None,
         };
         let boxed_regs = collect_boxed_regs(main.proto, extra_boxed);
-        let (code_bytes, deopt_sites, embedded_proto_ids) = self.emit_machine_code(
-            main,
-            caller_proto_id,
-            osr_entry,
-            &boxed_regs,
-            lookup_callee,
-            cur_proto_epoch,
-            object_proto_clean,
-            has_fuel_limit,
-            optimize,
-        )?;
-        Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids))
+        let (code_bytes, deopt_sites, embedded_proto_ids, validity_cells) = self
+            .emit_machine_code(
+                main,
+                caller_proto_id,
+                osr_entry,
+                &boxed_regs,
+                lookup_callee,
+                scalar_repl_guard,
+                string_proto_guard,
+                object_proto_clean,
+                has_fuel_limit,
+                optimize,
+            )?;
+        Some((
+            code_bytes,
+            boxed_regs,
+            deopt_sites,
+            embedded_proto_ids,
+            validity_cells,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -721,11 +765,17 @@ impl JitCompiler {
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
         lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
-        cur_proto_epoch: u64,
+        scalar_repl_guard: &'a crate::vm::ValidityCellGuard,
+        string_proto_guard: Option<&'a crate::vm::ValidityCellGuard>,
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
-    ) -> Option<(Vec<u8>, Vec<DeoptSite>, Vec<u32>)> {
+    ) -> Option<(
+        Vec<u8>,
+        Vec<DeoptSite>,
+        Vec<u32>,
+        Vec<crate::vm::ValidityCellGuard>,
+    )> {
         self.ctx.clear();
         let isa = if optimize {
             self.isa.as_ref()
@@ -751,7 +801,8 @@ impl JitCompiler {
                 ptr_ty,
                 call_conv,
                 self.has_native_floor,
-                cur_proto_epoch,
+                scalar_repl_guard,
+                string_proto_guard,
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
@@ -762,7 +813,7 @@ impl JitCompiler {
             }
             out
         };
-        let Some((deopt_sites, embedded_proto_ids)) = ir_out else {
+        let Some((deopt_sites, embedded_proto_ids, validity_cells)) = ir_out else {
             self.fb_ctx = FunctionBuilderContext::new();
             return None;
         };
@@ -778,7 +829,7 @@ impl JitCompiler {
             self.shrink_buffers();
         }
         let code_bytes = code_bytes?;
-        Some((code_bytes, deopt_sites, embedded_proto_ids))
+        Some((code_bytes, deopt_sites, embedded_proto_ids, validity_cells))
     }
 }
 
@@ -1587,6 +1638,7 @@ struct IrState<'a> {
     caller_proto_id: u32,
     deopt_sites: std::cell::RefCell<Vec<DeoptSite>>,
     embedded_proto_ids: std::cell::RefCell<Vec<u32>>,
+    used_validity_cells: std::cell::RefCell<Vec<crate::vm::ValidityCellGuard>>,
     live_proto_ics_base: usize,
     live_proto_ics_len: usize,
     lookup_callee: &'a dyn Fn(u32) -> Option<ProtoView<'a>>,
@@ -1623,7 +1675,8 @@ struct IrState<'a> {
     virtual_allocs: VirtualAllocPlan,
     object_literal_inits: ObjectLiteralInitPlan,
     virtual_slot_vars: Vec<Variable>,
-    cur_proto_epoch: u64,
+    scalar_repl_guard: &'a crate::vm::ValidityCellGuard,
+    string_proto_guard: Option<&'a crate::vm::ValidityCellGuard>,
     current_deopt_rewind_pc: Cell<Option<u32>>,
     boxed_mask: Vec<bool>,
     live_at: Vec<RegSet>,
@@ -1670,6 +1723,16 @@ impl<'a> IrState<'a> {
         let id = sites.len() as u32;
         sites.push(DeoptSite { frames });
         id
+    }
+
+    fn record_validity_cell(&self, guard: &crate::vm::ValidityCellGuard) {
+        let mut cells = self.used_validity_cells.borrow_mut();
+        if !cells
+            .iter()
+            .any(|g| std::sync::Arc::ptr_eq(&g.cell, &guard.cell) && g.version == guard.version)
+        {
+            cells.push(guard.clone());
+        }
     }
 
     fn load_helper_fn(&self, builder: &mut FunctionBuilder<'_>, offset: usize) -> Value {
@@ -3597,11 +3660,16 @@ fn build_ir<'a>(
     ptr_ty: types::Type,
     call_conv: CallConv,
     has_native_floor: bool,
-    cur_proto_epoch: u64,
+    scalar_repl_guard: &'a crate::vm::ValidityCellGuard,
+    string_proto_guard: Option<&'a crate::vm::ValidityCellGuard>,
     object_proto_clean: bool,
     has_fuel_limit: bool,
     optimize: bool,
-) -> Option<(Vec<DeoptSite>, Vec<u32>)> {
+) -> Option<(
+    Vec<DeoptSite>,
+    Vec<u32>,
+    Vec<crate::vm::ValidityCellGuard>,
+)> {
     let proto = main.proto;
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -4017,6 +4085,7 @@ fn build_ir<'a>(
             crate::jit::record_embedded_proto_id(&mut ids, caller_proto_id);
             ids
         }),
+        used_validity_cells: std::cell::RefCell::new(Vec::new()),
         live_proto_ics_base: main.live_proto_ics_base,
         live_proto_ics_len: main.live_proto_ics_len,
         lookup_callee,
@@ -4051,7 +4120,8 @@ fn build_ir<'a>(
         virtual_allocs: ir_analysis.virtual_allocs,
         object_literal_inits: ir_analysis.object_literal_inits,
         virtual_slot_vars,
-        cur_proto_epoch,
+        scalar_repl_guard,
+        string_proto_guard,
         current_deopt_rewind_pc: Cell::new(None),
         boxed_mask,
         live_at,
@@ -4622,6 +4692,7 @@ fn build_ir<'a>(
     Some((
         state.deopt_sites.into_inner(),
         state.embedded_proto_ids.into_inner(),
+        state.used_validity_cells.into_inner(),
     ))
 }
 
@@ -5390,25 +5461,26 @@ fn emit_virtual_alloc(
     alloc_id: u16,
 ) -> Option<bool> {
     let alloc = *state.virtual_allocs.allocs.get(alloc_id as usize)?;
-    // Guard global prototype epoch so Object.prototype / Array.prototype mutations
+    // Guard `scalar_repl_cell` so Object.prototype / Array.prototype mutations
     // invalidate scalar replacement and deopt to the interpreter to invoke setters.
-    let epoch_ptr = builder.ins().load(
+    let ver_ptr = builder.ins().load(
         state.ptr_ty,
         MemFlagsData::trusted(),
         state.ctx_ptr,
-        offset_of!(JitContext, proto_epoch_ptr) as i32,
+        offset_of!(JitContext, scalar_repl_ver_ptr) as i32,
     );
-    let cur_epoch = builder
+    let cur_ver = builder
         .ins()
-        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
-    let want_epoch = builder
+        .load(types::I32, MemFlagsData::trusted(), ver_ptr, 0);
+    let want_ver = builder
         .ins()
-        .iconst(types::I64, state.cur_proto_epoch as i64);
-    let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
+        .iconst(types::I32, state.scalar_repl_guard.version as i64);
+    let ver_ok = builder.ins().icmp(IntCC::Equal, cur_ver, want_ver);
+    state.record_validity_cell(state.scalar_repl_guard);
     let ok_blk = builder.create_block();
     let deopt_blk = builder.create_block();
     builder.set_cold_block(deopt_blk);
-    builder.ins().brif(epoch_ok, ok_blk, &[], deopt_blk, &[]);
+    builder.ins().brif(ver_ok, ok_blk, &[], deopt_blk, &[]);
     builder.switch_to_block(deopt_blk);
     state.jump_deopt(builder, pc);
     builder.switch_to_block(ok_blk);
@@ -7431,29 +7503,45 @@ fn emit_inlined_pure_callee(
                             .then(|| callee_view.live_proto_ic_addr(ic_idx))
                             .flatten()
                             .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
-                        let epoch_ptr = builder.ins().load(
-                            state.ptr_ty,
-                            MemFlagsData::trusted(),
-                            state.ctx_ptr,
-                            offset_of!(JitContext, proto_epoch_ptr) as i32,
-                        );
-                        let cur_epoch =
-                            builder
-                                .ins()
-                                .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
-                        let want_epoch = if let Some(lp) = live_ic_ptr {
-                            builder.ins().load(
-                                types::I64,
+                        let ver_ok = if let Some(lp) = live_ic_ptr {
+                            let cell_ptr = builder.ins().load(
+                                state.ptr_ty,
                                 MemFlagsData::trusted(),
                                 lp,
-                                offset_of!(crate::ic::LiveProtoIc, proto_epoch) as i32,
-                            )
+                                offset_of!(crate::ic::LiveProtoIc, cell_ptr) as i32,
+                            );
+                            let cur_ver = builder.ins().load(
+                                types::I32,
+                                MemFlagsData::trusted(),
+                                cell_ptr,
+                                0,
+                            );
+                            let want_ver = builder.ins().load(
+                                types::I32,
+                                MemFlagsData::trusted(),
+                                lp,
+                                offset_of!(crate::ic::LiveProtoIc, expected_version) as i32,
+                            );
+                            builder.ins().icmp(IntCC::Equal, cur_ver, want_ver)
+                        } else if let Some(guard) = entry.cell.as_ref() {
+                            let cell_ptr = builder
+                                .ins()
+                                .iconst(state.ptr_ty, guard.version_ptr() as i64);
+                            let cur_ver = builder.ins().load(
+                                types::I32,
+                                MemFlagsData::trusted(),
+                                cell_ptr,
+                                0,
+                            );
+                            state.record_validity_cell(guard);
+                            builder
+                                .ins()
+                                .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64)
                         } else {
-                            builder.ins().iconst(types::I64, entry.proto_epoch as i64)
+                            builder.ins().iconst(types::I8, 1)
                         };
-                        let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
                         let recv_b = builder.create_block();
-                        builder.ins().brif(epoch_ok, recv_b, &[], slow_blk, &[]);
+                        builder.ins().brif(ver_ok, recv_b, &[], slow_blk, &[]);
                         builder.switch_to_block(recv_b);
                         let holder_check = builder.create_block();
                         match entry.receiver_kind {
@@ -7511,12 +7599,21 @@ fn emit_inlined_pure_callee(
                                 builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
                             }
                             crate::value::HeapKind::Array => {
-                                let shift_32 = builder.ins().iconst(types::I64, 32);
-                                let prefix = builder.ins().ushr(obj_v, shift_32);
-                                let want_prefix =
-                                    builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
-                                let prefix_ok =
-                                    builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                                let (_off, hdr) = emit_arena_kind_hdr(
+                                    builder,
+                                    state,
+                                    obj_v,
+                                    ARRAY_HANDLE_PREFIX,
+                                    slow_blk,
+                                );
+                                let shape = builder
+                                    .ins()
+                                    .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+                                let not_slow = builder.ins().icmp_imm_s(
+                                    IntCC::NotEqual,
+                                    shape,
+                                    i64::from(crate::heap::FAST_META_SLOW),
+                                );
                                 let props_len_ptr = builder.ins().load(
                                     state.ptr_ty,
                                     MemFlagsData::trusted(),
@@ -7530,7 +7627,7 @@ fn emit_inlined_pure_callee(
                                     0,
                                 );
                                 let no_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
-                                let ok = builder.ins().band(prefix_ok, no_props);
+                                let ok = builder.ins().band(not_slow, no_props);
                                 builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
                             }
                             crate::value::HeapKind::String => {
@@ -7548,12 +7645,21 @@ fn emit_inlined_pure_callee(
                                     } else {
                                         REGEXP_HANDLE_PREFIX
                                     };
-                                let shift_32 = builder.ins().iconst(types::I64, 32);
-                                let prefix = builder.ins().ushr(obj_v, shift_32);
-                                let want_prefix =
-                                    builder.ins().iconst(types::I64, want_kind_prefix);
-                                let prefix_ok =
-                                    builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                                let (_off, hdr) = emit_arena_kind_hdr(
+                                    builder,
+                                    state,
+                                    obj_v,
+                                    want_kind_prefix,
+                                    slow_blk,
+                                );
+                                let shape = builder
+                                    .ins()
+                                    .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+                                let not_slow = builder.ins().icmp_imm_s(
+                                    IntCC::NotEqual,
+                                    shape,
+                                    i64::from(crate::heap::FAST_META_SLOW),
+                                );
                                 let props_len_ptr = builder.ins().load(
                                     state.ptr_ty,
                                     MemFlagsData::trusted(),
@@ -7567,7 +7673,7 @@ fn emit_inlined_pure_callee(
                                     0,
                                 );
                                 let no_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
-                                let ok = builder.ins().band(prefix_ok, no_props);
+                                let ok = builder.ins().band(not_slow, no_props);
                                 builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
                             }
                             crate::value::HeapKind::TypedArray => {
@@ -9356,7 +9462,11 @@ fn emit_get_prop(
     if let Some(ic) = ic.and_then(|s| s.as_full()) {
         let count = ic.proto_count();
         for slot in &ic.proto_entries()[..count] {
-            let Some(e) = *slot else { continue };
+            let Some(e) = slot.as_ref() else { continue };
+            if !e.is_cell_valid() {
+                continue;
+            }
+            let e = e.clone();
             let kind_ok = matches!(
                 e.receiver_kind,
                 crate::value::HeapKind::Object
@@ -9397,10 +9507,7 @@ fn emit_get_prop(
             }
         }
     }
-    let poly_epoch = poly_proto_entries.iter().map(|e| e.proto_epoch).max();
-    if let Some(ep) = poly_epoch {
-        poly_proto_entries.retain(|e| e.proto_epoch == ep);
-    }
+    let has_poly_proto = !poly_proto_entries.is_empty();
     let use_poly_proto = if poly_proto_entries.len() >= 2 {
         poly_proto_entries
             .iter()
@@ -9420,7 +9527,7 @@ fn emit_get_prop(
     let proto_ic = if use_poly_proto {
         None
     } else {
-        poly_proto_entries.first().copied()
+        poly_proto_entries.first().cloned()
     };
     let has_any_proto = proto_ic.is_some() || use_poly_proto;
 
@@ -9829,26 +9936,38 @@ fn emit_get_prop(
         builder.ins().jump(own_miss_block, &[]);
     }
 
-    if use_poly_proto && let Some(ep) = poly_epoch {
+    if use_poly_proto && has_poly_proto {
         if let Some(pb) = proto_block {
             builder.switch_to_block(pb);
         }
-        // 1. Check global prototype epoch once for all cached entries.
-        let epoch_ptr = builder.ins().load(
-            state.ptr_ty,
-            MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, proto_epoch_ptr) as i32,
-        );
-        let cur_epoch = builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
-        let want_epoch = builder.ins().iconst(types::I64, ep as i64);
-        let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
+        // 1. Check deduplicated validity cells for all cached entries.
+        let mut cell_ok = builder.ins().iconst(types::I8, 1);
+        let mut checked_cells: Vec<crate::vm::ValidityCellGuard> = Vec::new();
+        for e in &poly_proto_entries {
+            if let Some(guard) = e.cell.as_ref()
+                && !checked_cells.iter().any(|g| {
+                    std::sync::Arc::ptr_eq(&g.cell, &guard.cell) && g.version == guard.version
+                })
+            {
+                let cell_ptr = builder
+                    .ins()
+                    .iconst(state.ptr_ty, guard.version_ptr() as i64);
+                let cur_ver =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                let eq = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
+                cell_ok = builder.ins().band(cell_ok, eq);
+                state.record_validity_cell(guard);
+                checked_cells.push(guard.clone());
+            }
+        }
         let recv_check = builder.create_block();
         builder
             .ins()
-            .brif(epoch_ok, recv_check, &[], slow_block, &[]);
+            .brif(cell_ok, recv_check, &[], slow_block, &[]);
 
         builder.switch_to_block(recv_check);
         let (_recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
@@ -10013,13 +10132,23 @@ fn emit_get_prop(
         .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
 
         if let Some(lp) = live_ic_ptr {
-            let live_epoch = builder.ins().load(
-                types::I64,
+            let live_cell_ptr = builder.ins().load(
+                state.ptr_ty,
                 MemFlagsData::trusted(),
                 lp,
-                offset_of!(crate::ic::LiveProtoIc, proto_epoch) as i32,
+                offset_of!(crate::ic::LiveProtoIc, cell_ptr) as i32,
             );
-            let live_epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, live_epoch);
+            let live_cur_ver =
+                builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), live_cell_ptr, 0);
+            let live_exp_ver = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                lp,
+                offset_of!(crate::ic::LiveProtoIc, expected_version) as i32,
+            );
+            let live_epoch_ok = builder.ins().icmp(IntCC::Equal, live_cur_ver, live_exp_ver);
             let live_shape = builder.ins().load(
                 types::I32,
                 MemFlagsData::trusted(),
@@ -10334,31 +10463,42 @@ fn emit_get_prop(
             .flatten()
             .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
 
-        // 1. Check global prototype epoch.
-        let epoch_ptr = builder.ins().load(
-            state.ptr_ty,
-            MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, proto_epoch_ptr) as i32,
-        );
-        let cur_epoch = builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
-        let want_epoch = if let Some(lp) = live_ic_ptr {
-            builder.ins().load(
-                types::I64,
+        // 1. Check validity cell version (via LiveProtoIc or baked cell pointer).
+        let ver_ok = if let Some(lp) = live_ic_ptr {
+            let cell_ptr = builder.ins().load(
+                state.ptr_ty,
                 MemFlagsData::trusted(),
                 lp,
-                offset_of!(crate::ic::LiveProtoIc, proto_epoch) as i32,
-            )
+                offset_of!(crate::ic::LiveProtoIc, cell_ptr) as i32,
+            );
+            let cur_ver = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+            let want_ver = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                lp,
+                offset_of!(crate::ic::LiveProtoIc, expected_version) as i32,
+            );
+            builder.ins().icmp(IntCC::Equal, cur_ver, want_ver)
+        } else if let Some(guard) = entry.cell.as_ref() {
+            let cell_ptr = builder
+                .ins()
+                .iconst(state.ptr_ty, guard.version_ptr() as i64);
+            let cur_ver = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+            state.record_validity_cell(guard);
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64)
         } else {
-            builder.ins().iconst(types::I64, entry.proto_epoch as i64)
+            builder.ins().iconst(types::I8, 1)
         };
-        let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
         let recv_check = builder.create_block();
         builder
             .ins()
-            .brif(epoch_ok, recv_check, &[], slow_block, &[]);
+            .brif(ver_ok, recv_check, &[], slow_block, &[]);
 
         builder.switch_to_block(recv_check);
         let holder_check = builder.create_block();
@@ -10498,10 +10638,22 @@ fn emit_get_prop(
             }
             kind => {
                 if let Some(want_kind_prefix) = builtin_proto_handle_prefix(kind) {
-                    let shift_32 = builder.ins().iconst(types::I64, 32);
-                    let prefix = builder.ins().ushr(obj_v, shift_32);
-                    let want_prefix = builder.ins().iconst(types::I64, want_kind_prefix);
-                    let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                    let (_recv_off, recv_hdr) = emit_arena_kind_hdr(
+                        builder,
+                        state,
+                        obj_v,
+                        want_kind_prefix,
+                        slow_block,
+                    );
+                    let shape =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), recv_hdr, 0);
+                    let not_slow = builder.ins().icmp_imm_s(
+                        IntCC::NotEqual,
+                        shape,
+                        i64::from(crate::heap::FAST_META_SLOW),
+                    );
                     let props_len_ptr = builder.ins().load(
                         state.ptr_ty,
                         MemFlagsData::trusted(),
@@ -10513,7 +10665,7 @@ fn emit_get_prop(
                             .ins()
                             .load(types::I64, MemFlagsData::trusted(), props_len_ptr, 0);
                     let no_array_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
-                    let recv_ok = builder.ins().band(prefix_ok, no_array_props);
+                    let recv_ok = builder.ins().band(not_slow, no_array_props);
                     builder
                         .ins()
                         .brif(recv_ok, holder_check, &[], slow_block, &[]);
@@ -10966,27 +11118,27 @@ fn emit_get_super_prop_ic(
     builder.set_cold_block(slow_block);
     let done_block = builder.create_block();
 
-    // 1. Check global prototype epoch against live IC slot.
-    let epoch_ptr = builder.ins().load(
+    // 1. Check validity cell version against live IC slot.
+    let cell_ptr = builder.ins().load(
         state.ptr_ty,
         MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, proto_epoch_ptr) as i32,
+        lp,
+        offset_of!(crate::ic::LiveProtoIc, cell_ptr) as i32,
     );
-    let cur_epoch = builder
+    let cur_ver = builder
         .ins()
-        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
-    let want_epoch = builder.ins().load(
-        types::I64,
+        .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+    let want_ver = builder.ins().load(
+        types::I32,
         MemFlagsData::trusted(),
         lp,
-        offset_of!(crate::ic::LiveProtoIc, proto_epoch) as i32,
+        offset_of!(crate::ic::LiveProtoIc, expected_version) as i32,
     );
-    let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
+    let ver_ok = builder.ins().icmp(IntCC::Equal, cur_ver, want_ver);
     let recv_check = builder.create_block();
     builder
         .ins()
-        .brif(epoch_ok, recv_check, &[], slow_block, &[]);
+        .brif(ver_ok, recv_check, &[], slow_block, &[]);
 
     // 2. Guard home is a non-dict Object matching cached shape and direct proto.
     builder.switch_to_block(recv_check);
@@ -11218,29 +11370,26 @@ fn emit_set_prop(
     let mut poly_transition_entries: Vec<crate::ic::TransitionIcEntry> = Vec::new();
     if let Some(ic) = ic.and_then(|s| s.as_full()) {
         for slot in &ic.transition_entries()[..ic.transition_count()] {
-            if let Some(e) = *slot {
-                poly_transition_entries.push(e);
+            if let Some(e) = slot.as_ref()
+                && e.is_cell_valid()
+            {
+                poly_transition_entries.push(e.clone());
             }
         }
     }
-    let transition_epoch = poly_transition_entries.iter().map(|e| e.proto_epoch).max();
-    if let Some(ep) = transition_epoch {
-        poly_transition_entries.retain(|e| e.proto_epoch == ep);
-    }
+    let has_transitions = !poly_transition_entries.is_empty();
     let mut poly_setter_entries: Vec<crate::ic::ProtoSetterIcEntry> = Vec::new();
     if !define_own && let Some(ic) = ic.and_then(|s| s.as_full()) {
         for slot in &ic.setter_entries()[..ic.setter_count()] {
-            if let Some(e) = *slot
+            if let Some(e) = slot.as_ref()
                 && e.setter_proto_id.is_some()
+                && e.is_cell_valid()
             {
-                poly_setter_entries.push(e);
+                poly_setter_entries.push(e.clone());
             }
         }
     }
-    let setter_epoch = poly_setter_entries.iter().map(|e| e.proto_epoch).max();
-    if let Some(ep) = setter_epoch {
-        poly_setter_entries.retain(|e| e.proto_epoch == ep);
-    }
+    let has_setters = !poly_setter_entries.is_empty();
 
     // Reuse an existing shape fact when `DICT_MODE | IS_PROTOTYPE | FROZEN` were all verified 0.
     if !ic_entries.is_empty()
@@ -11430,22 +11579,35 @@ fn emit_set_prop(
             builder.switch_to_block(next_check);
         }
 
-        if let Some(tr_ep) = transition_epoch {
-            let epoch_ptr = builder.ins().load(
-                state.ptr_ty,
-                MemFlagsData::trusted(),
-                state.ctx_ptr,
-                offset_of!(JitContext, proto_epoch_ptr) as i32,
-            );
-            let live_epoch = builder
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
-            let want_epoch = builder.ins().iconst(types::I64, tr_ep as i64);
-            let epoch_ok = builder.ins().icmp(IntCC::Equal, live_epoch, want_epoch);
+        if has_transitions {
+            let mut cell_ok = builder.ins().iconst(types::I8, 1);
+            let mut checked_cells: Vec<crate::vm::ValidityCellGuard> = Vec::new();
+            for tr in &poly_transition_entries {
+                if let Some(guard) = tr.cell.as_ref()
+                    && !checked_cells.iter().any(|g| {
+                        std::sync::Arc::ptr_eq(&g.cell, &guard.cell) && g.version == guard.version
+                    })
+                {
+                    let cell_ptr = builder
+                        .ins()
+                        .iconst(state.ptr_ty, guard.version_ptr() as i64);
+                    let cur_ver =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                    let eq = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
+                    cell_ok = builder.ins().band(cell_ok, eq);
+                    state.record_validity_cell(guard);
+                    checked_cells.push(guard.clone());
+                }
+            }
+            let want_epoch = builder.ins().iconst(types::I64, 0);
             let tr_dispatch_block = builder.create_block();
             builder
                 .ins()
-                .brif(epoch_ok, tr_dispatch_block, &[], own_miss_block, &[]);
+                .brif(cell_ok, tr_dispatch_block, &[], own_miss_block, &[]);
 
             builder.switch_to_block(tr_dispatch_block);
             let actual_proto = builder
@@ -11549,25 +11711,37 @@ fn emit_set_prop(
         }
     }
 
-    if let Some(ep) = setter_epoch {
+    if has_setters {
         if let Some(sb) = setter_block {
             builder.switch_to_block(sb);
         }
-        let epoch_ptr = builder.ins().load(
-            state.ptr_ty,
-            MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, proto_epoch_ptr) as i32,
-        );
-        let cur_epoch = builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
-        let want_epoch = builder.ins().iconst(types::I64, ep as i64);
-        let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
+        let mut cell_ok = builder.ins().iconst(types::I8, 1);
+        let mut checked_cells: Vec<crate::vm::ValidityCellGuard> = Vec::new();
+        for e in &poly_setter_entries {
+            if let Some(guard) = e.cell.as_ref()
+                && !checked_cells.iter().any(|g| {
+                    std::sync::Arc::ptr_eq(&g.cell, &guard.cell) && g.version == guard.version
+                })
+            {
+                let cell_ptr = builder
+                    .ins()
+                    .iconst(state.ptr_ty, guard.version_ptr() as i64);
+                let cur_ver =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                let eq = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
+                cell_ok = builder.ins().band(cell_ok, eq);
+                state.record_validity_cell(guard);
+                checked_cells.push(guard.clone());
+            }
+        }
         let recv_check = builder.create_block();
         builder
             .ins()
-            .brif(epoch_ok, recv_check, &[], slow_block, &[]);
+            .brif(cell_ok, recv_check, &[], slow_block, &[]);
 
         builder.switch_to_block(recv_check);
         let (_recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
@@ -13864,20 +14038,24 @@ fn emit_fused_string_char_at_char_code_at(
     builder.set_cold_block(slow_blk);
     let done_blk = builder.create_block();
 
-    // Guard proto_epoch == state.cur_proto_epoch (so String.prototype.charCodeAt isn't patched).
-    let epoch_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, proto_epoch_ptr) as i32,
-    );
-    let cur_epoch = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
-    let want_epoch = builder
-        .ins()
-        .iconst(types::I64, state.cur_proto_epoch as i64);
-    let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
+    // Guard `String.prototype` validity cell (so String.prototype.charCodeAt isn't patched).
+    let epoch_ok = if let Some(sp_guard) = state.string_proto_guard {
+        let ver_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, string_proto_ver_ptr) as i32,
+        );
+        let cur_ver = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), ver_ptr, 0);
+        state.record_validity_cell(sp_guard);
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, cur_ver, sp_guard.version as i64)
+    } else {
+        builder.ins().iconst(types::I8, 0)
+    };
 
     // Guard callee == ctx.builtin_fn_bits[BuiltinId::StringCharAt] && != 0.
     let b_off = (offset_of!(JitContext, builtin_fn_bits)
@@ -17154,7 +17332,11 @@ mod tests {
         let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
-        let proto_epoch_ptr = std::ptr::addr_of!(vm.proto_epoch);
+        let scalar_repl_ver_ptr = vm.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(vm.for_in_proto_ver);
+        let string_proto_ver_ptr = vm
+            .string_proto_cell()
+            .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
         let array_props_len_ptr = std::ptr::addr_of!(vm.array_props_len);
         vm.ensure_jit_reg_headroom();
         let direct_targets_ptr = vm.jit_direct_targets.as_ptr();
@@ -17182,7 +17364,9 @@ mod tests {
             inline_slots_ptr,
             slot_gen_ptr,
             global_epoch_ptr,
-            proto_epoch_ptr,
+            scalar_repl_ver_ptr,
+            for_in_ver_ptr,
+            string_proto_ver_ptr,
             array_props_len_ptr,
             global_ics_ptr,
             global_ics_len,
@@ -17267,8 +17451,22 @@ mod tests {
         });
         let protos = vec![caller, callee];
         let mut compiler = JitCompiler::new().expect("create compiler");
+        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ));
+        let dummy_guard = crate::vm::ValidityCellGuard::capture(dummy_cell);
         let compiled = compiler
-            .compile_with_boxed(&protos[0], &[], &protos, 0, true, false, true, None)
+            .compile_with_boxed(
+                &protos[0],
+                &[],
+                &protos,
+                &dummy_guard,
+                None,
+                true,
+                false,
+                true,
+                None,
+            )
             .expect("compile caller with inlined callee");
         assert!(
             compiled.deopt_sites().iter().any(|s| {
@@ -17592,7 +17790,11 @@ mod tests {
         let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
-        let proto_epoch_ptr = std::ptr::addr_of!(vm.proto_epoch);
+        let scalar_repl_ver_ptr = vm.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(vm.for_in_proto_ver);
+        let string_proto_ver_ptr = vm
+            .string_proto_cell()
+            .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
         let array_props_len_ptr = std::ptr::addr_of!(vm.array_props_len);
         vm.ensure_jit_reg_headroom();
         let direct_targets_ptr = vm.jit_direct_targets.as_ptr();
@@ -17624,7 +17826,9 @@ mod tests {
             inline_slots_ptr,
             slot_gen_ptr,
             global_epoch_ptr,
-            proto_epoch_ptr,
+            scalar_repl_ver_ptr,
+            for_in_ver_ptr,
+            string_proto_ver_ptr,
             array_props_len_ptr,
             global_ics_ptr,
             global_ics_len,

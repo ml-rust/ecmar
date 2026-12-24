@@ -445,7 +445,6 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
                 let h = vm.heap.alloc_object(vm.object_proto)?;
                 vm.native_props.insert(nid, h);
                 vm.mark_native_prop_dirty(nid);
-                vm.bump_proto_epoch();
                 h
             }
         };
@@ -469,7 +468,6 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
                 let h = vm.heap.alloc_object(vm.object_proto)?;
                 vm.native_props.insert(nid, h);
                 vm.mark_native_prop_dirty(nid);
-                vm.bump_proto_epoch();
                 h
             }
         };
@@ -626,7 +624,6 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         vm.globals
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
-    vm.bump_proto_epoch();
 
     Ok(())
 }

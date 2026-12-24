@@ -1027,7 +1027,7 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         vm.native_null_protos.insert(id.0);
     }
     // Brand-new bound function has never been exposed to JS, so no IC can cache a
-    // prototype lookup on it; allocate its prop bag without bumping global proto_epoch.
+    // prototype lookup on it; allocate its prop bag without invalidating prototype cells.
     let bag = vm.heap.alloc_object(vm.object_proto)?;
     vm.native_props.insert(id.0, bag);
     vm.mark_native_prop_dirty(id.0);
@@ -4810,7 +4810,10 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
         if let Some(p) = proto {
             vm.mark_proto_chain_as_prototype(p);
         }
-        vm.on_proto_mutated(th);
+        vm.on_set_prototype_of(th, cur_proto, proto);
+        if vm.heap.is_iter_watched(th) {
+            vm.recompute_iteration_intact();
+        }
         let mut dirty_native_proto = None;
         let mut record_instance_proto = false;
         match vm.heap.cell_mut(th) {

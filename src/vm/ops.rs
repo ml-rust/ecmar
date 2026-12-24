@@ -525,7 +525,7 @@ impl Vm {
 
     #[inline]
     fn match_proto_ic_receiver(&self, entry: &crate::ic::ProtoIcEntry, handle: Handle) -> bool {
-        if entry.proto_epoch != self.proto_epoch || entry.receiver_kind != handle.kind() {
+        if entry.receiver_kind != handle.kind() || !entry.is_cell_valid() {
             return false;
         }
         match handle.kind() {
@@ -536,8 +536,15 @@ impl Vm {
                         && o.shape() == entry.receiver_shape
                         && o.proto() == entry.expected_proto
             ),
-            HeapKind::Array | HeapKind::RegExp => {
-                self.array_props_len == 0 || !self.array_props.contains_key(&handle)
+            HeapKind::Array => {
+                (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                    && self.effective_builtin_proto(handle, self.array_proto)
+                        == entry.expected_proto
+            }
+            HeapKind::RegExp => {
+                (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                    && self.effective_builtin_proto(handle, self.regexp_proto)
+                        == entry.expected_proto
             }
             HeapKind::DataView => {
                 self.instance_protos.is_empty()
@@ -688,15 +695,15 @@ impl Vm {
         handle: Handle,
         proto_id: u32,
         ic_idx: u16,
-    ) -> Option<crate::ic::ProtoIcEntry> {
+    ) -> Option<&crate::ic::ProtoIcEntry> {
         let ic = self
             .protos
             .get(proto_id as usize)
             .and_then(|p| p.ic(ic_idx as usize))?;
         let count = ic.proto_count();
         for slot in &ic.proto_entries()[..count] {
-            if let Some(entry) = *slot
-                && self.match_proto_ic_receiver(&entry, handle)
+            if let Some(entry) = slot.as_ref()
+                && self.match_proto_ic_receiver(entry, handle)
             {
                 return Some(entry);
             }
@@ -712,17 +719,15 @@ impl Vm {
         proto_id: u32,
         ic_idx: u16,
     ) -> Option<EcmaResult<JsValue>> {
-        let entry = self.find_matching_proto_ic(handle, proto_id, ic_idx)?;
-        let getter = entry.getter?;
-        if !self
-            .heap
-            .obj(entry.holder_handle)
-            .is_some_and(|h| !h.is_dict())
-        {
+        let (getter, holder_handle, fast_getter_id) = {
+            let entry = self.find_matching_proto_ic(handle, proto_id, ic_idx)?;
+            (entry.getter?, entry.holder_handle, entry.fast_getter_id)
+        };
+        if !self.heap.obj(holder_handle).is_some_and(|h| !h.is_dict()) {
             return None;
         }
         self.stats.ic_hits += 1;
-        if let Some(fg_id) = entry.fast_getter_id
+        if let Some(fg_id) = fast_getter_id
             && let Some(spec) = self.fast_getters.get(fg_id as usize)
         {
             let func = spec.func;
@@ -755,40 +760,41 @@ impl Vm {
         proto_id: u32,
         ic_idx: u16,
     ) -> Option<JsValue> {
-        let entry = self.find_matching_proto_ic(handle, proto_id, ic_idx)?;
-        if entry.getter.is_some() {
-            return None;
-        }
-        let val = if entry.receiver_kind == HeapKind::Function
-            && entry.holder_handle.kind() == HeapKind::Function
+        let (receiver_kind, receiver_shape, holder_handle, holder_slot) = {
+            let entry = self.find_matching_proto_ic(handle, proto_id, ic_idx)?;
+            if entry.getter.is_some() {
+                return None;
+            }
+            (
+                entry.receiver_kind,
+                entry.receiver_shape,
+                entry.holder_handle,
+                entry.holder_slot,
+            )
+        };
+        let val = if receiver_kind == HeapKind::Function
+            && holder_handle.kind() == HeapKind::Function
         {
             let bag = self.heap.func(handle)?.props()?;
             let bag_obj = self.heap.obj(bag)?;
-            if bag_obj.is_dict() || bag_obj.shape() != entry.receiver_shape {
+            if bag_obj.is_dict() || bag_obj.shape() != receiver_shape {
                 return None;
             }
             if bag_obj.shape().has_accessor()
-                && self
-                    .shapes
-                    .slot_attrs(bag_obj.shape(), entry.holder_slot)
-                    .is_accessor()
+                && self.shapes.slot_attrs(bag_obj.shape(), holder_slot).is_accessor()
             {
                 return None;
             }
-            self.heap.get_object_slot(bag, entry.holder_slot)?
+            self.heap.get_object_slot(bag, holder_slot)?
         } else {
-            match self.heap.obj(entry.holder_handle) {
+            match self.heap.obj(holder_handle) {
                 Some(h) if !h.is_dict() => {
                     if h.shape().has_accessor()
-                        && self
-                            .shapes
-                            .slot_attrs(h.shape(), entry.holder_slot)
-                            .is_accessor()
+                        && self.shapes.slot_attrs(h.shape(), holder_slot).is_accessor()
                     {
                         return None;
                     }
-                    self.heap
-                        .get_object_slot(entry.holder_handle, entry.holder_slot)?
+                    self.heap.get_object_slot(holder_handle, holder_slot)?
                 }
                 _ => return None,
             }
@@ -819,7 +825,7 @@ impl Vm {
             getter_proto_id: None,
             getter_has_context: false,
             fast_getter_id: None,
-            proto_epoch: self.proto_epoch,
+            cell: self.validity_cell_guard_for(fn_proto),
         };
         let mut ext_delta = 0usize;
         let recorded = if let Some(proto) = self.protos.get_mut(proto_id as usize)
@@ -878,6 +884,7 @@ impl Vm {
             },
             _ => (None, false, None),
         };
+        let cell = self.validity_cell_guard_for(expected_proto);
         let entry = crate::ic::ProtoIcEntry {
             receiver_kind: handle.kind(),
             receiver_shape,
@@ -888,15 +895,31 @@ impl Vm {
             getter_proto_id,
             getter_has_context,
             fast_getter_id,
-            proto_epoch: self.proto_epoch,
+            cell,
         };
+        let new_live = if entry.receiver_kind == HeapKind::Object && !entry.getter_has_context {
+            crate::ic::LiveProtoIc::from_entry(&entry)
+        } else {
+            crate::ic::LiveProtoIc::empty()
+        };
+        let is_obj_plain_getter =
+            entry.receiver_kind == HeapKind::Object && !entry.getter_has_context;
+        let entry_sig = (entry.receiver_kind, entry.getter.is_some(), false);
         let mut recorded_proto_ic = false;
         let mut ext_delta = 0usize;
         if let Some(proto) = self.protos.get_mut(proto_id as usize) {
-            let (prev_count, prev_entry) = proto
-                .ic(ic_idx as usize)
-                .map_or((0, None), |ic| (ic.proto_count(), ic.proto_entry()));
-            let prev_live = proto.live_proto_ics.get(ic_idx as usize).copied();
+            let (prev_count, prev_sig) = proto.ic(ic_idx as usize).map_or((0, None), |ic| {
+                (
+                    ic.proto_count(),
+                    ic.proto_entry()
+                        .map(|e| (e.receiver_kind, e.getter.is_some(), e.getter_has_context)),
+                )
+            });
+            let prev_live_ok = proto.live_proto_ics.get(ic_idx as usize).is_some_and(|p| {
+                p.expected_version != u32::MAX
+                    && p.getter_proto_id == new_live.getter_proto_id
+                    && p.fast_getter_id == new_live.fast_getter_id
+            });
             let recorded = if let Some((ic, ic_delta)) = proto.ic_mut_with_delta(ic_idx as usize) {
                 ext_delta += ic_delta;
                 ic.record_proto(entry)
@@ -907,30 +930,16 @@ impl Vm {
                 ext_delta += proto.ensure_live_proto_ics();
                 recorded_proto_ic = true;
                 let new_count = proto.ic(ic_idx as usize).map_or(0, |ic| ic.proto_count());
-                let new_live =
-                    if entry.receiver_kind == HeapKind::Object && !entry.getter_has_context {
-                        crate::ic::LiveProtoIc::from_entry(&entry)
-                    } else {
-                        crate::ic::LiveProtoIc::EMPTY
-                    };
                 let in_place_live_update = prev_count == 1
                     && new_count == 1
-                    && entry.receiver_kind == HeapKind::Object
-                    && !entry.getter_has_context
-                    && prev_live.is_some_and(|p| {
-                        p.proto_epoch != u64::MAX
-                            && p.getter_proto_id == new_live.getter_proto_id
-                            && p.fast_getter_id == new_live.fast_getter_id
-                    })
-                    && new_live.proto_epoch != u64::MAX
-                    && prev_entry
-                        .map(|e| (e.receiver_kind, e.getter.is_some(), e.getter_has_context))
-                        == Some((entry.receiver_kind, entry.getter.is_some(), false));
+                    && is_obj_plain_getter
+                    && prev_live_ok
+                    && new_live.expected_version != u32::MAX
+                    && prev_sig == Some(entry_sig);
                 let full_live_refresh = prev_count == crate::ic::MAX_POLY_ENTRIES
                     && new_count == crate::ic::MAX_POLY_ENTRIES
-                    && entry.receiver_kind == HeapKind::Object
-                    && !entry.getter_has_context
-                    && new_live.proto_epoch != u64::MAX;
+                    && is_obj_plain_getter
+                    && new_live.expected_version != u32::MAX;
                 if let Some(live) = proto.live_proto_ics.get_mut(ic_idx as usize) {
                     *live = new_live;
                 }
@@ -971,7 +980,7 @@ impl Vm {
             expected_proto,
             setter,
             setter_proto_id,
-            proto_epoch: self.proto_epoch,
+            cell: self.validity_cell_guard_for(expected_proto),
         };
         let mut ext_delta = 0usize;
         let recorded = if let Some(proto) = self.protos.get_mut(proto_id as usize)
@@ -1032,22 +1041,21 @@ impl Vm {
             }
         }
         // Prototype-chain data-slot fast path.
-        let entry = self.find_matching_proto_ic(handle, proto_id, ic_idx)?;
-        if entry.getter.is_some() {
-            return None;
-        }
-        let val = match self.heap.obj(entry.holder_handle) {
+        let (holder_handle, holder_slot) = {
+            let entry = self.find_matching_proto_ic(handle, proto_id, ic_idx)?;
+            if entry.getter.is_some() {
+                return None;
+            }
+            (entry.holder_handle, entry.holder_slot)
+        };
+        let val = match self.heap.obj(holder_handle) {
             Some(h) if !h.is_dict() => {
                 if h.shape().has_accessor()
-                    && self
-                        .shapes
-                        .slot_attrs(h.shape(), entry.holder_slot)
-                        .is_accessor()
+                    && self.shapes.slot_attrs(h.shape(), holder_slot).is_accessor()
                 {
                     return None;
                 }
-                self.heap
-                    .get_object_slot(entry.holder_handle, entry.holder_slot)?
+                self.heap.get_object_slot(holder_handle, holder_slot)?
             }
             _ => return None,
         };
@@ -1076,7 +1084,6 @@ impl Vm {
             }
             _ => return false,
         };
-        let proto_epoch = self.proto_epoch;
         let (slot_opt, tr_opt) = match self
             .protos
             .get(proto_id as usize)
@@ -1085,7 +1092,8 @@ impl Vm {
             Some(ic) => {
                 let s = ic.lookup(shape);
                 let tr = if s.is_none() {
-                    ic.lookup_transition(shape, obj_proto, proto_epoch)
+                    ic.lookup_transition(shape, obj_proto)
+                        .map(|t| (t.old_shape, t.new_shape, t.slot))
                 } else {
                     None
                 };
@@ -1104,15 +1112,10 @@ impl Vm {
             return false;
         }
         if !is_prototype
-            && let Some(tr) = tr_opt
-            && self.heap.transition_object_slot(
-                handle,
-                tr.old_shape,
-                tr.new_shape,
-                tr.slot,
-                val,
-                obj_proto,
-            )
+            && let Some((old_shape, new_shape, slot)) = tr_opt
+            && self
+                .heap
+                .transition_object_slot(handle, old_shape, new_shape, slot, val, obj_proto)
         {
             self.stats.ic_hits += 1;
             return true;
@@ -2836,18 +2839,14 @@ impl Vm {
                     }
                 }
                 if pre_transition.is_some()
-                    && let Some(tr) = self
+                    && let Some((old_shape, new_shape, slot)) = self
                         .protos
                         .get(proto_id as usize)
                         .and_then(|p| p.ic_slot(ic_idx as usize))
-                        .and_then(|ic| ic.lookup_transition(shape, obj_proto, self.proto_epoch))
+                        .and_then(|ic| ic.lookup_transition(shape, obj_proto))
+                        .map(|t| (t.old_shape, t.new_shape, t.slot))
                     && self.heap.transition_object_slot(
-                        handle,
-                        tr.old_shape,
-                        tr.new_shape,
-                        tr.slot,
-                        val,
-                        obj_proto,
+                        handle, old_shape, new_shape, slot, val, obj_proto,
                     )
                 {
                     self.stats.ic_hits += 1;
@@ -2887,7 +2886,11 @@ impl Vm {
                 if bump_proto {
                     self.on_proto_mutated(handle);
                 }
-                let proto_epoch = self.proto_epoch;
+                let tr_cell = if cacheable && !bump_proto && still_plain && name != "__proto__" {
+                    self.validity_cell_guard_for(obj_proto)
+                } else {
+                    None
+                };
                 let mut marked_young = false;
                 let mut ext_delta = 0usize;
                 if cacheable
@@ -2909,7 +2912,7 @@ impl Vm {
                                 new_shape,
                                 slot: old_slot_len,
                                 proto: obj_proto,
-                                proto_epoch,
+                                cell: tr_cell,
                             });
                         ext_delta += d2;
                         if trans_changed {
@@ -3024,29 +3027,26 @@ impl Vm {
                     }
                 }
                 if !is_dict
-                    && let Some(setter_entry) = self
+                    && let Some(setter) = self
                         .protos
                         .get(proto_id as usize)
                         .and_then(|p| p.ic_slot(ic_idx as usize))
-                        .and_then(|ic| ic.lookup_proto_setter(shape, obj_proto, self.proto_epoch))
+                        .and_then(|ic| ic.lookup_proto_setter(shape, obj_proto))
+                        .map(|e| e.setter)
                 {
                     self.stats.ic_hits += 1;
-                    let _ = self.call_value(setter_entry.setter, obj, &[val])?;
+                    let _ = self.call_value(setter, obj, &[val])?;
                     return Ok(());
                 }
                 if pre_transition.is_some()
-                    && let Some(tr) = self
+                    && let Some((old_shape, new_shape, slot)) = self
                         .protos
                         .get(proto_id as usize)
                         .and_then(|p| p.ic_slot(ic_idx as usize))
-                        .and_then(|ic| ic.lookup_transition(shape, obj_proto, self.proto_epoch))
+                        .and_then(|ic| ic.lookup_transition(shape, obj_proto))
+                        .map(|t| (t.old_shape, t.new_shape, t.slot))
                     && self.heap.transition_object_slot(
-                        handle,
-                        tr.old_shape,
-                        tr.new_shape,
-                        tr.slot,
-                        val,
-                        obj_proto,
+                        handle, old_shape, new_shape, slot, val, obj_proto,
                     )
                 {
                     self.stats.ic_hits += 1;
@@ -3137,7 +3137,11 @@ impl Vm {
                 if bump_proto {
                     self.on_proto_mutated(handle);
                 }
-                let proto_epoch = self.proto_epoch;
+                let tr_cell = if cacheable && !bump_proto && still_plain && name != "__proto__" {
+                    self.validity_cell_guard_for(obj_proto)
+                } else {
+                    None
+                };
                 let mut marked_young = false;
                 let mut ext_delta = 0usize;
                 if cacheable
@@ -3159,7 +3163,7 @@ impl Vm {
                                 new_shape,
                                 slot: old_slot_len,
                                 proto: obj_proto,
-                                proto_epoch,
+                                cell: tr_cell,
                             });
                         ext_delta += d2;
                         if trans_changed {
@@ -3415,7 +3419,7 @@ impl Vm {
                             .heap
                             .set_property(bag, "prototype", val, &mut self.shapes)?;
                     }
-                    self.bump_proto_epoch();
+                    self.invalidate_proto(handle);
                     return Ok(());
                 }
                 let (props, fn_proto, fn_has_null_proto, is_async, is_generator) =
@@ -3535,7 +3539,7 @@ impl Vm {
                             *prototype = ph;
                             self.mark_native_dirty(nid);
                             self.mark_proto_chain_as_prototype(ph);
-                            self.bump_proto_epoch();
+                            self.invalidate_proto(handle);
                             return Ok(());
                         }
                     }
@@ -3593,8 +3597,8 @@ impl Vm {
                             self.mark_native_prop_dirty(nid);
                             if self.heap.is_prototype_cell(handle) {
                                 self.heap.mark_as_prototype(h);
+                                self.invalidate_proto(handle);
                             }
-                            self.bump_proto_epoch();
                             h
                         }
                     };
@@ -5876,7 +5880,8 @@ impl Vm {
                 if let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&h).copied() {
                     let deleted = self.heap.remove_property(bag, &name, &mut self.shapes)?;
                     if deleted && self.heap.obj(bag).is_some_and(|o| o.is_prototype()) {
-                        self.bump_proto_epoch();
+                        self.invalidate_proto(h);
+                        self.invalidate_proto(bag);
                     }
                     return Ok(deleted);
                 }
@@ -6054,7 +6059,9 @@ impl Vm {
                     let bag = self.heap.alloc_object(self.object_proto)?;
                     self.native_props.insert(nid, bag);
                     self.mark_native_prop_dirty(nid);
-                    self.bump_proto_epoch();
+                    if self.heap.is_prototype_cell(h) {
+                        self.invalidate_proto(h);
+                    }
                     let _ = self.heap.set_property(
                         bag,
                         marker,

@@ -247,7 +247,7 @@ impl Vm {
             &mut self.shapes,
         )?;
         if self.heap.obj(target).is_some_and(|o| o.is_prototype()) {
-            self.bump_proto_epoch();
+            self.invalidate_proto(target);
         }
         Ok(())
     }
@@ -304,7 +304,7 @@ impl Vm {
                 &mut self.shapes,
             )?;
             if self.heap.obj(t).is_some_and(|o| o.is_prototype()) {
-                self.bump_proto_epoch();
+                self.invalidate_proto(t);
             }
         }
         Ok(())
@@ -342,7 +342,7 @@ impl Vm {
                 &mut self.shapes,
             )?;
             if self.heap.obj(t).is_some_and(|o| o.is_prototype()) {
-                self.bump_proto_epoch();
+                self.invalidate_proto(t);
             }
         }
         Ok(())
@@ -745,10 +745,11 @@ impl Vm {
         if sup_v.is_null() {
             let sub_proto = self.ensure_fn_prototype(sub_h)?;
             if let Some(sp) = sub_proto {
+                let old_p = self.heap.obj(sp).and_then(|o| o.proto());
                 if let Some(mut o) = self.heap.obj_mut(sp) {
                     o.set_proto(None);
                 }
-                self.bump_proto_epoch();
+                self.on_set_prototype_of(sp, old_p, None);
             }
             if let Some(mut f) = self.heap.func_mut(sub_h) {
                 f.set_super_ctor(self.function_proto);
@@ -793,13 +794,14 @@ impl Vm {
         };
         let sub_proto = self.ensure_fn_prototype(sub_h)?;
         if let Some(sp) = sub_proto {
+            let old_p = self.heap.obj(sp).and_then(|o| o.proto());
             if let Some(supp) = proto_parent {
                 self.heap.mark_as_prototype(supp);
             }
             if let Some(mut o) = self.heap.obj_mut(sp) {
                 o.set_proto(proto_parent);
             }
-            self.bump_proto_epoch();
+            self.on_set_prototype_of(sp, old_p, proto_parent);
         }
         if let Some(sup_h) = sup_v.as_handle()
             && let Some(mut f) = self.heap.func_mut(sub_h)
@@ -1483,17 +1485,20 @@ impl Vm {
                 _ => false,
             };
             if cacheable {
+                let proto_cell = self.validity_cell_guard_for(receiver_proto);
+                let ctor_cell = self.validity_cell_guard_for(ctor.as_handle());
                 let entry = crate::ic::InstanceofIcEntry {
                     receiver_shape,
                     receiver_proto,
                     ctor_bits: ctor.to_bits(),
                     result,
+                    proto_cell,
+                    ctor_cell,
                 };
-                let epoch = self.proto_epoch;
                 let added = self
                     .protos
                     .get_mut(proto_id as usize)
-                    .map_or(0, |p| p.record_instanceof_ic(pc, epoch, entry).1);
+                    .map_or(0, |p| p.record_instanceof_ic(pc, entry).1);
                 if added > 0 {
                     self.add_proto_external_bytes(proto_id as usize, added);
                 }
@@ -1829,12 +1834,11 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let result = self.exec_new_with_target(ctor, args, None)?;
         let callee_bits = ctor.to_bits();
-        let epoch = self.proto_epoch;
         if let Some(cached_proto_bits) = self
             .protos
             .get(caller_proto_id as usize)
             .and_then(|caller| caller.construct_ic(pc))
-            .and_then(|ic| ic.settled_prototype_bits(callee_bits, epoch))
+            .and_then(|ic| ic.settled_prototype_bits(callee_bits))
         {
             let current_proto_bits = ctor
                 .as_handle()
@@ -1896,6 +1900,9 @@ impl Vm {
                     None
                 }
             });
+        let Some(ctor_cell) = self.validity_cell_guard_for(ctor.as_handle()) else {
+            return Ok(result);
+        };
         let mut added = 0usize;
         if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
             let (_changed, ext) = caller.record_construct_ic(
@@ -1903,7 +1910,7 @@ impl Vm {
                 (callee_bits, prototype_bits),
                 target_proto_id,
                 crate::ShapeId::ROOT,
-                epoch,
+                ctor_cell,
                 is_derived,
             );
             added = ext;
@@ -1953,12 +1960,11 @@ impl Vm {
             self.mark_proto_chain_as_prototype(op);
         }
         let callee_bits = parent_ctor.to_bits();
-        let epoch = self.proto_epoch;
         if let Some(cached_proto_bits) = self
             .protos
             .get(caller_proto_id as usize)
             .and_then(|caller| caller.construct_ic(pc))
-            .and_then(|ic| ic.settled_prototype_bits(callee_bits, epoch))
+            .and_then(|ic| ic.settled_prototype_bits(callee_bits))
         {
             let current_nt_proto_bits = new_target
                 .as_handle()
@@ -2017,13 +2023,16 @@ impl Vm {
                 }
             });
         let mut added = 0usize;
+        let Some(ctor_cell) = self.validity_cell_guard_for(parent_ctor.as_handle()) else {
+            return Ok(result);
+        };
         if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
             let (_changed, ext) = caller.record_construct_ic(
                 pc,
                 (callee_bits, prototype_bits),
                 parent_proto_id,
                 crate::ShapeId::ROOT,
-                epoch,
+                ctor_cell,
                 false,
             );
             added = ext;
@@ -2179,9 +2188,7 @@ impl Vm {
                     if record_instance_proto {
                         self.set_instance_proto(oh, Some(final_proto));
                     }
-                    if bumped {
-                        self.bump_proto_epoch();
-                    }
+                    let _ = bumped;
                 }
                 return Ok(result);
             }
@@ -4013,7 +4020,6 @@ impl Vm {
         if let Some(mut o) = self.heap.obj_mut(oh) {
             o.set_proto(target);
         }
-        self.bump_proto_epoch();
     }
 
     #[cfg(feature = "jit")]
@@ -4239,7 +4245,10 @@ impl Vm {
             main_live_proto_ics_len,
             callees,
             extra_boxed: extra_boxed.into_boxed_slice(),
-            proto_epoch: self.proto_epoch,
+            scalar_repl_guard: self.scalar_repl_guard(),
+            string_proto_guard: self
+                .string_proto_cell()
+                .map(crate::vm::ValidityCellGuard::capture),
             ic_epoch,
             object_proto_clean: self.is_virtual_alloc_proto_clean(),
             has_fuel_limit: self.fuel != u64::MAX,
@@ -4293,7 +4302,7 @@ impl Vm {
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
-            if self.proto_epoch != res.proto_epoch {
+            if res.validity_cells.iter().any(|g| !g.is_valid()) {
                 self.stats.jit_bg_proto_epoch_discards += 1;
                 self.stats.jit_bg_discarded += 1;
                 // Cap retries in realms with rapid prototype/DOM mutations so
@@ -4425,7 +4434,12 @@ impl Vm {
                             Some(&mut self.code_arena),
                         )
                         .map(|f| {
-                            std::sync::Arc::new(f.with_embedded_proto_ids(res.embedded_proto_ids))
+                            std::sync::Arc::new(
+                                f.with_embedded_proto_ids(res.embedded_proto_ids)
+                                    .with_validity_cells(
+                                        res.validity_cells.into_iter().map(|g| g.cell).collect(),
+                                    ),
+                            )
                         })
                     }
                 }
@@ -4653,7 +4667,10 @@ impl Vm {
             return OsrOutcome::Skip;
         };
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
-        let proto_epoch = self.proto_epoch;
+        let scalar_repl_guard = self.scalar_repl_guard();
+        let string_proto_guard = self
+            .string_proto_cell()
+            .map(crate::vm::ValidityCellGuard::capture);
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         const BASELINE_OSR_TIER_UP_SLICE: u64 = 2_048;
         let osr_tier_up_threshold = if is_large_fn && self.sync_jit { 8 } else { 1 };
@@ -4841,7 +4858,8 @@ impl Vm {
                                 target,
                                 &osr_boxed,
                                 &self.protos,
-                                proto_epoch,
+                                &scalar_repl_guard,
+                                string_proto_guard.as_ref(),
                                 virtual_alloc_clean,
                                 self.fuel != u64::MAX,
                                 false,
@@ -4923,7 +4941,8 @@ impl Vm {
                                     target,
                                     &osr_boxed,
                                     &self.protos,
-                                    proto_epoch,
+                                    &scalar_repl_guard,
+                                    string_proto_guard.as_ref(),
                                     virtual_alloc_clean,
                                     self.fuel != u64::MAX,
                                     true,
@@ -5004,7 +5023,8 @@ impl Vm {
                                     target,
                                     &osr_boxed,
                                     &self.protos,
-                                    proto_epoch,
+                                    &scalar_repl_guard,
+                                    string_proto_guard.as_ref(),
                                     virtual_alloc_clean,
                                     self.fuel != u64::MAX,
                                     optimize,
@@ -5252,7 +5272,8 @@ impl Vm {
                                 target,
                                 &osr_boxed,
                                 &self.protos,
-                                proto_epoch,
+                                &scalar_repl_guard,
+                                string_proto_guard.as_ref(),
                                 virtual_alloc_clean,
                                 self.fuel != u64::MAX,
                                 false,
@@ -5333,7 +5354,8 @@ impl Vm {
                                     target,
                                     &osr_boxed,
                                     &self.protos,
-                                    proto_epoch,
+                                    &scalar_repl_guard,
+                                    string_proto_guard.as_ref(),
                                     virtual_alloc_clean,
                                     self.fuel != u64::MAX,
                                     true,
@@ -5416,7 +5438,8 @@ impl Vm {
                                     target,
                                     &osr_boxed,
                                     &self.protos,
-                                    proto_epoch,
+                                    &scalar_repl_guard,
+                                    string_proto_guard.as_ref(),
                                     virtual_alloc_clean,
                                     self.fuel != u64::MAX,
                                     optimize,
@@ -5669,8 +5692,9 @@ impl Vm {
     }
 
     pub(crate) fn is_virtual_alloc_proto_clean(&self) -> bool {
-        let (cached_epoch, cached_val) = self.virtual_alloc_clean_cache.get();
-        if cached_epoch == self.proto_epoch {
+        let cur_ver = self.scalar_repl_cell.version();
+        let (cached_ver, cached_val) = self.virtual_alloc_clean_cache.get();
+        if cached_ver == cur_ver {
             return cached_val;
         }
         let obj_clean = match self.object_proto.and_then(|h| self.heap.cell(h)) {
@@ -5725,7 +5749,7 @@ impl Vm {
         };
         let clean = obj_clean && arr_clean;
         self.virtual_alloc_clean_cache
-            .set((self.proto_epoch, clean));
+            .set((self.scalar_repl_cell.version(), clean));
         clean
     }
 
@@ -5976,7 +6000,10 @@ impl Vm {
             return;
         };
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
-        let proto_epoch = self.proto_epoch;
+        let scalar_repl_guard = self.scalar_repl_guard();
+        let string_proto_guard = self
+            .string_proto_cell()
+            .map(crate::vm::ValidityCellGuard::capture);
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
             let is_baseline = entry.tier == JitCodeTier::Baseline;
@@ -6047,7 +6074,8 @@ impl Vm {
                         proto,
                         &extra_boxed,
                         &self.protos,
-                        proto_epoch,
+                        &scalar_repl_guard,
+                        string_proto_guard.as_ref(),
                         virtual_alloc_clean,
                         self.fuel != u64::MAX,
                         optimize,
@@ -6153,7 +6181,8 @@ impl Vm {
                 proto,
                 &extra_boxed,
                 &self.protos,
-                proto_epoch,
+                &scalar_repl_guard,
+                string_proto_guard.as_ref(),
                 virtual_alloc_clean,
                 self.fuel != u64::MAX,
                 optimize,
@@ -6281,7 +6310,11 @@ impl Vm {
         let arena_base = self.heap.arena_base_mut();
         let vm_ptr = std::ptr::from_mut(self);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
-        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
+        let scalar_repl_ver_ptr = self.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(self.for_in_proto_ver);
+        let string_proto_ver_ptr = self
+            .string_proto_cell()
+            .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let iteration_intact_ptr = std::ptr::addr_of!(self.iteration_intact);
         let fast_array_iters_ptr = self.fast_array_iters.as_mut_ptr();
@@ -6300,7 +6333,9 @@ impl Vm {
             fn_call_bits,
             fn_apply_bits,
             global_epoch_ptr,
-            proto_epoch_ptr,
+            scalar_repl_ver_ptr,
+            for_in_ver_ptr,
+            string_proto_ver_ptr,
             array_props_len_ptr,
             reg_top_ptr,
             iteration_intact_ptr,
@@ -6335,7 +6370,11 @@ impl Vm {
         let slot_gen_ptr = self.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
-        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
+        let scalar_repl_ver_ptr = self.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(self.for_in_proto_ver);
+        let string_proto_ver_ptr = self
+            .string_proto_cell()
+            .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let direct_targets_ptr = self.jit_direct_targets.as_ptr();
         let direct_targets_len = self.jit_direct_targets.len();
@@ -6362,7 +6401,9 @@ impl Vm {
         if ctx.vm != vm_ptr {
             ctx.vm = vm_ptr;
             ctx.global_epoch_ptr = global_epoch_ptr;
-            ctx.proto_epoch_ptr = proto_epoch_ptr;
+            ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
+            ctx.for_in_ver_ptr = for_in_ver_ptr;
+            ctx.string_proto_ver_ptr = string_proto_ver_ptr;
             ctx.array_props_len_ptr = array_props_len_ptr;
             ctx.reg_top_ptr = reg_top_ptr;
         }
@@ -6971,7 +7012,11 @@ impl Vm {
         let slot_gen_ptr = self.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
-        let proto_epoch_ptr = std::ptr::addr_of!(self.proto_epoch);
+        let scalar_repl_ver_ptr = self.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(self.for_in_proto_ver);
+        let string_proto_ver_ptr = self
+            .string_proto_cell()
+            .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let direct_targets_ptr = self.jit_direct_targets.as_ptr();
         let direct_targets_len = self.jit_direct_targets.len();
@@ -7002,7 +7047,9 @@ impl Vm {
             inline_slots_ptr,
             slot_gen_ptr,
             global_epoch_ptr,
-            proto_epoch_ptr,
+            scalar_repl_ver_ptr,
+            for_in_ver_ptr,
+            string_proto_ver_ptr,
             array_props_len_ptr,
             iteration_intact_ptr: std::ptr::addr_of!(self.iteration_intact),
             fast_array_iters_ptr: self.fast_array_iters.as_mut_ptr(),
@@ -8784,11 +8831,11 @@ mod jit_deopt_tests {
 
         let warm = realm.eval("execLoop(10)")?;
         assert_eq!(warm.as_number(), Some(10.0));
-        let epoch_before = realm.vm().proto_epoch;
+        let epoch_before = realm.vm().for_in_proto_ver;
 
         let res = realm.eval("execLoop(500)")?;
         assert_eq!(res.as_number(), Some(500.0));
-        assert_eq!(realm.vm().proto_epoch, epoch_before);
+        assert_eq!(realm.vm().for_in_proto_ver, epoch_before);
 
         let assign_ok = realm.eval(
             r#"
@@ -8834,12 +8881,12 @@ mod jit_deopt_tests {
         )?;
         let before_x = realm.eval("readX(c, 500)")?;
         assert!(before_x.is_undefined());
-        let proto_epoch_before = realm.vm().proto_epoch;
+        let proto_epoch_before = realm.vm().for_in_proto_ver;
 
         realm.eval("assignProtoLoop(p, { x: 99 }, 500)")?;
         let after_x = realm.eval("readX(c, 500)")?;
         assert_eq!(after_x.as_number(), Some(99.0));
-        assert!(realm.vm().proto_epoch > proto_epoch_before);
+        assert!(realm.vm().for_in_proto_ver > proto_epoch_before);
         Ok(())
     }
 
@@ -10320,11 +10367,11 @@ mod jit_deopt_tests {
             optimize: true,
             proto_gen,
             ic_epoch: 0,
-            proto_epoch: realm.vm().proto_epoch,
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
             embedded_proto_ids: Vec::new(),
+            validity_cells: Vec::new(),
             compile_ns: 0,
             evicted: true,
         };
@@ -10354,7 +10401,8 @@ mod jit_deopt_tests {
                 main_live_proto_ics_len: 0,
                 callees: crate::fxhash::FxHashMap::default(),
                 extra_boxed: Box::new([]),
-                proto_epoch: 0,
+                scalar_repl_guard: realm.vm().scalar_repl_guard(),
+                string_proto_guard: None,
                 ic_epoch: 0,
                 object_proto_clean: true,
                 has_fuel_limit: false,
@@ -10886,11 +10934,11 @@ mod code_cache_limit_tests {
             optimize: true,
             proto_gen,
             ic_epoch: 0,
-            proto_epoch: realm.vm().proto_epoch,
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: Some((vec![0xC3; 64], Vec::new(), Vec::new())),
             embedded_proto_ids: Vec::new(),
+            validity_cells: Vec::new(),
             compile_ns: 0,
             evicted: false,
         };

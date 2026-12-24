@@ -7,6 +7,7 @@ mod ops;
 mod promise;
 mod runtime_ops;
 mod state;
+pub mod validity;
 mod wellknown;
 
 #[cfg(feature = "jit")]
@@ -37,4 +38,7 @@ pub use state::{
     ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
     FastHostSpec, GlobalIcEntry, HostFn, HostMethodFn, MAX_CONSOLE_ENTRIES, MemoryBreakdown,
     Microtask, MinorGcProfile, OptFnCodeSize, OwnPropertySnapshot, Vm, VmConfig, VmStats,
+};
+pub use validity::{
+    VALIDITY_CELL_BYTES, ValidityCell, ValidityCellGuard, invalid_cell_version_ptr,
 };

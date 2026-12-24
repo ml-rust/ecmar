@@ -233,7 +233,6 @@ mod x86_64_impl {
     const OFF_FAST_META_PTR: i32 = offset_of!(JitContext, fast_meta_ptr) as i32;
     const OFF_INLINE_SLOTS_PTR: i32 = offset_of!(JitContext, inline_slots_ptr) as i32;
     const OFF_GLOBAL_EPOCH_PTR: i32 = offset_of!(JitContext, global_epoch_ptr) as i32;
-    const OFF_PROTO_EPOCH_PTR: i32 = offset_of!(JitContext, proto_epoch_ptr) as i32;
     const OFF_ARRAY_PROPS_LEN_PTR: i32 = offset_of!(JitContext, array_props_len_ptr) as i32;
     const OFF_TYPEOF_BITS: i32 = offset_of!(JitContext, typeof_bits) as i32;
     const OFF_GLOBAL_ICS_PTR: i32 = offset_of!(JitContext, global_ics_ptr) as i32;
@@ -328,7 +327,8 @@ mod x86_64_impl {
     const OFF_BARRIER_CELL: i32 = offset_of!(JitHelpers, barrier_cell) as i32;
     const OFF_INSTANCEOF: i32 = offset_of!(JitHelpers, instanceof) as i32;
 
-    const OFF_LP_EPOCH: i32 = offset_of!(LiveProtoIc, proto_epoch) as i32;
+    const OFF_LP_CELL_PTR: i32 = offset_of!(LiveProtoIc, cell_ptr) as i32;
+    const OFF_LP_EXP_VER: i32 = offset_of!(LiveProtoIc, expected_version) as i32;
     const OFF_LP_EXPECTED_PROTO: i32 = offset_of!(LiveProtoIc, expected_proto_idx) as i32;
     const OFF_LP_HOLDER_IDX: i32 = offset_of!(LiveProtoIc, holder_idx) as i32;
     const OFF_LP_HOLDER_SLOT: i32 = offset_of!(LiveProtoIc, holder_slot) as i32;
@@ -362,6 +362,7 @@ mod x86_64_impl {
         single_op_patches: Vec<usize>,
         pc_patches: Vec<(usize, u32)>,
         embedded_proto_ids: Vec<u32>,
+        validity_cells: Vec<std::sync::Arc<crate::vm::ValidityCell>>,
     }
 
     impl BaselineEmitter {
@@ -375,6 +376,7 @@ mod x86_64_impl {
                 single_op_patches: Vec::new(),
                 pc_patches: Vec::new(),
                 embedded_proto_ids: Vec::new(),
+                validity_cells: Vec::new(),
             }
         }
 
@@ -918,11 +920,11 @@ mod x86_64_impl {
                                 miss.push(self.a.jcc_rel32(Cond::Ne));
                             }
                             HeapKind::Array => {
-                                self.a.mov_rr(Reg::R9, Reg::Rax);
-                                self.a.shr_ri8(Reg::R9, 32);
-                                self.a.mov_ri32(Reg::R10, ARRAY_HANDLE_PREFIX as u32);
-                                self.a.cmp_rr(Reg::R9, Reg::R10);
-                                miss.push(self.a.jcc_rel32(Cond::Ne));
+                                self.emit_guard_handle_prefix(ARRAY_HANDLE_PREFIX, &mut miss);
+                                self.emit_arena_hdr(&mut miss);
+                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
+                                self.a.cmp_ri32(Reg::Rcx, crate::heap::FAST_META_SLOW as i32);
+                                miss.push(self.a.jcc_rel32(Cond::E));
                                 self.a.mov_rm(Reg::R9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                                 self.a.mov_rm(Reg::R9, Reg::R9, 0);
                                 self.a.test_rr(Reg::R9, Reg::R9);
@@ -936,25 +938,35 @@ mod x86_64_impl {
                                 miss.push(self.a.jcc_rel32(Cond::Ne));
                             }
                             HeapKind::RegExp => {
-                                self.a.mov_rr(Reg::R9, Reg::Rax);
-                                self.a.shr_ri8(Reg::R9, 32);
-                                self.a.mov_ri32(Reg::R10, REGEXP_HANDLE_PREFIX as u32);
-                                self.a.cmp_rr(Reg::R9, Reg::R10);
+                                self.emit_guard_handle_prefix(REGEXP_HANDLE_PREFIX, &mut miss);
+                                self.emit_arena_hdr(&mut miss);
+                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
+                                self.a.cmp_ri32(Reg::Rcx, crate::heap::FAST_META_SLOW as i32);
+                                miss.push(self.a.jcc_rel32(Cond::E));
+                                self.a.mov_rm(Reg::R9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
+                                self.a.mov_rm(Reg::R9, Reg::R9, 0);
+                                self.a.test_rr(Reg::R9, Reg::R9);
                                 miss.push(self.a.jcc_rel32(Cond::Ne));
                             }
                             _ => {}
                         }
 
-                        // Guard global prototype epoch matches entry / live IC.
-                        self.a.mov_rm(Reg::R9, CTX, OFF_PROTO_EPOCH_PTR);
-                        self.a.mov_rm(Reg::R9, Reg::R9, 0);
+                        // Guard per-prototype validity cell version matches entry / live IC.
                         if live_ic_addr.is_some() {
-                            self.a.mov_rm(Reg::R10, Reg::R11, OFF_LP_EPOCH);
-                        } else {
-                            self.a.mov_ri64(Reg::R10, entry.proto_epoch);
+                            self.a.mov_rm(Reg::R9, Reg::R11, OFF_LP_CELL_PTR);
+                            self.a.mov_rm32(Reg::R9, Reg::R9, 0);
+                            self.a.mov_rm32(Reg::R10, Reg::R11, OFF_LP_EXP_VER);
+                            self.a.cmp_rr32(Reg::R9, Reg::R10);
+                            miss.push(self.a.jcc_rel32(Cond::Ne));
+                        } else if let Some(guard) = entry.cell.as_ref() {
+                            self.a.mov_ri64(Reg::R9, guard.version_ptr() as u64);
+                            self.a.mov_rm32(Reg::R9, Reg::R9, 0);
+                            self.a.mov_ri32(Reg::R10, guard.version);
+                            self.a.cmp_rr32(Reg::R9, Reg::R10);
+                            miss.push(self.a.jcc_rel32(Cond::Ne));
+                            self.validity_cells
+                                .push(std::sync::Arc::clone(&guard.cell));
                         }
-                        self.a.cmp_rr(Reg::R9, Reg::R10);
-                        miss.push(self.a.jcc_rel32(Cond::Ne));
 
                         if let Some(fg_id) = entry.fast_getter_id
                             && entry.getter.is_some()
@@ -2470,17 +2482,29 @@ mod x86_64_impl {
             ic: Option<&crate::ic::InstanceofIc>,
         ) {
             if let Some(ic) = ic
-                && ic.proto_epoch != u64::MAX
-                && let Some(entry) = ic.entries[0]
+                && let Some(entry) = ic.entries[0].as_ref()
             {
                 let mut miss = Vec::new();
 
-                // Guard global proto_epoch.
-                self.a.mov_rm(Reg::R9, CTX, OFF_PROTO_EPOCH_PTR);
-                self.a.mov_rm(Reg::R9, Reg::R9, 0);
-                self.a.mov_ri64(Reg::R10, ic.proto_epoch);
-                self.a.cmp_rr(Reg::R9, Reg::R10);
-                miss.push(self.a.jcc_rel32(Cond::Ne));
+                // Guard receiver prototype and constructor validity cells.
+                if let Some(guard) = entry.proto_cell.as_ref() {
+                    self.a.mov_ri64(Reg::R9, guard.version_ptr() as u64);
+                    self.a.mov_rm32(Reg::R9, Reg::R9, 0);
+                    self.a.mov_ri32(Reg::R10, guard.version);
+                    self.a.cmp_rr32(Reg::R9, Reg::R10);
+                    miss.push(self.a.jcc_rel32(Cond::Ne));
+                    self.validity_cells
+                        .push(std::sync::Arc::clone(&guard.cell));
+                }
+                if let Some(guard) = entry.ctor_cell.as_ref() {
+                    self.a.mov_ri64(Reg::R9, guard.version_ptr() as u64);
+                    self.a.mov_rm32(Reg::R9, Reg::R9, 0);
+                    self.a.mov_ri32(Reg::R10, guard.version);
+                    self.a.cmp_rr32(Reg::R9, Reg::R10);
+                    miss.push(self.a.jcc_rel32(Cond::Ne));
+                    self.validity_cells
+                        .push(std::sync::Arc::clone(&guard.cell));
+                }
 
                 // Guard constructor identity.
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
@@ -3476,6 +3500,9 @@ mod x86_64_impl {
             boxed_regs,
             arena,
         )
-        .map(|f| f.with_embedded_proto_ids(e.embedded_proto_ids))
+        .map(|f| {
+            f.with_embedded_proto_ids(e.embedded_proto_ids)
+                .with_validity_cells(e.validity_cells)
+        })
     }
 }

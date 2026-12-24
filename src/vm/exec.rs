@@ -1184,7 +1184,7 @@ impl Vm {
     }
 
     /// Reads static-key `super.prop` using a prototype-chain inline cache guarded by
-    /// `home`'s shape, direct prototype, and global `proto_epoch`.
+    /// `home`'s shape, direct prototype, and validity cell.
     pub(crate) fn get_super_prop_ic(
         &mut self,
         home_val: JsValue,
@@ -1200,7 +1200,7 @@ impl Vm {
                 .obj(home_h)
                 .filter(|o| !o.is_dict())
                 .map(|o| (o.shape(), o.proto()))
-            && let Some(entry) = self
+            && let Some((holder_handle, holder_slot)) = self
                 .protos
                 .get(proto_id as usize)
                 .and_then(|p| p.ic(ic_idx as usize))
@@ -1208,31 +1208,30 @@ impl Vm {
                     let count = ic.proto_count();
                     ic.proto_entries()[..count]
                         .iter()
-                        .copied()
                         .flatten()
                         .find(|e| {
                             e.receiver_kind == HeapKind::Object
-                                && e.proto_epoch == self.proto_epoch
                                 && e.receiver_shape == home_shape
                                 && e.expected_proto == home_proto
                                 && e.getter.is_none()
+                                && e.is_cell_valid()
                         })
+                        .map(|e| (e.holder_handle, e.holder_slot))
                 })
             && let Some(val) = self
                 .heap
-                .obj(entry.holder_handle)
+                .obj(holder_handle)
                 .filter(|h| !h.is_dict())
                 .and_then(|h| {
                     if h.shape().has_accessor()
                         && self
                             .shapes
-                            .slot_attrs(h.shape(), entry.holder_slot)
+                            .slot_attrs(h.shape(), holder_slot)
                             .is_accessor()
                     {
                         return None;
                     }
-                    self.heap
-                        .get_object_slot(entry.holder_handle, entry.holder_slot)
+                    self.heap.get_object_slot(holder_handle, holder_slot)
                 })
         {
             self.stats.ic_hits += 1;
@@ -1305,6 +1304,7 @@ impl Vm {
                     }
                     mcur = self.heap.obj(h).and_then(|o| o.proto());
                 }
+                let cell = self.validity_cell_guard_for(home_proto);
                 let entry = crate::ic::ProtoIcEntry {
                     receiver_kind: HeapKind::Object,
                     receiver_shape: home_shape,
@@ -1315,15 +1315,20 @@ impl Vm {
                     getter_proto_id: None,
                     getter_has_context: false,
                     fast_getter_id: None,
-                    proto_epoch: self.proto_epoch,
+                    cell,
                 };
+                let new_live = crate::ic::LiveProtoIc::from_entry(&entry);
                 let mut recorded_proto_ic = false;
                 let mut ext_delta = 0usize;
                 if let Some(proto_meta) = self.protos.get_mut(proto_id as usize) {
                     let prev_count = proto_meta
                         .ic(ic_idx as usize)
                         .map_or(0, |ic| ic.proto_count());
-                    let prev_live = proto_meta.live_proto_ics.get(ic_idx as usize).copied();
+                    let prev_live_ok = proto_meta.live_proto_ics.get(ic_idx as usize).is_some_and(|p| {
+                        p.expected_version != u32::MAX
+                            && p.getter_proto_id == new_live.getter_proto_id
+                            && p.fast_getter_id == new_live.fast_getter_id
+                    });
                     let recorded = if let Some((ic, ic_delta)) =
                         proto_meta.ic_mut_with_delta(ic_idx as usize)
                     {
@@ -1338,14 +1343,7 @@ impl Vm {
                         let new_count = proto_meta
                             .ic(ic_idx as usize)
                             .map_or(0, |ic| ic.proto_count());
-                        let new_live = crate::ic::LiveProtoIc::from_entry(&entry);
-                        let in_place = prev_count == 1
-                            && new_count == 1
-                            && prev_live.is_some_and(|p| {
-                                p.proto_epoch != u64::MAX
-                                    && p.getter_proto_id == new_live.getter_proto_id
-                                    && p.fast_getter_id == new_live.fast_getter_id
-                            });
+                        let in_place = prev_count == 1 && new_count == 1 && prev_live_ok;
                         if let Some(live) = proto_meta.live_proto_ics.get_mut(ic_idx as usize) {
                             *live = new_live;
                         }

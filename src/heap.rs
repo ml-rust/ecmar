@@ -2325,6 +2325,22 @@ impl Heap {
         }
     }
 
+    /// Demotes a built-in instance cell's shape word to `FAST_META_SLOW` when a custom
+    /// prototype is attached via `set_instance_proto`.
+    #[inline]
+    pub(crate) fn mark_builtin_slow(&mut self, handle: Handle) {
+        self.gc.set_shape(handle.index(), FAST_META_SLOW);
+    }
+
+    /// Restores a built-in instance cell's shape word from `FAST_META_SLOW` back to `0`.
+    #[inline]
+    pub(crate) fn mark_builtin_fast(&mut self, handle: Handle) {
+        let cell = handle.index();
+        if self.gc.is_allocated(cell) && self.gc.shape(cell) == FAST_META_SLOW {
+            self.gc.set_shape(cell, 0);
+        }
+    }
+
     /// Copies shape, inline slots, and overflow slots from `src` into `dst`.
     #[inline]
     pub(crate) fn clone_object_slots_into(&mut self, src: Handle, dst: Handle, shape: ShapeId) {

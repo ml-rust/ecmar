@@ -1631,15 +1631,20 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
     if kind == HeapKind::RegExp {
         let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&sh);
         let is_default_proto = vm.effective_builtin_proto(sh, vm.regexp_proto) == vm.regexp_proto;
+        let rp_ver = vm
+            .regexp_proto
+            .map(|rp| vm.validity_cell_for(rp).version())
+            .unwrap_or(0);
         if !has_own_props
             && is_default_proto
-            && vm.regexp_proto_replace_epoch == vm.proto_epoch
+            && rp_ver != 0
+            && vm.regexp_proto_replace_ver == rp_ver
             && !vm.regexp_proto_has_custom_replace
         {
             return None;
         }
         let key = vm.symbol_replace_key.clone()?;
-        if vm.regexp_proto_replace_epoch != vm.proto_epoch {
+        if rp_ver == 0 || vm.regexp_proto_replace_ver != rp_ver {
             let default_sym_replace =
                 vm.builtin_fn_bits[crate::ic::BuiltinId::RegExpSymbolReplace.index()];
             let default_exec = vm.builtin_fn_bits[crate::ic::BuiltinId::RegExpExec.index()];
@@ -1658,7 +1663,7 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
                 })
                 .unwrap_or(false);
             vm.regexp_proto_has_custom_replace = !is_default;
-            vm.regexp_proto_replace_epoch = vm.proto_epoch;
+            vm.regexp_proto_replace_ver = rp_ver;
         }
         if !has_own_props && is_default_proto && !vm.regexp_proto_has_custom_replace {
             return None;

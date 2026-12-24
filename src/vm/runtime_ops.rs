@@ -435,9 +435,14 @@ impl Vm {
             return true;
         };
         let is_object_proto = self.object_proto == Some(start);
-        if is_object_proto {
-            let (cached_epoch, cached_clean) = self.for_in_object_proto_clean.get();
-            if cached_epoch == self.proto_epoch {
+        let op_ver = if is_object_proto {
+            self.proto_cells.get(&start).map(|n| n.cell.version())
+        } else {
+            None
+        };
+        if let Some(ver) = op_ver {
+            let (cached_ver, cached_clean) = self.for_in_object_proto_clean.get();
+            if cached_ver == ver {
                 return cached_clean;
             }
         }
@@ -476,9 +481,8 @@ impl Vm {
             }
             cur = obj.proto();
         }
-        if is_object_proto {
-            self.for_in_object_proto_clean
-                .set((self.proto_epoch, clean));
+        if let Some(ver) = op_ver {
+            self.for_in_object_proto_clean.set((ver, clean));
         }
         clean
     }
@@ -518,23 +522,38 @@ impl Vm {
         Ok(JsValue::from_handle(self.heap.alloc_array(vals)?))
     }
 
-    /// Exact integer limit representable losslessly in an IEEE-754 `f64` register.
-    const MAX_EXACT_EPOCH: u64 = 1u64 << 53;
+    /// Maximum prototype handle index packed into the 24-bit upper field of `regs[snap + 1]`.
+    const FOR_IN_MAX_PROTO_IDX: u32 = 0x00FF_FFFE;
+    /// Sentinel 24-bit prototype field representing `null` (`None`) prototype.
+    const FOR_IN_NO_PROTO: u64 = 0x00FF_FFFF;
+    /// Maximum `for_in_proto_ver` packed into the 28-bit lower field of `regs[snap + 1]`.
+    const FOR_IN_MAX_VER: u32 = 0x0FFF_FFFF;
 
-    /// Records `(shape, proto_epoch)` into `regs[snap..=snap+1]` for fast-path `for..in` checks.
+    /// Records `(shape, (proto_idx << 28) | for_in_proto_ver)` into `regs[snap..=snap+1]`
+    /// for fast-path `for..in` checks. Total packed width is 52 bits (exact in `f64`).
     pub(super) fn record_for_in_snapshot(&mut self, frame_idx: usize, snap: u16, obj: JsValue) {
-        let proto_epoch = self.proto_epoch;
-        if proto_epoch <= Self::MAX_EXACT_EPOCH
-            && let Some(obj_h) = obj.as_handle()
+        let ver = self.for_in_proto_ver;
+        if let Some(obj_h) = obj.as_handle()
             && obj_h.kind() == HeapKind::Object
-            && let Some(shape) = self
+            && let Some((shape, proto)) = self
                 .heap
                 .obj(obj_h)
                 .filter(|o| !o.is_dict())
-                .map(|o| o.shape())
+                .map(|o| (o.shape(), o.proto()))
         {
+            let packed = match proto {
+                None => Self::FOR_IN_NO_PROTO << 28,
+                Some(p) if p.index() <= Self::FOR_IN_MAX_PROTO_IDX && ver <= Self::FOR_IN_MAX_VER => {
+                    ((p.index() as u64) << 28) | (ver as u64)
+                }
+                Some(_) => {
+                    self.write_reg(frame_idx, snap, JsValue::undefined());
+                    self.write_reg(frame_idx, snap + 1, JsValue::undefined());
+                    return;
+                }
+            };
             self.write_reg(frame_idx, snap, JsValue::from_int(shape.0 as i32));
-            self.write_reg(frame_idx, snap + 1, JsValue::from_f64(proto_epoch as f64));
+            self.write_reg(frame_idx, snap + 1, JsValue::from_f64(packed as f64));
             return;
         }
         self.write_reg(frame_idx, snap, JsValue::undefined());
@@ -549,18 +568,25 @@ impl Vm {
         obj: JsValue,
         key: JsValue,
     ) -> bool {
-        if self.proto_epoch <= Self::MAX_EXACT_EPOCH
-            && let Some(shape_i32) = self.read_reg(frame_idx, snap).as_int()
-            && let Some(epoch_f) = self.read_reg(frame_idx, snap + 1).as_f64()
-            && epoch_f.to_bits() == (self.proto_epoch as f64).to_bits()
+        if let Some(shape_i32) = self.read_reg(frame_idx, snap).as_int()
+            && let Some(packed_f) = self.read_reg(frame_idx, snap + 1).as_f64()
             && let Some(obj_h) = obj.as_handle()
             && obj_h.kind() == HeapKind::Object
-            && self
-                .heap
-                .obj(obj_h)
-                .is_some_and(|ob| !ob.is_dict() && ob.shape().0 == shape_i32 as u32)
+            && let Some(ob) = self.heap.obj(obj_h)
+            && !ob.is_dict()
+            && ob.shape().0 == shape_i32 as u32
         {
-            return true;
+            let ver = self.for_in_proto_ver;
+            let expected_packed = match ob.proto() {
+                None => Self::FOR_IN_NO_PROTO << 28,
+                Some(p) if p.index() <= Self::FOR_IN_MAX_PROTO_IDX && ver <= Self::FOR_IN_MAX_VER => {
+                    ((p.index() as u64) << 28) | (ver as u64)
+                }
+                Some(_) => return self.op_for_in_has_key(obj, key),
+            };
+            if packed_f.to_bits() == (expected_packed as f64).to_bits() {
+                return true;
+            }
         }
         self.op_for_in_has_key(obj, key)
     }

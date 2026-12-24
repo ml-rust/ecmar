@@ -379,7 +379,7 @@ pub enum OpCode {
         dst: u16,
         /// Object register.
         obj: u16,
-        /// Base of two consecutive snapshot registers `(shape, proto_epoch)`, or `u16::MAX`.
+        /// Base of two consecutive snapshot registers `(shape, proto+ver)`, or `u16::MAX`.
         snap: u16,
     },
     /// Returns `true` if `key` still exists on `obj` during `for..in` enumeration.
@@ -388,7 +388,7 @@ pub enum OpCode {
         dst: u16,
         /// Target object register.
         obj: u16,
-        /// Base of two consecutive snapshot registers `(shape, proto_epoch)`, or `u16::MAX`.
+        /// Base of two consecutive snapshot registers `(shape, proto+ver)`, or `u16::MAX`.
         snap: u16,
         /// Key string register.
         key: u16,
@@ -816,7 +816,7 @@ pub enum OpCode {
         /// Register holding the `this` receiver.
         receiver: u16,
     },
-    /// Reads static-key `super.prop` via prototype-chain IC guarded by `home` shape and `proto_epoch`.
+    /// Reads static-key `super.prop` via prototype-chain IC guarded by `home` shape and validity cell.
     GetSuperPropIc {
         /// Destination register receiving the property value.
         dst: u16,
@@ -1381,7 +1381,7 @@ impl FunctionProto {
     #[inline]
     pub(crate) fn ensure_live_proto_ics(&mut self) -> usize {
         if self.live_proto_ics.is_empty() && !self.ics.is_empty() {
-            let slice = vec![crate::ic::LiveProtoIc::EMPTY; self.ics.len()].into_boxed_slice();
+            let slice = vec![crate::ic::LiveProtoIc::empty(); self.ics.len()].into_boxed_slice();
             let bytes = slice.len() * std::mem::size_of::<crate::ic::LiveProtoIc>();
             self.live_proto_ics = slice;
             return bytes;
@@ -1573,16 +1573,15 @@ impl FunctionProto {
             .map(|(_, ic)| ic)
     }
 
-    /// Records an `InstanceofIcEntry` at `pc` for `proto_epoch`.
+    /// Records an `InstanceofIcEntry` at `pc`.
     /// Returns `(changed, added_heap_bytes)`.
     pub fn record_instanceof_ic(
         &mut self,
         pc: u32,
-        proto_epoch: u64,
         entry: crate::ic::InstanceofIcEntry,
     ) -> (bool, usize) {
         if let Some((_, ic)) = self.instanceof_ics.iter_mut().find(|(p, _)| *p == pc) {
-            let changed = ic.record(proto_epoch, entry);
+            let changed = ic.record(entry);
             if changed {
                 self.ic_epoch = self.ic_epoch.wrapping_add(1);
             }
@@ -1590,7 +1589,7 @@ impl FunctionProto {
         }
         let old_cap = self.instanceof_ics.capacity();
         let mut ic = crate::ic::InstanceofIc::EMPTY;
-        ic.record(proto_epoch, entry);
+        ic.record(entry);
         self.instanceof_ics.push((pc, ic));
         let new_cap = self.instanceof_ics.capacity();
         let added =
@@ -1616,7 +1615,7 @@ impl FunctionProto {
         (callee_bits, prototype_bits): (u64, u64),
         proto_id: u32,
         initial_shape: crate::shape::ShapeId,
-        proto_epoch: u64,
+        cell: crate::vm::ValidityCellGuard,
         is_derived: bool,
     ) -> (bool, usize) {
         if let Some((_, ic)) = self.construct_ics.iter_mut().find(|(p, _)| *p == pc) {
@@ -1625,7 +1624,7 @@ impl FunctionProto {
                 proto_id,
                 prototype_bits,
                 initial_shape,
-                proto_epoch,
+                cell,
                 is_derived,
             );
             if changed {
@@ -1640,7 +1639,7 @@ impl FunctionProto {
             proto_id,
             prototype_bits,
             initial_shape,
-            proto_epoch,
+            cell,
             is_derived,
         );
         self.construct_ics.push((pc, ic));

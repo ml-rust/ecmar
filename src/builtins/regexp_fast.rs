@@ -32,8 +32,8 @@ pub(crate) struct RegExpFast {
     slots: Vec<(JsValue, Option<AccessorPair>)>,
     /// The intrinsic `%RegExp%` constructor.
     ctor: Option<JsValue>,
-    /// `(proto_epoch, unmodified)` of the last prototype comparison.
-    checked: Option<(u64, bool)>,
+    /// `(regexp_proto_cell.version(), unmodified)` of the last prototype comparison.
+    checked: Option<(u32, bool)>,
     /// Reusable capture span buffer.
     spans: Vec<Span>,
 }
@@ -88,24 +88,24 @@ pub(crate) fn capture_intrinsics(vm: &mut Vm) {
 }
 
 fn prototype_unmodified(vm: &mut Vm) -> bool {
-    let epoch = vm.proto_epoch;
+    let Some(rp) = vm.regexp_proto else {
+        return false;
+    };
+    let ver = vm.validity_cell_for(rp).version();
     if let Some((at, ok)) = vm.regexp_fast.checked
-        && at == epoch
+        && at == ver
     {
         return ok;
     }
-    let ok = vm
-        .regexp_proto
-        .and_then(|p| vm.heap.obj(p))
-        .is_some_and(|obj| {
-            !obj.is_dict()
-                && Some(obj.shape()) == vm.regexp_fast.shape
-                && obj.slot_len() as usize == vm.regexp_fast.slots.len()
-                && (0u32..)
-                    .zip(&vm.regexp_fast.slots)
-                    .all(|(i, (v, a))| obj.slot(i) == Some(*v) && obj.accessor(i) == *a)
-        });
-    vm.regexp_fast.checked = Some((epoch, ok));
+    let ok = vm.heap.obj(rp).is_some_and(|obj| {
+        !obj.is_dict()
+            && Some(obj.shape()) == vm.regexp_fast.shape
+            && obj.slot_len() as usize == vm.regexp_fast.slots.len()
+            && (0u32..)
+                .zip(&vm.regexp_fast.slots)
+                .all(|(i, (v, a))| obj.slot(i) == Some(*v) && obj.accessor(i) == *a)
+    });
+    vm.regexp_fast.checked = Some((ver, ok));
     ok
 }
 

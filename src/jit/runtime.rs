@@ -93,8 +93,12 @@ pub struct JitContext {
     pub slot_gen_ptr: *mut u8,
     /// Pointer to `Vm::global_epoch`.
     pub global_epoch_ptr: *const u64,
-    /// Pointer to `Vm::proto_epoch`.
-    pub proto_epoch_ptr: *const u64,
+    /// Pointer to `Vm::scalar_repl_cell`'s `u32` version word.
+    pub scalar_repl_ver_ptr: *const u32,
+    /// Pointer to `Vm::for_in_proto_ver`.
+    pub for_in_ver_ptr: *const u32,
+    /// Pointer to `String.prototype`'s validity cell `u32` version word.
+    pub string_proto_ver_ptr: *const u32,
     /// Pointer to `Vm::array_props_len`.
     pub array_props_len_ptr: *const u64,
     /// Pointer to `Vm::iteration_intact`.
@@ -243,7 +247,9 @@ impl JitContext {
         fn_call_bits: u64,
         fn_apply_bits: u64,
         global_epoch_ptr: *const u64,
-        proto_epoch_ptr: *const u64,
+        scalar_repl_ver_ptr: *const u32,
+        for_in_ver_ptr: *const u32,
+        string_proto_ver_ptr: *const u32,
         array_props_len_ptr: *const u64,
         reg_top_ptr: *mut usize,
         iteration_intact_ptr: *const u8,
@@ -272,7 +278,9 @@ impl JitContext {
             inline_slots_ptr: std::ptr::null_mut(),
             slot_gen_ptr: std::ptr::null_mut(),
             global_epoch_ptr,
-            proto_epoch_ptr,
+            scalar_repl_ver_ptr,
+            for_in_ver_ptr,
+            string_proto_ver_ptr,
             array_props_len_ptr,
             global_ics_ptr: std::ptr::null(),
             iteration_intact_ptr,
@@ -778,7 +786,7 @@ pub extern "C" fn jit_set_prop_transition(
     new_shape: u32,
     slot: u32,
     expected_proto_idx: u32,
-    expected_epoch: u64,
+    _expected_ver: u64,
 ) -> u8 {
     if ctx.is_null() {
         return 0;
@@ -793,9 +801,6 @@ pub extern "C" fn jit_set_prop_transition(
             return 0;
         }
         let vm = &mut *vm_ptr;
-        if vm.proto_epoch != expected_epoch {
-            return 0;
-        }
         let ok = if let Some(obj_proto) = vm.heap.obj(handle).and_then(|o| o.proto()) {
             obj_proto.index() == expected_proto_idx
                 && vm.heap.transition_object_slot(

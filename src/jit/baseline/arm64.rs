@@ -554,7 +554,6 @@ const OFF_FAST_META_LEN: usize = offset_of!(JitContext, fast_meta_len);
 const OFF_INLINE_SLOTS_PTR: usize = offset_of!(JitContext, inline_slots_ptr);
 const OFF_SLOT_GEN_PTR: usize = offset_of!(JitContext, slot_gen_ptr);
 const OFF_GLOBAL_EPOCH_PTR: usize = offset_of!(JitContext, global_epoch_ptr);
-const OFF_PROTO_EPOCH_PTR: usize = offset_of!(JitContext, proto_epoch_ptr);
 const OFF_ARRAY_PROPS_LEN_PTR: usize = offset_of!(JitContext, array_props_len_ptr);
 const OFF_TYPEOF_BITS: usize = offset_of!(JitContext, typeof_bits);
 const OFF_GLOBAL_ICS_PTR: usize = offset_of!(JitContext, global_ics_ptr);
@@ -606,7 +605,8 @@ const ARENA_FLAG_FROZEN: u64 = 1 << 1;
 const ARENA_FLAG_IS_PROTOTYPE: u64 = 1 << 2;
 const ARENA_FLAG_DICT_MODE: u64 = 1 << 3;
 
-const OFF_LP_EPOCH: usize = offset_of!(LiveProtoIc, proto_epoch);
+const OFF_LP_CELL_PTR: usize = offset_of!(LiveProtoIc, cell_ptr);
+const OFF_LP_EXP_VER: usize = offset_of!(LiveProtoIc, expected_version);
 const OFF_LP_EXPECTED_PROTO: usize = offset_of!(LiveProtoIc, expected_proto_idx);
 const OFF_LP_HOLDER_IDX: usize = offset_of!(LiveProtoIc, holder_idx);
 const OFF_LP_HOLDER_SLOT: usize = offset_of!(LiveProtoIc, holder_slot);
@@ -1501,6 +1501,13 @@ impl Arm64BaselineEmitter {
                             self.a.mov_imm64(Reg::X10, ARRAY_HANDLE_PREFIX);
                             self.a.cmp_rr(Reg::X9, Reg::X10);
                             miss.push(self.a.b_cond_rel19(Cond::Ne));
+                            self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
+                            self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
+                            self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+                            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
+                            self.a.mov_imm64(Reg::X10, u64::from(crate::heap::FAST_META_SLOW));
+                            self.a.cmp_w(Reg::X9, Reg::X10);
+                            miss.push(self.a.b_cond_rel19(Cond::Eq));
                             self.a.ldr_u64(Reg::X9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                             self.a.ldr_u64(Reg::X9, Reg::X9, 0);
                             miss.push(self.a.cbnz(Reg::X9));
@@ -1516,20 +1523,34 @@ impl Arm64BaselineEmitter {
                             self.a.mov_imm64(Reg::X10, REGEXP_HANDLE_PREFIX);
                             self.a.cmp_rr(Reg::X9, Reg::X10);
                             miss.push(self.a.b_cond_rel19(Cond::Ne));
+                            self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
+                            self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
+                            self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
+                            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
+                            self.a.mov_imm64(Reg::X10, u64::from(crate::heap::FAST_META_SLOW));
+                            self.a.cmp_w(Reg::X9, Reg::X10);
+                            miss.push(self.a.b_cond_rel19(Cond::Eq));
+                            self.a.ldr_u64(Reg::X9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
+                            self.a.ldr_u64(Reg::X9, Reg::X9, 0);
+                            miss.push(self.a.cbnz(Reg::X9));
                         }
                         _ => {}
                     }
 
-                    // Guard global prototype epoch matches entry / live IC.
-                    self.a.ldr_u64(Reg::X9, CTX, OFF_PROTO_EPOCH_PTR);
-                    self.a.ldr_u64(Reg::X9, Reg::X9, 0);
+                    // Guard per-prototype validity cell version matches entry / live IC.
                     if live_ic_addr.is_some() {
-                        self.a.ldr_u64(Reg::X10, Reg::X11, OFF_LP_EPOCH);
-                    } else {
-                        self.a.mov_imm64(Reg::X10, entry.proto_epoch);
+                        self.a.ldr_u64(Reg::X9, Reg::X11, OFF_LP_CELL_PTR);
+                        self.a.ldr_u32(Reg::X9, Reg::X9, 0);
+                        self.a.ldr_u32(Reg::X10, Reg::X11, OFF_LP_EXP_VER);
+                        self.a.cmp_w(Reg::X9, Reg::X10);
+                        miss.push(self.a.b_cond_rel19(Cond::Ne));
+                    } else if let Some(guard) = entry.cell.as_ref() {
+                        self.a.mov_imm64(Reg::X9, guard.version_ptr() as u64);
+                        self.a.ldr_u32(Reg::X9, Reg::X9, 0);
+                        self.a.mov_imm64(Reg::X10, u64::from(guard.version));
+                        self.a.cmp_w(Reg::X9, Reg::X10);
+                        miss.push(self.a.b_cond_rel19(Cond::Ne));
                     }
-                    self.a.cmp_rr(Reg::X9, Reg::X10);
-                    miss.push(self.a.b_cond_rel19(Cond::Ne));
 
                     if let Some(fg_id) = entry.fast_getter_id
                         && entry.getter.is_some()
