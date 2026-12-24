@@ -548,3 +548,36 @@ fn throwing_module_does_not_poison_cached_loads() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+/// 11. Plan 14 Item F: a 1 GiB realm can allocate 800 MiB of live objects
+///     (TypedArray chunks + JS wrapper objects) without OOM or GC thrashing.
+#[test]
+fn one_gib_realm_allocates_800_mib_live_without_thrashing() -> EcmaResult<()> {
+    let config = VmConfig {
+        max_heap_bytes: 1024 * 1024 * 1024,
+        ..VmConfig::default()
+    };
+    let mut realm = new_realm(config, false)?;
+    let count = realm.eval(
+        r#"
+        globalThis.KEEP = [];
+        for (var i = 0; i < 800; i++) {
+            globalThis.KEEP.push({ idx: i, buf: new Uint8Array(1024 * 1024) });
+        }
+        globalThis.KEEP.length;
+        "#,
+    )?;
+    assert_eq!(realm.format_value(count), "800");
+    assert!(
+        realm.live_bytes() >= 800 * 1024 * 1024,
+        "expected live_bytes >= 800 MiB, got {} MiB",
+        realm.live_bytes() / (1024 * 1024)
+    );
+    let stats = realm.stats();
+    assert!(
+        stats.gc_runs < 64,
+        "expected bounded GC runs without thrashing, got {}",
+        stats.gc_runs
+    );
+    Ok(())
+}

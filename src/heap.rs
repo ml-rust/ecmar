@@ -500,6 +500,9 @@ pub const DEFAULT_MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
 /// Lower bound for the live-byte level that triggers a full GC (clamped to the heap cap).
 const MIN_FULL_GC_TRIGGER: usize = 4 * 1024 * 1024;
 
+/// Maximum progress floor added to live bytes for the full-GC trigger (16 MiB).
+const MAX_FULL_GC_TRIGGER_FLOOR: usize = 16 * 1024 * 1024;
+
 /// Estimated base size charged per object slot entry.
 pub(crate) const VALUE_BYTES: usize = 8;
 
@@ -2086,7 +2089,7 @@ impl Heap {
     /// Creates a heap capped at `max_heap_bytes`.
     pub fn new(max_heap_bytes: usize) -> Self {
         let arena_bytes =
-            (max_heap_bytes.saturating_add(max_heap_bytes / 2) as u64).min(512 * 1024 * 1024);
+            (max_heap_bytes.saturating_add(max_heap_bytes / 2) as u64).min(2 * 1024 * 1024 * 1024);
         #[allow(clippy::unreachable)]
         let gc = Gc::new(GcConfig::new(arena_bytes)).unwrap_or_else(|_| {
             Gc::new(GcConfig::new(DEFAULT_MAX_HEAP_BYTES as u64)).unwrap_or_else(|_| unreachable!())
@@ -2568,7 +2571,7 @@ impl Heap {
 
     /// Computes the full-GC trigger from live bytes without applying the thrash guard.
     ///
-    /// Formula: `max(min(max(2 * live, MIN_FULL_GC_TRIGGER), cap), live + cap / 16)`.
+    /// Formula: `max(min(max(2 * live, MIN_FULL_GC_TRIGGER), cap), live + min(cap / 16, MAX_FULL_GC_TRIGGER_FLOOR))`.
     const fn initial_full_trigger(live: usize, max_heap_bytes: usize) -> usize {
         let grown = live.saturating_mul(2);
         let target = if grown > MIN_FULL_GC_TRIGGER {
@@ -2581,15 +2584,21 @@ impl Heap {
         } else {
             max_heap_bytes
         };
-        let floor = live.saturating_add(max_heap_bytes / 16);
+        let floor_step = max_heap_bytes / 16;
+        let floor_inc = if floor_step < MAX_FULL_GC_TRIGGER_FLOOR {
+            floor_step
+        } else {
+            MAX_FULL_GC_TRIGGER_FLOOR
+        };
+        let floor = live.saturating_add(floor_inc);
         if capped > floor { capped } else { floor }
     }
 
     /// Computes the next full-GC trigger from the result of a full GC.
     ///
-    /// Growth: `max(min(max(2 * live_after, MIN_FULL_GC_TRIGGER), cap), live_after + cap / 16)`.
+    /// Growth: `max(min(max(2 * live_after, MIN_FULL_GC_TRIGGER), cap), live_after + min(cap / 16, MAX_FULL_GC_TRIGGER_FLOOR))`.
     /// Thrash guard: a GC that frees under 1/16 of `live_before` replaces the `min(..)` term
-    /// with `max_heap_bytes`, still keeping the `live_after + cap / 16` progress floor.
+    /// with `min(live_after * 3, max_heap_bytes)`, still keeping the `live_after + min(cap / 16, 16 MiB)` progress floor.
     const fn trigger_after_full_gc(
         live_after: usize,
         freed: usize,
@@ -2597,7 +2606,12 @@ impl Heap {
         max_heap_bytes: usize,
     ) -> usize {
         let base = if freed.saturating_mul(16) < live_before {
-            max_heap_bytes
+            let tripled = live_after.saturating_mul(3);
+            if tripled < max_heap_bytes {
+                tripled
+            } else {
+                max_heap_bytes
+            }
         } else {
             let grown = live_after.saturating_mul(2);
             let target = if grown > MIN_FULL_GC_TRIGGER {
@@ -2611,7 +2625,13 @@ impl Heap {
                 max_heap_bytes
             }
         };
-        let floor = live_after.saturating_add(max_heap_bytes / 16);
+        let floor_step = max_heap_bytes / 16;
+        let floor_inc = if floor_step < MAX_FULL_GC_TRIGGER_FLOOR {
+            floor_step
+        } else {
+            MAX_FULL_GC_TRIGGER_FLOOR
+        };
+        let floor = live_after.saturating_add(floor_inc);
         if base > floor { base } else { floor }
     }
 
@@ -6139,7 +6159,7 @@ mod tests {
 
     #[test]
     fn full_trigger_thrash_guard_defers_to_cap() {
-        // Frees 1/32 of live: below the 1/16 bar.
+        // Frees 1/32 of live: below the 1/16 bar. 31 * 3 = 93 MiB, capped at 64 MiB.
         let live_before = 32 * MIB;
         let freed = MIB;
         let t = Heap::trigger_after_full_gc(live_before - freed, freed, live_before, 64 * MIB);
@@ -6148,6 +6168,28 @@ mod tests {
         let freed = 2 * MIB;
         let t = Heap::trigger_after_full_gc(live_before - freed, freed, live_before, 128 * MIB);
         assert_eq!(t, 60 * MIB);
+    }
+
+    #[test]
+    fn full_trigger_thrash_guard_scales_with_live_bytes() {
+        // 1 GiB limit, 60 MiB live, frees 1 MiB (< 1/16): 59 * 3 = 177 MiB, NOT 1 GiB.
+        let t = Heap::trigger_after_full_gc(59 * MIB, MIB, 60 * MIB, 1024 * MIB);
+        assert_eq!(t, 177 * MIB);
+        // 1 GiB limit, 400 MiB live, frees 0: 1200 MiB clamps to 1 GiB.
+        let t = Heap::trigger_after_full_gc(400 * MIB, 0, 400 * MIB, 1024 * MIB);
+        assert_eq!(t, 1024 * MIB);
+    }
+
+    #[test]
+    fn full_trigger_floor_capped_at_16_mib() {
+        // 1 GiB / 16 = 64 MiB, capped to 16 MiB.
+        assert_eq!(Heap::initial_full_trigger(0, 1024 * MIB), 16 * MIB);
+        assert_eq!(Heap::initial_full_trigger(60 * MIB, 1024 * MIB), 120 * MIB);
+        assert_eq!(Heap::trigger_after_full_gc(0, 0, 0, 1024 * MIB), 16 * MIB);
+        assert_eq!(
+            Heap::trigger_after_full_gc(1020 * MIB, 0, 1020 * MIB, 1024 * MIB),
+            1020 * MIB + 16 * MIB
+        );
     }
 
     #[test]

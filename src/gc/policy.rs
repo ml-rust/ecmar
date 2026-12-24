@@ -97,12 +97,13 @@ impl GcPolicy {
     ///
     /// The trigger becomes `min(max(live_after * 2, 4 MiB), max_heap_bytes)`.
     /// If the GC freed less than 1/16 of `live_before`, the trigger moves to
-    /// `max_heap_bytes` so a full heap fails fast instead of thrashing.
+    /// `min(live_after * 3, max_heap_bytes)` so it scales with live bytes
+    /// instead of jumping straight to the heap limit.
     pub fn after_full(&mut self, live_before: u64, live_after: u64) {
         let freed = live_before.saturating_sub(live_after);
         if freed.saturating_mul(16) < live_before {
             self.thrash_guarded = true;
-            self.next_full_trigger = self.max_heap_bytes;
+            self.next_full_trigger = live_after.saturating_mul(3).min(self.max_heap_bytes);
         } else {
             self.thrash_guarded = false;
             self.next_full_trigger = full_trigger_for(live_after, self.max_heap_bytes);
@@ -173,12 +174,16 @@ mod tests {
     }
 
     #[test]
-    fn thrash_guard_moves_trigger_to_max() {
-        let mut p = GcPolicy::new(64 * MIB, MIB);
-        // 16 MiB live, frees 0.5 MiB < 1 MiB (1/16).
-        p.after_full(16 * MIB, 16 * MIB - MIB / 2);
+    fn thrash_guard_scales_with_live_bytes() {
+        let mut p = GcPolicy::new(1024 * MIB, MIB);
+        // 60 MiB live, frees 1 MiB < 3.75 MiB (1/16): trigger becomes 59 * 3 = 177 MiB.
+        p.after_full(60 * MIB, 59 * MIB);
         assert!(p.thrash_guarded());
-        assert_eq!(p.next_full_trigger(), 64 * MIB);
+        assert_eq!(p.next_full_trigger(), 177 * MIB);
+        // 400 MiB live, frees 0: 1200 MiB clamps to 1024 MiB limit.
+        p.after_full(400 * MIB, 400 * MIB);
+        assert!(p.thrash_guarded());
+        assert_eq!(p.next_full_trigger(), 1024 * MIB);
         // Exactly 1/16 freed is not thrashing.
         p.after_full(16 * MIB, 15 * MIB);
         assert!(!p.thrash_guarded());
