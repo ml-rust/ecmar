@@ -3782,6 +3782,7 @@ impl Vm {
         let Some(ic) = proto.call_ics.get_mut(call_ic_idx as usize) else {
             return;
         };
+        let mut ext_delta = 0usize;
         let (transitioned, mark_young) = match update {
             CallIcUpdate::JsProto(pid) => (ic.record_js_proto(pid), false),
             CallIcUpdate::Builtin(bid) => (ic.record_builtin(bid), false),
@@ -3796,7 +3797,7 @@ impl Vm {
             CallIcUpdate::BoundFn(info) => {
                 let changed = ic.record_bound_fn(info.callee_bits, info.target_proto_id);
                 if matches!(ic.target, crate::ic::CallTarget::BoundFn { .. }) {
-                    proto.set_bound_call_ic(call_ic_idx, info);
+                    ext_delta = proto.set_bound_call_ic(call_ic_idx, info);
                     (changed, true)
                 } else {
                     proto.clear_bound_call_ic(call_ic_idx);
@@ -3816,6 +3817,9 @@ impl Vm {
             if mark_young {
                 self.mark_proto_ic_young(proto_id);
             }
+        }
+        if ext_delta != 0 {
+            self.add_proto_external_bytes(proto_id as usize, ext_delta);
         }
     }
 

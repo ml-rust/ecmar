@@ -1485,7 +1485,7 @@ fn collect_fast_iter_regs(proto: &FunctionProto) -> Vec<u16> {
     let mut uses = RegSet::new(proto.reg_count as usize);
     let mut defs = RegSet::new(proto.reg_count as usize);
     let mut disallowed: Vec<u16> = Vec::new();
-    for op in proto.code.iter() {
+    for (pc, op) in proto.code.iter().enumerate() {
         uses.clear();
         defs.clear();
         op_use_def(*op, &all_mask, &mut uses, &mut defs);
@@ -1512,7 +1512,17 @@ fn collect_fast_iter_regs(proto: &FunctionProto) -> Vec<u16> {
                 if candidates.contains(&val) && !disallowed.contains(&val) {
                     disallowed.push(val);
                 }
-                let _ = iter;
+                if candidates.contains(&iter)
+                    && !disallowed.contains(&iter)
+                    && crate::vm::Vm::match_for_of_at_loop_start(
+                        &proto.code,
+                        &proto.constants,
+                        pc,
+                    )
+                    .is_none()
+                {
+                    disallowed.push(iter);
+                }
             }
             OpCode::GetPropIc {
                 dst, obj, name_idx, ..

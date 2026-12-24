@@ -1429,16 +1429,20 @@ impl FunctionProto {
     }
 
     /// Inserts or replaces the cached bound-call metadata for `call_ic_idx`.
-    pub fn set_bound_call_ic(&mut self, call_ic_idx: u16, entry: crate::ic::BoundCallIc) {
+    /// Returns the number of newly allocated heap bytes for `bound_call_ics`.
+    pub fn set_bound_call_ic(&mut self, call_ic_idx: u16, entry: crate::ic::BoundCallIc) -> usize {
         if let Some((_, existing)) = self
             .bound_call_ics
             .iter_mut()
             .find(|(idx, _)| *idx == call_ic_idx)
         {
             *existing = entry;
-            return;
+            return 0;
         }
+        let old_cap = self.bound_call_ics.capacity();
         self.bound_call_ics.push((call_ic_idx, entry));
+        let new_cap = self.bound_call_ics.capacity();
+        new_cap.saturating_sub(old_cap) * std::mem::size_of::<(u16, crate::ic::BoundCallIc)>()
     }
 
     /// Removes any cached bound-call metadata for `call_ic_idx`.
