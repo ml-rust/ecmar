@@ -2682,6 +2682,11 @@ fn make_config(spec: &BenchSpec, sync_jit: bool) -> VmConfig {
     if let Some(fuel) = spec.fuel {
         cfg.fuel = fuel;
     }
+    if let Ok(raw) = std::env::var("ECMAR_SYNC_TIER2_BUDGET_NS")
+        && let Ok(budget) = raw.parse::<u64>()
+    {
+        cfg.sync_tier2_budget_ns_per_sec = budget;
+    }
     cfg
 }
 
