@@ -459,6 +459,8 @@ pub struct SideTables {
     pub with_stacks: FxHashMap<u32, WithStack>,
     /// Sparse captured active constructor handle for arrow functions inside derived constructors.
     pub active_fns: FxHashMap<u32, Handle>,
+    /// Sparse per-closure script evaluation IDs for tagged template identity (keyed by cell offset).
+    pub fn_eval_ids: FxHashMap<u32, u64>,
     /// String payloads (`HeapKind::String`).
     pub strings: SlotTable<JsString>,
     /// Symbol payloads (`HeapKind::Symbol`).
@@ -798,6 +800,9 @@ impl SideTables {
         }
         if !self.active_fns.is_empty() {
             self.active_fns.remove(&cell_offset);
+        }
+        if !self.fn_eval_ids.is_empty() {
+            self.fn_eval_ids.remove(&cell_offset);
         }
     }
 

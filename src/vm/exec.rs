@@ -189,8 +189,12 @@ enum ArgSource {
 
 impl Vm {
     /// Executes a compiled top-level script prototype.
-    pub(crate) fn run_script(&mut self, entry_id: u32) -> EcmaResult<JsValue> {
-        self.run_script_with_context(entry_id, None)
+    pub(crate) fn run_script(
+        &mut self,
+        entry_id: u32,
+        alloc_eval_id: bool,
+    ) -> EcmaResult<JsValue> {
+        self.run_script_with_context(entry_id, None, alloc_eval_id)
     }
 
     /// Executes a compiled top-level script or module prototype with an optional
@@ -200,6 +204,7 @@ impl Vm {
         &mut self,
         entry_id: u32,
         initial_context: Option<Handle>,
+        alloc_eval_id: bool,
     ) -> EcmaResult<JsValue> {
         self.pending_exception = None;
         let (reg_count, is_async) = self
@@ -231,11 +236,14 @@ impl Vm {
         {
             e.async_promise = Some(p);
         }
-        let eval_id = self.next_script_eval_id;
-        self.next_script_eval_id = self.next_script_eval_id.wrapping_add(1).max(1);
-        self.active_script_eval_stack.push(eval_id);
+        if alloc_eval_id {
+            let eval_id = self.next_script_eval_id;
+            self.next_script_eval_id = self.next_script_eval_id.wrapping_add(1).max(1);
+            if let Some(e) = self.frames.extras_or_alloc(frame_idx) {
+                e.eval_id = eval_id;
+            }
+        }
         let res = self.run_frame_loop(frame_idx);
-        let _ = self.active_script_eval_stack.pop();
         let _ = self.pop_frame();
         match (res, async_promise) {
             (Ok(FrameExit::Return(v)), Some(p)) => {
@@ -2510,7 +2518,12 @@ impl Vm {
         }
     }
 
-    fn get_template_object(&mut self, proto_id: u32, idx: u16) -> EcmaResult<JsValue> {
+    fn get_template_object(
+        &mut self,
+        frame_idx: usize,
+        proto_id: u32,
+        idx: u16,
+    ) -> EcmaResult<JsValue> {
         let Some(site) = self
             .protos
             .get(proto_id as usize)
@@ -2519,8 +2532,12 @@ impl Vm {
         else {
             return Err(EcmaError::TypeError("Invalid template site index".into()));
         };
-        let cache_key = (self.eval_id_for_proto(proto_id), site.site_id);
-        if let Some(&cached) = self.template_cache.get(&cache_key) {
+        let eval_id = self.frame_eval_id(frame_idx);
+        if let Some(&cached) = self
+            .eval_templates
+            .get(&eval_id)
+            .and_then(|sites| sites.get(&site.site_id))
+        {
             return Ok(JsValue::from_handle(cached));
         }
         let mark = self.save_roots();
@@ -2551,7 +2568,11 @@ impl Vm {
                 &mut self.shapes,
             )?;
             self.heap.freeze_object(bag, &mut self.shapes)?;
-            self.template_cache.insert(cache_key, cooked_h);
+            self.eval_templates
+                .entry(eval_id)
+                .or_default()
+                .insert(site.site_id, cooked_h);
+            self.young_template_handles.push(cooked_h);
             Ok(JsValue::from_handle(cooked_h))
         })();
         self.restore_roots(mark);
@@ -3587,7 +3608,7 @@ impl Vm {
                 self.write_reg(frame_idx, dst, JsValue::from_handle(h));
             }
             OpCode::GetTemplateObject { dst, idx } => {
-                let val = self.get_template_object(proto_id, idx)?;
+                let val = self.get_template_object(frame_idx, proto_id, idx)?;
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::ArrayPush { arr, val } => {

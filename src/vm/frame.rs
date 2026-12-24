@@ -146,6 +146,8 @@ pub(crate) struct FrameExtras {
     pub(crate) async_promise: Option<Handle>,
     /// Owning generator of a generator or async generator frame.
     pub(crate) generator: Option<Handle>,
+    /// Per-evaluation tagged template ID for script/module/eval top-level frames (`0` = none).
+    pub(crate) eval_id: u64,
 }
 
 impl FrameExtras {
@@ -158,6 +160,7 @@ impl FrameExtras {
         self.new_target = JsValue::undefined();
         self.async_promise = None;
         self.generator = None;
+        self.eval_id = 0;
     }
 
     /// Returns true when the record holds no state.
@@ -169,6 +172,7 @@ impl FrameExtras {
             && self.new_target.is_undefined()
             && self.async_promise.is_none()
             && self.generator.is_none()
+            && self.eval_id == 0
     }
 
     /// Visits every GC-visible value held by this record with its root group name.

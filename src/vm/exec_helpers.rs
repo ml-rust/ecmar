@@ -1910,6 +1910,10 @@ impl Vm {
         {
             f.set_active_fn(Some(af));
         }
+        let eval_id = self.frame_eval_id(frame_idx);
+        if eval_id != 0 {
+            self.heap.set_fn_eval_id(handle, eval_id);
+        }
         Ok(JsValue::from_handle(handle))
     }
 

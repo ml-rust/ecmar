@@ -129,6 +129,7 @@ pub(crate) trait CellEdgeVisitor {
     fn record_weak_ref(&mut self, _cell: u32) {}
     fn record_finalizer(&mut self, _cell: u32) {}
     fn record_fn_proto(&mut self, _proto_id: u32) {}
+    fn record_fn_eval_id(&mut self, _eval_id: u64) {}
     fn record_native_id(&mut self, _native_id: u32) {}
     fn insert_live_continuation(&mut self, _id: u64) -> bool {
         true
@@ -784,6 +785,7 @@ struct GcEdgeVisitor<'a, 'b> {
     tracer: &'a mut Tracer<'b>,
     collect_extra: bool,
     live_fn_protos: &'a mut Vec<u32>,
+    live_eval_ids: &'a mut Vec<u64>,
     live_native_ids: &'a mut Vec<u32>,
     live_continuations: &'a mut FxHashSet<u64>,
     weak_maps: &'a mut Vec<u32>,
@@ -848,6 +850,13 @@ impl CellEdgeVisitor for GcEdgeVisitor<'_, '_> {
     }
 
     #[inline]
+    fn record_fn_eval_id(&mut self, eval_id: u64) {
+        if self.collect_extra {
+            self.live_eval_ids.push(eval_id);
+        }
+    }
+
+    #[inline]
     fn record_native_id(&mut self, native_id: u32) {
         if self.collect_extra {
             self.live_native_ids.push(native_id);
@@ -862,7 +871,7 @@ impl CellEdgeVisitor for GcEdgeVisitor<'_, '_> {
 
 /// Post-mark callback invoked before ephemeron convergence and weak sweeping.
 pub type ExtraRootsHook<'a> =
-    &'a mut (dyn FnMut(&[u32], &[u32], &mut Vec<Handle>, &FxHashSet<u64>) + 'a);
+    &'a mut (dyn FnMut(&[u32], &[u64], &[u32], &mut Vec<Handle>, &FxHashSet<u64>) + 'a);
 
 /// Host adapter passed to [`crate::gc::Gc::collect_minor`] and
 /// [`crate::gc::Gc::collect_full`].
@@ -884,6 +893,7 @@ pub struct HeapGcHost<'a> {
     extra_roots: Option<ExtraRootsHook<'a>>,
     extra_roots_started: bool,
     live_fn_protos: Vec<u32>,
+    live_eval_ids: Vec<u64>,
     live_native_ids: Vec<u32>,
     weak_maps: Vec<u32>,
     weak_sets: Vec<u32>,
@@ -913,6 +923,7 @@ impl<'a> HeapGcHost<'a> {
             extra_roots: None,
             extra_roots_started: false,
             live_fn_protos: Vec::new(),
+            live_eval_ids: Vec::new(),
             live_native_ids: Vec::new(),
             weak_maps: Vec::new(),
             weak_sets: Vec::new(),
@@ -953,6 +964,7 @@ impl GcHost for HeapGcHost<'_> {
             tracer,
             collect_extra,
             live_fn_protos: &mut self.live_fn_protos,
+            live_eval_ids: &mut self.live_eval_ids,
             live_native_ids: &mut self.live_native_ids,
             live_continuations: self.live_continuations,
             weak_maps: &mut self.weak_maps,
@@ -975,17 +987,20 @@ impl GcHost for HeapGcHost<'_> {
         if let Some(hook) = self.extra_roots.as_deref_mut()
             && (!self.extra_roots_started
                 || !self.live_fn_protos.is_empty()
+                || !self.live_eval_ids.is_empty()
                 || !self.live_native_ids.is_empty())
         {
             self.extra_roots_started = true;
             let mut extra = Vec::new();
             hook(
                 &self.live_fn_protos,
+                &self.live_eval_ids,
                 &self.live_native_ids,
                 &mut extra,
                 self.live_continuations,
             );
             self.live_fn_protos.clear();
+            self.live_eval_ids.clear();
             self.live_native_ids.clear();
             for h in extra {
                 tracer.edge(h.index());

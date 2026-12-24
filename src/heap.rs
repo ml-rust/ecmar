@@ -57,7 +57,8 @@ mod fn_cell;
 #[cfg(feature = "jit")]
 pub(crate) use fn_cell::{
     FN_BOUND_NEW_TARGET_OFFSET, FN_BOUND_THIS_OFFSET, FN_PROTOTYPE_OFFSET, FN_STATE_ARROW_MASK,
-    FN_STATE_BOUND_THIS, FN_STATE_LAZY_PROTO, FN_STATE_OFFSET, FN_SUPER_CTOR_OFFSET,
+    FN_STATE_BOUND_THIS, FN_STATE_HAS_EVAL_ID, FN_STATE_LAZY_PROTO, FN_STATE_OFFSET,
+    FN_SUPER_CTOR_OFFSET,
 };
 mod host;
 pub(crate) use host::{CellEdgeVisitor, EdgeDesc, RangeKind, cell_kind_name, visit_cell_edges};
@@ -5602,13 +5603,39 @@ impl Heap {
             array_props,
             &empty_natives,
             &mut live_continuations,
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
         )
     }
 
+    /// Returns the per-evaluation template ID attached to a function cell, or `0` if none.
+    #[inline]
+    pub(crate) fn fn_eval_id(&self, handle: Handle) -> u64 {
+        let cell = handle.index();
+        if handle.kind() == HeapKind::Function
+            && self.gc.is_allocated(cell)
+            && self.gc.kind(cell) == HeapKind::Function as u8
+        {
+            fn_cell::eval_id(&self.gc, &self.tables, cell)
+        } else {
+            0
+        }
+    }
+
+    /// Installs or clears the per-evaluation template ID on a function cell.
+    #[inline]
+    pub(crate) fn set_fn_eval_id(&mut self, handle: Handle, eval_id: u64) {
+        let cell = handle.index();
+        if handle.kind() == HeapKind::Function
+            && self.gc.is_allocated(cell)
+            && self.gc.kind(cell) == HeapKind::Function as u8
+        {
+            fn_cell::set_eval_id(&mut self.gc, &mut self.tables, cell, eval_id);
+        }
+    }
+
     /// Runs tracing mark-sweep collection with an arena-native post-mark hook that receives
-    /// newly marked `(live_fn_protos, live_native_ids, worklist, live_continuations)` before
-    /// ephemeron convergence and weak-reference clearing.
+    /// newly marked `(live_fn_protos, live_eval_ids, live_native_ids, worklist, live_continuations)`
+    /// before ephemeron convergence and weak-reference clearing.
     pub(crate) fn collect_garbage_with_proto_roots<F>(
         &mut self,
         roots: &[JsValue],
@@ -5618,7 +5645,7 @@ impl Heap {
         mut extra_roots_from_marked: F,
     ) -> (usize, Vec<(JsValue, JsValue)>)
     where
-        F: FnMut(&[u32], &[u32], &mut Vec<Handle>, &FxHashSet<u64>),
+        F: FnMut(&[u32], &[u64], &[u32], &mut Vec<Handle>, &FxHashSet<u64>),
     {
         let live_before = self.gc.live_bytes() as usize;
         let total_before = live_before.saturating_add(self.side_bytes);

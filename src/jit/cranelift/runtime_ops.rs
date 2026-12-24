@@ -26,7 +26,8 @@ use crate::gc::header::{CellFlags, CellState, encode_word0, encode_word1};
 use crate::gc::size_class::SizeClass;
 use crate::heap::{
     ARRAY_FLAG_INLINE, FAST_ARRAY_ITER_SLOTS, FAST_META_INLINE_ARRAY, FAST_META_SLOW,
-    FN_CELL_WORDS, FN_FLAG_DIRECT, FN_STATE_LAZY_PROTO, FastArrayIter, inline_array_cell_words,
+    FN_CELL_WORDS, FN_FLAG_DIRECT, FN_STATE_HAS_EVAL_ID, FN_STATE_LAZY_PROTO, FN_STATE_OFFSET,
+    FastArrayIter, inline_array_cell_words,
 };
 use crate::jit::ir::{ObjectLiteralInitAction, VirtualAllocKind};
 use crate::jit::runtime::{
@@ -502,6 +503,7 @@ pub(super) fn emit_make_closure(
         let done = builder.create_block();
         let ready = builder.create_block();
         let ctx_ok_blk = builder.create_block();
+        let eval_id_ok_blk = builder.create_block();
         let fast = builder.create_block();
 
         let cursors = load_ctx_word(
@@ -553,6 +555,24 @@ pub(super) fn emit_make_closure(
         builder.ins().brif(no_extras, ctx_ok_blk, &[], slow, &[]);
 
         builder.switch_to_block(ctx_ok_blk);
+        let callee_v = builder.ins().load(
+            types::I64,
+            flags,
+            jf_entry,
+            offset_of!(crate::jit::runtime::JitFrame, callee) as i32,
+        );
+        let (_callee_cell, callee_hdr) =
+            emit_arena_kind_hdr(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, eval_id_ok_blk);
+        let callee_state = builder.ins().load(types::I32, flags, callee_hdr, FN_STATE_OFFSET);
+        let has_eval_id = builder
+            .ins()
+            .band_imm(callee_state, i64::from(FN_STATE_HAS_EVAL_ID));
+        let no_eval_id = builder.ins().icmp_imm_s(IntCC::Equal, has_eval_id, 0);
+        builder
+            .ins()
+            .brif(no_eval_id, eval_id_ok_blk, &[], slow, &[]);
+
+        builder.switch_to_block(eval_id_ok_blk);
         let raw_ctx = builder.ins().load(
             types::I32,
             flags,

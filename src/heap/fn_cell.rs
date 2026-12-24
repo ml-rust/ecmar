@@ -61,6 +61,9 @@ pub(crate) const FN_STATE_ARROW_MASK: u32 = HAS_BOUND_THIS | HAS_WITH_STACK;
 #[cfg(feature = "jit")]
 /// State bit of a function that creates `prototype` on first access, for JIT code.
 pub(crate) const FN_STATE_LAZY_PROTO: u32 = LAZY_PROTO;
+#[cfg(feature = "jit")]
+/// State bit set while a closure carries a per-evaluation template ID, for JIT code.
+pub(crate) const FN_STATE_HAS_EVAL_ID: u32 = HAS_EVAL_ID;
 
 /// State bit of an `async` function.
 pub(super) const IS_ASYNC: u32 = 1 << 0;
@@ -76,6 +79,8 @@ pub(super) const HAS_BOUND_NEW_TARGET: u32 = 1 << 4;
 pub(super) const HAS_WITH_STACK: u32 = 1 << 5;
 /// State bit set while a captured active constructor handle is stored.
 pub(super) const HAS_ACTIVE_FN: u32 = 1 << 6;
+/// State bit set while a closure carries a per-evaluation template ID.
+pub(super) const HAS_EVAL_ID: u32 = 1 << 7;
 
 /// Captured `with` scope objects of one closure.
 #[derive(Debug)]
@@ -210,6 +215,29 @@ pub(super) fn set_active_fn(
     set_state_bit(gc, cell, HAS_ACTIVE_FN, present);
 }
 
+/// Returns the per-evaluation template ID of a closure, or `0` if none.
+#[inline]
+pub(super) fn eval_id(gc: &Gc, tables: &SideTables, cell: u32) -> u64 {
+    if state_bits(gc, cell) & HAS_EVAL_ID != 0 {
+        tables.fn_eval_ids.get(&cell).copied().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Installs or clears the per-evaluation template ID of a closure.
+#[inline]
+pub(super) fn set_eval_id(gc: &mut Gc, tables: &mut SideTables, cell: u32, eval_id: u64) {
+    if eval_id != 0 {
+        set_cell_flag(gc, cell, CellFlags::HAS_SPARSE_DATA, true);
+        tables.fn_eval_ids.insert(cell, eval_id);
+        set_state_bit(gc, cell, HAS_EVAL_ID, true);
+    } else {
+        tables.fn_eval_ids.remove(&cell);
+        set_state_bit(gc, cell, HAS_EVAL_ID, false);
+    }
+}
+
 /// Writes every closure field into the freshly allocated `cell`.
 ///
 /// The cell header already holds `proto_id` and the `[[Prototype]]` handle.
@@ -290,6 +318,11 @@ pub(super) fn visit_edges<V: super::host::CellEdgeVisitor>(
         && let Some(&h) = tables.active_fns.get(&cell)
     {
         visitor.edge(EdgeDesc::Internal("active_fn"), h.index());
+    }
+    if (super_and_bits >> 32) as u32 & HAS_EVAL_ID != 0
+        && let Some(&eval_id) = tables.fn_eval_ids.get(&cell)
+    {
+        visitor.record_fn_eval_id(eval_id);
     }
 }
 

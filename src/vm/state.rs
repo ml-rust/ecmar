@@ -1085,10 +1085,6 @@ pub struct Vm {
     pub(crate) accounted_script_cache_bytes: usize,
     /// Next monotonic evaluation ID for per-evaluation tagged template object identity.
     pub(crate) next_script_eval_id: u64,
-    /// Stack of currently active script evaluation IDs (for GC rooting of `template_cache`).
-    pub(crate) active_script_eval_stack: Vec<u64>,
-    /// Per-`proto_id` evaluation epoch bumped on `ScriptCache` hits so reloaded scripts get fresh template objects.
-    pub(crate) proto_eval_id: Vec<u64>,
     /// Weak map from prototype handle to its validity cell and direct dependants.
     pub(crate) proto_cells: FxHashMap<Handle, ProtoCellNode>,
     /// Dedicated validity cell guarding `Object.prototype` and `Array.prototype` having
@@ -1281,8 +1277,10 @@ pub struct Vm {
     pub(crate) instance_protos: FxHashMap<Handle, Option<Handle>>,
     /// Keys in `instance_protos` whose value was written since the last GC, rooted in minor GC.
     pub(crate) dirty_instance_protos: FxHashSet<Handle>,
-    /// Cached tagged template objects keyed by `(eval_id, site_id)` (ECMA-262 §13.2.8.4).
-    pub(crate) template_cache: FxHashMap<(u64, u64), Handle>,
+    /// Cached tagged template objects grouped by `eval_id -> site_id` (ECMA-262 §13.2.8.4).
+    pub(crate) eval_templates: FxHashMap<u64, FxHashMap<u64, Handle>>,
+    /// Newly allocated template object handles rooted during the next minor GC.
+    pub(crate) young_template_handles: Vec<Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
     pub(crate) last_regexp_match: Option<LastRegExpMatch>,
     /// Cached hidden class for `{ index, input, groups }` bags on `RegExp.exec` results.
@@ -1588,8 +1586,6 @@ impl Vm {
             max_script_cache_bytes: config.max_script_cache_bytes,
             accounted_script_cache_bytes: 0,
             next_script_eval_id: 1,
-            active_script_eval_stack: Vec::new(),
-            proto_eval_id: Vec::new(),
             proto_cells: FxHashMap::default(),
             scalar_repl_cell,
             for_in_proto_ver: 1,
@@ -1696,7 +1692,8 @@ impl Vm {
             has_regexp_own_props: false,
             instance_protos: FxHashMap::default(),
             dirty_instance_protos: FxHashSet::default(),
-            template_cache: FxHashMap::default(),
+            eval_templates: FxHashMap::default(),
+            young_template_handles: Vec::new(),
             last_regexp_match: None,
             regexp_match_bag_shape: None,
             iter_result_shape: None,
@@ -2163,6 +2160,7 @@ impl Vm {
 
     /// Clears all minor-GC dirty root lists after a minor or full GC completes.
     fn clear_minor_root_dirty(&mut self) {
+        self.young_template_handles.clear();
         for pid in self.dirty_str_cache_protos.drain(..) {
             if let Some(flag) = self.dirty_str_cache_seen.get_mut(pid as usize) {
                 *flag = false;
@@ -2781,7 +2779,14 @@ impl Vm {
             .as_handle()
             .and_then(|h| self.heap.func(h))
             .and_then(|f| f.context());
-        self.run_script_with_this_and_context(entry_id, this_val, new_target, callee, initial_context)
+        self.run_script_with_this_and_context(
+            entry_id,
+            this_val,
+            new_target,
+            callee,
+            initial_context,
+            false,
+        )
     }
 
     fn run_script_with_this_and_context(
@@ -2791,6 +2796,7 @@ impl Vm {
         new_target: JsValue,
         callee: JsValue,
         initial_context: Option<Handle>,
+        alloc_eval_id: bool,
     ) -> EcmaResult<JsValue> {
         self.pending_exception = None;
         let reg_count = self
@@ -2806,11 +2812,14 @@ impl Vm {
         {
             extras.new_target = new_target;
         }
-        let eval_id = self.next_script_eval_id;
-        self.next_script_eval_id = self.next_script_eval_id.wrapping_add(1).max(1);
-        self.active_script_eval_stack.push(eval_id);
+        if alloc_eval_id {
+            let eval_id = self.next_script_eval_id;
+            self.next_script_eval_id = self.next_script_eval_id.wrapping_add(1).max(1);
+            if let Some(e) = self.frames.extras_or_alloc(frame_idx) {
+                e.eval_id = eval_id;
+            }
+        }
         let res = self.run_frame_loop(frame_idx);
-        let _ = self.active_script_eval_stack.pop();
         let updated_this = self.frames.get(frame_idx).map(|f| f.this_val);
         let _ = self.pop_frame();
         if this_val.is_empty()
@@ -2849,16 +2858,15 @@ impl Vm {
         // Indirect eval (`direct.is_none()`) is cached; direct eval is never cached.
         if direct.is_none() {
             self.pending_exception = None;
-            if let Some((entry_pid, decls, proto_ids)) =
+            if let Some((entry_pid, decls, _proto_ids)) =
                 self.script_cache
                     .get_and_touch(ScriptCacheKind::IndirectEval, false, source)
             {
                 self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
-                self.bump_proto_eval_ids(&proto_ids);
                 if !decls.is_module && !decls.is_strict_eval {
                     self.predeclare_script_decls(&decls, false)?;
                 }
-                return self.run_script(entry_pid);
+                return self.run_script(entry_pid, source.as_bytes().contains(&b'`'));
             }
             self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
             let mut program = Parser::parse_direct_eval_source(
@@ -2908,7 +2916,7 @@ impl Vm {
             if !decls.is_module && !decls.is_strict_eval {
                 self.predeclare_script_decls(&decls, false)?;
             }
-            let res = self.run_script(entry_pid);
+            let res = self.run_script(entry_pid, source.as_bytes().contains(&b'`'));
             self.evict_script_cache_over_cap();
             return res;
         }
@@ -2969,7 +2977,18 @@ impl Vm {
             } else {
                 JsValue::undefined()
             };
-            let out = self.run_script_with_this(entry_pid, c.this_val, c.new_target, callee);
+            let initial_context = callee
+                .as_handle()
+                .and_then(|h| self.heap.func(h))
+                .and_then(|f| f.context());
+            let out = self.run_script_with_this_and_context(
+                entry_pid,
+                c.this_val,
+                c.new_target,
+                callee,
+                initial_context,
+                eval_src.as_bytes().contains(&b'`'),
+            );
             if c.allow_super_call
                 && c.this_val.is_empty()
                 && let Some((init_reg, init_ctx, this_reg, this_ctx)) = derived_this_slots
@@ -2998,7 +3017,7 @@ impl Vm {
             }
             out
         } else {
-            self.run_script(entry_pid)
+            self.run_script(entry_pid, eval_src.as_bytes().contains(&b'`'))
         }
     }
 
@@ -3020,17 +3039,16 @@ impl Vm {
         kind: ScriptCacheKind,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
-        if let Some((entry_pid, decls, proto_ids)) =
+        if let Some((entry_pid, decls, _proto_ids)) =
             self.script_cache.get_and_touch(kind, false, source)
         {
             self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
-            self.bump_proto_eval_ids(&proto_ids);
             if !decls.is_module {
                 self.predeclare_script_decls(&decls, true)
                     .map_err(|e| (EvalPhase::Runtime, e))?;
             }
             return self
-                .run_script(entry_pid)
+                .run_script(entry_pid, source.as_bytes().contains(&b'`'))
                 .map_err(|e| (EvalPhase::Runtime, e));
         }
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
@@ -3053,7 +3071,7 @@ impl Vm {
                 .map_err(|e| (EvalPhase::Runtime, e))?;
         }
         let res = self
-            .run_script(entry_pid)
+            .run_script(entry_pid, source.as_bytes().contains(&b'`'))
             .map_err(|e| (EvalPhase::Runtime, e));
         self.evict_script_cache_over_cap();
         res
@@ -4396,42 +4414,23 @@ impl Vm {
             * crate::vm::VALIDITY_CELL_BYTES
     }
 
-    /// Bumps the template-object evaluation epoch for all prototypes (including lazily
-    /// materialized child closures) of a cache-hit script.
-    pub(crate) fn bump_proto_eval_ids(&mut self, proto_ids: &[u32]) {
-        let eval_id = self.next_script_eval_id;
-        self.next_script_eval_id = self.next_script_eval_id.wrapping_add(1).max(1);
-        let mut stack: Vec<u32> = proto_ids.to_vec();
-        while let Some(pid) = stack.pop() {
-            let idx = pid as usize;
-            if self.proto_eval_id.len() <= idx {
-                self.proto_eval_id.resize(idx + 1, 0);
-            }
-            if self.proto_eval_id[idx] == eval_id {
-                continue;
-            }
-            self.proto_eval_id[idx] = eval_id;
-            if let Some(proto) = self.protos.get(idx) {
-                for op in proto.code.iter() {
-                    if let OpCode::MakeClosure {
-                        proto_id: child_pid,
-                        ..
-                    } = *op
-                    {
-                        stack.push(child_pid);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Returns the template-object evaluation epoch for `proto_id`.
+    /// Returns the per-evaluation template ID active in `frame_idx`, or `0` if none.
     #[inline]
-    pub(crate) fn eval_id_for_proto(&self, proto_id: u32) -> u64 {
-        self.proto_eval_id
-            .get(proto_id as usize)
-            .copied()
-            .unwrap_or(0)
+    pub(crate) fn frame_eval_id(&self, frame_idx: usize) -> u64 {
+        if let Some(eid) = self
+            .frames
+            .extras(frame_idx)
+            .map(|e| e.eval_id)
+            .filter(|&id| id != 0)
+        {
+            return eid;
+        }
+        if let Some(h) = self.frames.get(frame_idx).and_then(|f| f.callee.as_handle())
+            && h.kind() == HeapKind::Function
+        {
+            return self.heap.fn_eval_id(h);
+        }
+        0
     }
 
     /// Reconciles `heap`'s external-bytes total with [`Self::validity_cell_bytes`].
@@ -5926,7 +5925,7 @@ impl Vm {
             f("ascii_chars", JsValue::from_handle(s));
         }
         if include_proto_caches {
-            for tpl in self.template_cache.values() {
+            for tpl in &self.young_template_handles {
                 f("template_cache", JsValue::from_handle(*tpl));
             }
             for &pid in &self.dirty_str_cache_protos {
@@ -6254,6 +6253,7 @@ impl Vm {
             slots_owner: &'a mut FxHashMap<u32, u32>,
             pending_edges: Vec<(u32, RetainEdge)>,
             discovered_protos: Vec<u32>,
+            discovered_eval_ids: Vec<u64>,
             discovered_weak_maps: Vec<u32>,
             live_continuations: &'a mut crate::fxhash::FxHashSet<u64>,
         }
@@ -6407,6 +6407,10 @@ impl Vm {
                 self.discovered_protos.push(proto_id);
             }
 
+            fn record_fn_eval_id(&mut self, eval_id: u64) {
+                self.discovered_eval_ids.push(eval_id);
+            }
+
             fn insert_live_continuation(&mut self, id: u64) -> bool {
                 self.live_continuations.insert(id)
             }
@@ -6427,6 +6431,7 @@ impl Vm {
         let mut queue: VecDeque<u32> = VecDeque::new();
         let mut slots_owner: FxHashMap<u32, u32> = FxHashMap::default();
         let mut live_protos = vec![false; self.protos.len()];
+        let mut live_eval_ids = crate::fxhash::FxHashSet::default();
         let mut live_continuations = crate::fxhash::FxHashSet::default();
         let mut pending_ephemerons: FxHashMap<u32, Vec<(u32, u32)>> = FxHashMap::default();
 
@@ -6518,37 +6523,6 @@ impl Vm {
                         }
                     }
                     if let Some(proto) = self.protos.get(pid as usize) {
-                        for site in &proto.template_sites {
-                            for (&(_eval_id, sid), &tpl_h) in &self.template_cache {
-                                if sid != site.site_id {
-                                    continue;
-                                }
-                                let child = tpl_h.index();
-                                if child == 0
-                                    || !self.heap.is_cell_allocated(child)
-                                    || parents.contains_key(&child)
-                                {
-                                    continue;
-                                }
-                                parents.insert(
-                                    child,
-                                    ParentEntry {
-                                        parent: owner,
-                                        edge: RetainEdge {
-                                            kind: RetainEdgeKind::ProtoCache,
-                                            detail: format!(
-                                                "template_cache[proto={pid},site={}]",
-                                                site.site_id
-                                            ),
-                                            target_kind: cell_kind_name(word0_kind(
-                                                arena.read(child, 0),
-                                            )),
-                                        },
-                                    },
-                                );
-                                queue.push_back(child);
-                            }
-                        }
                         for op in proto.code.iter() {
                             if let OpCode::MakeClosure {
                                 proto_id: child_pid,
@@ -6565,15 +6539,54 @@ impl Vm {
                 }
             };
 
-        // Seed live protos from active frames and microtask-rooted async continuations.
-        for frame in &self.frames {
-            enqueue_proto_closure(
-                frame.proto_id,
-                None,
-                &mut live_protos,
-                &mut parents,
-                &mut queue,
-            );
+        let enqueue_eval_templates =
+            |eval_id: u64,
+             owner: Option<u32>,
+             live_eval_ids: &mut crate::fxhash::FxHashSet<u64>,
+             parents: &mut FxHashMap<u32, ParentEntry>,
+             queue: &mut VecDeque<u32>| {
+                if eval_id == 0 || !live_eval_ids.insert(eval_id) {
+                    return;
+                }
+                if let Some(sites) = self.eval_templates.get(&eval_id) {
+                    for (&sid, &tpl_h) in sites {
+                        let child = tpl_h.index();
+                        if child == 0
+                            || !self.heap.is_cell_allocated(child)
+                            || parents.contains_key(&child)
+                        {
+                            continue;
+                        }
+                        parents.insert(
+                            child,
+                            ParentEntry {
+                                parent: owner,
+                                edge: RetainEdge {
+                                    kind: RetainEdgeKind::ProtoCache,
+                                    detail: format!("template_cache[eval={eval_id},site={sid}]"),
+                                    target_kind: cell_kind_name(word0_kind(arena.read(child, 0))),
+                                },
+                            },
+                        );
+                        queue.push_back(child);
+                    }
+                }
+            };
+
+        // Seed live protos and eval template stores from active frames and microtask-rooted async continuations.
+        for idx in 0..self.frames.len() {
+            if let Some(frame) = self.frames.get(idx) {
+                enqueue_proto_closure(
+                    frame.proto_id,
+                    None,
+                    &mut live_protos,
+                    &mut parents,
+                    &mut queue,
+                );
+            }
+            if let Some(eid) = self.frames.extras(idx).map(|e| e.eval_id) {
+                enqueue_eval_templates(eid, None, &mut live_eval_ids, &mut parents, &mut queue);
+            }
         }
         let initial_conts: Vec<u64> = live_continuations.iter().copied().collect();
         for cid in initial_conts {
@@ -6585,6 +6598,9 @@ impl Vm {
                     &mut parents,
                     &mut queue,
                 );
+                if let Some(eid) = cont.frame.extras.as_ref().map(|e| e.eval_id) {
+                    enqueue_eval_templates(eid, None, &mut live_eval_ids, &mut parents, &mut queue);
+                }
             }
         }
 
@@ -6628,6 +6644,7 @@ impl Vm {
                 slots_owner: &mut slots_owner,
                 pending_edges: Vec::new(),
                 discovered_protos: Vec::new(),
+                discovered_eval_ids: Vec::new(),
                 discovered_weak_maps: Vec::new(),
                 live_continuations: &mut live_continuations,
             };
@@ -6643,6 +6660,7 @@ impl Vm {
             let BfsVisitor {
                 pending_edges,
                 discovered_protos,
+                discovered_eval_ids,
                 discovered_weak_maps,
                 ..
             } = visitor;
@@ -6670,6 +6688,15 @@ impl Vm {
 
             for pid in discovered_protos {
                 enqueue_proto_closure(pid, Some(cell), &mut live_protos, &mut parents, &mut queue);
+            }
+            for eid in discovered_eval_ids {
+                enqueue_eval_templates(
+                    eid,
+                    Some(cell),
+                    &mut live_eval_ids,
+                    &mut parents,
+                    &mut queue,
+                );
             }
             if parents.contains_key(&target_cell) {
                 found = true;
@@ -7156,7 +7183,6 @@ impl Vm {
         }
         self.live_protos
             .retain(|&pid| live_mask.get(pid as usize).copied().unwrap_or(false));
-        self.template_cache.retain(|_, h| self.heap.is_live(*h));
         #[cfg(feature = "jit")]
         {
             if reclaimed_any {
@@ -7451,6 +7477,7 @@ impl Vm {
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
         self.gather_gc_roots(&mut roots, false);
         let mut live_protos = vec![false; self.protos.len()];
+        let mut live_eval_ids = crate::fxhash::FxHashSet::default();
         let mut live_natives = vec![false; self.natives.len()];
         let mut live_continuations = crate::fxhash::FxHashSet::default();
         for task in &self.microtasks {
@@ -7465,7 +7492,7 @@ impl Vm {
         let frames = &self.frames;
         let async_continuations = &self.async_continuations;
         let proto_str_cache = &self.proto_str_cache;
-        let template_cache = &self.template_cache;
+        let eval_templates = &self.eval_templates;
         let native_tables = crate::heap::NativeGcTables {
             natives: &self.natives,
             native_props: &self.native_props,
@@ -7479,7 +7506,7 @@ impl Vm {
             &self.array_props,
             &native_tables,
             &mut live_continuations,
-            |live_fn_protos, live_native_ids, worklist, live_continuations| {
+            |live_fn_protos, live_fn_eval_ids, live_native_ids, worklist, live_continuations| {
                 let mut proto_stack: Vec<u32> = Vec::new();
                 let mut mark_proto = |pid: u32| {
                     let idx = pid as usize;
@@ -7490,16 +7517,37 @@ impl Vm {
                         proto_stack.push(pid);
                     }
                 };
-                for frame in frames {
-                    mark_proto(frame.proto_id);
+                let mut mark_eval_id = |eid: u64| {
+                    if eid != 0
+                        && live_eval_ids.insert(eid)
+                        && let Some(sites) = eval_templates.get(&eid)
+                    {
+                        for &tpl_h in sites.values() {
+                            worklist.push(tpl_h);
+                        }
+                    }
+                };
+                for idx in 0..frames.len() {
+                    if let Some(frame) = frames.get(idx) {
+                        mark_proto(frame.proto_id);
+                    }
+                    if let Some(eid) = frames.extras(idx).map(|e| e.eval_id) {
+                        mark_eval_id(eid);
+                    }
                 }
                 for cid in live_continuations {
                     if let Some(cont) = async_continuations.get(cid) {
                         mark_proto(cont.frame.frame.proto_id);
+                        if let Some(eid) = cont.frame.extras.as_ref().map(|e| e.eval_id) {
+                            mark_eval_id(eid);
+                        }
                     }
                 }
                 for &pid in live_fn_protos {
                     mark_proto(pid);
+                }
+                for &eid in live_fn_eval_ids {
+                    mark_eval_id(eid);
                 }
                 for &nid in live_native_ids {
                     if let Some(flag) = live_natives.get_mut(nid as usize) {
@@ -7507,6 +7555,7 @@ impl Vm {
                     }
                 }
                 drop(mark_proto);
+                drop(mark_eval_id);
                 // Transitive closure over nested `MakeClosure` references in live protos.
                 while let Some(pid) = proto_stack.pop() {
                     if let Some(proto) = protos.get(pid as usize) {
@@ -7523,7 +7572,7 @@ impl Vm {
                         }
                     }
                 }
-                // Root `proto_str_cache` and `template_cache` entries only for live protos.
+                // Root `proto_str_cache` entries only for live protos.
                 for &pid_u32 in &self.live_protos {
                     let pid = pid_u32 as usize;
                     if !live_protos.get(pid).copied().unwrap_or(false) {
@@ -7534,20 +7583,14 @@ impl Vm {
                             worklist.push(h);
                         }
                     }
-                    if let Some(proto) = protos.get(pid) {
-                        for site in &proto.template_sites {
-                            for (&(_eval_id, sid), &tpl_h) in template_cache {
-                                if sid == site.site_id {
-                                    worklist.push(tpl_h);
-                                }
-                            }
-                        }
-                    }
                 }
             },
         );
         roots.clear();
         self.gc_roots_scratch = roots;
+        self.eval_templates
+            .retain(|eid, _| live_eval_ids.contains(eid));
+        self.young_template_handles.clear();
         self.async_continuations
             .retain(|cid, _| live_continuations.contains(cid));
         let heap_before = self.heap.live_bytes().saturating_add(reclaimed);
@@ -8763,7 +8806,15 @@ mod tests {
         assert_eq!(realm.format_value(keep_val), "frame-2-keep");
         // Only the live kept module's template site remains cached after GC.
         let _ = realm.collect_garbage();
-        assert_eq!(realm.vm().template_cache.len(), 1);
+        assert_eq!(
+            realm
+                .vm()
+                .eval_templates
+                .values()
+                .map(FxHashMap::len)
+                .sum::<usize>(),
+            1
+        );
         Ok(())
     }
 
@@ -8785,7 +8836,12 @@ mod tests {
             var firstTpl = liveFn()[0];
             "#,
         )?;
-        let initial_templates = realm.vm().template_cache.len();
+        let initial_templates = realm
+            .vm()
+            .eval_templates
+            .values()
+            .map(FxHashMap::len)
+            .sum::<usize>();
         assert_eq!(initial_templates, 1);
 
         // Repeatedly evaluate one-shot scripts with unique constants and tagged templates.
@@ -8802,13 +8858,29 @@ mod tests {
             );
             let _ = realm.eval(&src)?;
         }
-        assert!(realm.vm().template_cache.len() > 20);
+        assert!(
+            realm
+                .vm()
+                .eval_templates
+                .values()
+                .map(FxHashMap::len)
+                .sum::<usize>()
+                > 20
+        );
         let proto_count = realm.vm().protos.len();
 
         let _ = realm.collect_garbage();
 
         // All 40 one-shot tagged template cache entries must be swept in the same Major GC.
-        assert_eq!(realm.vm().template_cache.len(), 1);
+        assert_eq!(
+            realm
+                .vm()
+                .eval_templates
+                .values()
+                .map(FxHashMap::len)
+                .sum::<usize>(),
+            1
+        );
         let dead_protos = realm.vm().protos.iter().filter(|p| p.is_dead()).count();
         let truncated_protos = proto_count.saturating_sub(realm.vm().protos.len());
         let reclaimed_protos = dead_protos + truncated_protos;

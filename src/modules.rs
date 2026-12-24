@@ -442,11 +442,10 @@ impl Vm {
         source: &str,
         import_type: Option<&str>,
     ) -> Result<(u32, Arc<ModuleStaticMeta>), (EvalPhase, EcmaError)> {
-        if let Some((entry_pid, meta, proto_ids)) =
+        if let Some((entry_pid, meta, _proto_ids)) =
             self.script_cache.get_and_touch_module(source, import_type)
         {
             self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
-            self.bump_proto_eval_ids(&proto_ids);
             return Ok((entry_pid, meta));
         }
         let (entry_pid, meta, _) = self.compile_and_cache_module(source, import_type)?;
@@ -1326,7 +1325,11 @@ impl Vm {
                 .protos
                 .get(entry_pid as usize)
                 .is_some_and(|p| p.is_async);
-            let run_res = self.run_script_with_context(entry_pid, Some(mod_ctx));
+            let run_res = self.run_script_with_context(
+                entry_pid,
+                Some(mod_ctx),
+                source.as_bytes().contains(&b'`'),
+            );
             let drain_res = match &run_res {
                 Ok(completion) => {
                     // A top-level `await` leaves the body's promise as the completion.
