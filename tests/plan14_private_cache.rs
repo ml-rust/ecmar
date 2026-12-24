@@ -100,7 +100,10 @@ fn assert_eval_twice_all_modes(script: &str, check: &str, expected: &str) -> Ecm
         .replace("var S {", "var S = class S {")
         .replace("var Outer {", "var Outer = class Outer {")
         .replace("var Base {", "var Base = class Base {")
-        .replace("var Sub extends Base {", "var Sub = class Sub extends Base {")
+        .replace(
+            "var Sub extends Base {",
+            "var Sub = class Sub extends Base {",
+        )
         .replace("var Box {", "var Box = class Box {");
     for (mode, config, jit_enabled) in modes() {
         let mut realm = new_realm(config, jit_enabled)?;

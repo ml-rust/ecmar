@@ -2764,31 +2764,6 @@ impl Vm {
         program.body.push(Stmt::Block(block_body));
     }
 
-    /// Executes a compiled script prototype using `this_val` as the frame receiver.
-    /// Executes a script/module entry prototype starting in `initial_context`.
-
-    /// A function in `callee` makes the script start in that function's closure context.
-    pub(crate) fn run_script_with_this(
-        &mut self,
-        entry_id: u32,
-        this_val: JsValue,
-        new_target: JsValue,
-        callee: JsValue,
-    ) -> EcmaResult<JsValue> {
-        let initial_context = callee
-            .as_handle()
-            .and_then(|h| self.heap.func(h))
-            .and_then(|f| f.context());
-        self.run_script_with_this_and_context(
-            entry_id,
-            this_val,
-            new_target,
-            callee,
-            initial_context,
-            false,
-        )
-    }
-
     fn run_script_with_this_and_context(
         &mut self,
         entry_id: u32,
@@ -4425,7 +4400,10 @@ impl Vm {
         {
             return eid;
         }
-        if let Some(h) = self.frames.get(frame_idx).and_then(|f| f.callee.as_handle())
+        if let Some(h) = self
+            .frames
+            .get(frame_idx)
+            .and_then(|f| f.callee.as_handle())
             && h.kind() == HeapKind::Function
         {
             return self.heap.fn_eval_id(h);
@@ -7596,8 +7574,7 @@ impl Vm {
         let heap_before = self.heap.live_bytes().saturating_add(reclaimed);
         let ext_before = self.heap.external_bytes();
         let max_heap = self.heap.max_heap_bytes();
-        let high_heap =
-            max_heap > 0 && self.heap.live_bytes() > max_heap.saturating_mul(7) / 8;
+        let high_heap = max_heap > 0 && self.heap.live_bytes() > max_heap.saturating_mul(7) / 8;
         let script_cap = self.script_cache_cap();
         let evicted_scripts = if !self.script_cache.is_empty()
             && (high_heap || self.script_cache_total_bytes() > script_cap)

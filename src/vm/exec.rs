@@ -189,11 +189,7 @@ enum ArgSource {
 
 impl Vm {
     /// Executes a compiled top-level script prototype.
-    pub(crate) fn run_script(
-        &mut self,
-        entry_id: u32,
-        alloc_eval_id: bool,
-    ) -> EcmaResult<JsValue> {
+    pub(crate) fn run_script(&mut self, entry_id: u32, alloc_eval_id: bool) -> EcmaResult<JsValue> {
         self.run_script_with_context(entry_id, None, alloc_eval_id)
     }
 

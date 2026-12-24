@@ -391,7 +391,10 @@ impl ScriptCache {
         decls: ScriptDeclMeta,
         module_meta: Option<Arc<ModuleStaticMeta>>,
     ) {
-        if self.find_entry_id(kind, strict, import_type, source).is_some() {
+        if self
+            .find_entry_id(kind, strict, import_type, source)
+            .is_some()
+        {
             return;
         }
         let hash = Self::hash_key(kind, strict, import_type, source);

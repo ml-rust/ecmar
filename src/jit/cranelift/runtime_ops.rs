@@ -561,12 +561,19 @@ pub(super) fn emit_make_closure(
             jf_entry,
             offset_of!(crate::jit::runtime::JitFrame, callee) as i32,
         );
-        let (_callee_cell, callee_hdr) =
-            emit_arena_kind_hdr(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, eval_id_ok_blk);
-        let callee_state = builder.ins().load(types::I32, flags, callee_hdr, FN_STATE_OFFSET);
+        let (_callee_cell, callee_hdr) = emit_arena_kind_hdr(
+            builder,
+            state,
+            callee_v,
+            FUNCTION_HANDLE_PREFIX,
+            eval_id_ok_blk,
+        );
+        let callee_state = builder
+            .ins()
+            .load(types::I32, flags, callee_hdr, FN_STATE_OFFSET);
         let has_eval_id = builder
             .ins()
-            .band_imm(callee_state, i64::from(FN_STATE_HAS_EVAL_ID));
+            .band_imm_u(callee_state, i64::from(FN_STATE_HAS_EVAL_ID));
         let no_eval_id = builder.ins().icmp_imm_s(IntCC::Equal, has_eval_id, 0);
         builder
             .ins()

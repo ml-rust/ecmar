@@ -258,10 +258,7 @@ fn module_source_is_cached_across_urls_and_evictions() -> EcmaResult<()> {
         a.url + "|" + b.url + "|" + a.bump() + "," + a.bump() + "," + b.bump()
         "#,
     )?;
-    assert_eq!(
-        realm.format_value(check),
-        format!("{url_a}|{url_b}|1,2,1")
-    );
+    assert_eq!(realm.format_value(check), format!("{url_a}|{url_b}|1,2,1"));
 
     assert!(realm.evict_module(url_a));
     let _ns_a2 = realm.eval_module(url_a, source)?;
@@ -482,7 +479,8 @@ fn module_reloaded_60_times_compiles_once() -> EcmaResult<()> {
     }
 
     let stats = realm.stats();
-    let total_jit = stats.jit_baseline_compiles + stats.jit_tier1_compiles + stats.jit_tier2_compiles;
+    let total_jit =
+        stats.jit_baseline_compiles + stats.jit_tier1_compiles + stats.jit_tier2_compiles;
     assert!(
         stats.script_cache_misses <= 1,
         "expected <= 1 script cache miss across 60 module reloads, got {stats:?}"

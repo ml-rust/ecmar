@@ -29,6 +29,7 @@ enum ExportResolution {
 }
 
 type ModuleEvalErrorMap = HashMap<(usize, String), (EcmaError, Option<JsValue>)>;
+type CompiledModuleResult = Result<(u32, Arc<ModuleStaticMeta>, Vec<u32>), (EvalPhase, EcmaError)>;
 
 thread_local! {
     static MODULE_EXPORT_META: RefCell<HashMap<(usize, String), ModuleExportMeta>> =
@@ -409,7 +410,7 @@ impl Vm {
         &mut self,
         source: &str,
         import_type: Option<&str>,
-    ) -> Result<(u32, Arc<ModuleStaticMeta>, Vec<u32>), (EvalPhase, EcmaError)> {
+    ) -> CompiledModuleResult {
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
         let program = Parser::parse_module_source(source).map_err(|e| (EvalPhase::Parse, e))?;
         let meta = Arc::new(collect_module_static_meta(&program));
@@ -1315,9 +1316,9 @@ impl Vm {
                 .set_context_slot(mod_ctx, 0, JsValue::from_handle(ns_handle));
             let _ = self.heap.set_context_slot(mod_ctx, 1, url_val);
             for (i, h) in dep_handles.into_iter().enumerate() {
-                let _ = self
-                    .heap
-                    .set_context_slot(mod_ctx, (2 + i) as u16, JsValue::from_handle(h));
+                let _ =
+                    self.heap
+                        .set_context_slot(mod_ctx, (2 + i) as u16, JsValue::from_handle(h));
             }
 
             let prev_url = self.current_module_url.replace(resolved.to_owned());
