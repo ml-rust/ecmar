@@ -976,6 +976,7 @@ impl Compiler {
             let frame_idx = self.funcs.len() - 1;
             if self.resolve_local_at(frame_idx, name).is_none()
                 && self.resolve_outer_binding(frame_idx, name).is_none()
+                && !self.imported_bindings.contains_key(name)
             {
                 if self.is_script_tdz(name) {
                     return self.emit_throw_tdz(name);

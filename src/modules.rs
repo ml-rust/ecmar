@@ -12,7 +12,7 @@ use crate::parser::Parser;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::HeapKind;
 use crate::value::{Handle, JsValue};
-use crate::vm::{ModuleImportMeta, ModuleReexportMeta, ModuleStaticMeta, Vm};
+use crate::vm::{ModuleDepOrder, ModuleImportMeta, ModuleReexportMeta, ModuleStaticMeta, Vm};
 
 #[derive(Default)]
 struct ModuleExportMeta {
@@ -482,17 +482,20 @@ impl Vm {
             return Ok(());
         }
         let mut child_specs: Vec<String> = Vec::new();
-        for imp in &meta.imports {
-            if !imp.deferred && !imp.source_phase {
-                child_specs.push(imp.source.clone());
-            }
-        }
-        for re in &meta.reexports {
-            match re {
-                ModuleReexportMeta::Named { source, .. }
-                | ModuleReexportMeta::All { source, .. } => {
-                    child_specs.push(source.clone());
+        for entry in &meta.dep_order {
+            match *entry {
+                ModuleDepOrder::Import(idx) => {
+                    let imp = &meta.imports[idx];
+                    if !imp.deferred && !imp.source_phase {
+                        child_specs.push(imp.source.clone());
+                    }
                 }
+                ModuleDepOrder::Reexport(idx) => match &meta.reexports[idx] {
+                    ModuleReexportMeta::Named { source, .. }
+                    | ModuleReexportMeta::All { source, .. } => {
+                        child_specs.push(source.clone());
+                    }
+                },
             }
         }
         for spec in child_specs {
@@ -1486,98 +1489,107 @@ impl Vm {
         let mut proxy_deps: Vec<Option<Handle>> = vec![None; static_meta.imports.len()];
         let mut star_reexports = Vec::new();
 
-        for (idx, imp) in static_meta.imports.iter().enumerate() {
-            if imp.source_phase {
-                return Err((
-                    EvalPhase::Resolution,
-                    EcmaError::SyntaxError(format!(
-                        "Source phase import is not supported for module '{}'",
-                        imp.source
-                    )),
-                ));
-            }
-            if imp.deferred {
-                let (dep_resolved, dep_ns) = self.resolve_and_defer_module(
-                    &imp.source,
-                    referrer,
-                    imp.import_type.as_deref(),
-                )?;
-                if imp.import_type.is_none() {
-                    let mut seen = HashSet::new();
-                    let mut async_deps = Vec::new();
-                    self.gather_async_transitive_deps(&dep_resolved, &mut seen, &mut async_deps)
-                        .map_err(|e| (EvalPhase::Resolution, e))?;
-                    for (dep_url, dep_src) in async_deps {
-                        self.load_and_eval_module(&dep_url, &dep_src, None)?;
+        for entry in &static_meta.dep_order {
+            match *entry {
+                ModuleDepOrder::Import(idx) => {
+                    let imp = &static_meta.imports[idx];
+                    if imp.source_phase {
+                        return Err((
+                            EvalPhase::Resolution,
+                            EcmaError::SyntaxError(format!(
+                                "Source phase import is not supported for module '{}'",
+                                imp.source
+                            )),
+                        ));
                     }
-                }
-                proxy_deps[idx] = Some(dep_ns);
-                continue;
-            }
-            let (dep_resolved, dep_ns) =
-                self.resolve_and_eval_module(&imp.source, referrer, imp.import_type.as_deref())?;
-            raw_deps[idx] = Some(dep_ns);
-
-            if imp.default_binding.is_some() {
-                resolve_export_checked(vm_id, &dep_resolved, "default", &imp.source)?;
-            }
-            if imp.namespace_binding.is_some() {
-                let dep_ns_obj = self
-                    .get_or_alloc_module_namespace(&dep_resolved, dep_ns)
-                    .map_err(|e| (EvalPhase::Resolution, e))?;
-                proxy_deps[idx] = Some(dep_ns_obj);
-            }
-            for (_, imported) in &imp.named {
-                resolve_export_checked(vm_id, &dep_resolved, imported, &imp.source)?;
-            }
-        }
-
-        for re in &static_meta.reexports {
-            match re {
-                ModuleReexportMeta::Named {
-                    source,
-                    import_type,
-                    specs,
-                } => {
-                    let (_, dep_ns) =
-                        self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
-                    for (local, exported) in specs {
-                        resolve_export_checked(vm_id, referrer, exported, source)?;
-                        self.define_reexport_getter(ns_handle, dep_ns, exported, local)
+                    if imp.deferred {
+                        let (dep_resolved, dep_ns) = self.resolve_and_defer_module(
+                            &imp.source,
+                            referrer,
+                            imp.import_type.as_deref(),
+                        )?;
+                        if imp.import_type.is_none() {
+                            let mut seen = HashSet::new();
+                            let mut async_deps = Vec::new();
+                            self.gather_async_transitive_deps(
+                                &dep_resolved,
+                                &mut seen,
+                                &mut async_deps,
+                            )
                             .map_err(|e| (EvalPhase::Resolution, e))?;
+                            for (dep_url, dep_src) in async_deps {
+                                self.load_and_eval_module(&dep_url, &dep_src, None)?;
+                            }
+                        }
+                        proxy_deps[idx] = Some(dep_ns);
+                        continue;
                     }
-                }
-                ModuleReexportMeta::All {
-                    namespace,
-                    source,
-                    import_type,
-                } => {
-                    let (dep_resolved, dep_ns) =
-                        self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
-                    if let Some(alias) = namespace {
+                    let (dep_resolved, dep_ns) = self.resolve_and_eval_module(
+                        &imp.source,
+                        referrer,
+                        imp.import_type.as_deref(),
+                    )?;
+                    raw_deps[idx] = Some(dep_ns);
+
+                    if imp.default_binding.is_some() {
+                        resolve_export_checked(vm_id, &dep_resolved, "default", &imp.source)?;
+                    }
+                    if imp.namespace_binding.is_some() {
                         let dep_ns_obj = self
                             .get_or_alloc_module_namespace(&dep_resolved, dep_ns)
                             .map_err(|e| (EvalPhase::Resolution, e))?;
-                        let _ = self
-                            .heap
-                            .set_property(
-                                ns_handle,
-                                alias,
-                                JsValue::from_handle(dep_ns_obj),
-                                &mut self.shapes,
-                            )
-                            .map_err(|e| (EvalPhase::Resolution, e))?;
-                    } else {
-                        star_reexports.push(dep_ns);
-                        let keys = self.own_keys(JsValue::from_handle(dep_ns));
-                        for key in keys {
-                            if key != "default" && !is_export_ambiguous(vm_id, referrer, &key) {
-                                self.define_reexport_getter(ns_handle, dep_ns, &key, &key)
-                                    .map_err(|e| (EvalPhase::Resolution, e))?;
+                        proxy_deps[idx] = Some(dep_ns_obj);
+                    }
+                    for (_, imported) in &imp.named {
+                        resolve_export_checked(vm_id, &dep_resolved, imported, &imp.source)?;
+                    }
+                }
+                ModuleDepOrder::Reexport(idx) => match &static_meta.reexports[idx] {
+                    ModuleReexportMeta::Named {
+                        source,
+                        import_type,
+                        specs,
+                    } => {
+                        let (_, dep_ns) =
+                            self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
+                        for (local, exported) in specs {
+                            resolve_export_checked(vm_id, referrer, exported, source)?;
+                            self.define_reexport_getter(ns_handle, dep_ns, exported, local)
+                                .map_err(|e| (EvalPhase::Resolution, e))?;
+                        }
+                    }
+                    ModuleReexportMeta::All {
+                        namespace,
+                        source,
+                        import_type,
+                    } => {
+                        let (dep_resolved, dep_ns) =
+                            self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
+                        if let Some(alias) = namespace {
+                            let dep_ns_obj = self
+                                .get_or_alloc_module_namespace(&dep_resolved, dep_ns)
+                                .map_err(|e| (EvalPhase::Resolution, e))?;
+                            let _ = self
+                                .heap
+                                .set_property(
+                                    ns_handle,
+                                    alias,
+                                    JsValue::from_handle(dep_ns_obj),
+                                    &mut self.shapes,
+                                )
+                                .map_err(|e| (EvalPhase::Resolution, e))?;
+                        } else {
+                            star_reexports.push(dep_ns);
+                            let keys = self.own_keys(JsValue::from_handle(dep_ns));
+                            for key in keys {
+                                if key != "default" && !is_export_ambiguous(vm_id, referrer, &key) {
+                                    self.define_reexport_getter(ns_handle, dep_ns, &key, &key)
+                                        .map_err(|e| (EvalPhase::Resolution, e))?;
+                                }
                             }
                         }
                     }
-                }
+                },
             }
         }
 
@@ -1674,6 +1686,7 @@ fn collect_module_static_meta(program: &Program) -> ModuleStaticMeta {
                             .insert(spec.local.clone(), (slot, spec.imported.clone()));
                     }
                 }
+                meta.dep_order.push(ModuleDepOrder::Import(imp_idx));
                 meta.imports.push(ModuleImportMeta {
                     source: imp.source.clone(),
                     import_type: imp.import_type.clone(),
@@ -1738,6 +1751,8 @@ fn collect_module_static_meta(program: &Program) -> ModuleStaticMeta {
                     source: Some(src),
                     import_type,
                 } => {
+                    let re_idx = meta.reexports.len();
+                    meta.dep_order.push(ModuleDepOrder::Reexport(re_idx));
                     meta.reexports.push(ModuleReexportMeta::Named {
                         source: src.clone(),
                         import_type: import_type.clone(),
@@ -1752,6 +1767,8 @@ fn collect_module_static_meta(program: &Program) -> ModuleStaticMeta {
                     source,
                     import_type,
                 } => {
+                    let re_idx = meta.reexports.len();
+                    meta.dep_order.push(ModuleDepOrder::Reexport(re_idx));
                     meta.reexports.push(ModuleReexportMeta::All {
                         namespace: namespace.clone(),
                         source: source.clone(),

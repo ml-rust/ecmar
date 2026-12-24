@@ -51,6 +51,14 @@ pub(crate) enum ModuleReexportMeta {
     },
 }
 
+/// Source-order entry referencing an item in [`ModuleStaticMeta::imports`] or
+/// [`ModuleStaticMeta::reexports`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModuleDepOrder {
+    Import(usize),
+    Reexport(usize),
+}
+
 /// URL-free, Handle-free static metadata extracted from a parsed ES module.
 ///
 /// Stored inside [`CachedScript`] so cache hits can run export linking,
@@ -61,6 +69,8 @@ pub(crate) struct ModuleStaticMeta {
     /// Ordered dependency slots placed at `mod_ctx` slots `2 + idx`.
     /// Each entry is `(imports_idx, is_namespace_proxy)`.
     pub(crate) dep_slots: Vec<(usize, bool)>,
+    /// Source-statement order of `import`, `export ... from`, and `export * from`.
+    pub(crate) dep_order: Vec<ModuleDepOrder>,
     pub(crate) imports: Vec<ModuleImportMeta>,
     pub(crate) reexports: Vec<ModuleReexportMeta>,
     /// Local exports: `(exported_name, local_name)`.
@@ -93,6 +103,11 @@ impl ModuleStaticMeta {
             .dep_slots
             .capacity()
             .saturating_mul(std::mem::size_of::<(usize, bool)>())
+            .saturating_add(
+                self.dep_order
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ModuleDepOrder>()),
+            )
             .saturating_add(pair_vec_bytes(&self.local_exports))
             .saturating_add(pair_vec_bytes(&self.named_exports));
         for imp in &self.imports {

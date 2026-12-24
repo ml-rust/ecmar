@@ -29,8 +29,8 @@ pub(crate) use runtime_ops::js_pow;
 pub(crate) use state::FrameExit;
 
 pub(crate) use script_cache::{
-    ModuleImportMeta, ModuleReexportMeta, ModuleStaticMeta, ScriptCache, ScriptCacheKind,
-    ScriptDeclMeta,
+    ModuleDepOrder, ModuleImportMeta, ModuleReexportMeta, ModuleStaticMeta, ScriptCache,
+    ScriptCacheKind, ScriptDeclMeta,
 };
 #[cfg(feature = "jit")]
 pub(crate) use state::GcReason;
