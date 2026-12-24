@@ -290,6 +290,18 @@ impl Realm {
         self.vm.retaining_path(target)
     }
 
+    /// Captures a snapshot of `obj`'s own properties, descriptors, `[[Prototype]]`,
+    /// and extensible/frozen flags.
+    pub fn own_property_snapshot(&mut self, obj: Handle) -> EcmaResult<crate::OwnPropertySnapshot> {
+        self.vm.own_property_snapshot(obj)
+    }
+
+    /// Restores `snap.target()` to the exact state captured in `snap`.
+    /// Writes nothing when nothing changed; otherwise updates all dependent VM/JIT caches.
+    pub fn restore_own_properties(&mut self, snap: &crate::OwnPropertySnapshot) -> EcmaResult<()> {
+        self.vm.restore_own_properties(snap)
+    }
+
     /// Returns the number of live heap bytes currently accounted against the cap.
     #[inline]
     pub fn live_bytes(&self) -> usize {

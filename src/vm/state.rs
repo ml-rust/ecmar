@@ -79,6 +79,90 @@ impl ArrayPropBag {
     }
 }
 
+/// Snapshot of an object's own properties, prototype, and extensibility flags.
+///
+/// Created by [`Vm::own_property_snapshot`] and restored by [`Vm::restore_own_properties`].
+/// Works for ordinary objects, native functions (`NativeFn`), JS functions (`Function`),
+/// and built-in object instances. Embedders holding a snapshot across GC cycles must
+/// keep its values alive by calling [`OwnPropertySnapshot::trace`] during root collection.
+#[derive(Debug, Clone)]
+pub struct OwnPropertySnapshot {
+    target: Handle,
+    proto: Option<Handle>,
+    extensible: bool,
+    frozen: bool,
+    entries: Vec<(
+        crate::atom::PropertyKey,
+        JsValue,
+        crate::property::PropertyDescriptor,
+    )>,
+}
+
+impl OwnPropertySnapshot {
+    /// Returns the snapshotted target handle.
+    #[inline]
+    pub fn target(&self) -> Handle {
+        self.target
+    }
+
+    /// Returns the snapshotted `[[Prototype]]` handle.
+    #[inline]
+    pub fn proto(&self) -> Option<Handle> {
+        self.proto
+    }
+
+    /// Returns whether the target was extensible when snapshotted.
+    #[inline]
+    pub fn extensible(&self) -> bool {
+        self.extensible
+    }
+
+    /// Returns whether the target was frozen when snapshotted.
+    #[inline]
+    pub fn frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Returns the snapshotted own property entries `(key, value, descriptor)`.
+    #[inline]
+    pub fn entries(
+        &self,
+    ) -> &[(
+        crate::atom::PropertyKey,
+        JsValue,
+        crate::property::PropertyDescriptor,
+    )] {
+        &self.entries
+    }
+
+    /// Visits every GC-managed [`JsValue`] held by this snapshot.
+    ///
+    /// Visits `target`, `proto` (if any), and every own property's data value
+    /// or accessor `getter` and `setter`. Symbol keys are interned numeric atoms
+    /// and hold no GC references.
+    pub fn trace(&self, mut visitor: impl FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.target));
+        if let Some(proto) = self.proto {
+            visitor(JsValue::from_handle(proto));
+        }
+        for (_, value, desc) in &self.entries {
+            match desc.kind {
+                crate::property::PropertyKind::Data => {
+                    visitor(*value);
+                }
+                crate::property::PropertyKind::Accessor { getter, setter } => {
+                    if let Some(g) = getter {
+                        visitor(g);
+                    }
+                    if let Some(s) = setter {
+                        visitor(s);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Maximum number of entries retained in [`Vm::console`].
 pub const MAX_CONSOLE_ENTRIES: usize = 1024;
 
@@ -4503,6 +4587,261 @@ impl Vm {
     fn gather_gc_roots(&self, roots: &mut Vec<JsValue>, include_proto_caches: bool) {
         roots.clear();
         self.visit_gc_roots(include_proto_caches, |_, v| roots.push(v));
+    }
+
+    /// Returns the existing backing property bag for `obj` without allocating.
+    ///
+    /// For ordinary objects, returns `Some(obj)`. For `NativeFn`, `Function`, and
+    /// built-in object kinds, returns the attached bag handle if one has already
+    /// been created, or `None` if the bag is still empty/unallocated.
+    pub(crate) fn existing_prop_bag(&self, obj: Handle) -> Option<Handle> {
+        match obj.kind() {
+            HeapKind::Object => Some(obj),
+            HeapKind::NativeFn => self
+                .heap
+                .native_fn(obj)
+                .and_then(|id| self.native_props.get(&id.0).copied()),
+            HeapKind::Function => self.heap.func(obj).and_then(|f| f.props()),
+            HeapKind::Array
+            | HeapKind::RegExp
+            | HeapKind::TypedArray
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::Promise
+            | HeapKind::Generator
+            | HeapKind::Iterator => match self.array_props.get(&obj).copied() {
+                Some(ArrayPropBag::Obj(bag)) => Some(bag),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Captures a snapshot of `obj`'s own properties (string, index, symbol, and
+    /// private keys), their full descriptors, `[[Prototype]]`, and extensible/frozen
+    /// flags.
+    ///
+    /// Works for ordinary objects, native functions (`NativeFn`), JS functions
+    /// (`Function`), and built-in object instances without allocating a property bag
+    /// when one does not yet exist.
+    pub fn own_property_snapshot(&mut self, obj: Handle) -> EcmaResult<OwnPropertySnapshot> {
+        let supported = matches!(
+            obj.kind(),
+            HeapKind::Object
+                | HeapKind::NativeFn
+                | HeapKind::Function
+                | HeapKind::Array
+                | HeapKind::RegExp
+                | HeapKind::TypedArray
+                | HeapKind::Map
+                | HeapKind::Set
+                | HeapKind::WeakMap
+                | HeapKind::WeakSet
+                | HeapKind::ArrayBuffer
+                | HeapKind::SharedArrayBuffer
+                | HeapKind::DataView
+                | HeapKind::WeakRef
+                | HeapKind::FinalizationRegistry
+                | HeapKind::Promise
+                | HeapKind::Generator
+                | HeapKind::Iterator
+        );
+        if !supported {
+            return Err(EcmaError::TypeError(
+                "Cannot snapshot own properties of non-object".into(),
+            ));
+        }
+        let proto = self.direct_proto_of_handle(obj);
+        let (extensible, frozen, entries) = match self.existing_prop_bag(obj) {
+            Some(bag) => {
+                let (ext, frz) = self
+                    .heap
+                    .obj(bag)
+                    .map_or((true, false), |o| (o.extensible(), o.frozen()));
+                let props = self.heap.collect_own_properties(bag, &self.shapes);
+                (ext, frz, props)
+            }
+            None => (true, false, Vec::new()),
+        };
+        Ok(OwnPropertySnapshot {
+            target: obj,
+            proto,
+            extensible,
+            frozen,
+            entries,
+        })
+    }
+
+    /// Restores `snap.target()` to the exact own properties, descriptors,
+    /// `[[Prototype]]`, and extensible/frozen flags captured in `snap`.
+    ///
+    /// Writes nothing and bumps no VM epochs when the target already matches `snap`.
+    /// When anything changed, removes added keys, restores deleted/modified keys
+    /// (including keys that were made non-configurable or objects that were frozen
+    /// after the snapshot), restores the prototype and flags, and updates all
+    /// dependent VM/JIT caches (`proto_epoch`, `iteration_intact`,
+    /// `fn_call_bits`/`fn_apply_bits`, and `global_epoch` if targeting the global object).
+    pub fn restore_own_properties(&mut self, snap: &OwnPropertySnapshot) -> EcmaResult<()> {
+        fn same_value_bits(a: JsValue, b: JsValue) -> bool {
+            a.to_bits() == b.to_bits()
+                || (a.as_f64().is_some_and(f64::is_nan) && b.as_f64().is_some_and(f64::is_nan))
+        }
+        fn same_desc_and_val(
+            v1: JsValue,
+            d1: crate::property::PropertyDescriptor,
+            v2: JsValue,
+            d2: crate::property::PropertyDescriptor,
+        ) -> bool {
+            if d1.attrs != d2.attrs {
+                return false;
+            }
+            match (d1.kind, d2.kind) {
+                (crate::property::PropertyKind::Data, crate::property::PropertyKind::Data) => {
+                    same_value_bits(v1, v2)
+                }
+                (
+                    crate::property::PropertyKind::Accessor {
+                        getter: g1,
+                        setter: s1,
+                    },
+                    crate::property::PropertyKind::Accessor {
+                        getter: g2,
+                        setter: s2,
+                    },
+                ) => {
+                    let eq_opt = |a: Option<JsValue>, b: Option<JsValue>| match (a, b) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => same_value_bits(x, y),
+                        (None, Some(y)) => y.is_undefined(),
+                        (Some(x), None) => x.is_undefined(),
+                    };
+                    eq_opt(g1, g2) && eq_opt(s1, s2)
+                }
+                _ => false,
+            }
+        }
+
+        let cur_proto = self.direct_proto_of_handle(snap.target);
+        let bag_opt = self.existing_prop_bag(snap.target);
+        let unchanged = match bag_opt {
+            None => {
+                cur_proto == snap.proto
+                    && snap.entries.is_empty()
+                    && snap.extensible
+                    && !snap.frozen
+            }
+            Some(bag) => {
+                let (cur_ext, cur_frozen) = self
+                    .heap
+                    .obj(bag)
+                    .map_or((true, false), |o| (o.extensible(), o.frozen()));
+                if cur_proto != snap.proto
+                    || cur_ext != snap.extensible
+                    || cur_frozen != snap.frozen
+                {
+                    false
+                } else {
+                    let cur_entries = self.heap.collect_own_properties(bag, &self.shapes);
+                    if cur_entries.len() != snap.entries.len() {
+                        false
+                    } else {
+                        snap.entries.iter().all(|(sk, sv, sd)| {
+                            cur_entries.iter().any(|(ck, cv, cd)| {
+                                ck == sk && same_desc_and_val(*cv, *cd, *sv, *sd)
+                            })
+                        })
+                    }
+                }
+            }
+        };
+        if unchanged {
+            return Ok(());
+        }
+
+        let bag = self.resolve_prop_target(snap.target)?;
+        if let Some(mut o) = self.heap.obj_mut(bag) {
+            o.set_frozen(false);
+            o.set_extensible(true);
+        }
+
+        let cur_entries = self.heap.collect_own_properties(bag, &self.shapes);
+        for (ck, _, _) in &cur_entries {
+            if !snap.entries.iter().any(|(sk, _, _)| sk == ck) {
+                self.heap
+                    .force_remove_property_key(bag, *ck, &mut self.shapes)?;
+            }
+        }
+        for (sk, sv, sd) in &snap.entries {
+            let matches_current = cur_entries
+                .iter()
+                .any(|(ck, cv, cd)| ck == sk && same_desc_and_val(*cv, *cd, *sv, *sd));
+            if !matches_current {
+                self.heap
+                    .force_define_property_key(bag, *sk, *sv, *sd, &mut self.shapes)?;
+            }
+        }
+
+        if let Some(mut o) = self.heap.obj_mut(bag) {
+            o.set_extensible(snap.extensible);
+            o.set_frozen(snap.frozen);
+        }
+
+        if cur_proto != snap.proto {
+            if let Some(p) = snap.proto {
+                self.mark_proto_chain_as_prototype(p);
+            }
+            match snap.target.kind() {
+                HeapKind::Object => {
+                    if let Some(mut o) = self.heap.obj_mut(snap.target) {
+                        o.set_proto(snap.proto);
+                    }
+                }
+                HeapKind::Function => {
+                    if let Some(mut f) = self.heap.func_mut(snap.target) {
+                        f.set_proto(snap.proto);
+                    }
+                    self.instance_protos.insert(snap.target, snap.proto);
+                }
+                HeapKind::NativeFn => {
+                    if let Some(id) = self.heap.native_fn(snap.target) {
+                        let nid = id.0;
+                        let default_proto = self
+                            .function_proto
+                            .filter(|&fp| fp != snap.target)
+                            .or(self.object_proto);
+                        if snap.proto == default_proto {
+                            self.native_protos.remove(&nid);
+                            self.native_null_protos.remove(&nid);
+                        } else if let Some(p) = snap.proto {
+                            self.native_protos.insert(nid, p);
+                            self.native_null_protos.remove(&nid);
+                        } else {
+                            self.native_protos.remove(&nid);
+                            self.native_null_protos.insert(nid);
+                        }
+                    }
+                }
+                _ => {
+                    self.instance_protos.insert(snap.target, snap.proto);
+                }
+            }
+        }
+
+        self.bump_proto_epoch();
+        self.recompute_iteration_intact();
+        #[cfg(feature = "jit")]
+        self.sync_fn_call_apply_bits();
+        if Some(snap.target) == self.global_this.as_handle() {
+            self.bump_global_epoch();
+        }
+        Ok(())
     }
 
     /// Returns the shortest retaining path from a GC root to `target` using the

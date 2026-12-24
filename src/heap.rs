@@ -4322,6 +4322,31 @@ impl Heap {
         desc: PropertyDescriptor,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<u32> {
+        self.define_property_key_inner(handle, key, value, desc, shapes, false)
+    }
+
+    /// Defines or replaces an own property ignoring extensibility, frozen, and
+    /// configurability guards. Used only by snapshot restoration.
+    pub(crate) fn force_define_property_key(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        value: JsValue,
+        desc: PropertyDescriptor,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<u32> {
+        self.define_property_key_inner(handle, key, value, desc, shapes, true)
+    }
+
+    fn define_property_key_inner(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        value: JsValue,
+        desc: PropertyDescriptor,
+        shapes: &mut ShapeTable,
+        force: bool,
+    ) -> EcmaResult<u32> {
         let cell = handle.index();
         if !self.is_object_cell(cell) {
             return Err(EcmaError::TypeError(
@@ -4365,13 +4390,14 @@ impl Heap {
                 .unwrap_or_else(JsValue::undefined);
             (slot_count, existing, existing_desc, existing_val)
         };
-        if existing_slot.is_none() && (frozen || !self.is_extensible(handle)) {
+        if !force && existing_slot.is_none() && (frozen || !self.is_extensible(handle)) {
             return Err(EcmaError::TypeError(format!(
                 "Cannot define property '{}': object is not extensible",
                 shapes.key_name(key)
             )));
         }
-        if let Some(prev) = existing_desc
+        if !force
+            && let Some(prev) = existing_desc
             && !prev.attrs.configurable
         {
             if desc.attrs.configurable
@@ -4612,6 +4638,88 @@ impl Heap {
         key: PropertyKey,
         shapes: &mut ShapeTable,
     ) -> EcmaResult<bool> {
+        self.remove_property_key_inner(handle, key, shapes, false)
+    }
+
+    /// Removes an own property ignoring the `configurable` attribute.
+    /// Used only by snapshot restoration.
+    pub(crate) fn force_remove_property_key(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<bool> {
+        self.remove_property_key_inner(handle, key, shapes, true)
+    }
+
+    /// Collects all own properties (string, index, symbol, private) of an ordinary object cell.
+    pub(crate) fn collect_own_properties(
+        &self,
+        handle: Handle,
+        shapes: &ShapeTable,
+    ) -> Vec<(PropertyKey, JsValue, PropertyDescriptor)> {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return Vec::new();
+        }
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            let Some(dict) = self.tables.dict_props.get(&cell) else {
+                return Vec::new();
+            };
+            return dict
+                .entries
+                .iter()
+                .map(|(k, v, desc_opt)| {
+                    (
+                        *k,
+                        *v,
+                        desc_opt.unwrap_or_else(PropertyDescriptor::data_default),
+                    )
+                })
+                .collect();
+        }
+        let shape = ShapeId(self.gc.shape(cell));
+        shapes
+            .keys(shape)
+            .iter()
+            .zip(shapes.attrs(shape))
+            .enumerate()
+            .map(|(idx, (k, a))| {
+                let desc = if a.is_accessor() {
+                    let pair = self
+                        .tables
+                        .get_accessor(cell, idx as u32)
+                        .unwrap_or_default();
+                    PropertyDescriptor {
+                        kind: PropertyKind::Accessor {
+                            getter: pair.getter,
+                            setter: pair.setter,
+                        },
+                        attrs: a.to_attributes(),
+                    }
+                } else {
+                    PropertyDescriptor {
+                        kind: PropertyKind::Data,
+                        attrs: a.to_attributes(),
+                    }
+                };
+                let val = match desc.kind {
+                    PropertyKind::Data => arena_store::read_obj_slot(&self.gc, cell, idx as u32)
+                        .unwrap_or_else(JsValue::undefined),
+                    PropertyKind::Accessor { .. } => JsValue::undefined(),
+                };
+                (*k, val, desc)
+            })
+            .collect()
+    }
+
+    fn remove_property_key_inner(
+        &mut self,
+        handle: Handle,
+        key: PropertyKey,
+        shapes: &mut ShapeTable,
+        force: bool,
+    ) -> EcmaResult<bool> {
         let cell = handle.index();
         if !self.is_object_cell(cell) {
             return Ok(true);
@@ -4623,7 +4731,8 @@ impl Heap {
             let Some((_, desc_opt)) = dict.get(key) else {
                 return Ok(true);
             };
-            if let Some(desc) = desc_opt
+            if !force
+                && let Some(desc) = desc_opt
                 && !desc.attrs.configurable
             {
                 return Ok(false);
@@ -4639,7 +4748,7 @@ impl Heap {
         let Some((target_slot, target_attrs)) = shapes.find(shape, key) else {
             return Ok(true);
         };
-        if !target_attrs.configurable() {
+        if !force && !target_attrs.configurable() {
             return Ok(false);
         }
         let entries: Vec<(PropertyKey, SlotAttrs, JsValue, Option<AccessorPair>)> = shapes
