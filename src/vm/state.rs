@@ -355,6 +355,8 @@ pub struct VmStats {
     pub jit_bg_compile_ns: u64,
     /// Total nanoseconds spent in Cranelift compilation (foreground + background, excluding baseline).
     pub jit_cranelift_compile_ns: u64,
+    /// Number of Cranelift compilations executed synchronously on the main thread.
+    pub jit_fg_cranelift_compiles: u64,
     /// Background Tier-2 compilations successfully installed.
     pub jit_bg_installed: u64,
     /// Total background compilations discarded (sum of all `jit_bg_discard_*` counters).
@@ -2198,10 +2200,12 @@ impl Vm {
             );
             tracked_sum = tracked_sum.saturating_add(tracked);
         }
+        let expected_ext = tracked_sum.saturating_add(self.accounted_validity_cell_bytes);
         let heap_ext = self.heap.external_bytes();
         debug_assert_eq!(
-            tracked_sum, heap_ext,
-            "total external_bytes drift: sum(proto_external_bytes)={tracked_sum}, heap.external_bytes()={heap_ext}"
+            expected_ext, heap_ext,
+            "total external_bytes drift: sum(proto_external_bytes)={tracked_sum} + validity_cell_bytes={} != heap.external_bytes()={heap_ext}",
+            self.accounted_validity_cell_bytes
         );
     }
 

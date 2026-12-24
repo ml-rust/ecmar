@@ -3212,12 +3212,11 @@ mod x86_64_impl {
         {
             return CompileOutcome::Unsupported;
         }
-        if proto.code.iter().any(|op| {
-            matches!(
-                op,
-                OpCode::PushTry { .. } | OpCode::EndFinally { .. } | OpCode::HasWithProp { .. }
-            )
-        }) {
+        if proto
+            .code
+            .iter()
+            .any(|op| matches!(op, OpCode::HasWithProp { .. }))
+        {
             return CompileOutcome::Unsupported;
         }
 

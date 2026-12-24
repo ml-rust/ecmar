@@ -372,6 +372,12 @@ impl Realm {
         self.vm.pinned_dead_proto_count()
     }
 
+    /// Returns total bytes held by prototype validity cells in this realm.
+    #[inline]
+    pub fn validity_cell_bytes(&self) -> usize {
+        self.vm.validity_cell_bytes()
+    }
+
     /// Formats a [`JsValue`] into its human-readable ECMAScript string form.
     pub fn format_value(&self, val: JsValue) -> String {
         self.vm.format_value(val)

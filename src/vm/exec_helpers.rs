@@ -4884,7 +4884,7 @@ impl Vm {
                         return OsrOutcome::Skip;
                     }
                     crate::jit::CompileOutcome::Unsupported => {
-                        if !self.sync_jit && is_large_fn {
+                        if !self.sync_jit {
                             let kind = crate::jit::bg::BgJobKind::Osr {
                                 proto_id,
                                 entry_pc: target,
@@ -4930,6 +4930,8 @@ impl Vm {
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_cranelift_compile_ns =
                             self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_cranelift_compiles =
+                            self.stats.jit_fg_cranelift_compiles.saturating_add(1);
                         let compiled = match outcome {
                             crate::jit::CompileOutcome::Compiled(f) => {
                                 self.record_cranelift_code_size(op_count, f.code_size());
@@ -5015,6 +5017,8 @@ impl Vm {
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_cranelift_compile_ns =
                             self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_cranelift_compiles =
+                            self.stats.jit_fg_cranelift_compiles.saturating_add(1);
                         self.record_sync_tier2_ns(fg_ns);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
@@ -5097,6 +5101,8 @@ impl Vm {
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_cranelift_compile_ns =
                             self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_cranelift_compiles =
+                            self.stats.jit_fg_cranelift_compiles.saturating_add(1);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
                                 self.record_cranelift_code_size(op_count, new_fn.code_size());
@@ -5298,7 +5304,7 @@ impl Vm {
                         return OsrOutcome::Skip;
                     }
                     crate::jit::CompileOutcome::Unsupported => {
-                        if !self.sync_jit && is_large_fn {
+                        if !self.sync_jit {
                             let kind = crate::jit::bg::BgJobKind::Osr {
                                 proto_id,
                                 entry_pc: target,
@@ -5344,6 +5350,8 @@ impl Vm {
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_cranelift_compile_ns =
                             self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_cranelift_compiles =
+                            self.stats.jit_fg_cranelift_compiles.saturating_add(1);
                         let compiled = match outcome {
                             crate::jit::CompileOutcome::Compiled(f) => {
                                 self.record_cranelift_code_size(op_count, f.code_size());
@@ -5428,6 +5436,8 @@ impl Vm {
                             self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_cranelift_compile_ns =
                             self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_cranelift_compiles =
+                            self.stats.jit_fg_cranelift_compiles.saturating_add(1);
                         self.record_sync_tier2_ns(fg_ns);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
@@ -5510,6 +5520,8 @@ impl Vm {
                         self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(fg_ns);
                         self.stats.jit_cranelift_compile_ns =
                             self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
+                        self.stats.jit_fg_cranelift_compiles =
+                            self.stats.jit_fg_cranelift_compiles.saturating_add(1);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
                                 self.record_cranelift_code_size(op_count, new_fn.code_size());
@@ -6149,6 +6161,8 @@ impl Vm {
                 .stats
                 .jit_cranelift_compile_ns
                 .saturating_add(elapsed_ns);
+            self.stats.jit_fg_cranelift_compiles =
+                self.stats.jit_fg_cranelift_compiles.saturating_add(1);
             if optimize {
                 self.record_sync_tier2_ns(elapsed_ns);
             }
@@ -6252,6 +6266,8 @@ impl Vm {
         self.stats.jit_fg_compile_ns = self.stats.jit_fg_compile_ns.saturating_add(fg_ns);
         self.stats.jit_cranelift_compile_ns =
             self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
+        self.stats.jit_fg_cranelift_compiles =
+            self.stats.jit_fg_cranelift_compiles.saturating_add(1);
         let compiled = match outcome {
             crate::jit::CompileOutcome::Compiled(c) => {
                 self.record_cranelift_code_size(op_count, c.code_size());
@@ -6901,14 +6917,18 @@ impl Vm {
                 .fast_execs
                 .saturating_add(u32::try_from(elem_len).unwrap_or(u32::MAX));
         }
-        let (is_small_cb, has_cold_ics, proto_ic_epoch) =
+        let (is_small_cb, has_cold_ics, proto_ic_epoch, has_try_or_with) =
             self.protos.get(proto_id as usize).map(|p| {
                 (
                     p.code.len() <= 64 && p.reg_count <= 32,
                     p.has_ics() && p.ic_epoch == 0,
                     p.ic_epoch,
+                    (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0,
                 )
             })?;
+        if has_try_or_with {
+            return None;
+        }
         // Avoid compiling a callback with completely empty property ICs; let
         // the initial calls warm the ICs in the interpreter/baseline first.
         if has_cold_ics {

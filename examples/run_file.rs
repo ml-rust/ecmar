@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .saturating_add(s.jit_compile_failures)
             .saturating_add(s.jit_compiles_failed_no_room);
         eprintln!(
-            "jit_code_bytes_in_use={} jit_compiles_skipped_no_room={} jit_compiles_failed_no_room={} jit_code_cleanups={} jit_code_evicted_fns={} jit_code_slabs_released={} jit_baseline_compiles={} jit_tier1_compiles={} jit_tier2_compiles={} jit_compile_failures={} jit_total_compiles={} jit_cranelift_compile_ms={:.2}",
+            "jit_code_bytes_in_use={} jit_compiles_skipped_no_room={} jit_compiles_failed_no_room={} jit_code_cleanups={} jit_code_evicted_fns={} jit_code_slabs_released={} jit_baseline_compiles={} jit_tier1_compiles={} jit_tier2_compiles={} jit_compile_failures={} jit_total_compiles={} jit_cranelift_compile_ms={:.2} jit_fg_cranelift_compiles={}",
             s.jit_code_bytes_in_use,
             s.jit_compiles_skipped_no_room,
             s.jit_compiles_failed_no_room,
@@ -54,6 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_compile_failures,
             total,
             s.jit_cranelift_compile_ns as f64 / 1_000_000.0,
+            s.jit_fg_cranelift_compiles,
         );
         eprintln!(
             "jit_slow: construct={} super={} bound={} apply={} iter={} gen={} concat_n={} bg_inst={} bg_disc={} bg_disc_cell={} bg_disc_fn={} bg_disc_ic={} bg_disc_callee={} bg_disc_evict={} bg_disc_sup={} bg_disc_room={} bg_disc_unsup={}",
