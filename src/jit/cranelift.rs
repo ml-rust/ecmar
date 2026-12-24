@@ -25,8 +25,8 @@ use crate::heap::{
     FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_NO_PROTO, FAST_META_TA_F32,
     FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8,
     FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32, FN_BOUND_NEW_TARGET_OFFSET,
-    FN_BOUND_THIS_OFFSET, FN_STATE_ARROW_MASK, FN_STATE_BOUND_THIS, FN_STATE_OFFSET,
-    INLINE_ARRAY_CAP, INLINE_PROP_SLOTS,
+    FN_BOUND_THIS_OFFSET, FN_PROTOTYPE_OFFSET, FN_STATE_ARROW_MASK, FN_STATE_BOUND_THIS,
+    FN_STATE_OFFSET, FN_SUPER_CTOR_OFFSET, INLINE_ARRAY_CAP, INLINE_PROP_SLOTS,
 };
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::ir::{
@@ -4577,6 +4577,42 @@ fn emit_op(
         }
         OpCode::Return { src } => {
             let val = state.read_reg(builder, src, pc)?;
+            if state.proto.eval_allow_super_call
+                || state.proto.code.iter().any(|op| {
+                    matches!(
+                        op,
+                        OpCode::SuperCall { .. } | OpCode::SuperCallSpread { .. }
+                    )
+                })
+            {
+                let is_override = emit_is_ctor_object_override(builder, val);
+                let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_UNDEFINED);
+                let this_bits = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    state.ctx_ptr,
+                    offset_of!(JitContext, this_bits) as i32,
+                );
+                let this_init = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, this_bits, TAG_EMPTY);
+                let undef_ok = builder.ins().band(is_undef, this_init);
+                let ret_ok = builder.ins().bor(is_override, undef_ok);
+                let bad_blk = builder.create_block();
+                builder.set_cold_block(bad_blk);
+                let ok_blk = builder.create_block();
+                builder.ins().brif(ret_ok, ok_blk, &[], bad_blk, &[]);
+                builder.switch_to_block(bad_blk);
+                builder.seal_block(bad_blk);
+                state.emit_flush_regs(builder, state.live_mask(pc));
+                state.flush_fuel(builder);
+                let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+                builder
+                    .ins()
+                    .jump(state.bailout_block, &[BlockArg::Value(pc_v)]);
+                builder.switch_to_block(ok_blk);
+                builder.seal_block(ok_blk);
+            }
             state.flush_exit_state(builder);
             builder.ins().store(
                 MemFlagsData::trusted(),
@@ -4656,14 +4692,21 @@ fn emit_op(
         | OpCode::AttachMethodKey { .. }
         | OpCode::AttachAccessor { .. }
         | OpCode::AttachAccessorKey { .. }
-        | OpCode::InheritClass { .. }
-        | OpCode::BindSuperThis { .. } => emit_single_op_fallback(builder, state, pc, None),
+        | OpCode::InheritClass { .. } => emit_single_op_fallback(builder, state, pc, None),
+        OpCode::BindSuperThis { src } => emit_bind_super_this(builder, state, pc, src),
         OpCode::GetSuperBase { dst, .. }
         | OpCode::GetSuperProp { dst, .. }
         | OpCode::SetSuperProp { dst, .. } => {
             emit_single_op_fallback(builder, state, pc, Some(dst))
         }
-        OpCode::SuperCall { dst, .. } | OpCode::SuperCallSpread { dst, .. } => {
+        OpCode::SuperCall {
+            dst,
+            this_reg: _,
+            callee: _,
+            base,
+            argc,
+        } => runtime_ops::emit_super_call(builder, state, pc, dst, base, argc),
+        OpCode::SuperCallSpread { dst, .. } => {
             emit_single_op_fallback(builder, state, pc, Some(dst))
         }
         OpCode::PushTry { .. } | OpCode::PopTry | OpCode::EndFinally { .. } => {
@@ -4900,6 +4943,86 @@ fn emit_load_const(
             state.write_reg(builder, dst, val, pc + 1)?;
         }
     }
+    Some(false)
+}
+
+fn emit_bind_super_this(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    src: u16,
+) -> Option<bool> {
+    use crate::jit::runtime::JitFrame;
+    use crate::vm::FrameStackRaw;
+
+    let cur_this = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, this_bits) as i32,
+    );
+    let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, cur_this, TAG_EMPTY);
+    let ok_blk = builder.create_block();
+    let dup_blk = builder.create_block();
+    builder.set_cold_block(dup_blk);
+    builder.ins().brif(is_empty, ok_blk, &[], dup_blk, &[]);
+
+    builder.switch_to_block(dup_blk);
+    builder.seal_block(dup_blk);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
+    let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+    builder
+        .ins()
+        .jump(state.bailout_block, &[BlockArg::Value(pc_v)]);
+
+    builder.switch_to_block(ok_blk);
+    builder.seal_block(ok_blk);
+    let val = state.read_reg(builder, src, pc)?;
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        val,
+        state.ctx_ptr,
+        offset_of!(JitContext, this_bits) as i32,
+    );
+    let frame_stack = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, frame_stack) as i32,
+    );
+    let frame_idx_v = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, frame_idx) as i32,
+    );
+    let is_shadow = builder.ins().icmp_imm_s(IntCC::Equal, frame_idx_v, -1);
+    let jf_len = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        frame_stack,
+        offset_of!(FrameStackRaw, len) as i32,
+    );
+    let top_idx = builder.ins().iadd_imm_s(jf_len, -1);
+    let active_idx = builder.ins().select(is_shadow, top_idx, frame_idx_v);
+    let jf_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        frame_stack,
+        offset_of!(FrameStackRaw, ptr) as i32,
+    );
+    let jf_stride = builder
+        .ins()
+        .iconst(state.ptr_ty, std::mem::size_of::<JitFrame>() as i64);
+    let jf_off = builder.ins().imul(active_idx, jf_stride);
+    let jf_entry = builder.ins().iadd(jf_ptr, jf_off);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        val,
+        jf_entry,
+        offset_of!(JitFrame, this_val) as i32,
+    );
     Some(false)
 }
 
@@ -7707,6 +7830,7 @@ fn emit_direct_call_sequence(
         expected_proto_id,
         count_ic_hit,
         false,
+        false,
         slow_blk,
         done_blk,
     )
@@ -7724,6 +7848,7 @@ fn emit_direct_call_sequence_ext(
     expected_proto_id: Option<u32>,
     count_ic_hit: bool,
     is_construct: bool,
+    is_derived_construct: bool,
     slow_blk: Block,
     done_blk: Block,
 ) -> Option<()> {
@@ -8105,9 +8230,16 @@ fn emit_direct_call_sequence_ext(
         jf_entry,
         offset_of!(JitFrame, proto_id) as i32,
     );
-    let flags_v = builder
-        .ins()
-        .iconst(types::I16, i64::from(crate::vm::FRAME_JIT));
+    let flags_bits = if is_derived_construct {
+        i64::from(
+            crate::vm::FRAME_JIT
+                | crate::vm::FRAME_DERIVED_CTOR
+                | crate::vm::FRAME_NEW_TARGET_IS_CALLEE,
+        )
+    } else {
+        i64::from(crate::vm::FRAME_JIT)
+    };
+    let flags_v = builder.ins().iconst(types::I16, flags_bits);
     builder.ins().store(
         MemFlagsData::trusted(),
         flags_v,
@@ -14333,6 +14465,7 @@ fn emit_call(
                     &[],
                     Some((args_slot_ptr, args_len_i32)),
                     None,
+                    false,
                     false,
                     false,
                     slow_blk,

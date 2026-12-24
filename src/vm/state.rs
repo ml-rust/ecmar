@@ -4639,11 +4639,12 @@ impl Vm {
         } else {
             std::ptr::null()
         };
-        let construct_fn_ptr = if !proto.is_arrow && !has_super_call && !has_new_target {
+        let construct_fn_ptr = if !proto.is_arrow && !has_new_target {
             entry_ptr
         } else {
             std::ptr::null()
         };
+        let _ = has_super_call;
         let (global_ics_ptr, global_ics_len) = self
             .proto_global_ic
             .get(idx)

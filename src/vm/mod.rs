@@ -15,7 +15,7 @@ pub(crate) use exec::f64_to_i32;
 pub(crate) use exec_helpers::FastJsComparator;
 pub(crate) use exec_helpers::IterStep;
 #[cfg(feature = "jit")]
-pub(crate) use frame::NO_CONTEXT;
+pub(crate) use frame::{FRAME_DERIVED_CTOR, FRAME_NEW_TARGET_IS_CALLEE, NO_CONTEXT, NO_EXTRAS};
 pub use frame::{FRAME_JIT, Frame, FrameStackRaw};
 #[cfg(feature = "jit")]
 pub(crate) use runtime_ops::RuntimeOp;

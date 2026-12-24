@@ -87,6 +87,8 @@ pub struct ConstructIc {
     pub learned_slot_cap: u16,
     /// Number of instances observed for learning `learned_slot_cap`.
     pub samples: u8,
+    /// `true` when the cached constructor is a derived class constructor.
+    pub is_derived: bool,
     /// `Vm::proto_epoch` at which this IC was validated (`u64::MAX` when empty/cleared).
     pub proto_epoch: u64,
 }
@@ -100,6 +102,7 @@ impl ConstructIc {
         initial_shape: ShapeId::ROOT,
         learned_slot_cap: 0,
         samples: 0,
+        is_derived: false,
         proto_epoch: u64::MAX,
     };
 
@@ -113,6 +116,14 @@ impl ConstructIc {
     #[inline]
     pub fn clear(&mut self) {
         *self = Self::EMPTY;
+    }
+
+    /// Returns the arena handle index for the cached constructor.
+    #[inline]
+    pub fn callee_idx(&self) -> u32 {
+        JsValue::from_bits(self.callee_bits)
+            .as_handle()
+            .map_or(0, Handle::index)
     }
 
     /// Returns the arena header `word1_proto` index for the cached constructor prototype.
@@ -132,12 +143,14 @@ impl ConstructIc {
         prototype_bits: u64,
         initial_shape: ShapeId,
         proto_epoch: u64,
+        is_derived: bool,
     ) -> bool {
         if self.callee_bits == callee_bits
             && self.proto_id == proto_id
             && self.prototype_bits == prototype_bits
             && self.initial_shape == initial_shape
             && self.proto_epoch == proto_epoch
+            && self.is_derived == is_derived
         {
             return false;
         }
@@ -147,6 +160,7 @@ impl ConstructIc {
         self.initial_shape = initial_shape;
         self.learned_slot_cap = 0;
         self.samples = 0;
+        self.is_derived = is_derived;
         self.proto_epoch = proto_epoch;
         true
     }

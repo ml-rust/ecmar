@@ -38,6 +38,12 @@ pub(super) const BOUND_THIS: u32 = HEADER_WORDS + 2;
 pub(super) const BOUND_NEW_TARGET: u32 = HEADER_WORDS + 3;
 
 #[cfg(feature = "jit")]
+/// Byte offset of the `prototype` handle inside a function cell, for JIT code.
+pub(crate) const FN_PROTOTYPE_OFFSET: i32 = (PROTOTYPE_PROPS * 8) as i32;
+#[cfg(feature = "jit")]
+/// Byte offset of the `super_ctor` handle inside a function cell, for JIT code.
+pub(crate) const FN_SUPER_CTOR_OFFSET: i32 = (SUPER_AND_BITS * 8) as i32;
+#[cfg(feature = "jit")]
 /// Byte offset of the `u32` state bits inside a function cell, for JIT code.
 pub(crate) const FN_STATE_OFFSET: i32 = (SUPER_AND_BITS * 8 + 4) as i32;
 #[cfg(feature = "jit")]

@@ -1555,6 +1555,7 @@ impl FunctionProto {
         prototype_bits: u64,
         initial_shape: crate::shape::ShapeId,
         proto_epoch: u64,
+        is_derived: bool,
     ) -> (bool, usize) {
         if let Some((_, ic)) = self.construct_ics.iter_mut().find(|(p, _)| *p == pc) {
             let changed = ic.record(
@@ -1563,6 +1564,7 @@ impl FunctionProto {
                 prototype_bits,
                 initial_shape,
                 proto_epoch,
+                is_derived,
             );
             if changed {
                 self.ic_epoch = self.ic_epoch.wrapping_add(1);
@@ -1577,6 +1579,7 @@ impl FunctionProto {
             prototype_bits,
             initial_shape,
             proto_epoch,
+            is_derived,
         );
         self.construct_ics.push((pc, ic));
         let new_cap = self.construct_ics.capacity();

@@ -3067,46 +3067,23 @@ impl Vm {
                         "Super constructor may only be called once".into(),
                     ));
                 }
+                let caller_proto_id = self.frames[frame_idx].proto_id;
+                let pc = self.frames[frame_idx].ip.saturating_sub(1) as u32;
                 let f = self.resolve_super_ctor(frame_idx)?;
                 let nt = self.frames.new_target(frame_idx);
-                let is_native_builtin = f
-                    .as_handle()
-                    .and_then(|h| match self.heap.native_fn(h) {
-                        Some(id) => Some(matches!(
-                            self.natives.get(id.0 as usize),
-                            Some(NativeCallable::Builtin(..))
-                        )),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
                 let n = argc as usize;
                 let out = if n <= INLINE_ARGS_CAP {
                     let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
                     for (i, slot) in buf[..n].iter_mut().enumerate() {
                         *slot = self.read_reg(frame_idx, base + i as u16);
                     }
-                    self.exec_new_with_target(f, &buf[..n], Some(nt))?
+                    self.exec_super_call_at_site(caller_proto_id, pc, f, nt, &buf[..n])?
                 } else {
                     let args = self.take_reg_args(frame_idx, base, argc);
-                    let res = self.exec_new_with_target(f, &args, Some(nt));
+                    let res = self.exec_super_call_at_site(caller_proto_id, pc, f, nt, &args);
                     self.give_args(args);
                     res?
                 };
-                if is_native_builtin
-                    && !nt.is_undefined()
-                    && let Some(new_h) = out.as_handle()
-                    && new_h.kind() == HeapKind::Object
-                    && let Some(op) = self
-                        .get_property(nt, "prototype")
-                        .ok()
-                        .and_then(|v| v.as_handle())
-                        .filter(|h| h.kind() == HeapKind::Object)
-                    && let Some(mut no) = self.heap.obj_mut(new_h)
-                    && no.proto() != Some(op)
-                {
-                    no.set_proto(Some(op));
-                    self.mark_proto_chain_as_prototype(op);
-                }
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::New {

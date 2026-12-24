@@ -22,6 +22,8 @@ pub(crate) const FRAME_ASYNC: u16 = 1 << 1;
 pub(crate) const FRAME_GENERATOR: u16 = 1 << 2;
 /// Frame flag: frame pushed by a direct native-to-native JIT call.
 pub const FRAME_JIT: u16 = 1 << 3;
+/// Frame flag: `new.target` equals `callee` when `FrameExtras::new_target` is unset.
+pub const FRAME_NEW_TARGET_IS_CALLEE: u16 = 1 << 4;
 
 /// One activation record on the flat call stack.
 ///
@@ -429,8 +431,14 @@ impl FrameStack {
     /// Returns the `new.target` of frame `idx`, or `undefined`.
     #[inline]
     pub(crate) fn new_target(&self, idx: usize) -> JsValue {
-        self.extras(idx)
-            .map_or_else(JsValue::undefined, |e| e.new_target)
+        if let Some(e) = self.extras(idx)
+            && !e.new_target.is_undefined()
+        {
+            return e.new_target;
+        }
+        self.get(idx)
+            .filter(|f| f.flags & FRAME_NEW_TARGET_IS_CALLEE != 0)
+            .map_or_else(JsValue::undefined, |f| f.callee)
     }
 
     /// Returns true when frame `idx` has an active `with` object.

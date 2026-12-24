@@ -1841,14 +1841,14 @@ impl Vm {
                         .protos
                         .get(proto_id as usize)
                         .is_some_and(|p| p.is_arrow || p.is_async || p.is_generator);
-                if is_derived || is_non_ctor {
+                if is_non_ctor {
                     None
                 } else {
-                    Some((ch, proto_id))
+                    Some((ch, proto_id, is_derived))
                 }
             });
         let result = self.exec_new_with_target(ctor, args, None)?;
-        let Some((ch, target_proto_id)) = candidate else {
+        let Some((ch, target_proto_id, is_derived)) = candidate else {
             if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
                 caller.clear_construct_ic(pc);
             }
@@ -1888,6 +1888,111 @@ impl Vm {
                 prototype_bits,
                 crate::ShapeId::ROOT,
                 epoch,
+                is_derived,
+            );
+            added = ext;
+            if let Some(slots) = result_slots {
+                caller.observe_construct_slot_count(pc, callee_bits, slots);
+            }
+        }
+        if added > 0 {
+            self.add_proto_external_bytes(caller_proto_id as usize, added);
+        }
+        Ok(result)
+    }
+
+    /// Executes `OpCode::SuperCall` at `(caller_proto_id, pc)` and updates its [`crate::ic::ConstructIc`].
+    pub(crate) fn exec_super_call_at_site(
+        &mut self,
+        caller_proto_id: u32,
+        pc: u32,
+        parent_ctor: JsValue,
+        new_target: JsValue,
+        args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        let is_native_builtin = parent_ctor
+            .as_handle()
+            .and_then(|h| match self.heap.native_fn(h) {
+                Some(id) => Some(matches!(
+                    self.natives.get(id.0 as usize),
+                    Some(NativeCallable::Builtin(..))
+                )),
+                _ => None,
+            })
+            .unwrap_or(false);
+        let candidate = parent_ctor
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::Function)
+            .and_then(|ph_ctor| {
+                let func = self.heap.func(ph_ctor)?;
+                let proto_id = func.proto_id();
+                let is_derived = func.super_ctor().is_some();
+                let is_non_ctor = func.is_async()
+                    || func.is_generator()
+                    || self.is_non_ctor_closure(func)
+                    || self
+                        .protos
+                        .get(proto_id as usize)
+                        .is_some_and(|p| p.is_arrow || p.is_async || p.is_generator);
+                if is_derived || is_non_ctor {
+                    return None;
+                }
+                let nt_h = new_target
+                    .as_handle()
+                    .filter(|h| h.kind() == HeapKind::Function)?;
+                let nt_proto = self
+                    .heap
+                    .func(nt_h)
+                    .and_then(|nf| nf.prototype())
+                    .filter(|h| h.kind() == HeapKind::Object)?;
+                Some((proto_id, nt_proto))
+            });
+        let result = self.exec_new_with_target(parent_ctor, args, Some(new_target))?;
+        if is_native_builtin
+            && !new_target.is_undefined()
+            && let Some(new_h) = result.as_handle()
+            && new_h.kind() == HeapKind::Object
+            && let Some(op) = self
+                .get_property(new_target, "prototype")
+                .ok()
+                .and_then(|v| v.as_handle())
+                .filter(|h| h.kind() == HeapKind::Object)
+            && let Some(mut no) = self.heap.obj_mut(new_h)
+            && no.proto() != Some(op)
+        {
+            no.set_proto(Some(op));
+            self.mark_proto_chain_as_prototype(op);
+        }
+        let Some((parent_proto_id, nt_proto)) = candidate else {
+            if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
+                caller.clear_construct_ic(pc);
+            }
+            return Ok(result);
+        };
+        let callee_bits = parent_ctor.to_bits();
+        let prototype_bits = JsValue::from_handle(nt_proto).to_bits();
+        let epoch = self.proto_epoch;
+        let result_slots = result
+            .as_handle()
+            .filter(|rh| rh.kind() == HeapKind::Object)
+            .and_then(|rh| {
+                let obj = self.heap.obj(rh)?;
+                if obj.proto() == Some(nt_proto) {
+                    Some(self.shapes.get(obj.shape())?.slot_count())
+                } else {
+                    None
+                }
+            });
+        let mut added = 0usize;
+        if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
+            let (_changed, ext) = caller.record_construct_ic(
+                pc,
+                callee_bits,
+                parent_proto_id,
+                prototype_bits,
+                crate::ShapeId::ROOT,
+                epoch,
+                false,
             );
             added = ext;
             if let Some(slots) = result_slots {
