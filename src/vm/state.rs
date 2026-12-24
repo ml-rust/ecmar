@@ -2174,11 +2174,11 @@ impl Vm {
 
     /// Materializes a lazily deferred inner function prototype on its first invocation.
     pub(crate) fn materialize_lazy_proto(&mut self, proto_id: u32) -> EcmaResult<()> {
-        let Some(lazy) = self
-            .protos
-            .get_mut(proto_id as usize)
-            .and_then(|p| p.lazy_body.take())
-        else {
+        let Some(lazy) = self.protos.get_mut(proto_id as usize).and_then(|p| {
+            let lazy = p.lazy_body.take()?;
+            p.call_flags &= !crate::bytecode::CALL_FLAG_LAZY;
+            Some(lazy)
+        }) else {
             return Ok(());
         };
         let (mut compiled, mut nested) = match Compiler::compile_lazy_body(&lazy) {
@@ -2186,6 +2186,7 @@ impl Vm {
             Err(err) => {
                 if let Some(slot) = self.protos.get_mut(proto_id as usize) {
                     slot.lazy_body = Some(lazy);
+                    slot.call_flags |= crate::bytecode::CALL_FLAG_LAZY;
                 }
                 return Err(err);
             }
@@ -2215,6 +2216,7 @@ impl Vm {
             slot.has_loop = compiled.has_loop;
             slot.observes_lexical_this = compiled.observes_lexical_this;
             slot.lazy_body = None;
+            slot.sync_call_flags();
         }
         self.sync_proto_external_bytes(proto_id as usize);
         self.stats.lazy_compilations += 1;
@@ -3526,56 +3528,111 @@ impl Vm {
     }
 
     /// Records the observed callee for a call-site inline cache on `proto_id`.
+    ///
+    /// Performs zero writes when the call IC already holds this callee or is polymorphic.
     pub(crate) fn record_call_ic(&mut self, proto_id: u32, call_ic_idx: u16, callee: JsValue) {
         if call_ic_idx == u16::MAX {
             return;
         }
-        let Some(proto) = self.protos.get_mut(proto_id as usize) else {
-            return;
+        let target = match self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.call_ics.get(call_ic_idx as usize))
+        {
+            Some(ic) => ic.target,
+            None => return,
         };
-        let Some(ic) = proto.call_ics.get_mut(call_ic_idx as usize) else {
-            return;
-        };
-        if ic.target == crate::ic::CallTarget::Polymorphic {
-            ic.call_count = ic.call_count.saturating_add(1);
+        if target == crate::ic::CallTarget::Polymorphic {
             return;
         }
-        let transitioned = match callee.as_handle() {
+        enum CallIcUpdate {
+            JsProto(u32),
+            Builtin(crate::ic::BuiltinId),
+            HostMethod { native_id: u32, callee_bits: u64 },
+            FastHost { fast_id: u32, callee_bits: u64 },
+            Other,
+        }
+        let update = match callee.as_handle() {
             Some(handle) if handle.kind() == HeapKind::Function => {
                 let Some(f) = self.heap.func(handle) else {
                     return;
                 };
-                ic.record_js_proto(f.proto_id())
+                let pid = f.proto_id();
+                if target == (crate::ic::CallTarget::JsProto { proto_id: pid }) {
+                    return;
+                }
+                CallIcUpdate::JsProto(pid)
             }
             Some(handle) if handle.kind() == HeapKind::NativeFn => {
                 let Some(id) = self.heap.native_fn(handle) else {
                     return;
                 };
                 match self.natives.get(id.0 as usize) {
-                    Some(NativeCallable::Builtin(_, Some(bid))) => ic.record_builtin(*bid),
-                    Some(NativeCallable::HostMethod(_)) => {
-                        let changed = ic.record_host_method(id.0, callee.to_bits());
-                        if changed {
-                            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-                            self.mark_proto_ic_young(proto_id);
+                    Some(NativeCallable::Builtin(_, Some(bid))) => {
+                        if target == (crate::ic::CallTarget::NativeBuiltin { id: *bid }) {
+                            return;
                         }
-                        return;
+                        CallIcUpdate::Builtin(*bid)
+                    }
+                    Some(NativeCallable::HostMethod(_)) => {
+                        let bits = callee.to_bits();
+                        if target
+                            == (crate::ic::CallTarget::HostMethod {
+                                native_id: id.0,
+                                callee_bits: bits,
+                            })
+                        {
+                            return;
+                        }
+                        CallIcUpdate::HostMethod {
+                            native_id: id.0,
+                            callee_bits: bits,
+                        }
                     }
                     Some(NativeCallable::HostMethodFast { fast_id, .. }) => {
-                        let changed = ic.record_fast_host(*fast_id, callee.to_bits());
-                        if changed {
-                            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-                            self.mark_proto_ic_young(proto_id);
+                        let bits = callee.to_bits();
+                        if target
+                            == (crate::ic::CallTarget::FastHost {
+                                fast_id: *fast_id,
+                                callee_bits: bits,
+                            })
+                        {
+                            return;
                         }
-                        return;
+                        CallIcUpdate::FastHost {
+                            fast_id: *fast_id,
+                            callee_bits: bits,
+                        }
                     }
-                    _ => ic.record_other(),
+                    _ => CallIcUpdate::Other,
                 }
             }
-            _ => ic.record_other(),
+            _ => CallIcUpdate::Other,
+        };
+        let Some(proto) = self.protos.get_mut(proto_id as usize) else {
+            return;
+        };
+        let Some(ic) = proto.call_ics.get_mut(call_ic_idx as usize) else {
+            return;
+        };
+        let (transitioned, mark_young) = match update {
+            CallIcUpdate::JsProto(pid) => (ic.record_js_proto(pid), false),
+            CallIcUpdate::Builtin(bid) => (ic.record_builtin(bid), false),
+            CallIcUpdate::HostMethod {
+                native_id,
+                callee_bits,
+            } => (ic.record_host_method(native_id, callee_bits), true),
+            CallIcUpdate::FastHost {
+                fast_id,
+                callee_bits,
+            } => (ic.record_fast_host(fast_id, callee_bits), true),
+            CallIcUpdate::Other => (ic.record_other(), false),
         };
         if transitioned {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            if mark_young {
+                self.mark_proto_ic_young(proto_id);
+            }
         }
     }
 
@@ -7500,7 +7557,7 @@ mod tests {
             call_closure.call_ics[0].target,
             crate::ic::CallTarget::JsProto { .. }
         ));
-        assert_eq!(call_closure.call_ics[0].call_count, 2);
+        assert_eq!(call_closure.call_ics[0].call_count, 1);
         assert!(call_closure.ic_epoch >= 1);
 
         let call_builtins = find_proto("callBuiltins").ok_or_else(|| {

@@ -13,7 +13,7 @@ use crate::bytecode::{FunctionProto, OpCode, Tier};
 ///
 /// Returns `true` if the function was promoted from Tier-0 to Tier-1.
 pub fn optimize_proto(proto: &mut FunctionProto, captured_locals: &[u16]) -> bool {
-    if proto.tier == Tier::Tier1 {
+    if (proto.call_flags & crate::bytecode::CALL_FLAG_TIER1) != 0 {
         return false;
     }
 
@@ -52,6 +52,7 @@ pub fn optimize_proto(proto: &mut FunctionProto, captured_locals: &[u16]) -> boo
     }
 
     proto.tier = Tier::Tier1;
+    proto.call_flags |= crate::bytecode::CALL_FLAG_TIER1;
     true
 }
 

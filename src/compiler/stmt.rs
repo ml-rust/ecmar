@@ -2082,6 +2082,7 @@ impl Compiler {
             proto.eval_allow_new_target = eval_allow_new_target;
             proto.eval_in_class_field_init = eval_in_class_field_init;
             proto.eval_param_names = eval_param_names;
+            proto.sync_call_flags();
             let expected_arg_count = func
                 .params
                 .iter()
@@ -3168,6 +3169,7 @@ impl Compiler {
         )?;
         if let Some(proto) = self.finished.last_mut() {
             proto.is_class_ctor = true;
+            proto.call_flags |= crate::bytecode::CALL_FLAG_CLASS_CTOR;
             proto.eval_allow_super_property = true;
             proto.eval_allow_new_target = true;
             if super_binding.is_some() {

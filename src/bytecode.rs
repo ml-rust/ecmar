@@ -1100,6 +1100,27 @@ pub struct EvalClassEnv {
     pub derived_this_slots: Option<(u16, Option<u16>, u16, Option<u16>)>,
 }
 
+/// `FunctionProto::call_flags`: function is declared `async`.
+pub const CALL_FLAG_ASYNC: u32 = 1 << 0;
+/// `FunctionProto::call_flags`: function is declared as a generator (`function*`).
+pub const CALL_FLAG_GENERATOR: u32 = 1 << 1;
+/// `FunctionProto::call_flags`: function uses lexical `this` (arrow function).
+pub const CALL_FLAG_ARROW: u32 = 1 << 2;
+/// `FunctionProto::call_flags`: function executes in ECMAScript strict mode.
+pub const CALL_FLAG_STRICT: u32 = 1 << 3;
+/// `FunctionProto::call_flags`: function is a class constructor (requires `new`).
+pub const CALL_FLAG_CLASS_CTOR: u32 = 1 << 4;
+/// `FunctionProto::call_flags`: function has a `...rest` parameter.
+pub const CALL_FLAG_HAS_REST: u32 = 1 << 5;
+/// `FunctionProto::call_flags`: function allocates an `arguments` object.
+pub const CALL_FLAG_HAS_ARGUMENTS: u32 = 1 << 6;
+/// `FunctionProto::call_flags`: function has a deferred lazy AST body.
+pub const CALL_FLAG_LAZY: u32 = 1 << 7;
+/// `FunctionProto::call_flags`: function contains at least one `OpCode::LoopBack`.
+pub const CALL_FLAG_HAS_LOOP: u32 = 1 << 8;
+/// `FunctionProto::call_flags`: function has been promoted to Tier-1 bytecode.
+pub const CALL_FLAG_TIER1: u32 = 1 << 9;
+
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]
 pub struct FunctionProto {
@@ -1124,6 +1145,8 @@ pub struct FunctionProto {
     pub is_strict: bool,
     /// Whether this function is a class constructor (requires `new`).
     pub is_class_ctor: bool,
+    /// Packed `CALL_FLAG_*` bits mirroring function-only call-path checks.
+    pub call_flags: u32,
     /// Optional register holding the `arguments` array for non-arrow functions.
     pub arguments_reg: Option<u16>,
     /// Instruction stream.
@@ -1187,6 +1210,7 @@ impl Default for FunctionProto {
             observes_lexical_this: false,
             is_strict: false,
             is_class_ctor: false,
+            call_flags: 0,
             arguments_reg: None,
             code: std::sync::Arc::clone(&EMPTY_PROTO_CODE),
             constants: std::sync::Arc::clone(&EMPTY_PROTO_CONSTANTS),
@@ -1212,6 +1236,43 @@ impl Default for FunctionProto {
 }
 
 impl FunctionProto {
+    /// Recomputes `call_flags` from the prototype's current fields.
+    #[inline]
+    pub fn sync_call_flags(&mut self) {
+        let mut flags = 0u32;
+        if self.is_async {
+            flags |= CALL_FLAG_ASYNC;
+        }
+        if self.is_generator {
+            flags |= CALL_FLAG_GENERATOR;
+        }
+        if self.is_arrow {
+            flags |= CALL_FLAG_ARROW;
+        }
+        if self.is_strict {
+            flags |= CALL_FLAG_STRICT;
+        }
+        if self.is_class_ctor {
+            flags |= CALL_FLAG_CLASS_CTOR;
+        }
+        if self.has_rest {
+            flags |= CALL_FLAG_HAS_REST;
+        }
+        if self.arguments_reg.is_some() {
+            flags |= CALL_FLAG_HAS_ARGUMENTS;
+        }
+        if self.lazy_body.is_some() {
+            flags |= CALL_FLAG_LAZY;
+        }
+        if self.has_loop {
+            flags |= CALL_FLAG_HAS_LOOP;
+        }
+        if self.tier == Tier::Tier1 {
+            flags |= CALL_FLAG_TIER1;
+        }
+        self.call_flags = flags;
+    }
+
     /// Returns the number of inline cache slots on this prototype.
     #[inline]
     pub fn ic_count(&self) -> usize {
@@ -1368,6 +1429,7 @@ impl FunctionProto {
             ic_epoch: self.ic_epoch,
             index_feedback,
             has_loop: self.has_loop,
+            call_flags: self.call_flags & !CALL_FLAG_LAZY,
             lazy_body: None,
             eval_allow_super_property: self.eval_allow_super_property,
             eval_allow_super_call: self.eval_allow_super_call,
@@ -1449,6 +1511,7 @@ impl FunctionProto {
         self.template_sites = Vec::new();
         self.index_feedback = Vec::new();
         self.lazy_body = None;
+        self.call_flags &= !CALL_FLAG_LAZY;
         self.eval_param_names = Vec::new();
         self.eval_class_env = None;
     }

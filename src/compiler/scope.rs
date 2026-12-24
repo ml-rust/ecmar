@@ -508,6 +508,7 @@ impl FuncState {
         proto.eval_param_names = self.eval_param_names;
         proto.eval_class_env = self.eval_class_env;
         proto.set_ics(self.ics);
+        proto.sync_call_flags();
         proto
     }
 }

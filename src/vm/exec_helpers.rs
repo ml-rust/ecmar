@@ -5263,7 +5263,7 @@ impl Vm {
         if self
             .protos
             .get(idx)
-            .is_some_and(|p| p.tier != crate::bytecode::Tier::Tier1)
+            .is_some_and(|p| (p.call_flags & crate::bytecode::CALL_FLAG_TIER1) == 0)
         {
             let captured = self.collect_captured_local_regs(proto_id);
             if let Some(proto) = self.protos.get_mut(idx) {
@@ -5274,6 +5274,11 @@ impl Vm {
                     .code
                     .iter()
                     .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
+                if proto.has_loop {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_LOOP;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_LOOP;
+                }
             }
         }
         let Some(proto_ic_epoch) = self.protos.get(idx).map(|p| p.ic_epoch) else {
@@ -5281,7 +5286,11 @@ impl Vm {
         };
         let extra_boxed = self.collect_captured_local_regs(proto_id);
         let Some(op_count) = self.protos.get(idx).map(|p| {
-            if p.has_rest || p.arguments_reg.is_some() {
+            if (p.call_flags
+                & (crate::bytecode::CALL_FLAG_HAS_REST
+                    | crate::bytecode::CALL_FLAG_HAS_ARGUMENTS))
+                != 0
+            {
                 usize::MAX
             } else {
                 p.code.len()
@@ -5353,7 +5362,7 @@ impl Vm {
         if self
             .protos
             .get(idx)
-            .is_some_and(|p| p.tier != crate::bytecode::Tier::Tier1)
+            .is_some_and(|p| (p.call_flags & crate::bytecode::CALL_FLAG_TIER1) == 0)
         {
             let captured = self.collect_captured_local_regs(proto_id);
             if let Some(proto) = self.protos.get_mut(idx) {
@@ -5364,6 +5373,11 @@ impl Vm {
                     .code
                     .iter()
                     .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
+                if proto.has_loop {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_LOOP;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_LOOP;
+                }
             }
         }
         let Some((proto_ic_epoch, is_large_fn, has_loop, code_len, proto_hotness)) =
@@ -5371,7 +5385,7 @@ impl Vm {
                 (
                     p.ic_epoch,
                     p.code.len() > 512 || p.reg_count > 64,
-                    p.has_loop,
+                    (p.call_flags & crate::bytecode::CALL_FLAG_HAS_LOOP) != 0,
                     p.code.len(),
                     p.hotness,
                 )
@@ -5919,16 +5933,20 @@ impl Vm {
             self.poll_bg_compilations();
         }
         let proto = self.protos.get(proto_id as usize)?;
-        if proto.arguments_reg.is_some() {
+        let call_flags = proto.call_flags;
+        if (call_flags & crate::bytecode::CALL_FLAG_HAS_ARGUMENTS) != 0 {
             return None;
         }
         let proto_ic_epoch = proto.ic_epoch;
         let (reg_count, param_count, has_rest) = (
             proto.reg_count,
             usize::from(proto.param_count),
-            proto.has_rest,
+            (call_flags & crate::bytecode::CALL_FLAG_HAS_REST) != 0,
         );
-        let (has_loop, code_len) = (proto.has_loop, proto.code.len());
+        let (has_loop, code_len) = (
+            (call_flags & crate::bytecode::CALL_FLAG_HAS_LOOP) != 0,
+            proto.code.len(),
+        );
         let is_large_fn = reg_count > 64 || code_len > 512;
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let needs_recompile = self

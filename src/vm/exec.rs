@@ -764,12 +764,21 @@ impl Vm {
                 ),
                 _ => return Err(EcmaError::TypeError("Invalid function".into())),
             };
-        self.materialize_lazy_proto(proto_id)?;
-        let Some((layout, is_arrow, is_class_ctor)) = self.call_layout(proto_id) else {
-            return Err(EcmaError::TypeError("Missing function prototype".into()));
-        };
+        let (mut layout, mut call_flags) = self
+            .call_layout(proto_id)
+            .ok_or_else(|| EcmaError::TypeError("Missing function prototype".into()))?;
+        if (call_flags & crate::bytecode::CALL_FLAG_LAZY) != 0 {
+            self.materialize_lazy_proto(proto_id)?;
+            let Some(refreshed) = self.call_layout(proto_id) else {
+                return Err(EcmaError::TypeError("Missing function prototype".into()));
+            };
+            layout = refreshed.0;
+            call_flags = refreshed.1;
+        }
         let effective_new_target = bound_new_target.unwrap_or(new_target);
-        if is_class_ctor && effective_new_target.is_undefined() {
+        if (call_flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0
+            && effective_new_target.is_undefined()
+        {
             return Err(EcmaError::TypeError(
                 "Class constructor cannot be invoked without 'new'".into(),
             ));
@@ -777,8 +786,7 @@ impl Vm {
         let effective_this = self.call_this_value(
             bound_this.unwrap_or(this_val),
             is_derived_ctor,
-            is_arrow,
-            layout,
+            call_flags,
         );
         #[cfg(feature = "jit")]
         self.poll_bg_compilations();
@@ -832,20 +840,19 @@ impl Vm {
         Ok(JsCallStart::Pushed(frame_idx))
     }
 
-    /// Reads the register layout and call flags of `proto_id`.
+    /// Reads the register layout and packed `CALL_FLAG_*` bits of `proto_id`.
     #[inline]
-    fn call_layout(&self, proto_id: u32) -> Option<(CallLayout, bool, bool)> {
+    fn call_layout(&self, proto_id: u32) -> Option<(CallLayout, u32)> {
         self.protos.get(proto_id as usize).map(|p| {
             (
                 CallLayout {
                     reg_count: p.reg_count as usize,
                     param_count: p.param_count as usize,
-                    has_rest: p.has_rest,
+                    has_rest: (p.call_flags & crate::bytecode::CALL_FLAG_HAS_REST) != 0,
                     arguments_reg: p.arguments_reg,
-                    is_strict: p.is_strict,
+                    is_strict: (p.call_flags & crate::bytecode::CALL_FLAG_STRICT) != 0,
                 },
-                p.is_arrow,
-                p.is_class_ctor,
+                p.call_flags,
             )
         })
     }
@@ -855,13 +862,14 @@ impl Vm {
         &mut self,
         this_val: JsValue,
         is_derived_ctor: bool,
-        is_arrow: bool,
-        layout: CallLayout,
+        call_flags: u32,
     ) -> JsValue {
         if is_derived_ctor {
             return JsValue::empty();
         }
-        if is_arrow || layout.is_strict || self.global_this.is_undefined() {
+        if (call_flags & (crate::bytecode::CALL_FLAG_ARROW | crate::bytecode::CALL_FLAG_STRICT)) != 0
+            || self.global_this.is_undefined()
+        {
             return this_val;
         }
         if this_val.is_nullish() {
@@ -947,12 +955,21 @@ impl Vm {
                 ),
                 _ => return Err(EcmaError::TypeError("Invalid function".into())),
             };
-        self.materialize_lazy_proto(proto_id)?;
-        let Some((layout, is_arrow, is_class_ctor)) = self.call_layout(proto_id) else {
-            return Err(EcmaError::TypeError("Missing function prototype".into()));
-        };
+        let (mut layout, mut call_flags) = self
+            .call_layout(proto_id)
+            .ok_or_else(|| EcmaError::TypeError("Missing function prototype".into()))?;
+        if (call_flags & crate::bytecode::CALL_FLAG_LAZY) != 0 {
+            self.materialize_lazy_proto(proto_id)?;
+            let Some(refreshed) = self.call_layout(proto_id) else {
+                return Err(EcmaError::TypeError("Missing function prototype".into()));
+            };
+            layout = refreshed.0;
+            call_flags = refreshed.1;
+        }
         let effective_new_target = bound_new_target.unwrap_or(new_target);
-        if is_class_ctor && effective_new_target.is_undefined() {
+        if (call_flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0
+            && effective_new_target.is_undefined()
+        {
             return Err(EcmaError::TypeError(
                 "Class constructor cannot be invoked without 'new'".into(),
             ));
@@ -960,8 +977,7 @@ impl Vm {
         let effective_this = self.call_this_value(
             bound_this.unwrap_or(this_val),
             is_derived_ctor,
-            is_arrow,
-            layout,
+            call_flags,
         );
         let arg_objects = self.build_call_arg_objects(handle, args, layout)?;
         let frame_idx = self.push_call_frame(
@@ -1038,7 +1054,7 @@ impl Vm {
 
     fn maybe_promote_tier1(&mut self, proto_id: u32) -> bool {
         let should_collect = self.protos.get(proto_id as usize).is_some_and(|p| {
-            p.tier != crate::bytecode::Tier::Tier1
+            (p.call_flags & crate::bytecode::CALL_FLAG_TIER1) == 0
                 && p.hotness.saturating_add(1) == self.hot_threshold
         });
         let captured_locals = if should_collect {
@@ -1060,6 +1076,11 @@ impl Vm {
                     .code
                     .iter()
                     .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
+                if proto.has_loop {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_LOOP;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_LOOP;
+                }
             }
             #[cfg(feature = "jit")]
             let baseline_crossed = self.baseline_threshold > 0
