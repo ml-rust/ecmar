@@ -82,9 +82,9 @@ pub struct FuncDecl {
     /// Optional function name.
     pub name: Option<String>,
     /// Parameter list.
-    pub params: Vec<Param>,
+    pub params: std::sync::Arc<[Param]>,
     /// Function body statements.
-    pub body: Vec<Stmt>,
+    pub body: std::sync::Arc<[Stmt]>,
     /// Whether the function is marked `async`.
     pub is_async: bool,
     /// Whether the function is a generator (`function*`).

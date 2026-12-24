@@ -18,7 +18,41 @@
 //! needs no name map.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::fxhash::{FxHashMap, fx_map_with_capacity};
+
+/// Number of locals in a single scope above which a hash map replaces linear lookup.
+const SCOPE_MAP_THRESHOLD: usize = 8;
+
+/// Hashable deduplication key for [`Constant`] pool entries.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ConstKey {
+    /// IEEE-754 bit pattern with `-0.0` distinct from `+0.0` and canonical `NaN`.
+    Number(u64),
+    BigInt(crate::bigint::JsBigInt),
+    String(Arc<str>),
+    Utf16String(Box<[u16]>),
+}
+
+impl ConstKey {
+    fn from_constant(c: &Constant) -> Self {
+        match c {
+            Constant::Number(n) => {
+                let bits = if n.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    n.to_bits()
+                };
+                Self::Number(bits)
+            }
+            Constant::BigInt(b) => Self::BigInt(b.clone()),
+            Constant::String(s) => Self::String(Arc::clone(s)),
+            Constant::Utf16String(u) => Self::Utf16String(u.clone()),
+        }
+    }
+}
 
 static NEXT_SUPER_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -61,6 +95,12 @@ pub(super) struct ScopeFrame {
     pub(super) ctx_push_pc: Option<usize>,
     /// Context slots handed out so far.
     pub(super) ctx_slots: u16,
+    /// Starting index of this scope's locals in `FuncState::locals`.
+    pub(super) local_start: usize,
+    /// Highest `reg + 1` among locals visible at or below this scope.
+    pub(super) local_watermark: u16,
+    /// Per-scope name-to-local-index map, allocated once the scope exceeds [`SCOPE_MAP_THRESHOLD`] locals.
+    pub(super) local_map: Option<FxHashMap<String, usize>>,
 }
 
 /// Capture decisions one compile pass of a function follows.
@@ -134,6 +174,7 @@ pub(super) struct FuncState {
     pub(super) arguments_reg: Option<u16>,
     pub(super) code: Vec<OpCode>,
     pub(super) constants: Vec<Constant>,
+    const_map: FxHashMap<ConstKey, u16>,
     pub(super) ics: Vec<IcSlot>,
     pub(super) call_ics: Vec<crate::ic::CallIc>,
     pub(super) template_sites: Vec<TemplateSite>,
@@ -222,6 +263,7 @@ impl FuncState {
             arguments_reg: None,
             code: Vec::new(),
             constants: Vec::new(),
+            const_map: FxHashMap::default(),
             ics: Vec::new(),
             call_ics: Vec::new(),
             template_sites: Vec::new(),
@@ -232,6 +274,9 @@ impl FuncState {
                 id: 0,
                 ctx_push_pc: None,
                 ctx_slots: 0,
+                local_start: 0,
+                local_watermark: 0,
+                local_map: None,
             }],
             next_scope_id: 1,
             next_decl_id: 0,
@@ -278,12 +323,7 @@ impl FuncState {
     }
 
     pub(super) fn restore_regs(&mut self, saved: u16) {
-        let local_watermark = self
-            .locals
-            .iter()
-            .map(|l| l.reg.saturating_add(1))
-            .max()
-            .unwrap_or(0);
+        let local_watermark = self.scopes.last().map_or(0, |s| s.local_watermark);
         self.next_reg = saved.max(local_watermark);
     }
 
@@ -353,12 +393,14 @@ impl FuncState {
     }
 
     pub(super) fn add_const(&mut self, c: Constant) -> EcmaResult<u16> {
-        if let Some(idx) = self.constants.iter().position(|existing| existing == &c) {
-            return Ok(idx as u16);
+        let key = ConstKey::from_constant(&c);
+        if let Some(&idx) = self.const_map.get(&key) {
+            return Ok(idx);
         }
         let idx = u16::try_from(self.constants.len())
             .map_err(|_| EcmaError::RangeError("Constant pool overflow".into()))?;
         self.constants.push(c);
+        self.const_map.insert(key, idx);
         Ok(idx)
     }
 
@@ -865,10 +907,15 @@ impl Compiler {
             .scopes
             .contains(&id)
             .then(|| state.emit(OpCode::PushContext { slots: 0 }));
+        let local_start = state.locals.len();
+        let local_watermark = state.scopes.last().map_or(0, |s| s.local_watermark);
         state.scopes.push(ScopeFrame {
             id,
             ctx_push_pc,
             ctx_slots: 0,
+            local_start,
+            local_watermark,
+            local_map: None,
         });
         Ok(())
     }
@@ -926,6 +973,7 @@ impl Compiler {
         } else {
             None
         };
+        let pos = state.locals.len();
         state.locals.push(Local {
             name: name.to_owned(),
             depth,
@@ -937,6 +985,24 @@ impl Compiler {
             ctx_slot,
             lexical: false,
         });
+        if let Some(scope) = state.scopes.get_mut(scope_idx) {
+            let wm = reg.saturating_add(1);
+            if wm > scope.local_watermark {
+                scope.local_watermark = wm;
+            }
+            if let Some(map) = &mut scope.local_map {
+                map.insert(name.to_owned(), pos);
+            } else {
+                let count = pos + 1 - scope.local_start;
+                if count > SCOPE_MAP_THRESHOLD {
+                    let mut map = fx_map_with_capacity(count + 4);
+                    for (i, local) in state.locals.iter().enumerate().skip(scope.local_start) {
+                        map.insert(local.name.clone(), i);
+                    }
+                    scope.local_map = Some(map);
+                }
+            }
+        }
         Ok(reg)
     }
 
@@ -1799,10 +1865,13 @@ impl Compiler {
         if state.is_script && depth == 0 {
             return None;
         }
-        for local in state.locals.iter().rev() {
-            if local.depth != depth {
-                break;
-            }
+        let scope = state.scopes.last()?;
+        if let Some(map) = &scope.local_map {
+            let &pos = map.get(name)?;
+            let local = state.locals.get(pos)?;
+            return Some((local.reg, local.is_const));
+        }
+        for local in state.locals.get(scope.local_start..)?.iter().rev() {
             if local.name == name {
                 return Some((local.reg, local.is_const));
             }
@@ -1816,12 +1885,29 @@ impl Compiler {
     /// except the compiler's script TDZ flags.
     fn find_local_pos(&self, frame_idx: usize, name: &str) -> Option<usize> {
         let state = self.funcs.get(frame_idx)?;
-        state.locals.iter().rposition(|local| {
-            local.name == name
-                && !(state.is_script
-                    && local.depth == 0
-                    && !local.name.starts_with(SCRIPT_TDZ_FLAG_PREFIX))
-        })
+        let is_tdz_flag = name.starts_with(SCRIPT_TDZ_FLAG_PREFIX);
+        let mut end = state.locals.len();
+        for (depth, scope) in state.scopes.iter().enumerate().rev() {
+            if state.is_script && depth == 0 && !is_tdz_flag {
+                break;
+            }
+            let start = scope.local_start;
+            if let Some(map) = &scope.local_map {
+                if let Some(&pos) = map.get(name) {
+                    return Some(pos);
+                }
+            } else {
+                for pos in (start..end).rev() {
+                    if let Some(local) = state.locals.get(pos)
+                        && local.name == name
+                    {
+                        return Some(pos);
+                    }
+                }
+            }
+            end = start;
+        }
+        None
     }
 
     pub(super) fn resolve_local_at(&self, frame_idx: usize, name: &str) -> Option<(u16, bool)> {
@@ -2676,7 +2762,7 @@ fn collect_func_free_idents<'a>(
 ) -> bool {
     let mut added = Vec::new();
     let mut ok = true;
-    for param in &func.params {
+    for param in func.params.iter() {
         if !collect_pattern_free_idents(&param.pattern, bound, seen, out) {
             ok = false;
             break;

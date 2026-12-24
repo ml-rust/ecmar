@@ -525,16 +525,12 @@ impl Parser {
         matches!(self.peek(), TokenKind::Eof)
     }
 
-    pub(super) fn advance(&mut self) -> TokenKind {
-        let tok = self
-            .tokens
-            .get(self.pos)
-            .map(|t| t.kind.clone())
-            .unwrap_or(TokenKind::Eof);
+    pub(super) fn advance(&mut self) -> &TokenKind {
+        let idx = self.pos;
         if self.pos < self.tokens.len() {
             self.pos += 1;
         }
-        tok
+        self.tokens.get(idx).map_or(&TokenKind::Eof, |t| &t.kind)
     }
 
     pub(super) fn eat(&mut self, expected: &TokenKind) -> bool {
@@ -572,7 +568,7 @@ impl Parser {
 
     pub(super) fn expect_ident(&mut self) -> EcmaResult<String> {
         match self.advance() {
-            TokenKind::Ident(s) => Ok(s),
+            TokenKind::Ident(s) => Ok(s.clone()),
             TokenKind::Of => Ok("of".into()),
             TokenKind::Async => Ok("async".into()),
             TokenKind::Static => Ok("static".into()),
@@ -848,7 +844,7 @@ impl Parser {
                 if matches!(self.peek_at(1), TokenKind::Colon) =>
             {
                 let label = match self.advance() {
-                    TokenKind::Ident(s) => s,
+                    TokenKind::Ident(s) => s.clone(),
                     TokenKind::Await => "await".into(),
                     _ => "yield".into(),
                 };
@@ -1069,8 +1065,8 @@ impl Parser {
             self.validate_params(&params, is_async, is_generator, false, false, strict)?;
             Ok(FuncDecl {
                 name,
-                params,
-                body,
+                params: std::sync::Arc::from(params),
+                body: std::sync::Arc::from(body),
                 is_async,
                 is_generator,
                 is_arrow: false,
@@ -1202,8 +1198,9 @@ impl Parser {
                     self.expect(&TokenKind::RBracket)?;
                     (String::new(), Some(expr), false)
                 } else {
-                    match self.peek().clone() {
+                    match self.peek() {
                         TokenKind::PrivateIdent(s) => {
+                            let s = s.clone();
                             self.advance();
                             (s, None, true)
                         }
@@ -1324,8 +1321,8 @@ impl Parser {
                         computed_key,
                         func: FuncDecl {
                             name: fn_name,
-                            params,
-                            body,
+                            params: std::sync::Arc::from(params),
+                            body: std::sync::Arc::from(body),
                             is_async,
                             is_generator,
                             is_arrow: false,
@@ -1950,7 +1947,7 @@ impl Parser {
 
     fn expect_string_lit(&mut self) -> EcmaResult<String> {
         match self.advance() {
-            TokenKind::String(s) => Ok(s),
+            TokenKind::String(s) => Ok(s.clone()),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected string literal, got {other:?}"
             ))),
@@ -1986,7 +1983,8 @@ impl Parser {
 
     fn parse_import_decl(&mut self) -> EcmaResult<Stmt> {
         self.advance();
-        if let TokenKind::String(source) = self.peek().clone() {
+        if let TokenKind::String(source) = self.peek() {
+            let source = source.clone();
             self.advance();
             let import_type = self.parse_import_attributes()?;
             self.eat_semi()?;
@@ -3118,7 +3116,7 @@ fn validate_private_names_func<'a>(
     f: &'a FuncDecl,
     scopes: &mut Vec<HashSet<&'a str>>,
 ) -> EcmaResult<()> {
-    for p in &f.params {
+    for p in f.params.iter() {
         validate_private_names_pat(&p.pattern, scopes)?;
         if let Some(d) = &p.default {
             validate_private_names_expr(d, scopes)?;

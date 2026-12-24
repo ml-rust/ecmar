@@ -503,8 +503,8 @@ impl Parser {
                 )?;
                 Ok(Expr::Function(FuncDecl {
                     name: None,
-                    params,
-                    body,
+                    params: std::sync::Arc::from(params),
+                    body: std::sync::Arc::from(body),
                     is_async,
                     is_generator: false,
                     is_arrow: true,
@@ -604,6 +604,7 @@ impl Parser {
         let TokenKind::PrivateIdent(name) = self.advance() else {
             return Err(EcmaError::SyntaxError("Expected private name".into()));
         };
+        let name = name.clone();
         self.advance();
         let object = Box::new(self.parse_binary(15)?);
         Ok(Expr::HasPrivate { name, object })
@@ -920,13 +921,14 @@ impl Parser {
     fn parse_suffixes(&mut self, mut expr: Expr) -> EcmaResult<Expr> {
         let mut is_optional = false;
         loop {
-            match self.peek().clone() {
+            match self.peek() {
                 TokenKind::TemplateNoSub { cooked, raw } => {
                     if is_optional {
                         return Err(EcmaError::SyntaxError(
                             "Invalid tagged template on optional chain".into(),
                         ));
                     }
+                    let (cooked, raw) = (cooked.clone(), raw.clone());
                     self.advance();
                     let args =
                         Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
@@ -942,6 +944,7 @@ impl Parser {
                             "Invalid tagged template on optional chain".into(),
                         ));
                     }
+                    let (cooked, raw) = (cooked.clone(), raw.clone());
                     let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
                     let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
                     expr = Expr::Call {
@@ -952,13 +955,14 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.advance();
-                    let property = match self.peek().clone() {
+                    let property = match self.peek() {
                         TokenKind::PrivateIdent(s) => {
                             if matches!(expr, Expr::Super) {
                                 return Err(EcmaError::SyntaxError(
                                     "Private fields cannot be accessed on super".into(),
                                 ));
                             }
+                            let s = s.clone();
                             self.advance();
                             s
                         }
@@ -1008,8 +1012,9 @@ impl Parser {
                             optional: true,
                         };
                     } else {
-                        let property = match self.peek().clone() {
+                        let property = match self.peek() {
                             TokenKind::PrivateIdent(s) => {
+                                let s = s.clone();
                                 self.advance();
                                 s
                             }
@@ -1042,13 +1047,14 @@ impl Parser {
             match self.peek() {
                 TokenKind::Dot => {
                     self.advance();
-                    let property = match self.peek().clone() {
+                    let property = match self.peek() {
                         TokenKind::PrivateIdent(s) => {
                             if matches!(expr, Expr::Super) {
                                 return Err(EcmaError::SyntaxError(
                                     "Private fields cannot be accessed on super".into(),
                                 ));
                             }
+                            let s = s.clone();
                             self.advance();
                             s
                         }
@@ -1111,9 +1117,9 @@ impl Parser {
 
     pub(super) fn expect_property_name(&mut self) -> EcmaResult<String> {
         match self.advance() {
-            TokenKind::Ident(s) => Ok(s),
-            TokenKind::String(s) => Ok(s),
-            TokenKind::Number(n) => Ok(format_js_number_key(n)),
+            TokenKind::Ident(s) => Ok(s.clone()),
+            TokenKind::String(s) => Ok(s.clone()),
+            TokenKind::Number(n) => Ok(format_js_number_key(*n)),
             TokenKind::BigInt(n) => Ok(n.to_string()),
             TokenKind::True => Ok("true".into()),
             TokenKind::False => Ok("false".into()),
@@ -1185,24 +1191,29 @@ impl Parser {
 
     #[inline(never)]
     fn parse_primary_token(&mut self) -> EcmaResult<Expr> {
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::Number(n) => {
+                let n = *n;
                 self.advance();
                 Ok(Expr::Number(n))
             }
             TokenKind::BigInt(n) => {
+                let n = n.clone();
                 self.advance();
                 Ok(Expr::BigInt(n))
             }
             TokenKind::String(s) => {
+                let s = s.clone();
                 self.advance();
                 Ok(Expr::String(s))
             }
             TokenKind::RegExp { pattern, flags } => {
+                let (pattern, flags) = (pattern.clone(), flags.clone());
                 self.advance();
                 Ok(Expr::RegExp { pattern, flags })
             }
             TokenKind::TemplateNoSub { cooked, .. } => {
+                let cooked = cooked.clone();
                 self.advance();
                 Ok(Expr::Template {
                     parts: vec![cooked],
@@ -1210,6 +1221,7 @@ impl Parser {
                 })
             }
             TokenKind::TemplateHead { cooked, raw } => {
+                let (cooked, raw) = (cooked.clone(), raw.clone());
                 let (parts, _, exprs) = self.parse_template_parts(cooked, raw)?;
                 Ok(Expr::Template { parts, exprs })
             }
@@ -1293,6 +1305,7 @@ impl Parser {
                 self.parse_import_call_args(ImportPhase::Evaluation)
             }
             TokenKind::Ident(s) => {
+                let s = s.clone();
                 self.validate_ident_ref(&s)?;
                 self.advance();
                 Ok(Expr::Ident(s))
@@ -1352,12 +1365,12 @@ impl Parser {
             exprs.push(self.with_allow_in(true, |p| p.parse_expr())?);
             match self.advance() {
                 TokenKind::TemplateMiddle { cooked, raw } => {
-                    parts.push(cooked);
-                    raw_parts.push(raw);
+                    parts.push(cooked.clone());
+                    raw_parts.push(raw.clone());
                 }
                 TokenKind::TemplateTail { cooked, raw } => {
-                    parts.push(cooked);
-                    raw_parts.push(raw);
+                    parts.push(cooked.clone());
+                    raw_parts.push(raw.clone());
                     break;
                 }
                 other => {
@@ -1536,8 +1549,8 @@ impl Parser {
                 computed,
                 func: FuncDecl {
                     name: fn_name.map(|n| format!("{prefix}{n}")),
-                    params,
-                    body,
+                    params: std::sync::Arc::from(params),
+                    body: std::sync::Arc::from(body),
                     is_async: false,
                     is_generator: false,
                     is_arrow: false,
@@ -1577,8 +1590,8 @@ impl Parser {
                 key,
                 value: Expr::Function(FuncDecl {
                     name: None,
-                    params,
-                    body,
+                    params: std::sync::Arc::from(params),
+                    body: std::sync::Arc::from(body),
                     is_async,
                     is_generator,
                     is_arrow: false,

@@ -1869,7 +1869,7 @@ impl Compiler {
             // evaluating instance field initializers (which may call `this.#method()`).
             for pm in private_methods {
                 let mreg = c.alloc_temp()?;
-                if let [Stmt::Expr(Expr::Ident(binding))] = pm.func.body.as_slice()
+                if let [Stmt::Expr(Expr::Ident(binding))] = &*pm.func.body
                     && binding.starts_with("\0pm_bind_")
                 {
                     c.emit_read_ident(binding, mreg)?;
@@ -1895,8 +1895,8 @@ impl Compiler {
                     if expr_has_direct_eval(init) {
                         let field_fn = FuncDecl {
                             name: Some("<field_init>".into()),
-                            params: Vec::new(),
-                            body: vec![Stmt::Return(Some(init.clone()))],
+                            params: std::sync::Arc::from([]),
+                            body: std::sync::Arc::from([Stmt::Return(Some(init.clone()))]),
                             is_async: false,
                             is_generator: false,
                             is_arrow: false,
@@ -2017,7 +2017,7 @@ impl Compiler {
             .any(|p| p.default.is_some() || p.is_rest || !matches!(p.pattern, Pattern::Ident(_)));
         let eval_param_names: Vec<String> = if eval_has_non_simple_params {
             let mut refs = std::collections::HashSet::new();
-            for p in &func.params {
+            for p in func.params.iter() {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
             }
             if !func.is_arrow {
@@ -2071,8 +2071,8 @@ impl Compiler {
             proto.is_strict = is_strict;
             proto.lazy_body = Some(Box::new(crate::bytecode::LazyFunctionBody {
                 name: func.name.clone(),
-                params: func.params.clone(),
-                body: func.body.clone(),
+                params: std::sync::Arc::clone(&func.params),
+                body: std::sync::Arc::clone(&func.body),
                 is_arrow: func.is_arrow,
                 is_strict,
                 captures,
@@ -2293,7 +2293,7 @@ impl Compiler {
         let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&func.body);
         if !is_strict && !self.is_module {
             let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for p in &func.params {
+            for p in func.params.iter() {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
             }
             let (ptrs, names) = super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names);
@@ -2738,7 +2738,7 @@ impl Compiler {
         let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&lazy.body);
         if !lazy.is_strict && !self.is_module {
             let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for p in &lazy.params {
+            for p in lazy.params.iter() {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
             }
             let (ptrs, names) = super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names);
@@ -2963,16 +2963,16 @@ impl Compiler {
                 if class.super_class.is_some() {
                     FuncDecl {
                         name: class.name.clone(),
-                        params: vec![Param {
+                        params: std::sync::Arc::from([Param {
                             pattern: Pattern::Ident("__ecmar_super_args".into()),
                             default: None,
                             is_rest: true,
-                        }],
-                        body: vec![Stmt::Expr(Expr::Call {
+                        }]),
+                        body: std::sync::Arc::from([Stmt::Expr(Expr::Call {
                             callee: Link::new(Expr::Super),
                             args: vec![CallArg::Spread(Expr::Ident("__ecmar_super_args".into()))],
                             optional: false,
-                        })],
+                        })]),
                         is_async: false,
                         is_generator: false,
                         is_arrow: false,
@@ -2980,8 +2980,8 @@ impl Compiler {
                 } else {
                     FuncDecl {
                         name: class.name.clone(),
-                        params: Vec::new(),
-                        body: Vec::new(),
+                        params: std::sync::Arc::from([]),
+                        body: std::sync::Arc::from([]),
                         is_async: false,
                         is_generator: false,
                         is_arrow: false,
@@ -3152,7 +3152,7 @@ impl Compiler {
                 self.emit_sync_local(pm_reg)?;
             }
             let mut stub = pm.clone();
-            stub.func.body = vec![Stmt::Expr(Expr::Ident(pm_name))];
+            stub.func.body = std::sync::Arc::from([Stmt::Expr(Expr::Ident(pm_name))]);
             hoisted_inst_pm.push(stub);
         }
         let inst_private_methods: Vec<&ClassMethod> = hoisted_inst_pm.iter().collect();
@@ -3386,8 +3386,8 @@ impl Compiler {
             self.with_saved_regs(|c| {
                 let init_fn_decl = FuncDecl {
                     name: Some("<static_init>".into()),
-                    params: Vec::new(),
-                    body: Vec::new(),
+                    params: std::sync::Arc::from([]),
+                    body: std::sync::Arc::from([]),
                     is_async: false,
                     is_generator: false,
                     is_arrow: false,

@@ -1061,9 +1061,9 @@ pub struct LazyFunctionBody {
     /// Optional function name for debugging/errors.
     pub name: Option<String>,
     /// Formal parameter list.
-    pub params: Vec<crate::ast::Param>,
+    pub params: Arc<[crate::ast::Param]>,
     /// Function body statements.
-    pub body: Vec<crate::ast::Stmt>,
+    pub body: Arc<[crate::ast::Stmt]>,
     /// Whether this function uses lexical `this` (arrow function).
     pub is_arrow: bool,
     /// Whether this function executes in ECMAScript strict mode.
