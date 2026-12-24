@@ -333,3 +333,46 @@ fn custom_return_called_on_break_and_throw() -> EcmaResult<()> {
     "#;
     assert_all_modes(src, "3:boom:3:boom:arr-ret,arr-ret,base-ret,base-ret")
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn for_of_fast_path_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    realm.eval(
+        r#"
+const arr = [1, 2, 3, 4];
+function sumForOf(a) {
+  let s = 0;
+  for (const x of a) {
+    s += x;
+  }
+  return s;
+}
+for (let w = 0; w < 100; w++) {
+  sumForOf(arr);
+}
+"#,
+    )?;
+    let before = realm.stats().jit_slow_iter_step;
+    let out = realm.eval(
+        r#"
+let total = 0;
+for (let i = 0; i < 500; i++) {
+  total += sumForOf(arr);
+}
+total
+"#,
+    )?;
+    let after = realm.stats().jit_slow_iter_step;
+    let delta = after.saturating_sub(before);
+    assert_eq!(realm.format_value(out), "5000");
+    assert!(
+        delta < 20,
+        "expected < 20 slow iter_step entries (< 1% of 2000 steps), got {delta}"
+    );
+    Ok(())
+}

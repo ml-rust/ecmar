@@ -595,6 +595,14 @@ pub extern "C" fn jit_concat_n(
                 }
                 &heap_vals
             };
+            if vals.iter().any(|v| {
+                v.as_int().is_none()
+                    && v.as_bool().is_none()
+                    && !v.is_nullish()
+                    && !v.as_handle().is_some_and(|h| h.kind() == HeapKind::String)
+            }) {
+                vm.stats.jit_slow_concat_n += 1;
+            }
             Ok(vm.concat_n_values(vals)?.to_bits())
         },
     )
@@ -956,6 +964,9 @@ pub extern "C" fn jit_runtime_op(
         |vm, proto_id| {
             let op = RuntimeOp::from_code(op)
                 .ok_or_else(|| EcmaError::TypeError(format!("invalid runtime op {op}")))?;
+            if op == RuntimeOp::GetIterator {
+                vm.stats.jit_slow_iter_step += 1;
+            }
             Ok(vm.runtime_op(proto_id, op, imm, a, b)?.to_bits())
         },
     )
@@ -999,6 +1010,7 @@ pub extern "C" fn jit_construct(
         pc,
         roots,
         |vm, proto_id| {
+            vm.stats.jit_slow_construct += 1;
             Ok(vm
                 .exec_new_at_site(proto_id, pc, callee, &roots[1..])?
                 .to_bits())
@@ -1298,13 +1310,16 @@ pub extern "C" fn jit_iterator_next(
         (ITER_STEP_OBJECT, JsValue::undefined()),
         pc,
         &[iter, input],
-        |vm, _proto_id| match vm.iterator_step(iter, input, unboxed != 0)? {
-            IterStep::Pair(_, true) => Ok((ITER_STEP_DONE, JsValue::undefined())),
-            IterStep::Pair(value, false) => Ok((ITER_STEP_VALUE, value)),
-            IterStep::Object(step) if Vm::is_js_object(step) => Ok((ITER_STEP_OBJECT, step)),
-            IterStep::Object(_) => Err(EcmaError::TypeError(
-                "Iterator result is not an object".into(),
-            )),
+        |vm, _proto_id| {
+            vm.stats.jit_slow_iter_step += 1;
+            match vm.iterator_step(iter, input, unboxed != 0)? {
+                IterStep::Pair(_, true) => Ok((ITER_STEP_DONE, JsValue::undefined())),
+                IterStep::Pair(value, false) => Ok((ITER_STEP_VALUE, value)),
+                IterStep::Object(step) if Vm::is_js_object(step) => Ok((ITER_STEP_OBJECT, step)),
+                IterStep::Object(_) => Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                )),
+            }
         },
     );
     if !out.is_null() {
@@ -2138,6 +2153,21 @@ pub(crate) extern "C" fn jit_call(
             if let Err(err) = vm.gc_safepoint() {
                 vm.restore_roots(saved_roots);
                 return Err(err);
+            }
+            if let Some(h) = callee.as_handle()
+                && h.kind() == HeapKind::NativeFn
+                && let Some(id) = vm.heap.native_fn(h)
+            {
+                match vm.natives.get(id.0 as usize) {
+                    Some(NativeCallable::Bound { .. }) => vm.stats.jit_slow_bound_call += 1,
+                    Some(NativeCallable::Builtin(f, _))
+                        if std::ptr::fn_addr_eq(*f, crate::builtins::fn_apply as BuiltinFn)
+                            || std::ptr::fn_addr_eq(*f, crate::builtins::fn_call as BuiltinFn) =>
+                    {
+                        vm.stats.jit_slow_apply += 1;
+                    }
+                    _ => {}
+                }
             }
             let res = match call_compiled(vm, callee, this_val, args) {
                 Some(r) => r,
@@ -3711,6 +3741,13 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         let frame_idx = active_frame(vm, frame_idx);
         if let Some(frame) = vm.frames.get_mut(frame_idx) {
             frame.ip = next_pc;
+        }
+        if matches!(
+            op,
+            crate::bytecode::OpCode::SuperCall { .. }
+                | crate::bytecode::OpCode::SuperCallSpread { .. }
+        ) {
+            vm.stats.jit_slow_super_call += 1;
         }
         vm.fuel = saved_fuel;
         let exec_res = vm.exec_one(frame_idx, proto_id, op);

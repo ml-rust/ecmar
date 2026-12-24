@@ -268,3 +268,41 @@ fn spread_patched_symbol_iterator_mid_loop() -> EcmaResult<()> {
     // 100 * 3 + 100 * 30 = 3300.
     assert_all_modes(script, "3300")
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn bound_call_fast_path_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    realm.eval(
+        r#"
+function f(a, b) {
+  return a + b;
+}
+const g = f.bind(null, 1);
+function run(n) {
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    sum += g(i);
+  }
+  return sum;
+}
+for (let w = 0; w < 100; w++) {
+  run(20);
+}
+"#,
+    )?;
+    let before = realm.stats().jit_slow_bound_call;
+    let out = realm.eval("run(2000)")?;
+    let after = realm.stats().jit_slow_bound_call;
+    let delta = after.saturating_sub(before);
+    assert_eq!(realm.format_value(out), "2001000");
+    assert!(
+        delta < 20,
+        "expected < 20 slow bound call entries (< 1% of 2000), got {delta}"
+    );
+    Ok(())
+}

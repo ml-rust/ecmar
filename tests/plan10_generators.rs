@@ -289,3 +289,46 @@ async function handleReject(log) {
     // 60 * 61 / 2 = 1830
     assert_global_all_modes(script, "__res", "1830|12|a:5,err:bad,fin")
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn generator_fast_path_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    realm.eval(
+        r#"
+function* counter(n) {
+  for (let i = 0; i < n; i++) {
+    yield i;
+  }
+}
+const warm = counter(200);
+let ws = 0;
+for (let i = 0; i < 200; i++) {
+  ws += warm.next().value;
+}
+"#,
+    )?;
+    let before = realm.stats().jit_slow_gen_resume;
+    let out = realm.eval(
+        r#"
+const g = counter(2000);
+let sum = 0;
+for (let i = 0; i < 2000; i++) {
+  sum += g.next().value;
+}
+sum
+"#,
+    )?;
+    let after = realm.stats().jit_slow_gen_resume;
+    let delta = after.saturating_sub(before);
+    assert_eq!(realm.format_value(out), "1999000");
+    assert!(
+        delta < 20,
+        "expected < 20 slow generator resumes (< 1% of 2000 steps), got {delta}"
+    );
+    Ok(())
+}

@@ -310,3 +310,58 @@ fn arrow_calling_super_inside_derived_constructor() -> EcmaResult<()> {
     "#;
     assert_all_modes(script, "20900")
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn super_fast_path_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    realm.eval(
+        r#"
+class Base {
+  constructor(x) {
+    this.x = x;
+  }
+}
+class Derived extends Base {
+  constructor(x) {
+    super(x);
+    this.y = x + 1;
+  }
+}
+function run(n) {
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    const d = new Derived(i);
+    sum += d.x + d.y;
+  }
+  return sum;
+}
+for (let w = 0; w < 100; w++) {
+  run(20);
+}
+"#,
+    )?;
+    let before = realm.stats();
+    let out = realm.eval("run(2000)")?;
+    let after = realm.stats();
+    let construct_delta = after
+        .jit_slow_construct
+        .saturating_sub(before.jit_slow_construct);
+    let super_delta = after
+        .jit_slow_super_call
+        .saturating_sub(before.jit_slow_super_call);
+    assert_eq!(realm.format_value(out), "4000000");
+    assert!(
+        construct_delta < 20,
+        "expected < 20 slow construct entries (< 1% of 2000), got {construct_delta}"
+    );
+    assert!(
+        super_delta < 20,
+        "expected < 20 slow super_call entries (< 1% of 2000), got {super_delta}"
+    );
+    Ok(())
+}

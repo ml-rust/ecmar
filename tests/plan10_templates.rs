@@ -188,3 +188,41 @@ fn template_repro_12_hot_loop() -> EcmaResult<()> {
     let first = run_with_config(src, first_cfg)?;
     assert_all_modes(src, &first)
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn concat_n_fast_path_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    realm.eval(
+        r#"
+function fmt(i, s) {
+  return `a=${i}&b=${s}`;
+}
+for (let w = 0; w < 100; w++) {
+  fmt(w, "ok");
+}
+"#,
+    )?;
+    let before = realm.stats().jit_slow_concat_n;
+    let out = realm.eval(
+        r#"
+let last = "";
+for (let i = 0; i < 2000; i++) {
+  last = fmt(i, "ok");
+}
+last
+"#,
+    )?;
+    let after = realm.stats().jit_slow_concat_n;
+    let delta = after.saturating_sub(before);
+    assert_eq!(realm.format_value(out), "a=1999&b=ok");
+    assert!(
+        delta < 20,
+        "expected < 20 slow concat_n entries (< 1% of 2000), got {delta}"
+    );
+    Ok(())
+}

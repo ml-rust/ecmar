@@ -2634,6 +2634,20 @@ impl Vm {
                             if let Some(f) = self.frames.get_mut(frame_idx) {
                                 f.ip = effective_pc as usize;
                             }
+                            let is_suspend = self
+                                .protos
+                                .get(proto_id as usize)
+                                .and_then(|p| p.code.get(effective_pc as usize))
+                                .is_some_and(|op| {
+                                    matches!(
+                                        op,
+                                        crate::bytecode::OpCode::Yield { .. }
+                                            | crate::bytecode::OpCode::Await { .. }
+                                    )
+                                });
+                            if !is_suspend {
+                                self.stats.jit_slow_gen_resume += 1;
+                            }
                             self.run_frame_loop(frame_idx)
                         }
                     };
@@ -2642,6 +2656,7 @@ impl Vm {
             }
         }
         let _ = proto_id;
+        self.stats.jit_slow_gen_resume += 1;
         self.run_frame_loop(frame_idx)
     }
 

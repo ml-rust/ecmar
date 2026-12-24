@@ -411,6 +411,20 @@ pub struct VmStats {
     pub fn_ids_live: usize,
     /// Total length of `Vm::protos` (all allocated function ID slots).
     pub fn_ids_total: usize,
+    /// Compiled-code entries into the `jit_construct` slow helper.
+    pub jit_slow_construct: u64,
+    /// Compiled-code entries into `jit_exec_single_op` for `SuperCall`/`SuperCallSpread`.
+    pub jit_slow_super_call: u64,
+    /// Compiled-code entries into `jit_call` where the callee is a `NativeCallable::Bound`.
+    pub jit_slow_bound_call: u64,
+    /// Compiled-code entries into `jit_call` where the callee is `Function.prototype.apply` or `Function.prototype.call`.
+    pub jit_slow_apply: u64,
+    /// Compiled-code entries into slow iterator helpers (`jit_iterator_next` or `jit_runtime_op(GetIterator)`).
+    pub jit_slow_iter_step: u64,
+    /// Generator/async resumes in `run_generator_frame` that fall back to the interpreter instead of running compiled baseline code.
+    pub jit_slow_gen_resume: u64,
+    /// Compiled-code `jit_concat_n` calls requiring slow `op_to_string` coercion (non-primitive, float, symbol, or object operands).
+    pub jit_slow_concat_n: u64,
 }
 
 /// Reason a garbage collection cycle was requested.

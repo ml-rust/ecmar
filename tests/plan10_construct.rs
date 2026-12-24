@@ -254,3 +254,42 @@ ok + "," + trapCount + "," + sum;
 "#;
     assert_all_modes(script, "true,200,42800")
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn construct_fast_path_low_slow_entries() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    realm.eval(
+        r#"
+function P(a, b) {
+  this.a = a;
+  this.b = b;
+}
+function run(n) {
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    const p = new P(i, 2);
+    sum += p.a + p.b;
+  }
+  return sum;
+}
+for (let w = 0; w < 100; w++) {
+  run(20);
+}
+"#,
+    )?;
+    let before = realm.stats().jit_slow_construct;
+    let out = realm.eval("run(2000)")?;
+    let after = realm.stats().jit_slow_construct;
+    let delta = after.saturating_sub(before);
+    assert_eq!(realm.format_value(out), "2003000");
+    assert!(
+        delta < 20,
+        "expected < 20 slow construct entries (< 1% of 2000), got {delta}"
+    );
+    Ok(())
+}
