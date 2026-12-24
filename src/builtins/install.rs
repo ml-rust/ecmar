@@ -116,6 +116,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         vm.heap.mark_as_prototype(async_fn_proto);
         vm.cur_realm.async_fn_proto = Some(async_fn_proto);
         let async_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+        vm.native_realms.push(vm.current_realm);
         vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
             ctor: eval_fn::async_fn_ctor,
             prototype: async_fn_proto,

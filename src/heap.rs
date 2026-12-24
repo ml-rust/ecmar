@@ -58,7 +58,7 @@ mod fn_cell;
 pub(crate) use fn_cell::{
     FN_BOUND_NEW_TARGET_OFFSET, FN_BOUND_THIS_OFFSET, FN_PROTOTYPE_OFFSET, FN_STATE_ARROW_MASK,
     FN_STATE_BOUND_THIS, FN_STATE_HAS_EVAL_ID, FN_STATE_LAZY_PROTO, FN_STATE_OFFSET,
-    FN_SUPER_CTOR_OFFSET,
+    FN_STATE_REALM_SHIFT, FN_SUPER_CTOR_OFFSET,
 };
 mod host;
 pub(crate) use host::{CellEdgeVisitor, EdgeDesc, RangeKind, cell_kind_name, visit_cell_edges};
@@ -968,6 +968,8 @@ pub enum PromiseReaction {
         on_fulfilled: Option<JsValue>,
         /// Optional rejection callback.
         on_rejected: Option<JsValue>,
+        /// Realm captured when the reaction was created.
+        realm: crate::vm::RealmId,
     },
     /// Suspended `async` function frame awaiting this promise.
     Await {
@@ -1043,6 +1045,8 @@ pub struct JsGenerator {
     pub busy: bool,
     /// Async generator requests waiting to run: `(kind, argument, request promise)`.
     pub requests: std::collections::VecDeque<(u8, JsValue, Handle)>,
+    /// Owning realm of the generator function.
+    pub realm: crate::vm::RealmId,
 }
 
 /// ECMAScript `Promise` object.
@@ -5661,6 +5665,48 @@ impl Heap {
             && self.gc.kind(cell) == HeapKind::Function as u8
         {
             fn_cell::set_eval_id(&mut self.gc, &mut self.tables, cell, eval_id);
+        }
+    }
+
+    /// Returns the owning realm of a function cell (`RealmId::ROOT` fast path).
+    #[inline]
+    pub(crate) fn fn_realm(&self, handle: Handle) -> crate::vm::RealmId {
+        let cell = handle.index();
+        if handle.kind() == HeapKind::Function
+            && self.gc.is_allocated(cell)
+            && self.gc.kind(cell) == HeapKind::Function as u8
+        {
+            if fn_cell::realm_slot_idx(&self.gc, cell) == 0 {
+                return crate::vm::RealmId::ROOT;
+            }
+            return self
+                .tables
+                .fn_realms
+                .get(&cell)
+                .copied()
+                .unwrap_or(crate::vm::RealmId::ROOT);
+        }
+        crate::vm::RealmId::ROOT
+    }
+
+    /// Installs the owning realm on a function cell.
+    #[inline]
+    pub(crate) fn set_fn_realm(&mut self, handle: Handle, realm: crate::vm::RealmId) {
+        let cell = handle.index();
+        if handle.kind() == HeapKind::Function
+            && self.gc.is_allocated(cell)
+            && self.gc.kind(cell) == HeapKind::Function as u8
+        {
+            if realm == crate::vm::RealmId::ROOT {
+                fn_cell::set_realm_slot_idx(&mut self.gc, cell, 0);
+                if !self.tables.fn_realms.is_empty() {
+                    self.tables.fn_realms.remove(&cell);
+                }
+            } else {
+                let slot_idx = realm.index().min(u32::from(u16::MAX)) as u16;
+                fn_cell::set_realm_slot_idx(&mut self.gc, cell, slot_idx);
+                self.tables.fn_realms.insert(cell, realm);
+            }
         }
     }
 

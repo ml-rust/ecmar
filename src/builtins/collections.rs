@@ -216,6 +216,7 @@ pub(crate) fn install_promise(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     set_to_string_tag(vm, proto, "Promise")?;
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: promise_ctor,
         prototype: proto,
@@ -438,6 +439,7 @@ fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         ));
     }
     let promise = vm.heap.alloc_promise()?;
+    vm.stamp_non_root_proto(promise, vm.cur_realm.promise_proto);
     let promise_val = JsValue::from_handle(promise);
     let already_resolved = std::rc::Rc::new(std::cell::Cell::new(false));
     let root_mark = vm.save_roots();
@@ -1836,6 +1838,7 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 .define_property(map_iter_proto, "next", next_fn, non_enum, &mut vm.shapes)?;
     }
     let map_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: map_ctor,
         prototype: proto,
@@ -1892,6 +1895,7 @@ fn map_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         ));
     }
     let h = vm.heap.alloc(HeapObject::Map(Box::default()))?;
+    vm.stamp_non_root_proto(h, vm.cur_realm.map_proto);
     let map_val = JsValue::from_handle(h);
     if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
         let root_mark = vm.save_roots();
@@ -2472,6 +2476,7 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 .define_property(set_iter_proto, "next", next_fn, non_enum, &mut vm.shapes)?;
     }
     let set_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, this, args| {
             if this
@@ -2484,6 +2489,7 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 ));
             }
             let h = vm.heap.alloc(HeapObject::Set(Box::default()))?;
+            vm.stamp_non_root_proto(h, vm.cur_realm.set_proto);
             let set_val = JsValue::from_handle(h);
             if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
                 let root_mark = vm.save_roots();

@@ -52,6 +52,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: number_ctor,
         prototype: proto,

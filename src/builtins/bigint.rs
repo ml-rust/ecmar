@@ -78,6 +78,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     crate::builtins::intl::set_to_string_tag(vm, proto, "BigInt")?;
 
     let ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: bigint_ctor,
         prototype: proto,

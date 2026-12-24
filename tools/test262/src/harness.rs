@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ecmar::{EcmaError, EcmaResult, HeapKind, JsValue, ModuleLoader, Realm, Vm};
+use ecmar::{EcmaError, EcmaResult, HeapKind, JsValue, ModuleLoader, Realm, RealmId, Vm};
 
 const PRELOADED_HARNESS: &[&str] = &["sta.js", "assert.js", "doneprintHandle.js"];
 
@@ -227,6 +227,49 @@ pub fn install_test262_host(realm: &mut Realm) -> EcmaResult<()> {
         }),
     )?;
 
+    let child_realms: Rc<RefCell<Vec<RealmId>>> = Rc::new(RefCell::new(Vec::new()));
+    let realms_for_create = Rc::clone(&child_realms);
+    realm.register_host_fn(
+        "__ecmar_create_realm",
+        Box::new(move |vm, _args| {
+            let id = vm.create_realm()?;
+            let global = vm.realm_global(id).unwrap_or_else(JsValue::undefined);
+            let tok = {
+                let mut list = realms_for_create.borrow_mut();
+                let idx = list.len();
+                list.push(id);
+                idx as f64
+            };
+            let factory = vm
+                .get_global("__ecmar_make_realm_262")
+                .unwrap_or_else(JsValue::undefined);
+            vm.call_value(factory, JsValue::undefined(), &[JsValue::from_f64(tok), global])
+        }),
+    )?;
+
+    let realms_for_eval = Rc::clone(&child_realms);
+    realm.register_host_fn(
+        "__ecmar_realm_eval",
+        Box::new(move |vm, args| {
+            let tok = args
+                .first()
+                .copied()
+                .and_then(JsValue::as_number)
+                .unwrap_or(-1.0);
+            let id = if tok >= 0.0 && tok.is_finite() {
+                realms_for_eval.borrow().get(tok as usize).copied()
+            } else {
+                None
+            };
+            let Some(id) = id else {
+                return Err(EcmaError::TypeError("Invalid realm handle".into()));
+            };
+            let src_val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+            let src = value_to_string(vm, src_val)?;
+            vm.eval_in_realm(id, &src)
+        }),
+    )?;
+
     let bootstrap = r#"
 var __ecmar_done_called = false;
 var __ecmar_done_error = undefined;
@@ -249,6 +292,26 @@ function __ecmar_schedule_timeout(callback, delay) {
 
 if (typeof globalThis.setTimeout === "undefined") {
   globalThis.setTimeout = __ecmar_schedule_timeout;
+}
+
+function __ecmar_make_realm_262(tok, glob) {
+  return {
+    global: glob,
+    IsHTMLDDA: __ecmar_is_html_dda(),
+    evalScript: function(src) {
+      return __ecmar_realm_eval(tok, src);
+    },
+    gc: function() {
+      return __ecmar_gc();
+    },
+    detachArrayBuffer: function(ab) {
+      return __ecmar_detach_array_buffer(ab);
+    },
+    createRealm: function() {
+      return __ecmar_create_realm();
+    },
+    agent: $262.agent
+  };
 }
 
 function print(msg) {
@@ -275,7 +338,7 @@ var $262 = {
     return __ecmar_detach_array_buffer(ab);
   },
   createRealm: function() {
-    throw new TypeError("$262.createRealm is not supported");
+    return __ecmar_create_realm();
   },
   agent: {
     start: function(script) {

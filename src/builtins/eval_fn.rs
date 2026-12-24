@@ -13,6 +13,7 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
 
     let func_ctor = if let Some(fn_proto) = vm.cur_realm.function_proto {
         let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+        vm.native_realms.push(vm.current_realm);
         vm.natives.push(NativeCallable::BuiltinCtor {
             ctor: function_ctor,
             prototype: fn_proto,

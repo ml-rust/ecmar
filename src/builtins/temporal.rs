@@ -7880,6 +7880,7 @@ fn register_temporal_ctor(
     ctor_fn: BuiltinFn,
 ) -> EcmaResult<u32> {
     let id = NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(NativeCallable::BuiltinCtor {
         ctor: ctor_fn,
         prototype: proto,

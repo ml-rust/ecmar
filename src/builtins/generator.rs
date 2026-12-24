@@ -77,6 +77,7 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         &mut vm.shapes,
     )?;
     let gen_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(NativeCallable::BuiltinCtor {
         ctor: crate::builtins::eval_fn::generator_fn_ctor,
         prototype: gen_fn_proto,
@@ -169,6 +170,7 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         &mut vm.shapes,
     )?;
     let async_gen_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(NativeCallable::BuiltinCtor {
         ctor: crate::builtins::eval_fn::async_generator_fn_ctor,
         prototype: async_gen_fn_proto,

@@ -461,6 +461,8 @@ pub struct SideTables {
     pub active_fns: FxHashMap<u32, Handle>,
     /// Sparse per-closure script evaluation IDs for tagged template identity (keyed by cell offset).
     pub fn_eval_ids: FxHashMap<u32, u64>,
+    /// Sparse per-closure owning realm IDs (keyed by cell offset; omitted for `RealmId::ROOT`).
+    pub(crate) fn_realms: FxHashMap<u32, crate::vm::RealmId>,
     /// String payloads (`HeapKind::String`).
     pub strings: SlotTable<JsString>,
     /// Symbol payloads (`HeapKind::Symbol`).
@@ -803,6 +805,9 @@ impl SideTables {
         }
         if !self.fn_eval_ids.is_empty() {
             self.fn_eval_ids.remove(&cell_offset);
+        }
+        if !self.fn_realms.is_empty() {
+            self.fn_realms.remove(&cell_offset);
         }
     }
 

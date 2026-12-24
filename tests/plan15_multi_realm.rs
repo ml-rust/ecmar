@@ -40,8 +40,9 @@ fn root_realm_default_api_works() -> EcmaResult<()> {
     let bogus = RealmId::ROOT;
     assert!(!realm.drop_realm(bogus));
 
-    let create_err = realm.create_realm().unwrap_err();
-    assert!(matches!(create_err, EcmaError::TypeError(_)));
+    let child = realm.create_realm()?;
+    assert_ne!(child, RealmId::ROOT);
+    assert!(realm.realm_global(child).is_some());
     let err = realm.eval_in_realm_with_phase(RealmId::ROOT, "1");
     assert!(err.is_ok());
 
@@ -56,7 +57,6 @@ fn root_realm_default_api_works() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn two_realms_let_declarations_isolated() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;
@@ -75,7 +75,6 @@ fn two_realms_let_declarations_isolated() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn realm_globals_and_prototypes_isolated() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;
@@ -111,7 +110,6 @@ fn realm_globals_and_prototypes_isolated() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn cross_realm_calls_and_realm_restoration() -> EcmaResult<()> {
     let configs = [
         ("interp", false, 10_000, false, 10_000),
@@ -156,9 +154,7 @@ fn cross_realm_calls_and_realm_restoration() -> EcmaResult<()> {
             "#,
         )?;
 
-        let ok = realm.eval_in_realm(
-            r1,
-            r#"
+        let full_src = r#"
             function sameRealm(n) { return n + 1; }
             let acc = 0;
             for (let i = 0; i < 120; i++) {
@@ -185,8 +181,8 @@ fn cross_realm_calls_and_realm_restoration() -> EcmaResult<()> {
             let asyncOk = false;
             other.asyncFn().then(A => { asyncOk = (A === other.Array); });
             acc > 0
-            "#,
-        )?;
+            "#;
+        let ok = realm.eval_in_realm(r1, full_src)?;
         assert_eq!(realm.format_value(ok), "true", "mode={mode}");
         realm.drain_microtasks()?;
         let async_ok = realm.eval_in_realm(r1, "asyncOk && Array !== other.Array")?;
@@ -196,7 +192,6 @@ fn cross_realm_calls_and_realm_restoration() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn builtin_results_and_get_function_realm() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;
@@ -229,7 +224,6 @@ fn builtin_results_and_get_function_realm() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn array_species_create_cross_realm() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;
@@ -258,7 +252,6 @@ fn array_species_create_cross_realm() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn cross_realm_is_array_slots_symbols_instanceof() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;
@@ -285,7 +278,6 @@ fn cross_realm_is_array_slots_symbols_instanceof() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn microtask_and_thrown_error_realm() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;
@@ -321,7 +313,6 @@ fn microtask_and_thrown_error_realm() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn sloppy_this_function_ctor_indirect_eval_use_callee_realm() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;

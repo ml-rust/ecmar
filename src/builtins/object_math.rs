@@ -28,6 +28,7 @@ fn set_builtin_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> Ec
 
 pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: obj_ctor,
         prototype: proto,
@@ -148,6 +149,7 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
             .define_property(bool_proto, "valueOf", value_of_fn, non_enum, &mut vm.shapes)?;
 
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: boolean_ctor,
         prototype: bool_proto,
@@ -1054,49 +1056,54 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
 /// Returns the `[[Prototype]]` of any non-proxy heap value, including subclass instances
 /// of built-ins recorded in `instance_protos`.
 pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
+    let root = vm
+        .realm_state(crate::vm::RealmId::ROOT)
+        .unwrap_or(&vm.cur_realm);
     match h.kind() {
         HeapKind::Object => match vm.heap.obj(h) {
             Some(o) => o.proto(),
             _ => None,
         },
-        HeapKind::Array => vm.effective_builtin_proto(h, vm.cur_realm.array_proto),
+        HeapKind::Array => vm.effective_builtin_proto(h, root.array_proto),
         HeapKind::String => vm.cur_realm.string_proto,
-        HeapKind::Promise => vm.effective_builtin_proto(h, vm.cur_realm.promise_proto),
-        HeapKind::Map => vm.effective_builtin_proto(h, vm.cur_realm.map_proto),
-        HeapKind::Set => vm.effective_builtin_proto(h, vm.cur_realm.set_proto),
+        HeapKind::Promise => vm.effective_builtin_proto(h, root.promise_proto),
+        HeapKind::Map => vm.effective_builtin_proto(h, root.map_proto),
+        HeapKind::Set => vm.effective_builtin_proto(h, root.set_proto),
         HeapKind::Symbol => vm.cur_realm.symbol_proto,
         HeapKind::TypedArray => {
             let default = match vm.heap.typed_array(h) {
-                Some(ta) => vm
-                    .cur_realm.typed_array_protos
+                Some(ta) => root
+                    .typed_array_protos
                     .get(ta.kind as usize)
                     .copied()
                     .flatten()
-                    .or(vm.cur_realm.typed_array_proto),
-                _ => vm.cur_realm.typed_array_proto,
+                    .or(root.typed_array_proto),
+                _ => root.typed_array_proto,
             };
             vm.effective_builtin_proto(h, default)
         }
-        HeapKind::RegExp => vm.effective_builtin_proto(h, vm.cur_realm.regexp_proto),
+        HeapKind::RegExp => vm.effective_builtin_proto(h, root.regexp_proto),
         HeapKind::Generator => {
             let default = match vm.heap.generator(h) {
-                Some(g) if g.is_async => vm.cur_realm.async_generator_proto,
-                _ => vm.cur_realm.generator_proto,
+                Some(g) if g.is_async => root.async_generator_proto,
+                _ => root.generator_proto,
             };
             vm.effective_builtin_proto(h, default)
         }
         HeapKind::ArrayBuffer => {
-            vm.effective_builtin_proto(h, vm.cur_realm.array_buffer_proto.or(vm.cur_realm.object_proto))
+            vm.effective_builtin_proto(h, root.array_buffer_proto.or(root.object_proto))
         }
         HeapKind::SharedArrayBuffer => {
-            vm.effective_builtin_proto(h, vm.cur_realm.shared_array_buffer_proto.or(vm.cur_realm.object_proto))
+            vm.effective_builtin_proto(h, root.shared_array_buffer_proto.or(root.object_proto))
         }
-        HeapKind::DataView => vm.effective_builtin_proto(h, vm.cur_realm.data_view_proto.or(vm.cur_realm.object_proto)),
-        HeapKind::WeakMap => vm.effective_builtin_proto(h, vm.cur_realm.weak_map_proto),
-        HeapKind::WeakSet => vm.effective_builtin_proto(h, vm.cur_realm.weak_set_proto),
-        HeapKind::WeakRef => vm.effective_builtin_proto(h, vm.cur_realm.weak_ref_proto),
+        HeapKind::DataView => {
+            vm.effective_builtin_proto(h, root.data_view_proto.or(root.object_proto))
+        }
+        HeapKind::WeakMap => vm.effective_builtin_proto(h, root.weak_map_proto),
+        HeapKind::WeakSet => vm.effective_builtin_proto(h, root.weak_set_proto),
+        HeapKind::WeakRef => vm.effective_builtin_proto(h, root.weak_ref_proto),
         HeapKind::FinalizationRegistry => {
-            vm.effective_builtin_proto(h, vm.cur_realm.finalization_registry_proto)
+            vm.effective_builtin_proto(h, root.finalization_registry_proto)
         }
         HeapKind::BigInt => vm.cur_realm.bigint_proto,
         HeapKind::Iterator => {
@@ -1109,19 +1116,22 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
                 if f.has_null_proto() {
                     return None;
                 }
+                let fn_realm = vm
+                    .realm_state(vm.heap.fn_realm(h))
+                    .unwrap_or(&vm.cur_realm);
                 let default = f
                     .proto()
                     .or(if f.is_async() && f.is_generator() {
-                        vm.cur_realm.async_generator_fn_proto
+                        fn_realm.async_generator_fn_proto
                     } else if f.is_generator() {
-                        vm.cur_realm.generator_fn_proto
+                        fn_realm.generator_fn_proto
                     } else if f.is_async() {
-                        vm.cur_realm.async_fn_proto
+                        fn_realm.async_fn_proto
                     } else {
                         None
                     })
-                    .or(vm.cur_realm.function_proto)
-                    .or(vm.cur_realm.object_proto);
+                    .or(fn_realm.function_proto)
+                    .or(fn_realm.object_proto);
                 vm.effective_builtin_proto(h, default)
             }
             _ => vm.cur_realm.function_proto.or(vm.cur_realm.object_proto),

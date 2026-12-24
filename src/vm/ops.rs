@@ -1356,8 +1356,9 @@ impl Vm {
                     }
                 }
 
-                if Some(handle) == self.cur_realm.global_this.as_handle()
-                    && let Some(&gval) = self.cur_realm.globals.get(name)
+                if let Some(gt_realm) = self.realm_of_global_this(handle)
+                    && let Some(&gval) =
+                        self.realm_state(gt_realm).and_then(|s| s.globals.get(name))
                 {
                     return Ok(gval);
                 }
@@ -4164,8 +4165,10 @@ impl Vm {
                 if let Some(slot) = own_slot {
                     return self.read_object_slot(handle, slot, obj);
                 }
-                if Some(handle) == self.cur_realm.global_this.as_handle()
-                    && let Some(&gval) = self.cur_realm.globals.get(name.as_ref())
+                if let Some(gt_realm) = self.realm_of_global_this(handle)
+                    && let Some(&gval) = self
+                        .realm_state(gt_realm)
+                        .and_then(|s| s.globals.get(name.as_ref()))
                 {
                     return Ok(gval);
                 }

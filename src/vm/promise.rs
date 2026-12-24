@@ -137,16 +137,24 @@ impl Vm {
                 result_promise,
                 on_fulfilled,
                 on_rejected,
-            } => Microtask::RunReaction {
-                result_promise,
-                handler: if is_fulfill {
+                realm,
+            } => {
+                let handler = if is_fulfill {
                     on_fulfilled
                 } else {
                     on_rejected
-                },
-                value,
-                is_fulfill,
-            },
+                };
+                let realm = handler
+                    .map(|h| self.get_function_realm(h).unwrap_or(realm))
+                    .unwrap_or(realm);
+                Microtask::RunReaction {
+                    result_promise,
+                    handler,
+                    value,
+                    is_fulfill,
+                    realm,
+                }
+            }
         };
         self.microtasks.push_back(task);
     }
@@ -221,6 +229,7 @@ impl Vm {
         if on_rejected.is_some() {
             self.unhandled_rejections.retain(|(h, _)| *h != promise);
         }
+        let fallback_realm = self.current_realm;
         match state {
             PromiseState::Pending => {
                 if let Some(p) = self.heap.promise_mut(promise) {
@@ -228,23 +237,32 @@ impl Vm {
                         result_promise,
                         on_fulfilled,
                         on_rejected,
+                        realm: fallback_realm,
                     });
                 }
             }
             PromiseState::Fulfilled(v) => {
+                let realm = on_fulfilled
+                    .map(|h| self.get_function_realm(h).unwrap_or(fallback_realm))
+                    .unwrap_or(fallback_realm);
                 self.microtasks.push_back(Microtask::RunReaction {
                     result_promise,
                     handler: on_fulfilled,
                     value: v,
                     is_fulfill: true,
+                    realm,
                 });
             }
             PromiseState::Rejected(r) => {
+                let realm = on_rejected
+                    .map(|h| self.get_function_realm(h).unwrap_or(fallback_realm))
+                    .unwrap_or(fallback_realm);
                 self.microtasks.push_back(Microtask::RunReaction {
                     result_promise,
                     handler: on_rejected,
                     value: r,
                     is_fulfill: false,
+                    realm,
                 });
             }
         }
@@ -322,6 +340,7 @@ impl Vm {
                     handler,
                     value,
                     is_fulfill,
+                    realm,
                 } => {
                     let root_mark = self.save_roots();
                     self.push_root(JsValue::from_handle(result_promise));
@@ -329,7 +348,15 @@ impl Vm {
                         self.push_root(cb);
                     }
                     self.push_root(value);
+                    let prev_realm = if realm != self.current_realm {
+                        Some(self.switch_realm(realm))
+                    } else {
+                        None
+                    };
                     let step_res = self.run_microtask(result_promise, handler, value, is_fulfill);
+                    if let Some(prev) = prev_realm {
+                        self.switch_realm(prev);
+                    }
                     self.restore_roots(root_mark);
                     step_res?;
                 }

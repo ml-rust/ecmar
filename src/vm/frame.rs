@@ -148,6 +148,8 @@ pub(crate) struct FrameExtras {
     pub(crate) generator: Option<Handle>,
     /// Per-evaluation tagged template ID for script/module/eval top-level frames (`0` = none).
     pub(crate) eval_id: u64,
+    /// Caller's realm when this frame switched realms on entry.
+    pub(crate) caller_realm: Option<super::RealmId>,
 }
 
 impl FrameExtras {
@@ -161,6 +163,7 @@ impl FrameExtras {
         self.async_promise = None;
         self.generator = None;
         self.eval_id = 0;
+        self.caller_realm = None;
     }
 
     /// Returns true when the record holds no state.
@@ -173,6 +176,7 @@ impl FrameExtras {
             && self.async_promise.is_none()
             && self.generator.is_none()
             && self.eval_id == 0
+            && self.caller_realm.is_none()
     }
 
     /// Visits every GC-visible value held by this record with its root group name.

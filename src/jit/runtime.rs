@@ -143,6 +143,8 @@ pub struct JitContext {
     pub reg_stack_cap: usize,
     /// Raw NaN-boxed bits of `Vm::global_this` for sloppy-mode `this` coercion.
     pub global_this_bits: u64,
+    /// Active realm slot index (`RealmId::index()`) matching `Vm::current_realm`.
+    pub realm_index: u32,
     /// Active `Vm::frames.len()` at entry to this native JIT frame.
     pub vm_frames_depth: u32,
     /// Raw NaN-boxed bits of the closure's captured `Context` handle (`0` when none).
@@ -304,6 +306,7 @@ impl JitContext {
             reg_top_ptr,
             reg_stack_cap: 0,
             global_this_bits,
+            realm_index: 0,
             vm_frames_depth: 0,
             context_bits: 0,
             fast_status: 0,
@@ -2180,15 +2183,41 @@ fn call_compiled(
     if let Err(err) = vm.check_watchdog() {
         return Some(Err(err));
     }
+    let callee_realm = target
+        .as_handle()
+        .map_or(vm.current_realm, |h| vm.heap.fn_realm(h));
+    let prev_realm = if callee_realm != vm.current_realm {
+        Some(vm.switch_realm(callee_realm))
+    } else {
+        None
+    };
+    let effective_this = if prev_realm.is_some()
+        && !vm
+            .protos
+            .get(closure.proto_id as usize)
+            .is_some_and(|p| (p.call_flags & crate::bytecode::CALL_FLAG_STRICT) != 0)
+        && target
+            .as_handle()
+            .and_then(|h| vm.heap.func(h))
+            .is_none_or(|f| f.bound_this().is_none())
+        && (this_val.is_undefined() || this_val.is_null())
+    {
+        vm.cur_realm.global_this
+    } else {
+        closure.this_val
+    };
     let res = vm.try_exec_native_jit(
         target,
         closure.proto_id,
         call_args,
-        closure.this_val,
+        effective_this,
         JsValue::undefined(),
         false,
         closure.context,
     );
+    if let Some(prev) = prev_realm {
+        vm.switch_realm(prev);
+    }
     if res.is_none() {
         // Nothing ran: the generic path charges this call again.
         vm.fuel = vm.fuel.saturating_add(u64::from(fuel));

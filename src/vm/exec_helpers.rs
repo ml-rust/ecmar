@@ -1,5 +1,6 @@
 //! Cohesive opcode execution helpers for [`Vm`].
 
+use super::state::RealmId;
 #[cfg(feature = "jit")]
 use super::state::{
     JitCodeTier, JitTableEntry, MAX_JIT_DEOPTS, MAX_JIT_RECOMPILES, MAX_OSR_CACHE_ENTRIES,
@@ -1915,6 +1916,9 @@ impl Vm {
         if eval_id != 0 {
             self.heap.set_fn_eval_id(handle, eval_id);
         }
+        if self.current_realm != RealmId::ROOT {
+            self.heap.set_fn_realm(handle, self.current_realm);
+        }
         Ok(JsValue::from_handle(handle))
     }
 
@@ -2233,6 +2237,10 @@ impl Vm {
             } else if let Some(nt) = new_target
                 && !nt.is_nullish()
             {
+                let fallback = match self.get_function_realm(nt) {
+                    Ok(nt_realm) => self.intrinsic_proto_in_realm(proto, nt_realm),
+                    Err(e) => return Err(e),
+                };
                 self.get_property(nt, "prototype")?
                     .as_handle()
                     .filter(|h| {
@@ -2241,7 +2249,7 @@ impl Vm {
                             HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
                         )
                     })
-                    .unwrap_or(proto)
+                    .unwrap_or(fallback)
             } else {
                 proto
             };
@@ -2263,6 +2271,7 @@ impl Vm {
                 self.push_root(result);
                 let proto_val = self.get_property(nt, "prototype");
                 self.restore_roots(root_mark);
+                let fallback = self.intrinsic_proto_in_realm(proto, self.get_function_realm(nt)?);
                 final_proto = proto_val?
                     .as_handle()
                     .filter(|h| {
@@ -2271,7 +2280,7 @@ impl Vm {
                             HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
                         )
                     })
-                    .unwrap_or(proto);
+                    .unwrap_or(fallback);
                 self.mark_proto_chain_as_prototype(final_proto);
             }
             if is_constructor_object_override(result) {
@@ -2494,9 +2503,15 @@ impl Vm {
         // registers into a recycled buffer.
         let mut saved_regs = self.reg_pool.pop().unwrap_or_default();
         saved_regs.extend_from_slice(self.frame_regs(frame_idx));
+        let mut saved_extras = self.frames.extras_mut(frame_idx).map(std::mem::take);
+        if let Some(caller_realm) = saved_extras.as_mut().and_then(|e| e.caller_realm.take())
+            && let Some(live_extras) = self.frames.extras_mut(frame_idx)
+        {
+            live_extras.caller_realm = Some(caller_realm);
+        }
         let saved_frame = crate::vm::state::SavedFrame {
             frame,
-            extras: self.frames.extras_mut(frame_idx).map(std::mem::take),
+            extras: saved_extras,
         };
         let cont_id = self.next_async_id;
         self.next_async_id = self.next_async_id.wrapping_add(1);
@@ -2509,6 +2524,7 @@ impl Vm {
                 dst,
                 result_promise,
                 generator,
+                realm: self.current_realm,
             },
         );
         match awaited {
@@ -2843,6 +2859,11 @@ impl Vm {
         if let Some(gh) = cont.generator {
             self.push_root(JsValue::from_handle(gh));
         }
+        let prev_realm = if cont.realm != self.current_realm {
+            Some(self.switch_realm(cont.realm))
+        } else {
+            None
+        };
         let body_res = (|| -> EcmaResult<()> {
             let gen_handle = cont.generator;
             let mut regs = cont.regs;
@@ -2954,6 +2975,9 @@ impl Vm {
             }
             Ok(())
         })();
+        if let Some(prev) = prev_realm {
+            self.switch_realm(prev);
+        }
         self.restore_roots(root_mark);
         body_res
     }
@@ -3182,8 +3206,19 @@ impl Vm {
         if let Some(err_v) = throw_val {
             self.push_root(err_v);
         }
+        let mut prev_realm: Option<RealmId> = None;
         let body_res = (|| -> EcmaResult<GeneratorStep> {
-            let (proto_id, ip, saved_reg_len, context, this_val, yield_dst, is_async, was_start) =
+            let (
+                proto_id,
+                ip,
+                saved_reg_len,
+                context,
+                this_val,
+                yield_dst,
+                is_async,
+                was_start,
+                gen_realm,
+            ) =
                 match self.heap.generator_mut(gen_h) {
                     Some(g) => match g.state {
                         GeneratorState::Completed => {
@@ -3226,11 +3261,15 @@ impl Vm {
                                 g.yield_dst,
                                 g.is_async,
                                 was_start,
+                                g.realm,
                             )
                         }
                     },
                     _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
                 };
+            if gen_realm != self.current_realm {
+                prev_realm = Some(self.switch_realm(gen_realm));
+            }
 
             let reg_count = self
                 .protos
@@ -3362,6 +3401,9 @@ impl Vm {
                 }
             }
         })();
+        if let Some(prev) = prev_realm {
+            self.switch_realm(prev);
+        }
         self.restore_roots(root_mark);
         body_res
     }
@@ -6544,7 +6586,7 @@ impl Vm {
         let fn_apply_bits = self.cur_realm.fn_apply_bits;
         let global_this_bits = self.cur_realm.global_this.to_bits();
         let alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
-        self.jit_ctx = Some(Box::new(crate::jit::JitContext::new_persistent(
+        let mut ctx = Box::new(crate::jit::JitContext::new_persistent(
             vm_ptr,
             typeof_bits,
             ascii_chars_ptr,
@@ -6563,8 +6605,50 @@ impl Vm {
             arena_base,
             arena_mask,
             alloc,
-        )));
+        ));
+        ctx.realm_index = self.current_realm.index();
+        self.jit_ctx = Some(ctx);
         Some(())
+    }
+
+    /// Synchronizes all per-realm cached pointers/values inside `self.jit_ctx` after a realm switch.
+    #[cfg(feature = "jit")]
+    pub(crate) fn sync_jit_ctx_realm(&mut self) {
+        if self.jit_ctx.is_none() {
+            return;
+        }
+        let string_proto_ver_ptr = self
+            .string_proto_cell()
+            .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
+        self.sync_fn_call_apply_bits();
+        let realm_index = self.current_realm.index();
+        let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
+        let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
+        let iteration_intact_ptr = std::ptr::addr_of!(self.cur_realm.iteration_intact);
+        let fast_array_iters_ptr = self.cur_realm.fast_array_iters.as_mut_ptr();
+        let builtin_fn_bits = self.cur_realm.builtin_fn_bits;
+        let fn_call_bits = self.cur_realm.fn_call_bits;
+        let fn_apply_bits = self.cur_realm.fn_apply_bits;
+        let global_this_bits = self.cur_realm.global_this.to_bits();
+        let object_proto = self
+            .cur_realm
+            .object_proto
+            .map_or(0, |h| u64::from(h.index()));
+        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.realm_index = realm_index;
+            ctx.global_epoch_ptr = global_epoch_ptr;
+            ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
+            ctx.for_in_ver_ptr = for_in_ver_ptr;
+            ctx.string_proto_ver_ptr = string_proto_ver_ptr;
+            ctx.iteration_intact_ptr = iteration_intact_ptr;
+            ctx.fast_array_iters_ptr = fast_array_iters_ptr;
+            ctx.builtin_fn_bits = builtin_fn_bits;
+            ctx.fn_call_bits = fn_call_bits;
+            ctx.fn_apply_bits = fn_apply_bits;
+            ctx.global_this_bits = global_this_bits;
+            ctx.alloc.object_proto = object_proto;
+        }
     }
 
     /// Configures the persistent `JitContext` for a native JIT or OSR entry.
@@ -6604,15 +6688,16 @@ impl Vm {
         let fuel = self.fuel;
         // Outermost-only VM fields: avoid `validity_cell_for` HashMap lookup on nested re-entry.
         let vm_ptr_check = std::ptr::from_ref(self);
+        let realm_index = self.current_realm.index();
         let need_vm_init = !was_nested
-            || self
-                .jit_ctx
-                .as_deref()
-                .is_some_and(|c| c.vm.cast_const() != vm_ptr_check);
+            || self.jit_ctx.as_deref().is_some_and(|c| {
+                c.vm.cast_const() != vm_ptr_check || c.realm_index != realm_index
+            });
         let outer_ptrs = if need_vm_init {
             let string_proto_ver_ptr = self
                 .string_proto_cell()
                 .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
+            self.sync_fn_call_apply_bits();
             Some((
                 std::ptr::addr_of!(self.cur_realm.global_epoch),
                 self.cur_realm.scalar_repl_cell.version_ptr(),
@@ -6620,6 +6705,14 @@ impl Vm {
                 string_proto_ver_ptr,
                 std::ptr::addr_of!(self.array_props_len),
                 std::ptr::addr_of_mut!(self.reg_top),
+                std::ptr::addr_of!(self.cur_realm.iteration_intact),
+                self.cur_realm.fast_array_iters.as_mut_ptr(),
+                self.cur_realm.builtin_fn_bits,
+                self.cur_realm.fn_call_bits,
+                self.cur_realm.fn_apply_bits,
+                self.cur_realm
+                    .object_proto
+                    .map_or(0, |h| u64::from(h.index())),
             ))
         } else {
             None
@@ -6642,15 +6735,28 @@ impl Vm {
             string_proto_ver_ptr,
             array_props_len_ptr,
             reg_top_ptr,
+            iteration_intact_ptr,
+            fast_array_iters_ptr,
+            builtin_fn_bits,
+            fn_call_bits,
+            fn_apply_bits,
+            object_proto,
         )) = outer_ptrs
         {
             ctx.vm = vm_ptr;
+            ctx.realm_index = realm_index;
             ctx.global_epoch_ptr = global_epoch_ptr;
             ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
             ctx.for_in_ver_ptr = for_in_ver_ptr;
             ctx.string_proto_ver_ptr = string_proto_ver_ptr;
             ctx.array_props_len_ptr = array_props_len_ptr;
             ctx.reg_top_ptr = reg_top_ptr;
+            ctx.iteration_intact_ptr = iteration_intact_ptr;
+            ctx.fast_array_iters_ptr = fast_array_iters_ptr;
+            ctx.builtin_fn_bits = builtin_fn_bits;
+            ctx.fn_call_bits = fn_call_bits;
+            ctx.fn_apply_bits = fn_apply_bits;
+            ctx.alloc.object_proto = object_proto;
         }
         ctx.frame_idx = frame_idx;
         ctx.proto_id = proto_id;
@@ -7282,11 +7388,13 @@ impl Vm {
         let arena_mask = self.heap.arena_mask();
         let arena_base = self.heap.arena_base_mut();
         let alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
+        let realm_index = self.current_realm.index();
         let vm_ptr = std::ptr::from_mut(self);
         let ctx = crate::jit::JitContext {
             vm: vm_ptr,
             frame_idx: usize::MAX,
             proto_id,
+            realm_index,
             has_error: 0,
             reg_base: base,
             regs_ptr: reg_stack_base_ptr.wrapping_add(base),

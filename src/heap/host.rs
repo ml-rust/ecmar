@@ -318,6 +318,7 @@ fn visit_promise<V: CellEdgeVisitor>(
                 result_promise,
                 on_fulfilled,
                 on_rejected,
+                ..
             } => {
                 visit_handle(
                     visitor,

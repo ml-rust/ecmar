@@ -302,29 +302,46 @@ impl Vm {
                 if id >= self.natives.len() {
                     return Err(EcmaError::TypeError("Unknown native function".into()));
                 }
+                let callee_realm = self.native_realm(crate::heap::NativeFnId(id as u32));
                 // Fast path: stateless builtin function pointers are Copy and re-entrancy safe.
                 if let Some(NativeCallable::Builtin(f, _)) = self.natives.get(id) {
                     let f = *f;
-                    if is_direct_eval
+                    let direct_eval = is_direct_eval
                         && std::ptr::fn_addr_eq(
                             f,
                             crate::builtins::global_eval as crate::vm::BuiltinFn,
-                        )
-                    {
+                        );
+                    if direct_eval {
                         self.direct_eval_call = true;
                     }
+                    let prev_realm = if !direct_eval && callee_realm != self.current_realm {
+                        Some(self.switch_realm(callee_realm))
+                    } else {
+                        None
+                    };
                     let r = f(self, this_val, args);
                     self.direct_eval_call = false;
+                    if let Some(prev) = prev_realm {
+                        self.switch_realm(prev);
+                    }
                     return r;
                 }
                 if let Some(NativeCallable::BuiltinCtor { ctor, prototype }) = self.natives.get(id)
                 {
                     let ctor = *ctor;
                     let proto = *prototype;
+                    let prev_realm = if callee_realm != self.current_realm {
+                        Some(self.switch_realm(callee_realm))
+                    } else {
+                        None
+                    };
                     let root_mark = self.save_roots();
                     self.push_root(JsValue::from_handle(proto));
                     let r = ctor(self, this_val, args);
                     self.restore_roots(root_mark);
+                    if let Some(prev) = prev_realm {
+                        self.switch_realm(prev);
+                    }
                     return r;
                 }
                 if let Some(NativeCallable::HostMethodFast { fast_id, .. }) = self.natives.get(id) {
@@ -397,6 +414,19 @@ impl Vm {
                     None,
                 );
                 let mut callable = std::mem::replace(slot, dummy);
+                let skip_realm_switch = matches!(
+                    callable,
+                    NativeCallable::Bound { .. }
+                        | NativeCallable::PromiseResolve { .. }
+                        | NativeCallable::PromiseReject { .. }
+                        | NativeCallable::PromiseAllFulfill { .. }
+                        | NativeCallable::PromiseAllReject { .. }
+                );
+                let prev_realm = if !skip_realm_switch && callee_realm != self.current_realm {
+                    Some(self.switch_realm(callee_realm))
+                } else {
+                    None
+                };
                 let res = match &mut callable {
                     NativeCallable::Builtin(f, _) => f(self, this_val, args),
                     NativeCallable::Host(f) => f(self, args),
@@ -517,6 +547,9 @@ impl Vm {
                         return Ok(JsValue::undefined());
                     }
                 };
+                if let Some(prev) = prev_realm {
+                    self.switch_realm(prev);
+                }
                 if let Some(slot_back) = self.natives.get_mut(id) {
                     *slot_back = callable;
                 }
@@ -805,6 +838,12 @@ impl Vm {
                 "Class constructor cannot be invoked without 'new'".into(),
             ));
         }
+        let callee_realm = self.heap.fn_realm(handle);
+        let prev_realm = if callee_realm != self.current_realm {
+            Some(self.switch_realm(callee_realm))
+        } else {
+            None
+        };
         let effective_this =
             self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, call_flags);
         #[cfg(feature = "jit")]
@@ -823,13 +862,32 @@ impl Vm {
                 context,
             )
         {
+            if let Some(prev) = prev_realm {
+                self.switch_realm(prev);
+            }
             return res.map(JsCallStart::Done);
         }
         #[cfg(not(feature = "jit"))]
         let _ = has_with;
-        let arg_objects = self.build_call_arg_objects(handle, args, layout)?;
+        let arg_objects = match self.build_call_arg_objects(handle, args, layout) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(prev) = prev_realm {
+                    self.switch_realm(prev);
+                }
+                return Err(e);
+            }
+        };
         let async_promise = if is_async {
-            Some(self.heap.alloc_promise()?)
+            match self.heap.alloc_promise() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    if let Some(prev) = prev_realm {
+                        self.switch_realm(prev);
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             None
         };
@@ -840,7 +898,7 @@ impl Vm {
         if is_async {
             flags |= FRAME_ASYNC;
         }
-        let frame_idx = self.push_call_frame(
+        let frame_idx = match self.push_call_frame(
             handle,
             proto_id,
             context,
@@ -850,11 +908,22 @@ impl Vm {
             args,
             layout,
             arg_objects,
-        )?;
-        if let Some(p) = async_promise
+        ) {
+            Ok(idx) => idx,
+            Err(e) => {
+                if let Some(prev) = prev_realm {
+                    self.switch_realm(prev);
+                }
+                return Err(e);
+            }
+        };
+        if (async_promise.is_some() || prev_realm.is_some())
             && let Some(e) = self.frames.extras_or_alloc(frame_idx)
         {
-            e.async_promise = Some(p);
+            if let Some(p) = async_promise {
+                e.async_promise = Some(p);
+            }
+            e.caller_realm = prev_realm;
         }
         Ok(JsCallStart::Pushed(frame_idx))
     }
@@ -929,6 +998,23 @@ impl Vm {
             self.start_js_call(handle, this_val, args, new_target)?;
         let async_promise = self.frames.extras(frame_idx).and_then(|e| e.async_promise);
         let res = self.run_frame_loop(frame_idx);
+        if let Err(err) = &res
+            && self.pending_exception.is_none()
+            && self
+                .frames
+                .extras(frame_idx)
+                .is_some_and(|e| e.caller_realm.is_some())
+            && matches!(
+                err,
+                EcmaError::TypeError(_)
+                    | EcmaError::ReferenceError(_)
+                    | EcmaError::RangeError(_)
+                    | EcmaError::SyntaxError(_)
+            )
+            && let Ok(val) = self.error_to_js_value(err)
+        {
+            self.pending_exception = Some(val);
+        }
         let _ = self.pop_frame();
 
         if let Some(promise) = async_promise {
@@ -996,6 +1082,7 @@ impl Vm {
         }
         let effective_this =
             self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, call_flags);
+        let callee_realm = self.heap.fn_realm(handle);
         let arg_objects = self.build_call_arg_objects(handle, args, layout)?;
         let frame_idx = self.push_call_frame(
             handle,
@@ -1008,7 +1095,15 @@ impl Vm {
             layout,
             arg_objects,
         )?;
+        let prev_realm = if callee_realm != self.current_realm {
+            Some(self.switch_realm(callee_realm))
+        } else {
+            None
+        };
         let res = self.run_frame_loop(frame_idx);
+        if let Some(prev) = prev_realm {
+            self.switch_realm(prev);
+        }
         let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
             self.frame_regs(frame_idx).to_vec()
         } else {
@@ -1047,6 +1142,7 @@ impl Vm {
                     is_async,
                     busy: false,
                     requests: std::collections::VecDeque::new(),
+                    realm: callee_realm,
                 }
             }
             FrameExit::Return(_) | FrameExit::SuspendedAsync(_) => crate::heap::JsGenerator {
@@ -1063,9 +1159,16 @@ impl Vm {
                 is_async,
                 busy: false,
                 requests: std::collections::VecDeque::new(),
+                realm: callee_realm,
             },
         };
         let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
+        let gen_proto = if is_async {
+            self.cur_realm.async_generator_proto
+        } else {
+            self.cur_realm.generator_proto
+        };
+        self.stamp_non_root_proto(gh, gen_proto);
         Ok(JsValue::from_handle(gh))
     }
 
@@ -2509,6 +2612,23 @@ impl Vm {
             if frame_idx <= entry_idx {
                 return Err(err.clone());
             }
+            let switches_realm = self
+                .frames
+                .extras(frame_idx)
+                .is_some_and(|e| e.caller_realm.is_some());
+            if switches_realm
+                && self.pending_exception.is_none()
+                && matches!(
+                    err,
+                    EcmaError::TypeError(_)
+                        | EcmaError::ReferenceError(_)
+                        | EcmaError::RangeError(_)
+                        | EcmaError::SyntaxError(_)
+                )
+            {
+                let err_val = self.error_to_js_value(err)?;
+                self.pending_exception = Some(err_val);
+            }
             let _ = self.pop_frame();
             frame_idx -= 1;
         }
@@ -2576,14 +2696,20 @@ impl Vm {
     }
 
     pub(crate) fn error_to_js_value(&mut self, err: &EcmaError) -> EcmaResult<JsValue> {
+        if let Some(val) = self.pending_exception.take()
+            && matches!(
+                err,
+                EcmaError::Thrown(_)
+                    | EcmaError::TypeError(_)
+                    | EcmaError::ReferenceError(_)
+                    | EcmaError::RangeError(_)
+                    | EcmaError::SyntaxError(_)
+            )
+        {
+            return Ok(val);
+        }
         match err {
-            EcmaError::Thrown(m) => {
-                if let Some(val) = self.pending_exception.take() {
-                    Ok(val)
-                } else {
-                    self.heap.alloc_string(m.clone())
-                }
-            }
+            EcmaError::Thrown(m) => self.heap.alloc_string(m.clone()),
             EcmaError::TypeError(m) => {
                 crate::builtins::alloc_error_object(self, "TypeError", m, None)
             }
@@ -3601,6 +3727,7 @@ impl Vm {
                     elems.push(self.read_reg(frame_idx, start + i));
                 }
                 let h = self.heap.alloc_array(elems)?;
+                self.stamp_non_root_proto(h, self.cur_realm.array_proto);
                 self.write_reg(frame_idx, dst, JsValue::from_handle(h));
             }
             OpCode::GetTemplateObject { dst, idx } => {

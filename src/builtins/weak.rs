@@ -62,6 +62,7 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: wm_ctor,
         prototype: proto,
@@ -102,6 +103,7 @@ fn wm_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         ));
     }
     let h = vm.heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
+    vm.stamp_non_root_proto(h, vm.cur_realm.weak_map_proto);
     let wm_val = JsValue::from_handle(h);
     if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
         let root_mark = vm.save_roots();
@@ -375,9 +377,11 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, _args| {
             let h = vm.heap.alloc(HeapObject::WeakSet(JsWeakSet::default()))?;
+            vm.stamp_non_root_proto(h, vm.cur_realm.weak_set_proto);
             Ok(JsValue::from_handle(h))
         },
         prototype: proto,
@@ -455,6 +459,7 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .define_property(proto, "deref", deref, non_enum, &mut vm.shapes)?;
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, args| {
             let target = require_weak_target(
@@ -503,6 +508,7 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .heap
         .define_property(proto, "unregister", unregister, non_enum, &mut vm.shapes)?;
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, args| {
             let callback = args.first().copied().unwrap_or_else(JsValue::undefined);

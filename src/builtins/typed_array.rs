@@ -418,6 +418,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, ab_proto, "immutable", ab_get_immutable)?;
     vm.cur_realm.array_buffer_proto = Some(ab_proto);
     let ab_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: array_buffer_ctor,
         prototype: ab_proto,
@@ -472,6 +473,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, sab_proto, "growable", sab_get_growable)?;
     vm.cur_realm.shared_array_buffer_proto = Some(sab_proto);
     let sab_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: shared_array_buffer_ctor,
         prototype: sab_proto,
@@ -612,6 +614,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         crate::property::PropertyAttributes::new(false, false, false),
     );
     let ta_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: typed_array_abstract_ctor,
         prototype: proto,
@@ -699,6 +702,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
             *slot = Some(ctor_proto);
         }
         let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+        vm.native_realms.push(vm.current_realm);
         vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
             ctor: f,
             prototype: ctor_proto,
@@ -923,6 +927,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
     install_getter(vm, dv_proto, "byteOffset", dv_get_byte_offset)?;
     vm.cur_realm.data_view_proto = Some(dv_proto);
     let dv_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: data_view_ctor,
         prototype: dv_proto,

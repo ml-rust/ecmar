@@ -54,6 +54,7 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
         crate::property::PropertyAttributes::new(true, false, true),
     );
     let proxy_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: proxy_ctor,
         prototype: object_proto,

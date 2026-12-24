@@ -786,6 +786,8 @@ pub enum Microtask {
         value: JsValue,
         /// `true` if settling from a fulfillment, `false` from rejection.
         is_fulfill: bool,
+        /// Realm in which the reaction runs.
+        realm: RealmId,
     },
     /// Invokes a standalone callback with no arguments (e.g. `queueMicrotask`).
     RunCallback(JsValue),
@@ -874,6 +876,8 @@ pub(crate) struct AsyncContinuation {
     pub(crate) result_promise: Handle,
     /// Owning generator handle when suspended inside an `async function*`.
     pub(crate) generator: Option<Handle>,
+    /// Execution realm of the suspended async function.
+    pub(crate) realm: RealmId,
 }
 
 /// Exception handler record inside a frame's [`FrameExtras`].
@@ -1120,6 +1124,8 @@ pub struct Vm {
     pub(crate) natives: Vec<NativeCallable>,
     /// Free-list of tombstoned indices in [`Vm::natives`] available for reuse.
     pub(crate) free_natives: Vec<u32>,
+    /// Owning realm of each entry in [`Vm::natives`] (parallel array).
+    pub(crate) native_realms: Vec<RealmId>,
     /// FIFO Promise microtask queue.
     pub(crate) microtasks: VecDeque<Microtask>,
     /// Captured console messages.
@@ -1516,6 +1522,7 @@ impl Vm {
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
             free_natives: Vec::new(),
+            native_realms: Vec::new(),
             microtasks: VecDeque::new(),
             console: Vec::new(),
             stats: VmStats::default(),
@@ -1973,21 +1980,34 @@ impl Vm {
     /// Updates the custom `[[Prototype]]` side-table for a non-`Object` built-in instance,
     /// updates header word 0 (`FAST_META_SLOW`) so JIT proto-IC fast paths reject custom
     /// prototypes in a single load, and notifies validity cells if `obj` is itself a prototype.
+    /// Stamps a non-root realm's default intrinsic prototype on a freshly allocated
+    /// built-in instance so `get_proto_handle` / `instanceof` observe the owning
+    /// realm's prototype from any realm. No-op in `RealmId::ROOT`.
+    #[inline]
+    pub(crate) fn stamp_non_root_proto(&mut self, obj: Handle, proto: Option<Handle>) {
+        if self.current_realm != RealmId::ROOT {
+            self.set_instance_proto(obj, proto);
+        }
+    }
+
     #[inline]
     pub(crate) fn set_instance_proto(&mut self, obj: Handle, proto: Option<Handle>) {
+        let root = self
+            .realm_state(RealmId::ROOT)
+            .unwrap_or(&self.cur_realm);
         let default_proto = match obj.kind() {
-            HeapKind::Array => self.cur_realm.array_proto,
-            HeapKind::Map => self.cur_realm.map_proto,
-            HeapKind::Set => self.cur_realm.set_proto,
-            HeapKind::RegExp => self.cur_realm.regexp_proto,
-            HeapKind::DataView => self.cur_realm.data_view_proto,
-            HeapKind::Promise => self.cur_realm.promise_proto,
-            HeapKind::ArrayBuffer => self.cur_realm.array_buffer_proto,
-            HeapKind::SharedArrayBuffer => self.cur_realm.shared_array_buffer_proto,
-            HeapKind::WeakMap => self.cur_realm.weak_map_proto,
-            HeapKind::WeakSet => self.cur_realm.weak_set_proto,
-            HeapKind::WeakRef => self.cur_realm.weak_ref_proto,
-            HeapKind::FinalizationRegistry => self.cur_realm.finalization_registry_proto,
+            HeapKind::Array => root.array_proto,
+            HeapKind::Map => root.map_proto,
+            HeapKind::Set => root.set_proto,
+            HeapKind::RegExp => root.regexp_proto,
+            HeapKind::DataView => root.data_view_proto,
+            HeapKind::Promise => root.promise_proto,
+            HeapKind::ArrayBuffer => root.array_buffer_proto,
+            HeapKind::SharedArrayBuffer => root.shared_array_buffer_proto,
+            HeapKind::WeakMap => root.weak_map_proto,
+            HeapKind::WeakSet => root.weak_set_proto,
+            HeapKind::WeakRef => root.weak_ref_proto,
+            HeapKind::FinalizationRegistry => root.finalization_registry_proto,
             HeapKind::TypedArray => None,
             _ => {
                 let old_proto = self.instance_protos.insert(obj, proto).flatten();
@@ -2939,11 +2959,255 @@ impl Vm {
         self.current_realm
     }
 
+    /// Allocates a fresh monotonic global-binding epoch.
+    #[inline]
+    pub(crate) fn alloc_global_epoch(&mut self) -> u64 {
+        self.next_global_epoch = self.next_global_epoch.wrapping_add(1).max(1);
+        self.next_global_epoch
+    }
+
+    /// Returns `true` if `id` refers to a currently live (non-dropped) realm.
+    #[inline]
+    pub(crate) fn is_realm_live(&self, id: RealmId) -> bool {
+        let Some(slot) = self.realms.get(id.index as usize) else {
+            return false;
+        };
+        if slot.generation != id.generation || slot.dropped {
+            return false;
+        }
+        id == self.current_realm || slot.state.is_some()
+    }
+
+    /// Borrows the [`RealmState`] for `id` without switching realms.
+    #[inline]
+    pub(crate) fn realm_state(&self, id: RealmId) -> Option<&crate::vm::RealmState> {
+        if id == self.current_realm {
+            return Some(&self.cur_realm);
+        }
+        let slot = self.realms.get(id.index as usize)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        slot.state.as_deref()
+    }
+
+    /// Returns the realm owning `handle` if it is a live realm's `global_this` object.
+    #[inline]
+    pub(crate) fn realm_of_global_this(&self, handle: Handle) -> Option<RealmId> {
+        if self.cur_realm.global_this.as_handle() == Some(handle) {
+            return Some(self.current_realm);
+        }
+        if self.realms.len() <= 1 {
+            return None;
+        }
+        for (idx, slot) in self.realms.iter().enumerate() {
+            if let Some(state) = slot.state.as_deref()
+                && state.global_this.as_handle() == Some(handle)
+            {
+                return Some(RealmId {
+                    index: idx as u32,
+                    generation: slot.generation,
+                });
+            }
+        }
+        None
+    }
+
+    /// Switches the active realm to `target` and returns the previously active realm.
+    #[inline]
+    pub(crate) fn switch_realm(&mut self, target: RealmId) -> RealmId {
+        if target == self.current_realm {
+            return target;
+        }
+        let old = self.current_realm;
+        let new_idx = target.index as usize;
+        let Some(slot) = self.realms.get_mut(new_idx) else {
+            debug_assert!(false, "switch_realm: out-of-bounds realm index {new_idx}");
+            return old;
+        };
+        if slot.generation != target.generation {
+            debug_assert!(false, "switch_realm: stale realm generation for {target:?}");
+            return old;
+        }
+        let Some(new_state) = slot.state.take() else {
+            debug_assert!(false, "switch_realm: realm {target:?} has no inactive state");
+            return old;
+        };
+        let old_state = std::mem::replace(&mut self.cur_realm, new_state);
+        self.realms[old.index as usize].state = Some(old_state);
+        self.current_realm = target;
+        #[cfg(feature = "jit")]
+        self.sync_jit_ctx_realm();
+        old
+    }
+
+    /// Returns the owning realm of a callable or Proxy value per ECMA-262 §7.3.24.
+    pub(crate) fn get_function_realm(&self, mut val: JsValue) -> EcmaResult<RealmId> {
+        loop {
+            let Some(h) = val.as_handle() else {
+                return Ok(self.current_realm);
+            };
+            match h.kind() {
+                HeapKind::Function => return Ok(self.heap.fn_realm(h)),
+                HeapKind::NativeFn => {
+                    let Some(id) = self.heap.native_fn(h) else {
+                        return Ok(self.current_realm);
+                    };
+                    if let Some(NativeCallable::Bound { target, .. }) =
+                        self.natives.get(id.0 as usize)
+                    {
+                        val = *target;
+                        continue;
+                    }
+                    return Ok(self.native_realm(id));
+                }
+                HeapKind::Proxy => {
+                    let Some(p) = self.heap.proxy(h) else {
+                        return Ok(self.current_realm);
+                    };
+                    if p.revoked {
+                        return Err(EcmaError::TypeError(
+                            "Cannot perform 'GetFunctionRealm' on a revoked Proxy".into(),
+                        ));
+                    }
+                    val = p.target;
+                }
+                _ => return Ok(self.current_realm),
+            }
+        }
+    }
+
+    /// Returns the owning realm recorded for native callable `id`.
+    #[inline]
+    pub(crate) fn native_realm(&self, id: crate::heap::NativeFnId) -> RealmId {
+        self.native_realms
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(RealmId::ROOT)
+    }
+
+    /// Maps an intrinsic prototype handle from `self.cur_realm` to the matching
+    /// intrinsic prototype handle in `target_realm`.
+    pub(crate) fn intrinsic_proto_in_realm(&self, proto: Handle, target_realm: RealmId) -> Handle {
+        if target_realm == self.current_realm {
+            return proto;
+        }
+        let Some(target) = self.realm_state(target_realm) else {
+            return proto;
+        };
+        let cur = &*self.cur_realm;
+        macro_rules! check_proto {
+            ($($field:ident),+ $(,)?) => {
+                $(
+                    if cur.$field == Some(proto) {
+                        return target.$field.unwrap_or(proto);
+                    }
+                )+
+            };
+        }
+        check_proto!(
+            object_proto,
+            function_proto,
+            array_proto,
+            string_proto,
+            number_proto,
+            bool_proto,
+            promise_proto,
+            map_proto,
+            set_proto,
+            symbol_proto,
+            typed_array_proto,
+            regexp_proto,
+            error_proto,
+            generator_proto,
+            generator_fn_proto,
+            async_fn_proto,
+            async_generator_proto,
+            async_generator_fn_proto,
+            weak_map_proto,
+            weak_set_proto,
+            weak_ref_proto,
+            finalization_registry_proto,
+            bigint_proto,
+            data_view_proto,
+            array_buffer_proto,
+            shared_array_buffer_proto,
+            iterator_proto,
+            date_proto,
+        );
+        for (i, slot) in cur.typed_array_protos.iter().enumerate() {
+            if *slot == Some(proto) {
+                return target.typed_array_protos[i].unwrap_or(proto);
+            }
+        }
+        for (name, h) in &cur.error_protos {
+            if *h == proto {
+                return target.error_protos.get(name).copied().unwrap_or(proto);
+            }
+        }
+        proto
+    }
+
     /// Creates a new isolated realm sharing this VM's heap, shapes, and caches.
     pub fn create_realm(&mut self) -> EcmaResult<RealmId> {
-        Err(EcmaError::TypeError(
-            "multi-realm not yet implemented".into(),
-        ))
+        let epoch = self.alloc_global_epoch();
+        let new_state = Box::new(crate::vm::RealmState::new(
+            epoch,
+            std::sync::Arc::clone(&self.validity_cell_live_count),
+        ));
+        let cur_idx = self.current_realm.index as usize;
+        let reuse = self.realms.iter().enumerate().find_map(|(idx, slot)| {
+            if idx != cur_idx && slot.state.is_none() && slot.dropped {
+                Some(idx)
+            } else {
+                None
+            }
+        });
+        let new_id = if let Some(idx) = reuse {
+            let slot = &mut self.realms[idx];
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.dropped = false;
+            slot.data = None;
+            slot.state = Some(new_state);
+            RealmId {
+                index: idx as u32,
+                generation: slot.generation,
+            }
+        } else {
+            let idx = u32::try_from(self.realms.len()).map_err(|_| EcmaError::OutOfMemory)?;
+            self.realms.push(crate::vm::RealmSlot {
+                generation: 0,
+                state: Some(new_state),
+                dropped: false,
+                data: None,
+            });
+            RealmId {
+                index: idx,
+                generation: 0,
+            }
+        };
+
+        let prev = self.switch_realm(new_id);
+        let init_res = (|| -> EcmaResult<()> {
+            crate::builtins::install_builtins(self)?;
+            if self.cur_realm.global_this.is_undefined() {
+                let h = self.heap.alloc_object(self.cur_realm.object_proto)?;
+                let v = JsValue::from_handle(h);
+                self.cur_realm.global_this = v;
+                self.cur_realm.globals.insert("globalThis".to_owned(), v);
+                self.bump_global_epoch();
+            }
+            Ok(())
+        })();
+        self.switch_realm(prev);
+        if let Err(e) = init_res {
+            let slot = &mut self.realms[new_id.index as usize];
+            slot.state = None;
+            slot.dropped = true;
+            slot.data = None;
+            return Err(e);
+        }
+        Ok(new_id)
     }
 
     /// Detaches and schedules reclamation of `id`. Returns `false` if invalid or root.
@@ -2957,11 +3221,13 @@ impl Vm {
         id: RealmId,
         f: impl FnOnce(&mut Self) -> EcmaResult<R>,
     ) -> EcmaResult<R> {
-        if id == RealmId::ROOT {
-            f(self)
-        } else {
-            Err(EcmaError::TypeError("unknown realm".into()))
+        if !self.is_realm_live(id) {
+            return Err(EcmaError::TypeError("unknown realm".into()));
         }
+        let prev = self.switch_realm(id);
+        let res = f(self);
+        self.switch_realm(prev);
+        res
     }
 
     /// Evaluates `source` inside realm `id`.
@@ -2975,14 +3241,16 @@ impl Vm {
         id: RealmId,
         source: &str,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
-        if id == RealmId::ROOT {
-            self.eval_source_with_phase(source)
-        } else {
-            Err((
+        if !self.is_realm_live(id) {
+            return Err((
                 EvalPhase::Runtime,
                 EcmaError::TypeError("unknown realm".into()),
-            ))
+            ));
         }
+        let prev = self.switch_realm(id);
+        let res = self.eval_source_with_phase(source);
+        self.switch_realm(prev);
+        res
     }
 
     /// Stores opaque host data typed as `T` on realm `id`. Returns `false` if unavailable.
@@ -3003,10 +3271,14 @@ impl Vm {
     /// Returns the global object of realm `id`, or `None` if `id` is not live.
     #[inline]
     pub fn realm_global(&self, id: RealmId) -> Option<JsValue> {
-        if id == RealmId::ROOT {
-            Some(self.cur_realm.global_this)
-        } else {
+        if !self.is_realm_live(id) {
+            return None;
+        }
+        let state = self.realm_state(id)?;
+        if state.global_this.is_undefined() {
             None
+        } else {
+            Some(state.global_this)
         }
     }
 
@@ -3760,12 +4032,16 @@ impl Vm {
                 && matches!(slot, NativeCallable::Dead)
             {
                 *slot = callable;
+                if let Some(r) = self.native_realms.get_mut(id as usize) {
+                    *r = self.current_realm;
+                }
                 self.mark_native_dirty(id);
                 return Ok(crate::heap::NativeFnId(id));
             }
         }
         let id = u32::try_from(self.natives.len()).map_err(|_| EcmaError::OutOfMemory)?;
         self.natives.push(callable);
+        self.native_realms.push(self.current_realm);
         self.mark_native_dirty(id);
         Ok(crate::heap::NativeFnId(id))
     }
@@ -5568,8 +5844,17 @@ impl Vm {
     /// The frame's extras return to the pool.
     #[inline]
     pub(crate) fn pop_frame(&mut self) -> Option<Frame> {
+        let caller_realm = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .and_then(|idx| self.frames.extras(idx))
+            .and_then(|e| e.caller_realm);
         let popped = self.frames.pop()?;
         self.after_frame_pop(popped.reg_base);
+        if let Some(prev) = caller_realm {
+            self.switch_realm(prev);
+        }
         Some(popped)
     }
 
@@ -5577,6 +5862,9 @@ impl Vm {
     pub(crate) fn pop_frame_saved(&mut self) -> Option<SavedFrame> {
         let popped = self.frames.pop_saved()?;
         self.after_frame_pop(popped.frame.reg_base);
+        if let Some(prev) = popped.extras.as_ref().and_then(|e| e.caller_realm) {
+            self.switch_realm(prev);
+        }
         Some(popped)
     }
 

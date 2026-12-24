@@ -291,6 +291,7 @@ where
     F: Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue> + 'static,
 {
     let id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::HostCtor {
         ctor: Box::new(ctor),
         prototype: proto,

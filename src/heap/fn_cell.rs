@@ -64,6 +64,11 @@ pub(crate) const FN_STATE_LAZY_PROTO: u32 = LAZY_PROTO;
 #[cfg(feature = "jit")]
 /// State bit set while a closure carries a per-evaluation template ID, for JIT code.
 pub(crate) const FN_STATE_HAS_EVAL_ID: u32 = HAS_EVAL_ID;
+/// Bit shift of the 16-bit realm slot index inside `fn_state`.
+pub(super) const REALM_SHIFT: u32 = 16;
+#[cfg(feature = "jit")]
+/// Bit shift of the 16-bit realm slot index inside `fn_state`, for JIT code.
+pub(crate) const FN_STATE_REALM_SHIFT: u32 = REALM_SHIFT;
 
 /// State bit of an `async` function.
 pub(super) const IS_ASYNC: u32 = 1 << 0;
@@ -136,6 +141,21 @@ pub(super) fn set_handle_field(gc: &mut Gc, cell: u32, field: HandleField, handl
 #[inline]
 pub(super) fn state_bits(gc: &Gc, cell: u32) -> u32 {
     (gc.read(cell, SUPER_AND_BITS) >> 32) as u32
+}
+
+/// Returns the 16-bit realm slot index stored in the high half of `fn_state`.
+#[inline]
+pub(super) fn realm_slot_idx(gc: &Gc, cell: u32) -> u16 {
+    (state_bits(gc, cell) >> REALM_SHIFT) as u16
+}
+
+/// Stores the 16-bit realm slot index in the high half of `fn_state`.
+#[inline]
+pub(super) fn set_realm_slot_idx(gc: &mut Gc, cell: u32, idx: u16) {
+    let word = gc.read(cell, SUPER_AND_BITS);
+    let mask = u64::from(u16::MAX) << (32 + REALM_SHIFT);
+    let next = (word & !mask) | (u64::from(idx) << (32 + REALM_SHIFT));
+    gc.write_raw(cell, SUPER_AND_BITS, next);
 }
 
 /// Sets or clears one state bit.

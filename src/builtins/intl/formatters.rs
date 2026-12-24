@@ -1821,6 +1821,7 @@ fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     }
     let target = vm.alloc_builtin(nf_format)?;
     let id = NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(NativeCallable::Bound {
         target,
         this_arg: this,
@@ -3945,6 +3946,7 @@ fn dtf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     }
     let target = vm.alloc_builtin(dtf_format)?;
     let id = NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(NativeCallable::Bound {
         target,
         this_arg: this,
@@ -4699,6 +4701,7 @@ fn collator_compare_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
     }
     let target = vm.alloc_builtin(collator_compare)?;
     let id = NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(NativeCallable::Bound {
         target,
         this_arg: this,

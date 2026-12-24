@@ -298,6 +298,7 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
 
     let regexp_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: regexp_ctor,
         prototype: proto,
@@ -757,6 +758,7 @@ pub(crate) fn validate_regexp_literal(source: &str, raw_flags: &str) -> EcmaResu
 pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<JsValue> {
     let re = compile_js_regexp(vm, source, raw_flags)?;
     let h = vm.heap.alloc(HeapObject::RegExp(Box::new(re)))?;
+    vm.stamp_non_root_proto(h, vm.cur_realm.regexp_proto);
     Ok(JsValue::from_handle(h))
 }
 

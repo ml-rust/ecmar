@@ -26,7 +26,8 @@ use crate::heap::{
     FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8,
     FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32, FN_BOUND_NEW_TARGET_OFFSET,
     FN_BOUND_THIS_OFFSET, FN_PROTOTYPE_OFFSET, FN_STATE_ARROW_MASK, FN_STATE_BOUND_THIS,
-    FN_STATE_OFFSET, FN_SUPER_CTOR_OFFSET, INLINE_ARRAY_CAP, INLINE_PROP_SLOTS,
+    FN_STATE_OFFSET, FN_STATE_REALM_SHIFT, FN_SUPER_CTOR_OFFSET, INLINE_ARRAY_CAP,
+    INLINE_PROP_SLOTS,
 };
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::ir::{
@@ -8603,6 +8604,24 @@ fn emit_direct_call_sequence_ext(
     let fn_state = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), fn_hdr, FN_STATE_OFFSET);
+    let fn_realm_idx = builder
+        .ins()
+        .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
+    let ctx_realm_idx = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, realm_index) as i32,
+    );
+    let same_realm = builder
+        .ins()
+        .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
+    let realm_ok_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(same_realm, realm_ok_blk, &[], slow_blk, &[]);
+    builder.switch_to_block(realm_ok_blk);
+    builder.seal_block(realm_ok_blk);
     let arrow_bits = builder
         .ins()
         .band_imm_s(fn_state, i64::from(FN_STATE_ARROW_MASK));
@@ -18033,6 +18052,7 @@ mod tests {
             vm: &mut vm,
             frame_idx,
             proto_id,
+            realm_index: 0,
             has_error: 0,
             reg_base,
             regs_ptr: reg_stack_base_ptr.wrapping_add(reg_base),
@@ -18495,6 +18515,7 @@ mod tests {
             vm,
             frame_idx,
             proto_id,
+            realm_index: 0,
             has_error: 0,
             reg_base,
             regs_ptr: reg_stack_base_ptr.wrapping_add(reg_base),

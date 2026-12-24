@@ -229,6 +229,7 @@ fn alloc_promise_settled_deferred(
         handler: None,
         value,
         is_fulfill,
+        realm: vm.current_realm,
     });
     Ok(JsValue::from_handle(ph))
 }
@@ -506,6 +507,7 @@ fn install_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()>
     set_to_string_tag(vm, proto, "DisposableStack")?;
 
     let id = NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(NativeCallable::BuiltinCtor {
         ctor: ds_ctor,
         prototype: proto,
@@ -728,6 +730,7 @@ fn install_async_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResu
     set_to_string_tag(vm, proto, "AsyncDisposableStack")?;
 
     let id = NativeFnId(vm.natives.len() as u32);
+    vm.native_realms.push(vm.current_realm);
     vm.natives.push(NativeCallable::BuiltinCtor {
         ctor: ads_ctor,
         prototype: proto,
@@ -900,6 +903,7 @@ fn dispose_async_attach(vm: &mut Vm, promise: Handle, state_h: Handle) -> EcmaRe
             result_promise: dummy,
             on_fulfilled: Some(on_fulfilled),
             on_rejected: Some(on_rejected),
+            realm: vm.current_realm,
         },
     );
     Ok(())

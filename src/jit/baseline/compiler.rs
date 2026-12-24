@@ -189,7 +189,7 @@ mod x86_64_impl {
     use crate::heap::{
         FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_TA_F32, FAST_META_TA_I32,
         FN_BOUND_NEW_TARGET_OFFSET, FN_BOUND_THIS_OFFSET, FN_FLAG_DIRECT, FN_STATE_ARROW_MASK,
-        FN_STATE_BOUND_THIS, FN_STATE_OFFSET, INLINE_PROP_SLOTS,
+        FN_STATE_BOUND_THIS, FN_STATE_OFFSET, FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS,
     };
     use crate::ic::{BuiltinId, CallTarget, IcState, LiveProtoIc};
     use crate::jit::CodeArena;
@@ -1717,6 +1717,13 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
                 self.emit_guard_handle_prefix(FUNCTION_HANDLE_PREFIX, &mut miss);
                 self.emit_arena_hdr(&mut miss);
+                // Cross-realm guard: `(fn_state >> 16) == ctx.realm_index`.
+                self.a.mov_rm32(Reg::R9, Reg::Rdx, FN_STATE_OFFSET);
+                self.a.shr_ri8(Reg::R9, FN_STATE_REALM_SHIFT as u8);
+                self.a
+                    .mov_rm32(Reg::R10, CTX, offset_of!(JitContext, realm_index) as i32);
+                self.a.cmp_rr32(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
                 self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
                 self.a.mov_ri32(Reg::R10, u32::from(FN_FLAG_DIRECT.bits()));
                 self.a.and_rr32(Reg::R9, Reg::R10);
