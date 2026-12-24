@@ -1890,6 +1890,7 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::BigInt)
     {
+        let _ = vm.ensure_lazy_bigint();
         vm.cur_realm.bigint_proto.or(vm.cur_realm.object_proto)
     } else {
         vm.cur_realm.object_proto

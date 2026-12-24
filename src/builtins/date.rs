@@ -803,6 +803,7 @@ fn date_to_iso_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 
 /// Implements `Date.prototype.toTemporalInstant()` (ES2026 / Temporal proposal).
 fn date_to_temporal_instant(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.ensure_lazy_global("Temporal")?;
     let (_, ms) = get_ms(vm, this)?;
     let t = time_clip(ms);
     if !t.is_finite() {

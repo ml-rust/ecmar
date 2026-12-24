@@ -257,7 +257,10 @@ pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
         return Ok(());
     };
     let res = match bit {
-        LAZY_TEMPORAL => super::temporal::install(vm),
+        LAZY_TEMPORAL => {
+            install_lazy_group(vm, LAZY_INTL)?;
+            super::temporal::install(vm)
+        }
         LAZY_INTL => intl::install_intl(vm, obj_proto),
         LAZY_DISPOSABLE => disposable::install(vm, obj_proto),
         LAZY_WEAK => weak::install(vm, obj_proto)
