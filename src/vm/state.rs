@@ -1605,12 +1605,8 @@ impl Vm {
             fuel: config.fuel,
             hot_threshold: config.hot_threshold,
             #[cfg(feature = "jit")]
-            baseline_threshold: if config.baseline_threshold == DEFAULT_BASELINE_THRESHOLD {
-                if config.hot_threshold == u32::MAX {
-                    u32::MAX
-                } else {
-                    DEFAULT_BASELINE_THRESHOLD.max(config.hot_threshold / 2)
-                }
+            baseline_threshold: if config.hot_threshold == u32::MAX {
+                u32::MAX
             } else {
                 config.baseline_threshold
             },

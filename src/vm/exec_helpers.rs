@@ -10222,8 +10222,9 @@ mod jit_deopt_tests {
 
     #[test]
     fn jit_baseline_profitability_threshold_scaling_and_no_infinite_tier_up() -> EcmaResult<()> {
-        // 1. `hot_threshold = u32::MAX` disables Baseline as well; `hot_threshold = 64`
-        //    scales `baseline_threshold` (32) and `jit_loop_free_threshold` (1024).
+        // 1. `hot_threshold = u32::MAX` disables Baseline as well; otherwise
+        //    `baseline_threshold` stays independent of `hot_threshold` (default 8,
+        //    or whatever the caller configures), while `jit_loop_free_threshold` scales.
         let disabled_vm = Vm::new(crate::vm::VmConfig {
             hot_threshold: u32::MAX,
             ..crate::vm::VmConfig::default()
@@ -10231,11 +10232,21 @@ mod jit_deopt_tests {
         assert_eq!(disabled_vm.baseline_threshold, u32::MAX);
 
         let scaled_vm = Vm::new(crate::vm::VmConfig {
-            hot_threshold: 64,
+            hot_threshold: 4096,
             ..crate::vm::VmConfig::default()
         });
-        assert_eq!(scaled_vm.baseline_threshold, 32);
-        assert_eq!(scaled_vm.jit_loop_free_threshold, 1024);
+        assert_eq!(
+            scaled_vm.baseline_threshold,
+            crate::vm::state::DEFAULT_BASELINE_THRESHOLD
+        );
+        assert_eq!(scaled_vm.jit_loop_free_threshold, 4096 * 16);
+
+        let custom_base_vm = Vm::new(crate::vm::VmConfig {
+            hot_threshold: 4096,
+            baseline_threshold: 32,
+            ..crate::vm::VmConfig::default()
+        });
+        assert_eq!(custom_base_vm.baseline_threshold, 32);
 
         // 2. Trivial 2-op function is rejected by Baseline profitability gate;
         //    non-trivial loop-free function compiles to Baseline and does not
