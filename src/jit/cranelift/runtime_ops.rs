@@ -510,7 +510,8 @@ pub(super) fn emit_make_closure(
             ptr_ty,
             base + offset_of!(JitAllocState, cursors),
         );
-        let frame_stack = load_ctx_word(builder, state, ptr_ty, offset_of!(JitContext, frame_stack));
+        let frame_stack =
+            load_ctx_word(builder, state, ptr_ty, offset_of!(JitContext, frame_stack));
         let cursors_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
         let fs_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, frame_stack, 0);
         let enabled = builder.ins().band(cursors_ok, fs_ok);
@@ -533,9 +534,10 @@ pub(super) fn emit_make_closure(
             frame_stack,
             offset_of!(crate::vm::FrameStackRaw, ptr) as i32,
         );
-        let jf_stride = builder
-            .ins()
-            .iconst(ptr_ty, std::mem::size_of::<crate::jit::runtime::JitFrame>() as i64);
+        let jf_stride = builder.ins().iconst(
+            ptr_ty,
+            std::mem::size_of::<crate::jit::runtime::JitFrame>() as i64,
+        );
         let jf_off = builder.ins().imul(active_idx, jf_stride);
         let jf_entry = builder.ins().iadd(jf_ptr, jf_off);
         let extras = builder.ins().load(
@@ -544,9 +546,10 @@ pub(super) fn emit_make_closure(
             jf_entry,
             offset_of!(crate::jit::runtime::JitFrame, extras) as i32,
         );
-        let no_extras = builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, extras, i64::from(crate::vm::NO_EXTRAS));
+        let no_extras =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, extras, i64::from(crate::vm::NO_EXTRAS));
         builder.ins().brif(no_extras, ctx_ok_blk, &[], slow, &[]);
 
         builder.switch_to_block(ctx_ok_blk);
@@ -556,9 +559,10 @@ pub(super) fn emit_make_closure(
             jf_entry,
             offset_of!(crate::jit::runtime::JitFrame, context) as i32,
         );
-        let no_ctx = builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, raw_ctx, i64::from(crate::vm::NO_CONTEXT));
+        let no_ctx =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, raw_ctx, i64::from(crate::vm::NO_CONTEXT));
         let zero_i32 = builder.ins().iconst(types::I32, 0);
         let ctx_idx = builder.ins().select(no_ctx, zero_i32, raw_ctx);
 
@@ -675,11 +679,10 @@ pub(super) fn emit_make_closure(
         state.emit_flush_regs(builder, state.live_mask(pc));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, make_closure));
         let child_v = builder.ins().iconst(types::I32, i64::from(child_id));
-        let inst = builder.ins().call_indirect(
-            state.sigs.make_closure,
-            fn_ptr,
-            &[state.ctx_ptr, child_v],
-        );
+        let inst =
+            builder
+                .ins()
+                .call_indirect(state.sigs.make_closure, fn_ptr, &[state.ctx_ptr, child_v]);
         let slow_val = *builder.inst_results(inst).first()?;
         state.check_helper_error(builder, pc + 1);
         state.reload_fast_meta(builder);
@@ -695,11 +698,10 @@ pub(super) fn emit_make_closure(
     state.emit_flush_regs(builder, state.live_mask(pc));
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, make_closure));
     let child_v = builder.ins().iconst(types::I32, i64::from(child_id));
-    let inst = builder.ins().call_indirect(
-        state.sigs.make_closure,
-        fn_ptr,
-        &[state.ctx_ptr, child_v],
-    );
+    let inst =
+        builder
+            .ins()
+            .call_indirect(state.sigs.make_closure, fn_ptr, &[state.ctx_ptr, child_v]);
     let res = *builder.inst_results(inst).first()?;
     state.check_helper_error(builder, pc + 1);
     state.reload_fast_meta(builder);

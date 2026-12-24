@@ -9042,20 +9042,16 @@ fn emit_direct_call_sequence_ext(
     let is_le_6 = builder
         .ins()
         .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, rest_count_32, 6);
-    let select_class_val = |builder: &mut FunctionBuilder<'_>,
-                            ty: Type,
-                            v2: i64,
-                            v4: i64,
-                            v6: i64,
-                            v8: i64| {
-        let c8 = builder.ins().iconst(ty, v8);
-        let c6 = builder.ins().iconst(ty, v6);
-        let c4 = builder.ins().iconst(ty, v4);
-        let c2 = builder.ins().iconst(ty, v2);
-        let s = builder.ins().select(is_le_6, c6, c8);
-        let s = builder.ins().select(is_le_4, c4, s);
-        builder.ins().select(is_le_2, c2, s)
-    };
+    let select_class_val =
+        |builder: &mut FunctionBuilder<'_>, ty: Type, v2: i64, v4: i64, v6: i64, v8: i64| {
+            let c8 = builder.ins().iconst(ty, v8);
+            let c6 = builder.ins().iconst(ty, v6);
+            let c4 = builder.ins().iconst(ty, v4);
+            let c2 = builder.ins().iconst(ty, v2);
+            let s = builder.ins().select(is_le_6, c6, c8);
+            let s = builder.ins().select(is_le_4, c4, s);
+            builder.ins().select(is_le_2, c2, s)
+        };
     let r_win_off = select_class_val(
         builder,
         state.ptr_ty,
@@ -9278,7 +9274,9 @@ fn emit_direct_call_sequence_ext(
     builder.ins().jump(r_z_hdr, &[]);
     builder.switch_to_block(r_z_hdr);
     let r_zi = builder.use_var(r_z_idx);
-    let r_z_more = builder.ins().icmp(IntCC::UnsignedLessThan, r_zi, r_elem_cap);
+    let r_z_more = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, r_zi, r_elem_cap);
     builder.ins().brif(r_z_more, r_z_body, &[], r_z_fin, &[]);
     builder.switch_to_block(r_z_body);
     let r_zoff = builder.ins().imul(r_zi, eight);
@@ -15739,28 +15737,29 @@ fn emit_call(
             }
             builder.switch_to_block(try_direct_blk);
         }
-        let poly_js_targets = state
-            .proto
-            .call_ics
-            .get(call_ic_idx as usize)
-            .and_then(|ic| match ic.target {
-                crate::ic::CallTarget::PolyJs { targets, len } => Some((targets, len)),
-                _ => None,
-            });
+        let poly_js_targets =
+            state
+                .proto
+                .call_ics
+                .get(call_ic_idx as usize)
+                .and_then(|ic| match ic.target {
+                    crate::ic::CallTarget::PolyJs { targets, len } => Some((targets, len)),
+                    _ => None,
+                });
         if let Some((targets, len)) = poly_js_targets {
             let (_fn_off, fn_hdr) =
                 emit_arena_kind_hdr(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, slow_blk);
-            let actual_proto_id = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
+            let actual_proto_id =
+                builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
             for &target_pid in &targets[..usize::from(len)] {
                 let hit_blk = builder.create_block();
                 let next_blk = builder.create_block();
-                let pid_eq = builder.ins().icmp_imm_s(
-                    IntCC::Equal,
-                    actual_proto_id,
-                    i64::from(target_pid),
-                );
+                let pid_eq =
+                    builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(target_pid));
                 builder.ins().brif(pid_eq, hit_blk, &[], next_blk, &[]);
                 builder.switch_to_block(hit_blk);
                 emit_direct_call_sequence(
@@ -16123,7 +16122,9 @@ fn emit_wrapping_fusion(
                 let b64 = builder.ins().uextend(types::I64, bi);
                 let prod = builder.ins().imul(a64, b64);
                 let exact_limit = builder.ins().iconst(types::I64, 1i64 << 53);
-                let is_exact = builder.ins().icmp(IntCC::UnsignedLessThan, prod, exact_limit);
+                let is_exact = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, prod, exact_limit);
                 let ovf_blk = builder.create_block();
                 builder.set_cold_block(ovf_blk);
                 let done_blk = builder.create_block();

@@ -698,3 +698,67 @@ fn reloaded_class_prototypes_hot_loop_all_modes() -> EcmaResult<()> {
     }
     Ok(())
 }
+
+/// 10. Second load of the same script hits `ScriptCache`, avoids growing `fn_ids_total`,
+///     and leaves `script_cache_misses` unchanged.
+#[test]
+fn script_cache_hits_and_reuses_protos_on_second_load() -> EcmaResult<()> {
+    let script = r#"
+        (() => {
+            function compute(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += (i * 3) ^ 7;
+                return s;
+            }
+            return compute(100);
+        })()
+    "#;
+    let mut realm = new_realm(VmConfig::default(), false)?;
+    let r1 = realm.eval(script)?;
+    let s1 = realm.stats();
+    let v1 = realm.format_value(r1);
+    assert_eq!(s1.script_cache_hits, 0);
+    assert_eq!(s1.script_cache_misses, 1);
+    assert!(s1.script_cache_bytes > 0);
+
+    let r2 = realm.eval(script)?;
+    let s2 = realm.stats();
+    assert_eq!(realm.format_value(r2), v1);
+    assert_eq!(s2.script_cache_hits, 1);
+    assert_eq!(s2.script_cache_misses, 1);
+    assert_eq!(s2.fn_ids_total, s1.fn_ids_total);
+    assert_eq!(s2.script_cache_bytes, s1.script_cache_bytes);
+    Ok(())
+}
+
+/// 11. Loading many unique scripts under a small heap limit triggers eviction and keeps
+///     `script_cache_bytes` bounded without OOM.
+#[test]
+fn script_cache_evicts_under_small_heap_limit() -> EcmaResult<()> {
+    let max_heap_bytes = 2 * 1024 * 1024;
+    let cfg = VmConfig {
+        max_heap_bytes,
+        ..VmConfig::default()
+    };
+    let mut realm = new_realm(cfg, false)?;
+    let cap = (32 * 1024 * 1024).min(realm.max_heap_bytes() / 8);
+    let pad = "a".repeat(4096);
+    for i in 0..100 {
+        let src = format!(
+            "/* {pad} */ (() => {{ function f_{i}(x) {{ return x + {i}; }} return f_{i}(1); }})()"
+        );
+        let v = realm.eval(&src)?;
+        assert_eq!(realm.format_value(v), (i + 1).to_string());
+    }
+    let s = realm.stats();
+    assert!(
+        s.script_cache_evictions > 0,
+        "expected script cache evictions under small heap cap, got stats={s:?}"
+    );
+    assert!(
+        s.script_cache_bytes <= cap as u64,
+        "expected script_cache_bytes ({}) <= cap ({cap})",
+        s.script_cache_bytes
+    );
+    Ok(())
+}

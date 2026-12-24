@@ -95,6 +95,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_exit_rest_array_alloc,
             s.jit_exit_reentry_from_jit,
         );
+        eprintln!(
+            "script_cache: hits={} misses={} bytes={} evictions={}",
+            s.script_cache_hits,
+            s.script_cache_misses,
+            s.script_cache_bytes,
+            s.script_cache_evictions,
+        );
         for info in realm.largest_optimized_fns(5) {
             eprintln!(
                 "jit_opt_fn proto={} name={} ops={} code_bytes={} bytes_per_op={:.1}",

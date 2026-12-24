@@ -407,7 +407,7 @@ pub(crate) fn create_dynamic_function(
         DynamicFnKind::AsyncGenerator => "async function*",
     };
     let source = format!("({prefix}({params}\n) {{\n{body}\n}})");
-    let func = vm.eval_source(&source)?;
+    let func = vm.eval_source_with_kind(&source, crate::vm::ScriptCacheKind::NewFunction)?;
     if let Some(fh) = func.as_handle() {
         let bag = vm.resolve_prop_target(fh)?;
         let name_val = vm.heap.alloc_string("anonymous")?;

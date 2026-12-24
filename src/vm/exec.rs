@@ -219,7 +219,11 @@ impl Vm {
         {
             e.async_promise = Some(p);
         }
+        let eval_id = self.next_script_eval_id;
+        self.next_script_eval_id = self.next_script_eval_id.wrapping_add(1).max(1);
+        self.active_script_eval_stack.push(eval_id);
         let res = self.run_frame_loop(frame_idx);
+        let _ = self.active_script_eval_stack.pop();
         let _ = self.pop_frame();
         match (res, async_promise) {
             (Ok(FrameExit::Return(v)), Some(p)) => {
@@ -2502,7 +2506,8 @@ impl Vm {
         else {
             return Err(EcmaError::TypeError("Invalid template site index".into()));
         };
-        if let Some(&cached) = self.template_cache.get(&site.site_id) {
+        let cache_key = (self.active_script_eval_id(), site.site_id);
+        if let Some(&cached) = self.template_cache.get(&cache_key) {
             return Ok(JsValue::from_handle(cached));
         }
         let mark = self.save_roots();
@@ -2533,7 +2538,7 @@ impl Vm {
                 &mut self.shapes,
             )?;
             self.heap.freeze_object(bag, &mut self.shapes)?;
-            self.template_cache.insert(site.site_id, cooked_h);
+            self.template_cache.insert(cache_key, cooked_h);
             Ok(JsValue::from_handle(cooked_h))
         })();
         self.restore_roots(mark);

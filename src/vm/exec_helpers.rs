@@ -567,11 +567,8 @@ impl Vm {
                 if ic_idx != u16::MAX
                     && let Some(b) = bag
                     && obj.as_handle() == Some(b)
-                    && let Some(shape) = self
-                        .heap
-                        .obj(b)
-                        .filter(|o| !o.is_dict())
-                        .map(|o| o.shape())
+                    && let Some(shape) =
+                        self.heap.obj(b).filter(|o| !o.is_dict()).map(|o| o.shape())
                     && let Some(gh) = g.as_handle()
                     && let Some(getter_proto_id) = match self.heap.cell(gh) {
                         Some(CellRef::Function(f))
@@ -585,10 +582,8 @@ impl Vm {
                         _ => None,
                     }
                 {
-                    let getter_has_context = self
-                        .heap
-                        .func(gh)
-                        .is_some_and(|f| f.context().is_some());
+                    let getter_has_context =
+                        self.heap.func(gh).is_some_and(|f| f.context().is_some());
                     let ic_entry = crate::ic::ProtoIcEntry {
                         receiver_kind: HeapKind::Object,
                         receiver_shape: shape,
@@ -761,22 +756,20 @@ impl Vm {
                 if ic_idx != u16::MAX
                     && let Some(b) = bag
                     && obj.as_handle() == Some(b)
-                    && let Some(shape) = self
-                        .heap
-                        .obj(b)
-                        .filter(|o| !o.is_dict())
-                        .map(|o| o.shape())
-                    && let Some(setter_proto_id) = match s.as_handle().and_then(|h| self.heap.cell(h)) {
-                        Some(CellRef::Function(f))
-                            if f.bound_this().is_none()
-                                && f.bound_new_target().is_none_or(|v| v.is_undefined())
-                                && !f.is_async()
-                                && !f.is_generator() =>
-                        {
-                            Some(f.proto_id())
+                    && let Some(shape) =
+                        self.heap.obj(b).filter(|o| !o.is_dict()).map(|o| o.shape())
+                    && let Some(setter_proto_id) =
+                        match s.as_handle().and_then(|h| self.heap.cell(h)) {
+                            Some(CellRef::Function(f))
+                                if f.bound_this().is_none()
+                                    && f.bound_new_target().is_none_or(|v| v.is_undefined())
+                                    && !f.is_async()
+                                    && !f.is_generator() =>
+                            {
+                                Some(f.proto_id())
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    }
                 {
                     let ic_entry = crate::ic::ProtoSetterIcEntry {
                         receiver_shape: shape,

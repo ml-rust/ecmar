@@ -2769,6 +2769,10 @@ fn add_vm_stats(acc: &mut VmStats, s: VmStats) {
     acc.jit_exit_closure_create += s.jit_exit_closure_create;
     acc.jit_exit_rest_array_alloc += s.jit_exit_rest_array_alloc;
     acc.jit_exit_reentry_from_jit += s.jit_exit_reentry_from_jit;
+    acc.script_cache_hits += s.script_cache_hits;
+    acc.script_cache_misses += s.script_cache_misses;
+    acc.script_cache_bytes = s.script_cache_bytes;
+    acc.script_cache_evictions += s.script_cache_evictions;
 }
 
 fn build_iframe_churn_source(seed: usize) -> String {
@@ -3347,6 +3351,14 @@ fn main() -> Result<(), String> {
                 clo = stats.jit_exit_closure_create,
                 rst = stats.jit_exit_rest_array_alloc,
                 re = stats.jit_exit_reentry_from_jit,
+            );
+            eprintln!(
+                "JITSTATS script_cache {id}: hits={hits} misses={misses} bytes={bytes} evictions={evict}",
+                id = spec.id,
+                hits = stats.script_cache_hits,
+                misses = stats.script_cache_misses,
+                bytes = stats.script_cache_bytes,
+                evict = stats.script_cache_evictions,
             );
         }
     }

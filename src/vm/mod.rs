@@ -6,6 +6,7 @@ mod frame;
 mod ops;
 mod promise;
 mod runtime_ops;
+mod script_cache;
 mod state;
 pub mod validity;
 mod wellknown;
@@ -27,6 +28,7 @@ pub(crate) use runtime_ops::js_pow;
 #[cfg(feature = "jit")]
 pub(crate) use state::FrameExit;
 
+pub(crate) use script_cache::{ScriptCache, ScriptCacheKind, ScriptDeclMeta};
 #[cfg(feature = "jit")]
 pub(crate) use state::GcReason;
 pub(crate) use state::lookup_regexp_results_cache_slice;

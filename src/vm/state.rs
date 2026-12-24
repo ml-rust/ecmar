@@ -13,6 +13,7 @@ use crate::parser::Parser;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
+use super::{ScriptCache, ScriptCacheKind, ScriptDeclMeta};
 
 pub(crate) use super::frame::{
     FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExtras, FrameStack, SavedFrame,
@@ -473,6 +474,14 @@ pub struct VmStats {
     pub jit_exit_rest_array_alloc: u64,
     /// Calls to `begin_jit_entry` while already inside JIT execution (`jit_ctx_depth > 0`).
     pub jit_exit_reentry_from_jit: u64,
+    /// Number of script/indirect-eval/`new Function` cache hits.
+    pub script_cache_hits: u64,
+    /// Number of script/indirect-eval/`new Function` cache misses.
+    pub script_cache_misses: u64,
+    /// Total bytes retained by cached scripts (metadata + proto external + JIT native code).
+    pub script_cache_bytes: u64,
+    /// Number of cached script entries evicted due to cap, GC pressure, or code-cache reclaim.
+    pub script_cache_evictions: u64,
 }
 
 /// Reason a garbage collection cycle was requested.
@@ -1064,6 +1073,14 @@ pub struct Vm {
     pub(crate) validity_cell_live_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Validity cell bytes currently accounted in `heap` external bytes.
     pub(crate) accounted_validity_cell_bytes: usize,
+    /// Per-VM cache of compiled script, indirect-`eval`, and `new Function` prototypes.
+    pub(crate) script_cache: ScriptCache,
+    /// Script cache metadata bytes currently accounted in `heap` external bytes.
+    pub(crate) accounted_script_cache_bytes: usize,
+    /// Next monotonic evaluation ID for per-evaluation tagged template object identity.
+    pub(crate) next_script_eval_id: u64,
+    /// Stack of currently active script evaluation IDs (for GC rooting of `template_cache`).
+    pub(crate) active_script_eval_stack: Vec<u64>,
     /// Weak map from prototype handle to its validity cell and direct dependants.
     pub(crate) proto_cells: FxHashMap<Handle, ProtoCellNode>,
     /// Dedicated validity cell guarding `Object.prototype` and `Array.prototype` having
@@ -1256,8 +1273,8 @@ pub struct Vm {
     pub(crate) instance_protos: FxHashMap<Handle, Option<Handle>>,
     /// Keys in `instance_protos` whose value was written since the last GC, rooted in minor GC.
     pub(crate) dirty_instance_protos: FxHashSet<Handle>,
-    /// Cached tagged template objects keyed by monotonic source site id (ECMA-262 §13.2.8.4).
-    pub(crate) template_cache: FxHashMap<u64, Handle>,
+    /// Cached tagged template objects keyed by `(eval_id, site_id)` (ECMA-262 §13.2.8.4).
+    pub(crate) template_cache: FxHashMap<(u64, u64), Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
     pub(crate) last_regexp_match: Option<LastRegExpMatch>,
     /// Cached hidden class for `{ index, input, groups }` bags on `RegExp.exec` results.
@@ -1559,6 +1576,10 @@ impl Vm {
             global_epoch: 1,
             validity_cell_live_count,
             accounted_validity_cell_bytes: initial_cell_bytes,
+            script_cache: ScriptCache::new(),
+            accounted_script_cache_bytes: 0,
+            next_script_eval_id: 1,
+            active_script_eval_stack: Vec::new(),
             proto_cells: FxHashMap::default(),
             scalar_repl_cell,
             for_in_proto_ver: 1,
@@ -1987,6 +2008,13 @@ impl ProtoRemap {
             Self::Map(map) => map.get(local_id as usize).copied().unwrap_or(local_id),
         }
     }
+
+    fn into_proto_ids(self, count: usize) -> Vec<u32> {
+        match self {
+            Self::Base(base) => (0..count).map(|i| base.saturating_add(i as u32)).collect(),
+            Self::Map(map) => map,
+        }
+    }
 }
 
 impl Vm {
@@ -2237,12 +2265,15 @@ impl Vm {
             );
             tracked_sum = tracked_sum.saturating_add(tracked);
         }
-        let expected_ext = tracked_sum.saturating_add(self.accounted_validity_cell_bytes);
+        let expected_ext = tracked_sum
+            .saturating_add(self.accounted_validity_cell_bytes)
+            .saturating_add(self.accounted_script_cache_bytes);
         let heap_ext = self.heap.external_bytes();
         debug_assert_eq!(
             expected_ext, heap_ext,
-            "total external_bytes drift: sum(proto_external_bytes)={tracked_sum} + validity_cell_bytes={} != heap.external_bytes()={heap_ext}",
-            self.accounted_validity_cell_bytes
+            "total external_bytes drift: sum(proto_external_bytes)={tracked_sum} + validity_cell_bytes={} + script_cache_bytes={} != heap.external_bytes()={heap_ext}",
+            self.accounted_validity_cell_bytes,
+            self.accounted_script_cache_bytes
         );
     }
 
@@ -2758,7 +2789,11 @@ impl Vm {
         {
             extras.new_target = new_target;
         }
+        let eval_id = self.next_script_eval_id;
+        self.next_script_eval_id = self.next_script_eval_id.wrapping_add(1).max(1);
+        self.active_script_eval_stack.push(eval_id);
         let res = self.run_frame_loop(frame_idx);
+        let _ = self.active_script_eval_stack.pop();
         let updated_this = self.frames.get(frame_idx).map(|f| f.this_val);
         let _ = self.pop_frame();
         if this_val.is_empty()
@@ -2794,6 +2829,69 @@ impl Vm {
         source: &str,
         direct: Option<DirectEvalCtx>,
     ) -> EcmaResult<JsValue> {
+        // Indirect eval (`direct.is_none()`) is cached; direct eval is never cached.
+        if direct.is_none() {
+            self.pending_exception = None;
+            if let Some((entry_pid, decls)) =
+                self.script_cache
+                    .get_and_touch(ScriptCacheKind::IndirectEval, false, source)
+            {
+                self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+                if !decls.is_module && !decls.is_strict_eval {
+                    self.predeclare_script_decls(&decls, false)?;
+                }
+                return self.run_script(entry_pid);
+            }
+            self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
+            let mut program = Parser::parse_direct_eval_source(
+                source,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                &[],
+            )?;
+            let is_strict_eval = !program.is_module && Self::is_strict_script_body(&program.body);
+            if is_strict_eval {
+                Self::isolate_strict_eval_vars(&mut program);
+            } else if !program.is_module && Self::eval_needs_lexical_wrapper(&program.body) {
+                let mut split = 0usize;
+                while split < program.body.len()
+                    && matches!(
+                        &program.body[split],
+                        crate::ast::Stmt::Expr(crate::ast::Expr::String(_))
+                    )
+                {
+                    split += 1;
+                }
+                let block_body = program.body.split_off(split);
+                program.body.push(crate::ast::Stmt::Block(block_body));
+            }
+            let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, None)?;
+            let count = new_protos.len();
+            let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
+            let entry_pid = remap.map(entry_id);
+            let proto_ids = remap.into_proto_ids(count);
+            let decls = Self::extract_script_decl_meta(&program, is_strict_eval);
+            self.script_cache.insert(
+                ScriptCacheKind::IndirectEval,
+                false,
+                source,
+                entry_pid,
+                proto_ids,
+                decls.clone(),
+            );
+            self.sync_script_cache_bytes();
+            self.evict_script_cache_over_cap();
+            if !decls.is_module && !decls.is_strict_eval {
+                self.predeclare_script_decls(&decls, false)?;
+            }
+            let res = self.run_script(entry_pid);
+            self.evict_script_cache_over_cap();
+            return res;
+        }
         let strict = direct.as_ref().is_some_and(|c| c.strict);
         let strict_source;
         let eval_src = if !strict {
@@ -2884,23 +2982,71 @@ impl Vm {
         }
     }
 
+    /// Evaluates a script source string using the specified [`ScriptCacheKind`].
+    pub(crate) fn eval_source_with_kind(
+        &mut self,
+        source: &str,
+        kind: ScriptCacheKind,
+    ) -> EcmaResult<JsValue> {
+        self.eval_source_with_kind_and_phase(source, kind)
+            .map_err(|(_, e)| e)
+    }
+
+    /// Parses, compiles, and evaluates an ECMAScript script source string with caching,
+    /// reporting the [`EvalPhase`] if an error occurs.
+    pub(crate) fn eval_source_with_kind_and_phase(
+        &mut self,
+        source: &str,
+        kind: ScriptCacheKind,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.pending_exception = None;
+        if let Some((entry_pid, decls)) = self.script_cache.get_and_touch(kind, false, source) {
+            self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+            if !decls.is_module {
+                self.predeclare_script_decls(&decls, true)
+                    .map_err(|e| (EvalPhase::Runtime, e))?;
+            }
+            return self
+                .run_script(entry_pid)
+                .map_err(|e| (EvalPhase::Runtime, e));
+        }
+        self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
+        let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
+        let (mut new_protos, entry_id) =
+            Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
+        let count = new_protos.len();
+        let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
+        let entry_pid = remap.map(entry_id);
+        let proto_ids = remap.into_proto_ids(count);
+        let decls = Self::extract_script_decl_meta(&program, false);
+        self.script_cache.insert(
+            kind,
+            false,
+            source,
+            entry_pid,
+            proto_ids,
+            decls.clone(),
+        );
+        self.sync_script_cache_bytes();
+        self.evict_script_cache_over_cap();
+        if !decls.is_module {
+            self.predeclare_script_decls(&decls, true)
+                .map_err(|e| (EvalPhase::Runtime, e))?;
+        }
+        let res = self
+            .run_script(entry_pid)
+            .map_err(|e| (EvalPhase::Runtime, e));
+        self.evict_script_cache_over_cap();
+        res
+    }
+
     /// Parses, compiles, and evaluates an ECMAScript script source string,
     /// reporting the [`EvalPhase`] if an error occurs.
     pub fn eval_source_with_phase(
         &mut self,
         source: &str,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
-        self.pending_exception = None;
-        let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
-        let (mut new_protos, entry_id) =
-            Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
-        let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
-        if !program.is_module {
-            self.predeclare_script_vars(&program, true)
-                .map_err(|e| (EvalPhase::Runtime, e))?;
-        }
-        self.run_script(entry_pid)
-            .map_err(|e| (EvalPhase::Runtime, e))
+        self.eval_source_with_kind_and_phase(source, ScriptCacheKind::Script)
     }
 
     /// Returns `true` if the script body starts with a `"use strict"` directive.
@@ -3137,14 +3283,11 @@ impl Vm {
         Ok(())
     }
 
-    /// Implements ECMAScript `GlobalDeclarationInstantiation` for top-level
-    /// classic script bindings (`is_script == true`) and `eval` bindings
-    /// (`is_script == false`).
-    fn predeclare_script_vars(
-        &mut self,
+    /// Extracts top-level declaration metadata from a parsed program for caching.
+    fn extract_script_decl_meta(
         program: &crate::ast::Program,
-        is_script: bool,
-    ) -> EcmaResult<()> {
+        is_strict_eval: bool,
+    ) -> ScriptDeclMeta {
         let mut lex_names = Vec::new();
         Self::collect_script_lex_names(&program.body, &mut lex_names);
 
@@ -3171,9 +3314,39 @@ impl Vm {
             true,
         );
 
+        let mut const_names = Vec::new();
+        Self::collect_script_const_names_stmts(&program.body, &mut const_names);
+
+        ScriptDeclMeta {
+            is_module: program.is_module,
+            is_strict,
+            is_strict_eval,
+            lex_names,
+            fn_names,
+            var_names,
+            annex_b_fn_names,
+            const_names,
+        }
+    }
+
+    /// Implements ECMAScript `GlobalDeclarationInstantiation` for top-level
+    /// classic script bindings (`is_script == true`) and `eval` bindings
+    /// (`is_script == false`).
+    fn predeclare_script_vars(
+        &mut self,
+        program: &crate::ast::Program,
+        is_script: bool,
+    ) -> EcmaResult<()> {
+        let meta = Self::extract_script_decl_meta(program, false);
+        self.predeclare_script_decls(&meta, is_script)
+    }
+
+    /// Replays `GlobalDeclarationInstantiation` from cached [`ScriptDeclMeta`]
+    /// without re-parsing or re-compiling.
+    fn predeclare_script_decls(&mut self, meta: &ScriptDeclMeta, is_script: bool) -> EcmaResult<()> {
         // Step 1: Check lexical name collisions against existing var/lex declarations
         // and non-configurable own properties on `globalThis`.
-        for name in &lex_names {
+        for name in &meta.lex_names {
             if self.global_var_decls.contains(name) || self.global_lex_decls.contains(name) {
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
@@ -3199,8 +3372,8 @@ impl Vm {
         }
 
         // Step 2: Check var/function name collisions against existing lexical declarations.
-        if is_script || !is_strict {
-            for name in fn_names.iter().chain(&var_names) {
+        if is_script || !meta.is_strict {
+            for name in meta.fn_names.iter().chain(&meta.var_names) {
                 if self.global_lex_decls.contains(name) {
                     return Err(EcmaError::SyntaxError(format!(
                         "Identifier '{name}' has already been declared"
@@ -3210,11 +3383,11 @@ impl Vm {
         }
 
         // Step 3: Validate `CanDeclareGlobalFunction` and `CanDeclareGlobalVar` before mutating.
-        for name in &fn_names {
+        for name in &meta.fn_names {
             self.check_can_declare_global_fn(name)?;
         }
-        for name in &var_names {
-            if !fn_names.contains(name) {
+        for name in &meta.var_names {
+            if !meta.fn_names.contains(name) {
                 self.check_can_declare_global_var(name)?;
             }
         }
@@ -3224,7 +3397,7 @@ impl Vm {
         let global_var_desc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(true, true, !is_script),
         );
-        for name in &fn_names {
+        for name in &meta.fn_names {
             let existed_in_globals = self.globals.contains_key(name);
             self.predeclare_script_var_name(name, &mut changed);
             if let Some(gt) = self.global_this.as_handle() {
@@ -3251,11 +3424,11 @@ impl Vm {
                 }
             }
             if is_script {
-                self.global_var_decls.insert(name.clone());
+                self.global_var_decls.insert(name.to_string());
             }
         }
-        for name in &var_names {
-            if fn_names.contains(name) {
+        for name in &meta.var_names {
+            if meta.fn_names.contains(name) {
                 continue;
             }
             let existed_in_globals = self.globals.contains_key(name);
@@ -3273,30 +3446,33 @@ impl Vm {
                 );
             }
             if is_script {
-                self.global_var_decls.insert(name.clone());
+                self.global_var_decls.insert(name.to_string());
             }
         }
         if is_script {
-            for name in &annex_b_fn_names {
-                if !lex_names.contains(name) {
-                    self.global_var_decls.insert(name.clone());
+            for name in &meta.annex_b_fn_names {
+                if !meta.lex_names.contains(name) {
+                    self.global_var_decls.insert(name.to_string());
                 }
             }
-            for name in &lex_names {
+            for name in &meta.lex_names {
                 if self.globals.remove(name).is_some() {
                     changed = true;
                 }
                 self.global_lex_decls.insert(name.clone());
             }
         }
-        self.collect_script_const_stmts(&program.body);
+        for name in &meta.const_names {
+            self.globals.remove(name);
+            self.global_consts.insert(name.clone());
+        }
         if changed {
             self.bump_global_epoch();
         }
         Ok(())
     }
 
-    fn collect_script_const_stmts(&mut self, stmts: &[crate::ast::Stmt]) {
+    fn collect_script_const_names_stmts(stmts: &[crate::ast::Stmt], out: &mut Vec<String>) {
         use crate::ast::{Stmt, VarKind};
         for stmt in stmts {
             match stmt {
@@ -3304,39 +3480,9 @@ impl Vm {
                     kind: VarKind::Const,
                     pattern,
                     ..
-                } => self.collect_script_const_pattern(pattern),
-                Stmt::VarDeclList(decls) => self.collect_script_const_stmts(decls),
+                } => Self::collect_pattern_names(pattern, out),
+                Stmt::VarDeclList(decls) => Self::collect_script_const_names_stmts(decls, out),
                 _ => {}
-            }
-        }
-    }
-
-    fn collect_script_const_pattern(&mut self, pattern: &crate::ast::Pattern) {
-        use crate::ast::{ObjectPatProp, Pattern};
-        match pattern {
-            Pattern::Ident(name) => {
-                self.globals.remove(name);
-                self.global_consts.insert(name.clone());
-            }
-            Pattern::Array(elems) => {
-                for elem in elems {
-                    if let Some(pat) = &elem.pattern {
-                        self.collect_script_const_pattern(pat);
-                    }
-                }
-            }
-            Pattern::Object(props) => {
-                for prop in props {
-                    match prop {
-                        ObjectPatProp::Key { pattern, .. } => {
-                            self.collect_script_const_pattern(pattern);
-                        }
-                        ObjectPatProp::Rest(name) => {
-                            self.globals.remove(name);
-                            self.global_consts.insert(name.clone());
-                        }
-                    }
-                }
             }
         }
     }
@@ -4193,6 +4339,12 @@ impl Vm {
             * crate::vm::VALIDITY_CELL_BYTES
     }
 
+    /// Returns the active script evaluation ID used to scope tagged template objects.
+    #[inline]
+    pub(crate) fn active_script_eval_id(&self) -> u64 {
+        self.active_script_eval_stack.last().copied().unwrap_or(0)
+    }
+
     /// Reconciles `heap`'s external-bytes total with [`Self::validity_cell_bytes`].
     #[inline]
     pub(crate) fn sync_validity_cell_bytes(&mut self) {
@@ -4204,6 +4356,81 @@ impl Vm {
         } else if prev > cur {
             self.heap.sub_external_bytes(prev - cur);
             self.accounted_validity_cell_bytes = cur;
+        }
+    }
+
+    /// Reconciles `heap`'s external-bytes total with [`ScriptCache::metadata_bytes`].
+    #[inline]
+    pub(crate) fn sync_script_cache_bytes(&mut self) {
+        let cur = self.script_cache.metadata_bytes();
+        let prev = self.accounted_script_cache_bytes;
+        if cur > prev {
+            self.heap.add_external_bytes(cur - prev);
+            self.accounted_script_cache_bytes = cur;
+        } else if prev > cur {
+            self.heap.sub_external_bytes(prev - cur);
+            self.accounted_script_cache_bytes = cur;
+        }
+    }
+
+    /// Returns the configured byte cap for the per-VM script cache.
+    #[inline]
+    pub(crate) fn script_cache_cap(&self) -> usize {
+        ScriptCache::cap_for_heap(self.heap.max_heap_bytes())
+    }
+
+    /// Returns total bytes attributed to cached scripts (metadata + proto external + JIT code).
+    pub(crate) fn script_cache_total_bytes(&self) -> usize {
+        let mut total = self.script_cache.metadata_bytes();
+        for pid_u32 in self.script_cache.pinned_proto_ids() {
+            total = total.saturating_add(self.proto_bytes_for_script_cache(pid_u32));
+        }
+        total
+    }
+
+    #[inline]
+    fn proto_bytes_for_script_cache(&self, pid_u32: u32) -> usize {
+        let pid = pid_u32 as usize;
+        let mut bytes = self.proto_external_bytes.get(pid).copied().unwrap_or(0);
+        #[cfg(feature = "jit")]
+        if let Some(Some(entry)) = self.jit_table.get(pid)
+            && let Some(compiled) = entry.compiled.as_ref()
+        {
+            bytes = bytes.saturating_add(compiled.mapped_size());
+        }
+        bytes
+    }
+
+    /// Evicts unused cached scripts (one-shot first, then oldest `last_used`) until
+    /// total cached bytes fit under the cap (or no evictable entries remain).
+    fn evict_script_cache_with_liveness(&mut self, live_mask: Option<&[bool]>, force_all_unused: bool) {
+        if self.script_cache.is_empty() {
+            return;
+        }
+        let cap = self.script_cache_cap();
+        if !force_all_unused && self.script_cache_total_bytes() <= cap {
+            return;
+        }
+        let candidates = self.script_cache.eviction_candidates(|pid| match live_mask {
+            Some(mask) => mask.get(pid as usize).copied().unwrap_or(false),
+            None => self.frames.iter().any(|f| f.proto_id == pid),
+        });
+        for (id, _proto_ids, _meta_bytes) in candidates {
+            if !force_all_unused && self.script_cache_total_bytes() <= cap {
+                break;
+            }
+            if self.script_cache.remove(id) > 0 {
+                self.stats.script_cache_evictions =
+                    self.stats.script_cache_evictions.saturating_add(1);
+            }
+        }
+        self.sync_script_cache_bytes();
+    }
+
+    /// Fast cap check after inserting a new script into the cache.
+    fn evict_script_cache_over_cap(&mut self) {
+        if self.script_cache_total_bytes() > self.script_cache_cap() {
+            self.evict_script_cache_with_liveness(None, false);
         }
     }
 
@@ -6180,7 +6407,11 @@ impl Vm {
                     }
                     if let Some(proto) = self.protos.get(pid as usize) {
                         for site in &proto.template_sites {
-                            let Some(&tpl_h) = self.template_cache.get(&site.site_id) else {
+                            let Some(&eval_id) = self.active_script_eval_stack.last() else {
+                                continue;
+                            };
+                            let Some(&tpl_h) = self.template_cache.get(&(eval_id, site.site_id))
+                            else {
                                 continue;
                             };
                             let child = tpl_h.index();
@@ -6776,9 +7007,6 @@ impl Vm {
                 continue;
             };
             if !proto.is_dead() {
-                for site in &proto.template_sites {
-                    self.template_cache.remove(&site.site_id);
-                }
                 proto.clear_dead();
                 reclaimed_any = true;
             }
@@ -7026,6 +7254,7 @@ impl Vm {
         }
         stats.fn_ids_total = self.protos.len();
         stats.fn_ids_live = self.live_protos.len();
+        stats.script_cache_bytes = self.script_cache_total_bytes() as u64;
         stats
     }
 
@@ -7135,6 +7364,7 @@ impl Vm {
         let async_continuations = &self.async_continuations;
         let proto_str_cache = &self.proto_str_cache;
         let template_cache = &self.template_cache;
+        let active_script_eval_stack = &self.active_script_eval_stack;
         let native_tables = crate::heap::NativeGcTables {
             natives: &self.natives,
             native_props: &self.native_props,
@@ -7205,8 +7435,10 @@ impl Vm {
                     }
                     if let Some(proto) = protos.get(pid) {
                         for site in &proto.template_sites {
-                            if let Some(&tpl_h) = template_cache.get(&site.site_id) {
-                                worklist.push(tpl_h);
+                            for &eval_id in active_script_eval_stack {
+                                if let Some(&tpl_h) = template_cache.get(&(eval_id, site.site_id)) {
+                                    worklist.push(tpl_h);
+                                }
                             }
                         }
                     }
@@ -7219,8 +7451,49 @@ impl Vm {
             .retain(|cid, _| live_continuations.contains(cid));
         let heap_before = self.heap.live_bytes().saturating_add(reclaimed);
         let ext_before = self.heap.external_bytes();
+        let script_cap = self.script_cache_cap();
+        let under_pressure = self
+            .heap
+            .live_bytes()
+            .saturating_add(self.heap.external_bytes())
+            > script_cap;
+        if !self.script_cache.is_empty()
+            && (under_pressure || self.script_cache_total_bytes() > script_cap)
+        {
+            self.evict_script_cache_with_liveness(Some(&live_protos), under_pressure);
+        }
+        // Pin all prototypes belonging to remaining live ScriptCache entries (plus their
+        // transitive `MakeClosure` children such as lazily materialized functions).
+        if !self.script_cache.is_empty() {
+            let mut pin_stack: Vec<u32> = Vec::new();
+            for pid in self.script_cache.pinned_proto_ids() {
+                let idx = pid as usize;
+                if let Some(flag) = live_protos.get_mut(idx)
+                    && !*flag
+                {
+                    *flag = true;
+                    pin_stack.push(pid);
+                }
+            }
+            while let Some(pid) = pin_stack.pop() {
+                if let Some(proto) = self.protos.get(pid as usize) {
+                    for op in proto.code.iter() {
+                        if let OpCode::MakeClosure {
+                            proto_id: child, ..
+                        } = *op
+                            && let Some(flag) = live_protos.get_mut(child as usize)
+                            && !*flag
+                        {
+                            *flag = true;
+                            pin_stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
         self.reclaim_dead_protos(&live_protos);
         self.sync_validity_cell_bytes();
+        self.sync_script_cache_bytes();
         #[cfg(debug_assertions)]
         self.debug_audit_external_bytes();
         let ext_freed = ext_before.saturating_sub(self.heap.external_bytes());
@@ -7387,13 +7660,14 @@ impl Vm {
 
         let jit_active = self.jit_code_active();
 
-        // Step 3: if still full or at/above 3/4, evict cold (!used) entries slab-by-slab
-        // (fewest used bytes first) until at or below 1/2 or no cold entries remain.
+        // Step 3: if still full or at/above 3/4, evict unused cached scripts and cold (!used)
+        // entries slab-by-slab (fewest used bytes first) until at or below 1/2 or none remain.
         if max_bytes > 0
             && (self.code_cache_full
                 || self.code_arena.allocated_bytes().saturating_mul(4)
                     >= max_bytes.saturating_mul(3))
         {
+            self.evict_script_cache_with_liveness(None, true);
             enum ColdRef {
                 WholeFn(usize),
                 OsrUnboxed((u32, u32)),

@@ -2868,9 +2868,7 @@ impl Vm {
         let name = self.to_property_key(key).into_owned();
         match handle.kind() {
             HeapKind::Proxy => self.create_data_property_on_proxy(handle, key, val, &name),
-            HeapKind::Object => {
-                self.define_own_prop_ic_keyed(obj, &name, None, val, u32::MAX, 0)
-            }
+            HeapKind::Object => self.define_own_prop_ic_keyed(obj, &name, None, val, u32::MAX, 0),
             HeapKind::Array => {
                 if name == "length" {
                     return self.set_array_length(handle, val);
