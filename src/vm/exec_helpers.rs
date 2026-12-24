@@ -4159,6 +4159,45 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    fn should_skip_bg_compile(
+        &self,
+        kind: &crate::jit::bg::BgJobKind,
+        optimize: bool,
+        ic_epoch: u32,
+    ) -> bool {
+        match kind {
+            crate::jit::bg::BgJobKind::WholeFn { proto_id } => self
+                .jit_table
+                .get(*proto_id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| {
+                    entry.disabled
+                        || (entry.optimized && !optimize)
+                        || (entry.optimized && ic_epoch < entry.compiled_ic_epoch)
+                }),
+            crate::jit::bg::BgJobKind::Osr {
+                proto_id,
+                entry_pc,
+                boxed_key,
+            } => {
+                let entry = match boxed_key {
+                    Some(boxed) => {
+                        self.osr_boxed_cache
+                            .get(&(*proto_id, *entry_pc, boxed.clone()))
+                    }
+                    None => self.osr_unboxed_cache.get(&(*proto_id, *entry_pc)),
+                };
+                entry.is_some_and(|e| {
+                    e.disabled
+                        || (e.optimized && !optimize)
+                        || (e.optimized && ic_epoch < e.compiled_ic_epoch)
+                })
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
     fn enqueue_bg_compile(
         &mut self,
         kind: crate::jit::bg::BgJobKind,
@@ -4166,10 +4205,28 @@ impl Vm {
         optimize: bool,
         extra_boxed: Vec<u16>,
     ) {
+        self.enqueue_bg_compile_inner(kind, priority, optimize, extra_boxed, false);
+    }
+
+    #[cfg(feature = "jit")]
+    fn enqueue_bg_compile_inner(
+        &mut self,
+        kind: crate::jit::bg::BgJobKind,
+        priority: u8,
+        optimize: bool,
+        extra_boxed: Vec<u16>,
+        requeued: bool,
+    ) {
         let main_pid = kind.proto_id();
         let proto_gen = self.proto_gen(main_pid);
         let key = (kind.clone(), optimize, proto_gen);
-        if self.pending_bg_jobs.contains(&key) {
+        // Do not enqueue a duplicate job or a lower-tier job when Tier-2 is already pending.
+        if self.pending_bg_jobs.contains(&key)
+            || (!optimize
+                && self
+                    .pending_bg_jobs
+                    .contains(&(kind.clone(), true, proto_gen)))
+        {
             self.set_bg_pending(&kind, true);
             return;
         }
@@ -4179,9 +4236,18 @@ impl Vm {
         if self.jit_compiler.is_none() {
             return;
         }
-        let Some(main_op_count) = self.protos.get(main_pid as usize).map(|p| p.code.len()) else {
+        let Some((main_op_count, ic_epoch)) = self
+            .protos
+            .get(main_pid as usize)
+            .filter(|p| !p.is_dead())
+            .map(|p| (p.code.len(), p.ic_epoch))
+        else {
             return;
         };
+        // Avoid burning compile-thread CPU on a job installed code already beats.
+        if self.should_skip_bg_compile(&kind, optimize, ic_epoch) {
+            return;
+        }
         let estimate = self.estimate_cranelift_code_bytes(main_op_count);
         let reserved = self.bg_pending_estimated_bytes.saturating_add(estimate);
         if !self.check_jit_code_room(reserved) {
@@ -4192,7 +4258,6 @@ impl Vm {
         };
         let main_live_proto_ics_base = Self::proto_live_ics_base(main_proto);
         let main_live_proto_ics_len = main_proto.live_proto_ics.len();
-        let ic_epoch = main_proto.ic_epoch;
         let main = main_proto.snapshot_for_bg_jit();
         let mut callees: crate::fxhash::FxHashMap<
             u32,
@@ -4252,6 +4317,7 @@ impl Vm {
             ic_epoch,
             object_proto_clean: self.is_virtual_alloc_proto_clean(),
             has_fuel_limit: self.fuel != u64::MAX,
+            requeued,
         };
         if crate::jit::bg::enqueue(job) {
             self.set_bg_pending(&key.0, true);
@@ -4293,55 +4359,70 @@ impl Vm {
                 .saturating_add(res.compile_ns);
             let pid = res.kind.proto_id();
             if self.proto_gen(pid) != res.proto_gen {
+                self.stats.jit_bg_discard_fn_replaced += 1;
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
             self.set_bg_pending(&res.kind, false);
             if res.evicted {
                 self.stats.jit_bg_evicted += 1;
+                self.stats.jit_bg_discard_evicted += 1;
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
             if res.validity_cells.iter().any(|g| !g.is_valid()) {
-                self.stats.jit_bg_proto_epoch_discards += 1;
+                self.stats.jit_bg_discard_cell_changed += 1;
                 self.stats.jit_bg_discarded += 1;
-                // Cap retries in realms with rapid prototype/DOM mutations so
-                // a single hot function cannot thrash the background worker pool.
-                match &res.kind {
-                    crate::jit::bg::BgJobKind::WholeFn { proto_id } => {
-                        if let Some(Some(entry)) = self.jit_table.get_mut(*proto_id as usize) {
-                            entry.recompile_count = entry.recompile_count.saturating_add(1);
-                            let limit = if entry.tier == JitCodeTier::Baseline {
-                                8
-                            } else {
-                                MAX_JIT_RECOMPILES
-                            };
-                            if entry.recompile_count >= limit && res.optimize {
-                                entry.optimized = true;
+                // Requeue once with fresh data without marking the entry optimized.
+                // Continuous prototype mutations stop after the single retry.
+                if !res.requeued {
+                    let current_ic_epoch = self
+                        .protos
+                        .get(pid as usize)
+                        .filter(|p| !p.is_dead())
+                        .map(|p| p.ic_epoch);
+                    if let Some(ic_epoch) = current_ic_epoch
+                        && !self.should_skip_bg_compile(&res.kind, res.optimize, ic_epoch)
+                    {
+                        let (priority, mut extra_boxed) = match &res.kind {
+                            crate::jit::bg::BgJobKind::WholeFn { .. } => {
+                                (u8::from(res.optimize), Vec::new())
+                            }
+                            crate::jit::bg::BgJobKind::Osr { boxed_key, .. } => {
+                                (2, boxed_key.as_ref().map_or_else(Vec::new, |b| b.to_vec()))
+                            }
+                        };
+                        extra_boxed.extend(self.collect_captured_local_regs(pid));
+                        self.enqueue_bg_compile_inner(
+                            res.kind,
+                            priority,
+                            res.optimize,
+                            extra_boxed,
+                            true,
+                        );
+                    }
+                } else {
+                    match &res.kind {
+                        crate::jit::bg::BgJobKind::WholeFn { proto_id } => {
+                            if let Some(Some(entry)) = self.jit_table.get_mut(*proto_id as usize) {
+                                entry.recompile_count = entry.recompile_count.saturating_add(1);
                             }
                         }
-                    }
-                    crate::jit::bg::BgJobKind::Osr {
-                        proto_id,
-                        entry_pc,
-                        boxed_key,
-                    } => {
-                        let entry = match boxed_key {
-                            Some(boxed) => {
-                                self.osr_boxed_cache
-                                    .get_mut(&(*proto_id, *entry_pc, boxed.clone()))
-                            }
-                            None => self.osr_unboxed_cache.get_mut(&(*proto_id, *entry_pc)),
-                        };
-                        if let Some(entry) = entry {
-                            entry.recompile_count = entry.recompile_count.saturating_add(1);
-                            let limit = if !entry.optimized {
-                                8
-                            } else {
-                                MAX_JIT_RECOMPILES
+                        crate::jit::bg::BgJobKind::Osr {
+                            proto_id,
+                            entry_pc,
+                            boxed_key,
+                        } => {
+                            let entry = match boxed_key {
+                                Some(boxed) => self.osr_boxed_cache.get_mut(&(
+                                    *proto_id,
+                                    *entry_pc,
+                                    boxed.clone(),
+                                )),
+                                None => self.osr_unboxed_cache.get_mut(&(*proto_id, *entry_pc)),
                             };
-                            if entry.recompile_count >= limit && res.optimize {
-                                entry.optimized = true;
+                            if let Some(entry) = entry {
+                                entry.recompile_count = entry.recompile_count.saturating_add(1);
                             }
                         }
                     }
@@ -4360,10 +4441,12 @@ impl Vm {
                     )
                 })
             else {
+                self.stats.jit_bg_discard_fn_replaced += 1;
                 self.stats.jit_bg_discarded += 1;
                 continue;
             };
             if live_base != res.main_live_proto_ics_base {
+                self.stats.jit_bg_discard_ic_base_moved += 1;
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
@@ -4379,40 +4462,13 @@ impl Vm {
                 .iter()
                 .all(|&epid| self.protos.get(epid as usize).is_some_and(|p| !p.is_dead()));
             if !callees_valid || !embedded_valid {
+                self.stats.jit_bg_discard_callee_changed += 1;
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
             // Reject stale/disabled/downgrading results before allocating into code_arena.
-            let should_skip = match &res.kind {
-                crate::jit::bg::BgJobKind::WholeFn { proto_id } => self
-                    .jit_table
-                    .get(*proto_id as usize)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|entry| {
-                        entry.disabled
-                            || (entry.optimized && !res.optimize)
-                            || (entry.optimized && res.ic_epoch < entry.compiled_ic_epoch)
-                    }),
-                crate::jit::bg::BgJobKind::Osr {
-                    proto_id,
-                    entry_pc,
-                    boxed_key,
-                } => {
-                    let entry = match boxed_key {
-                        Some(boxed) => {
-                            self.osr_boxed_cache
-                                .get(&(*proto_id, *entry_pc, boxed.clone()))
-                        }
-                        None => self.osr_unboxed_cache.get(&(*proto_id, *entry_pc)),
-                    };
-                    entry.is_some_and(|e| {
-                        e.disabled
-                            || (e.optimized && !res.optimize)
-                            || (e.optimized && res.ic_epoch < e.compiled_ic_epoch)
-                    })
-                }
-            };
-            if should_skip {
+            if self.should_skip_bg_compile(&res.kind, res.optimize, res.ic_epoch) {
+                self.stats.jit_bg_discard_superseded += 1;
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
@@ -4449,6 +4505,7 @@ impl Vm {
                 crate::jit::CompileOutcome::Compiled(f) => Some(f),
                 crate::jit::CompileOutcome::NoRoom => {
                     self.note_jit_no_room();
+                    self.stats.jit_bg_discard_no_room += 1;
                     self.stats.jit_bg_discarded += 1;
                     continue;
                 }
@@ -4481,6 +4538,7 @@ impl Vm {
                 }
             } else {
                 self.stats.jit_compile_failures += 1;
+                self.stats.jit_bg_discard_unsupported += 1;
                 self.stats.jit_bg_discarded += 1;
             }
             match res.kind {
@@ -10374,6 +10432,7 @@ mod jit_deopt_tests {
             validity_cells: Vec::new(),
             compile_ns: 0,
             evicted: true,
+            requeued: false,
         };
         realm
             .vm()
@@ -10406,6 +10465,7 @@ mod jit_deopt_tests {
                 ic_epoch: 0,
                 object_proto_clean: true,
                 has_fuel_limit: false,
+                requeued: false,
             };
         let cancelled = Arc::new(AtomicBool::new(true));
         assert!(!crate::jit::bg::enqueue(make_job(
@@ -10941,6 +11001,7 @@ mod code_cache_limit_tests {
             validity_cells: Vec::new(),
             compile_ns: 0,
             evicted: false,
+            requeued: false,
         };
         realm
             .vm()
@@ -11556,6 +11617,129 @@ mod code_cache_limit_tests {
             assert!(entry.optimized);
             assert!(entry.recompile_count >= MAX_JIT_RECOMPILES);
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn bg_compile_cell_changed_requeues_once_without_marking_optimized() -> EcmaResult<()> {
+        let mut realm = crate::runtime::Realm::with_config(crate::vm::VmConfig {
+            sync_jit: false,
+            hot_threshold: 16,
+            ..Default::default()
+        })?;
+        realm.eval("function target(x) { let s = 0; for (let i = 0; i < 4; i++) s += x + i; return s; }")?;
+        let pid = realm
+            .vm()
+            .protos
+            .iter()
+            .position(|p| p.name.as_deref() == Some("target"))
+            .ok_or_else(|| EcmaError::TypeError("missing target proto".into()))?;
+        let proto_gen = realm.vm().proto_gen(pid as u32);
+        let kind = crate::jit::bg::BgJobKind::WholeFn {
+            proto_id: pid as u32,
+        };
+        let key = (kind.clone(), true, proto_gen);
+        let vm = realm.vm_mut();
+        if vm.jit_table.len() <= pid {
+            vm.jit_table.resize_with(pid + 1, || None);
+        }
+        vm.jit_table[pid] = Some(JitTableEntry {
+            compiled: None,
+            tier: JitCodeTier::Baseline,
+            deopt_count: 0,
+            disabled: false,
+            compiled_ic_epoch: 0,
+            recompile_count: 0,
+            optimized: false,
+            fast_execs: 0,
+            bg_pending: true,
+            used: true,
+        });
+        vm.pending_bg_jobs.insert(key.clone());
+        vm.bg_pending_estimates.insert(key.clone(), 1024);
+        vm.bg_pending_estimated_bytes = 1024;
+        vm.bg_in_flight = 1;
+
+        let cell = std::sync::Arc::new(crate::vm::ValidityCell::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
+        let guard = crate::vm::ValidityCellGuard::capture(std::sync::Arc::clone(&cell));
+        cell.bump();
+
+        // First stale-cell result must discard, NOT mark optimized, and requeue once.
+        let res1 = crate::jit::bg::BgCompileResult {
+            kind: kind.clone(),
+            optimize: true,
+            proto_gen,
+            ic_epoch: 0,
+            main_live_proto_ics_base: 0,
+            callee_live_bases: Vec::new(),
+            compiled: None,
+            embedded_proto_ids: Vec::new(),
+            validity_cells: vec![guard.clone()],
+            compile_ns: 0,
+            evicted: false,
+            requeued: false,
+        };
+        vm.bg_completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(res1);
+        vm.bg_has_completed.store(true, Ordering::Release);
+        vm.drain_bg_compilations();
+
+        assert_eq!(vm.stats.jit_bg_discard_cell_changed, 1);
+        assert_eq!(vm.stats.jit_bg_discarded, 1);
+        assert!(
+            vm.jit_table[pid].as_ref().is_some_and(|e| !e.optimized),
+            "cell_changed discard must not mark function optimized"
+        );
+        assert!(
+            vm.pending_bg_jobs.contains(&key),
+            "first cell_changed discard must requeue once"
+        );
+
+        // Lower-tier enqueue while Tier-2 is pending must be skipped.
+        vm.enqueue_bg_compile(kind.clone(), 0, false, Vec::new());
+        assert!(
+            !vm.pending_bg_jobs
+                .contains(&(kind.clone(), false, proto_gen)),
+            "must not enqueue Tier-1 while Tier-2 is pending"
+        );
+
+        // Second stale-cell result (already requeued) must discard without requeueing again.
+        let res2 = crate::jit::bg::BgCompileResult {
+            kind: kind.clone(),
+            optimize: true,
+            proto_gen,
+            ic_epoch: 0,
+            main_live_proto_ics_base: 0,
+            callee_live_bases: Vec::new(),
+            compiled: None,
+            embedded_proto_ids: Vec::new(),
+            validity_cells: vec![guard],
+            compile_ns: 0,
+            evicted: false,
+            requeued: true,
+        };
+        vm.bg_completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(res2);
+        vm.bg_has_completed.store(true, Ordering::Release);
+        vm.drain_bg_compilations();
+
+        assert_eq!(vm.stats.jit_bg_discard_cell_changed, 2);
+        assert_eq!(vm.stats.jit_bg_discarded, 2);
+        assert!(
+            vm.jit_table[pid].as_ref().is_some_and(|e| !e.optimized),
+            "repeated cell_changed discard must still not mark function optimized"
+        );
+        assert!(
+            !vm.pending_bg_jobs.contains(&key),
+            "requeued cell_changed discard must not requeue a second time"
+        );
         Ok(())
     }
 }

@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_cranelift_compile_ns as f64 / 1_000_000.0,
         );
         eprintln!(
-            "jit_slow: construct={} super={} bound={} apply={} iter={} gen={} concat_n={} bg_inst={} bg_disc={} bg_pe_disc={}",
+            "jit_slow: construct={} super={} bound={} apply={} iter={} gen={} concat_n={} bg_inst={} bg_disc={} bg_disc_cell={} bg_disc_fn={} bg_disc_ic={} bg_disc_callee={} bg_disc_evict={} bg_disc_sup={} bg_disc_room={} bg_disc_unsup={}",
             s.jit_slow_construct,
             s.jit_slow_super_call,
             s.jit_slow_bound_call,
@@ -66,7 +66,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_slow_concat_n,
             s.jit_bg_installed,
             s.jit_bg_discarded,
-            s.jit_bg_proto_epoch_discards,
+            s.jit_bg_discard_cell_changed,
+            s.jit_bg_discard_fn_replaced,
+            s.jit_bg_discard_ic_base_moved,
+            s.jit_bg_discard_callee_changed,
+            s.jit_bg_discard_evicted,
+            s.jit_bg_discard_superseded,
+            s.jit_bg_discard_no_room,
+            s.jit_bg_discard_unsupported,
         );
         for info in realm.largest_optimized_fns(5) {
             eprintln!(

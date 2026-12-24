@@ -92,6 +92,8 @@ pub struct BgCompileJob {
     pub object_proto_clean: bool,
     /// Whether the owning VM enforces a finite fuel limit.
     pub has_fuel_limit: bool,
+    /// `true` if this job is the single automatic requeue after a validity-cell change.
+    pub requeued: bool,
 }
 
 /// Completed compilation result returned to the owning VM's main thread.
@@ -118,6 +120,8 @@ pub struct BgCompileResult {
     pub compile_ns: u64,
     /// `true` when the job was evicted from a full queue before compiling.
     pub evicted: bool,
+    /// `true` if this result came from a single automatic requeue after a validity-cell change.
+    pub requeued: bool,
 }
 
 /// Process-global background Cranelift compilation pool.
@@ -211,6 +215,7 @@ impl BgCompilePool {
                 validity_cells: Vec::new(),
                 compile_ns: 0,
                 evicted: true,
+                requeued: evicted_job.requeued,
             });
             evicted_job.has_completed.store(true, Ordering::Release);
         }
@@ -353,6 +358,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             validity_cells,
             compile_ns,
             evicted: false,
+            requeued: job.requeued,
         };
 
         let mut completed = job.completed_tx.lock().unwrap_or_else(|e| e.into_inner());

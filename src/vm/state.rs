@@ -357,7 +357,7 @@ pub struct VmStats {
     pub jit_cranelift_compile_ns: u64,
     /// Background Tier-2 compilations successfully installed.
     pub jit_bg_installed: u64,
-    /// Background Tier-2 compilations discarded (stale generation, disabled JIT/entry, or missing slot).
+    /// Total background compilations discarded (sum of all `jit_bg_discard_*` counters).
     pub jit_bg_discarded: u64,
     /// Number of successful Tier-1 (non-optimized) JIT compilations.
     pub jit_tier1_compiles: u64,
@@ -369,8 +369,22 @@ pub struct VmStats {
     pub jit_baseline_rejected: u64,
     /// Number of background compile jobs evicted from a full queue.
     pub jit_bg_evicted: u64,
-    /// Number of background compile jobs discarded due to validity-cell invalidation.
-    pub jit_bg_proto_epoch_discards: u64,
+    /// Background compilations discarded because a recorded validity cell changed.
+    pub jit_bg_discard_cell_changed: u64,
+    /// Background compilations discarded because the function proto was replaced or collected.
+    pub jit_bg_discard_fn_replaced: u64,
+    /// Background compilations discarded because `live_proto_ics` moved in memory.
+    pub jit_bg_discard_ic_base_moved: u64,
+    /// Background compilations discarded because a callee or embedded proto changed or died.
+    pub jit_bg_discard_callee_changed: u64,
+    /// Background compilations discarded because the job was evicted from a full queue.
+    pub jit_bg_discard_evicted: u64,
+    /// Background compilations discarded because installed code already beat or disabled the job.
+    pub jit_bg_discard_superseded: u64,
+    /// Background compilations discarded because the executable code cache had no room.
+    pub jit_bg_discard_no_room: u64,
+    /// Background compilations discarded because compilation returned unsupported or failed.
+    pub jit_bg_discard_unsupported: u64,
     /// Number of failed JIT compilation attempts.
     pub jit_compile_failures: u64,
     /// Live executable JIT code bytes currently allocated in the VM's code arena.
