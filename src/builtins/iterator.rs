@@ -1106,7 +1106,9 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
                 _ => None,
             };
             if let Some((next, (k, v))) = pair {
-                let arr = vm.heap.alloc_array(vec![k, v])?;
+                let arr = vm
+                    .heap
+                    .alloc_inline_array_bits(&[k.to_bits(), v.to_bits()])?;
                 if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::Map { map, index: next };
                 }

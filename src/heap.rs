@@ -3811,7 +3811,6 @@ impl Heap {
 
     /// Allocates a small inline-stored dense array (`bits.len() <= INLINE_ARRAY_CAP`)
     /// directly in the arena without allocating a backing `Vec`.
-    #[cfg(feature = "jit")]
     pub(crate) fn alloc_inline_array_bits(&mut self, bits: &[u64]) -> EcmaResult<Handle> {
         debug_assert!(bits.len() <= arena_store::INLINE_ARRAY_CAP);
         let len = bits.len() as u32;

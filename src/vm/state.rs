@@ -4129,6 +4129,7 @@ impl Vm {
         let str_iter_proto = crate::builtins::string_iter_proto(self);
 
         for p in [
+            self.object_proto,
             self.array_proto,
             self.map_proto,
             self.set_proto,
@@ -4157,6 +4158,15 @@ impl Vm {
             .heap
             .get_own_property_key(ip, self.wk.next, &self.shapes)
             .is_none();
+        let base_ret_clean = self
+            .heap
+            .get_own_property_key(ip, self.wk.ret, &self.shapes)
+            .is_none()
+            && self.object_proto.is_none_or(|op| {
+                self.heap
+                    .get_own_property_key(op, self.wk.ret, &self.shapes)
+                    .is_none()
+            });
 
         let sub_proto_clean = |sub: Option<Handle>| -> bool {
             let Some(sp) = sub else {
@@ -4165,12 +4175,16 @@ impl Vm {
             self.heap.obj(sp).is_some_and(|o| o.proto() == Some(ip))
                 && self
                     .heap
+                    .get_own_property_key(sp, self.wk.ret, &self.shapes)
+                    .is_none()
+                && self
+                    .heap
                     .get_own_property_key(sp, self.wk.next, &self.shapes)
                     .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::iter_next_method))
         };
 
         let mut bits = Self::ITER_GUARD_INIT;
-        if base_next_clean {
+        if base_next_clean && base_ret_clean {
             if sub_proto_clean(arr_iter_proto)
                 && self.array_proto.is_some_and(|ap| {
                     self.heap
@@ -4182,6 +4196,10 @@ impl Vm {
             }
             if map_iter_proto.is_some_and(|sp| {
                 self.heap.obj(sp).is_some_and(|o| o.proto() == Some(ip))
+                    && self
+                        .heap
+                        .get_own_property_key(sp, self.wk.ret, &self.shapes)
+                        .is_none()
                     && self
                         .heap
                         .get_own_property_key(sp, self.wk.next, &self.shapes)
@@ -4201,6 +4219,10 @@ impl Vm {
             }
             if set_iter_proto.is_some_and(|sp| {
                 self.heap.obj(sp).is_some_and(|o| o.proto() == Some(ip))
+                    && self
+                        .heap
+                        .get_own_property_key(sp, self.wk.ret, &self.shapes)
+                        .is_none()
                     && self
                         .heap
                         .get_own_property_key(sp, self.wk.next, &self.shapes)

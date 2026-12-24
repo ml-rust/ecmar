@@ -471,6 +471,11 @@ pub struct JitHelpers {
     pub alloc_rest_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
     /// Allocates a fresh instance for a non-derived constructor `callee`; returns `TAG_EMPTY` to fall back.
     pub alloc_ctor_instance: extern "C" fn(*mut JitContext, u64) -> u64,
+    /// Materializes a real `JsIterator` at `(kind, source_bits, index)`.
+    pub materialize_iter: extern "C" fn(*mut JitContext, u32, u64, u32) -> u64,
+    /// Steps a non-allocated `Map`/`Set` iterator directly without a `JsIterator` or result object.
+    pub collection_iter_next:
+        extern "C" fn(*mut JitContext, u32, u64, *mut u32, *mut u64, u32) -> u32,
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -535,6 +540,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     call_spread: jit_call_spread,
     alloc_rest_array: jit_alloc_rest_array,
     alloc_ctor_instance: jit_alloc_ctor_instance,
+    materialize_iter: jit_materialize_iter,
+    collection_iter_next: jit_collection_iter_next,
 };
 
 /// Allocates a dense rest-parameter array containing `count` values from `args_ptr`.
@@ -1097,6 +1104,124 @@ pub const ITER_STEP_OBJECT: u32 = 0;
 pub const ITER_STEP_VALUE: u32 = 1;
 /// [`jit_iterator_next`] status: iteration finished.
 pub const ITER_STEP_DONE: u32 = 2;
+/// `fast_iter` kind tag: ordinary dense `Array`.
+pub const FAST_ITER_ARRAY: u32 = 1;
+/// `fast_iter` kind tag: `Map` entries iterator.
+pub const FAST_ITER_MAP: u32 = 2;
+/// `fast_iter` kind tag: `Set` values iterator.
+pub const FAST_ITER_SET: u32 = 3;
+
+/// Materializes a genuine `HeapObject::Iterator` at the given cursor without touching
+/// `(*ctx).has_error` or `(*ctx).pending_error` (safe to call from `error_block`).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_materialize_iter(
+    ctx: *mut JitContext,
+    kind: u32,
+    source_bits: u64,
+    index: u32,
+) -> u64 {
+    let source_val = JsValue::from_bits(source_bits);
+    with_ctx_vm(ctx, source_bits, |vm, _, _| {
+        let Some(h) = source_val.as_handle() else {
+            return Ok(source_bits);
+        };
+        let source = match kind {
+            FAST_ITER_ARRAY if h.kind() == HeapKind::Array => crate::heap::IteratorSource::Array {
+                array: h,
+                index: index as usize,
+            },
+            FAST_ITER_MAP if h.kind() == HeapKind::Map => crate::heap::IteratorSource::Map {
+                map: h,
+                index: index as usize,
+            },
+            FAST_ITER_SET if h.kind() == HeapKind::Set => crate::heap::IteratorSource::Set {
+                set: h,
+                index: index as usize,
+            },
+            _ => return Ok(source_bits),
+        };
+        Ok(
+            match vm
+                .heap
+                .alloc(crate::HeapObject::Iterator(crate::heap::JsIterator {
+                    source,
+                })) {
+                Ok(it) => JsValue::from_handle(it).to_bits(),
+                Err(_) => source_bits,
+            },
+        )
+    })
+}
+
+/// Steps a non-allocated `Map` or `Set` iterator without creating a `JsIterator`
+/// or a `{ value, done }` result object. Returns `ITER_STEP_VALUE`, `ITER_STEP_DONE`,
+/// or `ITER_STEP_OBJECT` when the caller must materialize a real iterator.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_collection_iter_next(
+    ctx: *mut JitContext,
+    kind: u32,
+    source_bits: u64,
+    idx_ptr: *mut u32,
+    out_ptr: *mut u64,
+    pc: u32,
+) -> u32 {
+    if idx_ptr.is_null() || out_ptr.is_null() {
+        return ITER_STEP_OBJECT;
+    }
+    // SAFETY: Caller passes valid writable Cranelift stack slots.
+    let index = unsafe { *idx_ptr as usize };
+    let source_val = JsValue::from_bits(source_bits);
+    let (status, next_idx, out_val) = with_ctx_vm_op(
+        ctx,
+        (ITER_STEP_OBJECT, index, JsValue::undefined()),
+        pc,
+        &[source_val],
+        |vm, _proto_id| {
+            let Some(h) = source_val.as_handle() else {
+                return Ok((ITER_STEP_OBJECT, index, JsValue::undefined()));
+            };
+            if vm.array_props_len > 0 && vm.array_props.contains_key(&h)
+                || !vm.instance_protos.is_empty() && vm.instance_protos.contains_key(&h)
+            {
+                return Ok((ITER_STEP_OBJECT, index, JsValue::undefined()));
+            }
+            match kind {
+                FAST_ITER_MAP => {
+                    let pair = vm
+                        .heap
+                        .map(h)
+                        .and_then(|m| m.entries.next_from(index).map(|(n, &e)| (n, e)));
+                    if let Some((next, (k, v))) = pair {
+                        let arr = vm
+                            .heap
+                            .alloc_inline_array_bits(&[k.to_bits(), v.to_bits()])?;
+                        Ok((ITER_STEP_VALUE, next, JsValue::from_handle(arr)))
+                    } else {
+                        Ok((ITER_STEP_DONE, index, JsValue::undefined()))
+                    }
+                }
+                FAST_ITER_SET => {
+                    let elem = vm
+                        .heap
+                        .js_set(h)
+                        .and_then(|s| s.entries.next_from(index).map(|(n, &v)| (n, v)));
+                    if let Some((next, v)) = elem {
+                        Ok((ITER_STEP_VALUE, next, v))
+                    } else {
+                        Ok((ITER_STEP_DONE, index, JsValue::undefined()))
+                    }
+                }
+                _ => Ok((ITER_STEP_OBJECT, index, JsValue::undefined())),
+            }
+        },
+    );
+    // SAFETY: Caller passes valid writable Cranelift stack slots.
+    unsafe {
+        *idx_ptr = next_idx as u32;
+        *out_ptr = out_val.to_bits();
+    }
+    status
+}
 
 /// Runs one `OpCode::IteratorNext` step and writes its value to `out`.
 ///

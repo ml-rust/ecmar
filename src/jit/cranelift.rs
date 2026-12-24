@@ -74,6 +74,8 @@ const STRING_HANDLE_PREFIX: i64 = 0xfffd_0000_u32 as i64;
 const OBJECT_HANDLE_PREFIX: i64 = 0xfffd_0001_u32 as i64;
 pub(super) const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
 const FUNCTION_HANDLE_PREFIX: i64 = 0xfffd_0003_u32 as i64;
+pub(super) const MAP_HANDLE_PREFIX: i64 = 0xfffd_0006_u32 as i64;
+pub(super) const SET_HANDLE_PREFIX: i64 = 0xfffd_0007_u32 as i64;
 const TYPED_ARRAY_HANDLE_PREFIX: i64 =
     0xfffd_0000_u32 as i64 | (crate::value::HeapKind::TypedArray as u8 as i64);
 const BIGINT_HANDLE_PREFIX: i64 =
@@ -1203,6 +1205,8 @@ struct HelperSigs {
     call_spread: SigRef,
     alloc_rest_array: SigRef,
     alloc_ctor_instance: SigRef,
+    materialize_iter: SigRef,
+    collection_iter_next: SigRef,
 }
 
 impl HelperSigs {
@@ -1410,6 +1414,14 @@ impl HelperSigs {
             alloc_rest_array: builder
                 .import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
             alloc_ctor_instance: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
+            materialize_iter: builder.import_signature(mk(
+                &[ptr_ty, types::I32, types::I64, types::I32],
+                types::I64,
+            )),
+            collection_iter_next: builder.import_signature(mk(
+                &[ptr_ty, types::I32, types::I64, ptr_ty, ptr_ty, types::I32],
+                types::I32,
+            )),
             context_op: builder.import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I32)),
             make_closure: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             load_new_target: builder.import_signature(mk(&[ptr_ty], types::I64)),
@@ -1431,6 +1443,126 @@ struct LocalTaEntry {
 
 type ColdExitCache =
     std::cell::RefCell<std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct FastIterSlot {
+    pub(super) iter_reg: u16,
+    pub(super) kind_var: Variable,
+    pub(super) arr_var: Variable,
+    pub(super) idx_var: Variable,
+}
+
+const MAX_FAST_ITER_SLOTS: usize = 4;
+
+/// Returns registers written solely by non-async `GetIterator` and read only by
+/// `IteratorNext`, `GetPropIc("return")`, or `CallMethod(this = iter)`.
+fn collect_fast_iter_regs(proto: &FunctionProto) -> Vec<u16> {
+    let mut candidates: Vec<u16> = Vec::new();
+    for op in proto.code.iter() {
+        if let OpCode::GetIterator {
+            dst,
+            is_async: false,
+            ..
+        } = *op
+            && !candidates.contains(&dst)
+        {
+            if candidates.len() >= MAX_FAST_ITER_SLOTS {
+                break;
+            }
+            candidates.push(dst);
+        }
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let all_mask = RegSet::fill_all(proto.reg_count as usize);
+    let mut uses = RegSet::new(proto.reg_count as usize);
+    let mut defs = RegSet::new(proto.reg_count as usize);
+    let mut disallowed: Vec<u16> = Vec::new();
+    for op in proto.code.iter() {
+        uses.clear();
+        defs.clear();
+        op_use_def(*op, &all_mask, &mut uses, &mut defs);
+        match *op {
+            OpCode::GetIterator {
+                dst,
+                src,
+                is_async: false,
+            } => {
+                if candidates.contains(&src) && !disallowed.contains(&src) {
+                    disallowed.push(src);
+                }
+                for r in defs.iter_ones() {
+                    let r = r as u16;
+                    if r != dst && candidates.contains(&r) && !disallowed.contains(&r) {
+                        disallowed.push(r);
+                    }
+                }
+            }
+            OpCode::IteratorNext { dst, iter, val } => {
+                if candidates.contains(&dst) && !disallowed.contains(&dst) {
+                    disallowed.push(dst);
+                }
+                if candidates.contains(&val) && !disallowed.contains(&val) {
+                    disallowed.push(val);
+                }
+                let _ = iter;
+            }
+            OpCode::GetPropIc {
+                dst, obj, name_idx, ..
+            } => {
+                if candidates.contains(&dst) && !disallowed.contains(&dst) {
+                    disallowed.push(dst);
+                }
+                let is_return = matches!(
+                    proto.constants.get(name_idx as usize),
+                    Some(Constant::String(s)) if s.as_ref() == "return"
+                );
+                if !is_return && candidates.contains(&obj) && !disallowed.contains(&obj) {
+                    disallowed.push(obj);
+                }
+            }
+            OpCode::CallMethod {
+                dst,
+                this_reg,
+                callee,
+                base,
+                argc,
+                ..
+            } => {
+                if candidates.contains(&dst) && !disallowed.contains(&dst) {
+                    disallowed.push(dst);
+                }
+                if candidates.contains(&callee) && !disallowed.contains(&callee) {
+                    disallowed.push(callee);
+                }
+                for i in 0..argc {
+                    let r = base.saturating_add(i);
+                    if candidates.contains(&r) && !disallowed.contains(&r) {
+                        disallowed.push(r);
+                    }
+                }
+                let _ = this_reg;
+            }
+            _ => {
+                for r in uses.iter_ones() {
+                    let r = r as u16;
+                    if candidates.contains(&r) && !disallowed.contains(&r) {
+                        disallowed.push(r);
+                    }
+                }
+                for r in defs.iter_ones() {
+                    let r = r as u16;
+                    if candidates.contains(&r) && !disallowed.contains(&r) {
+                        disallowed.push(r);
+                    }
+                }
+            }
+        }
+    }
+    candidates.retain(|r| !disallowed.contains(r));
+    candidates
+}
 
 struct IrState<'a> {
     proto: &'a FunctionProto,
@@ -1460,6 +1592,7 @@ struct IrState<'a> {
     active_loop_range: Cell<Option<(usize, usize)>>,
     active_loop_idx: Cell<Option<usize>>,
     hoisted_ta_vars: Vec<Vec<HoistedTaSlot>>,
+    fast_iters: Vec<FastIterSlot>,
     local_ta_cache: std::cell::RefCell<Vec<LocalTaEntry>>,
     shape_facts: std::cell::RefCell<std::collections::HashMap<Value, KnownObjFact>>,
     block_pred_counts: Vec<u32>,
@@ -1686,8 +1819,50 @@ impl<'a> IrState<'a> {
         let _ = builder;
     }
 
+    #[inline]
+    pub(super) fn fast_iter(&self, reg: u16) -> Option<FastIterSlot> {
+        self.fast_iters.iter().copied().find(|s| s.iter_reg == reg)
+    }
+
     fn flush_exit_state(&self, builder: &mut FunctionBuilder<'_>) {
         self.flush_fuel(builder);
+        if self.fast_iters.is_empty() {
+            return;
+        }
+        let regs_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        let mat_fn = self.load_helper_fn(builder, offset_of!(JitHelpers, materialize_iter));
+        for &slot in &self.fast_iters {
+            let kind = builder.use_var(slot.kind_var);
+            let is_active = builder.ins().icmp_imm_s(IntCC::NotEqual, kind, 0);
+            let mat_blk = builder.create_block();
+            let next_blk = builder.create_block();
+            builder.ins().brif(is_active, mat_blk, &[], next_blk, &[]);
+            builder.switch_to_block(mat_blk);
+            let kind_u32 = builder.ins().uextend(types::I32, kind);
+            let arr_v = builder.use_var(slot.arr_var);
+            let idx_v = builder.use_var(slot.idx_var);
+            let call = builder.ins().call_indirect(
+                self.sigs.materialize_iter,
+                mat_fn,
+                &[self.ctx_ptr, kind_u32, arr_v, idx_v],
+            );
+            let iter_v = *builder.inst_results(call).first().unwrap_or(&arr_v);
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                iter_v,
+                regs_ptr,
+                i32::from(slot.iter_reg) * 8,
+            );
+            let zero_i8 = builder.ins().iconst(types::I8, 0);
+            builder.def_var(slot.kind_var, zero_i8);
+            builder.ins().jump(next_blk, &[]);
+            builder.switch_to_block(next_blk);
+        }
     }
 
     fn store_resume_pc(&self, builder: &mut FunctionBuilder<'_>, pc: Value) {
@@ -3577,6 +3752,20 @@ fn build_ir<'a>(
     let tmp_f64_b = builder.declare_var(types::F64);
     let tmp_bool = builder.declare_var(types::I8);
     let tmp_i64 = builder.declare_var(types::I64);
+    let fast_iter_regs = if osr_entry.is_none() {
+        collect_fast_iter_regs(proto)
+    } else {
+        Vec::new()
+    };
+    let fast_iters: Vec<FastIterSlot> = fast_iter_regs
+        .into_iter()
+        .map(|iter_reg| FastIterSlot {
+            iter_reg,
+            kind_var: builder.declare_var(types::I8),
+            arr_var: builder.declare_var(types::I64),
+            idx_var: builder.declare_var(types::I32),
+        })
+        .collect();
 
     let argc_max = max_call_argc(&proto.code);
     let args_slot = if argc_max > 0 {
@@ -3682,6 +3871,14 @@ fn build_ir<'a>(
         .copied()
         .flatten()
         .or_else(|| blocks.get(start_pc).copied().flatten())?;
+    for slot in &fast_iters {
+        let z8 = builder.ins().iconst(types::I8, 0);
+        let z32 = builder.ins().iconst(types::I32, 0);
+        let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+        builder.def_var(slot.kind_var, z8);
+        builder.def_var(slot.arr_var, undef);
+        builder.def_var(slot.idx_var, z32);
+    }
     builder.ins().jump(start_block, &[]);
 
     let state = IrState {
@@ -3716,6 +3913,7 @@ fn build_ir<'a>(
         active_loop_range: Cell::new(None),
         active_loop_idx: Cell::new(None),
         hoisted_ta_vars,
+        fast_iters,
         local_ta_cache: std::cell::RefCell::new(Vec::new()),
         shape_facts: std::cell::RefCell::new(std::collections::HashMap::new()),
         block_pred_counts,
@@ -9030,6 +9228,16 @@ fn emit_get_prop(
     name_idx: u16,
     ic_idx: u16,
 ) -> Option<bool> {
+    if let Some(slot) = state.fast_iter(obj)
+        && matches!(
+            state.proto.constants.get(name_idx as usize),
+            Some(Constant::String(s)) if s.as_ref() == "return"
+        )
+    {
+        return runtime_ops::emit_fast_iter_get_return(
+            builder, state, pc, dst, obj, name_idx, ic_idx, slot,
+        );
+    }
     let obj_v = state.read_reg(builder, obj, pc)?;
     let ic = state.proto.ic_slot(ic_idx as usize);
     let raw_ic_entries = ic.map(|ic| ic.entries()).unwrap_or(&[]);

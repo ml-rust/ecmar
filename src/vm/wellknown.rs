@@ -12,6 +12,7 @@ use crate::vm::Vm;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WellKnown {
     pub(crate) next: PropertyKey,
+    pub(crate) ret: PropertyKey,
     pub(crate) done: PropertyKey,
     pub(crate) value: PropertyKey,
     pub(crate) values: PropertyKey,
@@ -43,6 +44,7 @@ impl WellKnown {
     pub(crate) fn new(atoms: &mut AtomTable) -> Self {
         Self {
             next: atoms.key("next"),
+            ret: atoms.key("return"),
             done: atoms.key("done"),
             value: atoms.key("value"),
             values: atoms.key("values"),

@@ -15,10 +15,11 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::FunctionBuilder;
 
 use super::{
-    ARRAY_HANDLE_PREFIX, FUNCTION_HANDLE_PREFIX, INLINE_PROP_SLOTS, IrState, OBJECT_HANDLE_PREFIX,
-    STRING_HANDLE_PREFIX, TAG_BOOL, TAG_EMPTY, TAG_INT, TAG_PREFIX_MASK, TAG_UNDEFINED,
-    emit_arena_kind_hdr, emit_arena_object_hdr, emit_arena_slot_addr, emit_arena_write_barrier,
-    emit_array_tag_and_data_ptr, emit_cond_branch_with_loop_edges,
+    ARRAY_HANDLE_PREFIX, FUNCTION_HANDLE_PREFIX, FastIterSlot, INLINE_PROP_SLOTS, IrState,
+    MAP_HANDLE_PREFIX, OBJECT_HANDLE_PREFIX, SET_HANDLE_PREFIX, STRING_HANDLE_PREFIX, TAG_BOOL,
+    TAG_EMPTY, TAG_INT, TAG_PREFIX_MASK, TAG_UNDEFINED, emit_arena_kind_hdr, emit_arena_object_hdr,
+    emit_arena_slot_addr, emit_arena_write_barrier, emit_array_tag_and_data_ptr,
+    emit_cond_branch_with_loop_edges,
 };
 use crate::bytecode::OpCode;
 use crate::gc::header::{CellFlags, CellState, encode_word0, encode_word1};
@@ -29,8 +30,8 @@ use crate::heap::{
 };
 use crate::jit::ir::{ObjectLiteralInitAction, VirtualAllocKind};
 use crate::jit::runtime::{
-    ITER_STEP_DONE, ITER_STEP_OBJECT, JitAllocState, JitContext, JitHelpers, SPREAD_CALL,
-    SPREAD_DIRECT_EVAL, SPREAD_NEW,
+    FAST_ITER_ARRAY, FAST_ITER_MAP, FAST_ITER_SET, ITER_STEP_DONE, ITER_STEP_OBJECT, JitAllocState,
+    JitContext, JitHelpers, SPREAD_CALL, SPREAD_DIRECT_EVAL, SPREAD_NEW,
 };
 use crate::value::HeapKind;
 use crate::vm::{RuntimeOp, Vm};
@@ -1895,12 +1896,220 @@ fn emit_iterator_next(
 
     let old = state.read_reg(builder, site.val_reg, pc)?;
     let slow_block = builder.create_block();
+    builder.append_block_param(slow_block, types::I64);
     builder.set_cold_block(slow_block);
     let unboxed_block = builder.create_block();
     builder.append_block_param(unboxed_block, types::I64);
     builder.append_block_param(unboxed_block, types::I8);
     let object_block = builder.create_block();
+    let table_block = builder.create_block();
 
+    if let Some(slot) = state.fast_iter(iter) {
+        let kind = builder.use_var(slot.kind_var);
+        let is_fast = builder.ins().icmp_imm_s(IntCC::NotEqual, kind, 0);
+        let fast_dispatch = builder.create_block();
+        builder
+            .ins()
+            .brif(is_fast, fast_dispatch, &[], table_block, &[]);
+
+        builder.switch_to_block(fast_dispatch);
+        let src_v = builder.use_var(slot.arr_var);
+        let cur_idx = builder.use_var(slot.idx_var);
+        let intact_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, iteration_intact_ptr) as i32,
+        );
+        let intact = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), intact_ptr, 0);
+        let mat_block = builder.create_block();
+        builder.set_cold_block(mat_block);
+        let arr_fast = builder.create_block();
+        let coll_fast = builder.create_block();
+        let is_arr_kind = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, kind, i64::from(FAST_ITER_ARRAY));
+        builder
+            .ins()
+            .brif(is_arr_kind, arr_fast, &[], coll_fast, &[]);
+
+        // Fast Array index loop: zero iterator object, zero result object, pure register cursor.
+        builder.switch_to_block(arr_fast);
+        let arr_bit = builder
+            .ins()
+            .band_imm_s(intact, i64::from(Vm::ITER_INTACT_ARRAY));
+        let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, arr_bit, 0);
+        let ap_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, array_props_len_ptr) as i32,
+        );
+        let ap_len = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
+        let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
+        let arr_env_ok = builder.ins().band(arr_intact, no_props);
+        let arr_hdr_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(arr_env_ok, arr_hdr_blk, &[], mat_block, &[]);
+
+        builder.switch_to_block(arr_hdr_blk);
+        let (_arr_off, arr_hdr) =
+            emit_arena_kind_hdr(builder, state, src_v, ARRAY_HANDLE_PREFIX, mat_block);
+        let arr_len = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
+        let (is_arr, data_ptr) = emit_array_tag_and_data_ptr(builder, state, arr_hdr);
+        let len_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, arr_len, i64::from(u32::MAX as i32));
+        let ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, data_ptr, 0);
+        let dense_ok = builder.ins().band(is_arr, len_ok);
+        let dense_ok = builder.ins().band(dense_ok, ptr_ok);
+        let arr_bounds = builder.create_block();
+        builder
+            .ins()
+            .brif(dense_ok, arr_bounds, &[], mat_block, &[]);
+
+        builder.switch_to_block(arr_bounds);
+        let in_bounds = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, cur_idx, arr_len);
+        let arr_load = builder.create_block();
+        let arr_done = builder.create_block();
+        builder.ins().brif(in_bounds, arr_load, &[], arr_done, &[]);
+
+        builder.switch_to_block(arr_done);
+        let done_one = builder.ins().iconst(types::I8, 1);
+        builder.ins().jump(
+            unboxed_block,
+            &[BlockArg::Value(old), BlockArg::Value(done_one)],
+        );
+
+        builder.switch_to_block(arr_load);
+        let idx_ptr = if state.ptr_ty == types::I32 {
+            cur_idx
+        } else {
+            builder.ins().uextend(state.ptr_ty, cur_idx)
+        };
+        let elem_off = builder.ins().ishl_imm_s(idx_ptr, 3);
+        let elem_ptr = builder.ins().iadd(data_ptr, elem_off);
+        let elem = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), elem_ptr, 0);
+        let hole = builder.ins().iconst(types::I64, TAG_EMPTY);
+        let not_hole = builder.ins().icmp(IntCC::NotEqual, elem, hole);
+        let arr_commit = builder.create_block();
+        builder
+            .ins()
+            .brif(not_hole, arr_commit, &[], mat_block, &[]);
+
+        builder.switch_to_block(arr_commit);
+        let next_idx = builder.ins().iadd_imm_s(cur_idx, 1);
+        builder.def_var(slot.idx_var, next_idx);
+        let done_zero = builder.ins().iconst(types::I8, 0);
+        builder.ins().jump(
+            unboxed_block,
+            &[BlockArg::Value(elem), BlockArg::Value(done_zero)],
+        );
+
+        // Fast Map / Set step: zero iterator object, zero result object, inline Map pair.
+        builder.switch_to_block(coll_fast);
+        let is_map = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, kind, i64::from(FAST_ITER_MAP));
+        let map_mask = builder
+            .ins()
+            .iconst(types::I8, i64::from(Vm::ITER_INTACT_MAP));
+        let set_mask = builder
+            .ins()
+            .iconst(types::I8, i64::from(Vm::ITER_INTACT_SET));
+        let need_mask = builder.ins().select(is_map, map_mask, set_mask);
+        let coll_bit = builder.ins().band(intact, need_mask);
+        let coll_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, coll_bit, 0);
+        let coll_step = builder.create_block();
+        builder
+            .ins()
+            .brif(coll_intact, coll_step, &[], mat_block, &[]);
+
+        builder.switch_to_block(coll_step);
+        let idx_slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 4, 2));
+        let out_slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let idx_slot_ptr = builder.ins().stack_addr(state.ptr_ty, idx_slot, 0);
+        let out_slot_ptr = builder.ins().stack_addr(state.ptr_ty, out_slot, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), cur_idx, idx_slot_ptr, 0);
+        let kind_u32 = builder.ins().uextend(types::I32, kind);
+        let pc_v = imm32(builder, pc);
+        let coll_status = call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, collection_iter_next),
+            state.sigs.collection_iter_next,
+            &[
+                state.ctx_ptr,
+                kind_u32,
+                src_v,
+                idx_slot_ptr,
+                out_slot_ptr,
+                pc_v,
+            ],
+        )?;
+        let is_coll_slow =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, coll_status, i64::from(ITER_STEP_OBJECT));
+        let coll_ok = builder.create_block();
+        builder
+            .ins()
+            .brif(is_coll_slow, mat_block, &[], coll_ok, &[]);
+
+        builder.switch_to_block(coll_ok);
+        let next_coll_idx =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), idx_slot_ptr, 0);
+        let coll_out = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), out_slot_ptr, 0);
+        builder.def_var(slot.idx_var, next_coll_idx);
+        let coll_done =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, coll_status, i64::from(ITER_STEP_DONE));
+        let coll_val = builder.ins().select(coll_done, old, coll_out);
+        builder.ins().jump(
+            unboxed_block,
+            &[BlockArg::Value(coll_val), BlockArg::Value(coll_done)],
+        );
+
+        // Cold materialization: turn `(kind, src_v, cur_idx)` into a real `JsIterator`.
+        builder.switch_to_block(mat_block);
+        let mat_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, materialize_iter));
+        let mat_kind = builder.ins().uextend(types::I32, kind);
+        let mat_call = builder.ins().call_indirect(
+            state.sigs.materialize_iter,
+            mat_fn,
+            &[state.ctx_ptr, mat_kind, src_v, cur_idx],
+        );
+        let mat_iter = *builder.inst_results(mat_call).first()?;
+        let zero_i8 = builder.ins().iconst(types::I8, 0);
+        builder.def_var(slot.kind_var, zero_i8);
+        state.write_reg(builder, slot.iter_reg, mat_iter, pc)?;
+        builder.ins().jump(slow_block, &[BlockArg::Value(mat_iter)]);
+    } else {
+        builder.ins().jump(table_block, &[]);
+    }
+
+    builder.switch_to_block(table_block);
     // Inline fast path: `GetIterator` already decided fast vs generic once at loop entry.
     // Use the direct-mapped `FastArrayIter` cursor + dense `FAST_META_ARRAY` load;
     // holes (`TAG_EMPTY`) and arrays that gain a property bag (`FAST_META_SLOW`)
@@ -1932,9 +2141,13 @@ fn emit_iterator_next(
     );
     let slot_hit = builder.ins().icmp(IntCC::Equal, slot_iter, iter_v);
     let check_arr_block = builder.create_block();
-    builder
-        .ins()
-        .brif(slot_hit, check_arr_block, &[], slow_block, &[]);
+    builder.ins().brif(
+        slot_hit,
+        check_arr_block,
+        &[],
+        slow_block,
+        &[BlockArg::Value(iter_v)],
+    );
 
     builder.switch_to_block(check_arr_block);
     let arr_v = builder.ins().load(
@@ -1962,9 +2175,13 @@ fn emit_iterator_next(
     let dense_ok = builder.ins().band(is_arr, len_ok);
     let dense_ok = builder.ins().band(dense_ok, ptr_ok);
     let bounds_block = builder.create_block();
-    builder
-        .ins()
-        .brif(dense_ok, bounds_block, &[], slow_block, &[]);
+    builder.ins().brif(
+        dense_ok,
+        bounds_block,
+        &[],
+        slow_block,
+        &[BlockArg::Value(iter_v)],
+    );
 
     builder.switch_to_block(bounds_block);
     let in_bounds = builder
@@ -1997,9 +2214,13 @@ fn emit_iterator_next(
     let hole = builder.ins().iconst(types::I64, TAG_EMPTY);
     let not_hole = builder.ins().icmp(IntCC::NotEqual, elem, hole);
     let commit_block = builder.create_block();
-    builder
-        .ins()
-        .brif(not_hole, commit_block, &[], slow_block, &[]);
+    builder.ins().brif(
+        not_hole,
+        commit_block,
+        &[],
+        slow_block,
+        &[BlockArg::Value(iter_v)],
+    );
 
     builder.switch_to_block(commit_block);
     let next_idx = builder.ins().iadd_imm_s(cur_idx, 1);
@@ -2017,6 +2238,7 @@ fn emit_iterator_next(
 
     // Slow path: call `jit_iterator_next`.
     builder.switch_to_block(slow_block);
+    let slow_iter_v = *builder.block_params(slow_block).first()?;
     let out_slot =
         builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
     let out_ptr = builder.ins().stack_addr(state.ptr_ty, out_slot, 0);
@@ -2028,7 +2250,7 @@ fn emit_iterator_next(
         pc,
         offset_of!(JitHelpers, iterator_next),
         state.sigs.iterator_next,
-        &[state.ctx_ptr, iter_v, input_v, out_ptr, unboxed, pc_v],
+        &[state.ctx_ptr, slow_iter_v, input_v, out_ptr, unboxed, pc_v],
     )?;
     let out = builder
         .ins()
@@ -2073,6 +2295,295 @@ fn emit_iterator_next(
 
     builder.switch_to_block(object_block);
     state.write_reg(builder, dst, out, pc + 1)?;
+    Some(false)
+}
+
+/// Zero-allocation `GetIterator` fast path for ordinary dense arrays, `Map`, and `Set`.
+fn emit_get_iterator(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    src: u16,
+    is_async: bool,
+) -> Option<bool> {
+    if is_async {
+        return emit_runtime_op(
+            builder,
+            state,
+            pc,
+            RuntimeOp::GetIterator,
+            1,
+            Some(src),
+            None,
+            Some(dst),
+        );
+    }
+    let Some(slot) = state.fast_iter(dst) else {
+        return emit_runtime_op(
+            builder,
+            state,
+            pc,
+            RuntimeOp::GetIterator,
+            0,
+            Some(src),
+            None,
+            Some(dst),
+        );
+    };
+    let src_v = state.read_reg(builder, src, pc)?;
+    let ap_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, array_props_len_ptr) as i32,
+    );
+    let ap_len = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
+    let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
+
+    let check_blk = builder.create_block();
+    let arr_blk = builder.create_block();
+    let map_or_set_blk = builder.create_block();
+    let set_blk = builder.create_block();
+    let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+    let hit_blk = builder.create_block();
+    builder.append_block_param(hit_blk, types::I8);
+    let done_blk = builder.create_block();
+
+    builder.ins().brif(no_props, check_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_blk);
+    let intact_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, iteration_intact_ptr) as i32,
+    );
+    let intact = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), intact_ptr, 0);
+    let prefix = builder.ins().ushr_imm_u(src_v, 32);
+    let is_arr_prefix = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, prefix, ARRAY_HANDLE_PREFIX);
+    builder
+        .ins()
+        .brif(is_arr_prefix, arr_blk, &[], map_or_set_blk, &[]);
+
+    builder.switch_to_block(arr_blk);
+    let arr_bit = builder
+        .ins()
+        .band_imm_s(intact, i64::from(Vm::ITER_INTACT_ARRAY));
+    let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, arr_bit, 0);
+    let arr_hdr_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(arr_intact, arr_hdr_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(arr_hdr_blk);
+    let (_arr_off, arr_hdr) =
+        emit_arena_kind_hdr(builder, state, src_v, ARRAY_HANDLE_PREFIX, slow_blk);
+    let (is_dense, _data_ptr) = emit_array_tag_and_data_ptr(builder, state, arr_hdr);
+    let arr_kind_v = builder.ins().iconst(types::I8, i64::from(FAST_ITER_ARRAY));
+    builder.ins().brif(
+        is_dense,
+        hit_blk,
+        &[BlockArg::Value(arr_kind_v)],
+        slow_blk,
+        &[],
+    );
+
+    builder.switch_to_block(map_or_set_blk);
+    let is_map_prefix = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, prefix, MAP_HANDLE_PREFIX);
+    let map_chk = builder.create_block();
+    builder
+        .ins()
+        .brif(is_map_prefix, map_chk, &[], set_blk, &[]);
+
+    builder.switch_to_block(map_chk);
+    let map_bit = builder
+        .ins()
+        .band_imm_s(intact, i64::from(Vm::ITER_INTACT_MAP));
+    let map_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, map_bit, 0);
+    let map_kind_v = builder.ins().iconst(types::I8, i64::from(FAST_ITER_MAP));
+    builder.ins().brif(
+        map_intact,
+        hit_blk,
+        &[BlockArg::Value(map_kind_v)],
+        slow_blk,
+        &[],
+    );
+
+    builder.switch_to_block(set_blk);
+    let is_set_prefix = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, prefix, SET_HANDLE_PREFIX);
+    let set_bit = builder
+        .ins()
+        .band_imm_s(intact, i64::from(Vm::ITER_INTACT_SET));
+    let set_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, set_bit, 0);
+    let set_ok = builder.ins().band(is_set_prefix, set_intact);
+    let set_kind_v = builder.ins().iconst(types::I8, i64::from(FAST_ITER_SET));
+    builder.ins().brif(
+        set_ok,
+        hit_blk,
+        &[BlockArg::Value(set_kind_v)],
+        slow_blk,
+        &[],
+    );
+
+    builder.switch_to_block(hit_blk);
+    let kind_v = *builder.block_params(hit_blk).first()?;
+    let zero_i32 = builder.ins().iconst(types::I32, 0);
+    builder.def_var(slot.kind_var, kind_v);
+    builder.def_var(slot.arr_var, src_v);
+    builder.def_var(slot.idx_var, zero_i32);
+    state.write_reg(builder, dst, src_v, pc + 1)?;
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(slow_blk);
+    let zero_i8 = builder.ins().iconst(types::I8, 0);
+    builder.def_var(slot.kind_var, zero_i8);
+    let op_v = imm32(builder, RuntimeOp::GetIterator as u32);
+    let imm_v = imm32(builder, 0);
+    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+    let pc_v = imm32(builder, pc);
+    let slow_iter = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, runtime_op),
+        state.sigs.runtime_op,
+        &[state.ctx_ptr, op_v, imm_v, src_v, undef_v, pc_v],
+    )?;
+    state.write_reg(builder, dst, slow_iter, pc + 1)?;
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(done_blk);
+    Some(false)
+}
+
+/// Fast path for `GetPropIc(iter, "return")` on a non-allocated iterator slot.
+///
+/// When the corresponding `ITER_INTACT_*` bit is set and `array_props_len == 0`,
+/// `.return` is guaranteed `undefined` on the entire prototype chain. Otherwise
+/// materializes the real `JsIterator` before calling `get_prop`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_fast_iter_get_return(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    obj: u16,
+    name_idx: u16,
+    ic_idx: u16,
+    slot: FastIterSlot,
+) -> Option<bool> {
+    let kind = builder.use_var(slot.kind_var);
+    let is_fast = builder.ins().icmp_imm_s(IntCC::NotEqual, kind, 0);
+    let check_intact = builder.create_block();
+    let mat_blk = builder.create_block();
+    builder.set_cold_block(mat_blk);
+    let fast_undef = builder.create_block();
+    let slow_blk = builder.create_block();
+    builder.append_block_param(slow_blk, types::I64);
+    builder.set_cold_block(slow_blk);
+    let done_blk = builder.create_block();
+
+    let obj_v = state.read_reg(builder, obj, pc)?;
+    builder.ins().brif(
+        is_fast,
+        check_intact,
+        &[],
+        slow_blk,
+        &[BlockArg::Value(obj_v)],
+    );
+
+    builder.switch_to_block(check_intact);
+    let intact_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, iteration_intact_ptr) as i32,
+    );
+    let intact = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), intact_ptr, 0);
+    let is_arr = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, kind, i64::from(FAST_ITER_ARRAY));
+    let is_map = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, kind, i64::from(FAST_ITER_MAP));
+    let arr_m = builder
+        .ins()
+        .iconst(types::I8, i64::from(Vm::ITER_INTACT_ARRAY));
+    let map_m = builder
+        .ins()
+        .iconst(types::I8, i64::from(Vm::ITER_INTACT_MAP));
+    let set_m = builder
+        .ins()
+        .iconst(types::I8, i64::from(Vm::ITER_INTACT_SET));
+    let m23 = builder.ins().select(is_map, map_m, set_m);
+    let need_m = builder.ins().select(is_arr, arr_m, m23);
+    let bit = builder.ins().band(intact, need_m);
+    let is_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, bit, 0);
+    let ap_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, array_props_len_ptr) as i32,
+    );
+    let ap_len = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
+    let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
+    let ok = builder.ins().band(is_intact, no_props);
+    builder.ins().brif(ok, fast_undef, &[], mat_blk, &[]);
+
+    builder.switch_to_block(fast_undef);
+    let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+    state.write_reg(builder, dst, undef, pc + 1)?;
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(mat_blk);
+    let mat_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, materialize_iter));
+    let kind_u32 = builder.ins().uextend(types::I32, kind);
+    let arr_v = builder.use_var(slot.arr_var);
+    let idx_v = builder.use_var(slot.idx_var);
+    let call = builder.ins().call_indirect(
+        state.sigs.materialize_iter,
+        mat_fn,
+        &[state.ctx_ptr, kind_u32, arr_v, idx_v],
+    );
+    let mat_iter = *builder.inst_results(call).first()?;
+    let zero_i8 = builder.ins().iconst(types::I8, 0);
+    builder.def_var(slot.kind_var, zero_i8);
+    state.write_reg(builder, slot.iter_reg, mat_iter, pc)?;
+    builder.ins().jump(slow_blk, &[BlockArg::Value(mat_iter)]);
+
+    builder.switch_to_block(slow_blk);
+    let slow_iter = *builder.block_params(slow_blk).first()?;
+    let name_v = imm32(builder, u32::from(name_idx));
+    let ic_v = imm32(builder, u32::from(ic_idx));
+    let pc_v = imm32(builder, pc);
+    let ret_val = call_helper(
+        builder,
+        state,
+        pc,
+        offset_of!(JitHelpers, get_prop),
+        state.sigs.get_prop,
+        &[state.ctx_ptr, slow_iter, name_v, ic_v, pc_v],
+    )?;
+    state.write_reg(builder, dst, ret_val, pc + 1)?;
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(done_blk);
     Some(false)
 }
 
@@ -2177,16 +2688,9 @@ pub(super) fn emit(
             callee,
             args_arr,
         } => emit_call_spread(builder, state, pc, SPREAD_NEW, dst, callee, None, args_arr),
-        OpCode::GetIterator { dst, src, is_async } => emit_runtime_op(
-            builder,
-            state,
-            pc,
-            R::GetIterator,
-            u32::from(is_async),
-            Some(src),
-            None,
-            Some(dst),
-        ),
+        OpCode::GetIterator { dst, src, is_async } => {
+            emit_get_iterator(builder, state, pc, dst, src, is_async)
+        }
         OpCode::ToString { dst, src } => emit_to_string(builder, state, pc, dst, src),
         OpCode::ArrayPush { arr, val } => emit_runtime_op(
             builder,

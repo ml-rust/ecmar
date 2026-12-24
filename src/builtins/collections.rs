@@ -2376,7 +2376,9 @@ pub(crate) fn map_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ec
         MapIterKind::Keys => k,
         MapIterKind::Values => v,
         MapIterKind::Entries => {
-            let pair = vm.heap.alloc_array(vec![k, v])?;
+            let pair = vm
+                .heap
+                .alloc_inline_array_bits(&[k.to_bits(), v.to_bits()])?;
             JsValue::from_handle(pair)
         }
     };
