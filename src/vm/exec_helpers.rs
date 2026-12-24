@@ -4074,6 +4074,7 @@ impl Vm {
                         };
                         let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = slot.as_mut() {
+                            let failed = installed.is_none();
                             if let Some(new_fn) = installed {
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
@@ -4086,14 +4087,22 @@ impl Vm {
                             if res.optimize {
                                 entry.optimized = true;
                             }
+                            if failed {
+                                entry.recompile_count = u8::MAX;
+                                if entry.compiled.is_none() {
+                                    entry.disabled = true;
+                                }
+                            } else {
+                                entry.recompile_count = entry.recompile_count.saturating_add(1);
+                            }
                             entry.compiled_ic_epoch = res.ic_epoch;
-                            entry.recompile_count = entry.recompile_count.saturating_add(1);
                         } else {
+                            let disabled = installed.is_none();
                             *slot = Some(JitTableEntry {
                                 compiled: installed,
                                 tier: new_tier,
                                 deopt_count: 0,
-                                disabled: false,
+                                disabled,
                                 compiled_ic_epoch: res.ic_epoch,
                                 recompile_count: 0,
                                 optimized: res.optimize,
@@ -4114,6 +4123,7 @@ impl Vm {
                         let okey = (proto_id, entry_pc, boxed);
                         let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = self.osr_boxed_cache.get_mut(&okey) {
+                            let failed = installed.is_none();
                             if let Some(new_fn) = installed {
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
@@ -4125,17 +4135,25 @@ impl Vm {
                             if res.optimize {
                                 entry.optimized = true;
                             }
+                            if failed {
+                                entry.recompile_count = u8::MAX;
+                                if entry.compiled.is_none() {
+                                    entry.disabled = true;
+                                }
+                            } else {
+                                entry.recompile_count = entry.recompile_count.saturating_add(1);
+                            }
                             entry.compiled_ic_epoch = res.ic_epoch;
-                            entry.recompile_count = entry.recompile_count.saturating_add(1);
                         } else if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
                             < MAX_OSR_CACHE_ENTRIES
                         {
+                            let disabled = installed.is_none();
                             self.osr_boxed_cache.insert(
                                 okey,
                                 OsrCacheEntry {
                                     compiled: installed,
                                     deopt_count: 0,
-                                    disabled: false,
+                                    disabled,
                                     compiled_ic_epoch: res.ic_epoch,
                                     recompile_count: 0,
                                     optimized: res.optimize,
@@ -4149,6 +4167,7 @@ impl Vm {
                         let okey = (proto_id, entry_pc);
                         let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = self.osr_unboxed_cache.get_mut(&okey) {
+                            let failed = installed.is_none();
                             if let Some(new_fn) = installed {
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
@@ -4160,17 +4179,25 @@ impl Vm {
                             if res.optimize {
                                 entry.optimized = true;
                             }
+                            if failed {
+                                entry.recompile_count = u8::MAX;
+                                if entry.compiled.is_none() {
+                                    entry.disabled = true;
+                                }
+                            } else {
+                                entry.recompile_count = entry.recompile_count.saturating_add(1);
+                            }
                             entry.compiled_ic_epoch = res.ic_epoch;
-                            entry.recompile_count = entry.recompile_count.saturating_add(1);
                         } else if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
                             < MAX_OSR_CACHE_ENTRIES
                         {
+                            let disabled = installed.is_none();
                             self.osr_unboxed_cache.insert(
                                 okey,
                                 OsrCacheEntry {
                                     compiled: installed,
                                     deopt_count: 0,
-                                    disabled: false,
+                                    disabled,
                                     compiled_ic_epoch: res.ic_epoch,
                                     recompile_count: 0,
                                     optimized: res.optimize,
@@ -4441,12 +4468,13 @@ impl Vm {
                                 None
                             }
                         };
+                        let disabled = compiled.is_none();
                         self.osr_boxed_cache.insert(
                             key.clone(),
                             OsrCacheEntry {
                                 compiled,
                                 deopt_count: 0,
-                                disabled: false,
+                                disabled,
                                 compiled_ic_epoch: proto_ic_epoch,
                                 recompile_count: 0,
                                 optimized: false,
@@ -4530,6 +4558,8 @@ impl Vm {
                                 self.stats.jit_compile_failures += 1;
                                 if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
                                     entry.optimized = true;
+                                    entry.compiled_ic_epoch = proto_ic_epoch;
+                                    entry.recompile_count = max_recompiles;
                                 }
                             }
                         }
@@ -4612,7 +4642,7 @@ impl Vm {
                                 self.stats.jit_compile_failures += 1;
                                 if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
                                     entry.compiled_ic_epoch = proto_ic_epoch;
-                                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                    entry.recompile_count = max_recompiles;
                                 }
                             }
                         }
@@ -4845,12 +4875,13 @@ impl Vm {
                                 None
                             }
                         };
+                        let disabled = compiled.is_none();
                         self.osr_unboxed_cache.insert(
                             key,
                             OsrCacheEntry {
                                 compiled,
                                 deopt_count: 0,
-                                disabled: false,
+                                disabled,
                                 compiled_ic_epoch: proto_ic_epoch,
                                 recompile_count: 0,
                                 optimized: false,
@@ -4933,6 +4964,8 @@ impl Vm {
                                 self.stats.jit_compile_failures += 1;
                                 if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
                                     entry.optimized = true;
+                                    entry.compiled_ic_epoch = proto_ic_epoch;
+                                    entry.recompile_count = max_recompiles;
                                 }
                             }
                         }
@@ -5015,7 +5048,7 @@ impl Vm {
                                 self.stats.jit_compile_failures += 1;
                                 if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
                                     entry.compiled_ic_epoch = proto_ic_epoch;
-                                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                    entry.recompile_count = max_recompiles;
                                 }
                             }
                         }
@@ -5630,9 +5663,15 @@ impl Vm {
                         JitCodeTier::CraneliftFast
                     };
                     entry.optimized = optimize;
+                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                } else {
+                    entry.optimized = true;
+                    entry.recompile_count = max_recompiles;
+                    if entry.compiled.is_none() {
+                        entry.disabled = true;
+                    }
                 }
                 entry.compiled_ic_epoch = proto_ic_epoch;
-                entry.recompile_count = entry.recompile_count.saturating_add(1);
             }
             self.update_direct_call_target(proto_id);
             return;
@@ -5717,7 +5756,7 @@ impl Vm {
                     JitCodeTier::CraneliftFast
                 },
                 deopt_count: 0,
-                disabled: false,
+                disabled: !compiled_ok,
                 compiled_ic_epoch: proto_ic_epoch,
                 recompile_count: 0,
                 optimized: false,
@@ -10925,6 +10964,112 @@ mod code_cache_limit_tests {
             );
         }
         assert!(realm.stats().jit_cranelift_compile_ns > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_jit_unsupported_function_fails_at_most_once() -> EcmaResult<()> {
+        let cfg = VmConfig {
+            sync_jit: true,
+            baseline_threshold: u32::MAX,
+            hot_threshold: 4,
+            jit_loop_free_threshold: 4,
+            ..VmConfig::default()
+        };
+        let mut realm = crate::Realm::with_config(cfg)?;
+        let src = r#"
+            function g(x) { return x; }
+            function unsupported(x) {
+                let s = x;
+                for (let i = 0; i < 4; i++) {
+                    s = g(s);
+                }
+                with ({ a: 1 }) {
+                    s += a;
+                }
+                return s;
+            }
+            let acc = 0;
+            for (let i = 0; i < 1000; i++) {
+                acc += unsupported(i);
+            }
+            acc;
+        "#;
+        let _ = realm.eval(src)?;
+        let failures_after_first = realm.stats().jit_compile_failures;
+        assert!(
+            failures_after_first <= 2,
+            "expected at most 2 compile failures (whole-fn + OSR) for unsupported fn, got {failures_after_first}"
+        );
+        let _ = realm.eval("for (let i = 0; i < 1000; i++) { acc += unsupported(i); } acc;")?;
+        assert_eq!(
+            realm.stats().jit_compile_failures,
+            failures_after_first,
+            "unsupported fn must not retry compilation on subsequent calls"
+        );
+
+        // Also verify that a tier-up failure on an existing JitTableEntry with
+        // compiled.is_some() sets optimized = true and max_recompiles so
+        // repeated maybe_compile_native_jit calls never retry.
+        let pid = realm
+            .vm()
+            .protos
+            .iter()
+            .position(|p| p.name.as_deref() == Some("unsupported"))
+            .expect("unsupported proto");
+        let existing = realm.vm().jit_table.get(pid).and_then(Option::as_ref);
+        let baseline_fn = {
+            let mut realm2 = crate::Realm::with_config(VmConfig {
+                sync_jit: true,
+                baseline_threshold: u32::MAX,
+                hot_threshold: 4,
+                jit_loop_free_threshold: 4,
+                ..VmConfig::default()
+            })?;
+            let _ = realm2.eval(
+                "function ok(x) { let s = x; for (let i = 0; i < 2; i++) s += i; return s; } for (let i = 0; i < 20; i++) ok(i);",
+            )?;
+            let ok_pid = realm2
+                .vm()
+                .protos
+                .iter()
+                .position(|p| p.name.as_deref() == Some("ok"))
+                .expect("ok proto");
+            realm2.vm().jit_table[ok_pid]
+                .as_ref()
+                .and_then(|e| e.compiled.clone())
+        };
+        assert!(existing.is_none_or(|e| e.compiled.is_none() && e.disabled));
+        if let Some(dummy_fn) = baseline_fn {
+            let vm = realm.vm_mut();
+            if vm.jit_table.len() <= pid {
+                vm.jit_table.resize_with(pid + 1, || None);
+            }
+            vm.jit_table[pid] = Some(JitTableEntry {
+                compiled: Some(dummy_fn),
+                tier: JitCodeTier::CraneliftFast,
+                deopt_count: 0,
+                disabled: false,
+                compiled_ic_epoch: vm.protos[pid].ic_epoch,
+                recompile_count: 0,
+                optimized: false,
+                fast_execs: 1_000_000,
+                bg_pending: false,
+                used: true,
+            });
+            let before = vm.stats.jit_compile_failures;
+            for _ in 0..1000 {
+                vm.maybe_compile_native_jit(pid as u32);
+            }
+            assert_eq!(
+                vm.stats.jit_compile_failures,
+                before + 1,
+                "tier-up failure must not retry on subsequent calls"
+            );
+            let entry = vm.jit_table[pid].as_ref().expect("entry");
+            assert!(entry.optimized);
+            assert!(entry.recompile_count >= MAX_JIT_RECOMPILES);
+        }
         Ok(())
     }
 }
