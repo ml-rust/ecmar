@@ -45,7 +45,7 @@ pub(crate) fn install_intl(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> 
         .heap
         .define_property(intl, "supportedValuesOf", sv, fn_desc, &mut vm.shapes)?;
 
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() {
         let desc = vm.heap.alloc_string("IntlLegacyConstructedSymbol")?;
         if let Ok(sym_val) = vm.call_value(sym_ctor, JsValue::undefined(), &[desc])
             && sym_val
@@ -61,7 +61,7 @@ pub(crate) fn install_intl(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> 
     formatters::install(vm, intl, object_proto)?;
     segmenter::install(vm, intl, object_proto)?;
 
-    vm.globals.insert("Intl".into(), JsValue::from_handle(intl));
+    vm.cur_realm.globals.insert("Intl".into(), JsValue::from_handle(intl));
     Ok(())
 }
 
@@ -81,7 +81,7 @@ impl crate::property::HostData for IntlFallbackSymbol {
 
 /// Returns `%Intl%.[[FallbackSymbol]]` (`IntlLegacyConstructedSymbol`).
 pub(crate) fn fallback_symbol(vm: &Vm) -> Option<JsValue> {
-    let intl_h = vm.globals.get("Intl").copied()?.as_handle()?;
+    let intl_h = vm.cur_realm.globals.get("Intl").copied()?.as_handle()?;
     Some(vm.heap.host_data::<IntlFallbackSymbol>(intl_h)?.0)
 }
 
@@ -91,8 +91,8 @@ pub(crate) fn fallback_symbol_key(vm: &mut Vm) -> Option<String> {
     let sym_val = if let Some(existing) = fallback_symbol(vm) {
         existing
     } else {
-        let intl_h = vm.globals.get("Intl").copied()?.as_handle()?;
-        let sym_ctor = vm.globals.get("Symbol").copied()?;
+        let intl_h = vm.cur_realm.globals.get("Intl").copied()?.as_handle()?;
+        let sym_ctor = vm.cur_realm.globals.get("Symbol").copied()?;
         let desc = vm.heap.alloc_string("IntlLegacyConstructedSymbol").ok()?;
         let sym_val = vm
             .call_value(sym_ctor, JsValue::undefined(), &[desc])
@@ -113,7 +113,7 @@ pub(crate) fn fallback_symbol_key(vm: &mut Vm) -> Option<String> {
 
 /// Defines `[Symbol.toStringTag]` on `target` with `{ writable: false, enumerable: false, configurable: true }`.
 pub(crate) fn set_to_string_tag(vm: &mut Vm, target: Handle, tag: &str) -> EcmaResult<()> {
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
         && tag_sym
             .as_handle()
@@ -142,7 +142,7 @@ pub(crate) fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32)
     let bag = match vm.native_props.get(&nid).copied() {
         Some(b) => b,
         None => {
-            let b = vm.heap.alloc_object(vm.object_proto)?;
+            let b = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
             vm.native_props.insert(nid, b);
             vm.mark_native_prop_dirty(nid);
             b
@@ -332,7 +332,7 @@ where
 
 /// Allocates a `{ type, value }` object used by `formatToParts`.
 pub(crate) fn make_part(vm: &mut Vm, kind: &str, value: &str) -> EcmaResult<JsValue> {
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let k = vm.heap.alloc_string(kind)?;
     let v = vm.heap.alloc_string(value)?;
     let _ = vm.heap.set_property(obj, "type", k, &mut vm.shapes)?;
@@ -457,7 +457,7 @@ pub(crate) fn parse_requested_locales(vm: &mut Vm, arg: JsValue) -> EcmaResult<V
             .as_handle()
             .is_some_and(|h| matches!(h.kind(), HeapKind::Symbol | HeapKind::BigInt));
     let target = if is_primitive {
-        if let Some(obj_ctor) = vm.globals.get("Object").copied() {
+        if let Some(obj_ctor) = vm.cur_realm.globals.get("Object").copied() {
             let saved_nt = vm.active_new_target.take();
             let res = vm.call_value(obj_ctor, JsValue::undefined(), &[arg]);
             vm.active_new_target = saved_nt;

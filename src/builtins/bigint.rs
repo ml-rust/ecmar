@@ -109,7 +109,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
-    vm.globals.insert("BigInt".into(), ctor);
+    vm.cur_realm.globals.insert("BigInt".into(), ctor);
     Ok(())
 }
 

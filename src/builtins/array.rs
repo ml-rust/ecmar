@@ -129,7 +129,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         }
     }
     if let Some(ctor_h) = ctor.as_handle()
-        && let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
         && species_sym
             .as_handle()
@@ -157,7 +157,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let attrs = crate::property::PropertyAttributes::new(false, false, true);
         vm.define_accessor(ctor_h, &species_key, Some(species_getter), None, attrs)?;
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(unscop_sym) = vm.get_property(sym_ctor, "unscopables")
         && unscop_sym
             .as_handle()
@@ -221,7 +221,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "constructor", ctor, ctor_desc, &mut vm.shapes)?;
-    vm.globals.insert("Array".into(), ctor);
+    vm.cur_realm.globals.insert("Array".into(), ctor);
     Ok(())
 }
 
@@ -1529,7 +1529,7 @@ fn to_number_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
     if is_primitive_value(val) {
         return to_number_primitive(vm, val);
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
         && to_prim_sym
             .as_handle()
@@ -1669,13 +1669,13 @@ fn array_species_create(
         return Ok(None);
     }
     let default_ctor = vm
-        .globals
+        .cur_realm.globals
         .get("Array")
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let mut ctor = vm.get_property(original_array, "constructor")?;
     if !is_primitive_value(ctor)
-        && let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        && let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
         && species_sym
             .as_handle()
@@ -1717,7 +1717,7 @@ fn create_data_property_or_throw(
     };
     let attrs = crate::property::PropertyAttributes::new(true, true, true);
     if h.kind() == HeapKind::Proxy {
-        let desc_h = vm.heap.alloc_object(vm.object_proto)?;
+        let desc_h = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
         vm.define_property(desc_h, "value", val, attrs)?;
         vm.define_property(desc_h, "writable", JsValue::from_bool(true), attrs)?;
         vm.define_property(desc_h, "enumerable", JsValue::from_bool(true), attrs)?;
@@ -4229,14 +4229,14 @@ fn to_object_value(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
         None
     };
     if let Some(name) = ctor_name
-        && let Some(ctor) = vm.globals.get(name).copied()
+        && let Some(ctor) = vm.cur_realm.globals.get(name).copied()
     {
         return vm.exec_new_with_target(ctor, &[val], None);
     }
     if val
         .as_handle()
         .is_some_and(|h| matches!(h.kind(), HeapKind::Symbol | HeapKind::BigInt))
-        && let Some(obj_ctor) = vm.globals.get("Object").copied()
+        && let Some(obj_ctor) = vm.cur_realm.globals.get("Object").copied()
     {
         return vm.call_value(obj_ctor, JsValue::undefined(), &[val]);
     }

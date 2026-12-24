@@ -249,10 +249,10 @@ impl Vm {
         MODULE_EVAL_ERRORS.with(|map| {
             map.borrow_mut().remove(&(vm_id, url.to_owned()));
         });
-        self.modules.remove(&format!("{url}\0defer"));
-        self.modules.remove(&format!("{url}\0ns"));
-        self.modules.remove(&format!("{url}\0eval_err"));
-        self.modules.remove(url).is_some()
+        self.cur_realm.modules.remove(&format!("{url}\0defer"));
+        self.cur_realm.modules.remove(&format!("{url}\0ns"));
+        self.cur_realm.modules.remove(&format!("{url}\0eval_err"));
+        self.cur_realm.modules.remove(url).is_some()
     }
 
     /// Evicts all cached ES modules whose resolved URL starts with `prefix` (e.g. a torn-down
@@ -272,12 +272,14 @@ impl Vm {
                 .retain(|(id, url), _| *id != vm_id || !url.starts_with(prefix));
         });
         let before = self
+            .cur_realm
             .modules
             .keys()
             .filter(|url| !url.contains('\0'))
             .count();
-        self.modules.retain(|url, _| !url.starts_with(prefix));
+        self.cur_realm.modules.retain(|url, _| !url.starts_with(prefix));
         let after = self
+            .cur_realm
             .modules
             .keys()
             .filter(|url| !url.contains('\0'))
@@ -298,18 +300,19 @@ impl Vm {
             map.borrow_mut().retain(|(id, _), _| *id != vm_id);
         });
         let count = self
+            .cur_realm
             .modules
             .keys()
             .filter(|url| !url.contains('\0'))
             .count();
-        self.modules.clear();
+        self.cur_realm.modules.clear();
         count
     }
 
     /// Purges thread-local module metadata left over when a previous `Vm` at the same
     /// address was dropped without clearing `self.modules`.
     fn purge_stale_module_tls(&self) {
-        if self.modules.is_empty() {
+        if self.cur_realm.modules.is_empty() {
             let vm_id = std::ptr::from_ref(self) as usize;
             MODULE_EXPORT_META.with(|map| {
                 map.borrow_mut().retain(|(id, _), _| *id != vm_id);
@@ -327,7 +330,7 @@ impl Vm {
     /// actually holds an entry for `resolved`, preventing cross-VM address-reuse collisions.
     fn get_module_eval_error(&mut self, resolved: &str) -> Option<(EcmaError, Option<JsValue>)> {
         self.purge_stale_module_tls();
-        if !self.modules.contains_key(resolved) {
+        if !self.cur_realm.modules.contains_key(resolved) {
             return None;
         }
         let vm_id = std::ptr::from_ref(self) as usize;
@@ -463,7 +466,7 @@ impl Vm {
             return Ok(());
         }
         let vm_id = std::ptr::from_ref(self) as usize;
-        if self.modules.contains_key(resolved)
+        if self.cur_realm.modules.contains_key(resolved)
             || MODULE_EVALUATING.with(|set| set.borrow().contains(&(vm_id, resolved.to_owned())))
         {
             return Ok(());
@@ -516,11 +519,11 @@ impl Vm {
         raw_ns: Handle,
     ) -> EcmaResult<Handle> {
         let ns_key = format!("{resolved}\0ns");
-        if let Some(existing) = self.modules.get(&ns_key).copied() {
+        if let Some(existing) = self.cur_realm.modules.get(&ns_key).copied() {
             return Ok(existing);
         }
         let proxy_h = self.alloc_module_namespace(resolved, raw_ns)?;
-        self.modules.insert(ns_key, proxy_h);
+        self.cur_realm.modules.insert(ns_key, proxy_h);
         Ok(proxy_h)
     }
 
@@ -561,7 +564,7 @@ impl Vm {
         }
         self.heap.prevent_extensions(target_h);
 
-        let handler_h = self.heap.alloc_object(self.object_proto)?;
+        let handler_h = self.heap.alloc_object(self.cur_realm.object_proto)?;
         let roots_ns = [JsValue::from_handle(target_h), JsValue::from_handle(raw_ns)];
 
         // get trap
@@ -811,7 +814,7 @@ impl Vm {
             }
             return Err((EvalPhase::Runtime, err));
         }
-        if let Some(existing) = self.modules.get(&resolved).copied() {
+        if let Some(existing) = self.cur_realm.modules.get(&resolved).copied() {
             return Ok((resolved, existing));
         }
         let source = {
@@ -859,7 +862,7 @@ impl Vm {
             .map_err(|e| (EvalPhase::Resolution, e))?;
         self.purge_stale_module_tls();
         let defer_key = format!("{resolved}\0defer");
-        if let Some(existing) = self.modules.get(&defer_key).copied() {
+        if let Some(existing) = self.cur_realm.modules.get(&defer_key).copied() {
             return Ok((resolved, existing));
         }
         let source = loader
@@ -891,7 +894,7 @@ impl Vm {
         let proxy_h = self
             .alloc_deferred_namespace(resolved.clone(), source, import_type.map(str::to_owned))
             .map_err(|e| (EvalPhase::Runtime, e))?;
-        self.modules.insert(defer_key, proxy_h);
+        self.cur_realm.modules.insert(defer_key, proxy_h);
         Ok((resolved, proxy_h))
     }
 
@@ -909,7 +912,7 @@ impl Vm {
         if MODULE_EVALUATING.with(|set| set.borrow().contains(&(vm_id, resolved.to_owned()))) {
             return false;
         }
-        if self.modules.contains_key(resolved) {
+        if self.cur_realm.modules.contains_key(resolved) {
             return true;
         }
         if import_type.is_some() {
@@ -1018,7 +1021,7 @@ impl Vm {
         }
         self.heap.prevent_extensions(target_h);
 
-        let handler_h = self.heap.alloc_object(self.object_proto)?;
+        let handler_h = self.heap.alloc_object(self.cur_realm.object_proto)?;
         let target_root = [JsValue::from_handle(target_h)];
 
         // get trap
@@ -1248,7 +1251,7 @@ impl Vm {
             }
             return Err((EvalPhase::Runtime, err));
         }
-        if let Some(existing) = self.modules.get(resolved).copied() {
+        if let Some(existing) = self.cur_realm.modules.get(resolved).copied() {
             return Ok(existing);
         }
         MODULE_EVAL_ERRORS.with(|map| {
@@ -1259,9 +1262,9 @@ impl Vm {
         // so cyclic imports share the exact same live namespace object.
         let ns_handle = self
             .heap
-            .alloc_object(self.object_proto)
+            .alloc_object(self.cur_realm.object_proto)
             .map_err(|e| (EvalPhase::Runtime, e))?;
-        self.modules.insert(resolved.to_owned(), ns_handle);
+        self.cur_realm.modules.insert(resolved.to_owned(), ns_handle);
 
         MODULE_EVALUATING.with(|set| {
             set.borrow_mut().insert((vm_id, resolved.to_owned()));
@@ -1324,7 +1327,7 @@ impl Vm {
                         .set_context_slot(mod_ctx, (2 + i) as u16, JsValue::from_handle(h));
             }
 
-            let prev_url = self.current_module_url.replace(resolved.to_owned());
+            let prev_url = self.cur_realm.current_module_url.replace(resolved.to_owned());
             let is_async = self
                 .protos
                 .get(entry_pid as usize)
@@ -1350,7 +1353,7 @@ impl Vm {
                 }
                 Err(_) => Ok(()),
             };
-            self.current_module_url = prev_url;
+            self.cur_realm.current_module_url = prev_url;
             run_res.map_err(|e| (EvalPhase::Runtime, e))?;
             drain_res.map_err(|e| (EvalPhase::Runtime, e))?;
             self.evict_script_cache_over_cap();
@@ -1382,7 +1385,7 @@ impl Vm {
             if phase == EvalPhase::Runtime {
                 let exc_val = self.pending_exception;
                 if let Some(h) = exc_val.and_then(JsValue::as_handle) {
-                    self.modules.insert(format!("{resolved}\0eval_err"), h);
+                    self.cur_realm.modules.insert(format!("{resolved}\0eval_err"), h);
                 }
                 MODULE_EVAL_ERRORS.with(|map| {
                     map.borrow_mut()
@@ -1392,7 +1395,7 @@ impl Vm {
                 MODULE_EXPORT_META.with(|map| {
                     map.borrow_mut().remove(&(vm_id, resolved.to_owned()));
                 });
-                self.modules.remove(resolved);
+                self.cur_realm.modules.remove(resolved);
             }
         }
         res
@@ -1817,7 +1820,7 @@ fn is_symbol_like_namespace_key(vm: &Vm, key: JsValue) -> bool {
 }
 
 fn symbol_to_string_tag(vm: &mut Vm) -> Option<JsValue> {
-    let sym_ctor = vm.globals.get("Symbol").copied()?;
+    let sym_ctor = vm.cur_realm.globals.get("Symbol").copied()?;
     let tag_sym = vm.get_property(sym_ctor, "toStringTag").ok()?;
     if tag_sym
         .as_handle()
@@ -1854,7 +1857,7 @@ fn make_data_desc_obj(
     enumerable: bool,
     configurable: bool,
 ) -> EcmaResult<JsValue> {
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let _ = vm.heap.set_property(obj, "value", value, &mut vm.shapes)?;
     let _ = vm.heap.set_property(
         obj,

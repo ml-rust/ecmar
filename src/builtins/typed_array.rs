@@ -111,7 +111,7 @@ fn install_getter(
 }
 
 fn install_species_getter(vm: &mut Vm, ctor_h: Handle) -> EcmaResult<()> {
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
         && species_sym
             .as_handle()
@@ -314,7 +314,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
     let bag = match vm.native_props.get(&nid).copied() {
         Some(h) => h,
         None => {
-            let h = vm.heap.alloc_object(vm.object_proto)?;
+            let h = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
             vm.native_props.insert(nid, h);
             vm.mark_native_prop_dirty(nid);
             h
@@ -354,7 +354,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         crate::property::PropertyAttributes::new(false, false, true),
     );
     let tag_key = vm
-        .globals
+        .cur_realm.globals
         .get("Symbol")
         .copied()
         .and_then(|sym_ctor| vm.get_property(sym_ctor, "toStringTag").ok())
@@ -364,7 +364,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         })
         .map(|sym| vm.to_property_key(sym).into_owned());
 
-    let ab_proto = vm.heap.alloc_object(vm.object_proto)?;
+    let ab_proto = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let resize_fn = vm.alloc_builtin(ab_resize)?;
     set_fn_meta(vm, resize_fn, "resize", 1)?;
     let _ =
@@ -416,7 +416,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, ab_proto, "resizable", ab_get_resizable)?;
     install_getter(vm, ab_proto, "detached", ab_get_detached)?;
     install_getter(vm, ab_proto, "immutable", ab_get_immutable)?;
-    vm.array_buffer_proto = Some(ab_proto);
+    vm.cur_realm.array_buffer_proto = Some(ab_proto);
     let ab_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: array_buffer_ctor,
@@ -446,9 +446,9 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     if let Some(ctor_h) = ctor.as_handle() {
         install_species_getter(vm, ctor_h)?;
     }
-    vm.globals.insert("ArrayBuffer".into(), ctor);
+    vm.cur_realm.globals.insert("ArrayBuffer".into(), ctor);
 
-    let sab_proto = vm.heap.alloc_object(vm.object_proto)?;
+    let sab_proto = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let sab_grow_fn = vm.alloc_builtin(sab_grow)?;
     set_fn_meta(vm, sab_grow_fn, "grow", 1)?;
     let _ = vm.heap.define_property(
@@ -470,7 +470,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, sab_proto, "byteLength", sab_get_byte_length)?;
     install_getter(vm, sab_proto, "maxByteLength", sab_get_max_byte_length)?;
     install_getter(vm, sab_proto, "growable", sab_get_growable)?;
-    vm.shared_array_buffer_proto = Some(sab_proto);
+    vm.cur_realm.shared_array_buffer_proto = Some(sab_proto);
     let sab_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: shared_array_buffer_ctor,
@@ -512,7 +512,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     if let Some(sab_ctor_h) = sab_ctor.as_handle() {
         install_species_getter(vm, sab_ctor_h)?;
     }
-    vm.globals.insert("SharedArrayBuffer".into(), sab_ctor);
+    vm.cur_realm.globals.insert("SharedArrayBuffer".into(), sab_ctor);
     Ok(())
 }
 
@@ -559,7 +559,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
             .heap
             .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
-    if let Some(arr_proto) = vm.array_proto
+    if let Some(arr_proto) = vm.cur_realm.array_proto
         && let Ok(to_str) = vm.get_property(JsValue::from_handle(arr_proto), "toString")
         && Vm::is_callable_value(to_str)
     {
@@ -572,7 +572,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
     let _ = vm
         .heap
         .define_property(proto, "values", values_fn, non_enum, &mut vm.shapes)?;
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(iter_sym) = vm.get_property(sym_ctor, "iterator")
         && iter_sym
             .as_handle()
@@ -596,7 +596,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         set_getter_meta(vm, getter, &format!("get {name}"))?;
         vm.define_accessor(proto, name, Some(getter), None, accessor_attrs)?;
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
         && tag_sym
             .as_handle()
@@ -695,7 +695,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
             readonly_non_enum,
             &mut vm.shapes,
         )?;
-        if let Some(slot) = vm.typed_array_protos.get_mut(kind as usize) {
+        if let Some(slot) = vm.cur_realm.typed_array_protos.get_mut(kind as usize) {
             *slot = Some(ctor_proto);
         }
         let id = crate::heap::NativeFnId(vm.natives.len() as u32);
@@ -788,7 +788,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         if let Some(ctor_h) = ctor.as_handle() {
             install_species_getter(vm, ctor_h)?;
         }
-        vm.globals.insert(name.into(), ctor);
+        vm.cur_realm.globals.insert(name.into(), ctor);
     }
     Ok(())
 }
@@ -921,7 +921,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
     install_getter(vm, dv_proto, "buffer", dv_get_buffer)?;
     install_getter(vm, dv_proto, "byteLength", dv_get_byte_length)?;
     install_getter(vm, dv_proto, "byteOffset", dv_get_byte_offset)?;
-    vm.data_view_proto = Some(dv_proto);
+    vm.cur_realm.data_view_proto = Some(dv_proto);
     let dv_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
         ctor: data_view_ctor,
@@ -934,7 +934,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
         .heap
         .define_property(dv_proto, "constructor", dv_ctor, non_enum, &mut vm.shapes)?;
     let tag_key = vm
-        .globals
+        .cur_realm.globals
         .get("Symbol")
         .copied()
         .and_then(|sym_ctor| vm.get_property(sym_ctor, "toStringTag").ok())
@@ -959,7 +959,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
         let bag = match vm.native_props.get(&nid).copied() {
             Some(h) => h,
             None => {
-                let h = vm.heap.alloc_object(vm.object_proto)?;
+                let h = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                 vm.native_props.insert(nid, h);
                 vm.mark_native_prop_dirty(nid);
                 h
@@ -976,7 +976,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
             &mut vm.shapes,
         )?;
     }
-    vm.globals.insert("DataView".into(), dv_ctor);
+    vm.cur_realm.globals.insert("DataView".into(), dv_ctor);
 
     let atomics = vm.heap.alloc_object(Some(object_proto))?;
     let a_methods: [(&str, crate::vm::BuiltinFn, i32); 14] = [
@@ -1002,7 +1002,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
             .heap
             .define_property(atomics, name, val, non_enum, &mut vm.shapes)?;
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
         && tag_sym
             .as_handle()
@@ -1017,7 +1017,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
             .heap
             .define_property(atomics, &tag_key, tag_val, tag_desc, &mut vm.shapes)?;
     }
-    vm.globals
+    vm.cur_realm.globals
         .insert("Atomics".into(), JsValue::from_handle(atomics));
     Ok(())
 }
@@ -1392,7 +1392,7 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                 "ArrayBuffer constructor is not an object".into(),
             ));
         }
-        let species = if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        let species = if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
             && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
             && species_sym
                 .as_handle()
@@ -1513,7 +1513,7 @@ fn sab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 "SharedArrayBuffer constructor is not an object".into(),
             ));
         }
-        let species = if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        let species = if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
             && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
             && species_sym
                 .as_handle()
@@ -1967,17 +1967,17 @@ fn resolve_typed_array_species_ctor(
     exemplar: JsTypedArray,
 ) -> EcmaResult<(JsValue, JsValue)> {
     let default_ctor = vm
-        .globals
+        .cur_realm.globals
         .get(typed_array_ctor_name(exemplar.kind))
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let ctor_prop = vm.get_property(exemplar_val, "constructor")?;
     let abstract_ctor = vm
-        .typed_array_proto
+        .cur_realm.typed_array_proto
         .and_then(|p| vm.heap.get_own_property(p, "constructor", &vm.shapes));
     let ctor_prop = if abstract_ctor.is_some_and(|ac| ac.as_handle() == ctor_prop.as_handle()) {
         if let Some(concrete_proto) = vm
-            .typed_array_protos
+            .cur_realm.typed_array_protos
             .get(exemplar.kind as usize)
             .copied()
             .flatten()
@@ -2000,7 +2000,7 @@ fn resolve_typed_array_species_ctor(
         return Err(EcmaError::TypeError(
             "TypedArray constructor property is not an object".into(),
         ));
-    } else if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    } else if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
         && species_sym
             .as_handle()
@@ -2523,7 +2523,7 @@ fn to_primitive_number(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     if is_primitive_value(val) {
         return Ok(val);
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
         && to_prim_sym
             .as_handle()
@@ -4205,7 +4205,7 @@ fn atomics_wait_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
     } else {
         to_int32(vm.to_number(cur)) == expected_i32
     };
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     if !matches {
         let s = vm.heap.alloc_string("not-equal")?;
         let _ = vm
@@ -4674,7 +4674,7 @@ fn uint8_set_from_base64(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         ab.dirty = true;
     }
     let read = decode_res?;
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let data = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
         true, true, true,
     ));
@@ -4788,7 +4788,7 @@ fn uint8_set_from_hex(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         ab.dirty = true;
     }
     let read = decode_res?;
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let data = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
         true, true, true,
     ));

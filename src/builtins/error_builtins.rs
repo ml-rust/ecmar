@@ -113,11 +113,11 @@ fn alloc_error_object_opt_msg(
     cause: Option<JsValue>,
 ) -> EcmaResult<JsValue> {
     let proto = vm
-        .error_protos
+        .cur_realm.error_protos
         .get(name)
         .copied()
-        .or(vm.error_proto)
-        .or(vm.object_proto);
+        .or(vm.cur_realm.error_proto)
+        .or(vm.cur_realm.object_proto);
     let obj = vm.heap.alloc_object(proto)?;
     let stack_str = format_stack(vm, name, message.unwrap_or(""));
     let _ = vm
@@ -222,7 +222,7 @@ fn error_stack_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "Error.prototype.stack setter value must be a string".into(),
         ));
     }
-    if vm.error_proto == Some(h) {
+    if vm.cur_realm.error_proto == Some(h) {
         return Err(EcmaError::TypeError(
             "Cannot assign to read only property 'stack' of Error.prototype".into(),
         ));
@@ -231,7 +231,7 @@ fn error_stack_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         let key_val = vm.heap.alloc_string("stack")?;
         let existing = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
         if existing.is_undefined() {
-            let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+            let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
             let def = PropertyDescriptor::data_default();
             let _ = vm
                 .heap
@@ -432,8 +432,8 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
     if let Some(mut o) = vm.heap.obj_mut(error_proto) {
         o.set_proto(Some(object_proto));
     }
-    vm.error_proto = Some(error_proto);
-    vm.error_protos.insert("Error".into(), error_proto);
+    vm.cur_realm.error_proto = Some(error_proto);
+    vm.cur_realm.error_protos.insert("Error".into(), error_proto);
 
     let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let non_all = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
@@ -442,7 +442,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let bag = match vm.native_props.get(&nid).copied() {
             Some(h) => h,
             None => {
-                let h = vm.heap.alloc_object(vm.object_proto)?;
+                let h = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                 vm.native_props.insert(nid, h);
                 vm.mark_native_prop_dirty(nid);
                 h
@@ -465,7 +465,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let bag = match vm.native_props.get(&nid).copied() {
             Some(h) => h,
             None => {
-                let h = vm.heap.alloc_object(vm.object_proto)?;
+                let h = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                 vm.native_props.insert(nid, h);
                 vm.mark_native_prop_dirty(nid);
                 h
@@ -542,7 +542,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         non_enum,
         &mut vm.shapes,
     )?;
-    vm.globals
+    vm.cur_realm.globals
         .insert("Error".into(), JsValue::from_handle(err_ctor));
 
     let subclasses: [&'static str; 6] = [
@@ -560,7 +560,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         if let Some(mut o) = vm.heap.obj_mut(sub_proto) {
             o.set_proto(Some(error_proto));
         }
-        vm.error_protos.insert(name.into(), sub_proto);
+        vm.cur_realm.error_protos.insert(name.into(), sub_proto);
         let n_val = vm.heap.alloc_string(name)?;
         let m_val = vm.heap.alloc_string("")?;
         let _ = vm
@@ -583,7 +583,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
             non_enum,
             &mut vm.shapes,
         )?;
-        vm.globals
+        vm.cur_realm.globals
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
 
@@ -598,7 +598,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         if let Some(mut o) = vm.heap.obj_mut(sub_proto) {
             o.set_proto(Some(error_proto));
         }
-        vm.error_protos.insert(name.into(), sub_proto);
+        vm.cur_realm.error_protos.insert(name.into(), sub_proto);
         let n_val = vm.heap.alloc_string(name)?;
         let m_val = vm.heap.alloc_string("")?;
         let _ = vm
@@ -621,7 +621,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
             non_enum,
             &mut vm.shapes,
         )?;
-        vm.globals
+        vm.cur_realm.globals
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
 

@@ -14,56 +14,56 @@ use crate::vm::Vm;
 pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     let obj_proto = vm.heap.alloc_object(None)?;
     vm.heap.mark_as_prototype(obj_proto);
-    vm.object_proto = Some(obj_proto);
+    vm.cur_realm.object_proto = Some(obj_proto);
 
     let symbol_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(symbol_proto);
-    vm.symbol_proto = Some(symbol_proto);
+    vm.cur_realm.symbol_proto = Some(symbol_proto);
     date_symbol_regex::install_symbol(vm, symbol_proto)?;
 
     let iter_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(iter_proto);
-    vm.iterator_proto = Some(iter_proto);
+    vm.cur_realm.iterator_proto = Some(iter_proto);
     iterator::install(vm, iter_proto)?;
 
     let arr_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(arr_proto);
-    vm.array_proto = Some(arr_proto);
+    vm.cur_realm.array_proto = Some(arr_proto);
     array::install(vm, arr_proto)?;
 
     let str_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(str_proto);
-    vm.string_proto = Some(str_proto);
+    vm.cur_realm.string_proto = Some(str_proto);
     string::install(vm, str_proto)?;
 
     let number_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(number_proto);
-    vm.number_proto = Some(number_proto);
+    vm.cur_realm.number_proto = Some(number_proto);
     number::install(vm, number_proto)?;
 
     let promise_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(promise_proto);
-    vm.promise_proto = Some(promise_proto);
+    vm.cur_realm.promise_proto = Some(promise_proto);
     collections::install_promise(vm, promise_proto)?;
 
     let map_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(map_proto);
-    vm.map_proto = Some(map_proto);
+    vm.cur_realm.map_proto = Some(map_proto);
     collections::install_map(vm, map_proto)?;
 
     let set_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(set_proto);
-    vm.set_proto = Some(set_proto);
+    vm.cur_realm.set_proto = Some(set_proto);
     collections::install_set(vm, set_proto)?;
 
     let bigint_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(bigint_proto);
-    vm.bigint_proto = Some(bigint_proto);
+    vm.cur_realm.bigint_proto = Some(bigint_proto);
     bigint::install(vm, bigint_proto)?;
 
     let typed_array_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(typed_array_proto);
-    vm.typed_array_proto = Some(typed_array_proto);
+    vm.cur_realm.typed_array_proto = Some(typed_array_proto);
     typed_array::install_array_buffer(vm)?;
     typed_array::install_typed_arrays(vm, typed_array_proto)?;
     typed_array::install_data_view_and_atomics(vm, obj_proto)?;
@@ -72,7 +72,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
 
     let regexp_proto = vm.heap.alloc_object(Some(obj_proto))?;
     vm.heap.mark_as_prototype(regexp_proto);
-    vm.regexp_proto = Some(regexp_proto);
+    vm.cur_realm.regexp_proto = Some(regexp_proto);
     date_symbol_regex::install_regexp(vm, regexp_proto)?;
 
     date::install(vm, obj_proto)?;
@@ -83,10 +83,10 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
 
     object_math::install_object(vm, obj_proto)?;
     object_math::install_function(vm, obj_proto)?;
-    if let Some(bool_ctor) = vm.globals.get("Boolean").copied() {
+    if let Some(bool_ctor) = vm.cur_realm.globals.get("Boolean").copied() {
         let bool_proto = vm.get_prop_ic(bool_ctor, "prototype", u32::MAX, 0)?;
         if let Some(h) = bool_proto.as_handle() {
-            vm.bool_proto = Some(h);
+            vm.cur_realm.bool_proto = Some(h);
         }
     }
 
@@ -94,8 +94,8 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     let async_gen_proto = vm.heap.alloc_object(Some(iter_proto))?;
     vm.heap.mark_as_prototype(gen_proto);
     vm.heap.mark_as_prototype(async_gen_proto);
-    vm.generator_proto = Some(gen_proto);
-    vm.async_generator_proto = Some(async_gen_proto);
+    vm.cur_realm.generator_proto = Some(gen_proto);
+    vm.cur_realm.async_generator_proto = Some(async_gen_proto);
     generator::install(vm, gen_proto, async_gen_proto)?;
     disposable::install_async_iterator_dispose(vm, async_gen_proto)?;
     if let Some(mut o) = vm.heap.obj_mut(gen_proto) {
@@ -112,9 +112,9 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         let ro_desc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(false, false, true),
         );
-        let async_fn_proto = vm.heap.alloc_object(vm.function_proto)?;
+        let async_fn_proto = vm.heap.alloc_object(vm.cur_realm.function_proto)?;
         vm.heap.mark_as_prototype(async_fn_proto);
-        vm.async_fn_proto = Some(async_fn_proto);
+        vm.cur_realm.async_fn_proto = Some(async_fn_proto);
         let async_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
         vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
             ctor: eval_fn::async_fn_ctor,
@@ -153,7 +153,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
             ro_desc,
             &mut vm.shapes,
         )?;
-        if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
             && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
         {
             let tag_key = vm.to_property_key(tag_sym).into_owned();
@@ -168,15 +168,15 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         }
     }
     if let Some(func_ctor_h) = vm
-        .globals
+        .cur_realm.globals
         .get("Function")
         .copied()
         .and_then(JsValue::as_handle)
     {
         for fn_proto in [
-            vm.generator_fn_proto,
-            vm.async_generator_fn_proto,
-            vm.async_fn_proto,
+            vm.cur_realm.generator_fn_proto,
+            vm.cur_realm.async_generator_fn_proto,
+            vm.cur_realm.async_fn_proto,
         ]
         .into_iter()
         .flatten()
@@ -191,10 +191,10 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         }
     }
 
-    vm.globals.insert("NaN".into(), JsValue::from_f64(f64::NAN));
-    vm.globals
+    vm.cur_realm.globals.insert("NaN".into(), JsValue::from_f64(f64::NAN));
+    vm.cur_realm.globals
         .insert("Infinity".into(), JsValue::from_f64(f64::INFINITY));
-    vm.globals.insert("undefined".into(), JsValue::undefined());
+    vm.cur_realm.globals.insert("undefined".into(), JsValue::undefined());
 
     for (ctor_name, len) in [
         ("ArrayBuffer", 1),
@@ -244,7 +244,7 @@ fn set_native_fn_meta(vm: &mut Vm, val: JsValue, name: &str, length: i32) -> Ecm
     let bag = match vm.native_props.get(&nid).copied() {
         Some(b) => b,
         None => {
-            let b = vm.heap.alloc_object(vm.object_proto)?;
+            let b = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
             vm.native_props.insert(nid, b);
             vm.mark_native_prop_dirty(nid);
             b
@@ -266,7 +266,7 @@ fn set_native_fn_meta(vm: &mut Vm, val: JsValue, name: &str, length: i32) -> Ecm
 }
 
 fn ensure_builtin_fn_meta(vm: &mut Vm, name: &str, length: i32) -> EcmaResult<()> {
-    let Some(val) = vm.globals.get(name).copied() else {
+    let Some(val) = vm.cur_realm.globals.get(name).copied() else {
         return Ok(());
     };
     set_native_fn_meta(vm, val, name, length)
@@ -297,7 +297,7 @@ pub(crate) fn string_symbol_iterator(
 }
 
 fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
-    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+    let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() else {
         return Ok(());
     };
     let sym = vm.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)?;
@@ -314,11 +314,11 @@ fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
     let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
 
     for (proto, alias) in [
-        (vm.array_proto, Some("values")),
-        (vm.map_proto, Some("entries")),
-        (vm.set_proto, Some("values")),
-        (vm.string_proto, None),
-        (vm.typed_array_proto, Some("values")),
+        (vm.cur_realm.array_proto, Some("values")),
+        (vm.cur_realm.map_proto, Some("entries")),
+        (vm.cur_realm.set_proto, Some("values")),
+        (vm.cur_realm.string_proto, None),
+        (vm.cur_realm.typed_array_proto, Some("values")),
     ] {
         let Some(p) = proto else {
             continue;
@@ -326,7 +326,7 @@ fn install_symbol_iterators(vm: &mut Vm) -> EcmaResult<()> {
         let method = match alias.and_then(|name| vm.heap.get_own_property(p, name, &vm.shapes)) {
             Some(existing) => existing,
             None => {
-                let func = if Some(p) == vm.string_proto {
+                let func = if Some(p) == vm.cur_realm.string_proto {
                     vm.alloc_builtin(string_symbol_iterator)?
                 } else {
                     vm.alloc_builtin(symbol_iterator_this)?

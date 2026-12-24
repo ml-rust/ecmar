@@ -30,7 +30,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
 }
 
 fn set_to_string_tag(vm: &mut Vm, obj: Handle, tag: &str) -> EcmaResult<()> {
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
         && tag_sym
             .as_handle()
@@ -69,7 +69,7 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
             vm.heap
                 .define_property(bag, "revocable", revocable, method_desc, &mut vm.shapes)?;
     }
-    vm.globals.insert("Proxy".into(), proxy_ctor);
+    vm.cur_realm.globals.insert("Proxy".into(), proxy_ctor);
 
     let reflect = vm.heap.alloc_object(Some(object_proto))?;
     let methods: [(&str, crate::vm::BuiltinFn, i32); 13] = [
@@ -95,7 +95,7 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
             .define_property(reflect, name, val, method_desc, &mut vm.shapes)?;
     }
     set_to_string_tag(vm, reflect, "Reflect")?;
-    vm.globals
+    vm.cur_realm.globals
         .insert("Reflect".into(), JsValue::from_handle(reflect));
     Ok(())
 }
@@ -165,7 +165,7 @@ fn proxy_revocable(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
         &[JsValue::from_handle(proxy_h)],
     )?;
     set_fn_meta(vm, revoke_fn, "", 0)?;
-    let out = vm.heap.alloc_object(vm.object_proto)?;
+    let out = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let _ = vm
         .heap
         .set_property(out, "proxy", JsValue::from_handle(proxy_h), &mut vm.shapes)?;
@@ -302,7 +302,7 @@ fn has_no_trap_fast(vm: &Vm, handler: JsValue, trap_name: &str) -> bool {
         if depth > MAX_PROTO_DEPTH || h.kind() != HeapKind::Object {
             return false;
         }
-        if Some(h) == vm.global_this.as_handle() {
+        if Some(h) == vm.cur_realm.global_this.as_handle() {
             return false;
         }
         depth += 1;
@@ -1526,7 +1526,7 @@ fn set_data_on_receiver(
     };
     if recv_h.kind() == HeapKind::Proxy {
         let existing = proxy_get_own_descriptor(vm, recv_h, key)?;
-        let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+        let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
         let _ = vm
             .heap
             .set_property(desc_obj, "value", value, &mut vm.shapes)?;
@@ -1973,7 +1973,7 @@ fn reflect_get_own_prop_desc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> E
         return proxy_get_own_descriptor(vm, h, key);
     }
     let obj = vm
-        .globals
+        .cur_realm.globals
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -2064,7 +2064,7 @@ fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
     }
 
     let obj = vm
-        .globals
+        .cur_realm.globals
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -2084,7 +2084,7 @@ fn reflect_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         return proxy_get_prototype_of(vm, h);
     }
     let obj = vm
-        .globals
+        .cur_realm.globals
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -2110,7 +2110,7 @@ fn reflect_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         return Ok(JsValue::from_bool(ok));
     }
     let obj = vm
-        .globals
+        .cur_realm.globals
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);

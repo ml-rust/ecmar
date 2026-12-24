@@ -268,7 +268,7 @@ fn input_utf16_len(input: &str) -> usize {
 }
 
 fn make_segment_obj(vm: &mut Vm, input: &str, entry: &SegmentEntry) -> EcmaResult<JsValue> {
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let seg = vm.heap.alloc_string_from_key(&entry.segment)?;
     let inp = vm.heap.alloc_string_from_key(input)?;
     let _ = vm.heap.set_property(obj, "segment", seg, &mut vm.shapes)?;
@@ -384,7 +384,7 @@ fn seg_segment(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     } else {
         split_segments(&input, &d.granularity)
     };
-    let segs_obj = vm.heap.alloc_object(vm.object_proto)?;
+    let segs_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let containing_fn = vm.alloc_builtin(segments_containing)?;
     set_fn_meta(vm, containing_fn, "containing", 1)?;
     let next_fn = vm.alloc_builtin(segments_next)?;
@@ -400,7 +400,7 @@ fn seg_segment(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let _ = vm
         .heap
         .set_property(segs_obj, "values", values_fn, &mut vm.shapes)?;
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() {
         let sym_iter = vm.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)?;
         if !sym_iter.is_undefined() {
             let key = vm.to_property_key(sym_iter).into_owned();
@@ -428,7 +428,7 @@ fn segments_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
         return Err(EcmaError::TypeError("Expected Segments receiver".into()));
     };
     let (input, entries) = (sd.input.clone(), sd.entries.clone());
-    let iter_obj = vm.heap.alloc_object(vm.object_proto)?;
+    let iter_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let next_fn = vm.alloc_builtin(segments_next)?;
     let _ = vm
         .heap
@@ -515,7 +515,7 @@ fn seg_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         ));
     };
     let (locale, granularity) = (d.locale.clone(), d.granularity.clone());
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let ls = vm.heap.alloc_string(locale)?;
     let gs = vm.heap.alloc_string(granularity)?;
     let _ = vm.heap.set_property(obj, "locale", ls, &mut vm.shapes)?;
@@ -750,7 +750,7 @@ fn lf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         ));
     };
     let (locale, kind, style) = (d.locale.clone(), d.kind.clone(), d.style.clone());
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     for (k, v) in [("locale", locale), ("type", kind), ("style", style)] {
         let s = vm.heap.alloc_string(v)?;
         let _ = vm.heap.set_property(obj, k, s, &mut vm.shapes)?;
@@ -1043,7 +1043,7 @@ fn dn_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         d.fallback.clone(),
         d.language_display.clone(),
     );
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     for (k, v) in [
         ("locale", locale),
         ("style", style),
@@ -1842,7 +1842,7 @@ fn df_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             "Expected Intl.DurationFormat receiver".into(),
         ));
     };
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let ls = vm.heap.alloc_string(d.locale)?;
     let ns = vm.heap.alloc_string(d.numbering_system)?;
     let ss = vm.heap.alloc_string(d.style)?;

@@ -9,9 +9,9 @@ use crate::vm::{DirectEvalCtx, NativeCallable, Vm};
 /// Installs global `eval` and `Function` onto `vm`.
 pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     let eval_fn = vm.alloc_builtin(global_eval)?;
-    vm.globals.insert("eval".into(), eval_fn);
+    vm.cur_realm.globals.insert("eval".into(), eval_fn);
 
-    let func_ctor = if let Some(fn_proto) = vm.function_proto {
+    let func_ctor = if let Some(fn_proto) = vm.cur_realm.function_proto {
         let id = crate::heap::NativeFnId(vm.natives.len() as u32);
         vm.natives.push(NativeCallable::BuiltinCtor {
             ctor: function_ctor,
@@ -22,7 +22,7 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     } else {
         vm.alloc_builtin(function_ctor)?
     };
-    if let Some(fn_proto) = vm.function_proto {
+    if let Some(fn_proto) = vm.cur_realm.function_proto {
         if let Some(fh) = func_ctor.as_handle() {
             let bag = vm.resolve_prop_target(fh)?;
             let proto_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
@@ -43,7 +43,7 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
             non_enum,
             &mut vm.shapes,
         )?;
-        if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
             && let Ok(has_inst_sym) = vm.get_property(sym_ctor, "hasInstance")
         {
             let has_inst_key = vm.to_property_key(has_inst_sym).into_owned();
@@ -74,7 +74,7 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
             )?;
         }
     }
-    vm.globals.insert("Function".into(), func_ctor);
+    vm.cur_realm.globals.insert("Function".into(), func_ctor);
     Ok(())
 }
 
@@ -418,9 +418,9 @@ pub(crate) fn create_dynamic_function(
         match kind {
             DynamicFnKind::Generator | DynamicFnKind::AsyncGenerator => {
                 let proto_parent = if kind == DynamicFnKind::Generator {
-                    vm.generator_proto
+                    vm.cur_realm.generator_proto
                 } else {
-                    vm.async_generator_proto
+                    vm.cur_realm.async_generator_proto
                 };
                 let inst_proto = vm.heap.alloc_object(proto_parent)?;
                 let proto_desc =

@@ -114,9 +114,9 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
-    vm.globals.insert("Number".into(), ctor);
-    vm.globals.insert("parseInt".into(), parse_int_fn);
-    vm.globals.insert("parseFloat".into(), parse_float_fn);
+    vm.cur_realm.globals.insert("Number".into(), ctor);
+    vm.cur_realm.globals.insert("parseInt".into(), parse_int_fn);
+    vm.cur_realm.globals.insert("parseFloat".into(), parse_float_fn);
     let global_fns: [(&str, crate::vm::BuiltinFn, i32); 2] = [
         ("isNaN", global_is_nan, 1),
         ("isFinite", global_is_finite, 1),
@@ -124,15 +124,15 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     for (name, f, len) in global_fns {
         let val = vm.alloc_builtin(f)?;
         set_builtin_meta(vm, val, name, len)?;
-        vm.globals.insert(name.into(), val);
+        vm.cur_realm.globals.insert(name.into(), val);
     }
-    vm.globals
+    vm.cur_realm.globals
         .entry("NaN".into())
         .or_insert_with(|| JsValue::from_f64(f64::NAN));
-    vm.globals
+    vm.cur_realm.globals
         .entry("Infinity".into())
         .or_insert_with(|| JsValue::from_f64(f64::INFINITY));
-    vm.globals
+    vm.cur_realm.globals
         .entry("undefined".into())
         .or_insert_with(JsValue::undefined);
     Ok(())
@@ -194,7 +194,7 @@ fn receiver_num(vm: &Vm, this: JsValue) -> EcmaResult<f64> {
         if let Some(nd) = vm.heap.host_data::<NumberData>(h) {
             return Ok(nd.0);
         }
-        if vm.number_proto == Some(h) {
+        if vm.cur_realm.number_proto == Some(h) {
             return Ok(0.0);
         }
     }
@@ -281,7 +281,7 @@ fn number_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
         None => 0.0,
     };
-    if let Some(h) = is_fresh_instance_of(vm, this, vm.number_proto) {
+    if let Some(h) = is_fresh_instance_of(vm, this, vm.cur_realm.number_proto) {
         vm.heap.set_host_data(h, Box::new(NumberData(n)))?;
         return Ok(this);
     }

@@ -34,7 +34,7 @@ fn define_method(
 }
 
 fn set_to_string_tag(vm: &mut Vm, proto: Handle, tag: &str) -> EcmaResult<()> {
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
         && tag_sym
             .as_handle()
@@ -59,9 +59,9 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
     define_method(vm, gen_proto, "throw", 1.0, gen_throw)?;
     set_to_string_tag(vm, gen_proto, "Generator")?;
 
-    let gen_fn_proto = vm.heap.alloc_object(vm.function_proto)?;
+    let gen_fn_proto = vm.heap.alloc_object(vm.cur_realm.function_proto)?;
     vm.heap.mark_as_prototype(gen_fn_proto);
-    vm.generator_fn_proto = Some(gen_fn_proto);
+    vm.cur_realm.generator_fn_proto = Some(gen_fn_proto);
     let _ = vm.heap.define_property(
         gen_fn_proto,
         "prototype",
@@ -118,9 +118,9 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
     define_method(vm, async_gen_proto, "throw", 1.0, async_gen_throw)?;
     set_to_string_tag(vm, async_gen_proto, "AsyncGenerator")?;
 
-    let async_iter_proto = vm.heap.alloc_object(vm.object_proto)?;
+    let async_iter_proto = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     vm.heap.mark_as_prototype(async_iter_proto);
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(async_iter_sym) = vm.get_property(sym_ctor, "asyncIterator")
         && async_iter_sym
             .as_handle()
@@ -151,9 +151,9 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         o.set_proto(Some(async_iter_proto));
     }
 
-    let async_gen_fn_proto = vm.heap.alloc_object(vm.function_proto)?;
+    let async_gen_fn_proto = vm.heap.alloc_object(vm.cur_realm.function_proto)?;
     vm.heap.mark_as_prototype(async_gen_fn_proto);
-    vm.async_generator_fn_proto = Some(async_gen_fn_proto);
+    vm.cur_realm.async_generator_fn_proto = Some(async_gen_fn_proto);
     let _ = vm.heap.define_property(
         async_gen_fn_proto,
         "prototype",
@@ -218,7 +218,7 @@ pub(crate) fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaR
     let root_mark = vm.save_roots();
     vm.push_root(value);
     let obj = vm.heap.alloc_object_with_inline(
-        vm.object_proto,
+        vm.cur_realm.object_proto,
         shape,
         &[value, JsValue::from_bool(done)],
     );

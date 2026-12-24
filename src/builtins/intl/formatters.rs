@@ -2160,7 +2160,7 @@ fn nf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         d.sign_display.clone(),
         d.rounding_mode.clone(),
     );
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     for (k, v) in [
         ("locale", locale),
         ("numberingSystem", numbering_system),
@@ -4242,7 +4242,7 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         d.second.clone(),
         d.fractional_second_digits,
     );
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let loc_s = vm.heap.alloc_string(locale)?;
     let cal_s = vm.heap.alloc_string(calendar)?;
     let nu_s = vm.heap.alloc_string(numbering_system)?;
@@ -4755,7 +4755,7 @@ fn collator_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         d.collation.clone(),
         d.case_first.clone(),
     );
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     for (k, v) in [
         ("locale", locale),
         ("usage", usage),
@@ -5108,7 +5108,7 @@ fn pr_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         d.min_sig,
         d.max_sig,
     );
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let ls = vm.heap.alloc_string(locale)?;
     let ts = vm.heap.alloc_string(kind.clone())?;
     let ns = vm.heap.alloc_string(notation)?;
@@ -5631,7 +5631,7 @@ fn rtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         d.numeric.clone(),
         d.numbering_system.clone(),
     );
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     for (k, v) in [
         ("locale", locale),
         ("style", style),

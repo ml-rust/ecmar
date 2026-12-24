@@ -150,7 +150,7 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
-    vm.globals.insert("Symbol".into(), ctor);
+    vm.cur_realm.globals.insert("Symbol".into(), ctor);
     crate::builtins::intl::set_to_string_tag(vm, proto, "Symbol")?;
     Ok(())
 }
@@ -267,7 +267,7 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         vm.heap
             .define_property(proto, "toString", to_string_fn, method_desc, &mut vm.shapes)?;
 
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() {
         type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
         let sym_methods: [(&str, &str, MethodFn, i32); 5] = [
             ("match", "[Symbol.match]", regexp_symbol_match, 1),
@@ -377,7 +377,7 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             };
             vm.define_accessor(ctor_h, name, Some(getter), setter, attrs)?;
         }
-        if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+        if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
             && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
             && species_sym
                 .as_handle()
@@ -395,7 +395,7 @@ pub(crate) fn install_regexp(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
-    vm.globals.insert("RegExp".into(), ctor);
+    vm.cur_realm.globals.insert("RegExp".into(), ctor);
     Ok(())
 }
 
@@ -430,7 +430,7 @@ fn regexp_get_species(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 }
 
 fn is_regexp_proto(vm: &Vm, h: Handle) -> bool {
-    vm.regexp_proto == Some(h)
+    vm.cur_realm.regexp_proto == Some(h)
 }
 
 fn require_object_this(this: JsValue, prop: &str) -> EcmaResult<Handle> {
@@ -837,7 +837,7 @@ fn is_object_value(val: JsValue) -> bool {
 }
 
 fn well_known_symbol_key(vm: &mut Vm, name: &str) -> Option<String> {
-    let sym_ctor = vm.globals.get("Symbol").copied()?;
+    let sym_ctor = vm.cur_realm.globals.get("Symbol").copied()?;
     let sym = vm.get_property(sym_ctor, name).ok()?;
     sym.as_handle()
         .is_some_and(|h| h.kind() == crate::value::HeapKind::Symbol)
@@ -871,7 +871,7 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             let mut cur = vm.heap.obj(h).and_then(|o| o.proto());
             let mut depth = 0usize;
             while let Some(ph) = cur {
-                if Some(ph) == vm.regexp_proto {
+                if Some(ph) == vm.cur_realm.regexp_proto {
                     return true;
                 }
                 if depth >= 64 {
@@ -885,7 +885,7 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         if !is_construct {
             let pattern_ctor = vm.get_property(pattern, "constructor")?;
             let regexp_ctor_val = vm
-                .globals
+                .cur_realm.globals
                 .get("RegExp")
                 .copied()
                 .unwrap_or_else(JsValue::undefined);
@@ -918,7 +918,7 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     // before RegExpInitialize coerces P and F via ToString.
     if let Some(nt) = vm.active_new_target
         && !nt.is_nullish()
-        && Some(nt) != vm.globals.get("RegExp").copied()
+        && Some(nt) != vm.cur_realm.globals.get("RegExp").copied()
     {
         let root_mark = vm.save_roots();
         vm.push_root(p_val);
@@ -947,7 +947,7 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         ));
     };
     if let Some(&proto) = vm.instance_protos.get(&h)
-        && proto != vm.regexp_proto
+        && proto != vm.cur_realm.regexp_proto
     {
         return Err(EcmaError::TypeError(
             "RegExp.prototype.compile cannot be called on a RegExp subclass".into(),
@@ -1166,7 +1166,7 @@ fn get_regexp_prop(vm: &mut Vm, rx: JsValue, name: &str) -> EcmaResult<JsValue> 
                 },
             };
         }
-        let proto = vm.effective_builtin_proto(h, vm.regexp_proto);
+        let proto = vm.effective_builtin_proto(h, vm.cur_realm.regexp_proto);
         return vm.get_proto_property(proto, rx, name);
     }
     vm.get_property(rx, name)
@@ -1812,7 +1812,7 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let s_val = subject_string(vm, s_raw)?;
 
     let default_ctor = vm
-        .globals
+        .cur_realm.globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -1830,7 +1830,7 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let global = flags.contains('g');
     let full_unicode = flags.contains('u') || flags.contains('v');
 
-    let proto = super::iterator::regexp_string_iter_proto(vm).or(vm.iterator_proto);
+    let proto = super::iterator::regexp_string_iter_proto(vm).or(vm.cur_realm.iterator_proto);
     let iter = vm.heap.alloc_object(proto)?;
     let hidden_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, false),
@@ -1883,7 +1883,7 @@ pub(super) fn regexp_symbol_split(
     let s_val = subject_string(vm, s_raw)?;
 
     let default_ctor = vm
-        .globals
+        .cur_realm.globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -6969,10 +6969,10 @@ pub(crate) fn regexp_test(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         let result = regexp_exec_abstract(vm, this, s_val)?;
         return Ok(JsValue::from_bool(!result.is_null()));
     };
-    let mut spans = vm.regexp_fast.take_spans();
+    let mut spans = vm.cur_realm.regexp_fast.take_spans();
     let matched =
         crate::builtins::regexp_fast::builtin_exec(vm, this, h, s_val, &mut spans, false)?;
-    vm.regexp_fast.put_spans(spans);
+    vm.cur_realm.regexp_fast.put_spans(spans);
     Ok(JsValue::from_bool(matched))
 }
 
@@ -6993,9 +6993,9 @@ fn exec_to_array(
     h: Handle,
     s_val: JsValue,
 ) -> EcmaResult<(JsValue, bool)> {
-    let mut spans = vm.regexp_fast.take_spans();
+    let mut spans = vm.cur_realm.regexp_fast.take_spans();
     if !crate::builtins::regexp_fast::builtin_exec(vm, this, h, s_val, &mut spans, true)? {
-        vm.regexp_fast.put_spans(spans);
+        vm.cur_realm.regexp_fast.put_spans(spans);
         return Ok((JsValue::null(), false));
     }
     let (info, has_indices) = match vm.heap.regexp(h) {
@@ -7039,7 +7039,7 @@ fn exec_to_array(
     } else {
         Vec::new()
     };
-    vm.regexp_fast.put_spans(spans);
+    vm.cur_realm.regexp_fast.put_spans(spans);
     let groups = match &info.groups {
         Some(named) => crate::builtins::regexp_fast::groups_object(vm, named, &items)?,
         None => JsValue::undefined(),
@@ -7438,7 +7438,7 @@ fn set_last_index(vm: &mut Vm, handle: Handle, next: usize) {
 }
 
 fn ensure_regexp_match_materialized(vm: &mut Vm) {
-    let (input_h, re, start) = match vm.last_regexp_match.as_mut() {
+    let (input_h, re, start) = match vm.cur_realm.last_regexp_match.as_mut() {
         Some(m) => {
             let Some((re, start)) = m.pending_regex.take() else {
                 return;
@@ -7459,7 +7459,7 @@ fn ensure_regexp_match_materialized(vm: &mut Vm) {
         let (groups, last_paren) = capture_groups(&caps, base);
         let abs_start = base + m0.start();
         let abs_end = base + m0.end();
-        if let Some(m) = vm.last_regexp_match.as_mut() {
+        if let Some(m) = vm.cur_realm.last_regexp_match.as_mut() {
             m.start = abs_start;
             m.end = abs_end;
             m.groups = groups;
@@ -7470,7 +7470,7 @@ fn ensure_regexp_match_materialized(vm: &mut Vm) {
 
 fn require_regexp_ctor_this(vm: &Vm, this: JsValue, prop: &str) -> EcmaResult<()> {
     let ctor = vm
-        .globals
+        .cur_realm.globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -7486,7 +7486,7 @@ fn regexp_static_last_match(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ec
     require_regexp_ctor_this(vm, this, "lastMatch")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .last_regexp_match
+        .cur_realm.last_regexp_match
         .as_ref()
         .and_then(|m| {
             vm.heap
@@ -7505,7 +7505,7 @@ fn regexp_static_left_context(
     require_regexp_ctor_this(vm, this, "leftContext")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .last_regexp_match
+        .cur_realm.last_regexp_match
         .as_ref()
         .and_then(|m| {
             vm.heap
@@ -7524,7 +7524,7 @@ fn regexp_static_right_context(
     require_regexp_ctor_this(vm, this, "rightContext")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .last_regexp_match
+        .cur_realm.last_regexp_match
         .as_ref()
         .and_then(|m| {
             vm.heap
@@ -7537,7 +7537,7 @@ fn regexp_static_right_context(
 
 fn regexp_static_input(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     require_regexp_ctor_this(vm, this, "input")?;
-    if let Some(m) = &vm.last_regexp_match {
+    if let Some(m) = &vm.cur_realm.last_regexp_match {
         return Ok(JsValue::from_handle(m.input));
     }
     vm.heap.alloc_string("")
@@ -7545,7 +7545,7 @@ fn regexp_static_input(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 fn regexp_static_set_input(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let ctor = vm
-        .globals
+        .cur_realm.globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -7560,10 +7560,10 @@ fn regexp_static_set_input(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let Some(input_h) = input_val.as_handle() else {
         return Ok(JsValue::undefined());
     };
-    if let Some(m) = vm.last_regexp_match.as_mut() {
+    if let Some(m) = vm.cur_realm.last_regexp_match.as_mut() {
         m.input = input_h;
     } else {
-        vm.last_regexp_match = Some(crate::vm::LastRegExpMatch {
+        vm.cur_realm.last_regexp_match = Some(crate::vm::LastRegExpMatch {
             input: input_h,
             start: 0,
             end: 0,
@@ -7579,7 +7579,7 @@ fn regexp_static_last_paren(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ec
     require_regexp_ctor_this(vm, this, "lastParen")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .last_regexp_match
+        .cur_realm.last_regexp_match
         .as_ref()
         .and_then(|m| {
             let (a, b) = m.last_paren?;
@@ -7597,7 +7597,7 @@ fn regexp_static_group<const N: usize>(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let ctor = vm
-        .globals
+        .cur_realm.globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -7608,7 +7608,7 @@ fn regexp_static_group<const N: usize>(
     }
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .last_regexp_match
+        .cur_realm.last_regexp_match
         .as_ref()
         .and_then(|m| {
             let (a, b) = m.groups.get(N - 1).copied().flatten()?;

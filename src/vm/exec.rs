@@ -208,13 +208,13 @@ impl Vm {
             .get(entry_id as usize)
             .map(|p| (p.reg_count, p.is_async))
             .unwrap_or((1, false));
-        let global_this = if !self.global_this.is_undefined() {
-            self.global_this
+        let global_this = if !self.cur_realm.global_this.is_undefined() {
+            self.cur_realm.global_this
         } else {
-            let h = self.heap.alloc_object(self.object_proto)?;
+            let h = self.heap.alloc_object(self.cur_realm.object_proto)?;
             let v = JsValue::from_handle(h);
-            self.global_this = v;
-            self.globals.insert("globalThis".to_owned(), v);
+            self.cur_realm.global_this = v;
+            self.cur_realm.globals.insert("globalThis".to_owned(), v);
             self.bump_global_epoch();
             v
         };
@@ -629,7 +629,7 @@ impl Vm {
         args: &[JsValue],
         is_strict: bool,
     ) -> EcmaResult<JsValue> {
-        let ah = self.heap.alloc_object(self.object_proto)?;
+        let ah = self.heap.alloc_object(self.cur_realm.object_proto)?;
         self.push_root(JsValue::from_handle(ah));
         self.heap
             .set_host_data(ah, Box::new(crate::builtins::ArgumentsData))?;
@@ -651,8 +651,8 @@ impl Vm {
             non_enum_wc,
             &mut self.shapes,
         )?;
-        if let Some(arr_proto) = self.array_proto
-            && let Some(sym_ctor) = self.globals.get("Symbol").copied()
+        if let Some(arr_proto) = self.cur_realm.array_proto
+            && let Some(sym_ctor) = self.cur_realm.globals.get("Symbol").copied()
             && let Ok(iter_sym) = self.get_property(sym_ctor, "iterator")
             && iter_sym
                 .as_handle()
@@ -672,7 +672,7 @@ impl Vm {
             }
         }
         if is_strict {
-            let throw_fn = match self.throw_type_error {
+            let throw_fn = match self.cur_realm.throw_type_error {
                 Some(h) => JsValue::from_handle(h),
                 None => {
                     fn strict_args_callee_throw(
@@ -685,7 +685,7 @@ impl Vm {
                         ))
                     }
                     let h = self.alloc_builtin(strict_args_callee_throw)?;
-                    self.throw_type_error = h.as_handle();
+                    self.cur_realm.throw_type_error = h.as_handle();
                     h
                 }
             };
@@ -888,16 +888,16 @@ impl Vm {
         }
         if (call_flags & (crate::bytecode::CALL_FLAG_ARROW | crate::bytecode::CALL_FLAG_STRICT))
             != 0
-            || self.global_this.is_undefined()
+            || self.cur_realm.global_this.is_undefined()
         {
             return this_val;
         }
         if this_val.is_nullish() {
-            return self.global_this;
+            return self.cur_realm.global_this;
         }
         if !this_val.is_empty()
             && is_primitive_value(this_val)
-            && let Ok(obj_ctor) = self.get_property(self.global_this, "Object")
+            && let Ok(obj_ctor) = self.get_property(self.cur_realm.global_this, "Object")
             && let Ok(boxed) = self.call_value(obj_ctor, JsValue::undefined(), &[this_val])
         {
             return boxed;
@@ -1661,7 +1661,7 @@ impl Vm {
                 OpCode::GetGlobal { dst, name_idx } => {
                     let p_idx = proto_id as usize;
                     let n_idx = name_idx as usize;
-                    let epoch = self.global_epoch;
+                    let epoch = self.cur_realm.global_epoch;
                     let cached = self
                         .proto_global_ic
                         .get(p_idx)
@@ -1918,7 +1918,7 @@ impl Vm {
                     if let Some(oh) = o.as_handle()
                         && oh.kind() == HeapKind::Array
                         && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
-                        && self.effective_builtin_proto(oh, self.array_proto) == self.array_proto
+                        && self.effective_builtin_proto(oh, self.cur_realm.array_proto) == self.cur_realm.array_proto
                         && let Some(idx_i32) = k.as_int()
                         && idx_i32 >= 0
                         && let Some(mut a) = self.heap.array_mut(oh)
@@ -3592,7 +3592,7 @@ impl Vm {
                 self.define_own_index(o, k, v)?;
             }
             OpCode::NewObject { dst } => {
-                let h = self.heap.alloc_object(self.object_proto)?;
+                let h = self.heap.alloc_object(self.cur_realm.object_proto)?;
                 self.write_reg(frame_idx, dst, JsValue::from_handle(h));
             }
             OpCode::NewArray { dst, start, count } => {
@@ -4433,7 +4433,7 @@ impl Vm {
             return Ok(val);
         }
         self.with_temp_roots(&[val], |vm| {
-            if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+            if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
                 && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
                 && !to_prim_sym.is_undefined()
             {
@@ -4495,7 +4495,7 @@ impl Vm {
         if mh.kind() != HeapKind::NativeFn {
             return false;
         }
-        let Some(op) = self.object_proto else {
+        let Some(op) = self.cur_realm.object_proto else {
             return false;
         };
         let Some(o) = self.heap.obj(op) else {

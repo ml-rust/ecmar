@@ -211,7 +211,7 @@ fn alloc_iter_sub_proto(
 
 /// Returns the ECMAScript `[[Prototype]]` for a `HeapKind::Iterator` handle.
 pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
-    let iter_proto = vm.iterator_proto?;
+    let iter_proto = vm.cur_realm.iterator_proto?;
     let key = match vm.heap.iterator(h) {
         Some(it) => match it.source {
             IteratorSource::Array { .. }
@@ -239,7 +239,7 @@ pub(crate) fn iterator_instance_proto(vm: &Vm, h: Handle) -> Option<Handle> {
 
 /// Returns `%ArrayIteratorPrototype%` when installed.
 pub(crate) fn array_iter_proto(vm: &Vm) -> Option<Handle> {
-    let iter_proto = vm.iterator_proto?;
+    let iter_proto = vm.cur_realm.iterator_proto?;
     vm.heap
         .get_own_property(iter_proto, ARRAY_ITER_PROTO_KEY, &vm.shapes)
         .and_then(|v| v.as_handle())
@@ -247,7 +247,7 @@ pub(crate) fn array_iter_proto(vm: &Vm) -> Option<Handle> {
 
 /// Returns `%StringIteratorPrototype%` when installed.
 pub(crate) fn string_iter_proto(vm: &Vm) -> Option<Handle> {
-    let iter_proto = vm.iterator_proto?;
+    let iter_proto = vm.cur_realm.iterator_proto?;
     vm.heap
         .get_own_property(iter_proto, STRING_ITER_PROTO_KEY, &vm.shapes)
         .and_then(|v| v.as_handle())
@@ -255,7 +255,7 @@ pub(crate) fn string_iter_proto(vm: &Vm) -> Option<Handle> {
 
 /// Returns `%MapIteratorPrototype%` when installed.
 pub(crate) fn map_iter_proto(vm: &Vm) -> Option<Handle> {
-    let iter_proto = vm.iterator_proto?;
+    let iter_proto = vm.cur_realm.iterator_proto?;
     vm.heap
         .get_own_property(iter_proto, MAP_ITER_PROTO_KEY, &vm.shapes)
         .and_then(|v| v.as_handle())
@@ -263,7 +263,7 @@ pub(crate) fn map_iter_proto(vm: &Vm) -> Option<Handle> {
 
 /// Returns `%SetIteratorPrototype%` when installed.
 pub(crate) fn set_iter_proto(vm: &Vm) -> Option<Handle> {
-    let iter_proto = vm.iterator_proto?;
+    let iter_proto = vm.cur_realm.iterator_proto?;
     vm.heap
         .get_own_property(iter_proto, SET_ITER_PROTO_KEY, &vm.shapes)
         .and_then(|v| v.as_handle())
@@ -271,7 +271,7 @@ pub(crate) fn set_iter_proto(vm: &Vm) -> Option<Handle> {
 
 /// Returns `%RegExpStringIteratorPrototype%` when installed.
 pub(super) fn regexp_string_iter_proto(vm: &Vm) -> Option<Handle> {
-    let iter_proto = vm.iterator_proto?;
+    let iter_proto = vm.cur_realm.iterator_proto?;
     vm.heap
         .get_own_property(iter_proto, REGEXP_STRING_ITER_PROTO_KEY, &vm.shapes)
         .and_then(|v| v.as_handle())
@@ -300,7 +300,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         define_proto_method(vm, proto, name, f, len)?;
     }
 
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied() {
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() {
         let attrs = crate::property::PropertyAttributes::new(true, false, true);
         if let Ok(sym_iter) = vm.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)
             && !sym_iter.is_undefined()
@@ -327,7 +327,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
 
     let to_string_tag_key = vm
-        .globals
+        .cur_realm.globals
         .get("Symbol")
         .copied()
         .and_then(|sym_ctor| vm.get_prop_ic(sym_ctor, "toStringTag", u32::MAX, 0).ok())
@@ -491,7 +491,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             &mut vm.shapes,
         )?;
     }
-    vm.globals.insert("Iterator".into(), ctor);
+    vm.cur_realm.globals.insert("Iterator".into(), ctor);
     Ok(())
 }
 
@@ -505,7 +505,7 @@ fn iterator_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         Some(o) => o.proto(),
         _ => None,
     };
-    if this_proto.is_none() || this_proto == vm.iterator_proto {
+    if this_proto.is_none() || this_proto == vm.cur_realm.iterator_proto {
         return Err(EcmaError::TypeError(
             "Iterator is not directly constructible".into(),
         ));
@@ -723,7 +723,7 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
         }
         HeapKind::TypedArray => IteratorSource::TypedArray { array: h, index: 0 },
         HeapKind::String => {
-            if vm.iteration_intact & Vm::ITER_INTACT_STRING == 0
+            if vm.cur_realm.iteration_intact & Vm::ITER_INTACT_STRING == 0
                 && let Some(iter) = vm.lookup_symbol_iterator(val, false)?
             {
                 return wrap_record_handle(vm, iter);
@@ -842,7 +842,7 @@ pub(crate) fn builtin_next_override(vm: &mut Vm, iter_h: Handle) -> EcmaResult<O
         },
         None => return Ok(None),
     };
-    if vm.iteration_intact & bit != 0 {
+    if vm.cur_realm.iteration_intact & bit != 0 {
         return Ok(None);
     }
     let next_fn = vm.get_prop_ic(JsValue::from_handle(iter_h), "next", u32::MAX, 0)?;
@@ -877,7 +877,7 @@ pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<O
         && let Some(o) = vm.heap.obj(sh)
         && !o.is_dict()
         && o.shape().is_plain()
-        && vm.global_this.as_handle() != Some(sh)
+        && vm.cur_realm.global_this.as_handle() != Some(sh)
     {
         let (done_opt, val_opt) = if vm.iter_result_shape == Some(o.shape()) {
             (
@@ -1411,7 +1411,7 @@ const ITER_CONCAT_INDEX: &str = "\0[[ConcatIndex]]";
 const ITER_CONCAT_INNER: &str = "\0[[ConcatInner]]";
 
 fn iterator_proto_handle(vm: &mut Vm) -> Option<Handle> {
-    vm.globals
+    vm.cur_realm.globals
         .get("Iterator")
         .copied()
         .and_then(|ctor| vm.get_prop_ic(ctor, "prototype", u32::MAX, 0).ok())
@@ -1447,7 +1447,7 @@ fn is_iterator_instance(vm: &Vm, h: Handle) -> bool {
     if matches!(h.kind(), HeapKind::Iterator | HeapKind::Generator) {
         return true;
     }
-    let Some(iter_proto) = vm.iterator_proto else {
+    let Some(iter_proto) = vm.cur_realm.iterator_proto else {
         return false;
     };
     let mut cur = match vm.heap.obj(h) {
@@ -1487,7 +1487,7 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     }
     let target = if is_string {
         let sym_key = vm
-            .globals
+            .cur_realm.globals
             .get("Symbol")
             .copied()
             .and_then(|ctor| vm.get_prop_ic(ctor, "iterator", u32::MAX, 0).ok())
@@ -1595,7 +1595,7 @@ fn wrap_for_valid_iterator_return(
 
 fn iterator_concat(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let sym_key = vm
-        .globals
+        .cur_realm.globals
         .get("Symbol")
         .copied()
         .and_then(|ctor| vm.get_prop_ic(ctor, "iterator", u32::MAX, 0).ok())
@@ -1676,7 +1676,7 @@ fn iter_symbol_iterator(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
 
 fn get_iterator_flattenable_handle(vm: &mut Vm, obj: JsValue) -> EcmaResult<Handle> {
     let sym_key = vm
-        .globals
+        .cur_realm.globals
         .get("Symbol")
         .copied()
         .and_then(|ctor| vm.get_prop_ic(ctor, "iterator", u32::MAX, 0).ok())
@@ -1748,7 +1748,7 @@ fn iter_proto_constructor_get(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     Ok(vm
-        .globals
+        .cur_realm.globals
         .get("Iterator")
         .copied()
         .unwrap_or_else(JsValue::undefined))
@@ -1774,7 +1774,7 @@ fn iter_proto_to_string_tag_set(
 ) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let key = vm
-        .globals
+        .cur_realm.globals
         .get("Symbol")
         .copied()
         .and_then(|sym_ctor| vm.get_prop_ic(sym_ctor, "toStringTag", u32::MAX, 0).ok())

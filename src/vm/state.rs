@@ -1082,24 +1082,16 @@ pub struct Vm {
     pub(crate) dirty_natives: Vec<u32>,
     /// Dedup bit-vec indexed by `native_id` for [`Vm::dirty_natives`].
     pub(crate) dirty_natives_seen: Vec<bool>,
-    /// Global environment bindings.
-    pub(crate) globals: FxHashMap<String, JsValue>,
-    /// Top-level script `const` binding names.
-    pub(crate) global_consts: crate::fxhash::FxHashSet<String>,
-    /// Top-level classic script `let`/`const`/`class` declaration names.
-    pub(crate) global_lex_decls: crate::fxhash::FxHashSet<String>,
-    /// Top-level classic script `var`/`function` declaration names (including Annex B hoisted block functions).
-    pub(crate) global_var_decls: crate::fxhash::FxHashSet<String>,
-    /// Cached `globalThis` value (`JsValue::undefined()` until initialized).
-    pub(crate) global_this: JsValue,
-    /// Global property names redefined on `globalThis` as accessors or non-writable data.
-    pub(crate) global_non_plain: crate::fxhash::FxHashSet<String>,
-    /// Set once `Object.freeze`, `Object.seal`, or `Object.preventExtensions` touches `globalThis`.
-    pub(crate) global_this_sealed: bool,
+    /// Active realm state swapped in and out by realm switches.
+    pub(crate) cur_realm: Box<crate::vm::RealmState>,
+    /// Arena of realm slots (index `0` is [`RealmId::ROOT`]).
+    pub(crate) realms: Vec<crate::vm::RealmSlot>,
+    /// Currently active realm identifier.
+    pub(crate) current_realm: RealmId,
+    /// Monotonic counter feeding [`RealmState::global_epoch`] across all realms.
+    pub(crate) next_global_epoch: u64,
     /// Active `new.target` during a `NativeCallable::HostCtor` / `BuiltinCtor` call.
     pub(crate) active_new_target: Option<JsValue>,
-    /// Monotonic epoch incremented on every global mutation and GC run.
-    pub(crate) global_epoch: u64,
     /// Live count of allocated [`crate::vm::ValidityCell`] instances across VM and JIT code.
     pub(crate) validity_cell_live_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Validity cell bytes currently accounted in `heap` external bytes.
@@ -1114,18 +1106,6 @@ pub struct Vm {
     pub(crate) next_script_eval_id: u64,
     /// Weak map from prototype handle to its validity cell and direct dependants.
     pub(crate) proto_cells: FxHashMap<Handle, ProtoCellNode>,
-    /// Dedicated validity cell guarding `Object.prototype` and `Array.prototype` having
-    /// no setters or read-only data properties (scalar replacement / inline object alloc).
-    pub(crate) scalar_repl_cell: std::sync::Arc<crate::vm::ValidityCell>,
-    /// Version bumped only when a tracked prototype cell is invalidated or reclaimed;
-    /// used by the `for..in` snapshot register pair alongside the receiver's direct prototype.
-    pub(crate) for_in_proto_ver: u32,
-    /// Bitmask of unmodified built-in iteration protocols (`ITER_INTACT_*`).
-    /// Bit `ITER_GUARD_INIT` is set once watched prototypes have been flagged.
-    pub(crate) iteration_intact: u8,
-    /// Direct-mapped cache of live `ArrayIterator` cursors for inline JIT stepping.
-    pub(crate) fast_array_iters: [crate::heap::FastArrayIter; crate::heap::FAST_ARRAY_ITER_SLOTS],
-
     /// Cached property key string for `Symbol.replace`.
     pub(crate) symbol_replace_key: Option<String>,
     /// Cached property key for well-known `Symbol.hasInstance`.
@@ -1134,15 +1114,6 @@ pub struct Vm {
     pub(crate) symbol_has_instance_str: Option<String>,
     /// Cached property key for `"prototype"`.
     pub(crate) prototype_key: crate::PropertyKey,
-    /// Last `regexp_proto` validity-cell version at which `RegExp.prototype[Symbol.replace]` was checked.
-    pub(crate) regexp_proto_replace_ver: u32,
-    /// Whether `RegExp.prototype` defines a callable `[Symbol.replace]`.
-    pub(crate) regexp_proto_has_custom_replace: bool,
-    /// Cached `(scalar_repl_cell.version(), is_clean)` result for `is_virtual_alloc_proto_clean`.
-    pub(crate) virtual_alloc_clean_cache: std::cell::Cell<(u32, bool)>,
-    /// Cached `(object_proto_cell.version(), is_clean)` result for `object_proto` having no
-    /// enumerable keys and no `Proxy` along its prototype chain.
-    pub(crate) for_in_object_proto_clean: std::cell::Cell<(u32, bool)>,
     /// Epoch-gated `GetGlobal` inline cache indexed by `[proto_id][name_idx]`.
     pub(crate) proto_global_ic: Vec<Vec<GlobalIcEntry>>,
     /// Native and host-registered callables.
@@ -1198,82 +1169,12 @@ pub struct Vm {
     /// Heap-stable raw NaN-boxed bits mirror of [`Self::ascii_chars`] for inline JIT access.
     #[cfg(feature = "jit")]
     pub(crate) ascii_char_bits: Option<Box<[u64; 128]>>,
-    /// Raw NaN-boxed `JsValue` bits of tagged native builtins, indexed by `BuiltinId::index()`.
-    pub(crate) builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
-    /// Cached raw NaN-boxed `JsValue` bits of built-in `Function.prototype.call` (`0` when unset).
-    #[cfg(feature = "jit")]
-    pub(crate) fn_call_bits: u64,
-    /// Cached raw NaN-boxed `JsValue` bits of built-in `Function.prototype.apply` (`0` when unset).
-    #[cfg(feature = "jit")]
-    pub(crate) fn_apply_bits: u64,
     /// GC-rooted heap-constant (`String` and `BigInt`) handle cache indexed by `[proto_id][const_idx]`.
     pub(crate) proto_str_cache: Vec<Vec<Option<Handle>>>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
     pub(crate) temp_roots: Vec<JsValue>,
     /// Type-indexed opaque host state attached to this VM by embedders.
     pub(crate) host_states: HashMap<std::any::TypeId, Box<dyn std::any::Any>>,
-    /// Cached `Object.prototype` handle.
-    pub(crate) object_proto: Option<Handle>,
-    /// Cached `Function.prototype` handle.
-    pub(crate) function_proto: Option<Handle>,
-    /// Cached `Array.prototype` handle.
-    pub(crate) array_proto: Option<Handle>,
-    /// Cached `String.prototype` handle.
-    pub(crate) string_proto: Option<Handle>,
-    /// Cached `Number.prototype` handle.
-    pub(crate) number_proto: Option<Handle>,
-    /// Cached `Boolean.prototype` handle.
-    pub(crate) bool_proto: Option<Handle>,
-    /// Cached `Promise.prototype` handle.
-    pub(crate) promise_proto: Option<Handle>,
-    /// Cached `Map.prototype` handle.
-    pub(crate) map_proto: Option<Handle>,
-    /// Cached `Set.prototype` handle.
-    pub(crate) set_proto: Option<Handle>,
-    /// Cached `Symbol.prototype` handle.
-    pub(crate) symbol_proto: Option<Handle>,
-    /// Cached `TypedArray.prototype` handle.
-    pub(crate) typed_array_proto: Option<Handle>,
-    /// Cached per-kind `TypedArray` subclass prototypes indexed by `TypedArrayKind as usize`.
-    pub(crate) typed_array_protos: [Option<Handle>; 12],
-    /// Cached `RegExp.prototype` handle.
-    pub(crate) regexp_proto: Option<Handle>,
-    /// State of the unmodified-`RegExp` fast paths.
-    pub(crate) regexp_fast: crate::builtins::regexp_fast::RegExpFast,
-    /// Cached `Error.prototype` handle.
-    pub(crate) error_proto: Option<Handle>,
-    /// Cached `Generator.prototype` handle.
-    pub(crate) generator_proto: Option<Handle>,
-    /// Cached `GeneratorFunction.prototype` handle.
-    pub(crate) generator_fn_proto: Option<Handle>,
-    /// Cached `AsyncFunction.prototype` handle.
-    pub(crate) async_fn_proto: Option<Handle>,
-    /// Cached `AsyncGenerator.prototype` handle.
-    pub(crate) async_generator_proto: Option<Handle>,
-    /// Cached `AsyncGeneratorFunction.prototype` handle.
-    pub(crate) async_generator_fn_proto: Option<Handle>,
-    /// Cached `WeakMap.prototype` handle.
-    pub(crate) weak_map_proto: Option<Handle>,
-    /// Cached `WeakSet.prototype` handle.
-    pub(crate) weak_set_proto: Option<Handle>,
-    /// Cached `WeakRef.prototype` handle.
-    pub(crate) weak_ref_proto: Option<Handle>,
-    /// Cached `FinalizationRegistry.prototype` handle.
-    pub(crate) finalization_registry_proto: Option<Handle>,
-    /// Cached `BigInt.prototype` handle.
-    pub(crate) bigint_proto: Option<Handle>,
-    /// Cached `DataView.prototype` handle.
-    pub(crate) data_view_proto: Option<Handle>,
-    /// Cached `ArrayBuffer.prototype` handle.
-    pub(crate) array_buffer_proto: Option<Handle>,
-    /// Cached `SharedArrayBuffer.prototype` handle.
-    pub(crate) shared_array_buffer_proto: Option<Handle>,
-    /// Cached `Iterator.prototype` handle.
-    pub(crate) iterator_proto: Option<Handle>,
-    /// Cached `Date.prototype` handle.
-    pub(crate) date_proto: Option<Handle>,
-    /// Canonical `%ThrowTypeError%` intrinsic singleton.
-    pub(crate) throw_type_error: Option<Handle>,
     /// Global `Symbol.for(key)` registry.
     pub(crate) symbol_registry: FxHashMap<String, Handle>,
     /// Reverse map from `Symbol.id` to registry key for `Symbol.keyFor`.
@@ -1282,8 +1183,6 @@ pub struct Vm {
     pub(crate) symbol_descriptions: FxHashMap<u64, Option<String>>,
     /// Weak map from `Symbol.id` to its single live heap cell (not rooted during GC).
     pub(crate) symbol_cells: FxHashMap<u64, Handle>,
-    /// Cached prototype handles for `Error` subclasses keyed by constructor name.
-    pub(crate) error_protos: FxHashMap<String, Handle>,
     /// Static property bags attached to native constructors (`Error.isError`, `RegExp.escape`).
     pub(crate) native_props: FxHashMap<u32, Handle>,
     /// Per-native-function custom `[[Prototype]]` set via `Object.setPrototypeOf`.
@@ -1308,8 +1207,6 @@ pub struct Vm {
     pub(crate) eval_templates: FxHashMap<u64, FxHashMap<u64, Handle>>,
     /// Newly allocated template object handles rooted during the next minor GC.
     pub(crate) young_template_handles: Vec<Handle>,
-    /// Most recent successful `RegExp` match backing lazy static getters.
-    pub(crate) last_regexp_match: Option<LastRegExpMatch>,
     /// Cached hidden class for `{ index, input, groups }` bags on `RegExp.exec` results.
     pub(crate) regexp_match_bag_shape: Option<ShapeId>,
     /// Cached hidden class for `{ value, done }` iterator result objects.
@@ -1336,10 +1233,6 @@ pub struct Vm {
     pub(crate) next_async_id: u64,
     /// Optional host-provided ES module loader.
     pub(crate) module_loader: Option<Box<dyn ModuleLoader>>,
-    /// Cache mapping resolved module URLs to their live namespace objects.
-    pub(crate) modules: FxHashMap<String, Handle>,
-    /// URL of the currently executing ES module (used by `import.meta` and dynamic `import()`).
-    pub(crate) current_module_url: Option<String>,
     /// Unhandled promise rejections recorded when a promise rejects without a rejection handler.
     pub(crate) unhandled_rejections: Vec<(Handle, String)>,
     /// Reusable scratch buffer for GC root values.
@@ -1569,7 +1462,8 @@ impl Vm {
         let wk = crate::vm::wellknown::WellKnown::new(&mut shapes.atoms);
         let prototype_key = shapes.atoms.key("prototype");
         let validity_cell_live_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let scalar_repl_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(
+        let cur_realm = Box::new(crate::vm::RealmState::new(
+            1,
             std::sync::Arc::clone(&validity_cell_live_count),
         ));
         let mut heap = Heap::new(config.max_heap_bytes);
@@ -1598,15 +1492,16 @@ impl Vm {
             dirty_native_protos_seen: Vec::new(),
             dirty_natives: Vec::new(),
             dirty_natives_seen: Vec::new(),
-            globals: FxHashMap::default(),
-            global_consts: crate::fxhash::FxHashSet::default(),
-            global_lex_decls: crate::fxhash::FxHashSet::default(),
-            global_var_decls: crate::fxhash::FxHashSet::default(),
-            global_this: JsValue::undefined(),
-            global_non_plain: crate::fxhash::FxHashSet::default(),
-            global_this_sealed: false,
+            cur_realm,
+            realms: vec![crate::vm::RealmSlot {
+                generation: 0,
+                state: None,
+                dropped: false,
+                data: None,
+            }],
+            current_realm: RealmId::ROOT,
+            next_global_epoch: 1,
             active_new_target: None,
-            global_epoch: 1,
             validity_cell_live_count,
             accounted_validity_cell_bytes: initial_cell_bytes,
             script_cache: ScriptCache::new(),
@@ -1614,21 +1509,10 @@ impl Vm {
             accounted_script_cache_bytes: 0,
             next_script_eval_id: 1,
             proto_cells: FxHashMap::default(),
-            scalar_repl_cell,
-            for_in_proto_ver: 1,
-            iteration_intact: 0,
-            fast_array_iters: [crate::heap::FastArrayIter::default();
-                crate::heap::FAST_ARRAY_ITER_SLOTS],
-
-            regexp_fast: Default::default(),
             symbol_replace_key: None,
             symbol_has_instance_key: None,
             symbol_has_instance_str: None,
             prototype_key,
-            regexp_proto_replace_ver: 0,
-            regexp_proto_has_custom_replace: false,
-            virtual_alloc_clean_cache: std::cell::Cell::new((0, false)),
-            for_in_object_proto_clean: std::cell::Cell::new((0, false)),
             proto_global_ic: Vec::new(),
             natives: Vec::new(),
             free_natives: Vec::new(),
@@ -1666,49 +1550,13 @@ impl Vm {
             ascii_chars: [None; 128],
             #[cfg(feature = "jit")]
             ascii_char_bits: None,
-            builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
-            #[cfg(feature = "jit")]
-            fn_call_bits: 0,
-            #[cfg(feature = "jit")]
-            fn_apply_bits: 0,
             proto_str_cache: Vec::new(),
             temp_roots: Vec::new(),
             host_states: HashMap::new(),
-            object_proto: None,
-            function_proto: None,
-            array_proto: None,
-            string_proto: None,
-            number_proto: None,
-            bool_proto: None,
-            promise_proto: None,
-            map_proto: None,
-            set_proto: None,
-            symbol_proto: None,
-            typed_array_proto: None,
-            typed_array_protos: [None; 12],
-            regexp_proto: None,
-            error_proto: None,
-            generator_proto: None,
-            generator_fn_proto: None,
-            async_fn_proto: None,
-            async_generator_proto: None,
-            async_generator_fn_proto: None,
-            weak_map_proto: None,
-            weak_set_proto: None,
-            weak_ref_proto: None,
-            finalization_registry_proto: None,
-            bigint_proto: None,
-            data_view_proto: None,
-            array_buffer_proto: None,
-            shared_array_buffer_proto: None,
-            iterator_proto: None,
-            date_proto: None,
-            throw_type_error: None,
             symbol_registry: FxHashMap::default(),
             symbol_reverse_registry: FxHashMap::default(),
             symbol_descriptions: FxHashMap::default(),
             symbol_cells: FxHashMap::default(),
-            error_protos: FxHashMap::default(),
             native_props: FxHashMap::default(),
             native_protos: FxHashMap::default(),
             native_null_protos: crate::fxhash::FxHashSet::default(),
@@ -1721,7 +1569,6 @@ impl Vm {
             dirty_instance_protos: FxHashSet::default(),
             eval_templates: FxHashMap::default(),
             young_template_handles: Vec::new(),
-            last_regexp_match: None,
             regexp_match_bag_shape: None,
             iter_result_shape: None,
             regex_cache: FxHashMap::default(),
@@ -1732,8 +1579,6 @@ impl Vm {
             async_continuations: FxHashMap::default(),
             next_async_id: 1,
             module_loader: None,
-            modules: FxHashMap::default(),
-            current_module_url: None,
             unhandled_rejections: Vec::new(),
             gc_roots_scratch: Vec::new(),
             fast_hosts: Vec::new(),
@@ -2131,18 +1976,18 @@ impl Vm {
     #[inline]
     pub(crate) fn set_instance_proto(&mut self, obj: Handle, proto: Option<Handle>) {
         let default_proto = match obj.kind() {
-            HeapKind::Array => self.array_proto,
-            HeapKind::Map => self.map_proto,
-            HeapKind::Set => self.set_proto,
-            HeapKind::RegExp => self.regexp_proto,
-            HeapKind::DataView => self.data_view_proto,
-            HeapKind::Promise => self.promise_proto,
-            HeapKind::ArrayBuffer => self.array_buffer_proto,
-            HeapKind::SharedArrayBuffer => self.shared_array_buffer_proto,
-            HeapKind::WeakMap => self.weak_map_proto,
-            HeapKind::WeakSet => self.weak_set_proto,
-            HeapKind::WeakRef => self.weak_ref_proto,
-            HeapKind::FinalizationRegistry => self.finalization_registry_proto,
+            HeapKind::Array => self.cur_realm.array_proto,
+            HeapKind::Map => self.cur_realm.map_proto,
+            HeapKind::Set => self.cur_realm.set_proto,
+            HeapKind::RegExp => self.cur_realm.regexp_proto,
+            HeapKind::DataView => self.cur_realm.data_view_proto,
+            HeapKind::Promise => self.cur_realm.promise_proto,
+            HeapKind::ArrayBuffer => self.cur_realm.array_buffer_proto,
+            HeapKind::SharedArrayBuffer => self.cur_realm.shared_array_buffer_proto,
+            HeapKind::WeakMap => self.cur_realm.weak_map_proto,
+            HeapKind::WeakSet => self.cur_realm.weak_set_proto,
+            HeapKind::WeakRef => self.cur_realm.weak_ref_proto,
+            HeapKind::FinalizationRegistry => self.cur_realm.finalization_registry_proto,
             HeapKind::TypedArray => None,
             _ => {
                 let old_proto = self.instance_protos.insert(obj, proto).flatten();
@@ -2469,7 +2314,7 @@ impl Vm {
     /// Returns `true` when an `eval` script has top-level `let`/`const`/`class`
     /// declarations (and no top-level `function` declarations) so wrapping the
     /// body in a block isolates them in a fresh lexical environment without
-    /// leaking into `vm.globals` or breaking hoisted `var` bindings.
+    /// leaking into `vm.cur_realm.globals` or breaking hoisted `var` bindings.
     fn eval_needs_lexical_wrapper(stmts: &[crate::ast::Stmt]) -> bool {
         use crate::ast::{Stmt, VarKind};
         let has_lex = stmts.iter().any(|s| match s {
@@ -3091,7 +2936,7 @@ impl Vm {
     /// Returns the identifier of the currently active realm.
     #[inline]
     pub fn current_realm(&self) -> RealmId {
-        RealmId::ROOT
+        self.current_realm
     }
 
     /// Creates a new isolated realm sharing this VM's heap, shapes, and caches.
@@ -3159,7 +3004,7 @@ impl Vm {
     #[inline]
     pub fn realm_global(&self, id: RealmId) -> Option<JsValue> {
         if id == RealmId::ROOT {
-            Some(self.global_this)
+            Some(self.cur_realm.global_this)
         } else {
             None
         }
@@ -3367,8 +3212,9 @@ impl Vm {
     /// Validates `CanDeclareGlobalFunction(name)` without mutating global state.
     fn check_can_declare_global_fn(&mut self, name: &str) -> EcmaResult<()> {
         if matches!(name, "NaN" | "Infinity" | "undefined")
-            && self.globals.contains_key(name)
+            && self.cur_realm.globals.contains_key(name)
             && self
+                .cur_realm
                 .global_this
                 .as_handle()
                 .is_none_or(|gt| self.heap.get_own_property(gt, name, &self.shapes).is_none())
@@ -3377,7 +3223,7 @@ impl Vm {
                 "Cannot redefine non-configurable property '{name}'"
             )));
         }
-        if let Some(gt) = self.global_this.as_handle() {
+        if let Some(gt) = self.cur_realm.global_this.as_handle() {
             if let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes) {
                 if !desc.attrs.configurable
                     && (matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
@@ -3388,8 +3234,8 @@ impl Vm {
                         "Cannot redefine non-configurable property '{name}'"
                     )));
                 }
-            } else if !self.globals.contains_key(name)
-                && !crate::builtins::is_extensible_value(self, self.global_this)?
+            } else if !self.cur_realm.globals.contains_key(name)
+                && !crate::builtins::is_extensible_value(self, self.cur_realm.global_this)?
             {
                 return Err(EcmaError::TypeError(format!(
                     "Cannot declare global function '{name}' on non-extensible global object"
@@ -3401,10 +3247,10 @@ impl Vm {
 
     /// Validates `CanDeclareGlobalVar(name)` without mutating global state.
     fn check_can_declare_global_var(&mut self, name: &str) -> EcmaResult<()> {
-        if let Some(gt) = self.global_this.as_handle()
+        if let Some(gt) = self.cur_realm.global_this.as_handle()
             && self.heap.get_own_property(gt, name, &self.shapes).is_none()
-            && !self.globals.contains_key(name)
-            && !crate::builtins::is_extensible_value(self, self.global_this)?
+            && !self.cur_realm.globals.contains_key(name)
+            && !crate::builtins::is_extensible_value(self, self.cur_realm.global_this)?
         {
             return Err(EcmaError::TypeError(format!(
                 "Cannot declare global variable '{name}' on non-extensible global object"
@@ -3481,22 +3327,22 @@ impl Vm {
         // Step 1: Check lexical name collisions against existing var/lex declarations
         // and non-configurable own properties on `globalThis`.
         for name in &meta.lex_names {
-            if self.global_var_decls.contains(name) || self.global_lex_decls.contains(name) {
+            if self.cur_realm.global_var_decls.contains(name) || self.cur_realm.global_lex_decls.contains(name) {
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
             }
-            let has_restricted_global = if let Some(gt) = self.global_this.as_handle() {
+            let has_restricted_global = if let Some(gt) = self.cur_realm.global_this.as_handle() {
                 match self.heap.get_property_descriptor(gt, name, &self.shapes) {
                     Some((_, desc)) => !desc.attrs.configurable,
                     None => {
                         matches!(name.as_str(), "NaN" | "Infinity" | "undefined")
-                            && self.globals.contains_key(name)
+                            && self.cur_realm.globals.contains_key(name)
                     }
                 }
             } else {
                 matches!(name.as_str(), "NaN" | "Infinity" | "undefined")
-                    && self.globals.contains_key(name)
+                    && self.cur_realm.globals.contains_key(name)
             };
             if has_restricted_global {
                 return Err(EcmaError::SyntaxError(format!(
@@ -3508,7 +3354,7 @@ impl Vm {
         // Step 2: Check var/function name collisions against existing lexical declarations.
         if is_script || !meta.is_strict {
             for name in meta.fn_names.iter().chain(&meta.var_names) {
-                if self.global_lex_decls.contains(name) {
+                if self.cur_realm.global_lex_decls.contains(name) {
                     return Err(EcmaError::SyntaxError(format!(
                         "Identifier '{name}' has already been declared"
                     )));
@@ -3532,9 +3378,9 @@ impl Vm {
             crate::property::PropertyAttributes::new(true, true, !is_script),
         );
         for name in &meta.fn_names {
-            let existed_in_globals = self.globals.contains_key(name);
+            let existed_in_globals = self.cur_realm.globals.contains_key(name);
             self.predeclare_script_var_name(name, &mut changed);
-            if let Some(gt) = self.global_this.as_handle() {
+            if let Some(gt) = self.cur_realm.global_this.as_handle() {
                 match self.heap.get_property_descriptor(gt, name, &self.shapes) {
                     Some((val, desc)) if desc.attrs.configurable => {
                         let _ = self.heap.define_property(
@@ -3558,17 +3404,17 @@ impl Vm {
                 }
             }
             if is_script {
-                self.global_var_decls.insert(name.to_string());
+                self.cur_realm.global_var_decls.insert(name.to_string());
             }
         }
         for name in &meta.var_names {
             if meta.fn_names.contains(name) {
                 continue;
             }
-            let existed_in_globals = self.globals.contains_key(name);
+            let existed_in_globals = self.cur_realm.globals.contains_key(name);
             self.predeclare_script_var_name(name, &mut changed);
             if !existed_in_globals
-                && let Some(gt) = self.global_this.as_handle()
+                && let Some(gt) = self.cur_realm.global_this.as_handle()
                 && self.heap.get_own_property(gt, name, &self.shapes).is_none()
             {
                 let _ = self.heap.define_property(
@@ -3580,25 +3426,25 @@ impl Vm {
                 );
             }
             if is_script {
-                self.global_var_decls.insert(name.to_string());
+                self.cur_realm.global_var_decls.insert(name.to_string());
             }
         }
         if is_script {
             for name in &meta.annex_b_fn_names {
                 if !meta.lex_names.contains(name) {
-                    self.global_var_decls.insert(name.to_string());
+                    self.cur_realm.global_var_decls.insert(name.to_string());
                 }
             }
             for name in &meta.lex_names {
-                if self.globals.remove(name).is_some() {
+                if self.cur_realm.globals.remove(name).is_some() {
                     changed = true;
                 }
-                self.global_lex_decls.insert(name.clone());
+                self.cur_realm.global_lex_decls.insert(name.clone());
             }
         }
         for name in &meta.const_names {
-            self.globals.remove(name);
-            self.global_consts.insert(name.clone());
+            self.cur_realm.globals.remove(name);
+            self.cur_realm.global_consts.insert(name.clone());
         }
         if changed {
             self.bump_global_epoch();
@@ -3622,10 +3468,10 @@ impl Vm {
     }
 
     fn predeclare_script_var_name(&mut self, name: &str, added: &mut bool) {
-        if !self.globals.contains_key(name)
-            && (self.global_this.is_undefined() || !self.has_property_str(self.global_this, name))
+        if !self.cur_realm.globals.contains_key(name)
+            && (self.cur_realm.global_this.is_undefined() || !self.has_property_str(self.cur_realm.global_this, name))
         {
-            self.globals.insert(name.to_owned(), JsValue::undefined());
+            self.cur_realm.globals.insert(name.to_owned(), JsValue::undefined());
             *added = true;
         }
     }
@@ -3658,7 +3504,7 @@ impl Vm {
         groups: [Option<(usize, usize)>; 10],
         last_paren: Option<(usize, usize)>,
     ) {
-        self.last_regexp_match = Some(LastRegExpMatch {
+        self.cur_realm.last_regexp_match = Some(LastRegExpMatch {
             input,
             start,
             end,
@@ -3675,7 +3521,7 @@ impl Vm {
         regex: std::sync::Arc<regexr::Regex>,
         start_byte: usize,
     ) {
-        self.last_regexp_match = Some(LastRegExpMatch {
+        self.cur_realm.last_regexp_match = Some(LastRegExpMatch {
             input,
             start: 0,
             end: 0,
@@ -3887,7 +3733,7 @@ impl Vm {
         let bag = match self.native_props.get(&native_id).copied() {
             Some(h) => h,
             None => {
-                let h = self.heap.alloc_object(self.object_proto)?;
+                let h = self.heap.alloc_object(self.cur_realm.object_proto)?;
                 self.native_props.insert(native_id, h);
                 self.mark_native_prop_dirty(native_id);
                 h
@@ -3939,7 +3785,7 @@ impl Vm {
         {
             *slot = Some(tag);
             let bits = fn_val.to_bits();
-            self.builtin_fn_bits[tag.index()] = bits;
+            self.cur_realm.builtin_fn_bits[tag.index()] = bits;
             #[cfg(feature = "jit")]
             if let Some(ctx) = self.jit_ctx.as_deref_mut() {
                 ctx.builtin_fn_bits[tag.index()] = bits;
@@ -3951,7 +3797,7 @@ impl Vm {
     /// handles so JIT call guards can identify them with a single compare.
     #[cfg(feature = "jit")]
     pub(crate) fn sync_fn_call_apply_bits(&mut self) {
-        let Some(fp) = self.function_proto else {
+        let Some(fp) = self.cur_realm.function_proto else {
             return;
         };
         let lookup_builtin = |this: &Self, name: &str, target: BuiltinFn| -> u64 {
@@ -3975,8 +3821,8 @@ impl Vm {
         };
         let call_bits = lookup_builtin(self, "call", crate::builtins::fn_call as BuiltinFn);
         let apply_bits = lookup_builtin(self, "apply", crate::builtins::fn_apply as BuiltinFn);
-        self.fn_call_bits = call_bits;
-        self.fn_apply_bits = apply_bits;
+        self.cur_realm.fn_call_bits = call_bits;
+        self.cur_realm.fn_apply_bits = apply_bits;
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
             ctx.fn_call_bits = call_bits;
             ctx.fn_apply_bits = apply_bits;
@@ -4222,14 +4068,14 @@ impl Vm {
     /// Registers a host function as a global binding.
     pub fn register_host_fn(&mut self, name: &str, f: HostFn) -> EcmaResult<()> {
         let val = self.alloc_host_fn(f)?;
-        self.globals.insert(name.to_owned(), val);
+        self.cur_realm.globals.insert(name.to_owned(), val);
         self.bump_global_epoch();
         Ok(())
     }
 
     /// Reads a global binding by name.
     pub fn get_global(&self, name: &str) -> Option<JsValue> {
-        self.globals.get(name).copied()
+        self.cur_realm.globals.get(name).copied()
     }
 
     /// Sets or overwrites a global binding by name.
@@ -4240,36 +4086,36 @@ impl Vm {
     pub fn set_global(&mut self, name: impl Into<String>, value: JsValue) {
         let key = name.into();
         if key == "globalThis" {
-            self.global_this = value;
+            self.cur_realm.global_this = value;
         }
-        self.global_consts.remove(&key);
-        self.global_lex_decls.remove(&key);
-        self.global_var_decls.remove(&key);
-        self.globals.insert(key, value);
+        self.cur_realm.global_consts.remove(&key);
+        self.cur_realm.global_lex_decls.remove(&key);
+        self.cur_realm.global_var_decls.remove(&key);
+        self.cur_realm.globals.insert(key, value);
         self.bump_global_epoch();
     }
 
     /// Removes a global binding and any top-level `const` lock for `name`.
     pub fn remove_global(&mut self, name: &str) {
-        self.global_consts.remove(name);
-        self.global_lex_decls.remove(name);
-        self.global_var_decls.remove(name);
-        if self.globals.remove(name).is_some() {
+        self.cur_realm.global_consts.remove(name);
+        self.cur_realm.global_lex_decls.remove(name);
+        self.cur_realm.global_var_decls.remove(name);
+        if self.cur_realm.globals.remove(name).is_some() {
             self.bump_global_epoch();
         }
     }
 
-    /// Returns `true` if `name` is a plain binding in `self.globals` not shadowed
+    /// Returns `true` if `name` is a plain binding in `self.cur_realm.globals` not shadowed
     /// by an accessor on `globalThis` (safe to cache in `proto_global_ic`).
     #[inline]
     pub(crate) fn is_cacheable_plain_global(&self, name: &str) -> bool {
-        if !self.globals.contains_key(name) {
+        if !self.cur_realm.globals.contains_key(name) {
             return false;
         }
-        if self.global_non_plain.is_empty() || !self.global_non_plain.contains(name) {
+        if self.cur_realm.global_non_plain.is_empty() || !self.cur_realm.global_non_plain.contains(name) {
             return true;
         }
-        if let Some(gt) = self.global_this.as_handle()
+        if let Some(gt) = self.cur_realm.global_this.as_handle()
             && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
             && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
         {
@@ -4318,13 +4164,13 @@ impl Vm {
                 }
             }
         }
-        self.current_module_url.clone().unwrap_or_default()
+        self.cur_realm.current_module_url.clone().unwrap_or_default()
     }
 
     /// Reads a global binding by `name`.
     ///
     /// Resolves in order:
-    /// 1. `self.globals` (unless shadowed by an own accessor on `globalThis`).
+    /// 1. `self.cur_realm.globals` (unless shadowed by an own accessor on `globalThis`).
     /// 2. `globalThis` or its prototype chain (never cached in `proto_global_ic`).
     /// 3. `undefined` when `allow_missing_for_typeof` is `true`, otherwise `ReferenceError`.
     pub(crate) fn get_global_value(
@@ -4332,21 +4178,21 @@ impl Vm {
         name: &str,
         allow_missing_for_typeof: bool,
     ) -> EcmaResult<JsValue> {
-        if let Some(v) = self.globals.get(name).copied() {
-            if !self.global_non_plain.is_empty()
-                && self.global_non_plain.contains(name)
-                && let Some(gt) = self.global_this.as_handle()
+        if let Some(v) = self.cur_realm.globals.get(name).copied() {
+            if !self.cur_realm.global_non_plain.is_empty()
+                && self.cur_realm.global_non_plain.contains(name)
+                && let Some(gt) = self.cur_realm.global_this.as_handle()
                 && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
                 && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
             {
                 let name_owned = name.to_owned();
-                return self.get_property(self.global_this, &name_owned);
+                return self.get_property(self.cur_realm.global_this, &name_owned);
             }
             return Ok(v);
         }
-        if !self.global_this.is_undefined() && self.has_property_str(self.global_this, name) {
+        if !self.cur_realm.global_this.is_undefined() && self.has_property_str(self.cur_realm.global_this, name) {
             let name_owned = name.to_owned();
-            return self.get_property(self.global_this, &name_owned);
+            return self.get_property(self.cur_realm.global_this, &name_owned);
         }
         if allow_missing_for_typeof {
             return Ok(JsValue::undefined());
@@ -4366,22 +4212,22 @@ impl Vm {
         strict: bool,
         allow_missing_create: bool,
     ) -> EcmaResult<()> {
-        if self.global_consts.contains(name) && self.globals.contains_key(name) {
+        if self.cur_realm.global_consts.contains(name) && self.cur_realm.globals.contains_key(name) {
             return Err(EcmaError::TypeError(format!(
                 "Assignment to constant variable '{name}'"
             )));
         }
 
-        // Fast path (§3.2): plain writable global binding in `self.globals`.
+        // Fast path (§3.2): plain writable global binding in `self.cur_realm.globals`.
         // Skip descriptor lookup on `globalThis` when `globalThis` is not sealed
         // and `name` has not been marked non-plain via `defineProperty`.
-        if !self.global_this_sealed
+        if !self.cur_realm.global_this_sealed
             && !matches!(name, "NaN" | "Infinity" | "undefined")
-            && (self.global_non_plain.is_empty() || !self.global_non_plain.contains(name))
-            && let Some(slot) = self.globals.get_mut(name)
+            && (self.cur_realm.global_non_plain.is_empty() || !self.cur_realm.global_non_plain.contains(name))
+            && let Some(slot) = self.cur_realm.globals.get_mut(name)
         {
             *slot = val;
-            if let Some(gt) = self.global_this.as_handle()
+            if let Some(gt) = self.cur_realm.global_this.as_handle()
                 && self.heap.get_own_property(gt, name, &self.shapes).is_some()
             {
                 let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
@@ -4391,7 +4237,7 @@ impl Vm {
             return Ok(());
         }
 
-        let gt_opt = self.global_this.as_handle();
+        let gt_opt = self.cur_realm.global_this.as_handle();
 
         if let Some(gt) = gt_opt
             && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
@@ -4399,7 +4245,7 @@ impl Vm {
             match desc.kind {
                 crate::property::PropertyKind::Accessor { setter, .. } => {
                     if let Some(setter) = setter {
-                        let this_val = self.global_this;
+                        let this_val = self.cur_realm.global_this;
                         self.with_temp_roots(&[val], |vm| vm.call_value(setter, this_val, &[val]))?;
                         self.bump_global_epoch();
                         return Ok(());
@@ -4420,7 +4266,7 @@ impl Vm {
                     return Ok(());
                 }
                 crate::property::PropertyKind::Data => {
-                    if let Some(slot) = self.globals.get_mut(name) {
+                    if let Some(slot) = self.cur_realm.globals.get_mut(name) {
                         *slot = val;
                     }
                     let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
@@ -4444,7 +4290,7 @@ impl Vm {
             let proto = self.heap.obj(gt).and_then(|o| o.proto());
             if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
                 if let Some(setter) = setter_opt {
-                    let this_val = self.global_this;
+                    let this_val = self.cur_realm.global_this;
                     self.with_temp_roots(&[val], |vm| vm.call_value(setter, this_val, &[val]))?;
                     self.bump_global_epoch();
                     return Ok(());
@@ -4466,7 +4312,7 @@ impl Vm {
             }
         }
 
-        if let Some(slot) = self.globals.get_mut(name) {
+        if let Some(slot) = self.cur_realm.globals.get_mut(name) {
             *slot = val;
             self.bump_global_epoch();
             return Ok(());
@@ -4476,7 +4322,7 @@ impl Vm {
             return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
         }
 
-        self.globals.insert(name.to_owned(), val);
+        self.cur_realm.globals.insert(name.to_owned(), val);
         if let Some(gt) = gt_opt {
             let desc = crate::property::PropertyDescriptor::data(
                 crate::property::PropertyAttributes::new(true, true, true),
@@ -4493,10 +4339,8 @@ impl Vm {
     /// Advances `global_epoch`, skipping `0` so zeroed IC slots always miss.
     #[inline]
     pub(crate) fn bump_global_epoch(&mut self) {
-        self.global_epoch = self.global_epoch.wrapping_add(1);
-        if self.global_epoch == 0 {
-            self.global_epoch = 1;
-        }
+        self.next_global_epoch = self.next_global_epoch.wrapping_add(1).max(1);
+        self.cur_realm.global_epoch = self.next_global_epoch;
     }
 
     /// Returns the total approximate bytes held by live [`crate::vm::ValidityCell`] instances.
@@ -4650,7 +4494,7 @@ impl Vm {
                 .heap
                 .func(h)
                 .and_then(|f| f.proto())
-                .or(self.function_proto),
+                .or(self.cur_realm.function_proto),
             HeapKind::NativeFn => {
                 let nid = self.heap.native_fn(h)?.0;
                 if self.native_null_protos.contains(&nid) {
@@ -4659,24 +4503,24 @@ impl Vm {
                     self.native_protos
                         .get(&nid)
                         .copied()
-                        .or(self.function_proto)
+                        .or(self.cur_realm.function_proto)
                 }
             }
-            HeapKind::Array => self.effective_builtin_proto(h, self.array_proto),
-            HeapKind::Map => self.effective_builtin_proto(h, self.map_proto),
-            HeapKind::Set => self.effective_builtin_proto(h, self.set_proto),
-            HeapKind::RegExp => self.effective_builtin_proto(h, self.regexp_proto),
-            HeapKind::DataView => self.effective_builtin_proto(h, self.data_view_proto),
-            HeapKind::Promise => self.effective_builtin_proto(h, self.promise_proto),
-            HeapKind::ArrayBuffer => self.effective_builtin_proto(h, self.array_buffer_proto),
+            HeapKind::Array => self.effective_builtin_proto(h, self.cur_realm.array_proto),
+            HeapKind::Map => self.effective_builtin_proto(h, self.cur_realm.map_proto),
+            HeapKind::Set => self.effective_builtin_proto(h, self.cur_realm.set_proto),
+            HeapKind::RegExp => self.effective_builtin_proto(h, self.cur_realm.regexp_proto),
+            HeapKind::DataView => self.effective_builtin_proto(h, self.cur_realm.data_view_proto),
+            HeapKind::Promise => self.effective_builtin_proto(h, self.cur_realm.promise_proto),
+            HeapKind::ArrayBuffer => self.effective_builtin_proto(h, self.cur_realm.array_buffer_proto),
             HeapKind::SharedArrayBuffer => {
-                self.effective_builtin_proto(h, self.shared_array_buffer_proto)
+                self.effective_builtin_proto(h, self.cur_realm.shared_array_buffer_proto)
             }
-            HeapKind::WeakMap => self.effective_builtin_proto(h, self.weak_map_proto),
-            HeapKind::WeakSet => self.effective_builtin_proto(h, self.weak_set_proto),
-            HeapKind::WeakRef => self.effective_builtin_proto(h, self.weak_ref_proto),
+            HeapKind::WeakMap => self.effective_builtin_proto(h, self.cur_realm.weak_map_proto),
+            HeapKind::WeakSet => self.effective_builtin_proto(h, self.cur_realm.weak_set_proto),
+            HeapKind::WeakRef => self.effective_builtin_proto(h, self.cur_realm.weak_ref_proto),
             HeapKind::FinalizationRegistry => {
-                self.effective_builtin_proto(h, self.finalization_registry_proto)
+                self.effective_builtin_proto(h, self.cur_realm.finalization_registry_proto)
             }
             HeapKind::TypedArray => self.instance_protos.get(&h).copied().flatten(),
             _ => None,
@@ -4752,27 +4596,27 @@ impl Vm {
         Some(crate::vm::ValidityCellGuard::capture(cell))
     }
 
-    /// Captures a [`crate::vm::ValidityCellGuard`] for `self.scalar_repl_cell`.
+    /// Captures a [`crate::vm::ValidityCellGuard`] for `self.cur_realm.scalar_repl_cell`.
     #[inline]
     #[cfg(feature = "jit")]
     pub(crate) fn scalar_repl_guard(&self) -> crate::vm::ValidityCellGuard {
-        crate::vm::ValidityCellGuard::capture(std::sync::Arc::clone(&self.scalar_repl_cell))
+        crate::vm::ValidityCellGuard::capture(std::sync::Arc::clone(&self.cur_realm.scalar_repl_cell))
     }
 
     /// Returns the validity cell for `String.prototype`, creating it on demand.
     #[inline]
     #[cfg(feature = "jit")]
     pub(crate) fn string_proto_cell(&mut self) -> Option<std::sync::Arc<crate::vm::ValidityCell>> {
-        let sp = self.string_proto?;
+        let sp = self.cur_realm.string_proto?;
         Some(self.validity_cell_for(sp))
     }
 
     /// Bumps `for_in_proto_ver`, skipping `0`.
     #[inline]
     fn bump_for_in_proto_ver(&mut self) {
-        self.for_in_proto_ver = self.for_in_proto_ver.wrapping_add(1);
-        if self.for_in_proto_ver == 0 {
-            self.for_in_proto_ver = 1;
+        self.cur_realm.for_in_proto_ver = self.cur_realm.for_in_proto_ver.wrapping_add(1);
+        if self.cur_realm.for_in_proto_ver == 0 {
+            self.cur_realm.for_in_proto_ver = 1;
         }
     }
 
@@ -4781,10 +4625,10 @@ impl Vm {
     /// Does nothing if `obj` is not tracked in `self.proto_cells` (except bumping
     /// `scalar_repl_cell` if `obj` is `Object.prototype` or `Array.prototype`).
     pub(crate) fn invalidate_proto(&mut self, obj: Handle) {
-        let is_scalar_owner = Some(obj) == self.object_proto || Some(obj) == self.array_proto;
+        let is_scalar_owner = Some(obj) == self.cur_realm.object_proto || Some(obj) == self.cur_realm.array_proto;
         if !self.proto_cells.contains_key(&obj) {
             if is_scalar_owner {
-                self.scalar_repl_cell.bump();
+                self.cur_realm.scalar_repl_cell.bump();
             }
             if self.heap.is_prototype_cell(obj) {
                 self.bump_for_in_proto_ver();
@@ -4797,7 +4641,7 @@ impl Vm {
         visited.insert(obj);
         let mut hit_scalar = is_scalar_owner;
         while let Some(cur) = queue.pop_front() {
-            if Some(cur) == self.object_proto || Some(cur) == self.array_proto {
+            if Some(cur) == self.cur_realm.object_proto || Some(cur) == self.cur_realm.array_proto {
                 hit_scalar = true;
             }
             if let Some(node) = self.proto_cells.get(&cur) {
@@ -4810,7 +4654,7 @@ impl Vm {
             }
         }
         if hit_scalar {
-            self.scalar_repl_cell.bump();
+            self.cur_realm.scalar_repl_cell.bump();
         }
         self.bump_for_in_proto_ver();
     }
@@ -4867,7 +4711,7 @@ impl Vm {
             self.recompute_iteration_intact();
         }
         #[cfg(feature = "jit")]
-        if let Some(fp) = self.function_proto {
+        if let Some(fp) = self.cur_realm.function_proto {
             let is_fp = handle == fp
                 || self
                     .heap
@@ -4917,7 +4761,7 @@ impl Vm {
     /// Initializes the iteration-intact guard on first use.
     #[inline]
     pub(crate) fn ensure_iteration_guard(&mut self) {
-        if self.iteration_intact & Self::ITER_GUARD_INIT == 0 {
+        if self.cur_realm.iteration_intact & Self::ITER_GUARD_INIT == 0 {
             self.recompute_iteration_intact();
         }
     }
@@ -4940,18 +4784,18 @@ impl Vm {
     /// Marks the built-in iteration prototypes with `ITER_WATCHED` and recomputes all
     /// `ITER_INTACT_*` bits.
     pub(crate) fn recompute_iteration_intact(&mut self) {
-        let iter_proto = self.iterator_proto;
+        let iter_proto = self.cur_realm.iterator_proto;
         let arr_iter_proto = crate::builtins::array_iter_proto(self);
         let map_iter_proto = crate::builtins::map_iter_proto(self);
         let set_iter_proto = crate::builtins::set_iter_proto(self);
         let str_iter_proto = crate::builtins::string_iter_proto(self);
 
         for p in [
-            self.object_proto,
-            self.array_proto,
-            self.map_proto,
-            self.set_proto,
-            self.string_proto,
+            self.cur_realm.object_proto,
+            self.cur_realm.array_proto,
+            self.cur_realm.map_proto,
+            self.cur_realm.set_proto,
+            self.cur_realm.string_proto,
             iter_proto,
             arr_iter_proto,
             map_iter_proto,
@@ -4965,11 +4809,11 @@ impl Vm {
         }
 
         let Some(sym_iter) = self.wk.symbol_iterator else {
-            self.iteration_intact = Self::ITER_GUARD_INIT;
+            self.cur_realm.iteration_intact = Self::ITER_GUARD_INIT;
             return;
         };
         let Some(ip) = iter_proto else {
-            self.iteration_intact = Self::ITER_GUARD_INIT;
+            self.cur_realm.iteration_intact = Self::ITER_GUARD_INIT;
             return;
         };
         let base_next_clean = self
@@ -4980,7 +4824,7 @@ impl Vm {
             .heap
             .get_own_property_key(ip, self.wk.ret, &self.shapes)
             .is_none()
-            && self.object_proto.is_none_or(|op| {
+            && self.cur_realm.object_proto.is_none_or(|op| {
                 self.heap
                     .get_own_property_key(op, self.wk.ret, &self.shapes)
                     .is_none()
@@ -5004,7 +4848,7 @@ impl Vm {
         let mut bits = Self::ITER_GUARD_INIT;
         if base_next_clean && base_ret_clean {
             if sub_proto_clean(arr_iter_proto)
-                && self.array_proto.is_some_and(|ap| {
+                && self.cur_realm.array_proto.is_some_and(|ap| {
                     self.heap
                         .get_own_property_key(ap, sym_iter, &self.shapes)
                         .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::arr_values))
@@ -5022,7 +4866,7 @@ impl Vm {
                         .heap
                         .get_own_property_key(sp, self.wk.next, &self.shapes)
                         .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::map_iter_next))
-            }) && self.map_proto.is_some_and(|mp| {
+            }) && self.cur_realm.map_proto.is_some_and(|mp| {
                 let sym_ok = self
                     .heap
                     .get_own_property_key(mp, sym_iter, &self.shapes)
@@ -5045,7 +4889,7 @@ impl Vm {
                         .heap
                         .get_own_property_key(sp, self.wk.next, &self.shapes)
                         .is_some_and(|v| self.is_builtin_fn_addr(v, crate::builtins::set_iter_next))
-            }) && self.set_proto.is_some_and(|sp| {
+            }) && self.cur_realm.set_proto.is_some_and(|sp| {
                 let sym_ok = self
                     .heap
                     .get_own_property_key(sp, sym_iter, &self.shapes)
@@ -5059,7 +4903,7 @@ impl Vm {
                 bits |= Self::ITER_INTACT_SET;
             }
             if sub_proto_clean(str_iter_proto)
-                && self.string_proto.is_some_and(|stp| {
+                && self.cur_realm.string_proto.is_some_and(|stp| {
                     self.heap
                         .get_own_property_key(stp, sym_iter, &self.shapes)
                         .is_some_and(|v| {
@@ -5070,7 +4914,7 @@ impl Vm {
                 bits |= Self::ITER_INTACT_STRING;
             }
         }
-        self.iteration_intact = bits;
+        self.cur_realm.iteration_intact = bits;
     }
 
     /// Registers an array iterator in the direct-mapped fast cursor table at `index`.
@@ -5082,11 +4926,11 @@ impl Vm {
         index: u32,
     ) {
         let slot = (iter_h.index() as usize) & (crate::heap::FAST_ARRAY_ITER_SLOTS - 1);
-        let prev = self.fast_array_iters[slot];
+        let prev = self.cur_realm.fast_array_iters[slot];
         if prev.iter_bits != 0 {
             self.write_back_fast_array_iter(prev);
         }
-        self.fast_array_iters[slot] = crate::heap::FastArrayIter {
+        self.cur_realm.fast_array_iters[slot] = crate::heap::FastArrayIter {
             iter_bits: JsValue::from_handle(iter_h).to_bits(),
             array_bits: JsValue::from_handle(array_h).to_bits(),
             index,
@@ -5115,10 +4959,10 @@ impl Vm {
     #[inline]
     pub(crate) fn sync_fast_array_iter(&mut self, iter_h: Handle) {
         let slot = (iter_h.index() as usize) & (crate::heap::FAST_ARRAY_ITER_SLOTS - 1);
-        let entry = self.fast_array_iters[slot];
+        let entry = self.cur_realm.fast_array_iters[slot];
         let want = JsValue::from_handle(iter_h).to_bits();
         if entry.iter_bits == want {
-            self.fast_array_iters[slot] = crate::heap::FastArrayIter::default();
+            self.cur_realm.fast_array_iters[slot] = crate::heap::FastArrayIter::default();
             self.write_back_fast_array_iter(entry);
         }
     }
@@ -5127,9 +4971,9 @@ impl Vm {
     #[inline]
     pub(crate) fn sync_and_clear_fast_array_iters(&mut self) {
         for slot in 0..crate::heap::FAST_ARRAY_ITER_SLOTS {
-            let entry = self.fast_array_iters[slot];
+            let entry = self.cur_realm.fast_array_iters[slot];
             if entry.iter_bits != 0 {
-                self.fast_array_iters[slot] = crate::heap::FastArrayIter::default();
+                self.cur_realm.fast_array_iters[slot] = crate::heap::FastArrayIter::default();
                 self.write_back_fast_array_iter(entry);
             }
         }
@@ -5156,13 +5000,13 @@ impl Vm {
     }
 
     /// Returns the cached `Object.prototype` handle for this VM.
-    pub const fn object_proto(&self) -> Option<Handle> {
-        self.object_proto
+    pub fn object_proto(&self) -> Option<Handle> {
+        self.cur_realm.object_proto
     }
 
     /// Returns the cached `Array.prototype` handle for this VM.
-    pub const fn array_proto(&self) -> Option<Handle> {
-        self.array_proto
+    pub fn array_proto(&self) -> Option<Handle> {
+        self.cur_realm.array_proto
     }
 
     /// Reads property `key` from `receiver` through prototype chains, getters, and proxies.
@@ -5236,7 +5080,7 @@ impl Vm {
                 if let Some(bag) = self.native_props.get(&nid).copied() {
                     return Ok(bag);
                 }
-                let bag = self.heap.alloc_object(self.object_proto)?;
+                let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
                 self.native_props.insert(nid, bag);
                 self.mark_native_prop_dirty(nid);
                 if self.heap.is_prototype_cell(obj) {
@@ -5253,7 +5097,7 @@ impl Vm {
                 if let Some(bag) = existing {
                     return Ok(bag);
                 }
-                let bag = self.heap.alloc_object(self.object_proto)?;
+                let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
                 if let Some(mut f) = self.heap.func_mut(obj) {
                     f.set_props(Some(bag));
                 }
@@ -5295,7 +5139,7 @@ impl Vm {
                     self.push_root(input);
                     self.push_root(groups);
                     let bag = self.heap.alloc_object_with_inline_3(
-                        self.object_proto,
+                        self.cur_realm.object_proto,
                         shape,
                         [index_val, input, groups],
                     );
@@ -5304,7 +5148,7 @@ impl Vm {
                     self.insert_array_prop_bag(obj, bag);
                     return Ok(bag);
                 }
-                let bag = self.heap.alloc_object(self.object_proto)?;
+                let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
                 self.insert_array_prop_bag(obj, bag);
                 Ok(bag)
             }
@@ -5355,19 +5199,19 @@ impl Vm {
             self.array_props_len = self.array_props.len() as u64;
             match obj.kind() {
                 crate::value::HeapKind::Array => {
-                    let default = self.array_proto;
+                    let default = self.cur_realm.array_proto;
                     if self.effective_builtin_proto(obj, default) == default {
                         self.heap.mark_array_fast(obj);
                     }
                 }
                 crate::value::HeapKind::Map => {
-                    let default = self.map_proto;
+                    let default = self.cur_realm.map_proto;
                     if self.effective_builtin_proto(obj, default) == default {
                         self.heap.mark_collection_fast(obj);
                     }
                 }
                 crate::value::HeapKind::Set => {
-                    let default = self.set_proto;
+                    let default = self.cur_realm.set_proto;
                     if self.effective_builtin_proto(obj, default) == default {
                         self.heap.mark_collection_fast(obj);
                     }
@@ -5469,7 +5313,7 @@ impl Vm {
     ///
     /// Returns `(constructor_handle, prototype_handle)`.
     pub fn create_constructor(&mut self, ctor: HostMethodFn) -> EcmaResult<(Handle, Handle)> {
-        let prototype = self.heap.alloc_object(self.object_proto)?;
+        let prototype = self.heap.alloc_object(self.cur_realm.object_proto)?;
         let id = self.alloc_native(NativeCallable::HostCtor { ctor, prototype })?;
         let ctor_handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok((ctor_handle, prototype))
@@ -5479,7 +5323,7 @@ impl Vm {
     /// returns its `.prototype` handle for attaching instance methods.
     pub fn register_constructor(&mut self, name: &str, ctor: HostMethodFn) -> EcmaResult<Handle> {
         let (ctor_handle, prototype) = self.create_constructor(ctor)?;
-        self.globals
+        self.cur_realm.globals
             .insert(name.to_owned(), JsValue::from_handle(ctor_handle));
         self.bump_global_epoch();
         Ok(prototype)
@@ -5828,11 +5672,11 @@ impl Vm {
         include_proto_caches: bool,
         mut f: impl FnMut(&'static str, JsValue),
     ) {
-        for &v in self.globals.values() {
-            f("globals", v);
-        }
-        if self.global_this.as_handle().is_some() {
-            f("global_this", self.global_this);
+        self.cur_realm.trace_roots(&mut f);
+        for slot in &self.realms {
+            if let Some(state) = &slot.state {
+                state.trace_roots(&mut f);
+            }
         }
         if let Some(nt) = self.active_new_target
             && nt.as_handle().is_some()
@@ -5841,9 +5685,6 @@ impl Vm {
         }
         for &v in &self.temp_roots {
             f("temp_roots", v);
-        }
-        for v in self.regexp_fast.roots() {
-            f("regexp_fast", v);
         }
         let active_top = self.reg_top.min(self.reg_stack.len());
         for &v in &self.reg_stack[..active_top] {
@@ -5934,9 +5775,6 @@ impl Vm {
                 Self::visit_async_continuation_roots(cont, &mut f);
             }
         }
-        for ns in self.modules.values() {
-            f("modules", JsValue::from_handle(*ns));
-        }
         if include_proto_caches {
             // Minor GC: `NativeCallable::Bound` is immutable and traced from young
             // `HeapObject::NativeFn` slots, while mutable `HostCtor.prototype`,
@@ -5952,50 +5790,8 @@ impl Vm {
                 }
             }
         }
-        for proto in [
-            self.object_proto,
-            self.function_proto,
-            self.throw_type_error,
-            self.array_proto,
-            self.string_proto,
-            self.number_proto,
-            self.bool_proto,
-            self.promise_proto,
-            self.map_proto,
-            self.set_proto,
-            self.symbol_proto,
-            self.typed_array_proto,
-            self.regexp_proto,
-            self.error_proto,
-            self.generator_proto,
-            self.generator_fn_proto,
-            self.async_fn_proto,
-            self.async_generator_proto,
-            self.async_generator_fn_proto,
-            self.weak_map_proto,
-            self.weak_set_proto,
-            self.weak_ref_proto,
-            self.finalization_registry_proto,
-            self.bigint_proto,
-            self.data_view_proto,
-            self.array_buffer_proto,
-            self.shared_array_buffer_proto,
-            self.iterator_proto,
-            self.date_proto,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            f("protos", JsValue::from_handle(proto));
-        }
-        for proto in self.typed_array_protos.iter().copied().flatten() {
-            f("protos", JsValue::from_handle(proto));
-        }
         for sym in self.symbol_registry.values() {
             f("symbol_registry", JsValue::from_handle(*sym));
-        }
-        for proto in self.error_protos.values() {
-            f("protos", JsValue::from_handle(*proto));
         }
         if include_proto_caches {
             for &h in &self.dirty_instance_protos {
@@ -6031,9 +5827,6 @@ impl Vm {
                     }
                 }
             }
-        }
-        if let Some(m) = &self.last_regexp_match {
-            f("last_regexp_match", JsValue::from_handle(m.input));
         }
         if let Some(exc) = self.pending_exception {
             f("pending_exception", exc);
@@ -6286,9 +6079,10 @@ impl Vm {
                     if let Some(id) = self.heap.native_fn(snap.target) {
                         let nid = id.0;
                         let default_proto = self
+                            .cur_realm
                             .function_proto
                             .filter(|&fp| fp != snap.target)
-                            .or(self.object_proto);
+                            .or(self.cur_realm.object_proto);
                         if snap.proto == default_proto {
                             self.native_protos.remove(&nid);
                             self.native_null_protos.remove(&nid);
@@ -6312,7 +6106,7 @@ impl Vm {
         self.recompute_iteration_intact();
         #[cfg(feature = "jit")]
         self.sync_fn_call_apply_bits();
-        if Some(snap.target) == self.global_this.as_handle() {
+        if Some(snap.target) == self.cur_realm.global_this.as_handle() {
             self.bump_global_epoch();
         }
         Ok(())
@@ -6533,7 +6327,7 @@ impl Vm {
 
         // Map global handles to their binding names for clearer `RootGroup(globals:<name>)` logs.
         let mut global_names: FxHashMap<u32, &str> = FxHashMap::default();
-        for (name, &val) in &self.globals {
+        for (name, &val) in &self.cur_realm.globals {
             if let Some(h) = val.as_handle() {
                 global_names.entry(h.index()).or_insert(name.as_str());
             }
@@ -8605,7 +8399,7 @@ mod tests {
 
         // Define a reader function so we can invoke the same proto_id repeatedly.
         vm.eval_source("function readG() { return g_val; }")?;
-        let epoch_before_first_call = vm.global_epoch;
+        let epoch_before_first_call = vm.cur_realm.global_epoch;
         let first = vm.eval_source("readG()")?;
         assert_eq!(first.as_int(), Some(10));
 
@@ -8614,38 +8408,38 @@ mod tests {
             .proto_global_ic
             .iter()
             .flat_map(|row| row.iter())
-            .any(|e| e.epoch == vm.global_epoch && e.value.as_int() == Some(10));
+            .any(|e| e.epoch == vm.cur_realm.global_epoch && e.value.as_int() == Some(10));
         assert!(has_current_entry);
-        assert!(vm.global_epoch >= epoch_before_first_call);
+        assert!(vm.cur_realm.global_epoch >= epoch_before_first_call);
 
         // Second read keeps the same epoch and hits the cached value.
-        let epoch_before_hit = vm.global_epoch;
+        let epoch_before_hit = vm.cur_realm.global_epoch;
         let second = vm.eval_source("readG()")?;
         assert_eq!(second.as_int(), Some(10));
-        assert_eq!(vm.global_epoch, epoch_before_hit);
+        assert_eq!(vm.cur_realm.global_epoch, epoch_before_hit);
 
         // Host overwrite via set_global invalidates the epoch.
         vm.set_global("g_val", JsValue::from_int(42));
-        assert_ne!(vm.global_epoch, epoch_before_hit);
+        assert_ne!(vm.cur_realm.global_epoch, epoch_before_hit);
         let third = vm.eval_source("readG()")?;
         assert_eq!(third.as_int(), Some(42));
 
         // JS assignment via SetGlobal invalidates the epoch.
-        let epoch_before_js_write = vm.global_epoch;
+        let epoch_before_js_write = vm.cur_realm.global_epoch;
         vm.eval_source("g_val = 99;")?;
-        assert_ne!(vm.global_epoch, epoch_before_js_write);
+        assert_ne!(vm.cur_realm.global_epoch, epoch_before_js_write);
         let fourth = vm.eval_source("readG()")?;
         assert_eq!(fourth.as_int(), Some(99));
 
         // GC invalidates the epoch so stale handles cannot be reused.
-        let epoch_before_gc = vm.global_epoch;
+        let epoch_before_gc = vm.cur_realm.global_epoch;
         let _ = vm.collect_garbage();
-        assert_ne!(vm.global_epoch, epoch_before_gc);
+        assert_ne!(vm.cur_realm.global_epoch, epoch_before_gc);
         let stale_match = vm
             .proto_global_ic
             .iter()
             .flat_map(|row| row.iter())
-            .any(|e| e.epoch == vm.global_epoch);
+            .any(|e| e.epoch == vm.cur_realm.global_epoch);
         assert!(!stale_match);
         let fifth = vm.eval_source("readG()")?;
         assert_eq!(fifth.as_int(), Some(99));
@@ -8889,13 +8683,13 @@ mod tests {
             export function readKeep() { return tag`frame-2-keep`[0]; }
             "#,
         )?;
-        realm.vm_mut().globals.insert("keepNs".into(), keep_ns);
-        assert_eq!(realm.vm().modules.len(), 3);
+        realm.vm_mut().cur_realm.globals.insert("keepNs".into(), keep_ns);
+        assert_eq!(realm.vm().cur_realm.modules.len(), 3);
         let live_before = realm.live_bytes();
 
         let evicted = realm.evict_modules_with_prefix("axp-frame://1/0|");
         assert_eq!(evicted, 2);
-        assert_eq!(realm.vm().modules.len(), 1);
+        assert_eq!(realm.vm().cur_realm.modules.len(), 1);
         assert!(!realm.evict_module("axp-frame://1/0|a.js"));
 
         let reclaimed = realm.collect_garbage();
@@ -9451,8 +9245,8 @@ mod tests {
     #[test]
     fn fn_call_apply_bits_populated_after_realm_new() -> EcmaResult<()> {
         let realm = crate::Realm::new()?;
-        assert_ne!(realm.vm().fn_call_bits, 0);
-        assert_ne!(realm.vm().fn_apply_bits, 0);
+        assert_ne!(realm.vm().cur_realm.fn_call_bits, 0);
+        assert_ne!(realm.vm().cur_realm.fn_apply_bits, 0);
         Ok(())
     }
 

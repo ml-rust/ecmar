@@ -473,7 +473,7 @@ impl RegExpFast {
 
 /// Records the original `RegExp.prototype`. Call once, after installation.
 pub(crate) fn capture_intrinsics(vm: &mut Vm) {
-    let Some(obj) = vm.regexp_proto.and_then(|p| vm.heap.obj(p)) else {
+    let Some(obj) = vm.cur_realm.regexp_proto.and_then(|p| vm.heap.obj(p)) else {
         return;
     };
     if obj.is_dict() {
@@ -488,31 +488,31 @@ pub(crate) fn capture_intrinsics(vm: &mut Vm) {
             )
         })
         .collect();
-    let ctor = vm.globals.get("RegExp").copied();
-    vm.regexp_fast.shape = Some(shape);
-    vm.regexp_fast.slots = slots;
-    vm.regexp_fast.ctor = ctor;
+    let ctor = vm.cur_realm.globals.get("RegExp").copied();
+    vm.cur_realm.regexp_fast.shape = Some(shape);
+    vm.cur_realm.regexp_fast.slots = slots;
+    vm.cur_realm.regexp_fast.ctor = ctor;
 }
 
 fn prototype_unmodified(vm: &mut Vm) -> bool {
-    let Some(rp) = vm.regexp_proto else {
+    let Some(rp) = vm.cur_realm.regexp_proto else {
         return false;
     };
     let ver = vm.validity_cell_for(rp).version();
-    if let Some((at, ok)) = vm.regexp_fast.checked
+    if let Some((at, ok)) = vm.cur_realm.regexp_fast.checked
         && at == ver
     {
         return ok;
     }
     let ok = vm.heap.obj(rp).is_some_and(|obj| {
         !obj.is_dict()
-            && Some(obj.shape()) == vm.regexp_fast.shape
-            && obj.slot_len() as usize == vm.regexp_fast.slots.len()
+            && Some(obj.shape()) == vm.cur_realm.regexp_fast.shape
+            && obj.slot_len() as usize == vm.cur_realm.regexp_fast.slots.len()
             && (0u32..)
-                .zip(&vm.regexp_fast.slots)
+                .zip(&vm.cur_realm.regexp_fast.slots)
                 .all(|(i, (v, a))| obj.slot(i) == Some(*v) && obj.accessor(i) == *a)
     });
-    vm.regexp_fast.checked = Some((ver, ok));
+    vm.cur_realm.regexp_fast.checked = Some((ver, ok));
     ok
 }
 
@@ -520,13 +520,13 @@ fn prototype_unmodified(vm: &mut Vm) -> bool {
 pub(crate) fn unmodified(vm: &mut Vm, rx: JsValue) -> Option<Handle> {
     let h = rx.as_handle().filter(|h| h.kind() == HeapKind::RegExp)?;
     let plain = !(vm.array_props_len > 0 && vm.array_props.contains_key(&h))
-        && vm.effective_builtin_proto(h, vm.regexp_proto) == vm.regexp_proto;
+        && vm.effective_builtin_proto(h, vm.cur_realm.regexp_proto) == vm.cur_realm.regexp_proto;
     (plain && prototype_unmodified(vm)).then_some(h)
 }
 
 /// Returns `true` when `ctor` is the intrinsic `%RegExp%`.
 pub(crate) fn is_intrinsic_ctor(vm: &Vm, ctor: JsValue) -> bool {
-    vm.regexp_fast.ctor == Some(ctor)
+    vm.cur_realm.regexp_fast.ctor == Some(ctor)
 }
 
 /// Subject of a heap string (borrowed for flat UTF-8, lossy owned for [`JsString::Utf16`]).
@@ -1033,11 +1033,11 @@ pub(crate) fn replace(
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
+    let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let stride = collect(vm, rx, &pat, s_val, &mut spans)?;
     if stride == 0 {
-        vm.regexp_fast.spans = spans;
+        vm.cur_realm.regexp_fast.spans = spans;
         return Ok(Some(s_val));
     }
     let max_len = vm.heap.max_heap_bytes();
@@ -1078,7 +1078,7 @@ pub(crate) fn replace(
         push(&mut out, &s[copied..], max_len)?;
         out
     };
-    vm.regexp_fast.spans = spans;
+    vm.cur_realm.regexp_fast.spans = spans;
     vm.heap.alloc_string(out).map(Some)
 }
 
@@ -1136,7 +1136,7 @@ pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResul
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
+    let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let stride = collect(vm, rx, &pat, s_val, &mut spans)?;
     let result = if let Some(count) = spans.len().checked_div(stride) {
@@ -1149,7 +1149,7 @@ pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResul
     } else {
         JsValue::null()
     };
-    vm.regexp_fast.spans = spans;
+    vm.cur_realm.regexp_fast.spans = spans;
     Ok(Some(result))
 }
 
@@ -1160,7 +1160,7 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
+    let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let (s, ascii) = text_and_ascii(vm, s_val)?;
     let index = if match_into(
@@ -1179,7 +1179,7 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
         -1.0
     };
     record_statics(vm, s_val, &spans);
-    vm.regexp_fast.spans = spans;
+    vm.cur_realm.regexp_fast.spans = spans;
     Ok(Some(Vm::number_to_value(index)))
 }
 
@@ -1199,7 +1199,7 @@ pub(crate) fn split(
     let regex = pat.regex;
     let fast = pat.info.fast.as_ref();
     let limit = limit as usize;
-    let mut spans = std::mem::take(&mut vm.regexp_fast.spans);
+    let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let mut parts: Vec<Span> = Vec::new();
     let (mut p, mut q) = (0, 0);
@@ -1257,7 +1257,7 @@ pub(crate) fn split(
             None => JsValue::undefined(),
         });
     }
-    vm.regexp_fast.spans = spans;
+    vm.cur_realm.regexp_fast.spans = spans;
     vm.heap
         .alloc_array(items)
         .map(|h| Some(JsValue::from_handle(h)))

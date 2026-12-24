@@ -25,19 +25,19 @@ fn require_weak_target(vm: &Vm, val: JsValue, msg: &str) -> EcmaResult<Handle> {
 /// Installs `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry`.
 pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let wm_proto = vm.heap.alloc_object(Some(object_proto))?;
-    vm.weak_map_proto = Some(wm_proto);
+    vm.cur_realm.weak_map_proto = Some(wm_proto);
     install_weak_map(vm, wm_proto)?;
 
     let ws_proto = vm.heap.alloc_object(Some(object_proto))?;
-    vm.weak_set_proto = Some(ws_proto);
+    vm.cur_realm.weak_set_proto = Some(ws_proto);
     install_weak_set(vm, ws_proto)?;
 
     let wr_proto = vm.heap.alloc_object(Some(object_proto))?;
-    vm.weak_ref_proto = Some(wr_proto);
+    vm.cur_realm.weak_ref_proto = Some(wr_proto);
     install_weak_ref(vm, wr_proto)?;
 
     let fr_proto = vm.heap.alloc_object(Some(object_proto))?;
-    vm.finalization_registry_proto = Some(fr_proto);
+    vm.cur_realm.finalization_registry_proto = Some(fr_proto);
     install_finalization_registry(vm, fr_proto)?;
     Ok(())
 }
@@ -70,7 +70,7 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     crate::builtins::intl::set_to_string_tag(vm, proto, "WeakMap")?;
-    vm.globals.insert("WeakMap".into(), ctor);
+    vm.cur_realm.globals.insert("WeakMap".into(), ctor);
     Ok(())
 }
 
@@ -95,7 +95,7 @@ fn wm_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     if this
         .as_handle()
         .is_none_or(|h| h.kind() != HeapKind::Object)
-        || this.as_handle() == vm.global_this.as_handle()
+        || this.as_handle() == vm.cur_realm.global_this.as_handle()
     {
         return Err(EcmaError::TypeError(
             "Constructor WeakMap requires 'new'".into(),
@@ -123,7 +123,7 @@ fn populate_weak_map_from_iterable(vm: &mut Vm, wm_val: JsValue, iter: JsValue) 
         }
         vm.push_root(adder);
         let sym_ctor = vm
-            .globals
+            .cur_realm.globals
             .get("Symbol")
             .copied()
             .ok_or_else(|| EcmaError::TypeError("Object is not iterable".into()))?;
@@ -386,7 +386,7 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     crate::builtins::intl::set_to_string_tag(vm, proto, "WeakSet")?;
-    vm.globals.insert("WeakSet".into(), ctor);
+    vm.cur_realm.globals.insert("WeakSet".into(), ctor);
     Ok(())
 }
 
@@ -472,7 +472,7 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
-    vm.globals.insert("WeakRef".into(), ctor);
+    vm.cur_realm.globals.insert("WeakRef".into(), ctor);
     Ok(())
 }
 
@@ -527,7 +527,7 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
-    vm.globals.insert("FinalizationRegistry".into(), ctor);
+    vm.cur_realm.globals.insert("FinalizationRegistry".into(), ctor);
     Ok(())
 }
 
@@ -638,14 +638,14 @@ mod tests {
             .alloc(HeapObject::WeakMap(JsWeakMap::default()))
             .expect("alloc weak map");
         let wm = JsValue::from_handle(wm_h);
-        vm.globals.insert("wm".into(), wm);
+        vm.cur_realm.globals.insert("wm".into(), wm);
 
         let ws_h = vm
             .heap
             .alloc(HeapObject::WeakSet(JsWeakSet::default()))
             .expect("alloc weak set");
         let ws = JsValue::from_handle(ws_h);
-        vm.globals.insert("ws".into(), ws);
+        vm.cur_realm.globals.insert("ws".into(), ws);
 
         let mut kept_keys = Vec::with_capacity(KEEP);
         let mut kept_vals = Vec::with_capacity(KEEP);
@@ -661,7 +661,7 @@ mod tests {
             ws_add(&mut vm, ws, &[key]).expect("ws add");
 
             if i < KEEP {
-                vm.globals.insert(format!("k{i}"), key);
+                vm.cur_realm.globals.insert(format!("k{i}"), key);
                 kept_keys.push(key_h);
                 kept_vals.push(val_h);
             } else if i == KEEP {
@@ -671,7 +671,7 @@ mod tests {
                         target: Some(val_h),
                     }))
                     .expect("alloc weak ref");
-                vm.globals
+                vm.cur_realm.globals
                     .insert("deadValRef".into(), JsValue::from_handle(wr_h));
                 dead_val_ref = Some(wr_h);
             }

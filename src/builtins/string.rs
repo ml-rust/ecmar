@@ -160,7 +160,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let empty_str = vm.heap.alloc_string(String::new())?;
     vm.heap
         .set_host_data(proto, Box::new(StringData(empty_str)))?;
-    vm.globals.insert("String".into(), ctor);
+    vm.cur_realm.globals.insert("String".into(), ctor);
     Ok(())
 }
 
@@ -207,7 +207,7 @@ fn is_fresh_instance_of(vm: &Vm, this: JsValue, target_proto: Option<Handle>) ->
 }
 
 fn string_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let is_ctor_call = is_fresh_instance_of(vm, this, vm.string_proto).is_some();
+    let is_ctor_call = is_fresh_instance_of(vm, this, vm.cur_realm.string_proto).is_some();
     let s_val = if let Some(&val) = args.first() {
         if val
             .as_handle()
@@ -227,7 +227,7 @@ fn string_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     } else {
         vm.heap.alloc_string(String::new())?
     };
-    if let Some(h) = is_fresh_instance_of(vm, this, vm.string_proto) {
+    if let Some(h) = is_fresh_instance_of(vm, this, vm.cur_realm.string_proto) {
         vm.heap.set_host_data(h, Box::new(StringData(s_val)))?;
         let s = vm
             .heap
@@ -360,7 +360,7 @@ fn to_number_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
     if is_primitive_value(val) {
         return to_number_primitive(vm, val);
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
         && to_prim_sym
             .as_handle()
@@ -921,7 +921,7 @@ fn lookup_symbol_split(vm: &mut Vm, sep: JsValue) -> EcmaResult<Option<JsValue>>
     ) {
         return Ok(None);
     }
-    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+    let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() else {
         return Ok(None);
     };
     let Ok(sym) = vm.get_property(sym_ctor, "split") else {
@@ -1474,7 +1474,7 @@ fn is_regexp_arg(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
     ) {
         return Ok(false);
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(sym) = vm.get_property(sym_ctor, "match")
         && sym
             .as_handle()
@@ -1630,26 +1630,26 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
     }
     if kind == HeapKind::RegExp {
         let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&sh);
-        let is_default_proto = vm.effective_builtin_proto(sh, vm.regexp_proto) == vm.regexp_proto;
+        let is_default_proto = vm.effective_builtin_proto(sh, vm.cur_realm.regexp_proto) == vm.cur_realm.regexp_proto;
         let rp_ver = vm
-            .regexp_proto
+            .cur_realm.regexp_proto
             .map(|rp| vm.validity_cell_for(rp).version())
             .unwrap_or(0);
         if !has_own_props
             && is_default_proto
             && rp_ver != 0
-            && vm.regexp_proto_replace_ver == rp_ver
-            && !vm.regexp_proto_has_custom_replace
+            && vm.cur_realm.regexp_proto_replace_ver == rp_ver
+            && !vm.cur_realm.regexp_proto_has_custom_replace
         {
             return None;
         }
         let key = vm.symbol_replace_key.clone()?;
-        if rp_ver == 0 || vm.regexp_proto_replace_ver != rp_ver {
+        if rp_ver == 0 || vm.cur_realm.regexp_proto_replace_ver != rp_ver {
             let default_sym_replace =
-                vm.builtin_fn_bits[crate::ic::BuiltinId::RegExpSymbolReplace.index()];
-            let default_exec = vm.builtin_fn_bits[crate::ic::BuiltinId::RegExpExec.index()];
+                vm.cur_realm.builtin_fn_bits[crate::ic::BuiltinId::RegExpSymbolReplace.index()];
+            let default_exec = vm.cur_realm.builtin_fn_bits[crate::ic::BuiltinId::RegExpExec.index()];
             let is_default = vm
-                .regexp_proto
+                .cur_realm.regexp_proto
                 .and_then(|proto| {
                     let proto_val = JsValue::from_handle(proto);
                     let sym_rep = vm.get_property(proto_val, &key).ok()?;
@@ -1662,10 +1662,10 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
                     )
                 })
                 .unwrap_or(false);
-            vm.regexp_proto_has_custom_replace = !is_default;
-            vm.regexp_proto_replace_ver = rp_ver;
+            vm.cur_realm.regexp_proto_has_custom_replace = !is_default;
+            vm.cur_realm.regexp_proto_replace_ver = rp_ver;
         }
-        if !has_own_props && is_default_proto && !vm.regexp_proto_has_custom_replace {
+        if !has_own_props && is_default_proto && !vm.cur_realm.regexp_proto_has_custom_replace {
             return None;
         }
         let val = vm.get_property(search, &key).ok()?;
@@ -1690,7 +1690,7 @@ fn lookup_symbol_method(
     ) {
         return Ok(None);
     }
-    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+    let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() else {
         return Ok(None);
     };
     let Ok(sym) = vm.get_property(sym_ctor, symbol_name) else {
@@ -1898,7 +1898,7 @@ fn is_regexp_value(vm: &mut Vm, target: JsValue) -> EcmaResult<bool> {
     ) {
         return Ok(false);
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(sym) = vm.get_property(sym_ctor, "match")
         && sym
             .as_handle()
@@ -4608,7 +4608,7 @@ mod tests {
         let _proto = vm
             .register_constructor("TestHostElem", Box::new(|_vm, this, _args| Ok(this)))
             .expect("register host ctor");
-        let ctor_val = vm.globals.get("TestHostElem").copied().expect("ctor");
+        let ctor_val = vm.cur_realm.globals.get("TestHostElem").copied().expect("ctor");
         let res = vm
             .exec_new_with_target(ctor_val, &[], Some(crate::value::JsValue::undefined()))
             .expect("construct with undefined new_target should succeed");

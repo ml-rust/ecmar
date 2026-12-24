@@ -538,18 +538,18 @@ impl Vm {
             ),
             HeapKind::Array => {
                 (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
-                    && self.effective_builtin_proto(handle, self.array_proto)
+                    && self.effective_builtin_proto(handle, self.cur_realm.array_proto)
                         == entry.expected_proto
             }
             HeapKind::RegExp => {
                 (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
-                    && self.effective_builtin_proto(handle, self.regexp_proto)
+                    && self.effective_builtin_proto(handle, self.cur_realm.regexp_proto)
                         == entry.expected_proto
             }
             HeapKind::DataView => {
                 self.instance_protos.is_empty()
                     && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
-                    && self.data_view_proto.or(self.object_proto) == entry.expected_proto
+                    && self.cur_realm.data_view_proto.or(self.cur_realm.object_proto) == entry.expected_proto
             }
             HeapKind::TypedArray => {
                 let Some(ta) = self.heap.typed_array(handle) else {
@@ -562,11 +562,12 @@ impl Vm {
                     return false;
                 }
                 let ta_proto = self
+                    .cur_realm
                     .typed_array_protos
                     .get(ta.kind as usize)
                     .copied()
                     .flatten()
-                    .or(self.typed_array_proto);
+                    .or(self.cur_realm.typed_array_proto);
                 self.instance_protos.is_empty()
                     && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
                     && ta_proto == entry.expected_proto
@@ -1265,10 +1266,10 @@ impl Vm {
 
         let Some(handle) = obj.as_handle() else {
             if obj.is_number() {
-                return self.get_proto_property(self.number_proto, obj, name);
+                return self.get_proto_property(self.cur_realm.number_proto, obj, name);
             }
             if obj.as_bool().is_some() {
-                return self.get_proto_property(self.bool_proto, obj, name);
+                return self.get_proto_property(self.cur_realm.bool_proto, obj, name);
             }
             return Ok(JsValue::undefined());
         };
@@ -1355,8 +1356,8 @@ impl Vm {
                     }
                 }
 
-                if Some(handle) == self.global_this.as_handle()
-                    && let Some(&gval) = self.globals.get(name)
+                if Some(handle) == self.cur_realm.global_this.as_handle()
+                    && let Some(&gval) = self.cur_realm.globals.get(name)
                 {
                     return Ok(gval);
                 }
@@ -1403,8 +1404,8 @@ impl Vm {
                 {
                     return Ok(v);
                 }
-                let arr_proto = self.effective_builtin_proto(handle, self.array_proto);
-                if entry.is_none() && arr_proto == self.array_proto {
+                let arr_proto = self.effective_builtin_proto(handle, self.cur_realm.array_proto);
+                if entry.is_none() && arr_proto == self.cur_realm.array_proto {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
                         return res;
@@ -1414,8 +1415,8 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.array_proto),
-                        self.array_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.array_proto),
+                        self.cur_realm.array_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -1451,13 +1452,13 @@ impl Vm {
                 }
                 self.record_proto_ic(
                     handle,
-                    (crate::shape::ShapeId::ROOT, self.string_proto),
-                    self.string_proto,
+                    (crate::shape::ShapeId::ROOT, self.cur_realm.string_proto),
+                    self.cur_realm.string_proto,
                     name,
                     key,
                     (proto_id, ic_idx),
                 );
-                self.get_proto_property_keyed(self.string_proto, obj, name, key)
+                self.get_proto_property_keyed(self.cur_realm.string_proto, obj, name, key)
             }
             HeapKind::Promise => {
                 let own_bag = (self.array_props_len > 0)
@@ -1468,10 +1469,10 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                let eff_proto = self.effective_builtin_proto(handle, self.promise_proto);
+                let eff_proto = self.effective_builtin_proto(handle, self.cur_realm.promise_proto);
                 if self.instance_protos.is_empty()
                     && own_bag.is_none()
-                    && eff_proto == self.promise_proto
+                    && eff_proto == self.cur_realm.promise_proto
                 {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
@@ -1482,8 +1483,8 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.promise_proto),
-                        self.promise_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.promise_proto),
+                        self.cur_realm.promise_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -1507,10 +1508,10 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                let eff_proto = self.effective_builtin_proto(handle, self.map_proto);
+                let eff_proto = self.effective_builtin_proto(handle, self.cur_realm.map_proto);
                 if self.instance_protos.is_empty()
                     && own_bag.is_none()
-                    && eff_proto == self.map_proto
+                    && eff_proto == self.cur_realm.map_proto
                 {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
@@ -1521,8 +1522,8 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.map_proto),
-                        self.map_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.map_proto),
+                        self.cur_realm.map_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -1546,10 +1547,10 @@ impl Vm {
                     };
                     return Ok(JsValue::from_int(len as i32));
                 }
-                let eff_proto = self.effective_builtin_proto(handle, self.set_proto);
+                let eff_proto = self.effective_builtin_proto(handle, self.cur_realm.set_proto);
                 if self.instance_protos.is_empty()
                     && own_bag.is_none()
-                    && eff_proto == self.set_proto
+                    && eff_proto == self.cur_realm.set_proto
                 {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
@@ -1560,8 +1561,8 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.set_proto),
-                        self.set_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.set_proto),
+                        self.cur_realm.set_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -1590,14 +1591,14 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.symbol_proto),
-                        self.symbol_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.symbol_proto),
+                        self.cur_realm.symbol_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
                     );
                 }
-                self.get_proto_property_keyed(self.symbol_proto, obj, name, key)
+                self.get_proto_property_keyed(self.cur_realm.symbol_proto, obj, name, key)
             }
             HeapKind::ArrayBuffer => {
                 let own_bag = (self.array_props_len > 0)
@@ -1628,7 +1629,7 @@ impl Vm {
                         return Ok(Self::number_to_value(max as f64));
                     }
                 }
-                let ab_proto = self.array_buffer_proto.or(self.object_proto);
+                let ab_proto = self.cur_realm.array_buffer_proto.or(self.cur_realm.object_proto);
                 let eff_proto = self.effective_builtin_proto(handle, ab_proto);
                 if self.instance_protos.is_empty() && own_bag.is_none() && eff_proto == ab_proto {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
@@ -1665,7 +1666,7 @@ impl Vm {
                     };
                     return Ok(Self::number_to_value(len as f64));
                 }
-                let sab_proto = self.shared_array_buffer_proto.or(self.object_proto);
+                let sab_proto = self.cur_realm.shared_array_buffer_proto.or(self.cur_realm.object_proto);
                 let eff_proto = self.effective_builtin_proto(handle, sab_proto);
                 if self.instance_protos.is_empty() && own_bag.is_none() && eff_proto == sab_proto {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
@@ -1741,7 +1742,7 @@ impl Vm {
                         _ => {}
                     }
                 }
-                let dv_proto = self.data_view_proto.or(self.object_proto);
+                let dv_proto = self.cur_realm.data_view_proto.or(self.cur_realm.object_proto);
                 let eff_proto = self.effective_builtin_proto(handle, dv_proto);
                 if self.instance_protos.is_empty()
                     && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
@@ -1805,12 +1806,13 @@ impl Vm {
                 let ta_kind = self.heap.typed_array(handle).map(|ta| ta.kind);
                 let ta_proto = match ta_kind {
                     Some(kind) => self
+                        .cur_realm
                         .typed_array_protos
                         .get(kind as usize)
                         .copied()
                         .flatten()
-                        .or(self.typed_array_proto),
-                    _ => self.typed_array_proto,
+                        .or(self.cur_realm.typed_array_proto),
+                    _ => self.cur_realm.typed_array_proto,
                 };
                 let eff_proto = self.effective_builtin_proto(handle, ta_proto);
                 if self.instance_protos.is_empty()
@@ -1854,10 +1856,10 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                let proto = self.effective_builtin_proto(handle, self.weak_map_proto);
+                let proto = self.effective_builtin_proto(handle, self.cur_realm.weak_map_proto);
                 if self.instance_protos.is_empty()
                     && own_bag.is_none()
-                    && proto == self.weak_map_proto
+                    && proto == self.cur_realm.weak_map_proto
                 {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
@@ -1868,8 +1870,8 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.weak_map_proto),
-                        self.weak_map_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.weak_map_proto),
+                        self.cur_realm.weak_map_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -1886,10 +1888,10 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                let proto = self.effective_builtin_proto(handle, self.weak_set_proto);
+                let proto = self.effective_builtin_proto(handle, self.cur_realm.weak_set_proto);
                 if self.instance_protos.is_empty()
                     && own_bag.is_none()
-                    && proto == self.weak_set_proto
+                    && proto == self.cur_realm.weak_set_proto
                 {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
@@ -1900,8 +1902,8 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.weak_set_proto),
-                        self.weak_set_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.weak_set_proto),
+                        self.cur_realm.weak_set_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -1918,10 +1920,10 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                let proto = self.effective_builtin_proto(handle, self.weak_ref_proto);
+                let proto = self.effective_builtin_proto(handle, self.cur_realm.weak_ref_proto);
                 if self.instance_protos.is_empty()
                     && own_bag.is_none()
-                    && proto == self.weak_ref_proto
+                    && proto == self.cur_realm.weak_ref_proto
                 {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
@@ -1932,8 +1934,8 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.weak_ref_proto),
-                        self.weak_ref_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.weak_ref_proto),
+                        self.cur_realm.weak_ref_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -1950,10 +1952,10 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                let proto = self.effective_builtin_proto(handle, self.finalization_registry_proto);
+                let proto = self.effective_builtin_proto(handle, self.cur_realm.finalization_registry_proto);
                 if self.instance_protos.is_empty()
                     && own_bag.is_none()
-                    && proto == self.finalization_registry_proto
+                    && proto == self.cur_realm.finalization_registry_proto
                 {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
@@ -1966,9 +1968,9 @@ impl Vm {
                         handle,
                         (
                             crate::shape::ShapeId::ROOT,
-                            self.finalization_registry_proto,
+                            self.cur_realm.finalization_registry_proto,
                         ),
-                        self.finalization_registry_proto,
+                        self.cur_realm.finalization_registry_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -1976,7 +1978,7 @@ impl Vm {
                 }
                 self.get_proto_property_keyed(proto, obj, name, key)
             }
-            HeapKind::BigInt => self.get_proto_property(self.bigint_proto, obj, name),
+            HeapKind::BigInt => self.get_proto_property(self.cur_realm.bigint_proto, obj, name),
             HeapKind::Iterator => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
@@ -2023,7 +2025,7 @@ impl Vm {
                         }
                         "flags" => {
                             let f = re.flags.clone();
-                            let re_proto = self.effective_builtin_proto(handle, self.regexp_proto);
+                            let re_proto = self.effective_builtin_proto(handle, self.cur_realm.regexp_proto);
                             if let Some(p) = re_proto
                                 && self
                                     .heap
@@ -2043,8 +2045,8 @@ impl Vm {
                         _ => {}
                     }
                 }
-                let re_proto = self.effective_builtin_proto(handle, self.regexp_proto);
-                if own_bag.is_none() && re_proto == self.regexp_proto {
+                let re_proto = self.effective_builtin_proto(handle, self.cur_realm.regexp_proto);
+                if own_bag.is_none() && re_proto == self.cur_realm.regexp_proto {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
                     {
                         return res;
@@ -2054,8 +2056,8 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, self.regexp_proto),
-                        self.regexp_proto,
+                        (crate::shape::ShapeId::ROOT, self.cur_realm.regexp_proto),
+                        self.cur_realm.regexp_proto,
                         name,
                         key,
                         (proto_id, ic_idx),
@@ -2075,9 +2077,9 @@ impl Vm {
                     _ => false,
                 };
                 let proto = if is_async {
-                    self.async_generator_proto
+                    self.cur_realm.async_generator_proto
                 } else {
-                    self.generator_proto
+                    self.cur_realm.generator_proto
                 };
                 self.get_proto_property(proto, obj, name)
             }
@@ -2196,7 +2198,7 @@ impl Vm {
                 } else {
                     fn_proto
                         .or_else(|| self.fn_default_proto(is_async, is_generator))
-                        .or(self.object_proto)
+                        .or(self.cur_realm.object_proto)
                 };
                 if walk_proto.is_some() && props.is_none() && !is_virtual {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
@@ -2218,7 +2220,7 @@ impl Vm {
                 self.get_function_proto_property_keyed(walk_proto, obj, name, key)
             }
             HeapKind::NativeFn => {
-                let mut next_proto = self.function_proto.or(self.object_proto);
+                let mut next_proto = self.cur_realm.function_proto.or(self.cur_realm.object_proto);
                 if let Some(id) = self.heap.native_fn(handle) {
                     let nid = id.0;
                     if name == "prototype" {
@@ -2379,13 +2381,13 @@ impl Vm {
     #[inline]
     fn fn_default_proto(&self, is_async: bool, is_generator: bool) -> Option<Handle> {
         if is_async && is_generator {
-            self.async_generator_fn_proto.or(self.function_proto)
+            self.cur_realm.async_generator_fn_proto.or(self.cur_realm.function_proto)
         } else if is_generator {
-            self.generator_fn_proto.or(self.function_proto)
+            self.cur_realm.generator_fn_proto.or(self.cur_realm.function_proto)
         } else if is_async {
-            self.async_fn_proto.or(self.function_proto)
+            self.cur_realm.async_fn_proto.or(self.cur_realm.function_proto)
         } else {
-            self.function_proto
+            self.cur_realm.function_proto
         }
     }
 
@@ -2812,7 +2814,7 @@ impl Vm {
 
     #[inline]
     fn sync_global_this_write(&mut self, handle: Handle, name: &str, val: JsValue) {
-        if Some(handle) == self.global_this.as_handle() && self.globals.contains_key(name) {
+        if Some(handle) == self.cur_realm.global_this.as_handle() && self.cur_realm.globals.contains_key(name) {
             if matches!(name, "NaN" | "Infinity" | "undefined")
                 && self
                     .heap
@@ -2829,7 +2831,7 @@ impl Vm {
                 None => true,
             };
             if writable_data {
-                self.globals.insert(name.to_owned(), val);
+                self.cur_realm.globals.insert(name.to_owned(), val);
                 self.bump_global_epoch();
             }
         }
@@ -2838,7 +2840,7 @@ impl Vm {
     /// Returns `true` if `handle.[[Set]](name, ...)` is blocked by a non-writable
     /// own or inherited data property (or a virtual read-only global).
     pub(crate) fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
-        if Some(handle) == self.global_this.as_handle()
+        if Some(handle) == self.cur_realm.global_this.as_handle()
             && matches!(name, "NaN" | "Infinity" | "undefined")
             && self
                 .heap
@@ -2876,7 +2878,7 @@ impl Vm {
         val: JsValue,
         name: &str,
     ) -> EcmaResult<()> {
-        let desc_obj = self.heap.alloc_object(self.object_proto)?;
+        let desc_obj = self.heap.alloc_object(self.cur_realm.object_proto)?;
         let attrs = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(true, true, true),
         );
@@ -3564,7 +3566,7 @@ impl Vm {
                 if own_data_bag.is_none()
                     && name != "lastIndex"
                     && let Some(setter_opt) = self.find_accessor_setter(
-                        self.effective_builtin_proto(handle, self.regexp_proto),
+                        self.effective_builtin_proto(handle, self.cur_realm.regexp_proto),
                         name,
                     )
                 {
@@ -3670,7 +3672,7 @@ impl Vm {
                         let bag = match existing_props {
                             Some(p) => p,
                             None => {
-                                let p = self.heap.alloc_object(self.object_proto)?;
+                                let p = self.heap.alloc_object(self.cur_realm.object_proto)?;
                                 if let Some(mut f) = self.heap.func_mut(handle) {
                                     f.set_props(Some(p));
                                 }
@@ -3703,7 +3705,7 @@ impl Vm {
                         } else {
                             fn_proto
                                 .or_else(|| self.fn_default_proto(is_async, is_generator))
-                                .or(self.object_proto)
+                                .or(self.cur_realm.object_proto)
                         },
                         name,
                     ),
@@ -3751,7 +3753,7 @@ impl Vm {
                 let props_handle = match props {
                     Some(p) => p,
                     None => {
-                        let p = self.heap.alloc_object(self.object_proto)?;
+                        let p = self.heap.alloc_object(self.cur_realm.object_proto)?;
                         if let Some(mut f) = self.heap.func_mut(handle) {
                             f.set_props(Some(p));
                         }
@@ -3814,8 +3816,8 @@ impl Vm {
                         .native_protos
                         .get(&nid)
                         .copied()
-                        .or(self.function_proto)
-                        .or(self.object_proto);
+                        .or(self.cur_realm.function_proto)
+                        .or(self.cur_realm.object_proto);
                     let setter_opt =
                         match bag_opt.and_then(|b| self.find_own_accessor_setter(b, name)) {
                             Some(found) => found,
@@ -3864,7 +3866,7 @@ impl Vm {
                     let bag = match bag_opt {
                         Some(h) => h,
                         None => {
-                            let h = self.heap.alloc_object(self.object_proto)?;
+                            let h = self.heap.alloc_object(self.cur_realm.object_proto)?;
                             self.native_props.insert(nid, h);
                             self.mark_native_prop_dirty(nid);
                             if self.heap.is_prototype_cell(handle) {
@@ -3929,9 +3931,9 @@ impl Vm {
             }
             HeapKind::Symbol | HeapKind::String | HeapKind::BigInt => {
                 let proto = match handle.kind() {
-                    HeapKind::Symbol => self.symbol_proto,
-                    HeapKind::String => self.string_proto,
-                    HeapKind::BigInt => self.bigint_proto,
+                    HeapKind::Symbol => self.cur_realm.symbol_proto,
+                    HeapKind::String => self.cur_realm.string_proto,
+                    HeapKind::BigInt => self.cur_realm.bigint_proto,
                     _ => None,
                 };
                 if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
@@ -3996,11 +3998,11 @@ impl Vm {
         let Some(handle) = obj.as_handle() else {
             if obj.is_number() {
                 let name = self.to_property_key(key).into_owned();
-                return self.get_proto_property(self.number_proto, obj, &name);
+                return self.get_proto_property(self.cur_realm.number_proto, obj, &name);
             }
             if obj.as_bool().is_some() {
                 let name = self.to_property_key(key).into_owned();
-                return self.get_proto_property(self.bool_proto, obj, &name);
+                return self.get_proto_property(self.cur_realm.bool_proto, obj, &name);
             }
             return Ok(JsValue::undefined());
         };
@@ -4052,7 +4054,7 @@ impl Vm {
                     return Ok(v);
                 }
                 self.get_proto_property(
-                    self.effective_builtin_proto(handle, self.array_proto),
+                    self.effective_builtin_proto(handle, self.cur_realm.array_proto),
                     obj,
                     &name,
                 )
@@ -4134,12 +4136,13 @@ impl Vm {
                 }
                 let ta_proto = match self.heap.typed_array(handle) {
                     Some(ta) => self
+                        .cur_realm
                         .typed_array_protos
                         .get(ta.kind as usize)
                         .copied()
                         .flatten()
-                        .or(self.typed_array_proto),
-                    _ => self.typed_array_proto,
+                        .or(self.cur_realm.typed_array_proto),
+                    _ => self.cur_realm.typed_array_proto,
                 };
                 self.get_proto_property(self.effective_builtin_proto(handle, ta_proto), obj, &name)
             }
@@ -4161,8 +4164,8 @@ impl Vm {
                 if let Some(slot) = own_slot {
                     return self.read_object_slot(handle, slot, obj);
                 }
-                if Some(handle) == self.global_this.as_handle()
-                    && let Some(&gval) = self.globals.get(name.as_ref())
+                if Some(handle) == self.cur_realm.global_this.as_handle()
+                    && let Some(&gval) = self.cur_realm.globals.get(name.as_ref())
                 {
                     return Ok(gval);
                 }
@@ -4344,7 +4347,7 @@ impl Vm {
             if is_hole {
                 let mut buf = [0u8; 64];
                 let name = format_u64_stack(idx as u64, &mut buf);
-                let proto = self.effective_builtin_proto(handle, self.array_proto);
+                let proto = self.effective_builtin_proto(handle, self.cur_realm.array_proto);
                 if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -4439,7 +4442,7 @@ impl Vm {
                     && i >= 0
                 {
                     let idx = i as usize;
-                    if self.effective_builtin_proto(handle, self.array_proto) != self.array_proto {
+                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto) != self.cur_realm.array_proto {
                         let mut buf = [0u8; 64];
                         let idx_str = format_u64_stack(idx as u64, &mut buf);
                         if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, idx_str)
@@ -4472,7 +4475,7 @@ impl Vm {
                     && num < u32::MAX as f64
                 {
                     let idx = num as usize;
-                    if self.effective_builtin_proto(handle, self.array_proto) != self.array_proto {
+                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto) != self.cur_realm.array_proto {
                         let mut buf = [0u8; 64];
                         let idx_str = format_u64_stack(idx as u64, &mut buf);
                         if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, idx_str)
@@ -4493,7 +4496,7 @@ impl Vm {
                     return self.set_array_length(handle, val);
                 }
                 if let Some(idx) = parse_array_index(&name) {
-                    if self.effective_builtin_proto(handle, self.array_proto) != self.array_proto
+                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto) != self.cur_realm.array_proto
                         && let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &name)
                     {
                         if !ok && self.is_current_frame_strict() {
@@ -4620,12 +4623,12 @@ impl Vm {
                     }
                 };
                 let skip_setter = name != "__proto__"
-                    && Some(handle) != self.global_this.as_handle()
+                    && Some(handle) != self.cur_realm.global_this.as_handle()
                     && self.is_virtual_alloc_proto_clean()
                     && matches!(
                         self.heap.obj(handle),
                         Some(o)
-                            if o.proto() == self.object_proto
+                            if o.proto() == self.cur_realm.object_proto
                                 && o.shape().is_plain()
                                 && !o.is_dict()
                     );
@@ -4746,7 +4749,7 @@ impl Vm {
         if let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&handle).copied() {
             return Ok(bag);
         }
-        let bag = self.heap.alloc_object(self.object_proto)?;
+        let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
         self.insert_array_prop_bag(handle, bag);
         Ok(bag)
     }
@@ -5106,7 +5109,7 @@ impl Vm {
             _ => return Ok(()),
         };
         if is_new_or_hole && !bag_updated {
-            let mut cur = self.effective_builtin_proto(handle, self.array_proto);
+            let mut cur = self.effective_builtin_proto(handle, self.cur_realm.array_proto);
             if cur.is_some() {
                 let mut buf = [0u8; 20];
                 let idx_str = fmt_usize(idx, &mut buf);
@@ -5164,7 +5167,7 @@ impl Vm {
                                 found = Some(desc);
                                 break;
                             }
-                            cur = self.effective_builtin_proto(h, self.array_proto);
+                            cur = self.effective_builtin_proto(h, self.cur_realm.array_proto);
                         }
                         _ => break,
                     }
@@ -5652,15 +5655,15 @@ impl Vm {
                             out.push(k);
                         }
                     }
-                    self.string_proto.or(self.object_proto)
+                    self.cur_realm.string_proto.or(self.cur_realm.object_proto)
                 }
                 HeapKind::Symbol | HeapKind::BigInt => return Ok(Vec::new()),
                 _ => Some(handle),
             }
         } else if val.as_bool().is_some() {
-            self.bool_proto.or(self.object_proto)
+            self.cur_realm.bool_proto.or(self.cur_realm.object_proto)
         } else if val.is_number() {
-            self.number_proto.or(self.object_proto)
+            self.cur_realm.number_proto.or(self.cur_realm.object_proto)
         } else {
             return Ok(Vec::new());
         };
@@ -5838,8 +5841,8 @@ impl Vm {
             }
             guard += 1;
             if h.kind() == HeapKind::Object
-                && Some(h) == self.global_this.as_handle()
-                && self.globals.contains_key(key_str)
+                && Some(h) == self.cur_realm.global_this.as_handle()
+                && self.cur_realm.globals.contains_key(key_str)
             {
                 return true;
             }
@@ -5917,8 +5920,8 @@ impl Vm {
                 }
                 guard += 1;
                 if h.kind() == HeapKind::Object
-                    && Some(h) == self.global_this.as_handle()
-                    && self.globals.contains_key(key_str.as_ref())
+                    && Some(h) == self.cur_realm.global_this.as_handle()
+                    && self.cur_realm.globals.contains_key(key_str.as_ref())
                 {
                     return Ok(JsValue::from_bool(true));
                 }
@@ -6094,8 +6097,8 @@ impl Vm {
             }
             depth += 1;
             if ch.kind() == HeapKind::Object
-                && Some(ch) == self.global_this.as_handle()
-                && self.globals.contains_key(name)
+                && Some(ch) == self.cur_realm.global_this.as_handle()
+                && self.cur_realm.globals.contains_key(name)
             {
                 return Ok(Ok(true));
             }
@@ -6229,21 +6232,21 @@ impl Vm {
             }
             HeapKind::Object => {
                 let k = self.to_property_key(key).into_owned();
-                let is_global_this = Some(h) == self.global_this.as_handle();
+                let is_global_this = Some(h) == self.cur_realm.global_this.as_handle();
                 if is_global_this
                     && self.heap.get_own_property(h, &k, &self.shapes).is_none()
-                    && self.globals.contains_key(&k)
+                    && self.cur_realm.globals.contains_key(&k)
                 {
                     if matches!(k.as_str(), "NaN" | "Infinity" | "undefined") {
                         return Ok(false);
                     }
-                    self.globals.remove(&k);
+                    self.cur_realm.globals.remove(&k);
                     self.bump_global_epoch();
                     return Ok(true);
                 }
                 let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;
                 if deleted {
-                    if is_global_this && self.globals.remove(&k).is_some() {
+                    if is_global_this && self.cur_realm.globals.remove(&k).is_some() {
                         self.bump_global_epoch();
                     }
                     if self.heap.obj(h).is_some_and(|o| o.is_prototype()) {
@@ -6291,7 +6294,7 @@ impl Vm {
                     return Ok(deleted);
                 }
                 if let Some(marker) = del_marker {
-                    let bag = self.heap.alloc_object(self.object_proto)?;
+                    let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
                     if let Some(mut f) = self.heap.func_mut(h) {
                         f.set_props(Some(bag));
                     }
@@ -6343,7 +6346,7 @@ impl Vm {
                     return Ok(deleted);
                 }
                 if let Some(marker) = del_marker {
-                    let bag = self.heap.alloc_object(self.object_proto)?;
+                    let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
                     self.native_props.insert(nid, bag);
                     self.mark_native_prop_dirty(nid);
                     if self.heap.is_prototype_cell(h) {

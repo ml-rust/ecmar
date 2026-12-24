@@ -67,7 +67,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .heap
             .define_property(json, name, val, non_enum, &mut vm.shapes)?;
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
     {
         let key = vm.to_property_key(tag_sym).into_owned();
@@ -77,7 +77,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .heap
             .define_property(json, &key, tag_val, tag_desc, &mut vm.shapes)?;
     }
-    vm.globals.insert("JSON".into(), JsValue::from_handle(json));
+    vm.cur_realm.globals.insert("JSON".into(), JsValue::from_handle(json));
     Ok(())
 }
 
@@ -189,7 +189,7 @@ fn json_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let reviver = args.get(1).copied().filter(|v| is_callable(vm, *v));
     let (root_val, source_node) = parse_json_internal(vm, &src, reviver.is_some())?;
     if let Some(reviver) = reviver {
-        let holder = vm.heap.alloc_object(vm.object_proto)?;
+        let holder = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
         let _ = vm.heap.set_property(holder, "", root_val, &mut vm.shapes)?;
         return revive_value(
             vm,
@@ -256,7 +256,7 @@ fn create_data_property_reviver(
     match h.kind() {
         HeapKind::Proxy => {
             let key_val = vm.heap.alloc_string(key)?;
-            let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+            let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
             let def = PropertyDescriptor::data_default();
             let _ = vm
                 .heap
@@ -378,7 +378,7 @@ fn revive_value(
     node: Option<&ParsedSource>,
 ) -> EcmaResult<JsValue> {
     let val = vm.get_prop_ic(holder, name, u32::MAX, 0)?;
-    let context = vm.heap.alloc_object(vm.object_proto)?;
+    let context = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let mut node_matches = false;
     if let Some(n) = node {
         match n {
@@ -546,7 +546,7 @@ fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         _ => String::new(),
     };
     let holder = if matches!(replacer, Replacer::Func(_)) {
-        let holder = vm.heap.alloc_object(vm.object_proto)?;
+        let holder = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
         let _ = vm.heap.set_property(holder, "", val, &mut vm.shapes)?;
         JsValue::from_handle(holder)
     } else {
@@ -1517,7 +1517,7 @@ impl<'a> JsonParser<'a> {
         let slots = self.values.get(base..).unwrap_or_default();
         let h = vm
             .heap
-            .alloc_object_with_slots(vm.object_proto, shape, slots)?;
+            .alloc_object_with_slots(vm.cur_realm.object_proto, shape, slots)?;
         self.values.truncate(base);
         Ok(h)
     }

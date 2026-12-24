@@ -5,6 +5,7 @@ mod exec_helpers;
 mod frame;
 mod ops;
 mod promise;
+mod realm_state;
 mod runtime_ops;
 mod script_cache;
 mod state;
@@ -35,6 +36,7 @@ pub(crate) use script_cache::{
 #[cfg(feature = "jit")]
 pub(crate) use state::GcReason;
 pub(crate) use state::lookup_regexp_results_cache_slice;
+pub(crate) use realm_state::{RealmSlot, RealmState};
 pub(crate) use state::{
     ArrayPropBag, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch, NativeCallable,
     RegExpMatchMeta, SYMBOL_KEY_PREFIX, format_u64_stack,

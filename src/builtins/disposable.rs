@@ -67,7 +67,7 @@ fn is_object_value(val: JsValue) -> bool {
 }
 
 fn well_known_symbol_key(vm: &mut Vm, name: &str) -> Option<String> {
-    let sym_ctor = vm.globals.get("Symbol").copied()?;
+    let sym_ctor = vm.cur_realm.globals.get("Symbol").copied()?;
     let sym = vm.get_property(sym_ctor, name).ok()?;
     sym.as_handle()
         .is_some_and(|h| h.kind() == HeapKind::Symbol)
@@ -183,7 +183,7 @@ fn ecma_error_to_js_value(vm: &mut Vm, err: EcmaError) -> EcmaResult<JsValue> {
 }
 
 fn alloc_suppressed_error(vm: &mut Vm, new_err: JsValue, prev_err: JsValue) -> EcmaResult<JsValue> {
-    let Some(ctor) = vm.globals.get("SuppressedError").copied() else {
+    let Some(ctor) = vm.cur_realm.globals.get("SuppressedError").copied() else {
         return Ok(new_err);
     };
     let root_mark = vm.save_roots();
@@ -513,7 +513,7 @@ fn install_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()>
     vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     attach_proto_and_ctor(vm, ctor_handle, proto, "DisposableStack", 0)?;
-    vm.globals
+    vm.cur_realm.globals
         .insert("DisposableStack".into(), JsValue::from_handle(ctor_handle));
     Ok(())
 }
@@ -524,7 +524,7 @@ fn ds_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
             "Constructor DisposableStack requires 'new'".into(),
         ));
     };
-    if this == vm.global_this {
+    if this == vm.cur_realm.global_this {
         return Err(EcmaError::TypeError(
             "Constructor DisposableStack requires 'new'".into(),
         ));
@@ -688,14 +688,14 @@ fn ds_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
         }
     };
     let ctor = vm
-        .globals
+        .cur_realm.globals
         .get("DisposableStack")
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let proto = vm
         .get_property(ctor, "prototype")?
         .as_handle()
-        .unwrap_or_else(|| vm.object_proto.unwrap_or(h));
+        .unwrap_or_else(|| vm.cur_realm.object_proto.unwrap_or(h));
     let new_h = alloc_sync_stack(vm, proto, entries)?;
     Ok(JsValue::from_handle(new_h))
 }
@@ -735,7 +735,7 @@ fn install_async_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResu
     vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     attach_proto_and_ctor(vm, ctor_handle, proto, "AsyncDisposableStack", 0)?;
-    vm.globals.insert(
+    vm.cur_realm.globals.insert(
         "AsyncDisposableStack".into(),
         JsValue::from_handle(ctor_handle),
     );
@@ -748,7 +748,7 @@ fn ads_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
             "Constructor AsyncDisposableStack requires 'new'".into(),
         ));
     };
-    if this == vm.global_this {
+    if this == vm.cur_realm.global_this {
         return Err(EcmaError::TypeError(
             "Constructor AsyncDisposableStack requires 'new'".into(),
         ));
@@ -1098,14 +1098,14 @@ fn ads_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
         }
     };
     let ctor = vm
-        .globals
+        .cur_realm.globals
         .get("AsyncDisposableStack")
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let proto = vm
         .get_property(ctor, "prototype")?
         .as_handle()
-        .unwrap_or_else(|| vm.object_proto.unwrap_or(h));
+        .unwrap_or_else(|| vm.cur_realm.object_proto.unwrap_or(h));
     let new_h = alloc_async_stack(vm, proto, entries, needs_await)?;
     Ok(JsValue::from_handle(new_h))
 }

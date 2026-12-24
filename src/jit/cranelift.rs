@@ -18014,9 +18014,9 @@ mod tests {
         let inline_slots_ptr = vm.heap.inline_slots_raw();
         let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
-        let scalar_repl_ver_ptr = vm.scalar_repl_cell.version_ptr();
-        let for_in_ver_ptr = std::ptr::addr_of!(vm.for_in_proto_ver);
+        let global_epoch_ptr = std::ptr::addr_of!(vm.cur_realm.global_epoch);
+        let scalar_repl_ver_ptr = vm.cur_realm.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(vm.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = vm
             .string_proto_cell()
             .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
@@ -18028,7 +18028,7 @@ mod tests {
         let reg_stack_base_ptr = vm.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = vm.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(vm.reg_top);
-        let global_this_bits = vm.global_this.to_bits();
+        let global_this_bits = vm.cur_realm.global_this.to_bits();
         let mut ctx = JitContext {
             vm: &mut vm,
             frame_idx,
@@ -18472,9 +18472,9 @@ mod tests {
         let inline_slots_ptr = vm.heap.inline_slots_raw();
         let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(vm.global_epoch);
-        let scalar_repl_ver_ptr = vm.scalar_repl_cell.version_ptr();
-        let for_in_ver_ptr = std::ptr::addr_of!(vm.for_in_proto_ver);
+        let global_epoch_ptr = std::ptr::addr_of!(vm.cur_realm.global_epoch);
+        let scalar_repl_ver_ptr = vm.cur_realm.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(vm.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = vm
             .string_proto_cell()
             .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
@@ -18486,11 +18486,11 @@ mod tests {
         let reg_stack_base_ptr = vm.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = vm.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(vm.reg_top);
-        let global_this_bits = vm.global_this.to_bits();
+        let global_this_bits = vm.cur_realm.global_this.to_bits();
         // The inline fast paths read the real arena, as in production.
         let arena_mask = vm.heap.arena_mask();
         let arena_base = vm.heap.arena_base_mut();
-        let alloc = vm.heap.jit_alloc_state(vm.object_proto);
+        let alloc = vm.heap.jit_alloc_state(vm.cur_realm.object_proto);
         let mut ctx = JitContext {
             vm,
             frame_idx,
@@ -18749,16 +18749,18 @@ mod tests {
         let mut vm = Vm::new(VmConfig::default());
         crate::builtins::install_builtins(&mut vm).expect("install builtins");
         let obj_ctor = vm
+            .cur_realm
             .globals
             .get("Object")
             .copied()
             .expect("global Object constructor");
         let arr_ctor = vm
+            .cur_realm
             .globals
             .get("Array")
             .copied()
             .expect("global Array constructor");
-        let obj_h = vm.heap.alloc_object(vm.object_proto).expect("alloc obj");
+        let obj_h = vm.heap.alloc_object(vm.cur_realm.object_proto).expect("alloc obj");
         let obj = JsValue::from_handle(obj_h);
         vm.set_property(obj, "x", JsValue::from_int(1))
             .expect("set obj.x");

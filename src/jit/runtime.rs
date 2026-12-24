@@ -724,7 +724,7 @@ pub extern "C" fn jit_alloc_ctor_instance(ctx: *mut JitContext, callee_bits: u64
     let proto = match cached_proto {
         Some(p) => Some(p),
         None => match vm.ensure_fn_prototype(ch) {
-            Ok(p) => p.or(vm.object_proto),
+            Ok(p) => p.or(vm.cur_realm.object_proto),
             Err(_) => {
                 vm.restore_roots(mark);
                 return empty_bits;
@@ -1540,7 +1540,7 @@ pub extern "C" fn jit_get_global(
         |vm, _frame_idx, proto_id| {
             let p_idx = proto_id as usize;
             let n_idx = name_idx as usize;
-            let epoch = vm.global_epoch;
+            let epoch = vm.cur_realm.global_epoch;
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
             let val = vm.get_global_value(name, allow_missing_for_typeof != 0)?;
@@ -2041,9 +2041,9 @@ fn compiled_closure(vm: &Vm, callee: JsValue, this_val: JsValue) -> Option<Compi
         return None;
     }
     let mut effective_this = f.bound_this().unwrap_or(this_val);
-    if !proto.is_arrow && !proto.is_strict && !vm.global_this.is_undefined() {
+    if !proto.is_arrow && !proto.is_strict && !vm.cur_realm.global_this.is_undefined() {
         if effective_this.is_nullish() {
-            effective_this = vm.global_this;
+            effective_this = vm.cur_realm.global_this;
         } else if effective_this.as_handle().is_none_or(|h| {
             matches!(
                 h.kind(),
@@ -2510,7 +2510,7 @@ pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
             if !vm.heap.should_collect() {
                 let (old_fm_ptr, old_fm_len) =
                     unsafe { ((*ctx).fast_meta_ptr, (*ctx).fast_meta_len) };
-                if let Ok(h) = vm.heap.alloc_object(vm.object_proto) {
+                if let Ok(h) = vm.heap.alloc_object(vm.cur_realm.object_proto) {
                     let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
                     if fm_ptr != old_fm_ptr || fm_len != old_fm_len {
                         let inline_slots_ptr = vm.heap.inline_slots_raw();
@@ -2532,7 +2532,7 @@ pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
         JsValue::undefined().to_bits(),
         &[],
         |vm, _frame_idx, _proto_id| {
-            let h = vm.heap.alloc_object(vm.object_proto)?;
+            let h = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
             Ok(JsValue::from_handle(h).to_bits())
         },
     )
@@ -2563,7 +2563,7 @@ pub extern "C" fn jit_new_object_with_shape_inline(
             return Ok(TAG_EMPTY);
         }
         let h = vm.heap.alloc_object_with_inline(
-            vm.object_proto,
+            vm.cur_realm.object_proto,
             crate::shape::ShapeId(shape_id),
             &vals[..n],
         )?;
@@ -3150,7 +3150,7 @@ pub extern "C" fn jit_object_assign_one(
     {
         return fallback;
     }
-    let Some(obj_proto) = vm.object_proto else {
+    let Some(obj_proto) = vm.cur_realm.object_proto else {
         return fallback;
     };
     if !vm.is_virtual_alloc_proto_clean()
@@ -3402,7 +3402,7 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
             }
             _ => (false, 0, [None; 8]),
         };
-        let need_arc = !vm.last_regexp_match.as_ref().is_some_and(|m| {
+        let need_arc = !vm.cur_realm.last_regexp_match.as_ref().is_some_and(|m| {
             m.pending_regex.as_ref().is_some_and(|(r, sb)| {
                 std::ptr::from_ref(r.as_ref()) as usize == regex_ptr && *sb == 0
             })
@@ -3420,7 +3420,7 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
         vm.store_last_regexp_hit_raw(regex_ptr, arg_h, 0, true, has_spans, spans_len, raw_spans);
         if let Some(arc) = re_arc {
             vm.record_regexp_match_lazy(arg_h, arc, 0);
-        } else if let Some(m) = vm.last_regexp_match.as_mut() {
+        } else if let Some(m) = vm.cur_realm.last_regexp_match.as_mut() {
             m.input = arg_h;
             m.start = 0;
             m.end = 0;
@@ -3503,7 +3503,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                         }
                     }
                     if all_valid {
-                        let needs_lazy_match = !vm.last_regexp_match.as_ref().is_some_and(|m| {
+                        let needs_lazy_match = !vm.cur_realm.last_regexp_match.as_ref().is_some_and(|m| {
                             m.pending_regex.as_ref().is_some_and(|(r, sb)| {
                                 *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
                             })
@@ -3576,7 +3576,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                 );
                 if let Some(re_arc) = regex_arc {
                     vm.record_regexp_match_lazy(arg_h, re_arc, 0);
-                } else if let Some(m) = vm.last_regexp_match.as_mut() {
+                } else if let Some(m) = vm.cur_realm.last_regexp_match.as_mut() {
                     m.input = arg_h;
                 }
                 let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();

@@ -398,7 +398,7 @@ pub(crate) fn now_ms() -> f64 {
 /// Installs the global `Date` constructor, statics, and `Date.prototype`.
 pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let proto = vm.heap.alloc_object(Some(object_proto))?;
-    vm.date_proto = Some(proto);
+    vm.cur_realm.date_proto = Some(proto);
 
     let method_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
@@ -535,7 +535,7 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
         non_enum,
         &mut vm.shapes,
     )?;
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
     {
         let to_prim_key = vm.to_property_key(to_prim_sym).into_owned();
@@ -558,7 +558,7 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
             vm.heap
                 .define_property(proto, &to_prim_key, to_prim_fn, meta_desc, &mut vm.shapes)?;
     }
-    vm.globals
+    vm.cur_realm.globals
         .insert("Date".into(), JsValue::from_handle(ctor_handle));
     Ok(())
 }
@@ -612,7 +612,7 @@ fn to_primitive_checked(vm: &mut Vm, val: JsValue, hint: &str) -> EcmaResult<JsV
     if is_primitive_val(val) {
         return Ok(val);
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(to_prim_sym) = vm.get_property(sym_ctor, "toPrimitive")
     {
         let key = vm.to_property_key(to_prim_sym).into_owned();
@@ -811,13 +811,13 @@ fn date_to_temporal_instant(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ec
     }
     let epoch_ns = (t as i128) * 1_000_000;
     let instant_proto = vm
-        .globals
+        .cur_realm.globals
         .get("Temporal")
         .copied()
         .and_then(|obj| vm.get_property(obj, "Instant").ok())
         .and_then(|ctor| vm.get_property(ctor, "prototype").ok())
         .and_then(|proto| proto.as_handle())
-        .or(vm.object_proto);
+        .or(vm.cur_realm.object_proto);
     let h = vm.heap.alloc_object(instant_proto)?;
     vm.heap.set_host_data(
         h,

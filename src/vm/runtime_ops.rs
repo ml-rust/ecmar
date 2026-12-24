@@ -305,7 +305,7 @@ impl Vm {
             Some(vec) => vec.iter().map(|v| self.format_value(*v)).collect(),
             _ => Vec::new(),
         };
-        let out_h: Handle = self.heap.alloc_object(self.object_proto)?;
+        let out_h: Handle = self.heap.alloc_object(self.cur_realm.object_proto)?;
         let out = JsValue::from_handle(out_h);
         if s.as_handle().is_some() {
             // Getters on `s` run user code, so the new object needs a root.
@@ -434,14 +434,14 @@ impl Vm {
         let Some(start) = proto else {
             return true;
         };
-        let is_object_proto = self.object_proto == Some(start);
+        let is_object_proto = self.cur_realm.object_proto == Some(start);
         let op_ver = if is_object_proto {
             self.proto_cells.get(&start).map(|n| n.cell.version())
         } else {
             None
         };
         if let Some(ver) = op_ver {
-            let (cached_ver, cached_clean) = self.for_in_object_proto_clean.get();
+            let (cached_ver, cached_clean) = self.cur_realm.for_in_object_proto_clean.get();
             if cached_ver == ver {
                 return cached_clean;
             }
@@ -482,7 +482,7 @@ impl Vm {
             cur = obj.proto();
         }
         if let Some(ver) = op_ver {
-            self.for_in_object_proto_clean.set((ver, clean));
+            self.cur_realm.for_in_object_proto_clean.set((ver, clean));
         }
         clean
     }
@@ -532,7 +532,7 @@ impl Vm {
     /// Records `(shape, (proto_idx << 28) | for_in_proto_ver)` into `regs[snap..=snap+1]`
     /// for fast-path `for..in` checks. Total packed width is 52 bits (exact in `f64`).
     pub(super) fn record_for_in_snapshot(&mut self, frame_idx: usize, snap: u16, obj: JsValue) {
-        let ver = self.for_in_proto_ver;
+        let ver = self.cur_realm.for_in_proto_ver;
         if let Some(obj_h) = obj.as_handle()
             && obj_h.kind() == HeapKind::Object
             && let Some((shape, proto)) = self
@@ -578,7 +578,7 @@ impl Vm {
             && !ob.is_dict()
             && ob.shape().0 == shape_i32 as u32
         {
-            let ver = self.for_in_proto_ver;
+            let ver = self.cur_realm.for_in_proto_ver;
             let expected_packed = match ob.proto() {
                 None => Self::FOR_IN_NO_PROTO << 28,
                 Some(p)
@@ -631,9 +631,9 @@ impl Vm {
             };
         }
         let proto = if obj.is_number() {
-            self.number_proto
+            self.cur_realm.number_proto
         } else if obj.as_bool().is_some() {
-            self.bool_proto
+            self.cur_realm.bool_proto
         } else {
             None
         };

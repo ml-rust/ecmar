@@ -23,7 +23,7 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     for (name, f) in fns {
         let val = vm.alloc_builtin(f)?;
         set_fn_meta(vm, val, name, 1)?;
-        vm.globals.insert(name.into(), val);
+        vm.cur_realm.globals.insert(name.into(), val);
     }
     Ok(())
 }
@@ -38,7 +38,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
     let bag = match vm.native_props.get(&nid).copied() {
         Some(h) => h,
         None => {
-            let h = vm.heap.alloc_object(vm.object_proto)?;
+            let h = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
             vm.native_props.insert(nid, h);
             vm.mark_native_prop_dirty(nid);
             h
@@ -289,7 +289,7 @@ fn to_string_coerc(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
     if !is_js_object(val) {
         return prim_to_string(vm, val);
     }
-    let to_prim = if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    let to_prim = if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tp_sym) = vm.get_property(sym_ctor, "toPrimitive")
         && tp_sym
             .as_handle()

@@ -1308,7 +1308,7 @@ fn locale_get_text_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     let loc = extract_locale(vm, this)?;
     let script = loc.script.clone().or_else(|| loc.maximized().script);
     let direction = script.as_deref().and_then(script_text_direction);
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let dir_val = match direction {
         Some(d) => vm.heap.alloc_string(d)?,
         None => JsValue::undefined(),
@@ -1390,7 +1390,7 @@ fn locale_get_week_info(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         Some("IN") => vec![JsValue::from_int(7)],
         _ => vec![JsValue::from_int(6), JsValue::from_int(7)],
     };
-    let obj = vm.heap.alloc_object(vm.object_proto)?;
+    let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let _ = vm.heap.set_property(
         obj,
         "firstDay",

@@ -90,7 +90,7 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             &mut vm.shapes,
         )?;
     }
-    vm.globals.insert("Object".into(), ctor);
+    vm.cur_realm.globals.insert("Object".into(), ctor);
     let _ = vm
         .heap
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
@@ -169,7 +169,7 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(bool_proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
-    vm.globals.insert("Boolean".into(), ctor);
+    vm.cur_realm.globals.insert("Boolean".into(), ctor);
     Ok(())
 }
 
@@ -205,7 +205,7 @@ impl crate::HostData for BooleanData {
 }
 
 fn is_fresh_boolean_instance(vm: &Vm, this: JsValue) -> Option<Handle> {
-    let target = vm.bool_proto?;
+    let target = vm.cur_realm.bool_proto?;
     let h = this.as_handle()?;
     if h.kind() != HeapKind::Object {
         return None;
@@ -236,7 +236,7 @@ fn receiver_bool(vm: &Vm, this: JsValue) -> EcmaResult<bool> {
         if let Some(bd) = vm.heap.host_data::<BooleanData>(h) {
             return Ok(bd.0);
         }
-        if vm.bool_proto == Some(h) {
+        if vm.cur_realm.bool_proto == Some(h) {
             return Ok(false);
         }
     }
@@ -269,7 +269,7 @@ fn obj_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     // OrdinaryCreateFromConstructor(NewTarget, "%Object.prototype%").
     if let Some(nt) = vm.active_new_target
         && !nt.is_undefined()
-        && vm.globals.get("Object").copied() != Some(nt)
+        && vm.cur_realm.globals.get("Object").copied() != Some(nt)
     {
         let proto = match nt.as_handle() {
             Some(_) => {
@@ -278,23 +278,23 @@ fn obj_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             }
             None => None,
         }
-        .or(vm.object_proto);
+        .or(vm.cur_realm.object_proto);
         let obj = vm.heap.alloc_object(proto)?;
         return Ok(JsValue::from_handle(obj));
     }
     let Some(val) = args.first().copied() else {
-        let obj = vm.heap.alloc_object(vm.object_proto)?;
+        let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
         return Ok(JsValue::from_handle(obj));
     };
     if val.is_nullish() {
-        let obj = vm.heap.alloc_object(vm.object_proto)?;
+        let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
         return Ok(JsValue::from_handle(obj));
     }
     to_object_for_assign(vm, val)
 }
 
 fn lookup_to_string_tag(vm: &mut Vm, target: JsValue) -> EcmaResult<Option<String>> {
-    let Some(sym_ctor) = vm.globals.get("Symbol").copied() else {
+    let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() else {
         return Ok(None);
     };
     let sym = vm.get_property(sym_ctor, "toStringTag")?;
@@ -329,7 +329,7 @@ pub(crate) fn obj_proto_to_string(
         return vm.heap.alloc_string("[object Null]");
     }
     if this.as_bool().is_some() {
-        if let Some(proto) = vm.bool_proto
+        if let Some(proto) = vm.cur_realm.bool_proto
             && let Some(custom) = lookup_to_string_tag(vm, JsValue::from_handle(proto))?
         {
             return vm.heap.alloc_string(format!("[object {custom}]"));
@@ -337,7 +337,7 @@ pub(crate) fn obj_proto_to_string(
         return vm.heap.alloc_string("[object Boolean]");
     }
     if this.is_number() {
-        if let Some(proto) = vm.number_proto
+        if let Some(proto) = vm.cur_realm.number_proto
             && let Some(custom) = lookup_to_string_tag(vm, JsValue::from_handle(proto))?
         {
             return vm.heap.alloc_string(format!("[object {custom}]"));
@@ -431,9 +431,9 @@ pub(crate) fn obj_proto_to_string(
     };
     if fn_handle.kind() == HeapKind::Function {
         let fn_proto = match vm.heap.func(fn_handle) {
-            Some(f) if f.is_async() && f.is_generator() => vm.async_generator_fn_proto,
-            Some(f) if f.is_generator() => vm.generator_fn_proto,
-            Some(f) if f.is_async() => vm.async_fn_proto,
+            Some(f) if f.is_async() && f.is_generator() => vm.cur_realm.async_generator_fn_proto,
+            Some(f) if f.is_generator() => vm.cur_realm.generator_fn_proto,
+            Some(f) if f.is_async() => vm.cur_realm.async_fn_proto,
             _ => None,
         };
         if let Some(fp) = fn_proto
@@ -492,7 +492,7 @@ fn obj_proto_define_accessor(
     let Some(h) = this.as_handle().filter(|h| is_object_like_handle(*h)) else {
         return Ok(JsValue::undefined());
     };
-    let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+    let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let acc_field = if is_getter { "get" } else { "set" };
     let data_default = PropertyDescriptor::data(PropertyAttributes::DATA_DEFAULT);
     let _ = vm
@@ -791,7 +791,7 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
             o.set_extensible(false);
         }
     }
-    vm.throw_type_error = throw_type_err.as_handle();
+    vm.cur_realm.throw_type_error = throw_type_err.as_handle();
     let restricted_desc = PropertyDescriptor::accessor(
         Some(throw_type_err),
         Some(throw_type_err),
@@ -811,7 +811,7 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
         restricted_desc,
         &mut vm.shapes,
     )?;
-    vm.function_proto = Some(fn_proto);
+    vm.cur_realm.function_proto = Some(fn_proto);
     vm.heap.mark_as_prototype(fn_proto);
     #[cfg(feature = "jit")]
     vm.sync_fn_call_apply_bits();
@@ -1033,7 +1033,7 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     }
     // Brand-new bound function has never been exposed to JS, so no IC can cache a
     // prototype lookup on it; allocate its prop bag without invalidating prototype cells.
-    let bag = vm.heap.alloc_object(vm.object_proto)?;
+    let bag = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     vm.native_props.insert(id.0, bag);
     vm.mark_native_prop_dirty(id.0);
     let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
@@ -1059,46 +1059,46 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
             Some(o) => o.proto(),
             _ => None,
         },
-        HeapKind::Array => vm.effective_builtin_proto(h, vm.array_proto),
-        HeapKind::String => vm.string_proto,
-        HeapKind::Promise => vm.effective_builtin_proto(h, vm.promise_proto),
-        HeapKind::Map => vm.effective_builtin_proto(h, vm.map_proto),
-        HeapKind::Set => vm.effective_builtin_proto(h, vm.set_proto),
-        HeapKind::Symbol => vm.symbol_proto,
+        HeapKind::Array => vm.effective_builtin_proto(h, vm.cur_realm.array_proto),
+        HeapKind::String => vm.cur_realm.string_proto,
+        HeapKind::Promise => vm.effective_builtin_proto(h, vm.cur_realm.promise_proto),
+        HeapKind::Map => vm.effective_builtin_proto(h, vm.cur_realm.map_proto),
+        HeapKind::Set => vm.effective_builtin_proto(h, vm.cur_realm.set_proto),
+        HeapKind::Symbol => vm.cur_realm.symbol_proto,
         HeapKind::TypedArray => {
             let default = match vm.heap.typed_array(h) {
                 Some(ta) => vm
-                    .typed_array_protos
+                    .cur_realm.typed_array_protos
                     .get(ta.kind as usize)
                     .copied()
                     .flatten()
-                    .or(vm.typed_array_proto),
-                _ => vm.typed_array_proto,
+                    .or(vm.cur_realm.typed_array_proto),
+                _ => vm.cur_realm.typed_array_proto,
             };
             vm.effective_builtin_proto(h, default)
         }
-        HeapKind::RegExp => vm.effective_builtin_proto(h, vm.regexp_proto),
+        HeapKind::RegExp => vm.effective_builtin_proto(h, vm.cur_realm.regexp_proto),
         HeapKind::Generator => {
             let default = match vm.heap.generator(h) {
-                Some(g) if g.is_async => vm.async_generator_proto,
-                _ => vm.generator_proto,
+                Some(g) if g.is_async => vm.cur_realm.async_generator_proto,
+                _ => vm.cur_realm.generator_proto,
             };
             vm.effective_builtin_proto(h, default)
         }
         HeapKind::ArrayBuffer => {
-            vm.effective_builtin_proto(h, vm.array_buffer_proto.or(vm.object_proto))
+            vm.effective_builtin_proto(h, vm.cur_realm.array_buffer_proto.or(vm.cur_realm.object_proto))
         }
         HeapKind::SharedArrayBuffer => {
-            vm.effective_builtin_proto(h, vm.shared_array_buffer_proto.or(vm.object_proto))
+            vm.effective_builtin_proto(h, vm.cur_realm.shared_array_buffer_proto.or(vm.cur_realm.object_proto))
         }
-        HeapKind::DataView => vm.effective_builtin_proto(h, vm.data_view_proto.or(vm.object_proto)),
-        HeapKind::WeakMap => vm.effective_builtin_proto(h, vm.weak_map_proto),
-        HeapKind::WeakSet => vm.effective_builtin_proto(h, vm.weak_set_proto),
-        HeapKind::WeakRef => vm.effective_builtin_proto(h, vm.weak_ref_proto),
+        HeapKind::DataView => vm.effective_builtin_proto(h, vm.cur_realm.data_view_proto.or(vm.cur_realm.object_proto)),
+        HeapKind::WeakMap => vm.effective_builtin_proto(h, vm.cur_realm.weak_map_proto),
+        HeapKind::WeakSet => vm.effective_builtin_proto(h, vm.cur_realm.weak_set_proto),
+        HeapKind::WeakRef => vm.effective_builtin_proto(h, vm.cur_realm.weak_ref_proto),
         HeapKind::FinalizationRegistry => {
-            vm.effective_builtin_proto(h, vm.finalization_registry_proto)
+            vm.effective_builtin_proto(h, vm.cur_realm.finalization_registry_proto)
         }
-        HeapKind::BigInt => vm.bigint_proto,
+        HeapKind::BigInt => vm.cur_realm.bigint_proto,
         HeapKind::Iterator => {
             let default = crate::builtins::iterator::iterator_instance_proto(vm, h);
             vm.effective_builtin_proto(h, default)
@@ -1112,19 +1112,19 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
                 let default = f
                     .proto()
                     .or(if f.is_async() && f.is_generator() {
-                        vm.async_generator_fn_proto
+                        vm.cur_realm.async_generator_fn_proto
                     } else if f.is_generator() {
-                        vm.generator_fn_proto
+                        vm.cur_realm.generator_fn_proto
                     } else if f.is_async() {
-                        vm.async_fn_proto
+                        vm.cur_realm.async_fn_proto
                     } else {
                         None
                     })
-                    .or(vm.function_proto)
-                    .or(vm.object_proto);
+                    .or(vm.cur_realm.function_proto)
+                    .or(vm.cur_realm.object_proto);
                 vm.effective_builtin_proto(h, default)
             }
-            _ => vm.function_proto.or(vm.object_proto),
+            _ => vm.cur_realm.function_proto.or(vm.cur_realm.object_proto),
         },
         HeapKind::NativeFn => match vm.heap.native_fn(h) {
             Some(id) => {
@@ -1135,13 +1135,13 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
                         .get(&id.0)
                         .copied()
                         // `Function.prototype` itself inherits from `Object.prototype`.
-                        .or(vm.function_proto.filter(|&p| p != h))
-                        .or(vm.object_proto)
+                        .or(vm.cur_realm.function_proto.filter(|&p| p != h))
+                        .or(vm.cur_realm.object_proto)
                 }
             }
-            _ => vm.function_proto.or(vm.object_proto),
+            _ => vm.cur_realm.function_proto.or(vm.cur_realm.object_proto),
         },
-        HeapKind::Proxy => vm.object_proto,
+        HeapKind::Proxy => vm.cur_realm.object_proto,
     }
 }
 
@@ -1526,7 +1526,7 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             &mut vm.shapes,
         )?;
     }
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
     {
         let key = vm.to_property_key(tag_sym).into_owned();
@@ -1536,7 +1536,7 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .heap
             .define_property(math, &key, tag_val, tag_desc, &mut vm.shapes)?;
     }
-    vm.globals.insert("Math".into(), JsValue::from_handle(math));
+    vm.cur_realm.globals.insert("Math".into(), JsValue::from_handle(math));
     Ok(())
 }
 
@@ -1555,7 +1555,7 @@ pub(crate) fn install_console(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(console, "error", err, non_enum, &mut vm.shapes)?;
-    vm.globals
+    vm.cur_realm.globals
         .insert("console".into(), JsValue::from_handle(console));
     Ok(())
 }
@@ -1859,8 +1859,8 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
         return Ok(val);
     }
     if val.is_number()
-        && let Some(proto) = vm.number_proto
-        && let Some(num_ctor) = vm.globals.get("Number").copied()
+        && let Some(proto) = vm.cur_realm.number_proto
+        && let Some(num_ctor) = vm.cur_realm.globals.get("Number").copied()
     {
         let obj = vm.heap.alloc_object(Some(proto))?;
         return vm.call_value(num_ctor, JsValue::from_handle(obj), &[val]);
@@ -1868,26 +1868,26 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     if val
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::String)
-        && let Some(proto) = vm.string_proto
-        && let Some(str_ctor) = vm.globals.get("String").copied()
+        && let Some(proto) = vm.cur_realm.string_proto
+        && let Some(str_ctor) = vm.cur_realm.globals.get("String").copied()
     {
         let obj = vm.heap.alloc_object(Some(proto))?;
         return vm.call_value(str_ctor, JsValue::from_handle(obj), &[val]);
     }
     let proto = if val.as_bool().is_some() {
-        vm.bool_proto.or(vm.object_proto)
+        vm.cur_realm.bool_proto.or(vm.cur_realm.object_proto)
     } else if val
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::Symbol)
     {
-        vm.symbol_proto.or(vm.object_proto)
+        vm.cur_realm.symbol_proto.or(vm.cur_realm.object_proto)
     } else if val
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::BigInt)
     {
-        vm.bigint_proto.or(vm.object_proto)
+        vm.cur_realm.bigint_proto.or(vm.cur_realm.object_proto)
     } else {
-        vm.object_proto
+        vm.cur_realm.object_proto
     };
     let obj = vm.heap.alloc_object(proto)?;
     if let Some(b) = val.as_bool() {
@@ -2000,7 +2000,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             continue;
         };
         let target_is_plain = {
-            let op = vm.object_proto;
+            let op = vm.cur_realm.object_proto;
             match vm.heap.obj(target_h) {
                 Some(tobj)
                     if !tobj.is_dict()
@@ -2158,8 +2158,8 @@ fn has_desc_prop(vm: &Vm, desc_val: JsValue, desc_h: Handle, key: &str) -> bool 
             {
                 return true;
             }
-            vm.function_proto
-                .or(vm.object_proto)
+            vm.cur_realm.function_proto
+                .or(vm.cur_realm.object_proto)
                 .is_some_and(|p| vm.has_property_str(JsValue::from_handle(p), key))
         }
         _ => vm.has_property_str(desc_val, key),
@@ -2215,7 +2215,7 @@ fn normalize_property_descriptor(vm: &mut Vm, desc_val: JsValue) -> EcmaResult<J
         ));
     }
 
-    let out = vm.heap.alloc_object(vm.object_proto)?;
+    let out = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let attrs = PropertyDescriptor::data(PropertyAttributes::DATA_DEFAULT);
     if is_accessor {
         if let Some(v) = own_get {
@@ -2502,9 +2502,9 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, JsValue::undefined(), desc, &mut vm.shapes)?;
-        if Some(target) == vm.global_this.as_handle() {
-            vm.global_non_plain.insert(key.to_owned());
-            vm.globals.remove(key);
+        if Some(target) == vm.cur_realm.global_this.as_handle() {
+            vm.cur_realm.global_non_plain.insert(key.to_owned());
+            vm.cur_realm.globals.remove(key);
             vm.bump_global_epoch();
         }
     } else {
@@ -2524,13 +2524,13 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, value, desc, &mut vm.shapes)?;
-        if Some(target) == vm.global_this.as_handle() {
+        if Some(target) == vm.cur_realm.global_this.as_handle() {
             if !writable {
-                vm.global_non_plain.insert(key.to_owned());
-                vm.globals.remove(key);
+                vm.cur_realm.global_non_plain.insert(key.to_owned());
+                vm.cur_realm.globals.remove(key);
             } else {
-                vm.global_non_plain.remove(key);
-                if let Some(slot) = vm.globals.get_mut(key) {
+                vm.cur_realm.global_non_plain.remove(key);
+                if let Some(slot) = vm.cur_realm.globals.get_mut(key) {
                     *slot = value;
                 }
             }
@@ -3058,7 +3058,7 @@ fn build_property_descriptor(
     val: JsValue,
     desc: PropertyDescriptor,
 ) -> EcmaResult<JsValue> {
-    let out = vm.heap.alloc_object(vm.object_proto)?;
+    let out = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     match desc.kind {
         PropertyKind::Data => {
             let _ = vm.heap.set_property(out, "value", val, &mut vm.shapes)?;
@@ -3156,8 +3156,8 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                     .map(std::borrow::Cow::into_owned)
                     .collect()
             };
-            if Some(h) == vm.global_this.as_handle() {
-                for k in vm.globals.keys() {
+            if Some(h) == vm.cur_realm.global_this.as_handle() {
+                for k in vm.cur_realm.globals.keys() {
                     if !Vm::is_symbol_key(k)
                         && !k.starts_with('\0')
                         && !keys.iter().any(|existing| existing == k)
@@ -3425,8 +3425,8 @@ fn get_own_descriptor_for(
             if let Some(found) = vm.heap.get_property_descriptor(target_h, key, &vm.shapes) {
                 return Ok(Some(found));
             }
-            if Some(target_h) == vm.global_this.as_handle()
-                && let Some(&val) = vm.globals.get(key)
+            if Some(target_h) == vm.cur_realm.global_this.as_handle()
+                && let Some(&val) = vm.cur_realm.globals.get(key)
             {
                 let attrs = if matches!(key, "NaN" | "Infinity" | "undefined") {
                     PropertyAttributes::new(false, false, false)
@@ -3739,7 +3739,7 @@ fn obj_get_own_property_descriptors(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let out = vm.heap.alloc_object(vm.object_proto)?;
+    let out = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let Some(target_h) = target.as_handle() else {
         return Ok(JsValue::from_handle(out));
     };
@@ -4071,7 +4071,7 @@ fn obj_from_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
         ));
     }
     let iter_h = crate::builtins::iterator::make_iterator_handle(vm, iterable)?;
-    let out = vm.heap.alloc_object(vm.object_proto)?;
+    let out = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let root_mark = vm.save_roots();
     vm.push_root(JsValue::from_handle(iter_h));
     vm.push_root(JsValue::from_handle(out));
@@ -4184,7 +4184,7 @@ fn to_property_key_primitive_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<J
         && is_object_like_handle(h)
     {
         let to_prim_key = vm
-            .globals
+            .cur_realm.globals
             .get("Symbol")
             .copied()
             .and_then(|sym_ctor| vm.get_property(sym_ctor, "toPrimitive").ok())
@@ -4439,7 +4439,7 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 let keys = crate::builtins::proxy_own_keys(vm, th)?;
                 for k in keys {
                     let key_val = key_string_to_js_value(vm, &k)?;
-                    let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+                    let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                     let _ = vm.heap.define_property(
                         desc_obj,
                         "configurable",
@@ -4486,8 +4486,8 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
                     vm.on_proto_mutated(th);
                 }
-                if Some(bag) == vm.global_this.as_handle() {
-                    vm.global_this_sealed = true;
+                if Some(bag) == vm.cur_realm.global_this.as_handle() {
+                    vm.cur_realm.global_this_sealed = true;
                     vm.bump_global_epoch();
                 }
             }
@@ -4532,8 +4532,8 @@ fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
                     vm.on_proto_mutated(th);
                 }
-                if Some(bag) == vm.global_this.as_handle() {
-                    vm.global_this_sealed = true;
+                if Some(bag) == vm.cur_realm.global_this.as_handle() {
+                    vm.cur_realm.global_this_sealed = true;
                     vm.bump_global_epoch();
                 }
             }
@@ -4730,9 +4730,9 @@ fn obj_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     }
     let Some(h) = target.as_handle() else {
         let proto = if target.as_bool().is_some() {
-            vm.bool_proto
+            vm.cur_realm.bool_proto
         } else if target.is_number() {
-            vm.number_proto
+            vm.cur_realm.number_proto
         } else {
             None
         };
@@ -4801,7 +4801,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
         if cur_proto == proto {
             return Ok(());
         }
-        if Some(th) == vm.object_proto {
+        if Some(th) == vm.cur_realm.object_proto {
             return Err(EcmaError::TypeError(
                 "Cannot change prototype of Object.prototype".into(),
             ));
@@ -4943,7 +4943,7 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         } else {
                             false
                         };
-                        let desc_obj = vm.heap.alloc_object(vm.object_proto)?;
+                        let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                         let _ = vm.heap.define_property(
                             desc_obj,
                             "configurable",
@@ -5036,8 +5036,8 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
                     vm.on_proto_mutated(th);
                 }
-                if Some(bag) == vm.global_this.as_handle() {
-                    vm.global_this_sealed = true;
+                if Some(bag) == vm.cur_realm.global_this.as_handle() {
+                    vm.cur_realm.global_this_sealed = true;
                     vm.bump_global_epoch();
                 }
             }
@@ -5113,7 +5113,7 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
     let has = match h.kind() {
         HeapKind::Object => {
             prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
-                || (Some(h) == vm.global_this.as_handle() && vm.globals.contains_key(key.as_ref()))
+                || (Some(h) == vm.cur_realm.global_this.as_handle() && vm.cur_realm.globals.contains_key(key.as_ref()))
         }
         HeapKind::Array => {
             if key.as_ref() == "length" {
@@ -5259,7 +5259,7 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
                                 .is_some()
                         }),
                         "prototype" => {
-                            vm.globals
+                            vm.cur_realm.globals
                                 .get("Proxy")
                                 .copied()
                                 .and_then(JsValue::as_handle)

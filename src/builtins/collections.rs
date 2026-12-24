@@ -41,7 +41,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
 }
 
 fn set_to_string_tag(vm: &mut Vm, proto: Handle, tag: &str) -> EcmaResult<()> {
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
         && tag_sym
             .as_handle()
@@ -261,12 +261,12 @@ pub(crate) fn install_promise(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         &mut vm.shapes,
     )?;
     install_species_getter(vm, ctor_handle)?;
-    vm.globals.insert("Promise".into(), ctor_val);
+    vm.cur_realm.globals.insert("Promise".into(), ctor_val);
     Ok(())
 }
 
 fn install_species_getter(vm: &mut Vm, ctor_h: Handle) -> EcmaResult<()> {
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
         && species_sym
             .as_handle()
@@ -336,7 +336,7 @@ pub(crate) fn is_plain_native_promise(vm: &Vm, source: Handle) -> bool {
         return false;
     }
     let default_ctor = vm
-        .globals
+        .cur_realm.globals
         .get("Promise")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -362,13 +362,13 @@ pub(crate) fn has_default_iteration(vm: &Vm, source: Handle) -> bool {
         HeapKind::Set => Vm::ITER_INTACT_SET,
         _ => return false,
     };
-    vm.iteration_intact & bit != 0
+    vm.cur_realm.iteration_intact & bit != 0
 }
 
 /// Returns `(ctor_is_default, then_is_default)` for `Promise.prototype`.
 #[inline]
 fn promise_proto_defaults(vm: &Vm, default_ctor: JsValue) -> (bool, bool) {
-    let Some(pp) = vm.promise_proto else {
+    let Some(pp) = vm.cur_realm.promise_proto else {
         return (false, false);
     };
     let ctor_ok = own_data_value(vm, pp, vm.wk.constructor, "constructor")
@@ -410,7 +410,7 @@ fn promise_ctor_species_is_default(vm: &Vm, ctor: JsValue) -> bool {
 /// Returns `true` if `arr_h` has no own property bag and `Array.prototype[Symbol.iterator]`
 /// is still the unmodified intrinsic `Array.prototype.values` function.
 fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
-    if (vm.iteration_intact & Vm::ITER_INTACT_ARRAY) == 0 {
+    if (vm.cur_realm.iteration_intact & Vm::ITER_INTACT_ARRAY) == 0 {
         return false;
     }
     !(vm.array_props.contains_key(&arr_h) || vm.instance_protos.contains_key(&arr_h))
@@ -422,7 +422,7 @@ fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaResult<JsVal
     let rm = vm.save_roots();
     vm.push_root(value);
     let res = vm.heap.alloc_object_with_inline(
-        vm.object_proto,
+        vm.cur_realm.object_proto,
         shape,
         &[value, JsValue::from_bool(done)],
     );
@@ -606,7 +606,7 @@ fn promise_then(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let on_fulfilled = args.first().copied().filter(|v| Vm::is_callable_value(*v));
     let on_rejected = args.get(1).copied().filter(|v| Vm::is_callable_value(*v));
     let default_ctor = vm
-        .globals
+        .cur_realm.globals
         .get("Promise")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -729,7 +729,7 @@ fn promise_catch(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 
 fn promise_species_constructor(vm: &mut Vm, obj: JsValue) -> EcmaResult<JsValue> {
     let default_ctor = vm
-        .globals
+        .cur_realm.globals
         .get("Promise")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -743,7 +743,7 @@ fn promise_species_constructor(vm: &mut Vm, obj: JsValue) -> EcmaResult<JsValue>
         ));
     }
     let species_sym = vm
-        .globals
+        .cur_realm.globals
         .get("Symbol")
         .copied()
         .and_then(|s| vm.get_property(s, "species").ok());
@@ -855,7 +855,7 @@ fn promise_finally(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 
 fn promise_with_resolvers(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let cap = new_promise_capability(vm, this)?;
-    let out = vm.heap.alloc_object(vm.object_proto)?;
+    let out = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let _ = vm
         .heap
         .set_property(out, "promise", cap.promise, &mut vm.shapes)?;
@@ -1418,7 +1418,7 @@ fn promise_all_settled_keyed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
                     return Ok(JsValue::undefined());
                 }
                 let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                let obj = vm.heap.alloc_object(vm.object_proto)?;
+                let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                 let status = vm.heap.alloc_string("fulfilled")?;
                 let _ = vm
                     .heap
@@ -1447,7 +1447,7 @@ fn promise_all_settled_keyed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
                     return Ok(JsValue::undefined());
                 }
                 let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                let obj = vm.heap.alloc_object(vm.object_proto)?;
+                let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                 let status = vm.heap.alloc_string("rejected")?;
                 let _ = vm
                     .heap
@@ -1597,7 +1597,7 @@ fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
                     return Ok(JsValue::undefined());
                 }
                 let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                let entry = vm.heap.alloc_object(vm.object_proto)?;
+                let entry = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                 let status = vm.heap.alloc_string("fulfilled")?;
                 let _ = vm
                     .heap
@@ -1627,7 +1627,7 @@ fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
                     return Ok(JsValue::undefined());
                 }
                 let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                let entry = vm.heap.alloc_object(vm.object_proto)?;
+                let entry = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
                 let status = vm.heap.alloc_string("rejected")?;
                 let _ = vm
                     .heap
@@ -1870,8 +1870,8 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     if let Some(ctor_h) = ctor.as_handle() {
         install_species_getter(vm, ctor_h)?;
     }
-    vm.globals.insert("Map".into(), ctor);
-    if let Some(gt) = vm.global_this.as_handle() {
+    vm.cur_realm.globals.insert("Map".into(), ctor);
+    if let Some(gt) = vm.cur_realm.global_this.as_handle() {
         let attrs = crate::property::PropertyAttributes::new(true, false, true);
         let desc = crate::property::PropertyDescriptor::data(attrs);
         let _ = vm
@@ -1885,7 +1885,7 @@ fn map_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     if this
         .as_handle()
         .is_none_or(|h| h.kind() != HeapKind::Object)
-        || this.as_handle() == vm.global_this.as_handle()
+        || this.as_handle() == vm.cur_realm.global_this.as_handle()
     {
         return Err(EcmaError::TypeError(
             "Constructor Map requires 'new'".into(),
@@ -2389,7 +2389,7 @@ fn make_live_map_iterator(vm: &mut Vm, this: JsValue, kind: MapIterKind) -> Ecma
     if !this.as_handle().is_some_and(|h| vm.heap.map(h).is_some()) {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     }
-    let proto = crate::builtins::iterator::map_iter_proto(vm).or(vm.iterator_proto);
+    let proto = crate::builtins::iterator::map_iter_proto(vm).or(vm.cur_realm.iterator_proto);
     let iter = vm.heap.alloc_object(proto)?;
     let slot_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, false),
@@ -2477,7 +2477,7 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             if this
                 .as_handle()
                 .is_none_or(|h| h.kind() != HeapKind::Object)
-                || this.as_handle() == vm.global_this.as_handle()
+                || this.as_handle() == vm.cur_realm.global_this.as_handle()
             {
                 return Err(EcmaError::TypeError(
                     "Constructor Set requires 'new'".into(),
@@ -2548,8 +2548,8 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     if let Some(ctor_h) = ctor.as_handle() {
         install_species_getter(vm, ctor_h)?;
     }
-    vm.globals.insert("Set".into(), ctor);
-    if let Some(gt) = vm.global_this.as_handle() {
+    vm.cur_realm.globals.insert("Set".into(), ctor);
+    if let Some(gt) = vm.cur_realm.global_this.as_handle() {
         let attrs = crate::property::PropertyAttributes::new(true, false, true);
         let desc = crate::property::PropertyDescriptor::data(attrs);
         let _ = vm
@@ -3224,7 +3224,7 @@ fn make_live_set_iterator(vm: &mut Vm, this: JsValue, kind: SetIterKind) -> Ecma
     {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     }
-    let proto = crate::builtins::iterator::set_iter_proto(vm).or(vm.iterator_proto);
+    let proto = crate::builtins::iterator::set_iter_proto(vm).or(vm.cur_realm.iterator_proto);
     let iter = vm.heap.alloc_object(proto)?;
     let slot_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, false),

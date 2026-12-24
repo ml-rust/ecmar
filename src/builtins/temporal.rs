@@ -5366,7 +5366,7 @@ fn temporal_to_locale_string<F>(
 where
     F: FnOnce() -> EcmaResult<String>,
 {
-    let Some(intl) = vm.globals.get("Intl").copied() else {
+    let Some(intl) = vm.cur_realm.globals.get("Intl").copied() else {
         return vm.heap.alloc_string(fallback()?);
     };
     let locales = arg(args, 0);
@@ -5392,7 +5392,7 @@ where
 /// with ECMA-402 `ToDateTimeOptions(options, "any", "all")` defaults.
 fn instant_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let ns = get_host::<TemporalInstantData>(vm, this, "Temporal.Instant")?.epoch_ns;
-    let Some(intl) = vm.globals.get("Intl").copied() else {
+    let Some(intl) = vm.cur_realm.globals.get("Intl").copied() else {
         return vm.heap.alloc_string(format_instant_iso(ns, 0));
     };
     let locales = arg(args, 0);
@@ -5453,7 +5453,7 @@ fn instant_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 /// Delegates `Temporal.Duration.prototype.toLocaleString(locales, options)` to `Intl.DurationFormat`.
 fn duration_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let d = *get_host::<TemporalDurationData>(vm, this, "Temporal.Duration")?;
-    let Some(intl) = vm.globals.get("Intl").copied() else {
+    let Some(intl) = vm.cur_realm.globals.get("Intl").copied() else {
         return vm.heap.alloc_string(format_iso_duration(&d));
     };
     let locales = arg(args, 0);
@@ -5467,7 +5467,7 @@ fn duration_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
 /// Delegates `Temporal.ZonedDateTime.prototype.toLocaleString(locales, options)` to `Intl.DateTimeFormat`.
 fn zdt_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let z = get_host::<TemporalZonedDateTimeData>(vm, this, "Temporal.ZonedDateTime")?.clone();
-    let Some(intl) = vm.globals.get("Intl").copied() else {
+    let Some(intl) = vm.cur_realm.globals.get("Intl").copied() else {
         return vm.heap.alloc_string(format_zdt_iso(&z)?);
     };
     let locales = arg(args, 0);
@@ -5992,7 +5992,7 @@ fn set_meta(vm: &mut Vm, fn_val: JsValue, name: &str, len: i32) -> EcmaResult<()
 }
 
 fn set_to_string_tag(vm: &mut Vm, obj: Handle, tag: &str) -> EcmaResult<()> {
-    if let Some(sym_ctor) = vm.globals.get("Symbol").copied()
+    if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tag_sym) = vm.get_property(sym_ctor, "toStringTag")
         && tag_sym
             .as_handle()
@@ -6033,7 +6033,7 @@ fn define_getter(vm: &mut Vm, proto: Handle, name: &str, f: BuiltinFn) -> EcmaRe
 
 fn lookup_proto(vm: &mut Vm, type_name: &str) -> EcmaResult<Handle> {
     let temporal = vm
-        .globals
+        .cur_realm.globals
         .get("Temporal")
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Temporal namespace not installed".into()))?;
@@ -7922,11 +7922,11 @@ fn define_static(vm: &mut Vm, ctor_id: u32, name: &str, len: i32, f: BuiltinFn) 
 /// Installs the global `Temporal` namespace object and all Phase 1 constructors.
 pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     let object_proto = vm
-        .object_proto
+        .cur_realm.object_proto
         .ok_or_else(|| EcmaError::TypeError("Object.prototype not initialized".into()))?;
     let temporal = vm.heap.alloc_object(Some(object_proto))?;
     set_to_string_tag(vm, temporal, "Temporal")?;
-    vm.globals
+    vm.cur_realm.globals
         .insert("Temporal".into(), JsValue::from_handle(temporal));
 
     install_now(vm, temporal, object_proto)?;

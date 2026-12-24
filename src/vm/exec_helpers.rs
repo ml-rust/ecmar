@@ -205,7 +205,7 @@ impl Vm {
             match existing {
                 Some(p) => Ok(Some(p)),
                 None => {
-                    let p = self.heap.alloc_object(self.object_proto)?;
+                    let p = self.heap.alloc_object(self.cur_realm.object_proto)?;
                     if let Some(mut f) = self.heap.func_mut(ch) {
                         f.set_props(Some(p));
                     }
@@ -439,7 +439,7 @@ impl Vm {
                     return Ok(Some(p));
                 }
                 if create {
-                    let p = self.heap.alloc_object(self.object_proto)?;
+                    let p = self.heap.alloc_object(self.cur_realm.object_proto)?;
                     if let Some(mut f) = self.heap.func_mut(h) {
                         f.set_props(Some(p));
                     }
@@ -873,8 +873,8 @@ impl Vm {
                 self.on_set_prototype_of(sp, old_p, None);
             }
             if let Some(mut f) = self.heap.func_mut(sub_h) {
-                f.set_super_ctor(self.function_proto);
-                f.set_proto(self.function_proto);
+                f.set_super_ctor(self.cur_realm.function_proto);
+                f.set_proto(self.cur_realm.function_proto);
             }
             return Ok(());
         }
@@ -998,7 +998,7 @@ impl Vm {
                 {
                     return None;
                 }
-                if Some(start) == self.global_this.as_handle() && self.globals.contains_key(key) {
+                if Some(start) == self.cur_realm.global_this.as_handle() && self.cur_realm.globals.contains_key(key) {
                     return None;
                 }
                 match self.heap.obj(start) {
@@ -1026,7 +1026,7 @@ impl Vm {
                 {
                     return None;
                 }
-                self.effective_builtin_proto(start, self.array_proto)
+                self.effective_builtin_proto(start, self.cur_realm.array_proto)
             }
             HeapKind::TypedArray => {
                 if super::ops::canonical_numeric_index_string(key).is_some() {
@@ -1044,13 +1044,13 @@ impl Vm {
                 match self.heap.typed_array(start) {
                     Some(ta) => self.effective_builtin_proto(
                         start,
-                        self.typed_array_protos
+                        self.cur_realm.typed_array_protos
                             .get(ta.kind as usize)
                             .copied()
                             .flatten()
-                            .or(self.typed_array_proto),
+                            .or(self.cur_realm.typed_array_proto),
                     ),
-                    _ => self.effective_builtin_proto(start, self.typed_array_proto),
+                    _ => self.effective_builtin_proto(start, self.cur_realm.typed_array_proto),
                 }
             }
             HeapKind::Function => {
@@ -1072,8 +1072,8 @@ impl Vm {
                 }
                 match func {
                     Some(f) if f.has_null_proto() => None,
-                    Some(f) => f.proto().or(self.function_proto).or(self.object_proto),
-                    _ => self.function_proto.or(self.object_proto),
+                    Some(f) => f.proto().or(self.cur_realm.function_proto).or(self.cur_realm.object_proto),
+                    _ => self.cur_realm.function_proto.or(self.cur_realm.object_proto),
                 }
             }
             _ => return None,
@@ -1111,7 +1111,7 @@ impl Vm {
                     {
                         return None;
                     }
-                    cur = self.effective_builtin_proto(h, self.array_proto);
+                    cur = self.effective_builtin_proto(h, self.cur_realm.array_proto);
                 }
                 Some(CellRef::TypedArray(ta)) => {
                     if super::ops::canonical_numeric_index_string(key).is_some() {
@@ -1128,11 +1128,11 @@ impl Vm {
                     }
                     cur = self.effective_builtin_proto(
                         h,
-                        self.typed_array_protos
+                        self.cur_realm.typed_array_protos
                             .get(ta.kind as usize)
                             .copied()
                             .flatten()
-                            .or(self.typed_array_proto),
+                            .or(self.cur_realm.typed_array_proto),
                     );
                 }
                 Some(CellRef::Function(f)) => {
@@ -1152,7 +1152,7 @@ impl Vm {
                     cur = if f.has_null_proto() {
                         None
                     } else {
-                        f.proto().or(self.function_proto).or(self.object_proto)
+                        f.proto().or(self.cur_realm.function_proto).or(self.cur_realm.object_proto)
                     };
                 }
                 _ => break,
@@ -1185,7 +1185,7 @@ impl Vm {
                 {
                     return true;
                 }
-                if Some(handle) == self.global_this.as_handle() && self.globals.contains_key(key) {
+                if Some(handle) == self.cur_realm.global_this.as_handle() && self.cur_realm.globals.contains_key(key) {
                     return true;
                 }
                 match self.heap.obj(handle) {
@@ -1221,7 +1221,7 @@ impl Vm {
                 {
                     return true;
                 }
-                self.effective_builtin_proto(handle, self.array_proto)
+                self.effective_builtin_proto(handle, self.cur_realm.array_proto)
             }
             HeapKind::Function => {
                 let func = self.heap.func(handle);
@@ -1242,47 +1242,47 @@ impl Vm {
                 }
                 match func {
                     Some(f) if f.has_null_proto() => None,
-                    Some(f) => f.proto().or(self.function_proto).or(self.object_proto),
-                    _ => self.function_proto.or(self.object_proto),
+                    Some(f) => f.proto().or(self.cur_realm.function_proto).or(self.cur_realm.object_proto),
+                    _ => self.cur_realm.function_proto.or(self.cur_realm.object_proto),
                 }
             }
-            HeapKind::String => self.string_proto,
-            HeapKind::Promise => self.promise_proto,
-            HeapKind::Map => self.map_proto,
-            HeapKind::Set => self.set_proto,
+            HeapKind::String => self.cur_realm.string_proto,
+            HeapKind::Promise => self.cur_realm.promise_proto,
+            HeapKind::Map => self.cur_realm.map_proto,
+            HeapKind::Set => self.cur_realm.set_proto,
             HeapKind::Symbol => {
                 if key == "description" {
                     return true;
                 }
-                self.symbol_proto
+                self.cur_realm.symbol_proto
             }
             HeapKind::ArrayBuffer => {
                 if key == "byteLength" || key == "maxByteLength" || key == "resizable" {
                     return true;
                 }
-                self.array_buffer_proto.or(self.object_proto)
+                self.cur_realm.array_buffer_proto.or(self.cur_realm.object_proto)
             }
             HeapKind::SharedArrayBuffer => {
                 if key == "byteLength" {
                     return true;
                 }
-                self.shared_array_buffer_proto.or(self.object_proto)
+                self.cur_realm.shared_array_buffer_proto.or(self.cur_realm.object_proto)
             }
             HeapKind::DataView => {
                 if matches!(key, "buffer" | "byteOffset" | "byteLength") {
                     return true;
                 }
-                self.data_view_proto.or(self.object_proto)
+                self.cur_realm.data_view_proto.or(self.cur_realm.object_proto)
             }
             HeapKind::Proxy => return false,
-            HeapKind::WeakMap => self.effective_builtin_proto(handle, self.weak_map_proto),
-            HeapKind::WeakSet => self.effective_builtin_proto(handle, self.weak_set_proto),
-            HeapKind::WeakRef => self.effective_builtin_proto(handle, self.weak_ref_proto),
+            HeapKind::WeakMap => self.effective_builtin_proto(handle, self.cur_realm.weak_map_proto),
+            HeapKind::WeakSet => self.effective_builtin_proto(handle, self.cur_realm.weak_set_proto),
+            HeapKind::WeakRef => self.effective_builtin_proto(handle, self.cur_realm.weak_ref_proto),
             HeapKind::FinalizationRegistry => {
-                self.effective_builtin_proto(handle, self.finalization_registry_proto)
+                self.effective_builtin_proto(handle, self.cur_realm.finalization_registry_proto)
             }
-            HeapKind::BigInt => self.bigint_proto,
-            HeapKind::Iterator => self.iterator_proto,
+            HeapKind::BigInt => self.cur_realm.bigint_proto,
+            HeapKind::Iterator => self.cur_realm.iterator_proto,
             HeapKind::Context => return false,
             HeapKind::TypedArray => {
                 if let Some(n) = super::ops::canonical_numeric_index_string(key) {
@@ -1301,13 +1301,13 @@ impl Vm {
                 match self.heap.typed_array(handle) {
                     Some(ta) => self.effective_builtin_proto(
                         handle,
-                        self.typed_array_protos
+                        self.cur_realm.typed_array_protos
                             .get(ta.kind as usize)
                             .copied()
                             .flatten()
-                            .or(self.typed_array_proto),
+                            .or(self.cur_realm.typed_array_proto),
                     ),
-                    _ => self.effective_builtin_proto(handle, self.typed_array_proto),
+                    _ => self.effective_builtin_proto(handle, self.cur_realm.typed_array_proto),
                 }
             }
             HeapKind::RegExp => {
@@ -1323,7 +1323,7 @@ impl Vm {
                 ) {
                     return true;
                 }
-                self.regexp_proto
+                self.cur_realm.regexp_proto
             }
             HeapKind::Generator => {
                 let is_async = match self.heap.generator(handle) {
@@ -1331,9 +1331,9 @@ impl Vm {
                     _ => false,
                 };
                 if is_async {
-                    self.async_generator_proto
+                    self.cur_realm.async_generator_proto
                 } else {
-                    self.generator_proto
+                    self.cur_realm.generator_proto
                 }
             }
             HeapKind::NativeFn => {
@@ -1358,10 +1358,10 @@ impl Vm {
                     self.native_protos
                         .get(&nid)
                         .copied()
-                        .or(self.function_proto)
-                        .or(self.object_proto)
+                        .or(self.cur_realm.function_proto)
+                        .or(self.cur_realm.object_proto)
                 } else {
-                    self.function_proto.or(self.object_proto)
+                    self.cur_realm.function_proto.or(self.cur_realm.object_proto)
                 }
             }
         };
@@ -1396,7 +1396,7 @@ impl Vm {
                     cur = if f.has_null_proto() {
                         None
                     } else {
-                        f.proto().or(self.function_proto).or(self.object_proto)
+                        f.proto().or(self.cur_realm.function_proto).or(self.cur_realm.object_proto)
                     };
                 }
                 Some(CellRef::NativeFn(id)) => {
@@ -1412,8 +1412,8 @@ impl Vm {
                         self.native_protos
                             .get(&nid)
                             .copied()
-                            .or(self.function_proto)
-                            .or(self.object_proto)
+                            .or(self.cur_realm.function_proto)
+                            .or(self.cur_realm.object_proto)
                     };
                 }
                 _ => break,
@@ -1450,7 +1450,7 @@ impl Vm {
         let mut cur = ctor;
         for _ in 0..MAX_PROTO_DEPTH {
             let Some(f) = self.heap.func(cur) else {
-                return self.function_proto == Some(cur);
+                return self.cur_realm.function_proto == Some(cur);
             };
             if let Some(bag) = f.props() {
                 let has_own = match self.heap.obj(bag) {
@@ -1596,7 +1596,7 @@ impl Vm {
                         let default_proto = !self.native_null_protos.contains(&nid)
                             && match self.native_protos.get(&nid).copied() {
                                 None => true,
-                                Some(p) => self.function_proto == Some(p),
+                                Some(p) => self.cur_realm.function_proto == Some(p),
                             };
                         is_ctor && !has_own_override && default_proto
                     } else {
@@ -1667,7 +1667,7 @@ impl Vm {
                 return Ok(self.is_truthy(result));
             }
         }
-        let is_fn_proto = self.function_proto == Some(ch);
+        let is_fn_proto = self.cur_realm.function_proto == Some(ch);
         if !is_fn_proto && !Self::is_callable_value(ctor) {
             return Err(EcmaError::TypeError(
                 "Right-hand side of 'instanceof' is not callable".into(),
@@ -1780,11 +1780,11 @@ impl Vm {
             return Ok(None);
         }
         let parent_proto = if is_generator && is_async {
-            self.async_generator_proto.or(self.object_proto)
+            self.cur_realm.async_generator_proto.or(self.cur_realm.object_proto)
         } else if is_generator {
-            self.generator_proto.or(self.object_proto)
+            self.cur_realm.generator_proto.or(self.cur_realm.object_proto)
         } else {
-            self.object_proto
+            self.cur_realm.object_proto
         };
         let po = self.heap.alloc_object(parent_proto)?;
         if !is_generator {
@@ -1815,7 +1815,7 @@ impl Vm {
             let bag = match existing_props {
                 Some(p) => p,
                 None => {
-                    let p = self.heap.alloc_object(self.object_proto)?;
+                    let p = self.heap.alloc_object(self.cur_realm.object_proto)?;
                     if let Some(mut f) = self.heap.func_mut(fn_handle) {
                         f.set_props(Some(p));
                     }
@@ -2223,11 +2223,11 @@ impl Vm {
             // ES2024 CreateDynamicFunction, RegExp, and TypedArray read/validate
             // arguments before calling GetPrototypeFromConstructor(newTarget, ...).
             let defer_proto_lookup = new_target.is_some_and(|nt| !nt.is_nullish())
-                && (self.globals.get("Function") == Some(&ctor)
-                    || self.globals.get("RegExp") == Some(&ctor)
-                    || self.typed_array_protos.contains(&Some(proto))
-                    || self.array_buffer_proto == Some(proto)
-                    || self.data_view_proto == Some(proto));
+                && (self.cur_realm.globals.get("Function") == Some(&ctor)
+                    || self.cur_realm.globals.get("RegExp") == Some(&ctor)
+                    || self.cur_realm.typed_array_protos.contains(&Some(proto))
+                    || self.cur_realm.array_buffer_proto == Some(proto)
+                    || self.cur_realm.data_view_proto == Some(proto));
             let mut final_proto = if defer_proto_lookup {
                 proto
             } else if let Some(nt) = new_target
@@ -2351,9 +2351,9 @@ impl Vm {
                 .as_handle()
                 .filter(|h| h.kind() == HeapKind::Object)
                 .or(ctor_proto)
-                .or(self.object_proto)
+                .or(self.cur_realm.object_proto)
         } else {
-            ctor_proto.or(self.object_proto)
+            ctor_proto.or(self.cur_realm.object_proto)
         };
         if let Some(p) = proto {
             self.mark_proto_chain_as_prototype(p);
@@ -2400,7 +2400,7 @@ impl Vm {
             // Reading `constructor` is observable unless the promise is plain.
             let same_ctor = crate::builtins::is_plain_native_promise(self, h) || {
                 let ctor = self.get_property(val, "constructor")?;
-                self.globals
+                self.cur_realm.globals
                     .get("Promise")
                     .is_some_and(|p| p.to_bits() == ctor.to_bits())
             };
@@ -3135,7 +3135,7 @@ impl Vm {
         if !is_sync {
             return false;
         }
-        let Some(gen_proto) = self.generator_proto else {
+        let Some(gen_proto) = self.cur_realm.generator_proto else {
             return false;
         };
         let Some(o) = self.heap.obj(gen_proto) else {
@@ -3605,7 +3605,7 @@ impl Vm {
                 };
                 key
             } else {
-                let Some(sym_ctor) = self.globals.get("Symbol").copied() else {
+                let Some(sym_ctor) = self.cur_realm.globals.get("Symbol").copied() else {
                     continue;
                 };
                 let sym = self.get_prop_ic(sym_ctor, prop, u32::MAX, 0)?;
@@ -3834,13 +3834,13 @@ impl Vm {
     /// 3. the array has no own property bag (no own `Symbol.iterator` or accessors).
     #[inline]
     pub(crate) fn can_fast_iterate_array(&self, arr: Handle) -> bool {
-        if (self.iteration_intact & Self::ITER_INTACT_ARRAY) == 0 {
+        if (self.cur_realm.iteration_intact & Self::ITER_INTACT_ARRAY) == 0 {
             return false;
         }
         if self.array_props_len > 0 && self.array_props.contains_key(&arr) {
             return false;
         }
-        self.effective_builtin_proto(arr, self.array_proto) == self.array_proto
+        self.effective_builtin_proto(arr, self.cur_realm.array_proto) == self.cur_realm.array_proto
     }
 
     /// Returns the `for-of` head that starts at `ls` with `IteratorNext`.
@@ -4112,7 +4112,7 @@ impl Vm {
     /// Executes `OpCode::ImportMeta`, producing `{ url }`.
     #[inline(never)]
     pub(super) fn exec_import_meta(&mut self, frame_idx: usize, dst: u16) -> EcmaResult<()> {
-        let obj = self.heap.alloc_object(self.object_proto)?;
+        let obj = self.heap.alloc_object(self.cur_realm.object_proto)?;
         let url_str = self.current_module_url_for_frame(frame_idx);
         let url_val = self.heap.alloc_string(url_str)?;
         let _ = self
@@ -5733,7 +5733,7 @@ impl Vm {
         };
         self.heap.enable_fast_meta();
         self.ensure_jit_reg_headroom();
-        if (self.iteration_intact & Self::ITER_INTACT_ARRAY) != 0 {
+        if (self.cur_realm.iteration_intact & Self::ITER_INTACT_ARRAY) != 0 {
             let end = reg_base.saturating_add(reg_count).min(self.reg_stack.len());
             for idx in reg_base..end {
                 if let Some(iter_h) = self.reg_stack[idx].as_handle()
@@ -5907,12 +5907,12 @@ impl Vm {
     }
 
     pub(crate) fn is_virtual_alloc_proto_clean(&self) -> bool {
-        let cur_ver = self.scalar_repl_cell.version();
-        let (cached_ver, cached_val) = self.virtual_alloc_clean_cache.get();
+        let cur_ver = self.cur_realm.scalar_repl_cell.version();
+        let (cached_ver, cached_val) = self.cur_realm.virtual_alloc_clean_cache.get();
         if cached_ver == cur_ver {
             return cached_val;
         }
-        let obj_clean = match self.object_proto.and_then(|h| self.heap.cell(h)) {
+        let obj_clean = match self.cur_realm.object_proto.and_then(|h| self.heap.cell(h)) {
             Some(CellRef::Object(o)) => {
                 if let Some(dict) = o.dict() {
                     dict.entries.iter().all(|(k, v, desc)| {
@@ -5940,7 +5940,7 @@ impl Vm {
             }
             _ => true,
         };
-        let arr_clean = match self.array_proto.and_then(|h| self.heap.cell(h)) {
+        let arr_clean = match self.cur_realm.array_proto.and_then(|h| self.heap.cell(h)) {
             Some(CellRef::Object(o)) => {
                 if let Some(dict) = o.dict() {
                     dict.entries.iter().all(|(k, v, desc)| {
@@ -5963,8 +5963,8 @@ impl Vm {
             _ => true,
         };
         let clean = obj_clean && arr_clean;
-        self.virtual_alloc_clean_cache
-            .set((self.scalar_repl_cell.version(), clean));
+        self.cur_realm.virtual_alloc_clean_cache
+            .set((self.cur_realm.scalar_repl_cell.version(), clean));
         clean
     }
 
@@ -6528,22 +6528,22 @@ impl Vm {
         let arena_mask = self.heap.arena_mask();
         let arena_base = self.heap.arena_base_mut();
         let vm_ptr = std::ptr::from_mut(self);
-        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
-        let scalar_repl_ver_ptr = self.scalar_repl_cell.version_ptr();
-        let for_in_ver_ptr = std::ptr::addr_of!(self.for_in_proto_ver);
+        let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
+        let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = self
             .string_proto_cell()
             .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
         let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
-        let iteration_intact_ptr = std::ptr::addr_of!(self.iteration_intact);
-        let fast_array_iters_ptr = self.fast_array_iters.as_mut_ptr();
+        let iteration_intact_ptr = std::ptr::addr_of!(self.cur_realm.iteration_intact);
+        let fast_array_iters_ptr = self.cur_realm.fast_array_iters.as_mut_ptr();
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
         self.sync_fn_call_apply_bits();
-        let builtin_fn_bits = self.builtin_fn_bits;
-        let fn_call_bits = self.fn_call_bits;
-        let fn_apply_bits = self.fn_apply_bits;
-        let global_this_bits = self.global_this.to_bits();
-        let alloc = self.heap.jit_alloc_state(self.object_proto);
+        let builtin_fn_bits = self.cur_realm.builtin_fn_bits;
+        let fn_call_bits = self.cur_realm.fn_call_bits;
+        let fn_apply_bits = self.cur_realm.fn_apply_bits;
+        let global_this_bits = self.cur_realm.global_this.to_bits();
+        let alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
         self.jit_ctx = Some(Box::new(crate::jit::JitContext::new_persistent(
             vm_ptr,
             typeof_bits,
@@ -6599,7 +6599,7 @@ impl Vm {
         let frame_stack = self.frames.prepare_jit(self.max_call_depth);
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
-        let global_this_bits = self.global_this.to_bits();
+        let global_this_bits = self.cur_realm.global_this.to_bits();
         let vm_frames_depth = self.frames.len() as u32;
         let fuel = self.fuel;
         // Outermost-only VM fields: avoid `validity_cell_for` HashMap lookup on nested re-entry.
@@ -6614,9 +6614,9 @@ impl Vm {
                 .string_proto_cell()
                 .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
             Some((
-                std::ptr::addr_of!(self.global_epoch),
-                self.scalar_repl_cell.version_ptr(),
-                std::ptr::addr_of!(self.for_in_proto_ver),
+                std::ptr::addr_of!(self.cur_realm.global_epoch),
+                self.cur_realm.scalar_repl_cell.version_ptr(),
+                std::ptr::addr_of!(self.cur_realm.for_in_proto_ver),
                 string_proto_ver_ptr,
                 std::ptr::addr_of!(self.array_props_len),
                 std::ptr::addr_of_mut!(self.reg_top),
@@ -6727,7 +6727,7 @@ impl Vm {
             let frame_stack = self.frames.prepare_jit(self.max_call_depth);
             let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
             let reg_stack_cap = self.reg_stack.len();
-            let global_this_bits = self.global_this.to_bits();
+            let global_this_bits = self.cur_realm.global_this.to_bits();
             let cur_fuel = self.fuel;
             if let Some(ctx) = self.jit_ctx.as_deref_mut() {
                 ctx.restore_entry(saved);
@@ -7229,9 +7229,9 @@ impl Vm {
                 .resize(self.reg_top + reg_count, JsValue::undefined());
         }
         let mut effective_this = bound_this.unwrap_or(this_arg);
-        if !is_arrow && !is_strict && !self.global_this.is_undefined() {
+        if !is_arrow && !is_strict && !self.cur_realm.global_this.is_undefined() {
             if effective_this.is_nullish() {
-                effective_this = self.global_this;
+                effective_this = self.cur_realm.global_this;
             } else if !effective_this.is_empty() {
                 let is_prim = match effective_this.as_handle() {
                     None => true,
@@ -7265,9 +7265,9 @@ impl Vm {
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
-        let scalar_repl_ver_ptr = self.scalar_repl_cell.version_ptr();
-        let for_in_ver_ptr = std::ptr::addr_of!(self.for_in_proto_ver);
+        let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
+        let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
+        let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = self
             .string_proto_cell()
             .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
@@ -7278,10 +7278,10 @@ impl Vm {
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
-        let global_this_bits = self.global_this.to_bits();
+        let global_this_bits = self.cur_realm.global_this.to_bits();
         let arena_mask = self.heap.arena_mask();
         let arena_base = self.heap.arena_base_mut();
-        let alloc = self.heap.jit_alloc_state(self.object_proto);
+        let alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
         let vm_ptr = std::ptr::from_mut(self);
         let ctx = crate::jit::JitContext {
             vm: vm_ptr,
@@ -7305,16 +7305,16 @@ impl Vm {
             for_in_ver_ptr,
             string_proto_ver_ptr,
             array_props_len_ptr,
-            iteration_intact_ptr: std::ptr::addr_of!(self.iteration_intact),
-            fast_array_iters_ptr: self.fast_array_iters.as_mut_ptr(),
+            iteration_intact_ptr: std::ptr::addr_of!(self.cur_realm.iteration_intact),
+            fast_array_iters_ptr: self.cur_realm.fast_array_iters.as_mut_ptr(),
             global_ics_ptr,
             global_ics_len,
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr: self.ensure_ascii_char_bits().unwrap_or(std::ptr::null()),
-            builtin_fn_bits: self.builtin_fn_bits,
-            fn_call_bits: self.fn_call_bits,
-            fn_apply_bits: self.fn_apply_bits,
+            builtin_fn_bits: self.cur_realm.builtin_fn_bits,
+            fn_call_bits: self.cur_realm.fn_call_bits,
+            fn_apply_bits: self.cur_realm.fn_apply_bits,
             last_bound_call: crate::ic::BoundCallIc::EMPTY,
             direct_targets_ptr,
             direct_targets_len,
@@ -7444,7 +7444,7 @@ impl Vm {
             fast.ctx.reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
             fast.ctx.arena_base = arena_base;
             fast.ctx.arena_mask = self.heap.arena_mask();
-            fast.ctx.alloc = self.heap.jit_alloc_state(self.object_proto);
+            fast.ctx.alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
             let (global_ics_ptr, global_ics_len) = self.global_ic_raw(fast.proto_id);
             fast.ctx.global_ics_ptr = global_ics_ptr;
             fast.ctx.global_ics_len = global_ics_len;
@@ -9085,11 +9085,11 @@ mod jit_deopt_tests {
 
         let warm = realm.eval("execLoop(10)")?;
         assert_eq!(warm.as_number(), Some(10.0));
-        let epoch_before = realm.vm().for_in_proto_ver;
+        let epoch_before = realm.vm().cur_realm.for_in_proto_ver;
 
         let res = realm.eval("execLoop(500)")?;
         assert_eq!(res.as_number(), Some(500.0));
-        assert_eq!(realm.vm().for_in_proto_ver, epoch_before);
+        assert_eq!(realm.vm().cur_realm.for_in_proto_ver, epoch_before);
 
         let assign_ok = realm.eval(
             r#"
@@ -9135,12 +9135,12 @@ mod jit_deopt_tests {
         )?;
         let before_x = realm.eval("readX(c, 500)")?;
         assert!(before_x.is_undefined());
-        let proto_epoch_before = realm.vm().for_in_proto_ver;
+        let proto_epoch_before = realm.vm().cur_realm.for_in_proto_ver;
 
         realm.eval("assignProtoLoop(p, { x: 99 }, 500)")?;
         let after_x = realm.eval("readX(c, 500)")?;
         assert_eq!(after_x.as_number(), Some(99.0));
-        assert!(realm.vm().for_in_proto_ver > proto_epoch_before);
+        assert!(realm.vm().cur_realm.for_in_proto_ver > proto_epoch_before);
         Ok(())
     }
 
