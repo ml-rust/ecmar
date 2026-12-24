@@ -2029,7 +2029,8 @@ impl Vm {
                     if let Some(oh) = o.as_handle()
                         && oh.kind() == HeapKind::Array
                         && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
-                        && self.effective_builtin_proto(oh, self.cur_realm.array_proto) == self.cur_realm.array_proto
+                        && self.effective_builtin_proto(oh, self.cur_realm.array_proto)
+                            == self.cur_realm.array_proto
                         && let Some(idx_i32) = k.as_int()
                         && idx_i32 >= 0
                         && let Some(mut a) = self.heap.array_mut(oh)

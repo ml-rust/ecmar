@@ -890,7 +890,8 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         if !is_construct {
             let pattern_ctor = vm.get_property(pattern, "constructor")?;
             let regexp_ctor_val = vm
-                .cur_realm.globals
+                .cur_realm
+                .globals
                 .get("RegExp")
                 .copied()
                 .unwrap_or_else(JsValue::undefined);
@@ -1817,7 +1818,8 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let s_val = subject_string(vm, s_raw)?;
 
     let default_ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -1888,7 +1890,8 @@ pub(super) fn regexp_symbol_split(
     let s_val = subject_string(vm, s_raw)?;
 
     let default_ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -7475,7 +7478,8 @@ fn ensure_regexp_match_materialized(vm: &mut Vm) {
 
 fn require_regexp_ctor_this(vm: &Vm, this: JsValue, prop: &str) -> EcmaResult<()> {
     let ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -7491,7 +7495,8 @@ fn regexp_static_last_match(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ec
     require_regexp_ctor_this(vm, this, "lastMatch")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .cur_realm.last_regexp_match
+        .cur_realm
+        .last_regexp_match
         .as_ref()
         .and_then(|m| {
             vm.heap
@@ -7510,7 +7515,8 @@ fn regexp_static_left_context(
     require_regexp_ctor_this(vm, this, "leftContext")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .cur_realm.last_regexp_match
+        .cur_realm
+        .last_regexp_match
         .as_ref()
         .and_then(|m| {
             vm.heap
@@ -7529,7 +7535,8 @@ fn regexp_static_right_context(
     require_regexp_ctor_this(vm, this, "rightContext")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .cur_realm.last_regexp_match
+        .cur_realm
+        .last_regexp_match
         .as_ref()
         .and_then(|m| {
             vm.heap
@@ -7550,7 +7557,8 @@ fn regexp_static_input(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 fn regexp_static_set_input(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -7584,7 +7592,8 @@ fn regexp_static_last_paren(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ec
     require_regexp_ctor_this(vm, this, "lastParen")?;
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .cur_realm.last_regexp_match
+        .cur_realm
+        .last_regexp_match
         .as_ref()
         .and_then(|m| {
             let (a, b) = m.last_paren?;
@@ -7602,7 +7611,8 @@ fn regexp_static_group<const N: usize>(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("RegExp")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -7613,7 +7623,8 @@ fn regexp_static_group<const N: usize>(
     }
     ensure_regexp_match_materialized(vm);
     let s = vm
-        .cur_realm.last_regexp_match
+        .cur_realm
+        .last_regexp_match
         .as_ref()
         .and_then(|m| {
             let (a, b) = m.groups.get(N - 1).copied().flatten()?;

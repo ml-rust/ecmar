@@ -1110,9 +1110,7 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
                 if f.has_null_proto() {
                     return None;
                 }
-                let fn_realm = vm
-                    .realm_state(vm.heap.fn_realm(h))
-                    .unwrap_or(&vm.cur_realm);
+                let fn_realm = vm.realm_state(vm.heap.fn_realm(h)).unwrap_or(&vm.cur_realm);
                 let default = f
                     .proto()
                     .or(if f.is_async() && f.is_generator() {
@@ -1540,7 +1538,9 @@ pub(crate) fn install_math(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .heap
             .define_property(math, &key, tag_val, tag_desc, &mut vm.shapes)?;
     }
-    vm.cur_realm.globals.insert("Math".into(), JsValue::from_handle(math));
+    vm.cur_realm
+        .globals
+        .insert("Math".into(), JsValue::from_handle(math));
     Ok(())
 }
 
@@ -1559,7 +1559,8 @@ pub(crate) fn install_console(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(console, "error", err, non_enum, &mut vm.shapes)?;
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .insert("console".into(), JsValue::from_handle(console));
     Ok(())
 }
@@ -2162,7 +2163,8 @@ fn has_desc_prop(vm: &Vm, desc_val: JsValue, desc_h: Handle, key: &str) -> bool 
             {
                 return true;
             }
-            vm.cur_realm.function_proto
+            vm.cur_realm
+                .function_proto
                 .or(vm.cur_realm.object_proto)
                 .is_some_and(|p| vm.has_property_str(JsValue::from_handle(p), key))
         }
@@ -4199,7 +4201,8 @@ fn to_property_key_primitive_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<J
         && is_object_like_handle(h)
     {
         let to_prim_key = vm
-            .cur_realm.globals
+            .cur_realm
+            .globals
             .get("Symbol")
             .copied()
             .and_then(|sym_ctor| vm.get_property(sym_ctor, "toPrimitive").ok())
@@ -5128,7 +5131,8 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
     let has = match h.kind() {
         HeapKind::Object => {
             prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
-                || (Some(h) == vm.cur_realm.global_this.as_handle() && vm.cur_realm.globals.contains_key(key.as_ref()))
+                || (Some(h) == vm.cur_realm.global_this.as_handle()
+                    && vm.cur_realm.globals.contains_key(key.as_ref()))
         }
         HeapKind::Array => {
             if key.as_ref() == "length" {
@@ -5274,7 +5278,8 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
                                 .is_some()
                         }),
                         "prototype" => {
-                            vm.cur_realm.globals
+                            vm.cur_realm
+                                .globals
                                 .get("Proxy")
                                 .copied()
                                 .and_then(JsValue::as_handle)

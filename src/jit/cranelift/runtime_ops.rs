@@ -1928,12 +1928,10 @@ fn emit_construct(
             super::FN_PROTOTYPE_OFFSET + 4,
         );
         let no_props_bag = builder.ins().icmp_imm_s(IntCC::Equal, props_bag_idx, 0);
-        let fn_state = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            fn_hdr,
-            FN_STATE_OFFSET,
-        );
+        let fn_state =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), fn_hdr, FN_STATE_OFFSET);
         let fn_realm_idx = builder
             .ins()
             .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
@@ -2172,12 +2170,10 @@ fn emit_construct(
             super::FN_SUPER_CTOR_OFFSET,
         );
         let is_non_derived = builder.ins().icmp_imm_s(IntCC::Equal, super_ctor_idx, 0);
-        let fn_state = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            fn_hdr,
-            FN_STATE_OFFSET,
-        );
+        let fn_state =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), fn_hdr, FN_STATE_OFFSET);
         let fn_realm_idx = builder
             .ins()
             .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));

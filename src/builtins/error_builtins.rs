@@ -113,7 +113,8 @@ fn alloc_error_object_opt_msg(
     cause: Option<JsValue>,
 ) -> EcmaResult<JsValue> {
     let proto = vm
-        .cur_realm.error_protos
+        .cur_realm
+        .error_protos
         .get(name)
         .copied()
         .or(vm.cur_realm.error_proto)
@@ -433,7 +434,9 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         o.set_proto(Some(object_proto));
     }
     vm.cur_realm.error_proto = Some(error_proto);
-    vm.cur_realm.error_protos.insert("Error".into(), error_proto);
+    vm.cur_realm
+        .error_protos
+        .insert("Error".into(), error_proto);
 
     let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let non_all = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
@@ -542,7 +545,8 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         non_enum,
         &mut vm.shapes,
     )?;
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .insert("Error".into(), JsValue::from_handle(err_ctor));
 
     let subclasses: [&'static str; 6] = [
@@ -583,7 +587,8 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
             non_enum,
             &mut vm.shapes,
         )?;
-        vm.cur_realm.globals
+        vm.cur_realm
+            .globals
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
 
@@ -621,7 +626,8 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
             non_enum,
             &mut vm.shapes,
         )?;
-        vm.cur_realm.globals
+        vm.cur_realm
+            .globals
             .insert(name.into(), JsValue::from_handle(sub_ctor));
     }
 

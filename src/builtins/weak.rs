@@ -122,7 +122,8 @@ fn populate_weak_map_from_iterable(vm: &mut Vm, wm_val: JsValue, iter: JsValue) 
         }
         vm.push_root(adder);
         let sym_ctor = vm
-            .cur_realm.globals
+            .cur_realm
+            .globals
             .get("Symbol")
             .copied()
             .ok_or_else(|| EcmaError::TypeError("Object is not iterable".into()))?;
@@ -521,7 +522,9 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
-    vm.cur_realm.globals.insert("FinalizationRegistry".into(), ctor);
+    vm.cur_realm
+        .globals
+        .insert("FinalizationRegistry".into(), ctor);
     Ok(())
 }
 
@@ -665,7 +668,8 @@ mod tests {
                         target: Some(val_h),
                     }))
                     .expect("alloc weak ref");
-                vm.cur_realm.globals
+                vm.cur_realm
+                    .globals
                     .insert("deadValRef".into(), JsValue::from_handle(wr_h));
                 dead_val_ref = Some(wr_h);
             }

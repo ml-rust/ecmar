@@ -881,7 +881,8 @@ impl CellEdgeVisitor for GcEdgeVisitor<'_, '_> {
 }
 
 /// Post-mark callback invoked before ephemeron convergence and weak sweeping.
-pub type ExtraRootsHook<'a> = &'a mut (dyn FnMut(
+pub type ExtraRootsHook<'a> = &'a mut (
+            dyn FnMut(
     &[u32],
     &[u64],
     &[u32],
@@ -889,7 +890,8 @@ pub type ExtraRootsHook<'a> = &'a mut (dyn FnMut(
     &WeakView<'_>,
     &mut Vec<Handle>,
     &FxHashSet<u64>,
-) + 'a);
+) + 'a
+        );
 
 /// Host adapter passed to [`crate::gc::Gc::collect_minor`] and
 /// [`crate::gc::Gc::collect_full`].

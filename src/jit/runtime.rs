@@ -3548,11 +3548,12 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                         }
                     }
                     if all_valid {
-                        let needs_lazy_match = !vm.cur_realm.last_regexp_match.as_ref().is_some_and(|m| {
-                            m.pending_regex.as_ref().is_some_and(|(r, sb)| {
-                                *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
-                            })
-                        });
+                        let needs_lazy_match =
+                            !vm.cur_realm.last_regexp_match.as_ref().is_some_and(|m| {
+                                m.pending_regex.as_ref().is_some_and(|(r, sb)| {
+                                    *sb == 0 && std::ptr::from_ref(r.as_ref()) as usize == regex_ptr
+                                })
+                            });
                         let regex_arc = if needs_lazy_match {
                             Some(std::sync::Arc::clone(regex))
                         } else {

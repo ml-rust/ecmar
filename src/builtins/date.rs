@@ -556,7 +556,8 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
             vm.heap
                 .define_property(proto, &to_prim_key, to_prim_fn, meta_desc, &mut vm.shapes)?;
     }
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .insert("Date".into(), JsValue::from_handle(ctor_handle));
     Ok(())
 }
@@ -809,7 +810,8 @@ fn date_to_temporal_instant(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ec
     }
     let epoch_ns = (t as i128) * 1_000_000;
     let instant_proto = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Temporal")
         .copied()
         .and_then(|obj| vm.get_property(obj, "Instant").ok())

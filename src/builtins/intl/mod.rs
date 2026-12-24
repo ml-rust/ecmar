@@ -61,7 +61,9 @@ pub(crate) fn install_intl(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> 
     formatters::install(vm, intl, object_proto)?;
     segmenter::install(vm, intl, object_proto)?;
 
-    vm.cur_realm.globals.insert("Intl".into(), JsValue::from_handle(intl));
+    vm.cur_realm
+        .globals
+        .insert("Intl".into(), JsValue::from_handle(intl));
     Ok(())
 }
 

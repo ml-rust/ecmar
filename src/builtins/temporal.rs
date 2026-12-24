@@ -6033,7 +6033,8 @@ fn define_getter(vm: &mut Vm, proto: Handle, name: &str, f: BuiltinFn) -> EcmaRe
 
 fn lookup_proto(vm: &mut Vm, type_name: &str) -> EcmaResult<Handle> {
     let temporal = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Temporal")
         .copied()
         .ok_or_else(|| EcmaError::TypeError("Temporal namespace not installed".into()))?;
@@ -7920,11 +7921,13 @@ fn define_static(vm: &mut Vm, ctor_id: u32, name: &str, len: i32, f: BuiltinFn) 
 /// Installs the global `Temporal` namespace object and all Phase 1 constructors.
 pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     let object_proto = vm
-        .cur_realm.object_proto
+        .cur_realm
+        .object_proto
         .ok_or_else(|| EcmaError::TypeError("Object.prototype not initialized".into()))?;
     let temporal = vm.heap.alloc_object(Some(object_proto))?;
     set_to_string_tag(vm, temporal, "Temporal")?;
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .insert("Temporal".into(), JsValue::from_handle(temporal));
 
     install_now(vm, temporal, object_proto)?;

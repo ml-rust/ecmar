@@ -354,7 +354,8 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         crate::property::PropertyAttributes::new(false, false, true),
     );
     let tag_key = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Symbol")
         .copied()
         .and_then(|sym_ctor| vm.get_property(sym_ctor, "toStringTag").ok())
@@ -508,7 +509,9 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     if let Some(sab_ctor_h) = sab_ctor.as_handle() {
         install_species_getter(vm, sab_ctor_h)?;
     }
-    vm.cur_realm.globals.insert("SharedArrayBuffer".into(), sab_ctor);
+    vm.cur_realm
+        .globals
+        .insert("SharedArrayBuffer".into(), sab_ctor);
     Ok(())
 }
 
@@ -924,7 +927,8 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
         .heap
         .define_property(dv_proto, "constructor", dv_ctor, non_enum, &mut vm.shapes)?;
     let tag_key = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Symbol")
         .copied()
         .and_then(|sym_ctor| vm.get_property(sym_ctor, "toStringTag").ok())
@@ -1007,7 +1011,8 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
             .heap
             .define_property(atomics, &tag_key, tag_val, tag_desc, &mut vm.shapes)?;
     }
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .insert("Atomics".into(), JsValue::from_handle(atomics));
     Ok(())
 }
@@ -1957,17 +1962,20 @@ fn resolve_typed_array_species_ctor(
     exemplar: JsTypedArray,
 ) -> EcmaResult<(JsValue, JsValue)> {
     let default_ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get(typed_array_ctor_name(exemplar.kind))
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let ctor_prop = vm.get_property(exemplar_val, "constructor")?;
     let abstract_ctor = vm
-        .cur_realm.typed_array_proto
+        .cur_realm
+        .typed_array_proto
         .and_then(|p| vm.heap.get_own_property(p, "constructor", &vm.shapes));
     let ctor_prop = if abstract_ctor.is_some_and(|ac| ac.as_handle() == ctor_prop.as_handle()) {
         if let Some(concrete_proto) = vm
-            .cur_realm.typed_array_protos
+            .cur_realm
+            .typed_array_protos
             .get(exemplar.kind as usize)
             .copied()
             .flatten()

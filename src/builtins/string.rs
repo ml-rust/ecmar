@@ -1628,9 +1628,11 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
     }
     if kind == HeapKind::RegExp {
         let has_own_props = vm.array_props_len > 0 && vm.array_props.contains_key(&sh);
-        let is_default_proto = vm.effective_builtin_proto(sh, vm.cur_realm.regexp_proto) == vm.cur_realm.regexp_proto;
+        let is_default_proto =
+            vm.effective_builtin_proto(sh, vm.cur_realm.regexp_proto) == vm.cur_realm.regexp_proto;
         let rp_ver = vm
-            .cur_realm.regexp_proto
+            .cur_realm
+            .regexp_proto
             .map(|rp| vm.validity_cell_for(rp).version())
             .unwrap_or(0);
         if !has_own_props
@@ -1645,9 +1647,11 @@ pub(crate) fn lookup_symbol_replace(vm: &mut Vm, search: JsValue) -> Option<JsVa
         if rp_ver == 0 || vm.cur_realm.regexp_proto_replace_ver != rp_ver {
             let default_sym_replace =
                 vm.cur_realm.builtin_fn_bits[crate::ic::BuiltinId::RegExpSymbolReplace.index()];
-            let default_exec = vm.cur_realm.builtin_fn_bits[crate::ic::BuiltinId::RegExpExec.index()];
+            let default_exec =
+                vm.cur_realm.builtin_fn_bits[crate::ic::BuiltinId::RegExpExec.index()];
             let is_default = vm
-                .cur_realm.regexp_proto
+                .cur_realm
+                .regexp_proto
                 .and_then(|proto| {
                     let proto_val = JsValue::from_handle(proto);
                     let sym_rep = vm.get_property(proto_val, &key).ok()?;
@@ -4606,7 +4610,12 @@ mod tests {
         let _proto = vm
             .register_constructor("TestHostElem", Box::new(|_vm, this, _args| Ok(this)))
             .expect("register host ctor");
-        let ctor_val = vm.cur_realm.globals.get("TestHostElem").copied().expect("ctor");
+        let ctor_val = vm
+            .cur_realm
+            .globals
+            .get("TestHostElem")
+            .copied()
+            .expect("ctor");
         let res = vm
             .exec_new_with_target(ctor_val, &[], Some(crate::value::JsValue::undefined()))
             .expect("construct with undefined new_target should succeed");

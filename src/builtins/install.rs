@@ -148,7 +148,8 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         }
     }
     if let Some(func_ctor_h) = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Function")
         .copied()
         .and_then(JsValue::as_handle)
@@ -171,10 +172,15 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         }
     }
 
-    vm.cur_realm.globals.insert("NaN".into(), JsValue::from_f64(f64::NAN));
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
+        .insert("NaN".into(), JsValue::from_f64(f64::NAN));
+    vm.cur_realm
+        .globals
         .insert("Infinity".into(), JsValue::from_f64(f64::INFINITY));
-    vm.cur_realm.globals.insert("undefined".into(), JsValue::undefined());
+    vm.cur_realm
+        .globals
+        .insert("undefined".into(), JsValue::undefined());
 
     for (ctor_name, len) in [
         ("ArrayBuffer", 1),
@@ -214,10 +220,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
 }
 
 /// Installs the deferred `Symbol.iterator` method onto `typed_array_proto`.
-fn install_typed_array_symbol_iterator(
-    vm: &mut Vm,
-    proto: crate::value::Handle,
-) -> EcmaResult<()> {
+fn install_typed_array_symbol_iterator(vm: &mut Vm, proto: crate::value::Handle) -> EcmaResult<()> {
     let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() else {
         return Ok(());
     };
@@ -264,8 +267,7 @@ pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
             let bigint_proto = vm.heap.alloc_object(Some(obj_proto))?;
             vm.heap.mark_as_prototype(bigint_proto);
             vm.cur_realm.bigint_proto = Some(bigint_proto);
-            bigint::install(vm, bigint_proto)
-                .and_then(|()| ensure_builtin_fn_meta(vm, "BigInt", 1))
+            bigint::install(vm, bigint_proto).and_then(|()| ensure_builtin_fn_meta(vm, "BigInt", 1))
         }
         LAZY_TYPED_ARRAY => {
             let typed_array_proto = vm.heap.alloc_object(Some(obj_proto))?;

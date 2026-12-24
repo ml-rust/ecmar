@@ -549,7 +549,11 @@ impl Vm {
             HeapKind::DataView => {
                 self.instance_protos.is_empty()
                     && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
-                    && self.cur_realm.data_view_proto.or(self.cur_realm.object_proto) == entry.expected_proto
+                    && self
+                        .cur_realm
+                        .data_view_proto
+                        .or(self.cur_realm.object_proto)
+                        == entry.expected_proto
             }
             HeapKind::TypedArray => {
                 let Some(ta) = self.heap.typed_array(handle) else {
@@ -1632,7 +1636,10 @@ impl Vm {
                         return Ok(Self::number_to_value(max as f64));
                     }
                 }
-                let ab_proto = self.cur_realm.array_buffer_proto.or(self.cur_realm.object_proto);
+                let ab_proto = self
+                    .cur_realm
+                    .array_buffer_proto
+                    .or(self.cur_realm.object_proto);
                 let eff_proto = self.effective_builtin_proto(handle, ab_proto);
                 if self.instance_protos.is_empty() && own_bag.is_none() && eff_proto == ab_proto {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
@@ -1669,7 +1676,10 @@ impl Vm {
                     };
                     return Ok(Self::number_to_value(len as f64));
                 }
-                let sab_proto = self.cur_realm.shared_array_buffer_proto.or(self.cur_realm.object_proto);
+                let sab_proto = self
+                    .cur_realm
+                    .shared_array_buffer_proto
+                    .or(self.cur_realm.object_proto);
                 let eff_proto = self.effective_builtin_proto(handle, sab_proto);
                 if self.instance_protos.is_empty() && own_bag.is_none() && eff_proto == sab_proto {
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
@@ -1745,7 +1755,10 @@ impl Vm {
                         _ => {}
                     }
                 }
-                let dv_proto = self.cur_realm.data_view_proto.or(self.cur_realm.object_proto);
+                let dv_proto = self
+                    .cur_realm
+                    .data_view_proto
+                    .or(self.cur_realm.object_proto);
                 let eff_proto = self.effective_builtin_proto(handle, dv_proto);
                 if self.instance_protos.is_empty()
                     && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
@@ -1955,7 +1968,8 @@ impl Vm {
                 {
                     return Ok(val);
                 }
-                let proto = self.effective_builtin_proto(handle, self.cur_realm.finalization_registry_proto);
+                let proto = self
+                    .effective_builtin_proto(handle, self.cur_realm.finalization_registry_proto);
                 if self.instance_protos.is_empty()
                     && own_bag.is_none()
                     && proto == self.cur_realm.finalization_registry_proto
@@ -2031,7 +2045,8 @@ impl Vm {
                         }
                         "flags" => {
                             let f = re.flags.clone();
-                            let re_proto = self.effective_builtin_proto(handle, self.cur_realm.regexp_proto);
+                            let re_proto =
+                                self.effective_builtin_proto(handle, self.cur_realm.regexp_proto);
                             if let Some(p) = re_proto
                                 && self
                                     .heap
@@ -2226,7 +2241,10 @@ impl Vm {
                 self.get_function_proto_property_keyed(walk_proto, obj, name, key)
             }
             HeapKind::NativeFn => {
-                let mut next_proto = self.cur_realm.function_proto.or(self.cur_realm.object_proto);
+                let mut next_proto = self
+                    .cur_realm
+                    .function_proto
+                    .or(self.cur_realm.object_proto);
                 if let Some(id) = self.heap.native_fn(handle) {
                     let nid = id.0;
                     if name == "prototype" {
@@ -2387,11 +2405,17 @@ impl Vm {
     #[inline]
     fn fn_default_proto(&self, is_async: bool, is_generator: bool) -> Option<Handle> {
         if is_async && is_generator {
-            self.cur_realm.async_generator_fn_proto.or(self.cur_realm.function_proto)
+            self.cur_realm
+                .async_generator_fn_proto
+                .or(self.cur_realm.function_proto)
         } else if is_generator {
-            self.cur_realm.generator_fn_proto.or(self.cur_realm.function_proto)
+            self.cur_realm
+                .generator_fn_proto
+                .or(self.cur_realm.function_proto)
         } else if is_async {
-            self.cur_realm.async_fn_proto.or(self.cur_realm.function_proto)
+            self.cur_realm
+                .async_fn_proto
+                .or(self.cur_realm.function_proto)
         } else {
             self.cur_realm.function_proto
         }
@@ -4478,7 +4502,9 @@ impl Vm {
                     && i >= 0
                 {
                     let idx = i as usize;
-                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto) != self.cur_realm.array_proto {
+                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto)
+                        != self.cur_realm.array_proto
+                    {
                         let mut buf = [0u8; 64];
                         let idx_str = format_u64_stack(idx as u64, &mut buf);
                         if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, idx_str)
@@ -4511,7 +4537,9 @@ impl Vm {
                     && num < u32::MAX as f64
                 {
                     let idx = num as usize;
-                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto) != self.cur_realm.array_proto {
+                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto)
+                        != self.cur_realm.array_proto
+                    {
                         let mut buf = [0u8; 64];
                         let idx_str = format_u64_stack(idx as u64, &mut buf);
                         if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, idx_str)
@@ -4532,7 +4560,8 @@ impl Vm {
                     return self.set_array_length(handle, val);
                 }
                 if let Some(idx) = parse_array_index(&name) {
-                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto) != self.cur_realm.array_proto
+                    if self.effective_builtin_proto(handle, self.cur_realm.array_proto)
+                        != self.cur_realm.array_proto
                         && let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &name)
                     {
                         if !ok && self.is_current_frame_strict() {
@@ -5878,11 +5907,10 @@ impl Vm {
             guard += 1;
             if h.kind() == HeapKind::Object
                 && Some(h) == self.cur_realm.global_this.as_handle()
-                && (self.cur_realm.globals.contains_key(key_str)
-                    || {
-                        let bit = Self::lazy_builtin_bit(key_str);
-                        bit != 0 && (self.cur_realm.lazy_builtins & bit) == 0
-                    })
+                && (self.cur_realm.globals.contains_key(key_str) || {
+                    let bit = Self::lazy_builtin_bit(key_str);
+                    bit != 0 && (self.cur_realm.lazy_builtins & bit) == 0
+                })
             {
                 return true;
             }

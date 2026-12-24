@@ -29,6 +29,7 @@ use crate::heap::{
     FN_STATE_OFFSET, FN_STATE_REALM_SHIFT, FN_SUPER_CTOR_OFFSET, INLINE_ARRAY_CAP,
     INLINE_PROP_SLOTS,
 };
+use crate::ic::GlobalIcSlot;
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::ir::{
     self, ObjectLiteralInitAction, ObjectLiteralInitPlan, VirtualAccess, VirtualAllocKind,
@@ -38,7 +39,6 @@ use crate::jit::runtime::{
     CONTEXT_OP_COPY, CONTEXT_OP_POP, CONTEXT_OP_PUSH, JitContext, JitHelpers, SINGLE_OP_BAILOUT,
     SINGLE_OP_RETURN,
 };
-use crate::ic::GlobalIcSlot;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::GlobalIcEntry;
 
@@ -6024,7 +6024,9 @@ fn emit_get_global(
     let nonzero_epoch = builder.ins().icmp_imm_s(IntCC::NotEqual, cur_epoch, 0);
     let same_e0 = builder.ins().icmp(IntCC::Equal, e0_epoch, cur_epoch);
     let hit0 = builder.ins().band(nonzero_epoch, same_e0);
-    builder.ins().brif(hit0, hit0_block, &[], check_e1_block, &[]);
+    builder
+        .ins()
+        .brif(hit0, hit0_block, &[], check_e1_block, &[]);
 
     builder.switch_to_block(check_e1_block);
     let e1_epoch = builder.ins().load(
@@ -15648,12 +15650,10 @@ fn emit_call(
             builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(target_proto_id));
-        let fn_state = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            fn_hdr,
-            FN_STATE_OFFSET,
-        );
+        let fn_state =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), fn_hdr, FN_STATE_OFFSET);
         let fn_realm_idx = builder
             .ins()
             .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
@@ -18824,7 +18824,10 @@ mod tests {
             .get("Array")
             .copied()
             .expect("global Array constructor");
-        let obj_h = vm.heap.alloc_object(vm.cur_realm.object_proto).expect("alloc obj");
+        let obj_h = vm
+            .heap
+            .alloc_object(vm.cur_realm.object_proto)
+            .expect("alloc obj");
         let obj = JsValue::from_handle(obj_h);
         vm.set_property(obj, "x", JsValue::from_int(1))
             .expect("set obj.x");

@@ -114,7 +114,9 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.cur_realm.globals.insert("Number".into(), ctor);
     vm.cur_realm.globals.insert("parseInt".into(), parse_int_fn);
-    vm.cur_realm.globals.insert("parseFloat".into(), parse_float_fn);
+    vm.cur_realm
+        .globals
+        .insert("parseFloat".into(), parse_float_fn);
     let global_fns: [(&str, crate::vm::BuiltinFn, i32); 2] = [
         ("isNaN", global_is_nan, 1),
         ("isFinite", global_is_finite, 1),
@@ -124,13 +126,16 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         set_builtin_meta(vm, val, name, len)?;
         vm.cur_realm.globals.insert(name.into(), val);
     }
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .entry("NaN".into())
         .or_insert_with(|| JsValue::from_f64(f64::NAN));
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .entry("Infinity".into())
         .or_insert_with(|| JsValue::from_f64(f64::INFINITY));
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .entry("undefined".into())
         .or_insert_with(JsValue::undefined);
     Ok(())

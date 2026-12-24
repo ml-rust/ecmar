@@ -999,7 +999,9 @@ impl Vm {
                 {
                     return None;
                 }
-                if Some(start) == self.cur_realm.global_this.as_handle() && self.cur_realm.globals.contains_key(key) {
+                if Some(start) == self.cur_realm.global_this.as_handle()
+                    && self.cur_realm.globals.contains_key(key)
+                {
                     return None;
                 }
                 match self.heap.obj(start) {
@@ -1045,7 +1047,8 @@ impl Vm {
                 match self.heap.typed_array(start) {
                     Some(ta) => self.effective_builtin_proto(
                         start,
-                        self.cur_realm.typed_array_protos
+                        self.cur_realm
+                            .typed_array_protos
                             .get(ta.kind as usize)
                             .copied()
                             .flatten()
@@ -1073,8 +1076,14 @@ impl Vm {
                 }
                 match func {
                     Some(f) if f.has_null_proto() => None,
-                    Some(f) => f.proto().or(self.cur_realm.function_proto).or(self.cur_realm.object_proto),
-                    _ => self.cur_realm.function_proto.or(self.cur_realm.object_proto),
+                    Some(f) => f
+                        .proto()
+                        .or(self.cur_realm.function_proto)
+                        .or(self.cur_realm.object_proto),
+                    _ => self
+                        .cur_realm
+                        .function_proto
+                        .or(self.cur_realm.object_proto),
                 }
             }
             _ => return None,
@@ -1129,7 +1138,8 @@ impl Vm {
                     }
                     cur = self.effective_builtin_proto(
                         h,
-                        self.cur_realm.typed_array_protos
+                        self.cur_realm
+                            .typed_array_protos
                             .get(ta.kind as usize)
                             .copied()
                             .flatten()
@@ -1153,7 +1163,9 @@ impl Vm {
                     cur = if f.has_null_proto() {
                         None
                     } else {
-                        f.proto().or(self.cur_realm.function_proto).or(self.cur_realm.object_proto)
+                        f.proto()
+                            .or(self.cur_realm.function_proto)
+                            .or(self.cur_realm.object_proto)
                     };
                 }
                 _ => break,
@@ -1186,7 +1198,9 @@ impl Vm {
                 {
                     return true;
                 }
-                if Some(handle) == self.cur_realm.global_this.as_handle() && self.cur_realm.globals.contains_key(key) {
+                if Some(handle) == self.cur_realm.global_this.as_handle()
+                    && self.cur_realm.globals.contains_key(key)
+                {
                     return true;
                 }
                 match self.heap.obj(handle) {
@@ -1243,8 +1257,14 @@ impl Vm {
                 }
                 match func {
                     Some(f) if f.has_null_proto() => None,
-                    Some(f) => f.proto().or(self.cur_realm.function_proto).or(self.cur_realm.object_proto),
-                    _ => self.cur_realm.function_proto.or(self.cur_realm.object_proto),
+                    Some(f) => f
+                        .proto()
+                        .or(self.cur_realm.function_proto)
+                        .or(self.cur_realm.object_proto),
+                    _ => self
+                        .cur_realm
+                        .function_proto
+                        .or(self.cur_realm.object_proto),
                 }
             }
             HeapKind::String => self.cur_realm.string_proto,
@@ -1261,24 +1281,36 @@ impl Vm {
                 if key == "byteLength" || key == "maxByteLength" || key == "resizable" {
                     return true;
                 }
-                self.cur_realm.array_buffer_proto.or(self.cur_realm.object_proto)
+                self.cur_realm
+                    .array_buffer_proto
+                    .or(self.cur_realm.object_proto)
             }
             HeapKind::SharedArrayBuffer => {
                 if key == "byteLength" {
                     return true;
                 }
-                self.cur_realm.shared_array_buffer_proto.or(self.cur_realm.object_proto)
+                self.cur_realm
+                    .shared_array_buffer_proto
+                    .or(self.cur_realm.object_proto)
             }
             HeapKind::DataView => {
                 if matches!(key, "buffer" | "byteOffset" | "byteLength") {
                     return true;
                 }
-                self.cur_realm.data_view_proto.or(self.cur_realm.object_proto)
+                self.cur_realm
+                    .data_view_proto
+                    .or(self.cur_realm.object_proto)
             }
             HeapKind::Proxy => return false,
-            HeapKind::WeakMap => self.effective_builtin_proto(handle, self.cur_realm.weak_map_proto),
-            HeapKind::WeakSet => self.effective_builtin_proto(handle, self.cur_realm.weak_set_proto),
-            HeapKind::WeakRef => self.effective_builtin_proto(handle, self.cur_realm.weak_ref_proto),
+            HeapKind::WeakMap => {
+                self.effective_builtin_proto(handle, self.cur_realm.weak_map_proto)
+            }
+            HeapKind::WeakSet => {
+                self.effective_builtin_proto(handle, self.cur_realm.weak_set_proto)
+            }
+            HeapKind::WeakRef => {
+                self.effective_builtin_proto(handle, self.cur_realm.weak_ref_proto)
+            }
             HeapKind::FinalizationRegistry => {
                 self.effective_builtin_proto(handle, self.cur_realm.finalization_registry_proto)
             }
@@ -1302,7 +1334,8 @@ impl Vm {
                 match self.heap.typed_array(handle) {
                     Some(ta) => self.effective_builtin_proto(
                         handle,
-                        self.cur_realm.typed_array_protos
+                        self.cur_realm
+                            .typed_array_protos
                             .get(ta.kind as usize)
                             .copied()
                             .flatten()
@@ -1362,7 +1395,9 @@ impl Vm {
                         .or(self.cur_realm.function_proto)
                         .or(self.cur_realm.object_proto)
                 } else {
-                    self.cur_realm.function_proto.or(self.cur_realm.object_proto)
+                    self.cur_realm
+                        .function_proto
+                        .or(self.cur_realm.object_proto)
                 }
             }
         };
@@ -1397,7 +1432,9 @@ impl Vm {
                     cur = if f.has_null_proto() {
                         None
                     } else {
-                        f.proto().or(self.cur_realm.function_proto).or(self.cur_realm.object_proto)
+                        f.proto()
+                            .or(self.cur_realm.function_proto)
+                            .or(self.cur_realm.object_proto)
                     };
                 }
                 Some(CellRef::NativeFn(id)) => {
@@ -1781,9 +1818,13 @@ impl Vm {
             return Ok(None);
         }
         let parent_proto = if is_generator && is_async {
-            self.cur_realm.async_generator_proto.or(self.cur_realm.object_proto)
+            self.cur_realm
+                .async_generator_proto
+                .or(self.cur_realm.object_proto)
         } else if is_generator {
-            self.cur_realm.generator_proto.or(self.cur_realm.object_proto)
+            self.cur_realm
+                .generator_proto
+                .or(self.cur_realm.object_proto)
         } else {
             self.cur_realm.object_proto
         };
@@ -2237,10 +2278,8 @@ impl Vm {
             } else if let Some(nt) = new_target
                 && !nt.is_nullish()
             {
-                let fallback = match self.get_function_realm(nt) {
-                    Ok(nt_realm) => self.intrinsic_proto_in_realm(proto, nt_realm),
-                    Err(e) => return Err(e),
-                };
+                let nt_realm = self.get_function_realm(nt)?;
+                let fallback = self.intrinsic_proto_in_realm(proto, nt_realm);
                 self.get_property(nt, "prototype")?
                     .as_handle()
                     .filter(|h| {
@@ -2409,7 +2448,8 @@ impl Vm {
             // Reading `constructor` is observable unless the promise is plain.
             let same_ctor = crate::builtins::is_plain_native_promise(self, h) || {
                 let ctor = self.get_property(val, "constructor")?;
-                self.cur_realm.globals
+                self.cur_realm
+                    .globals
                     .get("Promise")
                     .is_some_and(|p| p.to_bits() == ctor.to_bits())
             };
@@ -3218,55 +3258,54 @@ impl Vm {
                 is_async,
                 was_start,
                 gen_realm,
-            ) =
-                match self.heap.generator_mut(gen_h) {
-                    Some(g) => match g.state {
-                        GeneratorState::Completed => {
-                            let is_async = g.is_async;
-                            if let Some(err_v) = throw_val {
-                                if is_async {
-                                    let p = self.heap.alloc_promise()?;
-                                    self.reject_promise(p, err_v);
-                                    return Ok(GeneratorStep::AsyncPromise(p));
-                                }
-                                self.pending_exception = Some(err_v);
-                                return Err(EcmaError::Thrown(self.format_value(err_v)));
-                            }
+            ) = match self.heap.generator_mut(gen_h) {
+                Some(g) => match g.state {
+                    GeneratorState::Completed => {
+                        let is_async = g.is_async;
+                        if let Some(err_v) = throw_val {
                             if is_async {
-                                let res = crate::builtins::make_iter_result(
-                                    self,
-                                    JsValue::undefined(),
-                                    true,
-                                )?;
                                 let p = self.heap.alloc_promise()?;
-                                self.fulfill_promise_plain(p, res);
+                                self.reject_promise(p, err_v);
                                 return Ok(GeneratorStep::AsyncPromise(p));
                             }
-                            return Ok(GeneratorStep::Value(JsValue::undefined(), true));
+                            self.pending_exception = Some(err_v);
+                            return Err(EcmaError::Thrown(self.format_value(err_v)));
                         }
-                        GeneratorState::Executing => {
-                            return Err(EcmaError::TypeError(
-                                "Generator is already executing".into(),
-                            ));
+                        if is_async {
+                            let res = crate::builtins::make_iter_result(
+                                self,
+                                JsValue::undefined(),
+                                true,
+                            )?;
+                            let p = self.heap.alloc_promise()?;
+                            self.fulfill_promise_plain(p, res);
+                            return Ok(GeneratorStep::AsyncPromise(p));
                         }
-                        st => {
-                            let was_start = st == GeneratorState::SuspendedStart;
-                            g.state = GeneratorState::Executing;
-                            (
-                                g.proto_id,
-                                g.ip,
-                                g.regs.len(),
-                                g.context,
-                                g.this_val,
-                                g.yield_dst,
-                                g.is_async,
-                                was_start,
-                                g.realm,
-                            )
-                        }
-                    },
-                    _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
-                };
+                        return Ok(GeneratorStep::Value(JsValue::undefined(), true));
+                    }
+                    GeneratorState::Executing => {
+                        return Err(EcmaError::TypeError(
+                            "Generator is already executing".into(),
+                        ));
+                    }
+                    st => {
+                        let was_start = st == GeneratorState::SuspendedStart;
+                        g.state = GeneratorState::Executing;
+                        (
+                            g.proto_id,
+                            g.ip,
+                            g.regs.len(),
+                            g.context,
+                            g.this_val,
+                            g.yield_dst,
+                            g.is_async,
+                            was_start,
+                            g.realm,
+                        )
+                    }
+                },
+                _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
+            };
             if gen_realm != self.current_realm {
                 prev_realm = Some(self.switch_realm(gen_realm));
             }
@@ -6005,7 +6044,8 @@ impl Vm {
             _ => true,
         };
         let clean = obj_clean && arr_clean;
-        self.cur_realm.virtual_alloc_clean_cache
+        self.cur_realm
+            .virtual_alloc_clean_cache
             .set((self.cur_realm.scalar_repl_cell.version(), clean));
         clean
     }
@@ -6690,9 +6730,10 @@ impl Vm {
         let vm_ptr_check = std::ptr::from_ref(self);
         let realm_index = self.current_realm.index();
         let need_vm_init = !was_nested
-            || self.jit_ctx.as_deref().is_some_and(|c| {
-                c.vm.cast_const() != vm_ptr_check || c.realm_index != realm_index
-            });
+            || self
+                .jit_ctx
+                .as_deref()
+                .is_some_and(|c| c.vm.cast_const() != vm_ptr_check || c.realm_index != realm_index);
         let outer_ptrs = if need_vm_init {
             let string_proto_ver_ptr = self
                 .string_proto_cell()

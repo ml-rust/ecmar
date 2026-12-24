@@ -4,17 +4,33 @@
 //! The remaining tests are marked `#[ignore = "Plan 15 Items C-F"]` until the
 //! multi-realm runtime, cache guards, global proxy, and lifetime work land.
 
-use ecmar::{EcmaError, EcmaResult, EvalPhase, JsValue, PropertyAttributes, Realm, RealmId, VmConfig};
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::field_reassign_with_default
+)]
 
-fn attach_other_global(realm: &mut Realm, owner: RealmId, other: RealmId, name: &str) -> EcmaResult<()> {
+use ecmar::{
+    EcmaError, EcmaResult, EvalPhase, JsValue, PropertyAttributes, Realm, RealmId, VmConfig,
+};
+
+fn attach_other_global(
+    realm: &mut Realm,
+    owner: RealmId,
+    other: RealmId,
+    name: &str,
+) -> EcmaResult<()> {
     let owner_global = realm
         .realm_global(owner)
         .and_then(JsValue::as_handle)
         .expect("owner realm global handle");
-    let other_global = realm
-        .realm_global(other)
-        .expect("other realm global value");
-    realm.define_property(owner_global, name, other_global, PropertyAttributes::DATA_DEFAULT)
+    let other_global = realm.realm_global(other).expect("other realm global value");
+    realm.define_property(
+        owner_global,
+        name,
+        other_global,
+        PropertyAttributes::DATA_DEFAULT,
+    )
 }
 
 #[test]
@@ -134,12 +150,18 @@ fn cross_realm_calls_and_realm_restoration() -> EcmaResult<()> {
         let r2 = realm.create_realm()?;
         attach_other_global(&mut realm, r1, r2, "other")?;
 
-        realm.register_host_fn("hostFail", Box::new(|_vm, _args| {
-            Err(EcmaError::TypeError("host boom".into()))
-        }))?;
+        realm.register_host_fn(
+            "hostFail",
+            Box::new(|_vm, _args| Err(EcmaError::TypeError("host boom".into()))),
+        )?;
         let host_fail = realm.eval_in_realm(RealmId::ROOT, "hostFail")?;
         let r2_global = realm.realm_global(r2).and_then(JsValue::as_handle).unwrap();
-        realm.define_property(r2_global, "hostFail", host_fail, PropertyAttributes::DATA_DEFAULT)?;
+        realm.define_property(
+            r2_global,
+            "hostFail",
+            host_fail,
+            PropertyAttributes::DATA_DEFAULT,
+        )?;
 
         realm.eval_in_realm(
             r2,
@@ -409,7 +431,10 @@ fn host_fn_sees_own_realm_and_realm_data() -> EcmaResult<()> {
             "whoAmI",
             Box::new(move |vm, _args| {
                 assert_eq!(vm.current_realm(), r2);
-                let id = vm.realm_data::<u32>(vm.current_realm()).copied().unwrap_or(0);
+                let id = vm
+                    .realm_data::<u32>(vm.current_realm())
+                    .copied()
+                    .unwrap_or(0);
                 Ok(JsValue::from_f64(id as f64))
             }),
         )
@@ -448,8 +473,18 @@ fn global_proxy_identity_and_navigation() -> EcmaResult<()> {
     assert_eq!(after_proxy.as_handle(), Some(proxy_handle));
 
     let r2_global = realm.realm_global(r2).and_then(JsValue::as_handle).unwrap();
-    realm.define_property(r2_global, "win", after_proxy, PropertyAttributes::DATA_DEFAULT)?;
-    realm.define_property(r2_global, "oldClosure", saved_closure, PropertyAttributes::DATA_DEFAULT)?;
+    realm.define_property(
+        r2_global,
+        "win",
+        after_proxy,
+        PropertyAttributes::DATA_DEFAULT,
+    )?;
+    realm.define_property(
+        r2_global,
+        "oldClosure",
+        saved_closure,
+        PropertyAttributes::DATA_DEFAULT,
+    )?;
 
     let ok = realm.eval_in_realm(r2, r#"win.doc === "second" && oldClosure() === "first""#)?;
     assert_eq!(realm.format_value(ok), "true");
@@ -459,7 +494,10 @@ fn global_proxy_identity_and_navigation() -> EcmaResult<()> {
 #[test]
 fn dropped_realm_lifetime_and_generation() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
-    let root_global = realm.realm_global(RealmId::ROOT).and_then(JsValue::as_handle).unwrap();
+    let root_global = realm
+        .realm_global(RealmId::ROOT)
+        .and_then(JsValue::as_handle)
+        .unwrap();
     let r1 = realm.create_realm()?;
 
     realm.eval_in_realm(
@@ -470,7 +508,12 @@ fn dropped_realm_lifetime_and_generation() -> EcmaResult<()> {
         "#,
     )?;
     let leaked = realm.eval_in_realm(r1, "leaked")?;
-    realm.define_property(root_global, "leaked", leaked, PropertyAttributes::DATA_DEFAULT)?;
+    realm.define_property(
+        root_global,
+        "leaked",
+        leaked,
+        PropertyAttributes::DATA_DEFAULT,
+    )?;
 
     assert!(realm.drop_realm(r1));
     assert!(realm.realm_global(r1).is_none());
@@ -485,8 +528,15 @@ fn dropped_realm_lifetime_and_generation() -> EcmaResult<()> {
     let _ = realm.collect_garbage();
     let r2 = realm.create_realm()?;
     assert_ne!(r1, r2);
-    assert_eq!(r2.index(), r1.index(), "dropped realm slot should be reclaimed by full GC");
-    assert!(r2.generation() > r1.generation(), "reused slot must advance generation");
+    assert_eq!(
+        r2.index(),
+        r1.index(),
+        "dropped realm slot should be reclaimed by full GC"
+    );
+    assert!(
+        r2.generation() > r1.generation(),
+        "reused slot must advance generation"
+    );
     assert!(realm.realm_global(r1).is_none());
     assert!(realm.eval_in_realm(r1, "1").is_err());
     Ok(())

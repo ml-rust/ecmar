@@ -77,7 +77,9 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .heap
             .define_property(json, &key, tag_val, tag_desc, &mut vm.shapes)?;
     }
-    vm.cur_realm.globals.insert("JSON".into(), JsValue::from_handle(json));
+    vm.cur_realm
+        .globals
+        .insert("JSON".into(), JsValue::from_handle(json));
     Ok(())
 }
 

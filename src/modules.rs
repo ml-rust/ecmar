@@ -277,7 +277,9 @@ impl Vm {
             .keys()
             .filter(|url| !url.contains('\0'))
             .count();
-        self.cur_realm.modules.retain(|url, _| !url.starts_with(prefix));
+        self.cur_realm
+            .modules
+            .retain(|url, _| !url.starts_with(prefix));
         let after = self
             .cur_realm
             .modules
@@ -1264,7 +1266,9 @@ impl Vm {
             .heap
             .alloc_object(self.cur_realm.object_proto)
             .map_err(|e| (EvalPhase::Runtime, e))?;
-        self.cur_realm.modules.insert(resolved.to_owned(), ns_handle);
+        self.cur_realm
+            .modules
+            .insert(resolved.to_owned(), ns_handle);
 
         MODULE_EVALUATING.with(|set| {
             set.borrow_mut().insert((vm_id, resolved.to_owned()));
@@ -1327,7 +1331,10 @@ impl Vm {
                         .set_context_slot(mod_ctx, (2 + i) as u16, JsValue::from_handle(h));
             }
 
-            let prev_url = self.cur_realm.current_module_url.replace(resolved.to_owned());
+            let prev_url = self
+                .cur_realm
+                .current_module_url
+                .replace(resolved.to_owned());
             let is_async = self
                 .protos
                 .get(entry_pid as usize)
@@ -1385,7 +1392,9 @@ impl Vm {
             if phase == EvalPhase::Runtime {
                 let exc_val = self.pending_exception;
                 if let Some(h) = exc_val.and_then(JsValue::as_handle) {
-                    self.cur_realm.modules.insert(format!("{resolved}\0eval_err"), h);
+                    self.cur_realm
+                        .modules
+                        .insert(format!("{resolved}\0eval_err"), h);
                 }
                 MODULE_EVAL_ERRORS.with(|map| {
                     map.borrow_mut()

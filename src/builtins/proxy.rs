@@ -93,7 +93,8 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
             .define_property(reflect, name, val, method_desc, &mut vm.shapes)?;
     }
     set_to_string_tag(vm, reflect, "Reflect")?;
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .insert("Reflect".into(), JsValue::from_handle(reflect));
     Ok(())
 }
@@ -1976,7 +1977,8 @@ fn reflect_get_own_prop_desc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> E
         return proxy_get_own_descriptor(vm, h, key);
     }
     let obj = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -2067,7 +2069,8 @@ fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
     }
 
     let obj = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -2087,7 +2090,8 @@ fn reflect_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         return proxy_get_prototype_of(vm, h);
     }
     let obj = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -2113,7 +2117,8 @@ fn reflect_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         return Ok(JsValue::from_bool(ok));
     }
     let obj = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);

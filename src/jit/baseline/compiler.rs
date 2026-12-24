@@ -191,6 +191,7 @@ mod x86_64_impl {
         FN_BOUND_NEW_TARGET_OFFSET, FN_BOUND_THIS_OFFSET, FN_FLAG_DIRECT, FN_STATE_ARROW_MASK,
         FN_STATE_BOUND_THIS, FN_STATE_OFFSET, FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS,
     };
+    use crate::ic::GlobalIcSlot;
     use crate::ic::{BuiltinId, CallTarget, IcState, LiveProtoIc};
     use crate::jit::CodeArena;
     use crate::jit::baseline::x64::{Cond, Reg, X64Asm, Xmm};
@@ -203,7 +204,6 @@ mod x86_64_impl {
         SINGLE_OP_RETURN,
     };
     use crate::value::{Handle, HeapKind, JsValue};
-    use crate::ic::GlobalIcSlot;
     use crate::vm::GlobalIcEntry;
 
     const MAX_BASELINE_CODE_LEN: usize = 8192;
@@ -740,21 +740,25 @@ mod x86_64_impl {
 
             let byte_off = (usize::from(name_idx) * SIZE_GLOBAL_IC) as i32;
             self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_PTR);
-            self.a.mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_E0_EPOCH);
+            self.a
+                .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_E0_EPOCH);
             self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
             let j_hit0 = self.a.jcc_rel32(Cond::E);
 
-            self.a.mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_E1_EPOCH);
+            self.a
+                .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_E1_EPOCH);
             self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
             let s3 = self.a.jcc_rel32(Cond::Ne);
 
-            self.a.mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_E1_VALUE);
+            self.a
+                .mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_E1_VALUE);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
             let j_done1 = self.a.jmp_rel32();
 
             let hit0_pos = self.a.pos();
             self.a.patch_rel32(j_hit0, hit0_pos);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_E0_VALUE);
+            self.a
+                .mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_E0_VALUE);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
             let j_done = self.a.jmp_rel32();
 

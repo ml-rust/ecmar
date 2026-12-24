@@ -13,6 +13,7 @@ use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::heap::{
     FAST_META_ARRAY, FAST_META_NO_PROTO, FastSlotMeta, GEN_OLD, GEN_YOUNG, INLINE_PROP_SLOTS,
 };
+use crate::ic::GlobalIcSlot;
 use crate::ic::{CallTarget, LiveProtoIc};
 use crate::jit::baseline::compiler::touches_boxed;
 use crate::jit::cranelift::{
@@ -23,7 +24,6 @@ use crate::jit::runtime::{
     JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
 };
 use crate::value::{HeapKind, JsValue};
-use crate::ic::GlobalIcSlot;
 use crate::vm::GlobalIcEntry;
 
 const MAX_BASELINE_ARM64_CODE_LEN: usize = 16_384;
@@ -1327,21 +1327,25 @@ impl Arm64BaselineEmitter {
 
         let byte_off = usize::from(name_idx) * SIZE_GLOBAL_IC;
         self.a.ldr_u64(Reg::X0, CTX, OFF_GLOBAL_ICS_PTR);
-        self.a.ldr_u64(Reg::X1, Reg::X0, byte_off + OFF_GIC_E0_EPOCH);
+        self.a
+            .ldr_u64(Reg::X1, Reg::X0, byte_off + OFF_GIC_E0_EPOCH);
         self.a.cmp_rr(Reg::X1, Reg::X2);
         let j_hit0 = self.a.b_cond_rel19(Cond::Eq);
 
-        self.a.ldr_u64(Reg::X1, Reg::X0, byte_off + OFF_GIC_E1_EPOCH);
+        self.a
+            .ldr_u64(Reg::X1, Reg::X0, byte_off + OFF_GIC_E1_EPOCH);
         self.a.cmp_rr(Reg::X1, Reg::X2);
         let s3 = self.a.b_cond_rel19(Cond::Ne);
 
-        self.a.ldr_u64(Reg::X0, Reg::X0, byte_off + OFF_GIC_E1_VALUE);
+        self.a
+            .ldr_u64(Reg::X0, Reg::X0, byte_off + OFF_GIC_E1_VALUE);
         self.a.str_u64(Reg::X0, REGS, reg_off(dst));
         let j_done1 = self.a.b_rel26();
 
         let hit0_pos = self.a.pos();
         self.patch_b19(j_hit0, hit0_pos);
-        self.a.ldr_u64(Reg::X0, Reg::X0, byte_off + OFF_GIC_E0_VALUE);
+        self.a
+            .ldr_u64(Reg::X0, Reg::X0, byte_off + OFF_GIC_E0_VALUE);
         self.a.str_u64(Reg::X0, REGS, reg_off(dst));
         let j_done = self.a.b_rel26();
 

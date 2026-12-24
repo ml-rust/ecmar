@@ -1995,9 +1995,7 @@ impl Vm {
 
     #[inline]
     pub(crate) fn set_instance_proto(&mut self, obj: Handle, proto: Option<Handle>) {
-        let root = self
-            .realm_state(RealmId::ROOT)
-            .unwrap_or(&self.cur_realm);
+        let root = self.realm_state(RealmId::ROOT).unwrap_or(&self.cur_realm);
         let default_proto = match obj.kind() {
             HeapKind::Array => root.array_proto,
             HeapKind::Map => root.map_proto,
@@ -3045,7 +3043,10 @@ impl Vm {
             return old;
         }
         let Some(new_state) = slot.state.take() else {
-            debug_assert!(false, "switch_realm: realm {target:?} has no inactive state");
+            debug_assert!(
+                false,
+                "switch_realm: realm {target:?} has no inactive state"
+            );
             return old;
         };
         let old_state = std::mem::replace(&mut self.cur_realm, new_state);
@@ -3675,7 +3676,9 @@ impl Vm {
         // Step 1: Check lexical name collisions against existing var/lex declarations
         // and non-configurable own properties on `globalThis`.
         for name in &meta.lex_names {
-            if self.cur_realm.global_var_decls.contains(name) || self.cur_realm.global_lex_decls.contains(name) {
+            if self.cur_realm.global_var_decls.contains(name)
+                || self.cur_realm.global_lex_decls.contains(name)
+            {
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
@@ -3817,9 +3820,12 @@ impl Vm {
 
     fn predeclare_script_var_name(&mut self, name: &str, added: &mut bool) {
         if !self.cur_realm.globals.contains_key(name)
-            && (self.cur_realm.global_this.is_undefined() || !self.has_property_str(self.cur_realm.global_this, name))
+            && (self.cur_realm.global_this.is_undefined()
+                || !self.has_property_str(self.cur_realm.global_this, name))
         {
-            self.cur_realm.globals.insert(name.to_owned(), JsValue::undefined());
+            self.cur_realm
+                .globals
+                .insert(name.to_owned(), JsValue::undefined());
             *added = true;
         }
     }
@@ -4099,10 +4105,7 @@ impl Vm {
 
     /// Inserts `callable` into a free slot of [`Vm::natives`] (reusing tombstoned slots)
     /// and returns its [`crate::heap::NativeFnId`].
-    pub(crate) fn alloc_native_id(
-        &mut self,
-        callable: NativeCallable,
-    ) -> crate::heap::NativeFnId {
+    pub(crate) fn alloc_native_id(&mut self, callable: NativeCallable) -> crate::heap::NativeFnId {
         while let Some(id) = self.free_natives.pop() {
             if let Some(slot) = self.natives.get_mut(id as usize)
                 && matches!(slot, NativeCallable::Dead)
@@ -4489,7 +4492,9 @@ impl Vm {
         if !self.cur_realm.globals.contains_key(name) {
             return false;
         }
-        if self.cur_realm.global_non_plain.is_empty() || !self.cur_realm.global_non_plain.contains(name) {
+        if self.cur_realm.global_non_plain.is_empty()
+            || !self.cur_realm.global_non_plain.contains(name)
+        {
             return true;
         }
         if let Some(gt) = self.cur_realm.global_this.as_handle()
@@ -4541,15 +4546,12 @@ impl Vm {
                 }
             }
         }
-        self.cur_realm.current_module_url.clone().unwrap_or_default()
+        self.cur_realm
+            .current_module_url
+            .clone()
+            .unwrap_or_default()
     }
 
-    /// Reads a global binding by `name`.
-    ///
-    /// Resolves in order:
-    /// 1. `self.cur_realm.globals` (unless shadowed by an own accessor on `globalThis`).
-    /// 2. `globalThis` or its prototype chain (never cached in `proto_global_ic`).
-    /// 3. `undefined` when `allow_missing_for_typeof` is `true`, otherwise `ReferenceError`.
     /// Maps a global name to its `LAZY_*` bitmask if it belongs to a deferred built-in group.
     #[inline]
     pub(crate) fn lazy_builtin_bit(name: &str) -> u16 {
@@ -4714,7 +4716,9 @@ impl Vm {
             }
             return Ok(v);
         }
-        if !self.cur_realm.global_this.is_undefined() && self.has_property_str(self.cur_realm.global_this, name) {
+        if !self.cur_realm.global_this.is_undefined()
+            && self.has_property_str(self.cur_realm.global_this, name)
+        {
             let name_owned = name.to_owned();
             return self.get_property(self.cur_realm.global_this, &name_owned);
         }
@@ -4737,7 +4741,8 @@ impl Vm {
         allow_missing_create: bool,
     ) -> EcmaResult<()> {
         self.ensure_lazy_global(name)?;
-        if self.cur_realm.global_consts.contains(name) && self.cur_realm.globals.contains_key(name) {
+        if self.cur_realm.global_consts.contains(name) && self.cur_realm.globals.contains_key(name)
+        {
             return Err(EcmaError::TypeError(format!(
                 "Assignment to constant variable '{name}'"
             )));
@@ -4748,7 +4753,8 @@ impl Vm {
         // and `name` has not been marked non-plain via `defineProperty`.
         if !self.cur_realm.global_this_sealed
             && !matches!(name, "NaN" | "Infinity" | "undefined")
-            && (self.cur_realm.global_non_plain.is_empty() || !self.cur_realm.global_non_plain.contains(name))
+            && (self.cur_realm.global_non_plain.is_empty()
+                || !self.cur_realm.global_non_plain.contains(name))
             && let Some(slot) = self.cur_realm.globals.get_mut(name)
         {
             *slot = val;
@@ -5037,7 +5043,9 @@ impl Vm {
             HeapKind::RegExp => self.effective_builtin_proto(h, self.cur_realm.regexp_proto),
             HeapKind::DataView => self.effective_builtin_proto(h, self.cur_realm.data_view_proto),
             HeapKind::Promise => self.effective_builtin_proto(h, self.cur_realm.promise_proto),
-            HeapKind::ArrayBuffer => self.effective_builtin_proto(h, self.cur_realm.array_buffer_proto),
+            HeapKind::ArrayBuffer => {
+                self.effective_builtin_proto(h, self.cur_realm.array_buffer_proto)
+            }
             HeapKind::SharedArrayBuffer => {
                 self.effective_builtin_proto(h, self.cur_realm.shared_array_buffer_proto)
             }
@@ -5125,7 +5133,9 @@ impl Vm {
     #[inline]
     #[cfg(feature = "jit")]
     pub(crate) fn scalar_repl_guard(&self) -> crate::vm::ValidityCellGuard {
-        crate::vm::ValidityCellGuard::capture(std::sync::Arc::clone(&self.cur_realm.scalar_repl_cell))
+        crate::vm::ValidityCellGuard::capture(std::sync::Arc::clone(
+            &self.cur_realm.scalar_repl_cell,
+        ))
     }
 
     /// Returns the validity cell for `String.prototype`, creating it on demand.
@@ -5150,7 +5160,8 @@ impl Vm {
     /// Does nothing if `obj` is not tracked in `self.proto_cells` (except bumping
     /// `scalar_repl_cell` if `obj` is `Object.prototype` or `Array.prototype`).
     pub(crate) fn invalidate_proto(&mut self, obj: Handle) {
-        let is_scalar_owner = Some(obj) == self.cur_realm.object_proto || Some(obj) == self.cur_realm.array_proto;
+        let is_scalar_owner =
+            Some(obj) == self.cur_realm.object_proto || Some(obj) == self.cur_realm.array_proto;
         if !self.proto_cells.contains_key(&obj) {
             if is_scalar_owner {
                 self.cur_realm.scalar_repl_cell.bump();
@@ -5848,7 +5859,8 @@ impl Vm {
     /// returns its `.prototype` handle for attaching instance methods.
     pub fn register_constructor(&mut self, name: &str, ctor: HostMethodFn) -> EcmaResult<Handle> {
         let (ctor_handle, prototype) = self.create_constructor(ctor)?;
-        self.cur_realm.globals
+        self.cur_realm
+            .globals
             .insert(name.to_owned(), JsValue::from_handle(ctor_handle));
         self.bump_global_epoch();
         Ok(prototype)
@@ -8013,9 +8025,7 @@ impl Vm {
                     }
                     if let Some(extras) = frames.extras(idx) {
                         mark_eval_id(extras.eval_id, worklist);
-                        if has_dropped_realms
-                            && let Some(rid) = extras.caller_realm
-                        {
+                        if has_dropped_realms && let Some(rid) = extras.caller_realm {
                             mark_dropped_realm(rid, worklist);
                         }
                     }
@@ -8048,9 +8058,7 @@ impl Vm {
                     if let Some(flag) = live_natives.get_mut(nid as usize) {
                         *flag = true;
                     }
-                    if has_dropped_realms
-                        && let Some(&rid) = native_realms.get(nid as usize)
-                    {
+                    if has_dropped_realms && let Some(&rid) = native_realms.get(nid as usize) {
                         mark_dropped_realm(rid, worklist);
                     }
                 }
@@ -9325,7 +9333,11 @@ mod tests {
             export function readKeep() { return tag`frame-2-keep`[0]; }
             "#,
         )?;
-        realm.vm_mut().cur_realm.globals.insert("keepNs".into(), keep_ns);
+        realm
+            .vm_mut()
+            .cur_realm
+            .globals
+            .insert("keepNs".into(), keep_ns);
         assert_eq!(realm.vm().cur_realm.modules.len(), 3);
         let live_before = realm.live_bytes();
 

@@ -29,6 +29,7 @@ pub(crate) use runtime_ops::js_pow;
 #[cfg(feature = "jit")]
 pub(crate) use state::FrameExit;
 
+pub(crate) use realm_state::{RealmSlot, RealmState};
 pub(crate) use script_cache::{
     ModuleDepOrder, ModuleImportMeta, ModuleReexportMeta, ModuleStaticMeta, ScriptCache,
     ScriptCacheKind, ScriptDeclMeta,
@@ -36,7 +37,6 @@ pub(crate) use script_cache::{
 #[cfg(feature = "jit")]
 pub(crate) use state::GcReason;
 pub(crate) use state::lookup_regexp_results_cache_slice;
-pub(crate) use realm_state::{RealmSlot, RealmState};
 pub(crate) use state::{
     ArrayPropBag, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch, NativeCallable,
     RegExpMatchMeta, SYMBOL_KEY_PREFIX, format_u64_stack,

@@ -327,7 +327,8 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
 
     let to_string_tag_key = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Symbol")
         .copied()
         .and_then(|sym_ctor| vm.get_prop_ic(sym_ctor, "toStringTag", u32::MAX, 0).ok())
@@ -1409,7 +1410,8 @@ const ITER_CONCAT_INDEX: &str = "\0[[ConcatIndex]]";
 const ITER_CONCAT_INNER: &str = "\0[[ConcatInner]]";
 
 fn iterator_proto_handle(vm: &mut Vm) -> Option<Handle> {
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .get("Iterator")
         .copied()
         .and_then(|ctor| vm.get_prop_ic(ctor, "prototype", u32::MAX, 0).ok())
@@ -1485,7 +1487,8 @@ fn iterator_from(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     }
     let target = if is_string {
         let sym_key = vm
-            .cur_realm.globals
+            .cur_realm
+            .globals
             .get("Symbol")
             .copied()
             .and_then(|ctor| vm.get_prop_ic(ctor, "iterator", u32::MAX, 0).ok())
@@ -1593,7 +1596,8 @@ fn wrap_for_valid_iterator_return(
 
 fn iterator_concat(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let sym_key = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Symbol")
         .copied()
         .and_then(|ctor| vm.get_prop_ic(ctor, "iterator", u32::MAX, 0).ok())
@@ -1674,7 +1678,8 @@ fn iter_symbol_iterator(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
 
 fn get_iterator_flattenable_handle(vm: &mut Vm, obj: JsValue) -> EcmaResult<Handle> {
     let sym_key = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Symbol")
         .copied()
         .and_then(|ctor| vm.get_prop_ic(ctor, "iterator", u32::MAX, 0).ok())
@@ -1746,7 +1751,8 @@ fn iter_proto_constructor_get(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     Ok(vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Iterator")
         .copied()
         .unwrap_or_else(JsValue::undefined))
@@ -1772,7 +1778,8 @@ fn iter_proto_to_string_tag_set(
 ) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let key = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Symbol")
         .copied()
         .and_then(|sym_ctor| vm.get_prop_ic(sym_ctor, "toStringTag", u32::MAX, 0).ok())

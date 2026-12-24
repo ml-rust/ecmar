@@ -1669,7 +1669,8 @@ fn array_species_create(
         return Ok(None);
     }
     let default_ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Array")
         .copied()
         .unwrap_or_else(JsValue::undefined);

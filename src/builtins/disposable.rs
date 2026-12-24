@@ -512,7 +512,8 @@ fn install_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()>
     });
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     attach_proto_and_ctor(vm, ctor_handle, proto, "DisposableStack", 0)?;
-    vm.cur_realm.globals
+    vm.cur_realm
+        .globals
         .insert("DisposableStack".into(), JsValue::from_handle(ctor_handle));
     Ok(())
 }
@@ -687,7 +688,8 @@ fn ds_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
         }
     };
     let ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("DisposableStack")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -1096,7 +1098,8 @@ fn ads_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
         }
     };
     let ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("AsyncDisposableStack")
         .copied()
         .unwrap_or_else(JsValue::undefined);

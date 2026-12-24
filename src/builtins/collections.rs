@@ -334,7 +334,8 @@ pub(crate) fn is_plain_native_promise(vm: &Vm, source: Handle) -> bool {
         return false;
     }
     let default_ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Promise")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -605,7 +606,8 @@ fn promise_then(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let on_fulfilled = args.first().copied().filter(|v| Vm::is_callable_value(*v));
     let on_rejected = args.get(1).copied().filter(|v| Vm::is_callable_value(*v));
     let default_ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Promise")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -728,7 +730,8 @@ fn promise_catch(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 
 fn promise_species_constructor(vm: &mut Vm, obj: JsValue) -> EcmaResult<JsValue> {
     let default_ctor = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Promise")
         .copied()
         .unwrap_or_else(JsValue::undefined);
@@ -742,7 +745,8 @@ fn promise_species_constructor(vm: &mut Vm, obj: JsValue) -> EcmaResult<JsValue>
         ));
     }
     let species_sym = vm
-        .cur_realm.globals
+        .cur_realm
+        .globals
         .get("Symbol")
         .copied()
         .and_then(|s| vm.get_property(s, "species").ok());
