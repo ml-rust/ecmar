@@ -3133,6 +3133,39 @@ mod x86_64_impl {
         }
     }
 
+    /// Returns `true` when an `async` / `async function*` body does enough work
+    /// between consecutive `Await`/`Yield` suspensions to amortize baseline JIT
+    /// entry/exit overhead on every resume.
+    fn async_body_has_enough_work(proto: &FunctionProto) -> bool {
+        const MIN_OPS_BETWEEN_SUSPENSIONS: usize = 48;
+        let code = &proto.code;
+        let has_non_suspending_loop = code.iter().enumerate().any(|(pc, op)| {
+            let OpCode::LoopBack { target } = *op else {
+                return false;
+            };
+            let start = target as usize;
+            start <= pc
+                && !code[start..=pc]
+                    .iter()
+                    .any(|inner| matches!(inner, OpCode::Yield { .. } | OpCode::Await { .. }))
+        });
+        if has_non_suspending_loop {
+            return true;
+        }
+        let mut run = 0usize;
+        let mut max_run = 0usize;
+        for op in code.iter() {
+            if matches!(op, OpCode::Yield { .. } | OpCode::Await { .. }) {
+                max_run = max_run.max(run);
+                run = 0;
+            } else {
+                run += 1;
+            }
+        }
+        max_run = max_run.max(run);
+        max_run >= MIN_OPS_BETWEEN_SUSPENSIONS
+    }
+
     pub(super) fn compile_baseline_x64(
         proto: &FunctionProto,
         extra_boxed: &[u16],
@@ -3145,6 +3178,9 @@ mod x86_64_impl {
             || proto.reg_count == 0
             || proto.code.len() > MAX_BASELINE_CODE_LEN
         {
+            return CompileOutcome::Unsupported;
+        }
+        if proto.is_async && !async_body_has_enough_work(proto) {
             return CompileOutcome::Unsupported;
         }
         if let Some(epc) = osr_entry
