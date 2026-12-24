@@ -2162,8 +2162,10 @@ fn emit_iterator_next(
         entry_ptr,
         offset_of!(FastArrayIter, index) as i32,
     );
+    let slow_from_table = builder.create_block();
+    builder.set_cold_block(slow_from_table);
     let (_arr_off, arr_hdr) =
-        emit_arena_kind_hdr(builder, state, arr_v, ARRAY_HANDLE_PREFIX, slow_block);
+        emit_arena_kind_hdr(builder, state, arr_v, ARRAY_HANDLE_PREFIX, slow_from_table);
     let arr_len = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
@@ -2237,6 +2239,9 @@ fn emit_iterator_next(
     );
 
     // Slow path: call `jit_iterator_next`.
+    builder.switch_to_block(slow_from_table);
+    builder.ins().jump(slow_block, &[BlockArg::Value(iter_v)]);
+
     builder.switch_to_block(slow_block);
     let slow_iter_v = *builder.block_params(slow_block).first()?;
     let out_slot =

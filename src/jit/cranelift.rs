@@ -1858,8 +1858,6 @@ impl<'a> IrState<'a> {
                 regs_ptr,
                 i32::from(slot.iter_reg) * 8,
             );
-            let zero_i8 = builder.ins().iconst(types::I8, 0);
-            builder.def_var(slot.kind_var, zero_i8);
             builder.ins().jump(next_blk, &[]);
             builder.switch_to_block(next_blk);
         }
@@ -4115,33 +4113,6 @@ fn build_ir<'a>(
         builder.ins().jump(hdr_blk, &[]);
     }
 
-    builder.switch_to_block(fuel_exhausted_block);
-    let fuel_pc = *builder.block_params(fuel_exhausted_block).first()?;
-    state.flush_exit_state(builder);
-    state.store_resume_pc(builder, fuel_pc);
-    let fuel_code = builder
-        .ins()
-        .iconst(types::I32, i64::from(JIT_STATUS_FUEL_EXHAUSTED));
-    builder.ins().return_(&[fuel_code]);
-
-    builder.switch_to_block(bailout_block);
-    let bail_pc = *builder.block_params(bailout_block).first()?;
-    state.flush_exit_state(builder);
-    state.store_resume_pc(builder, bail_pc);
-    let bail_code = builder
-        .ins()
-        .iconst(types::I32, i64::from(JIT_STATUS_BAILOUT));
-    builder.ins().return_(&[bail_code]);
-
-    builder.switch_to_block(error_block);
-    let err_pc = *builder.block_params(error_block).first()?;
-    state.flush_exit_state(builder);
-    state.store_resume_pc(builder, err_pc);
-    let err_code = builder
-        .ins()
-        .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
-    builder.ins().return_(&[err_code]);
-
     let mut block_terminated = true;
     let mut active_loop_idx: Option<usize> = None;
     let mut idx = 0usize;
@@ -4491,6 +4462,34 @@ fn build_ir<'a>(
     if !block_terminated {
         state.jump_deopt(builder, proto.code.len() as u32);
     }
+
+    builder.switch_to_block(fuel_exhausted_block);
+    let fuel_pc = *builder.block_params(fuel_exhausted_block).first()?;
+    state.flush_exit_state(builder);
+    state.store_resume_pc(builder, fuel_pc);
+    let fuel_code = builder
+        .ins()
+        .iconst(types::I32, i64::from(JIT_STATUS_FUEL_EXHAUSTED));
+    builder.ins().return_(&[fuel_code]);
+
+    builder.switch_to_block(bailout_block);
+    let bail_pc = *builder.block_params(bailout_block).first()?;
+    state.flush_exit_state(builder);
+    state.store_resume_pc(builder, bail_pc);
+    let bail_code = builder
+        .ins()
+        .iconst(types::I32, i64::from(JIT_STATUS_BAILOUT));
+    builder.ins().return_(&[bail_code]);
+
+    builder.switch_to_block(error_block);
+    let err_pc = *builder.block_params(error_block).first()?;
+    state.flush_exit_state(builder);
+    state.store_resume_pc(builder, err_pc);
+    let err_code = builder
+        .ins()
+        .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
+    builder.ins().return_(&[err_code]);
+
     Some((
         state.deopt_sites.into_inner(),
         state.embedded_proto_ids.into_inner(),
