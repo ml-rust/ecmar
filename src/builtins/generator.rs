@@ -81,6 +81,7 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         ctor: crate::builtins::eval_fn::generator_fn_ctor,
         prototype: gen_fn_proto,
     });
+    vm.mark_native_dirty(gen_fn_ctor_id.0);
     let gen_fn_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(gen_fn_ctor_id))?);
     if let Some(ctor_h) = gen_fn_ctor.as_handle() {
         let ctor_bag = vm.resolve_prop_target(ctor_h)?;
@@ -172,6 +173,7 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         ctor: crate::builtins::eval_fn::async_generator_fn_ctor,
         prototype: async_gen_fn_proto,
     });
+    vm.mark_native_dirty(async_gen_fn_ctor_id.0);
     let async_gen_fn_ctor =
         JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(async_gen_fn_ctor_id))?);
     if let Some(ctor_h) = async_gen_fn_ctor.as_handle() {

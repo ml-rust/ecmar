@@ -120,6 +120,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
             ctor: eval_fn::async_fn_ctor,
             prototype: async_fn_proto,
         });
+        vm.mark_native_dirty(async_fn_ctor_id.0);
         let async_fn_ctor =
             JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(async_fn_ctor_id))?);
         if let Some(ctor_h) = async_fn_ctor.as_handle() {
@@ -185,6 +186,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
                 && let Some(id) = vm.heap.native_fn(ctor_h)
             {
                 vm.native_protos.insert(id.0, func_ctor_h);
+                vm.mark_native_proto_dirty(id.0);
             }
         }
     }
@@ -244,6 +246,7 @@ fn set_native_fn_meta(vm: &mut Vm, val: JsValue, name: &str, length: i32) -> Ecm
         None => {
             let b = vm.heap.alloc_object(vm.object_proto)?;
             vm.native_props.insert(nid, b);
+            vm.mark_native_prop_dirty(nid);
             vm.bump_proto_epoch();
             b
         }

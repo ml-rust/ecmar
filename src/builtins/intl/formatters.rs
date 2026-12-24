@@ -1826,6 +1826,7 @@ fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         this_arg: this,
         bound_args: Vec::new(),
     });
+    vm.mark_native_dirty(id.0);
     let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let bound = JsValue::from_handle(bh);
     set_fn_meta(vm, bound, "", 1)?;
@@ -3949,6 +3950,7 @@ fn dtf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         this_arg: this,
         bound_args: Vec::new(),
     });
+    vm.mark_native_dirty(id.0);
     let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let bound = JsValue::from_handle(bh);
     set_fn_meta(vm, bound, "", 1)?;
@@ -4702,6 +4704,7 @@ fn collator_compare_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
         this_arg: this,
         bound_args: Vec::new(),
     });
+    vm.mark_native_dirty(id.0);
     let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let bound = JsValue::from_handle(bh);
     set_fn_meta(vm, bound, "", 2)?;

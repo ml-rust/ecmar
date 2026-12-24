@@ -316,6 +316,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
         None => {
             let h = vm.heap.alloc_object(vm.object_proto)?;
             vm.native_props.insert(nid, h);
+            vm.mark_native_prop_dirty(nid);
             vm.bump_proto_epoch();
             h
         }
@@ -422,6 +423,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         ctor: array_buffer_ctor,
         prototype: ab_proto,
     });
+    vm.mark_native_dirty(ab_ctor_id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(ab_ctor_id))?);
     set_fn_meta(vm, ctor, "ArrayBuffer", 1)?;
     let _ =
@@ -475,6 +477,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
         ctor: shared_array_buffer_ctor,
         prototype: sab_proto,
     });
+    vm.mark_native_dirty(sab_ctor_id.0);
     let sab_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(sab_ctor_id))?);
     set_fn_meta(vm, sab_ctor, "SharedArrayBuffer", 1)?;
     let _ = vm.heap.define_property(
@@ -614,6 +617,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         ctor: typed_array_abstract_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(ta_id.0);
     let ta_ctor_h = Some(vm.heap.alloc(HeapObject::NativeFn(ta_id))?);
     let ta_ctor = ta_ctor_h.map_or(JsValue::undefined(), JsValue::from_handle);
     set_fn_meta(vm, ta_ctor, "TypedArray", 0)?;
@@ -700,6 +704,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
             ctor: f,
             prototype: ctor_proto,
         });
+        vm.mark_native_dirty(id.0);
         let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
         let ctor = JsValue::from_handle(ctor_h);
         set_fn_meta(vm, ctor, name, 3)?;
@@ -727,6 +732,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
             && let Some(ta_h) = ta_ctor_h
         {
             vm.native_protos.insert(nid, ta_h);
+            vm.mark_native_proto_dirty(nid);
         }
         if kind == TypedArrayKind::Uint8 {
             let from_b64_fn = vm.alloc_builtin(uint8_from_base64)?;
@@ -922,6 +928,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
         ctor: data_view_ctor,
         prototype: dv_proto,
     });
+    vm.mark_native_dirty(dv_ctor_id.0);
     let dv_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(dv_ctor_id))?);
     set_fn_meta(vm, dv_ctor, "DataView", 1)?;
     let _ = vm
@@ -955,6 +962,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
             None => {
                 let h = vm.heap.alloc_object(vm.object_proto)?;
                 vm.native_props.insert(nid, h);
+                vm.mark_native_prop_dirty(nid);
                 vm.bump_proto_epoch();
                 h
             }

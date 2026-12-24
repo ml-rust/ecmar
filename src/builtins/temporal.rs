@@ -7884,6 +7884,7 @@ fn register_temporal_ctor(
         ctor: ctor_fn,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor_val = JsValue::from_handle(ctor_h);
     set_meta(vm, ctor_val, name, ctor_len)?;

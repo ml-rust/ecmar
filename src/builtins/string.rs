@@ -121,6 +121,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ctor: string_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(crate::heap::HeapObject::NativeFn(id))?);
     set_fn_meta(vm, ctor, "String", 1)?;
     let ctor_desc = crate::property::PropertyDescriptor::data(

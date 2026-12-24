@@ -3438,6 +3438,7 @@ impl Vm {
                             ) = self.natives.get_mut(nid as usize)
                         {
                             *prototype = ph;
+                            self.mark_native_dirty(nid);
                             self.mark_proto_chain_as_prototype(ph);
                             return Ok(());
                         }
@@ -3493,6 +3494,7 @@ impl Vm {
                         None => {
                             let h = self.heap.alloc_object(self.object_proto)?;
                             self.native_props.insert(nid, h);
+                            self.mark_native_prop_dirty(nid);
                             if self.heap.is_prototype_cell(handle) {
                                 self.heap.mark_as_prototype(h);
                             }
@@ -5668,6 +5670,7 @@ impl Vm {
                 if let Some(marker) = del_marker {
                     let bag = self.heap.alloc_object(self.object_proto)?;
                     self.native_props.insert(nid, bag);
+                    self.mark_native_prop_dirty(nid);
                     self.bump_proto_epoch();
                     let _ = self.heap.set_property(
                         bag,

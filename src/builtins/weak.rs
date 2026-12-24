@@ -66,6 +66,7 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ctor: wm_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     crate::builtins::intl::set_to_string_tag(vm, proto, "WeakMap")?;
@@ -381,6 +382,7 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         },
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     crate::builtins::intl::set_to_string_tag(vm, proto, "WeakSet")?;
@@ -467,6 +469,7 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         },
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("WeakRef".into(), ctor);
@@ -521,6 +524,7 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         },
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.globals.insert("FinalizationRegistry".into(), ctor);

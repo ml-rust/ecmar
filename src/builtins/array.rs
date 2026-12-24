@@ -96,6 +96,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ctor: array_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     set_fn_meta(vm, ctor, "Array", 1)?;
     if let Some(nid) = ctor

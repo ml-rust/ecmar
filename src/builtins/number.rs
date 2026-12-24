@@ -56,6 +56,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ctor: number_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     set_builtin_meta(vm, ctor, "Number", 1)?;
     let parse_int_fn = vm.alloc_builtin(num_parse_int)?;

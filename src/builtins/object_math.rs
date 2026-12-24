@@ -32,6 +32,7 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ctor: obj_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     set_builtin_meta(vm, ctor, "Object", 1)?;
     let methods: [(&str, crate::vm::BuiltinFn, i32); 23] = [
@@ -151,6 +152,7 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
         ctor: boolean_ctor,
         prototype: bool_proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     let non_enum_fixed = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
     if let Some(ctor_h) = ctor.as_handle() {
@@ -735,6 +737,7 @@ pub(crate) fn install_function(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()>
     };
     if let Some(id) = vm.heap.native_fn(fn_proto) {
         vm.native_protos.insert(id.0, obj_proto);
+        vm.mark_native_proto_dirty(id.0);
     }
     let fn_proto_bag = vm.resolve_prop_target(fn_proto)?;
     vm.heap.mark_as_prototype(fn_proto_bag);
@@ -1018,6 +1021,7 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     if let Some(proto) = target_proto {
         vm.native_protos.insert(id.0, proto);
+        vm.mark_native_proto_dirty(id.0);
         vm.native_null_protos.remove(&id.0);
     } else {
         vm.native_null_protos.insert(id.0);
@@ -4785,6 +4789,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
             vm.mark_proto_chain_as_prototype(p);
         }
         vm.on_proto_mutated(th);
+        let mut dirty_native_proto = None;
         match vm.heap.cell_mut(th) {
             Some(CellMut::Object(mut o)) => {
                 o.set_proto(proto);
@@ -4797,6 +4802,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
                 let nid = id.0;
                 if let Some(p) = proto {
                     vm.native_protos.insert(nid, p);
+                    dirty_native_proto = Some(nid);
                     vm.native_null_protos.remove(&nid);
                 } else {
                     vm.native_protos.remove(&nid);
@@ -4821,6 +4827,9 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
                 vm.instance_protos.insert(th, proto);
             }
             _ => {}
+        }
+        if let Some(nid) = dirty_native_proto {
+            vm.mark_native_proto_dirty(nid);
         }
     }
     Ok(())

@@ -82,6 +82,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ctor: bigint_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(ctor_id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(crate::heap::HeapObject::NativeFn(ctor_id))?);
     set_fn_meta(vm, ctor, "BigInt", 1)?;
     if let Some(h) = ctor.as_handle()

@@ -462,6 +462,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ctor: iterator_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor = JsValue::from_handle(ctor_handle);
     set_fn_meta(vm, ctor, "Iterator", 0)?;

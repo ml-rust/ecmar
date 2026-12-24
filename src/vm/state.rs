@@ -312,6 +312,39 @@ pub struct MemoryBreakdown {
     pub gc_count: u64,
 }
 
+/// Timing and root-count breakdown for a single minor garbage collection cycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MinorGcProfile {
+    /// Total wall time of the minor GC cycle in nanoseconds.
+    pub total_ns: u64,
+    /// Time spent gathering roots in nanoseconds.
+    pub roots_ns: u64,
+    /// Time spent inside `Heap::collect_minor_garbage` (remembered set + mark + sweep) in nanoseconds.
+    pub collect_ns: u64,
+    /// Time spent inside `finish_gc_sweep` (weak tables + dirty ICs) in nanoseconds.
+    pub finish_ns: u64,
+    /// Total number of root values pushed into the minor-GC root vector.
+    pub total_roots: usize,
+    /// Dirty `proto_str_cache` prototype rows visited.
+    pub dirty_str_cache_protos: usize,
+    /// Dirty `native_props` entries visited.
+    pub dirty_native_props: usize,
+    /// Dirty `native_protos` entries visited.
+    pub dirty_native_protos: usize,
+    /// Dirty `natives` entries visited.
+    pub dirty_natives: usize,
+    /// Root values contributed by `proto_str_cache`.
+    pub roots_proto_str_cache: usize,
+    /// Root values contributed by `native_props`.
+    pub roots_native_props: usize,
+    /// Root values contributed by `native_protos`.
+    pub roots_native_protos: usize,
+    /// Root values contributed by `natives`.
+    pub roots_natives: usize,
+    /// Number of young objects reclaimed by the cycle.
+    pub reclaimed: usize,
+}
+
 /// Configuration knobs for creating a [`Vm`] or [`Realm`](crate::runtime::Realm).
 pub struct VmConfig {
     /// Maximum heap limit in bytes, enforced at GC safepoints after collection.
@@ -785,6 +818,22 @@ pub struct Vm {
     pub(crate) ic_young_protos: Vec<u32>,
     /// Dedup bit-vec indexed by `proto_id` for [`Vm::ic_young_protos`].
     pub(crate) ic_young_seen: Vec<bool>,
+    /// Prototype IDs whose `proto_str_cache` row was written since the last GC.
+    pub(crate) dirty_str_cache_protos: Vec<u32>,
+    /// Dedup bit-vec indexed by `proto_id` for [`Vm::dirty_str_cache_protos`].
+    pub(crate) dirty_str_cache_seen: Vec<bool>,
+    /// Native function IDs whose `native_props` entry was written since the last GC.
+    pub(crate) dirty_native_props: Vec<u32>,
+    /// Dedup bit-vec indexed by `native_id` for [`Vm::dirty_native_props`].
+    pub(crate) dirty_native_props_seen: Vec<bool>,
+    /// Native function IDs whose `native_protos` entry was written since the last GC.
+    pub(crate) dirty_native_protos: Vec<u32>,
+    /// Dedup bit-vec indexed by `native_id` for [`Vm::dirty_native_protos`].
+    pub(crate) dirty_native_protos_seen: Vec<bool>,
+    /// Native function IDs whose `natives` entry was allocated or mutated since the last GC.
+    pub(crate) dirty_natives: Vec<u32>,
+    /// Dedup bit-vec indexed by `native_id` for [`Vm::dirty_natives`].
+    pub(crate) dirty_natives_seen: Vec<bool>,
     /// Global environment bindings.
     pub(crate) globals: FxHashMap<String, JsValue>,
     /// Top-level script `const` binding names.
@@ -1251,6 +1300,14 @@ impl Vm {
             proto_external_bytes: Vec::new(),
             ic_young_protos: Vec::new(),
             ic_young_seen: Vec::new(),
+            dirty_str_cache_protos: Vec::new(),
+            dirty_str_cache_seen: Vec::new(),
+            dirty_native_props: Vec::new(),
+            dirty_native_props_seen: Vec::new(),
+            dirty_native_protos: Vec::new(),
+            dirty_native_protos_seen: Vec::new(),
+            dirty_natives: Vec::new(),
+            dirty_natives_seen: Vec::new(),
             globals: FxHashMap::default(),
             global_consts: crate::fxhash::FxHashSet::default(),
             global_lex_decls: crate::fxhash::FxHashSet::default(),
@@ -1705,6 +1762,82 @@ impl Vm {
         if !self.ic_young_seen[idx] {
             self.ic_young_seen[idx] = true;
             self.ic_young_protos.push(proto_id);
+        }
+    }
+
+    /// Marks `proto_id` as having a `proto_str_cache` row written since the last GC.
+    #[inline]
+    pub(crate) fn mark_str_cache_dirty(&mut self, proto_id: u32) {
+        let idx = proto_id as usize;
+        if idx >= self.dirty_str_cache_seen.len() {
+            self.dirty_str_cache_seen.resize(idx + 1, false);
+        }
+        if !self.dirty_str_cache_seen[idx] {
+            self.dirty_str_cache_seen[idx] = true;
+            self.dirty_str_cache_protos.push(proto_id);
+        }
+    }
+
+    /// Marks `native_id` as having a `native_props` entry written since the last GC.
+    #[inline]
+    pub(crate) fn mark_native_prop_dirty(&mut self, native_id: u32) {
+        let idx = native_id as usize;
+        if idx >= self.dirty_native_props_seen.len() {
+            self.dirty_native_props_seen.resize(idx + 1, false);
+        }
+        if !self.dirty_native_props_seen[idx] {
+            self.dirty_native_props_seen[idx] = true;
+            self.dirty_native_props.push(native_id);
+        }
+    }
+
+    /// Marks `native_id` as having a `native_protos` entry written since the last GC.
+    #[inline]
+    pub(crate) fn mark_native_proto_dirty(&mut self, native_id: u32) {
+        let idx = native_id as usize;
+        if idx >= self.dirty_native_protos_seen.len() {
+            self.dirty_native_protos_seen.resize(idx + 1, false);
+        }
+        if !self.dirty_native_protos_seen[idx] {
+            self.dirty_native_protos_seen[idx] = true;
+            self.dirty_native_protos.push(native_id);
+        }
+    }
+
+    /// Marks `native_id` as having a `natives` entry allocated or mutated since the last GC.
+    #[inline]
+    pub(crate) fn mark_native_dirty(&mut self, native_id: u32) {
+        let idx = native_id as usize;
+        if idx >= self.dirty_natives_seen.len() {
+            self.dirty_natives_seen.resize(idx + 1, false);
+        }
+        if !self.dirty_natives_seen[idx] {
+            self.dirty_natives_seen[idx] = true;
+            self.dirty_natives.push(native_id);
+        }
+    }
+
+    /// Clears all minor-GC dirty root lists after a minor or full GC completes.
+    fn clear_minor_root_dirty(&mut self) {
+        for pid in self.dirty_str_cache_protos.drain(..) {
+            if let Some(flag) = self.dirty_str_cache_seen.get_mut(pid as usize) {
+                *flag = false;
+            }
+        }
+        for nid in self.dirty_native_props.drain(..) {
+            if let Some(flag) = self.dirty_native_props_seen.get_mut(nid as usize) {
+                *flag = false;
+            }
+        }
+        for nid in self.dirty_native_protos.drain(..) {
+            if let Some(flag) = self.dirty_native_protos_seen.get_mut(nid as usize) {
+                *flag = false;
+            }
+        }
+        for nid in self.dirty_natives.drain(..) {
+            if let Some(flag) = self.dirty_natives_seen.get_mut(nid as usize) {
+                *flag = false;
+            }
         }
     }
 
@@ -3106,6 +3239,7 @@ impl Vm {
             None => {
                 let h = self.heap.alloc_object(self.object_proto)?;
                 self.native_props.insert(native_id, h);
+                self.mark_native_prop_dirty(native_id);
                 self.bump_proto_epoch();
                 h
             }
@@ -3131,11 +3265,13 @@ impl Vm {
                 && matches!(slot, NativeCallable::Dead)
             {
                 *slot = callable;
+                self.mark_native_dirty(id);
                 return Ok(crate::heap::NativeFnId(id));
             }
         }
         let id = u32::try_from(self.natives.len()).map_err(|_| EcmaError::OutOfMemory)?;
         self.natives.push(callable);
+        self.mark_native_dirty(id);
         Ok(crate::heap::NativeFnId(id))
     }
 
@@ -3865,6 +4001,7 @@ impl Vm {
                 }
                 let bag = self.heap.alloc_object(self.object_proto)?;
                 self.native_props.insert(nid, bag);
+                self.mark_native_prop_dirty(nid);
                 if self.heap.is_prototype_cell(obj) {
                     self.heap.mark_as_prototype(bag);
                 }
@@ -4533,10 +4670,13 @@ impl Vm {
         if include_proto_caches {
             // Minor GC: `NativeCallable::Bound` is immutable and traced from young
             // `HeapObject::NativeFn` slots, while mutable `HostCtor.prototype`,
-            // `native_props`, and `native_protos` remain rooted until major GC.
-            for native in &self.natives {
-                if let NativeCallable::HostCtor { prototype, .. }
-                | NativeCallable::BuiltinCtor { prototype, .. } = native
+            // `native_props`, and `native_protos` only need scanning when written
+            // since the last GC.
+            for &id in &self.dirty_natives {
+                if let Some(
+                    NativeCallable::HostCtor { prototype, .. }
+                    | NativeCallable::BuiltinCtor { prototype, .. },
+                ) = self.natives.get(id as usize)
                 {
                     f("natives", JsValue::from_handle(*prototype));
                 }
@@ -4591,11 +4731,15 @@ impl Vm {
             f("protos", JsValue::from_handle(proto));
         }
         if include_proto_caches {
-            for bag in self.native_props.values() {
-                f("native_props", JsValue::from_handle(*bag));
+            for &id in &self.dirty_native_props {
+                if let Some(&bag) = self.native_props.get(&id) {
+                    f("native_props", JsValue::from_handle(bag));
+                }
             }
-            for proto in self.native_protos.values() {
-                f("native_protos", JsValue::from_handle(*proto));
+            for &id in &self.dirty_native_protos {
+                if let Some(&proto) = self.native_protos.get(&id) {
+                    f("native_protos", JsValue::from_handle(proto));
+                }
             }
         }
         for s in self.typeof_strings.iter().copied().flatten() {
@@ -4608,9 +4752,11 @@ impl Vm {
             for tpl in self.template_cache.values() {
                 f("template_cache", JsValue::from_handle(*tpl));
             }
-            for proto_strs in &self.proto_str_cache {
-                for s in proto_strs.iter().copied().flatten() {
-                    f("proto_str_cache", JsValue::from_handle(s));
+            for &pid in &self.dirty_str_cache_protos {
+                if let Some(row) = self.proto_str_cache.get(pid as usize) {
+                    for s in row.iter().copied().flatten() {
+                        f("proto_str_cache", JsValue::from_handle(s));
+                    }
                 }
             }
         }
@@ -4868,6 +5014,7 @@ impl Vm {
                             self.native_null_protos.remove(&nid);
                         } else if let Some(p) = snap.proto {
                             self.native_protos.insert(nid, p);
+                            self.mark_native_proto_dirty(nid);
                             self.native_null_protos.remove(&nid);
                         } else {
                             self.native_protos.remove(&nid);
@@ -5595,6 +5742,7 @@ impl Vm {
         }
         ic_young.clear();
         self.ic_young_protos = ic_young;
+        self.clear_minor_root_dirty();
         if cleared_proto_ic {
             self.bump_proto_epoch();
         }
@@ -5845,6 +5993,9 @@ impl Vm {
             }
             if self.ic_young_seen.len() > new_len {
                 self.ic_young_seen.truncate(new_len);
+            }
+            if self.dirty_str_cache_seen.len() > new_len {
+                self.dirty_str_cache_seen.truncate(new_len);
             }
             #[cfg(feature = "jit")]
             {
@@ -6129,6 +6280,71 @@ impl Vm {
         } else {
             self.collect_garbage_with_reason(reason)
         }
+    }
+
+    /// Runs a single minor GC (when GC is enabled) and returns a timing and root-count breakdown.
+    pub fn minor_gc_profile_once(&mut self) -> Option<MinorGcProfile> {
+        if self.heap.max_heap_bytes() == 0 {
+            return None;
+        }
+        self.record_gc_reason(GcReason::Embedder);
+        let dirty_str_cache_protos = self.dirty_str_cache_protos.len();
+        let dirty_native_props = self.dirty_native_props.len();
+        let dirty_native_protos = self.dirty_native_protos.len();
+        let dirty_natives = self.dirty_natives.len();
+
+        let t0 = std::time::Instant::now();
+        let mut roots = std::mem::take(&mut self.gc_roots_scratch);
+        roots.clear();
+        let mut roots_proto_str_cache = 0usize;
+        let mut roots_native_props = 0usize;
+        let mut roots_native_protos = 0usize;
+        let mut roots_natives = 0usize;
+        self.visit_gc_roots(true, |group, v| {
+            match group {
+                "proto_str_cache" => roots_proto_str_cache += 1,
+                "native_props" => roots_native_props += 1,
+                "native_protos" => roots_native_protos += 1,
+                "natives" => roots_natives += 1,
+                _ => {}
+            }
+            roots.push(v);
+        });
+        let total_roots = roots.len();
+        let t1 = std::time::Instant::now();
+        self.sync_and_clear_fast_array_iters();
+        let reclaimed = self.heap.collect_minor_garbage(
+            &roots,
+            &self.array_props,
+            &self.natives,
+            &self.regexp_match_slots,
+        );
+        let t2 = std::time::Instant::now();
+        roots.clear();
+        self.gc_roots_scratch = roots;
+        self.finish_gc_sweep(Vec::new(), true);
+        let t3 = std::time::Instant::now();
+
+        let to_ns = |d: std::time::Duration| d.as_nanos().min(u64::MAX as u128) as u64;
+        let total_ns = to_ns(t3.duration_since(t0));
+        self.stats.gc_minor_count = self.stats.gc_minor_count.saturating_add(1);
+        self.stats.gc_minor_time_ns = self.stats.gc_minor_time_ns.saturating_add(total_ns);
+        Some(MinorGcProfile {
+            total_ns,
+            roots_ns: to_ns(t1.duration_since(t0)),
+            collect_ns: to_ns(t2.duration_since(t1)),
+            finish_ns: to_ns(t3.duration_since(t2)),
+            total_roots,
+            dirty_str_cache_protos,
+            dirty_native_props,
+            dirty_native_protos,
+            dirty_natives,
+            roots_proto_str_cache,
+            roots_native_props,
+            roots_native_protos,
+            roots_natives,
+            reclaimed,
+        })
     }
 
     /// Reclaims dead and cold executable JIT code when the code cache is full or above 3/4.
@@ -6504,6 +6720,7 @@ impl Vm {
             row.resize(const_len, None);
         }
         row[c_idx] = Some(handle);
+        self.mark_str_cache_dirty(proto_id);
         Ok(handle)
     }
 

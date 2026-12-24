@@ -444,6 +444,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
             None => {
                 let h = vm.heap.alloc_object(vm.object_proto)?;
                 vm.native_props.insert(nid, h);
+                vm.mark_native_prop_dirty(nid);
                 vm.bump_proto_epoch();
                 h
             }
@@ -467,6 +468,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
             None => {
                 let h = vm.heap.alloc_object(vm.object_proto)?;
                 vm.native_props.insert(nid, h);
+                vm.mark_native_prop_dirty(nid);
                 vm.bump_proto_epoch();
                 h
             }
@@ -572,6 +574,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let sub_nid = vm.heap.native_fn(sub_ctor).map(|id| id.0);
         if let Some(nid) = sub_nid {
             vm.native_protos.insert(nid, err_ctor);
+            vm.mark_native_proto_dirty(nid);
             set_ctor_proto(vm, nid, sub_proto)?;
             set_ctor_meta(vm, nid, name, 1)?;
         }
@@ -609,6 +612,7 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         let sub_nid = vm.heap.native_fn(sub_ctor).map(|id| id.0);
         if let Some(nid) = sub_nid {
             vm.native_protos.insert(nid, err_ctor);
+            vm.mark_native_proto_dirty(nid);
             set_ctor_proto(vm, nid, sub_proto)?;
             set_ctor_meta(vm, nid, name, len)?;
         }

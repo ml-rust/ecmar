@@ -58,6 +58,7 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
         ctor: proxy_ctor,
         prototype: object_proto,
     });
+    vm.mark_native_dirty(proxy_ctor_id.0);
     let proxy_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(proxy_ctor_id))?);
     set_fn_meta(vm, proxy_ctor, "Proxy", 2)?;
     if let Some(h) = proxy_ctor.as_handle() {

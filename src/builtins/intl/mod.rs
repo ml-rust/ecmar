@@ -144,6 +144,7 @@ pub(crate) fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32)
         None => {
             let b = vm.heap.alloc_object(vm.object_proto)?;
             vm.native_props.insert(nid, b);
+            vm.mark_native_prop_dirty(nid);
             vm.bump_proto_epoch();
             b
         }
@@ -295,6 +296,7 @@ where
         ctor: Box::new(ctor),
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor_val = JsValue::from_handle(ctor_h);
     let ctor_len = match name {

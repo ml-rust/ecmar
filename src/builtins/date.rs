@@ -489,6 +489,7 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
         ctor: date_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let statics: [(&str, i32, crate::vm::BuiltinFn); 3] = [
         ("now", 0, |_vm, _, _| Ok(JsValue::from_f64(now_ms()))),

@@ -510,6 +510,7 @@ fn install_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()>
         ctor: ds_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     attach_proto_and_ctor(vm, ctor_handle, proto, "DisposableStack", 0)?;
     vm.globals
@@ -731,6 +732,7 @@ fn install_async_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResu
         ctor: ads_ctor,
         prototype: proto,
     });
+    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     attach_proto_and_ctor(vm, ctor_handle, proto, "AsyncDisposableStack", 0)?;
     vm.globals.insert(

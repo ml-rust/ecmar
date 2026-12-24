@@ -40,6 +40,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
         None => {
             let h = vm.heap.alloc_object(vm.object_proto)?;
             vm.native_props.insert(nid, h);
+            vm.mark_native_prop_dirty(nid);
             vm.bump_proto_epoch();
             h
         }

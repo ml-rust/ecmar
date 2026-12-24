@@ -17,6 +17,7 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
             ctor: function_ctor,
             prototype: fn_proto,
         });
+        vm.mark_native_dirty(id.0);
         JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?)
     } else {
         vm.alloc_builtin(function_ctor)?
