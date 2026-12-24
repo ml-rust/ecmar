@@ -7523,6 +7523,9 @@ impl Vm {
                     && !*flag
                 {
                     *flag = true;
+                    if let Some(row) = self.proto_str_cache.get_mut(idx) {
+                        row.fill(None);
+                    }
                     pin_stack.push(pid);
                 }
             }
@@ -7536,6 +7539,9 @@ impl Vm {
                             && !*flag
                         {
                             *flag = true;
+                            if let Some(row) = self.proto_str_cache.get_mut(child as usize) {
+                                row.fill(None);
+                            }
                             pin_stack.push(child);
                         }
                     }
@@ -9140,7 +9146,10 @@ mod tests {
 
     #[test]
     fn major_gc_reuses_native_slots_and_truncates_trailing_dead_protos() -> EcmaResult<()> {
-        let mut realm = crate::Realm::new()?;
+        let mut realm = crate::Realm::with_config(VmConfig {
+            max_script_cache_bytes: Some(0),
+            ..VmConfig::default()
+        })?;
         realm.vm_mut().collect_garbage();
         let base_protos = realm.vm().protos.len();
         let base_natives = realm.vm().natives.len();

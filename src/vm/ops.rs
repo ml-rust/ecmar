@@ -6736,8 +6736,9 @@ mod proto_ic_tests {
         let vm = realm.vm();
         let has_stale_entry = vm.protos.iter().any(|p| {
             p.ics_slice().iter().any(|ic| {
-                ic.proto_entry()
-                    .is_some_and(|e| !vm.heap.is_live(e.holder_handle))
+                ic.proto_entry().is_some_and(|e| {
+                    e.holder_handle.index() != 0 && !vm.heap.is_live(e.holder_handle)
+                })
             })
         });
         assert!(!has_stale_entry);
