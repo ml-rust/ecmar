@@ -1471,7 +1471,7 @@ struct IrState<'a> {
     cur_proto_epoch: u64,
     current_deopt_rewind_pc: Cell<Option<u32>>,
     boxed_mask: Vec<bool>,
-    live_at: Vec<u64>,
+    live_at: Vec<RegSet>,
     sigs: HelperSigs,
     has_native_floor: bool,
     has_fuel_limit: bool,
@@ -1528,8 +1528,8 @@ impl<'a> IrState<'a> {
         )
     }
 
-    fn live_mask(&self, pc: u32) -> u64 {
-        self.live_at.get(pc as usize).copied().unwrap_or(0)
+    fn live_mask(&self, pc: u32) -> &RegSet {
+        self.live_at.get(pc as usize).unwrap_or(&EMPTY_REG_SET)
     }
 
     fn flush_fuel(&self, builder: &mut FunctionBuilder<'_>) {
@@ -1700,9 +1700,9 @@ impl<'a> IrState<'a> {
     fn collect_flush_vals(
         &self,
         builder: &mut FunctionBuilder<'_>,
-        mask: u64,
+        mask: &RegSet,
     ) -> Vec<(u16, DeoptRegVal)> {
-        if mask == 0 {
+        if mask.is_empty() {
             return Vec::new();
         }
         let active_i32 = self.active_i32_mask.get();
@@ -1713,19 +1713,19 @@ impl<'a> IrState<'a> {
             let Some(var) = maybe_var else {
                 continue;
             };
-            if r < 64
-                && (mask & (1u64 << r)) != 0
-                && !self.boxed_mask.get(r).copied().unwrap_or(false)
-            {
-                let drv = if (active_i32 & (1u64 << r)) != 0
+            if mask.contains(r) && !self.boxed_mask.get(r).copied().unwrap_or(false) {
+                let drv = if r < 64
+                    && (active_i32 & (1u64 << r)) != 0
                     && let Some(i32_var) = self.i32_vars.get(r).copied().flatten()
                 {
                     DeoptRegVal::I32(builder.use_var(i32_var))
-                } else if (active_f64 & (1u64 << r)) != 0
+                } else if r < 64
+                    && (active_f64 & (1u64 << r)) != 0
                     && let Some(f64_var) = self.f64_vars.get(r).copied().flatten()
                 {
                     DeoptRegVal::F64(builder.use_var(f64_var))
-                } else if (local_f64_dirty & (1u64 << r)) != 0
+                } else if r < 64
+                    && (local_f64_dirty & (1u64 << r)) != 0
                     && let Some(fv) = self.local_f64[r].get()
                 {
                     DeoptRegVal::LocalF64(fv)
@@ -1765,7 +1765,7 @@ impl<'a> IrState<'a> {
         &self,
         builder: &mut FunctionBuilder<'_>,
         target_pc: u32,
-        mask: u64,
+        mask: &RegSet,
         dest_block: Block,
         cache: &std::cell::RefCell<
             std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>,
@@ -2092,7 +2092,7 @@ impl<'a> IrState<'a> {
         Some(())
     }
 
-    fn emit_flush_regs(&self, builder: &mut FunctionBuilder<'_>, mask: u64) {
+    fn emit_flush_regs(&self, builder: &mut FunctionBuilder<'_>, mask: &RegSet) {
         let vals = self.collect_flush_vals(builder, mask);
         self.emit_flush_reg_vals(builder, &vals);
     }
@@ -2157,7 +2157,9 @@ impl<'a> IrState<'a> {
             self.jump_deopt(builder, pc);
             return;
         }
-        self.emit_flush_regs(builder, self.live_mask(pc) & !reg_bit(reg));
+        let mut mask = self.live_mask(pc).clone();
+        mask.remove(reg as usize);
+        self.emit_flush_regs(builder, &mask);
         let regs_ptr = builder.ins().load(
             self.ptr_ty,
             MemFlagsData::trusted(),
@@ -2673,29 +2675,200 @@ fn collect_block_starts(code: &[OpCode], osr_entry: Option<usize>) -> HashSet<us
     starts
 }
 
-fn reg_bit(reg: u16) -> u64 {
-    if (reg as usize) < 64 { 1u64 << reg } else { 0 }
+/// Compact arbitrary-length bitset for register liveness sets.
+///
+/// Inline storage covers registers `0..256` with zero heap allocation; larger
+/// frames spill to a `Box<[u64]>`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum RegSet {
+    Inline([u64; 4]),
+    Heap(Box<[u64]>),
 }
 
-fn reg_range_mask(start: u16, count: u16) -> u64 {
-    let mut m = 0u64;
-    for i in 0..count {
-        m |= reg_bit(start.saturating_add(i));
+static EMPTY_REG_SET: RegSet = RegSet::Inline([0; 4]);
+
+impl RegSet {
+    fn new(num_regs: usize) -> Self {
+        if num_regs <= 256 {
+            Self::Inline([0; 4])
+        } else {
+            Self::Heap(vec![0u64; num_regs.div_ceil(64)].into_boxed_slice())
+        }
     }
-    m
+
+    fn fill_all(num_regs: usize) -> Self {
+        let mut set = Self::new(num_regs);
+        let full_words = num_regs / 64;
+        let rem = num_regs % 64;
+        let words = set.words_mut();
+        for w in words.iter_mut().take(full_words) {
+            *w = u64::MAX;
+        }
+        if rem != 0
+            && let Some(w) = words.get_mut(full_words)
+        {
+            *w = (1u64 << rem) - 1;
+        }
+        set
+    }
+
+    #[inline]
+    fn words(&self) -> &[u64] {
+        match self {
+            Self::Inline(w) => w,
+            Self::Heap(w) => w,
+        }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(w) => w,
+            Self::Heap(w) => w,
+        }
+    }
+
+    #[inline]
+    fn low_u64(&self) -> u64 {
+        self.words().first().copied().unwrap_or(0)
+    }
+
+    fn clear(&mut self) {
+        self.words_mut().fill(0);
+    }
+
+    fn copy_from(&mut self, other: &RegSet) {
+        let src = other.words();
+        if src.len() > self.words().len() {
+            *self = other.clone();
+            return;
+        }
+        let dst = self.words_mut();
+        let n = src.len();
+        dst[..n].copy_from_slice(src);
+        dst[n..].fill(0);
+    }
+
+    fn ensure_word(&mut self, word: usize) {
+        if word < self.words().len() {
+            return;
+        }
+        let mut grown = vec![0u64; word + 1];
+        let old = self.words();
+        grown[..old.len()].copy_from_slice(old);
+        *self = Self::Heap(grown.into_boxed_slice());
+    }
+
+    fn insert(&mut self, r: usize) {
+        let word = r / 64;
+        self.ensure_word(word);
+        self.words_mut()[word] |= 1u64 << (r % 64);
+    }
+
+    fn insert_range(&mut self, start: u16, count: u16) {
+        for i in 0..count {
+            self.insert(start.saturating_add(i) as usize);
+        }
+    }
+
+    fn remove(&mut self, r: usize) {
+        let word = r / 64;
+        if let Some(w) = self.words_mut().get_mut(word) {
+            *w &= !(1u64 << (r % 64));
+        }
+    }
+
+    #[inline]
+    fn contains(&self, r: usize) -> bool {
+        self.words()
+            .get(r / 64)
+            .is_some_and(|&w| (w & (1u64 << (r % 64))) != 0)
+    }
+
+    fn union_with(&mut self, other: &RegSet) -> bool {
+        let src = other.words();
+        if let Some(max_nz) = src.iter().rposition(|&w| w != 0) {
+            self.ensure_word(max_nz);
+        }
+        let dst = self.words_mut();
+        let n = dst.len().min(src.len());
+        let mut changed = false;
+        for i in 0..n {
+            let next = dst[i] | src[i];
+            if next != dst[i] {
+                dst[i] = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn diff_with(&mut self, other: &RegSet) {
+        let dst = self.words_mut();
+        let src = other.words();
+        let n = dst.len().min(src.len());
+        for i in 0..n {
+            dst[i] &= !src[i];
+        }
+    }
+
+    fn intersect_with(&mut self, other: &RegSet) {
+        let dst = self.words_mut();
+        let src = other.words();
+        let n = dst.len().min(src.len());
+        for i in 0..n {
+            dst[i] &= src[i];
+        }
+        dst[n..].fill(0);
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words().iter().all(|&w| w == 0)
+    }
+
+    fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words()
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(wi, mut w)| {
+                std::iter::from_fn(move || {
+                    if w == 0 {
+                        None
+                    } else {
+                        let bit = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        Some(wi * 64 + bit)
+                    }
+                })
+            })
+    }
 }
 
-/// Returns `(use_mask, def_mask)` for a single bytecode instruction.
-/// Conservative fallback returns `(all_mask, 0)` so no live register or GC root
-/// can ever be dropped.
-fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
+/// Returns the maximum number of registers promoted to Cranelift SSA variables
+/// in large Tier-2 functions.
+///
+/// Temporary benchmark hook: `ECMAR_LARGE_FN_SSA_LIMIT` overrides the default
+/// (`64`); `0` disables the cap.
+const fn large_fn_ssa_limit() -> usize {
+    16
+}
+
+/// Populates `uses` and `defs` for a single bytecode instruction.
+/// Conservative fallback copies `all_mask` into `uses` so no live register or GC
+/// root can ever be dropped.
+fn op_use_def(op: OpCode, all_mask: &RegSet, uses: &mut RegSet, defs: &mut RegSet) {
     match op {
         OpCode::Nop
         | OpCode::Jump { .. }
         | OpCode::LoopBack { .. }
         | OpCode::ThrowTypeError { .. }
         | OpCode::PopTry
-        | OpCode::PopWith => (0, 0),
+        | OpCode::PopWith
+        | OpCode::PushContext { .. }
+        | OpCode::PopContext
+        | OpCode::CopyContext => {}
 
         OpCode::LoadConst { dst, .. }
         | OpCode::LoadSmi { dst, .. }
@@ -2711,7 +2884,9 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         | OpCode::GetTemplateObject { dst, .. }
         | OpCode::NewRegExp { dst, .. }
         | OpCode::MakeClosure { dst, .. }
-        | OpCode::ImportMeta { dst } => (0, reg_bit(dst)),
+        | OpCode::ImportMeta { dst } => {
+            defs.insert(dst as usize);
+        }
 
         OpCode::SetGlobal { src, .. }
         | OpCode::StoreCtx { src, .. }
@@ -2719,17 +2894,26 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         | OpCode::BindSuperThis { src }
         | OpCode::Return { src }
         | OpCode::Throw { src }
-        | OpCode::PushWith { obj: src } => (reg_bit(src), 0),
+        | OpCode::PushWith { obj: src }
+        | OpCode::JumpIfFalse { cond: src, .. }
+        | OpCode::JumpIfTrue { cond: src, .. }
+        | OpCode::JumpIfNullish { val: src, .. }
+        | OpCode::JumpIfUndef { val: src, .. } => {
+            uses.insert(src as usize);
+        }
 
-        OpCode::JumpIfFalse { cond, .. } | OpCode::JumpIfTrue { cond, .. } => (reg_bit(cond), 0),
-        OpCode::JumpIfNullish { val, .. } | OpCode::JumpIfUndef { val, .. } => (reg_bit(val), 0),
+        OpCode::IncLocal { dst } | OpCode::DecLocal { dst } => {
+            uses.insert(dst as usize);
+            defs.insert(dst as usize);
+        }
+        OpCode::PrepareIndexKey { obj, key } => {
+            uses.insert(obj as usize);
+            uses.insert(key as usize);
+            defs.insert(key as usize);
+        }
 
-        OpCode::IncLocal { dst } => (reg_bit(dst), reg_bit(dst)),
-        OpCode::DecLocal { dst } => (reg_bit(dst), reg_bit(dst)),
-        OpCode::ToNumeric { dst, src } => (reg_bit(src), reg_bit(dst)),
-        OpCode::PrepareIndexKey { obj, key } => (reg_bit(obj) | reg_bit(key), reg_bit(key)),
-
-        OpCode::Move { dst, src }
+        OpCode::ToNumeric { dst, src }
+        | OpCode::Move { dst, src }
         | OpCode::Neg { dst, src }
         | OpCode::Pos { dst, src }
         | OpCode::Not { dst, src }
@@ -2742,18 +2926,22 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
         | OpCode::ArraySlice { dst, arr: src, .. }
         | OpCode::GetIterator { dst, src, .. }
         | OpCode::Await { dst, src }
-        | OpCode::Yield { dst, src } => (reg_bit(src), reg_bit(dst)),
+        | OpCode::Yield { dst, src }
+        | OpCode::GetSuperBase { dst, home: src } => {
+            uses.insert(src as usize);
+            defs.insert(dst as usize);
+        }
         OpCode::ObjectKeys {
             dst,
             obj: src,
             snap,
         } => {
-            let defs = if snap == u16::MAX {
-                reg_bit(dst)
-            } else {
-                reg_bit(dst) | reg_bit(snap) | reg_bit(snap + 1)
-            };
-            (reg_bit(src), defs)
+            uses.insert(src as usize);
+            defs.insert(dst as usize);
+            if snap != u16::MAX {
+                defs.insert(snap as usize);
+                defs.insert(snap.saturating_add(1) as usize);
+            }
         }
         OpCode::ForInHasKey {
             dst,
@@ -2761,22 +2949,22 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             snap,
             key,
         } => {
-            let uses = if snap == u16::MAX {
-                reg_bit(obj) | reg_bit(key)
-            } else {
-                reg_bit(obj) | reg_bit(key) | reg_bit(snap) | reg_bit(snap + 1)
-            };
-            (uses, reg_bit(dst))
+            uses.insert(obj as usize);
+            uses.insert(key as usize);
+            if snap != u16::MAX {
+                uses.insert(snap as usize);
+                uses.insert(snap.saturating_add(1) as usize);
+            }
+            defs.insert(dst as usize);
         }
         OpCode::DynamicImport {
             dst, src, options, ..
         } => {
-            let uses = if options == u16::MAX {
-                reg_bit(src)
-            } else {
-                reg_bit(src) | reg_bit(options)
-            };
-            (uses, reg_bit(dst))
+            uses.insert(src as usize);
+            if options != u16::MAX {
+                uses.insert(options as usize);
+            }
+            defs.insert(dst as usize);
         }
 
         OpCode::SetPropIc { obj, val, .. }
@@ -2800,33 +2988,44 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             sub_ctor: obj,
             super_ctor: val,
         }
-        | OpCode::DefineObjectProto { obj, proto: val } => (reg_bit(obj) | reg_bit(val), 0),
-        OpCode::GetSuperBase { dst, home } => (reg_bit(home), reg_bit(dst)),
+        | OpCode::DefineObjectProto { obj, proto: val } => {
+            uses.insert(obj as usize);
+            uses.insert(val as usize);
+        }
         OpCode::GetSuperProp {
             dst,
             base,
             key,
             receiver,
-        } => (
-            reg_bit(base) | reg_bit(key) | reg_bit(receiver),
-            reg_bit(dst),
-        ),
+        } => {
+            uses.insert(base as usize);
+            uses.insert(key as usize);
+            uses.insert(receiver as usize);
+            defs.insert(dst as usize);
+        }
         OpCode::GetSuperPropIc {
             dst,
             home,
             receiver,
             ..
-        } => (reg_bit(home) | reg_bit(receiver), reg_bit(dst)),
+        } => {
+            uses.insert(home as usize);
+            uses.insert(receiver as usize);
+            defs.insert(dst as usize);
+        }
         OpCode::SetSuperProp {
             dst,
             base,
             key,
             val,
             receiver,
-        } => (
-            reg_bit(base) | reg_bit(key) | reg_bit(val) | reg_bit(receiver),
-            reg_bit(dst),
-        ),
+        } => {
+            uses.insert(base as usize);
+            uses.insert(key as usize);
+            uses.insert(val as usize);
+            uses.insert(receiver as usize);
+            defs.insert(dst as usize);
+        }
 
         OpCode::SetIndex { obj, key, val }
         | OpCode::AttachMethodKey {
@@ -2846,7 +3045,11 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             key,
             func: val,
             ..
-        } => (reg_bit(obj) | reg_bit(key) | reg_bit(val), 0),
+        } => {
+            uses.insert(obj as usize);
+            uses.insert(key as usize);
+            uses.insert(val as usize);
+        }
 
         OpCode::GetIndex { dst, obj, key }
         | OpCode::DeleteProp { dst, obj, key }
@@ -2859,34 +3062,136 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             dst,
             iter: obj,
             val: key,
-        } => (reg_bit(obj) | reg_bit(key), reg_bit(dst)),
+        }
+        | OpCode::Add {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::AddInt {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Sub {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Mul {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Div {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Mod {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Pow {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::BitAnd {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::BitOr {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::BitXor {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Shl {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Shr {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::UShr {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::EqEq {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::BangEq {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::StrictEq {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::StrictNe {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Lt {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::LessInt {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::LtEq {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Gt {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::GtEq {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::In {
+            dst,
+            a: obj,
+            b: key,
+        }
+        | OpCode::Instanceof {
+            dst,
+            a: obj,
+            b: key,
+        } => {
+            uses.insert(obj as usize);
+            uses.insert(key as usize);
+            defs.insert(dst as usize);
+        }
 
-        OpCode::Add { dst, a, b }
-        | OpCode::AddInt { dst, a, b }
-        | OpCode::Sub { dst, a, b }
-        | OpCode::Mul { dst, a, b }
-        | OpCode::Div { dst, a, b }
-        | OpCode::Mod { dst, a, b }
-        | OpCode::Pow { dst, a, b }
-        | OpCode::BitAnd { dst, a, b }
-        | OpCode::BitOr { dst, a, b }
-        | OpCode::BitXor { dst, a, b }
-        | OpCode::Shl { dst, a, b }
-        | OpCode::Shr { dst, a, b }
-        | OpCode::UShr { dst, a, b }
-        | OpCode::EqEq { dst, a, b }
-        | OpCode::BangEq { dst, a, b }
-        | OpCode::StrictEq { dst, a, b }
-        | OpCode::StrictNe { dst, a, b }
-        | OpCode::Lt { dst, a, b }
-        | OpCode::LessInt { dst, a, b }
-        | OpCode::LtEq { dst, a, b }
-        | OpCode::Gt { dst, a, b }
-        | OpCode::GtEq { dst, a, b }
-        | OpCode::In { dst, a, b }
-        | OpCode::Instanceof { dst, a, b } => (reg_bit(a) | reg_bit(b), reg_bit(dst)),
-
-        OpCode::NewArray { dst, start, count } => (reg_range_mask(start, count), reg_bit(dst)),
+        OpCode::NewArray { dst, start, count } => {
+            uses.insert_range(start, count);
+            defs.insert(dst as usize);
+        }
 
         OpCode::Call {
             dst,
@@ -2907,7 +3212,11 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             callee,
             base,
             argc,
-        } => (reg_bit(callee) | reg_range_mask(base, argc), reg_bit(dst)),
+        } => {
+            uses.insert(callee as usize);
+            uses.insert_range(base, argc);
+            defs.insert(dst as usize);
+        }
 
         OpCode::CallMethod {
             dst,
@@ -2923,10 +3232,12 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             callee,
             base,
             argc,
-        } => (
-            reg_bit(this_reg) | reg_bit(callee) | reg_range_mask(base, argc),
-            reg_bit(dst),
-        ),
+        } => {
+            uses.insert(this_reg as usize);
+            uses.insert(callee as usize);
+            uses.insert_range(base, argc);
+            defs.insert(dst as usize);
+        }
 
         OpCode::CallSpread {
             dst,
@@ -2942,7 +3253,11 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             dst,
             callee,
             args_arr,
-        } => (reg_bit(callee) | reg_bit(args_arr), reg_bit(dst)),
+        } => {
+            uses.insert(callee as usize);
+            uses.insert(args_arr as usize);
+            defs.insert(dst as usize);
+        }
 
         OpCode::CallMethodSpread {
             dst,
@@ -2955,32 +3270,31 @@ fn op_use_def(op: OpCode, all_mask: u64) -> (u64, u64) {
             this_reg,
             callee,
             args_arr,
-        } => (
-            reg_bit(this_reg) | reg_bit(callee) | reg_bit(args_arr),
-            reg_bit(dst),
-        ),
-
-        OpCode::PushTry { .. } | OpCode::EndFinally { .. } | OpCode::HasWithProp { .. } => {
-            (all_mask, 0)
+        } => {
+            uses.insert(this_reg as usize);
+            uses.insert(callee as usize);
+            uses.insert(args_arr as usize);
+            defs.insert(dst as usize);
         }
 
-        OpCode::PushContext { .. } | OpCode::PopContext | OpCode::CopyContext => (0, 0),
+        OpCode::PushTry { .. } | OpCode::EndFinally { .. } | OpCode::HasWithProp { .. } => {
+            let _ = uses.union_with(all_mask);
+        }
     }
 }
 
-/// Computes per-PC live-in register bitmasks via backward dataflow over the CFG.
-fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<u64> {
+/// Computes per-PC live-in register bitsets via backward dataflow over the CFG.
+fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<RegSet> {
     let n = code.len();
-    let all_mask = if reg_count >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << reg_count) - 1
-    };
+    let all_mask = RegSet::fill_all(reg_count);
     let mut use_def = Vec::with_capacity(n);
     for &op in code {
-        use_def.push(op_use_def(op, all_mask));
+        let mut uses = RegSet::new(reg_count);
+        let mut defs = RegSet::new(reg_count);
+        op_use_def(op, &all_mask, &mut uses, &mut defs);
+        use_def.push((uses, defs));
     }
-    let mut live_in = vec![0u64; n];
+    let mut live_in = vec![RegSet::new(reg_count); n];
     if n == 0 {
         return live_in;
     }
@@ -3006,16 +3320,17 @@ fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<u64> {
         }
     }
 
+    let mut next_in = RegSet::new(reg_count);
     let mut changed = true;
     while changed {
         changed = false;
         for pc in (0..n).rev() {
             let op = code[pc];
-            let mut live_out = 0u64;
+            next_in.clear();
             match op {
                 OpCode::Jump { target } | OpCode::LoopBack { target } => {
-                    if let Some(&t) = live_in.get(target as usize) {
-                        live_out |= t;
+                    if let Some(t) = live_in.get(target as usize) {
+                        let _ = next_in.union_with(t);
                     }
                 }
                 OpCode::Return { .. } | OpCode::Throw { .. } | OpCode::EndFinally { .. } => {}
@@ -3023,11 +3338,11 @@ fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<u64> {
                 | OpCode::JumpIfTrue { target, .. }
                 | OpCode::JumpIfNullish { target, .. }
                 | OpCode::JumpIfUndef { target, .. } => {
-                    if let Some(&fall) = live_in.get(pc + 1) {
-                        live_out |= fall;
+                    if let Some(fall) = live_in.get(pc + 1) {
+                        let _ = next_in.union_with(fall);
                     }
-                    if let Some(&t) = live_in.get(target as usize) {
-                        live_out |= t;
+                    if let Some(t) = live_in.get(target as usize) {
+                        let _ = next_in.union_with(t);
                     }
                 }
                 OpCode::PushTry {
@@ -3035,35 +3350,38 @@ fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<u64> {
                     finally_target,
                     ..
                 } => {
-                    if let Some(&fall) = live_in.get(pc + 1) {
-                        live_out |= fall;
+                    if let Some(fall) = live_in.get(pc + 1) {
+                        let _ = next_in.union_with(fall);
                     }
                     if catch_target != u32::MAX
-                        && let Some(&t) = live_in.get(catch_target as usize)
+                        && let Some(t) = live_in.get(catch_target as usize)
                     {
-                        live_out |= t;
+                        let _ = next_in.union_with(t);
                     }
                     if finally_target != u32::MAX
-                        && let Some(&t) = live_in.get(finally_target as usize)
+                        && let Some(t) = live_in.get(finally_target as usize)
                     {
-                        live_out |= t;
+                        let _ = next_in.union_with(t);
                     }
                 }
                 _ => {
-                    if let Some(&fall) = live_in.get(pc + 1) {
-                        live_out |= fall;
+                    if let Some(fall) = live_in.get(pc + 1) {
+                        let _ = next_in.union_with(fall);
                     }
                 }
             }
-            let (use_m, def_m) = use_def[pc];
+            let (use_m, def_m) = &use_def[pc];
+            next_in.diff_with(def_m);
+            let _ = next_in.union_with(use_m);
             // A throwing op never wrote its destination, so no def kills these.
-            let thrown = handlers[pc]
-                .iter()
-                .filter_map(|&t| live_in.get(t))
-                .fold(0, |acc, &m| acc | m);
-            let next_in = ((live_out & !def_m) | use_m | thrown) & all_mask;
+            for &t in &handlers[pc] {
+                if let Some(handler_live) = live_in.get(t) {
+                    let _ = next_in.union_with(handler_live);
+                }
+            }
+            next_in.intersect_with(&all_mask);
             if next_in != live_in[pc] {
-                live_in[pc] = next_in;
+                live_in[pc].copy_from(&next_in);
                 changed = true;
             }
         }
@@ -3142,54 +3460,71 @@ fn build_ir<'a>(
             .map(|_| Some(builder.declare_var(types::I64)))
             .collect()
     } else {
-        // Selective 16-reg SSA for large Tier-2 functions: promote the top 16
-        // unboxed registers (< 64 so u64 masks stay exact) by static loop read+write count.
-        let mut counts = [0u32; 64];
-        let mut in_loop = vec![false; proto.code.len()];
-        let mut has_loop = false;
-        for (pc, op) in proto.code.iter().enumerate() {
-            if let OpCode::LoopBack { target } = *op {
-                let start = (target as usize).min(pc);
-                for flag in in_loop.iter_mut().take(pc + 1).skip(start) {
-                    *flag = true;
+        // Selective SSA for large Tier-2 functions: promote the top `limit`
+        // unboxed registers across `0..reg_count` by static loop read+write count.
+        let limit = large_fn_ssa_limit();
+        if limit == usize::MAX {
+            (0..reg_count)
+                .map(|r| {
+                    if !boxed_mask.get(r).copied().unwrap_or(true) {
+                        Some(builder.declare_var(types::I64))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            let mut counts = vec![0u32; reg_count];
+            let mut in_loop = vec![false; proto.code.len()];
+            let mut has_loop = false;
+            for (pc, op) in proto.code.iter().enumerate() {
+                if let OpCode::LoopBack { target } = *op {
+                    let start = (target as usize).min(pc);
+                    for flag in in_loop.iter_mut().take(pc + 1).skip(start) {
+                        *flag = true;
+                    }
+                    has_loop = true;
                 }
-                has_loop = true;
             }
-        }
-        for (pc, op) in proto.code.iter().enumerate() {
-            if has_loop && !in_loop[pc] {
-                continue;
-            }
-            let (uses, defs) = op_use_def(*op, u64::MAX);
-            let mut m = uses | defs;
-            while m != 0 {
-                let r = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if r < reg_count && !boxed_mask.get(r).copied().unwrap_or(true) {
-                    counts[r] = counts[r].saturating_add(1);
+            let all_mask = RegSet::fill_all(reg_count);
+            let mut uses = RegSet::new(reg_count);
+            let mut defs = RegSet::new(reg_count);
+            for (pc, op) in proto.code.iter().enumerate() {
+                if has_loop && !in_loop[pc] {
+                    continue;
+                }
+                uses.clear();
+                defs.clear();
+                op_use_def(*op, &all_mask, &mut uses, &mut defs);
+                let _ = uses.union_with(&defs);
+                for r in uses.iter_ones() {
+                    if r < reg_count && !boxed_mask.get(r).copied().unwrap_or(true) {
+                        counts[r] = counts[r].saturating_add(1);
+                    }
                 }
             }
-        }
-        let mut ranked: Vec<(usize, u32)> = counts
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(_, c)| c > 0)
-            .collect();
-        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ranked.truncate(16);
-        let mut vars = vec![None; reg_count.min(64)];
-        for (r, _) in ranked {
-            if let Some(slot) = vars.get_mut(r) {
-                *slot = Some(builder.declare_var(types::I64));
+            let mut ranked: Vec<(usize, u32)> = counts
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, c)| c > 0)
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.truncate(limit);
+            let mut vars = vec![None; reg_count];
+            for (r, _) in ranked {
+                if let Some(slot) = vars.get_mut(r) {
+                    *slot = Some(builder.declare_var(types::I64));
+                }
             }
+            vars
         }
-        vars
     };
     let live_at = compute_liveness(&proto.code, reg_count);
+    let live_at_low: Vec<u64> = live_at.iter().map(RegSet::low_u64).collect();
     let ir_analysis = ir::analyze(
         proto,
-        &live_at,
+        &live_at_low,
         &boxed_mask,
         osr_entry,
         object_proto_clean && !is_large_fn,
@@ -3765,7 +4100,7 @@ fn build_ir<'a>(
                 .get(len_dst as usize)
                 .copied()
                 .unwrap_or(false)
-            && (dst == len_dst || (state.live_mask((idx + 2) as u32) & (1u64 << dst)) == 0)
+            && (dst == len_dst || !state.live_mask((idx + 2) as u32).contains(dst as usize))
         {
             block_terminated = emit_fused_string_slice_length(
                 builder,
@@ -3865,9 +4200,9 @@ fn build_ir<'a>(
                 .unwrap_or(false)
             && {
                 let live_after = state.live_mask((idx + 4) as u32);
-                (dst == cc_dst || (live_after & (1u64 << dst)) == 0)
-                    && (cc_callee == cc_dst || (live_after & (1u64 << cc_callee)) == 0)
-                    && (cc_arg == cc_dst || (live_after & (1u64 << cc_arg)) == 0)
+                (dst == cc_dst || !live_after.contains(dst as usize))
+                    && (cc_callee == cc_dst || !live_after.contains(cc_callee as usize))
+                    && (cc_arg == cc_dst || !live_after.contains(cc_arg as usize))
             }
         {
             block_terminated = emit_fused_string_char_at_char_code_at(
@@ -3903,8 +4238,8 @@ fn build_ir<'a>(
             && cond == dst
             && dst < 64
             && !state.boxed_mask.get(dst as usize).copied().unwrap_or(false)
-            && (state.live_mask((idx + 2) as u32) & (1u64 << dst)) == 0
-            && (state.live_mask(target) & (1u64 << dst)) == 0
+            && !state.live_mask((idx + 2) as u32).contains(dst as usize)
+            && !state.live_mask(target).contains(dst as usize)
         {
             state.flush_and_clear_local_f64(builder);
             let next_block = blocks.get(idx + 2).copied().flatten();
@@ -3939,8 +4274,8 @@ fn build_ir<'a>(
             && let Some(Constant::String(lit)) = proto.constants.get(usize::from(lit_idx))
             && {
                 let live_after = state.live_mask((idx + 3) as u32);
-                (t_reg == cmp_dst || t_reg >= 64 || (live_after & (1u64 << t_reg)) == 0)
-                    && (c_reg == cmp_dst || c_reg >= 64 || (live_after & (1u64 << c_reg)) == 0)
+                (t_reg == cmp_dst || t_reg >= 64 || !live_after.contains(t_reg as usize))
+                    && (c_reg == cmp_dst || c_reg >= 64 || !live_after.contains(c_reg as usize))
             }
         {
             block_terminated =
@@ -4413,7 +4748,10 @@ fn emit_op(
         _ => None,
     };
     if !matches!(op, OpCode::LoadSmi { .. }) {
-        let mut def_mask = op_use_def(op, 0).1;
+        let mut uses = RegSet::new(64);
+        let mut defs = RegSet::new(64);
+        op_use_def(op, &EMPTY_REG_SET, &mut uses, &mut defs);
+        let mut def_mask = defs.low_u64();
         while def_mask != 0 {
             let r = def_mask.trailing_zeros() as u16;
             def_mask &= def_mask - 1;
@@ -10545,8 +10883,10 @@ fn scan_block_max_const_ta_idx(
             | OpCode::Yield { .. }
             | OpCode::DynamicImport { .. } => break,
             _ => {
-                let (_, def_mask) = op_use_def(op, u64::MAX);
-                if (obj_reg as usize) < 64 && (def_mask & (1u64 << obj_reg)) != 0 {
+                let mut uses = RegSet::new(64);
+                let mut defs = RegSet::new(obj_reg as usize + 1);
+                op_use_def(op, &EMPTY_REG_SET, &mut uses, &mut defs);
+                if defs.contains(obj_reg as usize) {
                     break;
                 }
                 let is_pure_local = matches!(
@@ -10590,11 +10930,10 @@ fn scan_block_max_const_ta_idx(
                 if !is_pure_local {
                     break;
                 }
-                let mut m = def_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    const_smis[r] = None;
+                for r in defs.iter_ones() {
+                    if r < const_smis.len() {
+                        const_smis[r] = None;
+                    }
                 }
             }
         }
@@ -16714,15 +17053,15 @@ mod tests {
         ];
         let live = compute_liveness(&code, 5);
         // Before loop header (pc 4): r0, r1, r2 are live; r3 (dead) and r4 (clobbered) are not.
-        assert_eq!(live[4], (1 << 0) | (1 << 1) | (1 << 2));
+        assert_eq!(live[4].low_u64(), (1 << 0) | (1 << 1) | (1 << 2));
         // Before back-edge (pc 8): r0, r1, r2 are live across the back-edge.
-        assert_eq!(live[8], (1 << 0) | (1 << 1) | (1 << 2));
+        assert_eq!(live[8].low_u64(), (1 << 0) | (1 << 1) | (1 << 2));
         // Before JumpIfFalse (pc 7): r0, r1, r2, r4 are live.
-        assert_eq!(live[7], (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4));
+        assert_eq!(live[7].low_u64(), (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4));
         // Before Return (pc 9): only r0 is live.
-        assert_eq!(live[9], 1 << 0);
+        assert_eq!(live[9].low_u64(), 1 << 0);
         // r3 is never live anywhere.
-        assert!(live.iter().all(|&m| (m & (1 << 3)) == 0));
+        assert!(live.iter().all(|m| !m.contains(3)));
     }
 
     #[test]
@@ -16909,5 +17248,41 @@ mod tests {
             realm.stats().native_jit_executions > 0,
             "has_rest callee should execute in Cranelift JIT"
         );
+    }
+
+    #[test]
+    fn reg_set_inline_and_heap_ops() {
+        let mut a = RegSet::new(128);
+        assert!(a.is_empty());
+        a.insert(0);
+        a.insert(63);
+        a.insert(64);
+        a.insert(127);
+        assert!(a.contains(0));
+        assert!(a.contains(63));
+        assert!(a.contains(64));
+        assert!(a.contains(127));
+        assert!(!a.contains(65));
+        assert_eq!(a.iter_ones().collect::<Vec<_>>(), vec![0, 63, 64, 127]);
+        assert_eq!(a.low_u64(), (1u64 << 0) | (1u64 << 63));
+
+        let mut b = RegSet::new(300);
+        b.insert(64);
+        b.insert(260);
+        assert!(matches!(b, RegSet::Heap(_)));
+        assert!(a.union_with(&b));
+        assert!(!a.union_with(&b));
+        assert!(matches!(a, RegSet::Heap(_)));
+        assert!(a.contains(260));
+
+        a.diff_with(&b);
+        assert!(!a.contains(64));
+        assert!(!a.contains(260));
+        assert_eq!(a.iter_ones().collect::<Vec<_>>(), vec![0, 63, 127]);
+
+        a.remove(63);
+        assert_eq!(a.iter_ones().collect::<Vec<_>>(), vec![0, 127]);
+        a.intersect_with(&RegSet::fill_all(64));
+        assert_eq!(a.iter_ones().collect::<Vec<_>>(), vec![0]);
     }
 }

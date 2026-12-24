@@ -218,3 +218,36 @@ total;
     let expected = run_with_config(script, interp_cfg())?;
     assert_all_modes(script, &expected)
 }
+
+#[test]
+fn large_function_high_registers_across_helper_and_deopt() -> EcmaResult<()> {
+    let mut script = String::from(
+        "function helper(x) { return x + 1; }\n\
+         function big(n, flag) {\n",
+    );
+    // Declare 80 local variables so high locals occupy registers >= 64.
+    for i in 0..80 {
+        script.push_str(&format!("  let v{i} = {i};\n"));
+    }
+    script.push_str(
+        "  for (let i = 0; i < n; i++) {\n\
+           v70 = v70 + v71 + (i & 3);\n\
+           v72 = helper(v72);\n\
+           v75 = v75 + v79;\n\
+           if (flag && i === 150) {\n\
+             // Force a type change / deopt while high registers are live.\n\
+             v73 = 'deopt';\n\
+           }\n\
+           if (typeof v73 === 'string') {\n\
+             v74 = v74 + v73.length;\n\
+           } else {\n\
+             v74 = v74 + v73;\n\
+           }\n\
+         }\n\
+         return v0 + v63 + v64 + v70 + v71 + v72 + v74 + v75 + v79;\n\
+         }\n\
+         big(200, false) + ':' + big(200, true);\n",
+    );
+    let expected = run_with_config(&script, interp_cfg())?;
+    assert_all_modes(&script, &expected)
+}
