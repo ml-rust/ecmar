@@ -168,6 +168,7 @@ pub(super) fn guard_window_operands(
             object = builder.ins().band(object, other);
         }
         let deopt = builder.create_block();
+        builder.set_cold_block(deopt);
         let ok = builder.create_block();
         builder.ins().brif(object, deopt, &[], ok, &[]);
         builder.switch_to_block(deopt);
@@ -226,6 +227,7 @@ fn emit_call_spread(
     let args_v = state.read_reg(builder, args_arr, pc)?;
     if kind == SPREAD_CALL {
         let slow_blk = builder.create_block();
+        builder.set_cold_block(slow_blk);
         let done_blk = builder.create_block();
         let (slot_ptr, len_i32) =
             super::emit_load_dense_array_args(builder, state, args_v, true, slow_blk);
@@ -447,6 +449,7 @@ pub(super) fn emit_new_object(
     dst: u16,
 ) -> Option<bool> {
     let slow = builder.create_block();
+    builder.set_cold_block(slow);
     let done = builder.create_block();
     let val = emit_inline_object(builder, state, crate::shape::ShapeId::ROOT.0, &[], slow)?;
     builder.def_var(state.tmp_i64, val);
@@ -484,6 +487,9 @@ pub(super) fn emit_object_literal(
     let slot = state.lit_vals_slot?;
     let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
     let slow = builder.create_block();
+    if state.object_proto_clean {
+        builder.set_cold_block(slow);
+    }
     let done = builder.create_block();
 
     if state.object_proto_clean {
@@ -531,6 +537,7 @@ pub(super) fn emit_object_literal(
     )?;
     let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
     let bail = builder.create_block();
+    builder.set_cold_block(bail);
     let ok = builder.create_block();
     builder.ins().brif(is_empty, bail, &[], ok, &[]);
     builder.switch_to_block(bail);
@@ -578,6 +585,9 @@ fn emit_private(
         .map(|ic| ic.entries())
         .unwrap_or(&[]);
     let slow = builder.create_block();
+    if !entries.is_empty() {
+        builder.set_cold_block(slow);
+    }
     let done = builder.create_block();
 
     if entries.is_empty() {
@@ -631,9 +641,7 @@ fn emit_private(
                     builder.def_var(state.tmp_i64, v);
                 }
             }
-            let hits = builder.use_var(state.ic_hits_var);
-            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-            builder.def_var(state.ic_hits_var, hits_next);
+            state.bump_ic_hit(builder);
             builder.ins().jump(done, &[]);
             builder.switch_to_block(next_check);
         }
@@ -754,6 +762,7 @@ fn emit_object_keys(
     }
 
     let miss_blk = builder.create_block();
+    builder.set_cold_block(miss_blk);
     let done_blk = builder.create_block();
     builder.append_block_param(done_blk, types::I64);
     builder.append_block_param(done_blk, types::I64);
@@ -838,6 +847,7 @@ fn emit_for_in_has_key(
     let check_epoch_blk = builder.create_block();
     let hit_blk = builder.create_block();
     let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
     let done_blk = builder.create_block();
     builder.append_block_param(done_blk, types::I64);
 
@@ -914,6 +924,7 @@ fn emit_to_string(
         .ins()
         .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
     let slow = builder.create_block();
+    builder.set_cold_block(slow);
     let done = builder.create_block();
     builder.def_var(state.tmp_i64, v);
     builder.ins().brif(is_str, done, &[], slow, &[]);
@@ -950,6 +961,7 @@ fn emit_construct(
     }
 
     let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
     let check_target_blk = builder.create_block();
     let alloc_blk = builder.create_block();
     let call_blk = builder.create_block();
@@ -1109,6 +1121,7 @@ fn emit_iterator_next(
 
     let old = state.read_reg(builder, site.val_reg, pc)?;
     let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
     let unboxed_block = builder.create_block();
     builder.append_block_param(unboxed_block, types::I64);
     builder.append_block_param(unboxed_block, types::I8);
@@ -1257,6 +1270,7 @@ fn emit_iterator_next(
         .ins()
         .icmp_imm_s(IntCC::Equal, status, i64::from(ITER_STEP_OBJECT));
     let slow_unboxed_block = builder.create_block();
+    builder.set_cold_block(slow_unboxed_block);
     builder
         .ins()
         .brif(is_object, object_block, &[], slow_unboxed_block, &[]);

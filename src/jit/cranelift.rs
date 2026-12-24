@@ -12,8 +12,8 @@ use std::sync::Arc;
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot, StackSlotData,
-    StackSlotKind, Value, types,
+    AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot,
+    StackSlotData, StackSlotKind, Value, types,
 };
 use cranelift_codegen::isa::{self, CallConv, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -1474,9 +1474,7 @@ struct IrState<'a> {
     is_large_fn: bool,
     args_slot: Option<StackSlot>,
     lit_vals_slot: Option<StackSlot>,
-    resume_pc_var: Variable,
     fuel_var: Variable,
-    ic_hits_var: Variable,
     tmp_f64_a: Variable,
     tmp_f64_b: Variable,
     tmp_bool: Variable,
@@ -1501,11 +1499,6 @@ impl<'a> IrState<'a> {
             self.helpers_ptr,
             offset as i32,
         )
-    }
-
-    fn set_resume_pc(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
-        let v = builder.ins().iconst(types::I32, i64::from(pc));
-        builder.def_var(self.resume_pc_var, v);
     }
 
     fn live_mask(&self, pc: u32) -> u64 {
@@ -1593,19 +1586,33 @@ impl<'a> IrState<'a> {
         )
     }
 
-    fn flush_exit_state(&self, builder: &mut FunctionBuilder<'_>) {
-        self.flush_fuel(builder);
-        let hits = builder.use_var(self.ic_hits_var);
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            hits,
-            self.ctx_ptr,
-            offset_of!(JitContext, ic_hits) as i32,
-        );
+    #[inline]
+    fn bump_ic_hit(&self, builder: &mut FunctionBuilder<'_>) {
+        #[cfg(test)]
+        {
+            let hits = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, ic_hits) as i32,
+            );
+            let hits_next = builder.ins().iadd_imm_s(hits, 1);
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                hits_next,
+                self.ctx_ptr,
+                offset_of!(JitContext, ic_hits) as i32,
+            );
+        }
+        #[cfg(not(test))]
+        let _ = builder;
     }
 
-    fn store_resume_pc(&self, builder: &mut FunctionBuilder<'_>) {
-        let pc = builder.use_var(self.resume_pc_var);
+    fn flush_exit_state(&self, builder: &mut FunctionBuilder<'_>) {
+        self.flush_fuel(builder);
+    }
+
+    fn store_resume_pc(&self, builder: &mut FunctionBuilder<'_>, pc: Value) {
         builder.ins().store(
             MemFlagsData::trusted(),
             pc,
@@ -1617,8 +1624,10 @@ impl<'a> IrState<'a> {
     fn jump_deopt(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
         let target_pc = self.current_deopt_rewind_pc.get().unwrap_or(pc);
         self.emit_flush_regs(builder, self.live_mask(target_pc));
-        self.set_resume_pc(builder, target_pc);
-        builder.ins().jump(self.bailout_block, &[]);
+        let pc_v = builder.ins().iconst(types::I32, i64::from(target_pc));
+        builder
+            .ins()
+            .jump(self.bailout_block, &[BlockArg::Value(pc_v)]);
     }
 
     fn check_helper_error(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
@@ -1630,12 +1639,15 @@ impl<'a> IrState<'a> {
         );
         let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
         let err_prep = builder.create_block();
+        builder.set_cold_block(err_prep);
         let ok = builder.create_block();
         builder.ins().brif(is_err, err_prep, &[], ok, &[]);
         builder.switch_to_block(err_prep);
         self.emit_flush_regs(builder, self.live_mask(pc));
-        self.set_resume_pc(builder, pc);
-        builder.ins().jump(self.error_block, &[]);
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        builder
+            .ins()
+            .jump(self.error_block, &[BlockArg::Value(pc_v)]);
         builder.switch_to_block(ok);
     }
 
@@ -1848,6 +1860,7 @@ impl<'a> IrState<'a> {
             let is_i = self.is_int(builder, val);
             let ok_blk = builder.create_block();
             let deopt_here = builder.create_block();
+            builder.set_cold_block(deopt_here);
             builder.ins().brif(is_i, ok_blk, &[], deopt_here, &[]);
             builder.switch_to_block(deopt_here);
             self.deopt_with_result(builder, reg, val, pc);
@@ -1988,8 +2001,10 @@ impl<'a> IrState<'a> {
         builder
             .ins()
             .store(MemFlagsData::trusted(), val, regs_ptr, i32::from(reg) * 8);
-        self.set_resume_pc(builder, pc);
-        builder.ins().jump(self.bailout_block, &[]);
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        builder
+            .ins()
+            .jump(self.bailout_block, &[BlockArg::Value(pc_v)]);
     }
 
     /// Branches on whether `val` is a number, defining `out_var` when it is.
@@ -2006,6 +2021,7 @@ impl<'a> IrState<'a> {
         let not_int_blk = builder.create_block();
         let f64_blk = builder.create_block();
         let deopt_here = builder.create_block();
+        builder.set_cold_block(deopt_here);
         let cont = builder.create_block();
         builder.ins().brif(int_flag, int_blk, &[], not_int_blk, &[]);
 
@@ -2116,7 +2132,9 @@ impl<'a> IrState<'a> {
         let f64_blk = builder.create_block();
         let f64_fast = builder.create_block();
         let f64_slow = builder.create_block();
+        builder.set_cold_block(f64_slow);
         let deopt_here = builder.create_block();
+        builder.set_cold_block(deopt_here);
         let done = builder.create_block();
         let out_param = builder.append_block_param(done, types::I32);
 
@@ -2162,6 +2180,7 @@ impl<'a> IrState<'a> {
     fn f64_to_i32_untagged(&self, builder: &mut FunctionBuilder<'_>, f: Value) -> Value {
         let f64_fast = builder.create_block();
         let f64_slow = builder.create_block();
+        builder.set_cold_block(f64_slow);
         let done = builder.create_block();
         let out_param = builder.append_block_param(done, types::I32);
 
@@ -2219,6 +2238,7 @@ impl<'a> IrState<'a> {
         let c_f64 = builder.create_block();
         let f64_blk = builder.create_block();
         let deopt_here = builder.create_block();
+        builder.set_cold_block(deopt_here);
 
         let is_i = self.is_int(builder, val);
         builder.ins().brif(is_i, int_blk, &[], c_bool, &[]);
@@ -2774,8 +2794,14 @@ fn build_ir<'a>(
     builder.append_block_params_for_function_params(entry_block);
 
     let fuel_exhausted_block = builder.create_block();
+    builder.append_block_param(fuel_exhausted_block, types::I32);
+    builder.set_cold_block(fuel_exhausted_block);
     let bailout_block = builder.create_block();
+    builder.append_block_param(bailout_block, types::I32);
+    builder.set_cold_block(bailout_block);
     let error_block = builder.create_block();
+    builder.append_block_param(error_block, types::I32);
+    builder.set_cold_block(error_block);
 
     let mut starts = collect_block_starts(&proto.code, osr_entry);
     // A built-in iterator jumps past the two property reads of a `for-of` head.
@@ -2909,9 +2935,7 @@ fn build_ir<'a>(
         }
         hoisted_ta_vars.push(loop_tas);
     }
-    let resume_pc_var = builder.declare_var(types::I32);
     let fuel_var = builder.declare_var(types::I64);
-    let ic_hits_var = builder.declare_var(types::I64);
     let tmp_f64_a = builder.declare_var(types::F64);
     let tmp_f64_b = builder.declare_var(types::F64);
     let tmp_bool = builder.declare_var(types::I8);
@@ -2972,10 +2996,6 @@ fn build_ir<'a>(
 
     let sigs = HelperSigs::import_all(builder, ptr_ty, call_conv);
     let undef_const = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-    let zero_pc = builder
-        .ins()
-        .iconst(types::I32, osr_entry.unwrap_or(0) as i64);
-    builder.def_var(resume_pc_var, zero_pc);
     let fuel_init = builder.ins().load(
         types::I64,
         MemFlagsData::trusted(),
@@ -2983,13 +3003,6 @@ fn build_ir<'a>(
         offset_of!(JitContext, fuel) as i32,
     );
     builder.def_var(fuel_var, fuel_init);
-    let hits_init = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        offset_of!(JitContext, ic_hits) as i32,
-    );
-    builder.def_var(ic_hits_var, hits_init);
     let arena_base = builder.ins().load(
         ptr_ty,
         MemFlagsData::trusted(),
@@ -3084,9 +3097,7 @@ fn build_ir<'a>(
         is_large_fn,
         args_slot,
         lit_vals_slot,
-        resume_pc_var,
         fuel_var,
-        ic_hits_var,
         tmp_f64_a,
         tmp_f64_b,
         tmp_bool,
@@ -3131,6 +3142,7 @@ fn build_ir<'a>(
                 let is_i = state.is_int(builder, val);
                 let ok_blk = builder.create_block();
                 let deopt_blk = builder.create_block();
+                builder.set_cold_block(deopt_blk);
                 builder.ins().brif(is_i, ok_blk, &[], deopt_blk, &[]);
                 builder.switch_to_block(deopt_blk);
                 state.jump_deopt(builder, tloop.header as u32);
@@ -3201,6 +3213,7 @@ fn build_ir<'a>(
                 };
                 let val = builder.use_var(val_var);
                 let fail_blk = builder.create_block();
+                builder.set_cold_block(fail_blk);
                 let next_blk = builder.create_block();
                 let (_cell_off, hdr) =
                     emit_arena_kind_hdr(builder, &state, val, TYPED_ARRAY_HANDLE_PREFIX, fail_blk);
@@ -3262,24 +3275,27 @@ fn build_ir<'a>(
     }
 
     builder.switch_to_block(fuel_exhausted_block);
+    let fuel_pc = *builder.block_params(fuel_exhausted_block).first()?;
     state.flush_exit_state(builder);
-    state.store_resume_pc(builder);
+    state.store_resume_pc(builder, fuel_pc);
     let fuel_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_FUEL_EXHAUSTED));
     builder.ins().return_(&[fuel_code]);
 
     builder.switch_to_block(bailout_block);
+    let bail_pc = *builder.block_params(bailout_block).first()?;
     state.flush_exit_state(builder);
-    state.store_resume_pc(builder);
+    state.store_resume_pc(builder, bail_pc);
     let bail_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_BAILOUT));
     builder.ins().return_(&[bail_code]);
 
     builder.switch_to_block(error_block);
+    let err_pc = *builder.block_params(error_block).first()?;
     state.flush_exit_state(builder);
-    state.store_resume_pc(builder);
+    state.store_resume_pc(builder, err_pc);
     let err_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
@@ -4041,6 +4057,7 @@ fn emit_op(
             let check_key_bb = builder.create_block();
             let check_kind_bb = builder.create_block();
             let slow_bb = builder.create_block();
+            builder.set_cold_block(slow_bb);
             let done_bb = builder.create_block();
             builder
                 .ins()
@@ -4143,6 +4160,7 @@ fn emit_single_op_fallback(
     let check_ret_bb = builder.create_block();
     builder.ins().brif(is_bail, bail_bb, &[], check_ret_bb, &[]);
 
+    builder.set_cold_block(bail_bb);
     builder.switch_to_block(bail_bb);
     builder.seal_block(bail_bb);
     let rpc = builder.ins().load(
@@ -4151,8 +4169,9 @@ fn emit_single_op_fallback(
         state.ctx_ptr,
         offset_of!(JitContext, resume_pc) as i32,
     );
-    builder.def_var(state.resume_pc_var, rpc);
-    builder.ins().jump(state.bailout_block, &[]);
+    builder
+        .ins()
+        .jump(state.bailout_block, &[BlockArg::Value(rpc)]);
 
     builder.switch_to_block(check_ret_bb);
     builder.seal_block(check_ret_bb);
@@ -4259,6 +4278,7 @@ fn emit_load_this(
     {
         let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
         let empty_blk = builder.create_block();
+        builder.set_cold_block(empty_blk);
         let ok_blk = builder.create_block();
         builder.ins().brif(is_empty, empty_blk, &[], ok_blk, &[]);
         builder.switch_to_block(empty_blk);
@@ -4266,8 +4286,9 @@ fn emit_load_this(
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
         let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
-        builder.def_var(state.resume_pc_var, pc_v);
-        builder.ins().jump(state.bailout_block, &[]);
+        builder
+            .ins()
+            .jump(state.bailout_block, &[BlockArg::Value(pc_v)]);
         builder.switch_to_block(ok_blk);
         builder.seal_block(ok_blk);
     }
@@ -4299,6 +4320,7 @@ fn emit_virtual_alloc(
     let epoch_ok = builder.ins().icmp(IntCC::Equal, cur_epoch, want_epoch);
     let ok_blk = builder.create_block();
     let deopt_blk = builder.create_block();
+    builder.set_cold_block(deopt_blk);
     builder.ins().brif(epoch_ok, ok_blk, &[], deopt_blk, &[]);
     builder.switch_to_block(deopt_blk);
     state.jump_deopt(builder, pc);
@@ -4435,6 +4457,7 @@ fn emit_typeof(
     let c_null = builder.create_block();
     let null_blk = builder.create_block();
     let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
     let done_blk = builder.create_block();
     let out_param = builder.append_block_param(done_blk, types::I64);
 
@@ -4502,6 +4525,7 @@ fn emit_get_global(
     name_idx: u16,
 ) -> Option<bool> {
     let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
     let check_epoch_block = builder.create_block();
     let hit_block = builder.create_block();
     let done_block = builder.create_block();
@@ -4636,6 +4660,7 @@ fn emit_load_ctx(
     }
 
     let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
     let done_block = builder.create_block();
     if !checked {
         builder.append_block_param(done_block, types::I64);
@@ -4768,6 +4793,7 @@ fn emit_store_ctx(
     let val = state.read_reg(builder, src, pc)?;
 
     let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
     let done_block = builder.create_block();
 
     let ctx_bits = builder.ins().load(
@@ -5018,6 +5044,7 @@ fn emit_arena_write_barrier(
     let is_handle = builder.ins().icmp_imm_s(IntCC::Equal, hi, 0xfffd);
     let check_state_blk = builder.create_block();
     let slow_wb_blk = builder.create_block();
+    builder.set_cold_block(slow_wb_blk);
     let done_wb_blk = builder.create_block();
     builder
         .ins()
@@ -5184,6 +5211,7 @@ fn emit_inlined_pure_callee(
     ]);
     let orig_slow_blk = slow_blk;
     let inlined_slow_blk = builder.create_block();
+    builder.set_cold_block(inlined_slow_blk);
     let slow_blk = inlined_slow_blk;
     let reg_count = callee.reg_count as usize;
     let mut vars = Vec::with_capacity(reg_count);
@@ -5814,6 +5842,7 @@ fn emit_inlined_pure_callee(
                 let not_both_int = builder.create_block();
                 let num_blk = builder.create_block();
                 let non_num_blk = builder.create_block();
+                builder.set_cold_block(non_num_blk);
                 let bits_eq_blk = builder.create_block();
                 let bits_ne_blk = builder.create_block();
                 let join_blk = builder.create_block();
@@ -6180,9 +6209,7 @@ fn emit_inlined_pure_callee(
                                 slot.hdr,
                                 slot.off,
                             );
-                            let hits = builder.use_var(state.ic_hits_var);
-                            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                            builder.def_var(state.ic_hits_var, hits_next);
+                            state.bump_ic_hit(builder);
                             builder
                                 .ins()
                                 .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
@@ -6528,9 +6555,7 @@ fn emit_inlined_pure_callee(
 
                             builder.switch_to_block(loaded_blk);
                             let val = builder.block_params(loaded_blk)[0];
-                            let hits = builder.use_var(state.ic_hits_var);
-                            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                            builder.def_var(state.ic_hits_var, hits_next);
+                            state.bump_ic_hit(builder);
                             builder
                                 .ins()
                                 .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
@@ -6594,9 +6619,7 @@ fn emit_inlined_pure_callee(
                                     slot.hdr,
                                     slot.off,
                                 );
-                                let hits = builder.use_var(state.ic_hits_var);
-                                let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                                builder.def_var(state.ic_hits_var, hits_next);
+                                state.bump_ic_hit(builder);
                                 builder.ins().jump(
                                     prop_done,
                                     &[cranelift_codegen::ir::BlockArg::Value(val)],
@@ -6711,9 +6734,7 @@ fn emit_inlined_pure_callee(
                             slot.hdr,
                             slot.off,
                         );
-                        let hits = builder.use_var(state.ic_hits_var);
-                        let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                        builder.def_var(state.ic_hits_var, hits_next);
+                        state.bump_ic_hit(builder);
                         builder
                             .ins()
                             .jump(priv_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
@@ -7146,9 +7167,7 @@ fn emit_direct_call_sequence_ext(
     // Fast path: direct native-to-native call.
     builder.switch_to_block(fast_blk);
     if count_ic_hit {
-        let hits = builder.use_var(state.ic_hits_var);
-        let hits_next = builder.ins().iadd_imm_s(hits, 1);
-        builder.def_var(state.ic_hits_var, hits_next);
+        state.bump_ic_hit(builder);
     }
     state.emit_flush_regs(builder, state.live_mask(pc));
     if state.has_fuel_limit {
@@ -7439,6 +7458,7 @@ fn emit_direct_call_sequence_ext(
         .ins()
         .icmp_imm_s(IntCC::Equal, rest_arr_val, TAG_EMPTY);
     let rest_err_blk = builder.create_block();
+    builder.set_cold_block(rest_err_blk);
     let rest_ok_blk = builder.create_block();
     builder
         .ins()
@@ -7692,13 +7712,6 @@ fn emit_direct_call_sequence_ext(
         offset_of!(JitContext, regs_ptr) as i32,
     );
     state.reload_fuel(builder);
-    let child_hits = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, ic_hits) as i32,
-    );
-    builder.def_var(state.ic_hits_var, child_hits);
     state.reload_fast_meta(builder);
     let out_bits = builder.ins().load(
         types::I64,
@@ -7845,13 +7858,6 @@ fn emit_direct_call_sequence_ext(
         .ins()
         .store(MemFlagsData::trusted(), caller_top, reg_top_ptr, 0);
     state.reload_fuel(builder);
-    let resumed_hits = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, ic_hits) as i32,
-    );
-    builder.def_var(state.ic_hits_var, resumed_hits);
     state.reload_fast_meta(builder);
     state.check_helper_error(builder, pc + 1);
     builder.def_var(state.tmp_i64, final_resume_bits);
@@ -7977,6 +7983,7 @@ fn emit_get_prop(
     }
 
     let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
     let done_block = builder.create_block();
     let proto_block = if !ic_entries.is_empty() && has_any_proto {
         Some(builder.create_block())
@@ -8001,9 +8008,7 @@ fn emit_get_prop(
 
         builder.switch_to_block(str_hit);
         let boxed = state.box_i32(builder, str_len);
-        let hits = builder.use_var(state.ic_hits_var);
-        let hits_next = builder.ins().iadd_imm_s(hits, 1);
-        builder.def_var(state.ic_hits_var, hits_next);
+        state.bump_ic_hit(builder);
         builder.def_var(state.tmp_i64, boxed);
         builder.ins().jump(done_block, &[]);
 
@@ -8029,9 +8034,7 @@ fn emit_get_prop(
 
         builder.switch_to_block(arr_hit);
         let boxed = state.box_i32(builder, arr_len);
-        let hits = builder.use_var(state.ic_hits_var);
-        let hits_next = builder.ins().iadd_imm_s(hits, 1);
-        builder.def_var(state.ic_hits_var, hits_next);
+        state.bump_ic_hit(builder);
         builder.def_var(state.tmp_i64, boxed);
         builder.ins().jump(done_block, &[]);
 
@@ -8071,9 +8074,7 @@ fn emit_get_prop(
 
         builder.switch_to_block(ta_hit);
         let boxed = state.box_i32(builder, ta_len);
-        let hits = builder.use_var(state.ic_hits_var);
-        let hits_next = builder.ins().iadd_imm_s(hits, 1);
-        builder.def_var(state.ic_hits_var, hits_next);
+        state.bump_ic_hit(builder);
         builder.def_var(state.tmp_i64, boxed);
         builder.ins().jump(done_block, &[]);
 
@@ -8109,9 +8110,7 @@ fn emit_get_prop(
             .ins()
             .iconst(types::I64, ((OBJECT_HANDLE_PREFIX as u64) << 32) as i64);
         let val = builder.ins().bor(prefix_bits, proto_u64);
-        let hits = builder.use_var(state.ic_hits_var);
-        let hits_next = builder.ins().iadd_imm_s(hits, 1);
-        builder.def_var(state.ic_hits_var, hits_next);
+        state.bump_ic_hit(builder);
         builder.def_var(state.tmp_i64, val);
         builder.ins().jump(done_block, &[]);
 
@@ -8168,9 +8167,7 @@ fn emit_get_prop(
             let val = builder
                 .ins()
                 .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
-            let hits = builder.use_var(state.ic_hits_var);
-            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-            builder.def_var(state.ic_hits_var, hits_next);
+            state.bump_ic_hit(builder);
             builder.def_var(state.tmp_i64, val);
             builder.ins().jump(done_block, &[]);
 
@@ -8249,9 +8246,7 @@ fn emit_get_prop(
                 let fg_hit_blk = builder.create_block();
                 builder.ins().brif(ok, fg_hit_blk, &[], slow_block, &[]);
                 builder.switch_to_block(fg_hit_blk);
-                let hits = builder.use_var(state.ic_hits_var);
-                let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                builder.def_var(state.ic_hits_var, hits_next);
+                state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, fast_ret);
                 builder.ins().jump(done_block, &[]);
             } else if entry.getter.is_some()
@@ -8260,9 +8255,7 @@ fn emit_get_prop(
                 && let Some(getter_view) = (state.lookup_callee)(g_pid)
                 && is_pure_inline_callee(getter_view.proto)
             {
-                let hits = builder.use_var(state.ic_hits_var);
-                let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                builder.def_var(state.ic_hits_var, hits_next);
+                state.bump_ic_hit(builder);
                 emit_inlined_pure_callee(
                     builder,
                     state,
@@ -8348,9 +8341,7 @@ fn emit_get_prop(
                     builder
                         .ins()
                         .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
-                let hits = builder.use_var(state.ic_hits_var);
-                let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                builder.def_var(state.ic_hits_var, hits_next);
+                state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, loaded_val);
                 builder.ins().jump(done_block, &[]);
             } else {
@@ -8442,9 +8433,7 @@ fn emit_get_prop(
                 let g_ok_blk = builder.create_block();
                 builder.ins().brif(gpid_ok, g_ok_blk, &[], slow_block, &[]);
                 builder.switch_to_block(g_ok_blk);
-                let hits = builder.use_var(state.ic_hits_var);
-                let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                builder.def_var(state.ic_hits_var, hits_next);
+                state.bump_ic_hit(builder);
                 emit_inlined_pure_callee(
                     builder,
                     state,
@@ -8488,9 +8477,7 @@ fn emit_get_prop(
                 let fg_hit_blk = builder.create_block();
                 builder.ins().brif(ok, fg_hit_blk, &[], slow_block, &[]);
                 builder.switch_to_block(fg_hit_blk);
-                let hits = builder.use_var(state.ic_hits_var);
-                let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                builder.def_var(state.ic_hits_var, hits_next);
+                state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, fast_ret);
                 builder.ins().jump(done_block, &[]);
             } else if let Some((getter_val, g_pid)) = direct_getter {
@@ -8669,9 +8656,7 @@ fn emit_get_prop(
 
                 builder.switch_to_block(loaded_blk);
                 let val = builder.block_params(loaded_blk)[0];
-                let hits = builder.use_var(state.ic_hits_var);
-                let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                builder.def_var(state.ic_hits_var, hits_next);
+                state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, val);
                 builder.ins().jump(done_block, &[]);
             }
@@ -8940,9 +8925,7 @@ fn emit_get_prop(
                 builder
                     .ins()
                     .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
-            let hits = builder.use_var(state.ic_hits_var);
-            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-            builder.def_var(state.ic_hits_var, hits_next);
+            state.bump_ic_hit(builder);
             builder.def_var(state.tmp_i64, loaded_val);
             builder.ins().jump(done_block, &[]);
         } else if entry.getter.is_some()
@@ -8980,9 +8963,7 @@ fn emit_get_prop(
             let fg_hit_blk = builder.create_block();
             builder.ins().brif(ok, fg_hit_blk, &[], slow_block, &[]);
             builder.switch_to_block(fg_hit_blk);
-            let hits = builder.use_var(state.ic_hits_var);
-            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-            builder.def_var(state.ic_hits_var, hits_next);
+            state.bump_ic_hit(builder);
             builder.def_var(state.tmp_i64, fast_ret);
             builder.ins().jump(done_block, &[]);
         } else if entry.getter.is_some()
@@ -9007,9 +8988,7 @@ fn emit_get_prop(
                     .brif(gpid_ok, getter_ok_blk, &[], slow_block, &[]);
                 builder.switch_to_block(getter_ok_blk);
             }
-            let hits = builder.use_var(state.ic_hits_var);
-            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-            builder.def_var(state.ic_hits_var, hits_next);
+            state.bump_ic_hit(builder);
             emit_inlined_pure_callee(
                 builder,
                 state,
@@ -9192,9 +9171,7 @@ fn emit_get_prop(
 
             builder.switch_to_block(loaded_blk);
             let val = builder.block_params(loaded_blk)[0];
-            let hits = builder.use_var(state.ic_hits_var);
-            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-            builder.def_var(state.ic_hits_var, hits_next);
+            state.bump_ic_hit(builder);
             builder.def_var(state.tmp_i64, val);
             builder.ins().jump(done_block, &[]);
         } else {
@@ -9253,9 +9230,7 @@ fn emit_get_prop(
                     builder
                         .ins()
                         .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
-                let hits = builder.use_var(state.ic_hits_var);
-                let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                builder.def_var(state.ic_hits_var, hits_next);
+                state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, val);
                 builder.ins().jump(done_block, &[]);
             }
@@ -9335,6 +9310,7 @@ fn emit_get_super_prop_ic(
 
     let lp = builder.ins().iconst(state.ptr_ty, live_addr as i64);
     let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
     let done_block = builder.create_block();
 
     // 1. Check global prototype epoch against live IC slot.
@@ -9532,9 +9508,7 @@ fn emit_get_super_prop_ic(
 
     builder.switch_to_block(loaded_blk);
     let hit_val = builder.block_params(loaded_blk)[0];
-    let hits = builder.use_var(state.ic_hits_var);
-    let hits_next = builder.ins().iadd_imm_s(hits, 1);
-    builder.def_var(state.ic_hits_var, hits_next);
+    state.bump_ic_hit(builder);
     builder.def_var(state.tmp_i64, hit_val);
     builder.ins().jump(done_block, &[]);
 
@@ -9634,6 +9608,7 @@ fn emit_set_prop(
     }
 
     let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
     let done_block = builder.create_block();
     let has_own = !ic_entries.is_empty() || !poly_transition_entries.is_empty();
     let setter_block = if has_own && !poly_setter_entries.is_empty() {
@@ -9693,9 +9668,7 @@ fn emit_set_prop(
                 .ins()
                 .store(MemFlagsData::trusted(), val_v, slot.hdr, slot.off);
             emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, val_v);
-            let hits = builder.use_var(state.ic_hits_var);
-            let hits_next = builder.ins().iadd_imm_s(hits, 1);
-            builder.def_var(state.ic_hits_var, hits_next);
+            state.bump_ic_hit(builder);
             builder.ins().jump(done_block, &[]);
 
             builder.switch_to_block(next_check);
@@ -9773,9 +9746,7 @@ fn emit_set_prop(
                         .ins()
                         .store(MemFlagsData::trusted(), new_shape_v, hdr_ptr, 0);
                     emit_arena_write_barrier(builder, state, cell_off, hdr_ptr, val_v);
-                    let hits = builder.use_var(state.ic_hits_var);
-                    let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                    builder.def_var(state.ic_hits_var, hits_next);
+                    state.bump_ic_hit(builder);
                     builder.ins().jump(done_block, &[]);
                 } else {
                     let tr_call_block = builder.create_block();
@@ -9809,9 +9780,7 @@ fn emit_set_prop(
                         .brif(succeeded, tr_hit_block, &[], next_tr_block, &[]);
 
                     builder.switch_to_block(tr_hit_block);
-                    let hits = builder.use_var(state.ic_hits_var);
-                    let hits_next = builder.ins().iadd_imm_s(hits, 1);
-                    builder.def_var(state.ic_hits_var, hits_next);
+                    state.bump_ic_hit(builder);
                     builder.ins().jump(done_block, &[]);
                 }
 
@@ -10131,6 +10100,7 @@ fn emit_typeof_eq_literal(
                 .ins()
                 .icmp_imm_s(IntCC::Equal, prefix, native_prefix);
             let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
             let fast_blk = builder.create_block();
             let done_blk = builder.create_block();
             let out = builder.append_block_param(done_blk, types::I8);
@@ -10177,6 +10147,7 @@ fn emit_typeof_eq_literal(
                 .ins()
                 .icmp_imm_s(IntCC::Equal, prefix, FUNCTION_HANDLE_PREFIX);
             let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
             let fast_blk = builder.create_block();
             let done_blk = builder.create_block();
             let out = builder.append_block_param(done_blk, types::I8);
@@ -10218,6 +10189,7 @@ fn emit_typeof_eq_literal(
                 0xfffd_0000_u32 as i64 | i64::from(crate::value::HeapKind::Symbol as u8);
             let is_proxy = builder.ins().icmp_imm_s(IntCC::Equal, prefix, proxy_prefix);
             let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
             let fast_blk = builder.create_block();
             let done_blk = builder.create_block();
             let out = builder.append_block_param(done_blk, types::I8);
@@ -10739,6 +10711,7 @@ fn emit_get_index(
                 let ok = builder.ins().band(ptr_ok, len_ok);
                 let hit_block = builder.create_block();
                 let deopt_block = builder.create_block();
+                builder.set_cold_block(deopt_block);
                 builder.ins().brif(ok, hit_block, &[], deopt_block, &[]);
 
                 builder.switch_to_block(deopt_block);
@@ -10781,6 +10754,7 @@ fn emit_get_index(
             // blocking CSE of `data_ptr != 0` across loads.
             let hit_block = builder.create_block();
             let deopt_block = builder.create_block();
+            builder.set_cold_block(deopt_block);
             builder
                 .ins()
                 .brif(fast_ok, hit_block, &[], deopt_block, &[]);
@@ -10813,6 +10787,7 @@ fn emit_get_index(
         }
         let hit_block = builder.create_block();
         let slow_block = builder.create_block();
+        builder.set_cold_block(slow_block);
         let done_block = builder.create_block();
         if use_local_f64 {
             let _ = builder.append_block_param(done_block, types::F64);
@@ -10993,6 +10968,9 @@ fn emit_get_index(
 
     let emit_str = emit_str && !use_local_f64;
     let slow_block = builder.create_block();
+    if emit_arr || emit_ta || emit_str {
+        builder.set_cold_block(slow_block);
+    }
     let done_block = builder.create_block();
     if use_local_f64 {
         let _ = builder.append_block_param(done_block, types::F64);
@@ -11404,6 +11382,7 @@ fn emit_set_index(
                 let ok = builder.ins().band(ptr_ok, len_ok);
                 let hit_block = builder.create_block();
                 let deopt_block = builder.create_block();
+                builder.set_cold_block(deopt_block);
                 builder.ins().brif(ok, hit_block, &[], deopt_block, &[]);
 
                 builder.switch_to_block(deopt_block);
@@ -11454,6 +11433,7 @@ fn emit_set_index(
             // zeroing PHIs on every hoisted TA ptr_var across the backedge.
             let hit_block = builder.create_block();
             let deopt_block = builder.create_block();
+            builder.set_cold_block(deopt_block);
             builder
                 .ins()
                 .brif(fast_ok, hit_block, &[], deopt_block, &[]);
@@ -11485,6 +11465,7 @@ fn emit_set_index(
         }
         let hit_block = builder.create_block();
         let slow_block = builder.create_block();
+        builder.set_cold_block(slow_block);
         let done_block = builder.create_block();
         builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
 
@@ -11640,6 +11621,9 @@ fn emit_set_index(
     };
 
     let slow_block = builder.create_block();
+    if emit_arr || emit_ta {
+        builder.set_cold_block(slow_block);
+    }
     let done_block = builder.create_block();
 
     if !emit_arr && !emit_ta {
@@ -11992,6 +11976,7 @@ fn emit_fused_string_slice_length(
     let fast_meta_blk = builder.create_block();
     let fast_calc_blk = builder.create_block();
     let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
     let done_blk = builder.create_block();
 
     // Guard callee == ctx.builtin_fn_bits[BuiltinId::StringSlice] && != 0.
@@ -12132,6 +12117,7 @@ fn emit_fused_string_char_at_char_code_at(
     let check_meta_blk = builder.create_block();
     let fast_load_blk = builder.create_block();
     let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
     let done_blk = builder.create_block();
 
     // Guard proto_epoch == state.cur_proto_epoch (so String.prototype.charCodeAt isn't patched).
@@ -12326,6 +12312,7 @@ fn emit_call(
         if is_unboxed_math && let Some(dst_f64) = state.active_f64_var(dst) {
             let callee_v = state.read_reg(builder, callee, pc)?;
             let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
             let fast_blk = builder.create_block();
             let done_blk = builder.create_block();
 
@@ -12487,6 +12474,7 @@ fn emit_call(
         );
         if supported {
             let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
             let check_blk = builder.create_block();
             let done_blk = builder.create_block();
 
@@ -13622,6 +13610,7 @@ fn emit_wrapping_fusion(
                 // because `f64` rounds products above 2^53 differently from `i32::wrapping_mul`.
                 let (res_mul, overflow) = builder.ins().smul_overflow(ai, bi);
                 let ovf_blk = builder.create_block();
+                builder.set_cold_block(ovf_blk);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I32);
                 builder
@@ -13655,6 +13644,7 @@ fn emit_wrapping_fusion(
         let num_blk = builder.create_block();
         let float_blk = builder.create_block();
         let deopt_blk = builder.create_block();
+        builder.set_cold_block(deopt_blk);
         let done_blk = builder.create_block();
         let out_param = builder.append_block_param(done_blk, types::I32);
 
@@ -13681,6 +13671,7 @@ fn emit_wrapping_fusion(
             WrappingOp::Mul => {
                 let (res_mul, overflow) = builder.ins().smul_overflow(ai, bi);
                 let ovf_blk = builder.create_block();
+                builder.set_cold_block(ovf_blk);
                 builder
                     .ins()
                     .brif(overflow, ovf_blk, &[], done_blk, &[res_mul.into()]);
@@ -13737,6 +13728,7 @@ fn emit_wrapping_fusion(
         let fa_param = builder.append_block_param(float_blk, types::F64);
         let fb_param = builder.append_block_param(float_blk, types::F64);
         let deopt_blk = builder.create_block();
+        builder.set_cold_block(deopt_blk);
         let done_blk = builder.create_block();
         let out_param = builder.append_block_param(done_blk, types::I32);
 
@@ -13757,6 +13749,7 @@ fn emit_wrapping_fusion(
             WrappingOp::Mul => {
                 let (res_mul, overflow) = builder.ins().smul_overflow(ai, bi);
                 let ovf_blk = builder.create_block();
+                builder.set_cold_block(ovf_blk);
                 builder
                     .ins()
                     .brif(overflow, ovf_blk, &[], done_blk, &[res_mul.into()]);
@@ -14022,6 +14015,7 @@ fn emit_arith(
         };
         let num_add_blk = builder.create_block();
         let slow_add_blk = builder.create_block();
+        builder.set_cold_block(slow_add_blk);
         builder
             .ins()
             .brif(both_num, num_add_blk, &[], slow_add_blk, &[]);
@@ -14034,6 +14028,7 @@ fn emit_arith(
         };
         let bi_add_blk = builder.create_block();
         let add_slow_fallback_blk = builder.create_block();
+        builder.set_cold_block(add_slow_fallback_blk);
         builder
             .ins()
             .brif(both_bi, bi_add_blk, &[], add_slow_fallback_blk, &[]);
@@ -14070,6 +14065,7 @@ fn emit_arith(
         };
         let num_arith_blk = builder.create_block();
         let non_num_blk = builder.create_block();
+        builder.set_cold_block(non_num_blk);
         builder
             .ins()
             .brif(both_num, num_arith_blk, &[], non_num_blk, &[]);
@@ -14082,6 +14078,7 @@ fn emit_arith(
         };
         let bi_arith_blk = builder.create_block();
         let deopt_arith_blk = builder.create_block();
+        builder.set_cold_block(deopt_arith_blk);
         builder
             .ins()
             .brif(both_bi, bi_arith_blk, &[], deopt_arith_blk, &[]);
@@ -14151,6 +14148,7 @@ fn emit_inc_local(
         let (res_i, overflow) = builder.ins().sadd_overflow(ai, one_i);
         let ok_blk = builder.create_block();
         let ovf_blk = builder.create_block();
+        builder.set_cold_block(ovf_blk);
         builder.ins().brif(overflow, ovf_blk, &[], ok_blk, &[]);
         builder.switch_to_block(ovf_blk);
         state.jump_deopt(builder, pc);
@@ -14209,6 +14207,7 @@ fn emit_dec_local(
         let (res_i, overflow) = builder.ins().ssub_overflow(ai, one_i);
         let ok_blk = builder.create_block();
         let ovf_blk = builder.create_block();
+        builder.set_cold_block(ovf_blk);
         builder.ins().brif(overflow, ovf_blk, &[], ok_blk, &[]);
         builder.switch_to_block(ovf_blk);
         state.jump_deopt(builder, pc);
@@ -14282,6 +14281,7 @@ fn emit_to_numeric(
     let is_ok = builder.ins().bor(is_num, is_bi);
     let ok_blk = builder.create_block();
     let deopt_blk = builder.create_block();
+    builder.set_cold_block(deopt_blk);
     builder.ins().brif(is_ok, ok_blk, &[], deopt_blk, &[]);
 
     builder.switch_to_block(deopt_blk);
@@ -14348,6 +14348,7 @@ fn emit_bigint_unary_guard(
     let is_bi = state.is_bigint(builder, a);
     let bi_blk = builder.create_block();
     let deopt_blk = builder.create_block();
+    builder.set_cold_block(deopt_blk);
     let other_blk = builder.create_block();
     builder.ins().brif(is_bi, bi_blk, &[], other_blk, &[]);
 
@@ -14397,6 +14398,7 @@ fn emit_bitwise(
         let bi_blk = builder.create_block();
         let num_blk = builder.create_block();
         let deopt_blk = builder.create_block();
+        builder.set_cold_block(deopt_blk);
         let done_blk = builder.create_block();
         builder.ins().brif(both_bi, bi_blk, &[], num_blk, &[]);
 
@@ -14518,6 +14520,7 @@ fn emit_pos(
     let is_num = state.is_number(builder, a);
     let ok_blk = builder.create_block();
     let deopt_here = builder.create_block();
+    builder.set_cold_block(deopt_here);
     builder.ins().brif(is_num, ok_blk, &[], deopt_here, &[]);
 
     builder.switch_to_block(deopt_here);
@@ -14679,6 +14682,7 @@ fn emit_bigint_cmp_call(
     let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, res, TAG_EMPTY);
     let ok_blk = builder.create_block();
     let deopt_blk = builder.create_block();
+    builder.set_cold_block(deopt_blk);
     builder.ins().brif(is_empty, deopt_blk, &[], ok_blk, &[]);
 
     builder.switch_to_block(deopt_blk);
@@ -14846,6 +14850,7 @@ fn emit_eq(
     let other_blk = builder.create_block();
     let simple_blk = builder.create_block();
     let deopt_here = builder.create_block();
+    builder.set_cold_block(deopt_here);
     let done_blk = builder.create_block();
 
     builder.ins().brif(both_num, num_blk, &[], other_blk, &[]);
@@ -15056,13 +15061,16 @@ fn emit_loop_back(
     let fuel = builder.use_var(state.fuel_var);
     let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, fuel, 0);
     let exhausted_prep = builder.create_block();
+    builder.set_cold_block(exhausted_prep);
     let cont = builder.create_block();
     builder.ins().brif(is_empty, exhausted_prep, &[], cont, &[]);
 
     builder.switch_to_block(exhausted_prep);
     state.emit_flush_regs(builder, state.live_mask(pc));
-    state.set_resume_pc(builder, pc);
-    builder.ins().jump(state.fuel_exhausted_block, &[]);
+    let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+    builder
+        .ins()
+        .jump(state.fuel_exhausted_block, &[BlockArg::Value(pc_v)]);
 
     builder.switch_to_block(cont);
     let next_fuel = builder.ins().iadd_imm_s(fuel, -1);
