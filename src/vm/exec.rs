@@ -2507,7 +2507,7 @@ impl Vm {
         else {
             return Err(EcmaError::TypeError("Invalid template site index".into()));
         };
-        let cache_key = (self.active_script_eval_id(), site.site_id);
+        let cache_key = (self.eval_id_for_proto(proto_id), site.site_id);
         if let Some(&cached) = self.template_cache.get(&cache_key) {
             return Ok(JsValue::from_handle(cached));
         }

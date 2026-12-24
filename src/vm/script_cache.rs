@@ -132,7 +132,7 @@ impl ScriptCache {
         kind: ScriptCacheKind,
         strict: bool,
         source: &str,
-    ) -> Option<(u32, ScriptDeclMeta)> {
+    ) -> Option<(u32, ScriptDeclMeta, Vec<u32>)> {
         if self.entries.is_empty() {
             return None;
         }
@@ -155,7 +155,7 @@ impl ScriptCache {
         let entry = self.entries.get_mut(&id)?;
         entry.use_count = entry.use_count.saturating_add(1);
         entry.last_used = clock;
-        Some((entry.entry_id, entry.decls.clone()))
+        Some((entry.entry_id, entry.decls.clone(), entry.proto_ids.clone()))
     }
 
     /// Inserts a newly compiled script into the cache.

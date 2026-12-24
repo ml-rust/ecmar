@@ -567,6 +567,8 @@ pub struct VmConfig {
     /// Maximum heap limit in bytes, enforced at GC safepoints after collection.
     /// Live memory may transiently reach up to twice this cap between safepoints.
     pub max_heap_bytes: usize,
+    /// Optional cap in bytes for the per-VM script cache (`None` = default `min(32 MiB, max_heap_bytes / 8)`, `Some(0)` = disabled).
+    pub max_script_cache_bytes: Option<usize>,
     /// Cooperative fuel budget decremented on calls and loop back-edges.
     pub fuel: u64,
     /// Hotness count required to promote a function to Tier-1.
@@ -591,6 +593,7 @@ impl std::fmt::Debug for VmConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmConfig")
             .field("max_heap_bytes", &self.max_heap_bytes)
+            .field("max_script_cache_bytes", &self.max_script_cache_bytes)
             .field("fuel", &self.fuel)
             .field("hot_threshold", &self.hot_threshold)
             .field("baseline_threshold", &self.baseline_threshold)
@@ -611,6 +614,7 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            max_script_cache_bytes: None,
             fuel: DEFAULT_FUEL,
             hot_threshold: DEFAULT_HOT_THRESHOLD,
             baseline_threshold: if cfg!(all(
@@ -1075,12 +1079,16 @@ pub struct Vm {
     pub(crate) accounted_validity_cell_bytes: usize,
     /// Per-VM cache of compiled script, indirect-`eval`, and `new Function` prototypes.
     pub(crate) script_cache: ScriptCache,
+    /// Optional override for the per-VM script cache byte cap (`None` = default, `Some(0)` = disabled).
+    pub(crate) max_script_cache_bytes: Option<usize>,
     /// Script cache metadata bytes currently accounted in `heap` external bytes.
     pub(crate) accounted_script_cache_bytes: usize,
     /// Next monotonic evaluation ID for per-evaluation tagged template object identity.
     pub(crate) next_script_eval_id: u64,
     /// Stack of currently active script evaluation IDs (for GC rooting of `template_cache`).
     pub(crate) active_script_eval_stack: Vec<u64>,
+    /// Per-`proto_id` evaluation epoch bumped on `ScriptCache` hits so reloaded scripts get fresh template objects.
+    pub(crate) proto_eval_id: Vec<u64>,
     /// Weak map from prototype handle to its validity cell and direct dependants.
     pub(crate) proto_cells: FxHashMap<Handle, ProtoCellNode>,
     /// Dedicated validity cell guarding `Object.prototype` and `Array.prototype` having
@@ -1577,9 +1585,11 @@ impl Vm {
             validity_cell_live_count,
             accounted_validity_cell_bytes: initial_cell_bytes,
             script_cache: ScriptCache::new(),
+            max_script_cache_bytes: config.max_script_cache_bytes,
             accounted_script_cache_bytes: 0,
             next_script_eval_id: 1,
             active_script_eval_stack: Vec::new(),
+            proto_eval_id: Vec::new(),
             proto_cells: FxHashMap::default(),
             scalar_repl_cell,
             for_in_proto_ver: 1,
@@ -2827,11 +2837,12 @@ impl Vm {
         // Indirect eval (`direct.is_none()`) is cached; direct eval is never cached.
         if direct.is_none() {
             self.pending_exception = None;
-            if let Some((entry_pid, decls)) =
+            if let Some((entry_pid, decls, proto_ids)) =
                 self.script_cache
                     .get_and_touch(ScriptCacheKind::IndirectEval, false, source)
             {
                 self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+                self.bump_proto_eval_ids(&proto_ids);
                 if !decls.is_module && !decls.is_strict_eval {
                     self.predeclare_script_decls(&decls, false)?;
                 }
@@ -2870,16 +2881,18 @@ impl Vm {
             let entry_pid = remap.map(entry_id);
             let proto_ids = remap.into_proto_ids(count);
             let decls = Self::extract_script_decl_meta(&program, is_strict_eval);
-            self.script_cache.insert(
-                ScriptCacheKind::IndirectEval,
-                false,
-                source,
-                entry_pid,
-                proto_ids,
-                decls.clone(),
-            );
-            self.sync_script_cache_bytes();
-            self.evict_script_cache_over_cap();
+            if self.script_cache_cap() > 0 {
+                self.script_cache.insert(
+                    ScriptCacheKind::IndirectEval,
+                    false,
+                    source,
+                    entry_pid,
+                    proto_ids,
+                    decls.clone(),
+                );
+                self.sync_script_cache_bytes();
+                self.evict_script_cache_over_cap();
+            }
             if !decls.is_module && !decls.is_strict_eval {
                 self.predeclare_script_decls(&decls, false)?;
             }
@@ -2995,8 +3008,11 @@ impl Vm {
         kind: ScriptCacheKind,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
-        if let Some((entry_pid, decls)) = self.script_cache.get_and_touch(kind, false, source) {
+        if let Some((entry_pid, decls, proto_ids)) =
+            self.script_cache.get_and_touch(kind, false, source)
+        {
             self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+            self.bump_proto_eval_ids(&proto_ids);
             if !decls.is_module {
                 self.predeclare_script_decls(&decls, true)
                     .map_err(|e| (EvalPhase::Runtime, e))?;
@@ -3014,10 +3030,12 @@ impl Vm {
         let entry_pid = remap.map(entry_id);
         let proto_ids = remap.into_proto_ids(count);
         let decls = Self::extract_script_decl_meta(&program, false);
-        self.script_cache
-            .insert(kind, false, source, entry_pid, proto_ids, decls.clone());
-        self.sync_script_cache_bytes();
-        self.evict_script_cache_over_cap();
+        if self.script_cache_cap() > 0 {
+            self.script_cache
+                .insert(kind, false, source, entry_pid, proto_ids, decls.clone());
+            self.sync_script_cache_bytes();
+            self.evict_script_cache_over_cap();
+        }
         if !decls.is_module {
             self.predeclare_script_decls(&decls, true)
                 .map_err(|e| (EvalPhase::Runtime, e))?;
@@ -4332,10 +4350,42 @@ impl Vm {
             * crate::vm::VALIDITY_CELL_BYTES
     }
 
-    /// Returns the active script evaluation ID used to scope tagged template objects.
+    /// Bumps the template-object evaluation epoch for all prototypes (including lazily
+    /// materialized child closures) of a cache-hit script.
+    pub(crate) fn bump_proto_eval_ids(&mut self, proto_ids: &[u32]) {
+        let eval_id = self.next_script_eval_id;
+        self.next_script_eval_id = self.next_script_eval_id.wrapping_add(1).max(1);
+        let mut stack: Vec<u32> = proto_ids.to_vec();
+        while let Some(pid) = stack.pop() {
+            let idx = pid as usize;
+            if self.proto_eval_id.len() <= idx {
+                self.proto_eval_id.resize(idx + 1, 0);
+            }
+            if self.proto_eval_id[idx] == eval_id {
+                continue;
+            }
+            self.proto_eval_id[idx] = eval_id;
+            if let Some(proto) = self.protos.get(idx) {
+                for op in proto.code.iter() {
+                    if let OpCode::MakeClosure {
+                        proto_id: child_pid,
+                        ..
+                    } = *op
+                    {
+                        stack.push(child_pid);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the template-object evaluation epoch for `proto_id`.
     #[inline]
-    pub(crate) fn active_script_eval_id(&self) -> u64 {
-        self.active_script_eval_stack.last().copied().unwrap_or(0)
+    pub(crate) fn eval_id_for_proto(&self, proto_id: u32) -> u64 {
+        self.proto_eval_id
+            .get(proto_id as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Reconciles `heap`'s external-bytes total with [`Self::validity_cell_bytes`].
@@ -4369,7 +4419,8 @@ impl Vm {
     /// Returns the configured byte cap for the per-VM script cache.
     #[inline]
     pub(crate) fn script_cache_cap(&self) -> usize {
-        ScriptCache::cap_for_heap(self.heap.max_heap_bytes())
+        self.max_script_cache_bytes
+            .unwrap_or_else(|| ScriptCache::cap_for_heap(self.heap.max_heap_bytes()))
     }
 
     /// Returns total bytes attributed to cached scripts (metadata + proto external + JIT code).
@@ -4406,20 +4457,31 @@ impl Vm {
             return;
         }
         let cap = self.script_cache_cap();
-        if !force_all_unused && self.script_cache_total_bytes() <= cap {
+        let mut total = self.script_cache_total_bytes();
+        if !force_all_unused && total <= cap {
             return;
         }
+        let target = if force_all_unused {
+            0
+        } else {
+            cap.saturating_mul(3) / 4
+        };
         let candidates = self
             .script_cache
             .eviction_candidates(|pid| match live_mask {
                 Some(mask) => mask.get(pid as usize).copied().unwrap_or(false),
                 None => self.frames.iter().any(|f| f.proto_id == pid),
             });
-        for (id, _proto_ids, _meta_bytes) in candidates {
-            if !force_all_unused && self.script_cache_total_bytes() <= cap {
+        for (id, proto_ids, meta_bytes) in candidates {
+            if !force_all_unused && total <= target {
                 break;
             }
+            let mut freed = meta_bytes;
+            for pid in proto_ids {
+                freed = freed.saturating_add(self.proto_bytes_for_script_cache(pid));
+            }
             if self.script_cache.remove(id) > 0 {
+                total = total.saturating_sub(freed);
                 self.stats.script_cache_evictions =
                     self.stats.script_cache_evictions.saturating_add(1);
             }
@@ -6407,37 +6469,35 @@ impl Vm {
                     }
                     if let Some(proto) = self.protos.get(pid as usize) {
                         for site in &proto.template_sites {
-                            let Some(&eval_id) = self.active_script_eval_stack.last() else {
-                                continue;
-                            };
-                            let Some(&tpl_h) = self.template_cache.get(&(eval_id, site.site_id))
-                            else {
-                                continue;
-                            };
-                            let child = tpl_h.index();
-                            if child == 0
-                                || !self.heap.is_cell_allocated(child)
-                                || parents.contains_key(&child)
-                            {
-                                continue;
-                            }
-                            parents.insert(
-                                child,
-                                ParentEntry {
-                                    parent: owner,
-                                    edge: RetainEdge {
-                                        kind: RetainEdgeKind::ProtoCache,
-                                        detail: format!(
-                                            "template_cache[proto={pid},site={}]",
-                                            site.site_id
-                                        ),
-                                        target_kind: cell_kind_name(word0_kind(
-                                            arena.read(child, 0),
-                                        )),
+                            for (&(_eval_id, sid), &tpl_h) in &self.template_cache {
+                                if sid != site.site_id {
+                                    continue;
+                                }
+                                let child = tpl_h.index();
+                                if child == 0
+                                    || !self.heap.is_cell_allocated(child)
+                                    || parents.contains_key(&child)
+                                {
+                                    continue;
+                                }
+                                parents.insert(
+                                    child,
+                                    ParentEntry {
+                                        parent: owner,
+                                        edge: RetainEdge {
+                                            kind: RetainEdgeKind::ProtoCache,
+                                            detail: format!(
+                                                "template_cache[proto={pid},site={}]",
+                                                site.site_id
+                                            ),
+                                            target_kind: cell_kind_name(word0_kind(
+                                                arena.read(child, 0),
+                                            )),
+                                        },
                                     },
-                                },
-                            );
-                            queue.push_back(child);
+                                );
+                                queue.push_back(child);
+                            }
                         }
                         for op in proto.code.iter() {
                             if let OpCode::MakeClosure {
@@ -7356,7 +7416,6 @@ impl Vm {
         let async_continuations = &self.async_continuations;
         let proto_str_cache = &self.proto_str_cache;
         let template_cache = &self.template_cache;
-        let active_script_eval_stack = &self.active_script_eval_stack;
         let native_tables = crate::heap::NativeGcTables {
             natives: &self.natives,
             native_props: &self.native_props,
@@ -7427,8 +7486,8 @@ impl Vm {
                     }
                     if let Some(proto) = protos.get(pid) {
                         for site in &proto.template_sites {
-                            for &eval_id in active_script_eval_stack {
-                                if let Some(&tpl_h) = template_cache.get(&(eval_id, site.site_id)) {
+                            for (&(_eval_id, sid), &tpl_h) in template_cache {
+                                if sid == site.site_id {
                                     worklist.push(tpl_h);
                                 }
                             }
@@ -8646,7 +8705,10 @@ mod tests {
 
     #[test]
     fn major_gc_reclaims_unreachable_protos_str_cache_and_template_cache() -> EcmaResult<()> {
-        let mut realm = crate::Realm::new()?;
+        let mut realm = crate::Realm::with_config(VmConfig {
+            max_script_cache_bytes: Some(0),
+            ..VmConfig::default()
+        })?;
         // Keep one live closure with a nested child closure and a tagged template literal.
         realm.eval(
             r#"

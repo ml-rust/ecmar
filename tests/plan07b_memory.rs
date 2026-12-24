@@ -150,7 +150,11 @@ fn ic_slot_transitions_match_across_jit_nobase_nojit() -> Result<(), String> {
 
 #[test]
 fn function_group_external_bytes_return_to_start_after_full_gc() -> Result<(), String> {
-    let mut realm = Realm::new().map_err(|e| format!("{e:?}"))?;
+    let mut realm = Realm::with_config(VmConfig {
+        max_script_cache_bytes: Some(0),
+        ..VmConfig::default()
+    })
+    .map_err(|e| format!("{e:?}"))?;
     let _ = eval_to_string(&mut realm, "globalThis.group = null;")?;
     let _ = realm.collect_garbage();
     let mut steady_after: Option<usize> = None;
@@ -213,7 +217,11 @@ fn function_group_external_bytes_return_to_start_after_full_gc() -> Result<(), S
 
 #[test]
 fn large_function_delta_external_bytes_return_to_start_after_full_gc() -> Result<(), String> {
-    let mut realm = Realm::new().map_err(|e| format!("{e:?}"))?;
+    let mut realm = Realm::with_config(VmConfig {
+        max_script_cache_bytes: Some(0),
+        ..VmConfig::default()
+    })
+    .map_err(|e| format!("{e:?}"))?;
     let _ = eval_to_string(&mut realm, "globalThis.largeFn = null;")?;
     let _ = realm.collect_garbage();
     let start = realm.external_bytes();

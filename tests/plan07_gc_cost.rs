@@ -153,6 +153,7 @@ fn id_reuse_configs() -> [(&'static str, VmConfig); 3] {
                 hot_threshold: u32::MAX,
                 baseline_threshold: u32::MAX,
                 jit_loop_free_threshold: u32::MAX,
+                max_script_cache_bytes: Some(0),
                 ..VmConfig::default()
             },
         ),
@@ -161,6 +162,7 @@ fn id_reuse_configs() -> [(&'static str, VmConfig); 3] {
             VmConfig {
                 sync_jit: true,
                 hot_threshold: 200,
+                max_script_cache_bytes: Some(0),
                 ..VmConfig::default()
             },
         ),
@@ -170,6 +172,7 @@ fn id_reuse_configs() -> [(&'static str, VmConfig); 3] {
                 sync_jit: true,
                 hot_threshold: 200,
                 baseline_threshold: u32::MAX,
+                max_script_cache_bytes: Some(0),
                 ..VmConfig::default()
             },
         ),
