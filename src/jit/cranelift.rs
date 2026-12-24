@@ -8780,6 +8780,81 @@ fn emit_get_prop(
         return Some(false);
     }
 
+    if !is_length
+        && !is_prototype
+        && ic_entries.is_empty()
+        && !has_any_proto
+        && let Some(dict_ic) = state
+            .proto
+            .dict_read_ic(u32::from(ic_idx))
+            .filter(|ic| ic.is_valid())
+        && let Some(byte_off) = (dict_ic.slot as usize)
+            .checked_mul(crate::heap::DictProperties::ENTRY_STRIDE)
+            .and_then(|o| o.checked_add(crate::heap::DictProperties::ENTRY_VALUE_OFFSET))
+            .and_then(|o| i32::try_from(o).ok())
+    {
+        let slow_block = builder.create_block();
+        builder.set_cold_block(slow_block);
+        let check_ver_blk = builder.create_block();
+        let hit_blk = builder.create_block();
+        let done_block = builder.create_block();
+        builder.append_block_param(done_block, types::I64);
+
+        let expected_obj = builder.ins().iconst(types::I64, dict_ic.obj_bits as i64);
+        let obj_ok = builder.ins().icmp(IntCC::Equal, obj_v, expected_obj);
+        builder
+            .ins()
+            .brif(obj_ok, check_ver_blk, &[], slow_block, &[]);
+
+        builder.switch_to_block(check_ver_blk);
+        let dict_ptr = builder.ins().iconst(state.ptr_ty, dict_ic.dict_ptr as i64);
+        let cur_ver = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            dict_ptr,
+            crate::heap::DictProperties::VERSION_OFFSET as i32,
+        );
+        let expected_ver = builder.ins().iconst(types::I64, dict_ic.version as i64);
+        let ver_ok = builder.ins().icmp(IntCC::Equal, cur_ver, expected_ver);
+        builder.ins().brif(ver_ok, hit_blk, &[], slow_block, &[]);
+
+        builder.switch_to_block(hit_blk);
+        let entries_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            dict_ptr,
+            crate::heap::DictProperties::ENTRIES_PTR_OFFSET as i32,
+        );
+        let val = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), entries_ptr, byte_off);
+        state.bump_ic_hit(builder);
+        builder.ins().jump(done_block, &[BlockArg::Value(val)]);
+
+        builder.switch_to_block(slow_block);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
+        let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+        let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
+        let inst = builder.ins().call_indirect(
+            state.sigs.get_prop,
+            fn_ptr,
+            &[state.ctx_ptr, obj_v, name_v, ic_v],
+        );
+        let slow_val = *builder.inst_results(inst).first()?;
+        state.reload_fuel(builder);
+        state.check_helper_error_flushed(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.ins().jump(done_block, &[BlockArg::Value(slow_val)]);
+
+        builder.switch_to_block(done_block);
+        state.clear_shape_facts();
+        let res = builder.block_params(done_block)[0];
+        state.write_reg(builder, dst, res, pc + 1)?;
+        return Some(false);
+    }
+
     if !is_length && !is_prototype && ic_entries.is_empty() && !has_any_proto {
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);

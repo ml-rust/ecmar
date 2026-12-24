@@ -1187,20 +1187,54 @@ impl Vm {
         match handle.kind() {
             HeapKind::Object => {
                 let key = key.or_else(|| self.shapes.atoms.lookup_key(name));
-                let (is_dict, shape, dict_slot) = match self.heap.obj(handle) {
-                    Some(o) => (
-                        o.is_dict(),
-                        o.shape(),
-                        o.dict()
-                            .zip(key)
-                            .and_then(|(d, k)| d.get_index(k).map(|i| i as u32)),
-                    ),
+                let (is_dict, shape, dict_hit) = match self.heap.obj(handle) {
+                    Some(o) => {
+                        let is_dict = o.is_dict();
+                        let hit = if is_dict {
+                            o.dict().zip(key).and_then(|(d, k)| {
+                                let idx = d.get_index(k)?;
+                                let (_, val, desc) = d.entries.get(idx)?;
+                                let is_data = !matches!(
+                                    desc,
+                                    Some(pd) if matches!(pd.kind, PropertyKind::Accessor { .. })
+                                );
+                                Some((
+                                    idx as u32,
+                                    *val,
+                                    is_data,
+                                    (d as *const crate::heap::DictProperties) as usize,
+                                    d.version,
+                                ))
+                            })
+                        } else {
+                            None
+                        };
+                        (is_dict, o.shape(), hit)
+                    }
                     _ => return Ok(JsValue::undefined()),
                 };
 
                 if is_dict {
                     self.stats.ic_misses += 1;
-                    if let Some(slot) = dict_slot {
+                    if let Some((slot, val, is_data, dict_ptr, version)) = dict_hit {
+                        if is_data {
+                            if proto_id != u32::MAX && dict_ptr != 0 {
+                                let entry = crate::ic::DictReadIc {
+                                    obj_bits: obj.to_bits(),
+                                    dict_ptr,
+                                    version,
+                                    slot,
+                                };
+                                let added = self.protos.get_mut(proto_id as usize).map_or(0, |p| {
+                                    p.record_dict_read_ic(u32::from(ic_idx), entry).1
+                                });
+                                if added > 0 {
+                                    self.add_proto_external_bytes(proto_id as usize, added);
+                                }
+                                self.mark_proto_ic_young(proto_id);
+                            }
+                            return Ok(val);
+                        }
                         return self.read_object_slot(handle, slot, obj);
                     }
                 } else {

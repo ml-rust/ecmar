@@ -30,6 +30,42 @@ impl InstanceofIcEntry {
     }
 }
 
+/// Inline cache for reading an own data property from a dictionary-mode object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictReadIc {
+    /// Weak raw NaN-boxed `JsValue` bits of the dictionary object handle.
+    pub obj_bits: u64,
+    /// Raw address of the object's stable `Box<DictProperties>` header.
+    /// Valid only while `obj_bits` is alive; cleared in `finish_gc_sweep` when `obj` dies.
+    pub dict_ptr: usize,
+    /// `DictProperties::version` at which `slot` was validated.
+    pub version: u64,
+    /// Entry index inside `DictProperties::entries`.
+    pub slot: u32,
+}
+
+impl DictReadIc {
+    /// Empty or GC-cleared dictionary read IC.
+    pub const EMPTY: Self = Self {
+        obj_bits: 0,
+        dict_ptr: 0,
+        version: 0,
+        slot: 0,
+    };
+
+    /// Returns `true` if this IC holds a live cached target.
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        self.dict_ptr != 0
+    }
+
+    /// Clears this IC to [`Self::EMPTY`].
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::EMPTY;
+    }
+}
+
 /// Inline cache for a single `OpCode::Instanceof` site (up to [`MAX_POLY_ENTRIES`] entries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstanceofIc {

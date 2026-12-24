@@ -1176,6 +1176,8 @@ pub struct FunctionProto {
     pub index_feedback: Vec<u16>,
     /// Lazily populated per-PC `instanceof` inline caches `(pc, ic)`.
     pub instanceof_ics: Vec<(u32, crate::ic::InstanceofIc)>,
+    /// Lazily populated per-IC-index dictionary-read inline caches `(ic_idx, ic)`.
+    pub dict_read_ics: Vec<(u32, crate::ic::DictReadIc)>,
     /// Whether this prototype contains at least one `OpCode::LoopBack` (populated at Tier-1 promotion).
     pub has_loop: bool,
     /// Deferred AST body awaiting first-call bytecode compilation.
@@ -1226,6 +1228,7 @@ impl Default for FunctionProto {
             ic_epoch: 0,
             index_feedback: Vec::new(),
             instanceof_ics: Vec::new(),
+            dict_read_ics: Vec::new(),
             has_loop: false,
             lazy_body: None,
             eval_allow_super_property: false,
@@ -1383,6 +1386,7 @@ impl FunctionProto {
             + self.call_ics.capacity() * std::mem::size_of::<crate::ic::CallIc>()
             + self.index_feedback.capacity() * std::mem::size_of::<u16>()
             + self.instanceof_ics.capacity() * std::mem::size_of::<(u32, crate::ic::InstanceofIc)>()
+            + self.dict_read_ics.capacity() * std::mem::size_of::<(u32, crate::ic::DictReadIc)>()
     }
 
     /// Builds a minimal snapshot for background JIT compilation, sharing immutable `Arc` data
@@ -1414,6 +1418,11 @@ impl FunctionProto {
         } else {
             self.instanceof_ics.clone()
         };
+        let dict_read_ics = if self.dict_read_ics.is_empty() {
+            Vec::new()
+        } else {
+            self.dict_read_ics.clone()
+        };
         Self {
             name: None,
             param_count: self.param_count,
@@ -1438,6 +1447,7 @@ impl FunctionProto {
             ic_epoch: self.ic_epoch,
             index_feedback,
             instanceof_ics,
+            dict_read_ics,
             has_loop: self.has_loop,
             call_flags: self.call_flags & !CALL_FLAG_LAZY,
             lazy_body: None,
@@ -1512,6 +1522,43 @@ impl FunctionProto {
         let new_cap = self.instanceof_ics.capacity();
         let added =
             new_cap.saturating_sub(old_cap) * std::mem::size_of::<(u32, crate::ic::InstanceofIc)>();
+        self.ic_epoch = self.ic_epoch.wrapping_add(1);
+        (true, added)
+    }
+
+    /// Looks up the dictionary-read inline cache for property IC index `ic_idx`.
+    #[inline]
+    pub fn dict_read_ic(&self, ic_idx: u32) -> Option<&crate::ic::DictReadIc> {
+        self.dict_read_ics
+            .iter()
+            .find(|(idx, _)| *idx == ic_idx)
+            .map(|(_, ic)| ic)
+    }
+
+    /// Records a [`crate::ic::DictReadIc`] at `ic_idx`.
+    /// Returns `(changed, added_heap_bytes)`.
+    pub fn record_dict_read_ic(
+        &mut self,
+        ic_idx: u32,
+        entry: crate::ic::DictReadIc,
+    ) -> (bool, usize) {
+        if let Some((_, ic)) = self
+            .dict_read_ics
+            .iter_mut()
+            .find(|(idx, _)| *idx == ic_idx)
+        {
+            if *ic == entry {
+                return (false, 0);
+            }
+            *ic = entry;
+            self.ic_epoch = self.ic_epoch.wrapping_add(1);
+            return (true, 0);
+        }
+        let old_cap = self.dict_read_ics.capacity();
+        self.dict_read_ics.push((ic_idx, entry));
+        let new_cap = self.dict_read_ics.capacity();
+        let added =
+            new_cap.saturating_sub(old_cap) * std::mem::size_of::<(u32, crate::ic::DictReadIc)>();
         self.ic_epoch = self.ic_epoch.wrapping_add(1);
         (true, added)
     }

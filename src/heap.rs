@@ -533,18 +533,46 @@ pub const DICT_MODE_THRESHOLD: usize = 64;
 /// dictionary mode, preserving prototype-chain ICs and `FastSlotMeta` on built-in prototypes.
 pub const PROTO_DICT_MODE_THRESHOLD: usize = 128;
 
+/// Entry stored in [`DictProperties::entries`].
+pub type DictEntry = (PropertyKey, JsValue, Option<PropertyDescriptor>);
+
 /// Insertion-ordered dictionary storage for objects with many or dynamic properties.
 ///
 /// Entries include private names ([`PropertyKey::Private`]). Enumeration must skip them.
+///
+/// `#[repr(C)]` keeps `version` and `entries_ptr` at fixed offsets for inline dictionary-read
+/// ICs emitted by Cranelift. Always stored behind a `Box<DictProperties>` in `SideTables`.
+#[repr(C)]
 #[derive(Debug, Default)]
 pub struct DictProperties {
+    /// Monotonic version bumped on add, delete, descriptor/attribute change, accessor change,
+    /// or `entries` buffer reallocation.
+    pub version: u64,
+    /// Cached raw address of `entries.as_ptr()` (`0` when empty or uninitialized).
+    pub entries_ptr: usize,
     /// Insertion-ordered `(key, value, optional_descriptor)` entries.
-    pub entries: Vec<(PropertyKey, JsValue, Option<PropertyDescriptor>)>,
+    pub entries: Vec<DictEntry>,
     /// Index into `entries` keyed by property key for O(1) lookup.
     pub index: FxHashMap<PropertyKey, usize>,
 }
 
 impl DictProperties {
+    /// Byte offset of `version` from a `*const DictProperties`.
+    pub const VERSION_OFFSET: usize = std::mem::offset_of!(Self, version);
+    /// Byte offset of `entries_ptr` from a `*const DictProperties`.
+    pub const ENTRIES_PTR_OFFSET: usize = std::mem::offset_of!(Self, entries_ptr);
+    /// Byte stride of each entry in `entries`.
+    pub const ENTRY_STRIDE: usize = std::mem::size_of::<DictEntry>();
+    /// Byte offset of the `JsValue` field inside each [`DictEntry`].
+    pub const ENTRY_VALUE_OFFSET: usize = std::mem::offset_of!(DictEntry, 1);
+
+    /// Bumps `version` and refreshes `entries_ptr` after a structural or metadata change.
+    #[inline]
+    pub fn bump_version(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.entries_ptr = self.entries.as_ptr() as usize;
+    }
+
     /// Returns the entry index for `key`, if present.
     #[inline]
     pub fn get_index(&self, key: PropertyKey) -> Option<usize> {
@@ -589,15 +617,23 @@ impl DictProperties {
         desc: Option<PropertyDescriptor>,
     ) -> (usize, bool) {
         if let Some(&idx) = self.index.get(&key) {
+            let mut desc_changed = false;
             if let Some(entry) = self.entries.get_mut(idx) {
                 entry.1 = value;
-                entry.2 = desc;
+                if entry.2 != desc {
+                    entry.2 = desc;
+                    desc_changed = true;
+                }
+            }
+            if desc_changed || self.entries_ptr != self.entries.as_ptr() as usize {
+                self.bump_version();
             }
             return (idx, false);
         }
         let idx = self.entries.len();
         self.index.insert(key, idx);
         self.entries.push((key, value, desc));
+        self.bump_version();
         (idx, true)
     }
 
@@ -610,6 +646,7 @@ impl DictProperties {
                 *slot = slot.saturating_sub(1);
             }
         }
+        self.bump_version();
         Some((val, desc))
     }
 
@@ -4258,9 +4295,12 @@ impl Heap {
         let keys = shapes.keys(shape);
         let attrs = shapes.attrs(shape);
         let mut dict = Box::new(DictProperties {
+            version: 1,
+            entries_ptr: 0,
             entries: Vec::with_capacity(keys.len()),
             index: FxHashMap::with_capacity_and_hasher(keys.len(), Default::default()),
         });
+        dict.bump_version();
         for (i, (&k, &a)) in keys.iter().zip(attrs.iter()).enumerate() {
             let slot = i as u32;
             let val =
@@ -4688,16 +4728,20 @@ impl Heap {
         let done = if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
             match self.tables.dict_props.get_mut(&cell).and_then(|dict| {
                 let i = dict.get_index(key)?;
-                dict.entries.get_mut(i)?.2.as_mut()
-            }) {
-                Some(d) if matches!(d.kind, PropertyKind::Accessor { .. }) => {
+                let d = dict.entries.get_mut(i)?.2.as_mut()?;
+                if matches!(d.kind, PropertyKind::Accessor { .. }) {
                     d.kind = PropertyKind::Accessor {
                         getter: pair.getter,
                         setter: pair.setter,
                     };
-                    true
+                    dict.bump_version();
+                    Some(())
+                } else {
+                    None
                 }
-                _ => false,
+            }) {
+                Some(()) => true,
+                None => false,
             }
         } else {
             match shapes.find(ShapeId(self.gc.shape(cell)), key) {
@@ -4988,6 +5032,7 @@ impl Heap {
                         entry.attrs.writable = false;
                     }
                 }
+                dict.bump_version();
             }
         } else if let Some(s) = new_shape {
             self.gc.set_shape(cell, s.0);

@@ -6022,10 +6022,21 @@ impl Vm {
                     cleared_instanceof_ic = true;
                 }
             }
-            if cleared_instanceof_ic {
+            let mut cleared_dict_ic = false;
+            for (_, ic) in &mut proto.dict_read_ics {
+                if ic.is_valid()
+                    && JsValue::from_bits(ic.obj_bits)
+                        .as_handle()
+                        .is_some_and(|h| !self.heap.is_live(h))
+                {
+                    ic.clear();
+                    cleared_dict_ic = true;
+                }
+            }
+            if cleared_instanceof_ic || cleared_dict_ic {
                 cleared_proto_ic = true;
             }
-            if cleared_call_ic || cleared_instanceof_ic {
+            if cleared_call_ic || cleared_instanceof_ic || cleared_dict_ic {
                 proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                 #[cfg(feature = "jit")]
                 {
