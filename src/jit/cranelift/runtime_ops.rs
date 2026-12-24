@@ -1812,9 +1812,7 @@ fn emit_construct(
         let fn_ok2 = builder.ins().band(is_non_derived, no_props_bag);
         let fn_ok = builder.ins().band(fn_ok1, fn_ok2);
         let ic_proto_blk = builder.create_block();
-        builder
-            .ins()
-            .brif(fn_ok, ic_proto_blk, &[], slow_blk, &[]);
+        builder.ins().brif(fn_ok, ic_proto_blk, &[], slow_blk, &[]);
 
         builder.switch_to_block(ic_proto_blk);
         let proto_idx = builder.ins().load(

@@ -318,21 +318,24 @@ fn redeclared_lexical_bindings_throw_var_succeeds() -> EcmaResult<()> {
         realm.eval("let lx = 1;")?;
         let err = realm.eval("let lx = 1;").unwrap_err();
         assert!(
-            err.to_string().contains("SyntaxError") || err.to_string().contains("already been declared"),
+            err.to_string().contains("SyntaxError")
+                || err.to_string().contains("already been declared"),
             "mode {mode} let redecl expected SyntaxError, got: {err:?}"
         );
 
         realm.eval("const lc = 2;")?;
         let err = realm.eval("const lc = 2;").unwrap_err();
         assert!(
-            err.to_string().contains("SyntaxError") || err.to_string().contains("already been declared"),
+            err.to_string().contains("SyntaxError")
+                || err.to_string().contains("already been declared"),
             "mode {mode} const redecl expected SyntaxError, got: {err:?}"
         );
 
         realm.eval("class LK {}")?;
         let err = realm.eval("class LK {}").unwrap_err();
         assert!(
-            err.to_string().contains("SyntaxError") || err.to_string().contains("already been declared"),
+            err.to_string().contains("SyntaxError")
+                || err.to_string().contains("already been declared"),
             "mode {mode} class redecl expected SyntaxError, got: {err:?}"
         );
 
@@ -402,7 +405,9 @@ fn global_caches_respect_global_swaps() -> EcmaResult<()> {
 
         // Load 4: replace via set_global
         realm.eval("delete globalThis.__p13_g;")?;
-        realm.vm_mut().set_global("__p13_g", ecmar::JsValue::from_f64(1.5));
+        realm
+            .vm_mut()
+            .set_global("__p13_g", ecmar::JsValue::from_f64(1.5));
         let r4 = realm.eval(hot_global_reader)?;
         assert_eq!(realm.format_value(r4), "225", "mode {mode} load 4");
 
@@ -423,7 +428,11 @@ fn global_caches_respect_global_swaps() -> EcmaResult<()> {
             src = hot_global_reader
         );
         let r5 = realm.eval(&indirect)?;
-        assert_eq!(realm.format_value(r5), "450,1650,600", "mode {mode} indirect");
+        assert_eq!(
+            realm.format_value(r5),
+            "450,1650,600",
+            "mode {mode} indirect"
+        );
     }
     Ok(())
 }
@@ -508,7 +517,11 @@ fn strictness_and_module_flag_separation() -> EcmaResult<()> {
         // Script reading top-level global vs strict function returning undefined this.
         let same_src = "(function() { return this === undefined; })()";
         let as_script = realm.eval(same_src)?;
-        assert_eq!(realm.format_value(as_script), "false", "mode {mode} script this");
+        assert_eq!(
+            realm.format_value(as_script),
+            "false",
+            "mode {mode} script this"
+        );
         let as_strict_script = realm.eval(&format!("\"use strict\"; {same_src}"))?;
         assert_eq!(
             realm.format_value(as_strict_script),
@@ -785,7 +798,9 @@ fn reload_ic_hit_rate_above_90_percent() -> EcmaResult<()> {
         })()
     "#;
     let body_lit = format!("{body:?}");
-    let driver = format!("globalThis.__plan13_vec2_src = {body_lit}; (0, eval)(globalThis.__plan13_vec2_src)");
+    let driver = format!(
+        "globalThis.__plan13_vec2_src = {body_lit}; (0, eval)(globalThis.__plan13_vec2_src)"
+    );
     let reload = "(0, eval)(globalThis.__plan13_vec2_src)";
 
     let mut realm = new_realm(VmConfig::default(), cfg!(feature = "jit"))?;

@@ -8178,11 +8178,11 @@ fn emit_inlined_pure_callee(
                                 builder
                                     .ins()
                                     .load(types::I32, MemFlagsData::trusted(), r_hdr, 8);
-                            let has_proto =
-                                builder.ins().icmp_imm_s(IntCC::NotEqual, r_proto, 0);
-                            let arena_ok = builder
-                                .ins()
-                                .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
+                            let has_proto = builder.ins().icmp_imm_s(IntCC::NotEqual, r_proto, 0);
+                            let arena_ok =
+                                builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
                             let rp_ok1 = builder.ins().band(r_shape_ok, has_proto);
                             let rp_ok = builder.ins().band(rp_ok1, arena_ok);
                             let rp_load = builder.create_block();
@@ -8202,11 +8202,10 @@ fn emit_inlined_pure_callee(
                                 builder
                                     .ins()
                                     .load(types::I32, MemFlagsData::trusted(), p_hdr, 0);
-                            let p_shape_ok = builder.ins().icmp_imm_s(
-                                IntCC::Equal,
-                                p_shape,
-                                i64::from(ps.0),
-                            );
+                            let p_shape_ok =
+                                builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::Equal, p_shape, i64::from(ps.0));
                             let p_len = builder.ins().load(
                                 types::I32,
                                 MemFlagsData::trusted(),
@@ -8238,10 +8237,9 @@ fn emit_inlined_pure_callee(
                                 slot.off,
                             );
                             state.bump_ic_hit(builder);
-                            builder.ins().jump(
-                                prop_done,
-                                &[cranelift_codegen::ir::BlockArg::Value(val)],
-                            );
+                            builder
+                                .ins()
+                                .jump(prop_done, &[cranelift_codegen::ir::BlockArg::Value(val)]);
                         }
                     } else if entries.is_empty() {
                         builder.ins().jump(slow_blk, &[]);
@@ -11438,11 +11436,10 @@ fn emit_get_prop(
                 slow_block,
                 crate::gc::header::CellFlags::DICT_MODE.bits(),
             );
-            let r_shape_ok = builder.ins().icmp_imm_s(
-                IntCC::Equal,
-                r_shape,
-                i64::from(entry.receiver_shape.0),
-            );
+            let r_shape_ok =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, r_shape, i64::from(entry.receiver_shape.0));
             let r_proto = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), r_hdr, 8);
@@ -11467,10 +11464,9 @@ fn emit_get_prop(
             let p_shape = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), p_hdr, 0);
-            let p_shape_ok =
-                builder
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, p_shape, i64::from(ps.0));
+            let p_shape_ok = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, p_shape, i64::from(ps.0));
             let p_len = builder.ins().load(
                 types::I32,
                 MemFlagsData::trusted(),

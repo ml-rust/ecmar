@@ -35,15 +35,14 @@ fn is_js_ws(ch: char) -> bool {
     } else {
         matches!(
             ch,
-            '\u{00A0}'
-                | '\u{1680}'
-                | '\u{2000}'..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
+            '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200A}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202F}'
+                    | '\u{205F}'
+                    | '\u{3000}'
+                    | '\u{FEFF}'
         )
     }
 }
@@ -558,6 +557,7 @@ fn text_and_ascii(vm: &Vm, s_val: JsValue) -> EcmaResult<(std::borrow::Cow<'_, s
 /// Searches `input` from byte offset `start` and appends one span per capture group,
 /// group 0 first, or only the group 0 span without `captures`. Appends nothing and returns
 /// `false` without a match. This is the one matcher behind every `RegExp` method.
+#[allow(clippy::too_many_arguments)]
 fn match_into(
     regex: &regexr::Regex,
     anchored: Option<&regexr::Regex>,

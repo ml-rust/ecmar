@@ -647,8 +647,7 @@ impl PropertyIc {
             let Some(mut entry) = self.proto_entries[i].take() else {
                 continue;
             };
-            let holder_dead =
-                entry.holder_handle.index() != 0 && !is_live(entry.holder_handle);
+            let holder_dead = entry.holder_handle.index() != 0 && !is_live(entry.holder_handle);
             let expected_proto_dead = entry.expected_proto.is_some_and(|h| !is_live(h));
             let getter_dead = entry
                 .getter

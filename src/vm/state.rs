@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
+use super::{ScriptCache, ScriptCacheKind, ScriptDeclMeta};
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
@@ -13,7 +14,6 @@ use crate::parser::Parser;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
-use super::{ScriptCache, ScriptCacheKind, ScriptDeclMeta};
 
 pub(crate) use super::frame::{
     FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExtras, FrameStack, SavedFrame,
@@ -2268,8 +2268,7 @@ impl Vm {
         debug_assert_eq!(
             expected_ext, heap_ext,
             "total external_bytes drift: sum(proto_external_bytes)={tracked_sum} + validity_cell_bytes={} + script_cache_bytes={} != heap.external_bytes()={heap_ext}",
-            self.accounted_validity_cell_bytes,
-            self.accounted_script_cache_bytes
+            self.accounted_validity_cell_bytes, self.accounted_script_cache_bytes
         );
     }
 
@@ -3015,14 +3014,8 @@ impl Vm {
         let entry_pid = remap.map(entry_id);
         let proto_ids = remap.into_proto_ids(count);
         let decls = Self::extract_script_decl_meta(&program, false);
-        self.script_cache.insert(
-            kind,
-            false,
-            source,
-            entry_pid,
-            proto_ids,
-            decls.clone(),
-        );
+        self.script_cache
+            .insert(kind, false, source, entry_pid, proto_ids, decls.clone());
         self.sync_script_cache_bytes();
         self.evict_script_cache_over_cap();
         if !decls.is_module {
@@ -3339,7 +3332,11 @@ impl Vm {
 
     /// Replays `GlobalDeclarationInstantiation` from cached [`ScriptDeclMeta`]
     /// without re-parsing or re-compiling.
-    fn predeclare_script_decls(&mut self, meta: &ScriptDeclMeta, is_script: bool) -> EcmaResult<()> {
+    fn predeclare_script_decls(
+        &mut self,
+        meta: &ScriptDeclMeta,
+        is_script: bool,
+    ) -> EcmaResult<()> {
         // Step 1: Check lexical name collisions against existing var/lex declarations
         // and non-configurable own properties on `globalThis`.
         for name in &meta.lex_names {
@@ -4387,6 +4384,7 @@ impl Vm {
     #[inline]
     fn proto_bytes_for_script_cache(&self, pid_u32: u32) -> usize {
         let pid = pid_u32 as usize;
+        #[allow(unused_mut)]
         let mut bytes = self.proto_external_bytes.get(pid).copied().unwrap_or(0);
         #[cfg(feature = "jit")]
         if let Some(Some(entry)) = self.jit_table.get(pid)
@@ -4399,7 +4397,11 @@ impl Vm {
 
     /// Evicts unused cached scripts (one-shot first, then oldest `last_used`) until
     /// total cached bytes fit under the cap (or no evictable entries remain).
-    fn evict_script_cache_with_liveness(&mut self, live_mask: Option<&[bool]>, force_all_unused: bool) {
+    fn evict_script_cache_with_liveness(
+        &mut self,
+        live_mask: Option<&[bool]>,
+        force_all_unused: bool,
+    ) {
         if self.script_cache.is_empty() {
             return;
         }
@@ -4407,10 +4409,12 @@ impl Vm {
         if !force_all_unused && self.script_cache_total_bytes() <= cap {
             return;
         }
-        let candidates = self.script_cache.eviction_candidates(|pid| match live_mask {
-            Some(mask) => mask.get(pid as usize).copied().unwrap_or(false),
-            None => self.frames.iter().any(|f| f.proto_id == pid),
-        });
+        let candidates = self
+            .script_cache
+            .eviction_candidates(|pid| match live_mask {
+                Some(mask) => mask.get(pid as usize).copied().unwrap_or(false),
+                None => self.frames.iter().any(|f| f.proto_id == pid),
+            });
         for (id, _proto_ids, _meta_bytes) in candidates {
             if !force_all_unused && self.script_cache_total_bytes() <= cap {
                 break;
