@@ -134,6 +134,11 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
             obj: dst,
             key: a,
             val: b,
+        }
+        | OpCode::DefineOwnIndex {
+            obj: dst,
+            key: a,
+            val: b,
         } => has(dst) || has(a) || has(b),
         OpCode::PrepareIndexKey { obj: a, key: b } => has(a) || has(b),
         OpCode::GetSuperProp {
@@ -315,6 +320,7 @@ mod x86_64_impl {
     const OFF_DEFINE_OWN_PROP: i32 = offset_of!(JitHelpers, define_own_prop) as i32;
     const OFF_GET_INDEX: i32 = offset_of!(JitHelpers, get_index) as i32;
     const OFF_SET_INDEX: i32 = offset_of!(JitHelpers, set_index) as i32;
+    const OFF_DEFINE_OWN_INDEX: i32 = offset_of!(JitHelpers, define_own_index) as i32;
     const OFF_CALL: i32 = offset_of!(JitHelpers, call) as i32;
     const OFF_CALL_HOST_METHOD: i32 = offset_of!(JitHelpers, call_host_method) as i32;
     const OFF_CALL_FAST_HOST: i32 = offset_of!(JitHelpers, call_fast_host) as i32;
@@ -1508,6 +1514,19 @@ mod x86_64_impl {
             for j in done_jumps {
                 self.a.patch_rel32(j, done_pos);
             }
+        }
+
+        fn emit_define_own_index(&mut self, pc: u32, obj: u16, key: u16, val: u16) {
+            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(obj));
+            self.a.mov_rm(Reg::Rdx, REGS, reg_off(key));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_DEFINE_OWN_INDEX);
+            self.a.call_r(Reg::Rax);
+            reload_cached_ptrs(&mut self.a);
+            self.emit_check_i32_error(pc);
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -3325,6 +3344,9 @@ mod x86_64_impl {
                 OpCode::PrepareIndexKey { obj, key } => e.emit_prepare_index_key(pc, obj, key),
                 OpCode::GetIndex { dst, obj, key } => e.emit_get_index(proto, pc, dst, obj, key),
                 OpCode::SetIndex { obj, key, val } => e.emit_set_index(proto, pc, obj, key, val),
+                OpCode::DefineOwnIndex { obj, key, val } => {
+                    e.emit_define_own_index(pc, obj, key, val)
+                }
                 OpCode::Call {
                     dst,
                     callee,

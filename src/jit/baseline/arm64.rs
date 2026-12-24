@@ -580,6 +580,7 @@ const OFF_SET_PROP: usize = offset_of!(JitHelpers, set_prop);
 const OFF_DEFINE_OWN_PROP: usize = offset_of!(JitHelpers, define_own_prop);
 const OFF_GET_INDEX: usize = offset_of!(JitHelpers, get_index);
 const OFF_SET_INDEX: usize = offset_of!(JitHelpers, set_index);
+const OFF_DEFINE_OWN_INDEX: usize = offset_of!(JitHelpers, define_own_index);
 const OFF_CALL: usize = offset_of!(JitHelpers, call);
 const OFF_CALL_HOST_METHOD: usize = offset_of!(JitHelpers, call_host_method);
 const OFF_CALL_FAST_HOST: usize = offset_of!(JitHelpers, call_fast_host);
@@ -1853,6 +1854,19 @@ impl Arm64BaselineEmitter {
         self.patch_b26(j_done, done_pos);
     }
 
+    fn emit_define_own_index(&mut self, pc: u32, obj: u16, key: u16, val: u16) {
+        self.a.str_u64(FUEL, CTX, OFF_FUEL);
+        self.a.ldr_u64(Reg::X1, REGS, reg_off(obj));
+        self.a.ldr_u64(Reg::X2, REGS, reg_off(key));
+        self.a.ldr_u64(Reg::X3, REGS, reg_off(val));
+        self.a.mov_rr(Reg::X0, CTX);
+        self.a.ldr_u64(Reg::X16, CTX, OFF_HELPERS);
+        self.a.ldr_u64(Reg::X16, Reg::X16, OFF_DEFINE_OWN_INDEX);
+        self.a.blr(Reg::X16);
+        reload_cached_ptrs(&mut self.a);
+        self.emit_check_i32_error(pc);
+    }
+
     fn emit_mul(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
         self.a.ldr_u64(Reg::X0, REGS, reg_off(a_reg));
         self.a.ldr_u64(Reg::X1, REGS, reg_off(b_reg));
@@ -2348,6 +2362,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
             OpCode::PrepareIndexKey { .. } => e.emit_single_op(pc),
             OpCode::GetIndex { dst, obj, key } => e.emit_get_index(pc, dst, obj, key),
             OpCode::SetIndex { obj, key, val } => e.emit_set_index(pc, obj, key, val),
+            OpCode::DefineOwnIndex { obj, key, val } => e.emit_define_own_index(pc, obj, key, val),
             OpCode::Call {
                 dst,
                 callee,

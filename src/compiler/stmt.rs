@@ -2130,7 +2130,7 @@ impl Compiler {
                     if field.is_static {
                         c.emit_check_not_prototype_key(key_reg)?;
                     }
-                    c.cur_mut()?.emit(OpCode::SetIndex {
+                    c.cur_mut()?.emit(OpCode::DefineOwnIndex {
                         obj: this_reg,
                         key: key_reg,
                         val: val_reg,
@@ -2143,12 +2143,10 @@ impl Compiler {
                         name_idx,
                         val: val_reg,
                     });
-                } else if field.is_static {
-                    c.emit_define_data_prop(this_reg, &field.name, val_reg, true, true, true)?;
                 } else {
                     let name_idx = c.cur_mut()?.add_string_const(&field.name)?;
                     let ic_idx = c.cur_mut()?.add_ic()?;
-                    c.cur_mut()?.emit(OpCode::SetPropIc {
+                    c.cur_mut()?.emit(OpCode::DefineOwnPropIc {
                         obj: this_reg,
                         name_idx,
                         val: val_reg,

@@ -4466,12 +4466,18 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
         }
-        if let Some(mut a) = vm.heap.array_mut(h) {
-            for slot in a.iter_mut().take(end).skip(start) {
-                *slot = val;
+        let has_holes = vm
+            .heap
+            .array(h)
+            .is_some_and(|a| a.iter().take(end).skip(start).any(|v| v.is_empty()));
+        if !has_holes || !array_proto_has_index_in_range(vm, start, end) {
+            if let Some(mut a) = vm.heap.array_mut(h) {
+                for slot in a.iter_mut().take(end).skip(start) {
+                    *slot = val;
+                }
             }
+            return Ok(this);
         }
-        return Ok(this);
     }
     if let Some(h) = array_handle(vm, this) {
         let len = vm.array_logical_len(h);
@@ -4488,6 +4494,7 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         if fill_count > 0
             && fill_count.saturating_mul(8) >= len
             && !is_array_frozen(vm, h)
+            && !array_proto_has_index_in_range(vm, start, end)
             && vm.try_promote_sparse_array_to_dense(h, false)?
         {
             if let Some(mut a) = vm.heap.array_mut(h) {
@@ -4559,7 +4566,7 @@ fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         };
         if from_present {
             let from_val = vm.get_index(this, from_key)?;
-            vm.set_index(this, to_key, from_val)?;
+            vm.set_index_strict(this, to_key, from_val)?;
         } else if !vm.delete_property(this, to_key)? {
             return Err(EcmaError::TypeError(
                 "Cannot delete non-configurable property".into(),

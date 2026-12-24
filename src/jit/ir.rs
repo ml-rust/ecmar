@@ -399,7 +399,8 @@ fn op_simple_def(op: OpCode) -> Option<u16> {
         | OpCode::StoreCtxChecked { .. }
         | OpCode::SetPropIc { .. }
         | OpCode::DefineOwnPropIc { .. }
-        | OpCode::SetIndex { .. } => None,
+        | OpCode::SetIndex { .. }
+        | OpCode::DefineOwnIndex { .. } => None,
         OpCode::LoadConst { dst, .. }
         | OpCode::LoadSmi { dst, .. }
         | OpCode::LoadBool { dst, .. }
@@ -634,7 +635,7 @@ fn classify_virtual_window_op(op: OpCode, constants: &[Constant]) -> Option<(boo
             (false, reg_bit(obj) | reg_bit(val), 0)
         }
         OpCode::GetPropIc { dst, obj, .. } => (false, reg_bit(obj), reg_bit(dst)),
-        OpCode::SetIndex { obj, key, val } => {
+        OpCode::SetIndex { obj, key, val } | OpCode::DefineOwnIndex { obj, key, val } => {
             (false, reg_bit(obj) | reg_bit(key) | reg_bit(val), 0)
         }
         OpCode::GetIndex { dst, obj, key } => (false, reg_bit(obj) | reg_bit(key), reg_bit(dst)),
@@ -698,6 +699,7 @@ fn find_virtual_allocs(
                         | OpCode::SetPropIc { .. }
                         | OpCode::DefineOwnPropIc { .. }
                         | OpCode::SetIndex { .. }
+                        | OpCode::DefineOwnIndex { .. }
                         | OpCode::SetGlobal { .. }
                         | OpCode::StoreCtx { .. }
                         | OpCode::StoreCtxChecked { .. }
@@ -1123,6 +1125,7 @@ fn find_virtual_allocs(
                     | OpCode::DefineOwnPropIc { .. }
                     | OpCode::GetIndex { .. }
                     | OpCode::SetIndex { .. }
+                    | OpCode::DefineOwnIndex { .. }
                         if !access_pcs.contains(&pc) =>
                     {
                         alive[i] = false;
@@ -1198,6 +1201,7 @@ fn find_virtual_allocs(
                     OpCode::SetPropIc { .. }
                         | OpCode::DefineOwnPropIc { .. }
                         | OpCode::SetIndex { .. }
+                        | OpCode::DefineOwnIndex { .. }
                 )
             {
                 if (def_mask & boxed_64) != 0 {
@@ -1773,6 +1777,9 @@ pub fn analyze(
                 }
                 OpCode::SetPropIc { obj, val, .. } | OpCode::DefineOwnPropIc { obj, val, .. } => {
                     reads_other_ctx |= reg_bit(obj) | reg_bit(val);
+                }
+                OpCode::DefineOwnIndex { obj, key, val } => {
+                    reads_other_ctx |= reg_bit(obj) | reg_bit(key) | reg_bit(val);
                 }
                 OpCode::SetIndex { obj, key, val } => {
                     if let Some(hta) = hoisted_tas.iter().find(|h| h.reg == obj) {

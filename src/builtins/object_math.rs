@@ -1852,28 +1852,6 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     Ok(JsValue::from_handle(out))
 }
 
-fn has_inherited_accessor(vm: &Vm, start: Handle, key: &str) -> bool {
-    let mut cur = match vm.heap.obj(start) {
-        Some(o) => o.proto(),
-        _ => None,
-    };
-    let mut guard = 0usize;
-    while let Some(h) = cur {
-        if guard > 64 {
-            break;
-        }
-        guard += 1;
-        if let Some(desc) = vm.heap.get_property_descriptor(h, key, &vm.shapes) {
-            return matches!(desc.1.kind, PropertyKind::Accessor { .. });
-        }
-        cur = match vm.heap.obj(h) {
-            Some(o) => o.proto(),
-            _ => None,
-        };
-    }
-    false
-}
-
 fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     if let Some(h) = val.as_handle()
         && is_object_like_handle(h)
@@ -1995,9 +1973,21 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                                     "Cannot assign to read only property '{k}' of object"
                                 )));
                             }
+                        } else if let Some(setter_opt) = vm.find_accessor_setter(Some(target_h), &k)
+                        {
+                            if let Some(setter_fn) = setter_opt {
+                                vm.call_value(setter_fn, target, &[v])?;
+                                continue;
+                            }
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot set property {k} of #<Object> which has only a getter"
+                            )));
+                        } else if vm.is_non_writable_for_set(target_h, &k) {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot assign to read only property '{k}' of object"
+                            )));
                         } else if let Some(tobj) = vm.heap.obj(target_h)
                             && (!tobj.extensible() || tobj.frozen())
-                            && !has_inherited_accessor(vm, target_h, &k)
                         {
                             return Err(EcmaError::TypeError(format!(
                                 "Cannot add property {k}, object is not extensible"
@@ -2100,9 +2090,20 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                             "Cannot assign to read only property '{k}' of object"
                         )));
                     }
+                } else if let Some(setter_opt) = vm.find_accessor_setter(Some(target_h), &k) {
+                    if let Some(setter_fn) = setter_opt {
+                        vm.call_value(setter_fn, target, &[v])?;
+                        continue;
+                    }
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot set property {k} of #<Object> which has only a getter"
+                    )));
+                } else if vm.is_non_writable_for_set(target_h, &k) {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot assign to read only property '{k}' of object"
+                    )));
                 } else if let Some(tobj) = vm.heap.obj(target_h)
                     && (!tobj.extensible() || tobj.frozen())
-                    && !has_inherited_accessor(vm, target_h, &k)
                 {
                     return Err(EcmaError::TypeError(format!(
                         "Cannot add property {k}, object is not extensible"

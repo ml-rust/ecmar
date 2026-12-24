@@ -957,7 +957,9 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
             valid_reg(obj) && valid_reg(val)
         }
         OpCode::GetIndex { dst, obj, key } => valid_reg(dst) && valid_reg(obj) && valid_reg(key),
-        OpCode::SetIndex { obj, key, val } => valid_reg(obj) && valid_reg(key) && valid_reg(val),
+        OpCode::SetIndex { obj, key, val } | OpCode::DefineOwnIndex { obj, key, val } => {
+            valid_reg(obj) && valid_reg(key) && valid_reg(val)
+        }
         OpCode::Call {
             dst,
             callee,
@@ -2874,7 +2876,7 @@ fn has_later_prop_access_in_block(
                     return false;
                 }
             }
-            OpCode::Nop | OpCode::SetIndex { .. } => {}
+            OpCode::Nop | OpCode::SetIndex { .. } | OpCode::DefineOwnIndex { .. } => {}
             _ => return false,
         }
         pc += 1;
@@ -3288,6 +3290,7 @@ fn op_use_def(op: OpCode, all_mask: &RegSet, uses: &mut RegSet, defs: &mut RegSe
         }
 
         OpCode::SetIndex { obj, key, val }
+        | OpCode::DefineOwnIndex { obj, key, val }
         | OpCode::AttachMethodKey {
             ctor: obj,
             key,
@@ -4834,6 +4837,9 @@ fn emit_op(
         } => emit_set_prop(builder, state, pc, obj, name_idx, val, ic_idx, true),
         OpCode::GetIndex { dst, obj, key } => emit_get_index(builder, state, pc, dst, obj, key),
         OpCode::SetIndex { obj, key, val } => emit_set_index(builder, state, pc, obj, key, val),
+        OpCode::DefineOwnIndex { obj, key, val } => {
+            emit_define_own_index(builder, state, pc, obj, key, val)
+        }
         OpCode::Call {
             dst,
             callee,
@@ -13218,6 +13224,31 @@ fn emit_get_index(
         let merged_val = builder.use_var(state.tmp_i64);
         state.write_reg(builder, dst, merged_val, pc + 1)?;
     }
+    Some(false)
+}
+
+fn emit_define_own_index(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    obj: u16,
+    key: u16,
+    val: u16,
+) -> Option<bool> {
+    let obj_v = state.read_reg(builder, obj, pc)?;
+    let key_v = state.read_reg(builder, key, pc)?;
+    let val_v = state.read_reg(builder, val, pc)?;
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    state.flush_fuel(builder);
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, define_own_index));
+    let _ = builder.ins().call_indirect(
+        state.sigs.set_index,
+        fn_ptr,
+        &[state.ctx_ptr, obj_v, key_v, val_v],
+    );
+    state.reload_fuel(builder);
+    state.check_helper_error_flushed(builder, pc + 1);
+    state.reload_fast_meta(builder);
     Some(false)
 }
 

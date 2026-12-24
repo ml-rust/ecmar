@@ -113,6 +113,7 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::SetPropIc { .. }
         | OpCode::DefineOwnPropIc { .. }
         | OpCode::SetIndex { .. }
+        | OpCode::DefineOwnIndex { .. }
         | OpCode::ArrayPush { .. }
         | OpCode::ArraySpread { .. }
         | OpCode::ObjectSpread { .. }
@@ -1860,6 +1861,23 @@ impl Vm {
                         })
                     }
                 }
+                OpCode::DefineOwnIndex { obj, key, val } => {
+                    let (o, k, v) = {
+                        let regs = &self.reg_stack[reg_base..reg_end];
+                        (
+                            regs.get(obj as usize)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined),
+                            regs.get(key as usize)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined),
+                            regs.get(val as usize)
+                                .copied()
+                                .unwrap_or_else(JsValue::undefined),
+                        )
+                    };
+                    self.define_own_index(o, k, v).map(|()| None)
+                }
                 OpCode::SetIndex { obj, key, val } => {
                     let (o, k, v) = {
                         let regs = &self.reg_stack[reg_base..reg_end];
@@ -3531,6 +3549,12 @@ impl Vm {
                 } else {
                     self.set_index(o, k, v)?;
                 }
+            }
+            OpCode::DefineOwnIndex { obj, key, val } => {
+                let o = self.read_reg(frame_idx, obj);
+                let k = self.read_reg(frame_idx, key);
+                let v = self.read_reg(frame_idx, val);
+                self.define_own_index(o, k, v)?;
             }
             OpCode::NewObject { dst } => {
                 let h = self.heap.alloc_object(self.object_proto)?;

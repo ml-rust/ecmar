@@ -384,6 +384,8 @@ pub struct JitHelpers {
     pub get_index: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Writes a computed property via `Vm::set_index`.
     pub set_index: extern "C" fn(*mut JitContext, u64, u64, u64) -> i32,
+    /// Defines an own writable/enumerable/configurable data property via `Vm::define_own_index`.
+    pub define_own_index: extern "C" fn(*mut JitContext, u64, u64, u64) -> i32,
     /// Invokes a JS or native callable via `Vm::call_value`.
     pub call: extern "C" fn(*mut JitContext, u64, u64, *const u64, u32, u32) -> u64,
     /// Invokes a monomorphic `NativeCallable::HostMethod` directly without a frame push.
@@ -507,6 +509,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     define_own_prop: jit_define_own_prop,
     get_index: jit_get_index,
     set_index: jit_set_index,
+    define_own_index: jit_define_own_index,
     call: jit_call,
     call_host_method: jit_call_host_method,
     call_fast_host: jit_call_fast_host,
@@ -1717,6 +1720,34 @@ pub extern "C" fn jit_set_index(
         vm.with_temp_roots(&[obj, key, val], |vm| {
             vm.gc_safepoint()?;
             vm.set_index(obj, key, val)?;
+            if let Some(h) = obj.as_handle()
+                && matches!(
+                    h.kind(),
+                    HeapKind::Object | HeapKind::Array | HeapKind::TypedArray
+                )
+            {
+                vm.heap.refresh_fast_meta(h);
+            }
+            Ok(0)
+        })
+    })
+}
+
+/// Defines an own writable/enumerable/configurable data property for a computed key
+/// (`CreateDataPropertyOrThrow` semantics).
+pub extern "C" fn jit_define_own_index(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    key_bits: u64,
+    val_bits: u64,
+) -> i32 {
+    let obj = JsValue::from_bits(obj_bits);
+    let key = JsValue::from_bits(key_bits);
+    let val = JsValue::from_bits(val_bits);
+    with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, _proto_id| {
+        vm.with_temp_roots(&[obj, key, val], |vm| {
+            vm.gc_safepoint()?;
+            vm.define_own_index(obj, key, val)?;
             if let Some(h) = obj.as_handle()
                 && matches!(
                     h.kind(),

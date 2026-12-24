@@ -236,6 +236,16 @@ pub enum OpCode {
         /// Value register.
         val: u16,
     },
+    /// Defines an own writable/enumerable/configurable data property (`CreateDataPropertyOrThrow`)
+    /// on `obj` with computed key `key` and value `val`.
+    DefineOwnIndex {
+        /// Target object register.
+        obj: u16,
+        /// Computed key register.
+        key: u16,
+        /// Value register.
+        val: u16,
+    },
     /// Allocates an empty ordinary object into `dst`.
     NewObject {
         /// Destination register.

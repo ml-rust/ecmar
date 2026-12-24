@@ -2682,7 +2682,7 @@ impl Vm {
     ///
     /// Returns `Some(setter_opt)` if an accessor descriptor exists (where `None`
     /// means a getter-only property that ignores writes).
-    pub(super) fn find_accessor_setter(
+    pub(crate) fn find_accessor_setter(
         &self,
         mut handle: Option<Handle>,
         name: &str,
@@ -2742,7 +2742,7 @@ impl Vm {
 
     /// Returns `true` if `handle.[[Set]](name, ...)` is blocked by a non-writable
     /// own or inherited data property (or a virtual read-only global).
-    pub(super) fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
+    pub(crate) fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
         if Some(handle) == self.global_this.as_handle()
             && matches!(name, "NaN" | "Infinity" | "undefined")
             && self
@@ -2772,6 +2772,152 @@ impl Vm {
             }
         }
         false
+    }
+
+    fn create_data_property_on_proxy(
+        &mut self,
+        proxy_h: Handle,
+        key_val: JsValue,
+        val: JsValue,
+        name: &str,
+    ) -> EcmaResult<()> {
+        let desc_obj = self.heap.alloc_object(self.object_proto)?;
+        let attrs = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(true, true, true),
+        );
+        let _ = self
+            .heap
+            .define_property(desc_obj, "value", val, attrs, &mut self.shapes)?;
+        let _ = self.heap.define_property(
+            desc_obj,
+            "writable",
+            JsValue::from_bool(true),
+            attrs,
+            &mut self.shapes,
+        )?;
+        let _ = self.heap.define_property(
+            desc_obj,
+            "enumerable",
+            JsValue::from_bool(true),
+            attrs,
+            &mut self.shapes,
+        )?;
+        let _ = self.heap.define_property(
+            desc_obj,
+            "configurable",
+            JsValue::from_bool(true),
+            attrs,
+            &mut self.shapes,
+        )?;
+        let desc_val = JsValue::from_handle(desc_obj);
+        let ok = self.with_temp_roots(&[key_val, desc_val], |vm| {
+            crate::builtins::proxy_define_property(vm, proxy_h, key_val, desc_val)
+        })?;
+        if !ok {
+            return Err(EcmaError::TypeError(format!(
+                "'defineProperty' on proxy: trap returned falsish for property '{name}'{}",
+                self.format_stack_suffix()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Defines an own writable/enumerable/configurable data property (`CreateDataPropertyOrThrow`)
+    /// for a computed property key `key`. Never walks the prototype chain or invokes setters.
+    pub(crate) fn define_own_index(
+        &mut self,
+        obj: JsValue,
+        key: JsValue,
+        val: JsValue,
+    ) -> EcmaResult<()> {
+        let key = if let Some(kh) = key.as_handle()
+            && !matches!(
+                kh.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            ) {
+            self.with_temp_roots(&[obj, val], |vm| vm.to_primitive_hint(key, "string"))?
+        } else {
+            key
+        };
+        let Some(handle) = obj.as_handle() else {
+            let name = self.to_property_key(key);
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define property '{name}' on primitive{}",
+                self.format_stack_suffix()
+            )));
+        };
+        let name = self.to_property_key(key).into_owned();
+        match handle.kind() {
+            HeapKind::Proxy => self.create_data_property_on_proxy(handle, key, val, &name),
+            HeapKind::Object => {
+                self.define_own_prop_ic_keyed(obj, &name, None, val, u32::MAX, 0)
+            }
+            HeapKind::Array => {
+                if name == "length" {
+                    return self.set_array_length(handle, val);
+                }
+                if let Some(idx) = parse_array_index(&name) {
+                    let idx_usize = idx as usize;
+                    if self.array_props_len > 0
+                        && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
+                        && let Some((_, desc)) =
+                            self.heap.get_property_descriptor(bag, &name, &self.shapes)
+                    {
+                        if !desc.attrs.configurable {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot redefine non-configurable property '{name}'{}",
+                                self.format_stack_suffix()
+                            )));
+                        }
+                        let _ = self.heap.remove_property(bag, &name, &mut self.shapes)?;
+                    }
+                    let has_own = match self.heap.array(handle) {
+                        Some(a) => a.get(idx_usize).is_some_and(|v| !v.is_empty()),
+                        _ => return Ok(()),
+                    };
+                    if !has_own && !self.heap.is_extensible(handle) {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot define property '{name}': object is not extensible{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    self.heap.update_array_elems(handle, |a| {
+                        if idx_usize >= a.len() {
+                            a.resize(idx_usize + 1, JsValue::empty());
+                        }
+                        if let Some(slot) = a.get_mut(idx_usize) {
+                            *slot = val;
+                        }
+                    });
+                    self.heap.refresh_fast_meta(handle);
+                    return Ok(());
+                }
+                let bag = self.resolve_prop_target(handle)?;
+                let desc = crate::property::PropertyDescriptor::data(
+                    crate::property::PropertyAttributes::new(true, true, true),
+                );
+                let _ = self
+                    .heap
+                    .define_property(bag, &name, val, desc, &mut self.shapes)?;
+                if self.heap.is_prototype_cell(handle) || self.heap.is_prototype_cell(bag) {
+                    self.on_proto_mutated(handle);
+                }
+                Ok(())
+            }
+            _ => {
+                let bag = self.resolve_prop_target(handle)?;
+                let desc = crate::property::PropertyDescriptor::data(
+                    crate::property::PropertyAttributes::new(true, true, true),
+                );
+                let _ = self
+                    .heap
+                    .define_property(bag, &name, val, desc, &mut self.shapes)?;
+                if self.heap.is_prototype_cell(handle) || self.heap.is_prototype_cell(bag) {
+                    self.on_proto_mutated(handle);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Defines an own writable/enumerable/configurable data property (`CreateDataPropertyOrThrow`)
@@ -2888,11 +3034,6 @@ impl Vm {
                 if bump_proto {
                     self.on_proto_mutated(handle);
                 }
-                let tr_cell = if cacheable && !bump_proto && still_plain && name != "__proto__" {
-                    self.validity_cell_guard_for(obj_proto)
-                } else {
-                    None
-                };
                 let mut marked_young = false;
                 let mut ext_delta = 0usize;
                 if cacheable
@@ -2908,13 +3049,15 @@ impl Vm {
                         && new_shape != old_shape
                         && new_slot_len == old_slot_len + 1
                     {
+                        // CreateDataPropertyOrThrow never inspects the prototype chain,
+                        // so no prototype validity guard is needed for this transition.
                         let (trans_changed, d2) =
                             ic.record_transition_with_delta(crate::ic::TransitionIcEntry {
                                 old_shape,
                                 new_shape,
                                 slot: old_slot_len,
                                 proto: obj_proto,
-                                cell: tr_cell,
+                                cell: None,
                             });
                         ext_delta += d2;
                         if trans_changed {
@@ -2933,6 +3076,10 @@ impl Vm {
                     self.mark_proto_ic_young(proto_id);
                 }
                 Ok(())
+            }
+            HeapKind::Proxy => {
+                let key_val = self.heap.alloc_string(name)?;
+                self.create_data_property_on_proxy(handle, key_val, val, name)
             }
             _ => {
                 let bag = self.resolve_prop_target(handle)?;
@@ -3071,6 +3218,11 @@ impl Vm {
                             self.record_proto_setter_ic(shape, obj_proto, setter, proto_id, ic_idx);
                         }
                         let _ = self.call_value(setter, obj, &[val])?;
+                    } else if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
                     }
                     return Ok(());
                 }
@@ -3451,6 +3603,11 @@ impl Vm {
                 if let Some(setter_opt) = setter_opt {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
+                    } else if self.is_current_frame_strict() {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter{}",
+                            self.format_stack_suffix()
+                        )));
                     }
                     return Ok(());
                 }
@@ -3559,6 +3716,11 @@ impl Vm {
                     if let Some(setter_opt) = setter_opt {
                         if let Some(setter) = setter_opt {
                             let _ = self.call_value(setter, obj, &[val])?;
+                        } else if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot set property '{name}' which has only a getter{}",
+                                self.format_stack_suffix()
+                            )));
                         }
                         return Ok(());
                     }
@@ -4048,6 +4210,16 @@ impl Vm {
                     PropertyKind::Data => {}
                 }
             }
+            if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+                if let Some(setter) = setter_opt {
+                    let _ = self.call_value(setter, obj, &[val])?;
+                    return Ok(());
+                }
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot set property '{name}' which has only a getter{}",
+                    self.format_stack_suffix()
+                )));
+            }
             let key_val = self.heap.alloc_string(&name)?;
             return self.set_index(obj, key_val, val);
         }
@@ -4362,6 +4534,11 @@ impl Vm {
                     if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
                         if let Some(setter) = setter_opt {
                             let _ = self.call_value(setter, obj, &[val])?;
+                        } else if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot set property '{name}' which has only a getter{}",
+                                self.format_stack_suffix()
+                            )));
                         }
                         return Ok(());
                     }
