@@ -57,7 +57,7 @@ mod fn_cell;
 #[cfg(feature = "jit")]
 pub(crate) use fn_cell::{
     FN_BOUND_NEW_TARGET_OFFSET, FN_BOUND_THIS_OFFSET, FN_PROTOTYPE_OFFSET, FN_STATE_ARROW_MASK,
-    FN_STATE_BOUND_THIS, FN_STATE_OFFSET, FN_SUPER_CTOR_OFFSET,
+    FN_STATE_BOUND_THIS, FN_STATE_LAZY_PROTO, FN_STATE_OFFSET, FN_SUPER_CTOR_OFFSET,
 };
 mod host;
 pub(crate) use host::{CellEdgeVisitor, EdgeDesc, RangeKind, cell_kind_name, visit_cell_edges};

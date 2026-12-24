@@ -554,8 +554,81 @@ impl Vm {
             )));
         };
         match entry {
-            PrivateEntry::Field(v) | PrivateEntry::Method(v) => Ok(v),
-            PrivateEntry::Accessor { get: Some(g), .. } => self.call_value(g, obj, &[]),
+            PrivateEntry::Field(v) => Ok(v),
+            PrivateEntry::Method(v) => {
+                #[cfg(feature = "jit")]
+                if self.jit_prop_exit_kind == 3 {
+                    self.stats.jit_exit_private_method_or_in += 1;
+                    self.jit_prop_exit_kind = 0;
+                }
+                Ok(v)
+            }
+            PrivateEntry::Accessor { get: Some(g), .. } => {
+                if ic_idx != u16::MAX
+                    && let Some(b) = bag
+                    && obj.as_handle() == Some(b)
+                    && let Some(shape) = self
+                        .heap
+                        .obj(b)
+                        .filter(|o| !o.is_dict())
+                        .map(|o| o.shape())
+                    && let Some(gh) = g.as_handle()
+                    && let Some(getter_proto_id) = match self.heap.cell(gh) {
+                        Some(CellRef::Function(f))
+                            if f.bound_this().is_none()
+                                && f.bound_new_target().is_none_or(|v| v.is_undefined())
+                                && !f.is_async()
+                                && !f.is_generator() =>
+                        {
+                            Some(f.proto_id())
+                        }
+                        _ => None,
+                    }
+                {
+                    let getter_has_context = self
+                        .heap
+                        .func(gh)
+                        .is_some_and(|f| f.context().is_some());
+                    let ic_entry = crate::ic::ProtoIcEntry {
+                        receiver_kind: HeapKind::Object,
+                        receiver_shape: shape,
+                        expected_proto: None,
+                        holder_handle: gh,
+                        holder_slot: 0,
+                        getter: Some(g),
+                        getter_proto_id: Some(getter_proto_id),
+                        getter_has_context,
+                        fast_getter_id: None,
+                        cell: None,
+                    };
+                    let mut ext_delta = 0usize;
+                    let recorded = if let Some(proto) = self.protos.get_mut(proto_id as usize)
+                        && let Some((ic, ic_delta)) = proto.ic_mut_with_delta(ic_idx as usize)
+                    {
+                        ext_delta += ic_delta;
+                        if ic.record_proto(ic_entry) {
+                            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if ext_delta > 0 {
+                        self.add_proto_external_bytes(proto_id as usize, ext_delta);
+                    }
+                    if recorded {
+                        self.mark_proto_ic_young(proto_id);
+                    }
+                }
+                #[cfg(feature = "jit")]
+                if self.jit_prop_exit_kind == 3 {
+                    self.stats.jit_exit_getter_private += 1;
+                    self.jit_prop_exit_kind = 0;
+                }
+                self.call_value(g, obj, &[])
+            }
             PrivateEntry::Accessor { get: None, .. } => Err(EcmaError::TypeError(format!(
                 "Private accessor '{}' has no getter",
                 self.shapes.key_name(key)
@@ -685,6 +758,59 @@ impl Vm {
                 self.shapes.key_name(key)
             ))),
             PrivateEntry::Accessor { set: Some(s), .. } => {
+                if ic_idx != u16::MAX
+                    && let Some(b) = bag
+                    && obj.as_handle() == Some(b)
+                    && let Some(shape) = self
+                        .heap
+                        .obj(b)
+                        .filter(|o| !o.is_dict())
+                        .map(|o| o.shape())
+                    && let Some(setter_proto_id) = match s.as_handle().and_then(|h| self.heap.cell(h)) {
+                        Some(CellRef::Function(f))
+                            if f.bound_this().is_none()
+                                && f.bound_new_target().is_none_or(|v| v.is_undefined())
+                                && !f.is_async()
+                                && !f.is_generator() =>
+                        {
+                            Some(f.proto_id())
+                        }
+                        _ => None,
+                    }
+                {
+                    let ic_entry = crate::ic::ProtoSetterIcEntry {
+                        receiver_shape: shape,
+                        expected_proto: None,
+                        setter: s,
+                        setter_proto_id: Some(setter_proto_id),
+                        cell: None,
+                    };
+                    let mut ext_delta = 0usize;
+                    let recorded = if let Some(proto) = self.protos.get_mut(proto_id as usize)
+                        && let Some((ic, ic_delta)) = proto.ic_mut_with_delta(ic_idx as usize)
+                    {
+                        ext_delta += ic_delta;
+                        if ic.record_proto_setter(ic_entry) {
+                            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if ext_delta > 0 {
+                        self.add_proto_external_bytes(proto_id as usize, ext_delta);
+                    }
+                    if recorded {
+                        self.mark_proto_ic_young(proto_id);
+                    }
+                }
+                #[cfg(feature = "jit")]
+                if self.jit_prop_exit_kind == 4 {
+                    self.stats.jit_exit_setter_private += 1;
+                    self.jit_prop_exit_kind = 0;
+                }
                 self.call_value(s, obj, &[val])?;
                 Ok(())
             }
@@ -4263,19 +4389,40 @@ impl Vm {
             (crate::bytecode::FunctionProto, u32, usize, usize),
         > = crate::fxhash::FxHashMap::default();
         for call_ic in &main.call_ics {
-            if let crate::ic::CallTarget::JsProto { proto_id } = call_ic.target
-                && !callees.contains_key(&proto_id)
-                && let Some(cp) = self.protos.get(proto_id as usize)
-            {
-                callees.insert(
-                    proto_id,
-                    (
-                        cp.snapshot_for_bg_jit(),
-                        self.proto_gen(proto_id),
-                        Self::proto_live_ics_base(cp),
-                        cp.live_proto_ics.len(),
-                    ),
-                );
+            match call_ic.target {
+                crate::ic::CallTarget::JsProto { proto_id } => {
+                    if !callees.contains_key(&proto_id)
+                        && let Some(cp) = self.protos.get(proto_id as usize)
+                    {
+                        callees.insert(
+                            proto_id,
+                            (
+                                cp.snapshot_for_bg_jit(),
+                                self.proto_gen(proto_id),
+                                Self::proto_live_ics_base(cp),
+                                cp.live_proto_ics.len(),
+                            ),
+                        );
+                    }
+                }
+                crate::ic::CallTarget::PolyJs { targets, len } => {
+                    for &proto_id in &targets[..usize::from(len)] {
+                        if !callees.contains_key(&proto_id)
+                            && let Some(cp) = self.protos.get(proto_id as usize)
+                        {
+                            callees.insert(
+                                proto_id,
+                                (
+                                    cp.snapshot_for_bg_jit(),
+                                    self.proto_gen(proto_id),
+                                    Self::proto_live_ics_base(cp),
+                                    cp.live_proto_ics.len(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         for prop_ic in main.ics_slice() {
@@ -6438,29 +6585,47 @@ impl Vm {
         resume_pc: u32,
         baseline_osr_budget: u64,
     ) -> *mut crate::jit::JitContext {
+        let was_nested = self.jit_ctx_depth > 0;
+        if was_nested {
+            self.stats.jit_exit_reentry_from_jit += 1;
+        }
+        self.jit_ctx_depth += 1;
+
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(self.global_epoch);
-        let scalar_repl_ver_ptr = self.scalar_repl_cell.version_ptr();
-        let for_in_ver_ptr = std::ptr::addr_of!(self.for_in_proto_ver);
-        let string_proto_ver_ptr = self
-            .string_proto_cell()
-            .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
-        let array_props_len_ptr = std::ptr::addr_of!(self.array_props_len);
         let direct_targets_ptr = self.jit_direct_targets.as_ptr();
         let direct_targets_len = self.jit_direct_targets.len();
         let frame_stack = self.frames.prepare_jit(self.max_call_depth);
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
-        let reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
         let global_this_bits = self.global_this.to_bits();
         let vm_frames_depth = self.frames.len() as u32;
         let fuel = self.fuel;
+        // Outermost-only VM fields: avoid `validity_cell_for` HashMap lookup on nested re-entry.
+        let vm_ptr_check = std::ptr::from_ref(self);
+        let need_vm_init = !was_nested
+            || self
+                .jit_ctx
+                .as_deref()
+                .is_some_and(|c| c.vm.cast_const() != vm_ptr_check);
+        let outer_ptrs = if need_vm_init {
+            let string_proto_ver_ptr = self
+                .string_proto_cell()
+                .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
+            Some((
+                std::ptr::addr_of!(self.global_epoch),
+                self.scalar_repl_cell.version_ptr(),
+                std::ptr::addr_of!(self.for_in_proto_ver),
+                string_proto_ver_ptr,
+                std::ptr::addr_of!(self.array_props_len),
+                std::ptr::addr_of_mut!(self.reg_top),
+            ))
+        } else {
+            None
+        };
         let vm_ptr = std::ptr::from_mut(self);
-        let was_nested = self.jit_ctx_depth > 0;
-        self.jit_ctx_depth += 1;
 
         let Some(ctx) = self.jit_ctx.as_deref_mut() else {
             *saved_out = None;
@@ -6471,7 +6636,15 @@ impl Vm {
         } else {
             None
         };
-        if ctx.vm != vm_ptr {
+        if let Some((
+            global_epoch_ptr,
+            scalar_repl_ver_ptr,
+            for_in_ver_ptr,
+            string_proto_ver_ptr,
+            array_props_len_ptr,
+            reg_top_ptr,
+        )) = outer_ptrs
+        {
             ctx.vm = vm_ptr;
             ctx.global_epoch_ptr = global_epoch_ptr;
             ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
@@ -6520,7 +6693,10 @@ impl Vm {
         saved: Option<crate::jit::SavedJitEntry>,
     ) -> (u64, u64, u32, u64, Option<EcmaError>) {
         self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
-        self.clear_retired_jit_if_idle();
+        let at_outermost = self.jit_ctx_depth == 0;
+        if at_outermost {
+            self.clear_retired_jit_if_idle();
+        }
         let (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error) =
             if let Some(ctx) = self.jit_ctx.as_deref_mut() {
                 (
@@ -6536,7 +6712,9 @@ impl Vm {
         self.fuel = fuel;
         self.stats.ic_hits += ic_hits;
         self.stats.native_jit_executions += 1;
-        self.sync_and_clear_fast_array_iters();
+        if at_outermost {
+            self.sync_and_clear_fast_array_iters();
+        }
 
         if let Some(saved) = saved {
             let saved_proto_id = saved.proto_id;

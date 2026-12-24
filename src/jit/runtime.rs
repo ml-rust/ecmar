@@ -28,6 +28,8 @@ pub struct DirectCallTarget {
     pub is_strict: u32,
     /// `1` if the callee has a rest parameter at register index `param_count`.
     pub has_rest: u32,
+    /// `1` if the callee references `new.target` (`CALL_FLAG_USES_NEW_TARGET`).
+    pub uses_new_target: u32,
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
     pub global_ics_ptr: *const GlobalIcEntry,
     /// Number of entries in `global_ics_ptr`.
@@ -44,6 +46,7 @@ impl Default for DirectCallTarget {
             param_count: 0,
             is_strict: 0,
             has_rest: 0,
+            uses_new_target: 0,
             global_ics_ptr: std::ptr::null(),
             global_ics_len: 0,
         }
@@ -639,6 +642,7 @@ pub extern "C" fn jit_alloc_rest_array(
     }
     // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
     let vm = unsafe { &mut *vm_ptr };
+    vm.stats.jit_exit_rest_array_alloc += 1;
     let raw: &[u64] = if count > 0 && !args_ptr.is_null() {
         // SAFETY: caller holds `count` initialized NaN-boxed values at `args_ptr`.
         unsafe { slice::from_raw_parts(args_ptr, count as usize) }
@@ -885,7 +889,11 @@ pub extern "C" fn jit_get_private(
                 return Ok(v.to_bits());
             }
             let key = vm.const_private_key(proto_id, name_idx as u16);
-            Ok(vm.exec_get_private(obj, key, proto_id, ic_idx)?.to_bits())
+            let prev_kind = vm.jit_prop_exit_kind;
+            vm.jit_prop_exit_kind = 3;
+            let res = vm.exec_get_private(obj, key, proto_id, ic_idx);
+            vm.jit_prop_exit_kind = prev_kind;
+            Ok(res?.to_bits())
         },
     )
 }
@@ -905,7 +913,11 @@ pub extern "C" fn jit_set_private(
         let ic_idx = ic_idx as u16;
         if !vm.try_set_private_ic(obj, val, proto_id, ic_idx) {
             let key = vm.const_private_key(proto_id, name_idx as u16);
-            vm.exec_set_private(obj, key, val, proto_id, ic_idx)?;
+            let prev_kind = vm.jit_prop_exit_kind;
+            vm.jit_prop_exit_kind = 4;
+            let res = vm.exec_set_private(obj, key, val, proto_id, ic_idx);
+            vm.jit_prop_exit_kind = prev_kind;
+            res?;
         }
         Ok(0)
     })
@@ -926,6 +938,7 @@ pub extern "C" fn jit_has_private(
         pc,
         &[obj],
         |vm, proto_id| {
+            vm.stats.jit_exit_private_method_or_in += 1;
             Ok(vm
                 .op_has_private(proto_id, obj, name_idx as u16, ic_idx as u16)?
                 .to_bits())
@@ -1019,6 +1032,7 @@ pub extern "C" fn jit_construct(
         roots,
         |vm, proto_id| {
             vm.stats.jit_slow_construct += 1;
+            vm.stats.jit_exit_construct_slow += 1;
             Ok(vm
                 .exec_new_at_site(proto_id, pc, callee, &roots[1..])?
                 .to_bits())
@@ -1119,6 +1133,7 @@ pub extern "C" fn jit_call_spread(
         pc,
         &[callee, this_val, args_val],
         |vm, _proto_id| {
+            vm.stats.jit_exit_call_spread += 1;
             const INLINE: usize = 8;
             let mut inline = [JsValue::undefined(); INLINE];
             let mut spill = Vec::new();
@@ -1553,7 +1568,11 @@ pub extern "C" fn jit_get_prop(
                 let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
                 let name = name_arc.as_deref().unwrap_or("");
                 let key = vm.const_key(proto_id, name_idx as u16);
-                let val = vm.get_prop_ic_keyed(obj, name, Some(key), proto_id, ic_idx as u16)?;
+                let prev_kind = vm.jit_prop_exit_kind;
+                vm.jit_prop_exit_kind = 1;
+                let res = vm.get_prop_ic_keyed(obj, name, Some(key), proto_id, ic_idx as u16);
+                vm.jit_prop_exit_kind = prev_kind;
+                let val = res?;
                 if let Some(h) = obj.as_handle()
                     && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
                 {
@@ -1610,7 +1629,11 @@ pub extern "C" fn jit_set_prop(
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
             let key = vm.const_key(proto_id, name_idx as u16);
-            vm.set_prop_ic_keyed(obj, name, Some(key), val, proto_id, ic_idx as u16)?;
+            let prev_kind = vm.jit_prop_exit_kind;
+            vm.jit_prop_exit_kind = 2;
+            let res = vm.set_prop_ic_keyed(obj, name, Some(key), val, proto_id, ic_idx as u16);
+            vm.jit_prop_exit_kind = prev_kind;
+            res?;
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {
@@ -1868,6 +1891,7 @@ pub(crate) extern "C" fn jit_call_host_method(
             return JsValue::undefined().to_bits();
         }
         let vm = &mut *vm_ptr;
+        vm.stats.jit_exit_call_native += 1;
         vm.fuel = (*ctx).fuel;
         if let Err(err) = vm.consume_fuel() {
             (*ctx).fuel = vm.fuel;
@@ -2165,6 +2189,14 @@ pub(crate) extern "C" fn jit_call(
         |vm, _frame_idx, proto_id| {
             vm.fuel = saved_fuel;
             let callee = JsValue::from_bits(callee_bits);
+            let prev_ic_target = if call_ic_idx < u32::from(u16::MAX) {
+                vm.protos
+                    .get(proto_id as usize)
+                    .and_then(|p| p.call_ics.get(call_ic_idx as usize))
+                    .map(|ic| ic.target)
+            } else {
+                None
+            };
             if call_ic_idx < u32::from(u16::MAX) {
                 vm.record_call_ic(proto_id, call_ic_idx as u16, callee);
                 if let Some(info) = vm
@@ -2190,24 +2222,80 @@ pub(crate) extern "C" fn jit_call(
                 vm.restore_roots(saved_roots);
                 return Err(err);
             }
-            if let Some(h) = callee.as_handle()
-                && h.kind() == HeapKind::NativeFn
-                && let Some(id) = vm.heap.native_fn(h)
-            {
-                match vm.natives.get(id.0 as usize) {
-                    Some(NativeCallable::Bound { .. }) => vm.stats.jit_slow_bound_call += 1,
-                    Some(NativeCallable::Builtin(f, _))
-                        if std::ptr::fn_addr_eq(*f, crate::builtins::fn_apply as BuiltinFn)
-                            || std::ptr::fn_addr_eq(*f, crate::builtins::fn_call as BuiltinFn) =>
-                    {
-                        vm.stats.jit_slow_apply += 1;
+            let mut is_native_classified = false;
+            let mut is_js_fn_proto: Option<u32> = None;
+            if let Some(h) = callee.as_handle() {
+                if h.kind() == HeapKind::NativeFn
+                    && let Some(id) = vm.heap.native_fn(h)
+                {
+                    is_native_classified = true;
+                    match vm.natives.get(id.0 as usize) {
+                        Some(NativeCallable::Bound { .. }) => {
+                            vm.stats.jit_slow_bound_call += 1;
+                            vm.stats.jit_exit_call_bound += 1;
+                        }
+                        Some(NativeCallable::Builtin(f, _))
+                            if std::ptr::fn_addr_eq(*f, crate::builtins::fn_apply as BuiltinFn)
+                                || std::ptr::fn_addr_eq(
+                                    *f,
+                                    crate::builtins::fn_call as BuiltinFn,
+                                ) =>
+                        {
+                            vm.stats.jit_slow_apply += 1;
+                            vm.stats.jit_exit_call_fn_call_apply += 1;
+                        }
+                        _ => {
+                            vm.stats.jit_exit_call_native += 1;
+                        }
                     }
-                    _ => {}
+                } else if h.kind() == HeapKind::Function {
+                    is_js_fn_proto = vm.heap.func(h).map(|f| f.proto_id());
                 }
             }
             let res = match call_compiled(vm, callee, this_val, args) {
-                Some(r) => r,
-                None => vm.call_value(callee, this_val, args),
+                Some(r) => {
+                    if !is_native_classified {
+                        if let Some(pid) = is_js_fn_proto {
+                            let is_poly_or_miss = matches!(
+                                prev_ic_target,
+                                Some(crate::ic::CallTarget::Polymorphic)
+                            ) || matches!(
+                                prev_ic_target,
+                                Some(crate::ic::CallTarget::JsProto { proto_id: prev }) if prev != pid
+                            ) || matches!(
+                                prev_ic_target,
+                                Some(crate::ic::CallTarget::PolyJs { targets, len })
+                                    if !targets[..usize::from(len)].contains(&pid)
+                            ) || matches!(
+                                prev_ic_target,
+                                Some(
+                                    crate::ic::CallTarget::NativeBuiltin { .. }
+                                        | crate::ic::CallTarget::HostMethod { .. }
+                                        | crate::ic::CallTarget::FastHost { .. }
+                                        | crate::ic::CallTarget::BoundFn { .. }
+                                )
+                            );
+                            if is_poly_or_miss {
+                                vm.stats.jit_exit_call_poly_target += 1;
+                            } else {
+                                vm.stats.jit_exit_call_other += 1;
+                            }
+                        } else {
+                            vm.stats.jit_exit_call_other += 1;
+                        }
+                    }
+                    r
+                }
+                None => {
+                    if !is_native_classified {
+                        if is_js_fn_proto.is_some() {
+                            vm.stats.jit_exit_call_not_compiled += 1;
+                        } else {
+                            vm.stats.jit_exit_call_other += 1;
+                        }
+                    }
+                    vm.call_value(callee, this_val, args)
+                }
             };
             vm.restore_roots(saved_roots);
             // SAFETY: `ctx` remains valid after call returns; update remaining fuel.
@@ -2297,6 +2385,7 @@ pub extern "C" fn jit_make_closure(ctx: *mut JitContext, child_id: u32) -> u64 {
         JsValue::undefined().to_bits(),
         &[],
         |vm, frame_idx, _proto_id| {
+            vm.stats.jit_exit_closure_create += 1;
             let frame_idx = active_frame(vm, frame_idx);
             Ok(vm.make_closure(frame_idx, child_id)?.to_bits())
         },
@@ -3784,6 +3873,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
                 | crate::bytecode::OpCode::SuperCallSpread { .. }
         ) {
             vm.stats.jit_slow_super_call += 1;
+            vm.stats.jit_exit_construct_slow += 1;
         }
         vm.fuel = saved_fuel;
         let exec_res = vm.exec_one(frame_idx, proto_id, op);

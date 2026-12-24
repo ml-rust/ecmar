@@ -58,6 +58,9 @@ pub(crate) const FN_STATE_BOUND_THIS: u32 = HAS_BOUND_THIS;
 #[cfg(feature = "jit")]
 /// State bits JIT code tests: a direct arrow call needs exactly [`FN_STATE_BOUND_THIS`].
 pub(crate) const FN_STATE_ARROW_MASK: u32 = HAS_BOUND_THIS | HAS_WITH_STACK;
+#[cfg(feature = "jit")]
+/// State bit of a function that creates `prototype` on first access, for JIT code.
+pub(crate) const FN_STATE_LAZY_PROTO: u32 = LAZY_PROTO;
 
 /// State bit of an `async` function.
 pub(super) const IS_ASYNC: u32 = 1 << 0;

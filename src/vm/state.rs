@@ -441,6 +441,38 @@ pub struct VmStats {
     pub jit_slow_gen_resume: u64,
     /// Compiled-code `jit_concat_n` calls requiring slow `op_to_string` coercion (non-primitive, float, symbol, or object operands).
     pub jit_slow_concat_n: u64,
+    /// Compiled-code exits to `jit_call` where the site IC is polymorphic or missed a mono target.
+    pub jit_exit_call_poly_target: u64,
+    /// Compiled-code exits to `jit_call` where the callee is `Function.prototype.call` or `apply`.
+    pub jit_exit_call_fn_call_apply: u64,
+    /// Compiled-code exits to `jit_call` or `jit_call_host_method` for a native callee (excluding bound/call/apply).
+    pub jit_exit_call_native: u64,
+    /// Compiled-code exits to `jit_call` where the callee is a `NativeCallable::Bound`.
+    pub jit_exit_call_bound: u64,
+    /// Compiled-code exits to `jit_call` for a JS closure where `call_compiled` returned `None`.
+    pub jit_exit_call_not_compiled: u64,
+    /// Compiled-code exits to `jit_call` for any other reason (e.g. cold IC, non-callable).
+    pub jit_exit_call_other: u64,
+    /// Compiled-code exits to `jit_call_spread` (`CallSpread`, `CallMethodSpread`, `ConstructSpread`).
+    pub jit_exit_call_spread: u64,
+    /// Compiled-code exits to `jit_construct` or `jit_exec_single_op(SuperCall/SuperCallSpread)`.
+    pub jit_exit_construct_slow: u64,
+    /// Compiled-code exits to `jit_set_prop` that invoked a public JS setter.
+    pub jit_exit_setter_public: u64,
+    /// Compiled-code exits to `jit_set_private` that invoked a private JS setter.
+    pub jit_exit_setter_private: u64,
+    /// Compiled-code exits to `jit_get_prop` that invoked a public JS getter.
+    pub jit_exit_getter_public: u64,
+    /// Compiled-code exits to `jit_get_private` that invoked a private JS getter.
+    pub jit_exit_getter_private: u64,
+    /// Compiled-code exits to `jit_get_private` (method) or `jit_has_private` (`#v in o`).
+    pub jit_exit_private_method_or_in: u64,
+    /// Compiled-code exits to `jit_make_closure`.
+    pub jit_exit_closure_create: u64,
+    /// Compiled-code exits to `jit_alloc_rest_array`.
+    pub jit_exit_rest_array_alloc: u64,
+    /// Calls to `begin_jit_entry` while already inside JIT execution (`jit_ctx_depth > 0`).
+    pub jit_exit_reentry_from_jit: u64,
 }
 
 /// Reason a garbage collection cycle was requested.
@@ -1321,6 +1353,9 @@ pub struct Vm {
     /// Current nesting depth of active native JIT / OSR entries sharing `jit_ctx`.
     #[cfg(feature = "jit")]
     pub(crate) jit_ctx_depth: u32,
+    /// Active JIT property/private exit helper (`0`=none, `1`=get_prop, `2`=set_prop, `3`=get_private, `4`=set_private).
+    #[cfg(feature = "jit")]
+    pub(crate) jit_prop_exit_kind: u8,
     /// Zero-alloc cache mapping `(proto_id, loop_header_pc)` to OSR entries with no boxed regs.
     #[cfg(feature = "jit")]
     pub(crate) osr_unboxed_cache: FxHashMap<(u32, u32), OsrCacheEntry>,
@@ -1692,6 +1727,8 @@ impl Vm {
             jit_ctx: None,
             #[cfg(feature = "jit")]
             jit_ctx_depth: 0,
+            #[cfg(feature = "jit")]
+            jit_prop_exit_kind: 0,
             #[cfg(feature = "jit")]
             osr_unboxed_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
@@ -3701,6 +3738,11 @@ impl Vm {
                 if target == (crate::ic::CallTarget::JsProto { proto_id: pid }) {
                     return;
                 }
+                if let crate::ic::CallTarget::PolyJs { targets, len } = target
+                    && targets[..usize::from(len)].contains(&pid)
+                {
+                    return;
+                }
                 CallIcUpdate::JsProto(pid)
             }
             Some(handle) if handle.kind() == HeapKind::NativeFn => {
@@ -5172,6 +5214,7 @@ impl Vm {
             param_count: u32::from(proto.param_count),
             is_strict: u32::from(proto.is_strict || proto.is_arrow),
             has_rest: u32::from(proto.has_rest),
+            uses_new_target: u32::from(has_new_target),
             global_ics_ptr,
             global_ics_len,
         };
@@ -8276,10 +8319,10 @@ mod tests {
         let call_poly = find_proto("callPoly")
             .ok_or_else(|| crate::error::EcmaError::TypeError("missing callPoly proto".into()))?;
         assert_eq!(call_poly.call_ics.len(), 1);
-        assert_eq!(
+        assert!(matches!(
             call_poly.call_ics[0].target,
-            crate::ic::CallTarget::Polymorphic
-        );
+            crate::ic::CallTarget::PolyJs { len: 2, targets } if targets[0] != targets[1]
+        ));
         assert_eq!(call_poly.call_ics[0].call_count, 2);
         assert!(call_poly.ic_epoch >= 2);
         Ok(())

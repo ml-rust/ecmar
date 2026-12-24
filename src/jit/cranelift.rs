@@ -13,7 +13,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot,
-    StackSlotData, StackSlotKind, Value, types,
+    StackSlotData, StackSlotKind, Type, Value, types,
 };
 use cranelift_codegen::isa::{self, CallConv, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -5261,21 +5261,7 @@ fn emit_op(
         OpCode::MakeClosure {
             dst,
             proto_id: child_id,
-        } => {
-            state.emit_flush_regs(builder, state.live_mask(pc));
-            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, make_closure));
-            let child_v = builder.ins().iconst(types::I32, i64::from(child_id));
-            let inst = builder.ins().call_indirect(
-                state.sigs.make_closure,
-                fn_ptr,
-                &[state.ctx_ptr, child_v],
-            );
-            let res = *builder.inst_results(inst).first()?;
-            state.check_helper_error(builder, pc + 1);
-            state.reload_fast_meta(builder);
-            state.write_reg(builder, dst, res, pc + 1)?;
-            Some(false)
-        }
+        } => runtime_ops::emit_make_closure(builder, state, pc, dst, child_id),
         OpCode::LoadNewTarget { dst } => {
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, load_new_target));
             let inst =
@@ -8371,7 +8357,15 @@ fn emit_load_dense_array_args(
         .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, arr_len, 8);
     let ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, data_ptr, 0);
     let ok1 = builder.ins().band(is_arr, len_ok);
-    let ok2 = builder.ins().band(ok1, ptr_ok);
+    let mut ok2 = builder.ins().band(ok1, ptr_ok);
+    if check_iter_intact {
+        // Custom prototype (e.g. Array subclass or `Object.setPrototypeOf`) may override `[Symbol.iterator]`.
+        let arr_proto = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), arr_hdr, 8);
+        let default_proto = builder.ins().icmp_imm_s(IntCC::Equal, arr_proto, 0);
+        ok2 = builder.ins().band(ok2, default_proto);
+    }
     let copy_blk = builder.create_block();
     builder.ins().brif(ok2, copy_blk, &[], slow_blk, &[]);
 
@@ -8533,8 +8527,9 @@ fn emit_direct_call_sequence_ext(
         .ins()
         .icmp_imm_s(IntCC::Equal, bound_nt, TAG_UNDEFINED);
     let nt_ok = builder.ins().bor(nt_none, nt_undef);
-    let arrow_ok = builder.ins().band(is_bound_arrow, nt_ok);
-    let callable = builder.ins().bor(is_direct, arrow_ok);
+    // Allow bound-this arrows unconditionally past the header check; `nt_ok` is
+    // enforced after loading `target_ptr` only when `target.uses_new_target != 0`.
+    let callable = builder.ins().bor(is_direct, is_bound_arrow);
     let fn_ok = if let Some(target_proto_id) = expected_proto_id {
         crate::jit::record_embedded_proto_id(
             &mut state.embedded_proto_ids.borrow_mut(),
@@ -8602,10 +8597,21 @@ fn emit_direct_call_sequence_ext(
         target_fn_ptr_off as i32,
     );
     let fn_ptr_non_null = builder.ins().icmp_imm_s(IntCC::NotEqual, target_fn_ptr, 0);
+    let uses_nt = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        target_ptr,
+        offset_of!(DirectCallTarget, uses_new_target) as i32,
+    );
+    let no_nt_use = builder.ins().icmp_imm_s(IntCC::Equal, uses_nt, 0);
+    let arrow_nt_ok = builder.ins().bor(nt_ok, no_nt_use);
+    let bound_arrow_ok = builder.ins().band(is_bound_arrow, arrow_nt_ok);
+    let target_callable = builder.ins().bor(is_direct, bound_arrow_ok);
+    let target_ok = builder.ins().band(fn_ptr_non_null, target_callable);
     let guard_depth_blk = builder.create_block();
     builder
         .ins()
-        .brif(fn_ptr_non_null, guard_depth_blk, &[], slow_blk, &[]);
+        .brif(target_ok, guard_depth_blk, &[], slow_blk, &[]);
 
     // 3. Guard `frames.len < frames.cap`, `caller_top + reg_count <= reg_stack_cap`,
     //    and `argc <= reg_count`.
@@ -9016,37 +9022,64 @@ fn emit_direct_call_sequence_ext(
     );
 
     builder.switch_to_block(rest_try_inline_blk);
-    let r_small_class =
+    // Match `alloc_inline_array_bits`'s exact size class so the bump window
+    // refilled by the helper is the same window the inline path consumes.
+    let r_class_2 =
+        crate::gc::size_class::SizeClass::for_words(crate::heap::inline_array_cell_words(2))?;
+    let r_class_4 =
         crate::gc::size_class::SizeClass::for_words(crate::heap::inline_array_cell_words(4))?;
-    let r_large_class = crate::gc::size_class::SizeClass::for_words(
+    let r_class_6 =
+        crate::gc::size_class::SizeClass::for_words(crate::heap::inline_array_cell_words(6))?;
+    let r_class_8 = crate::gc::size_class::SizeClass::for_words(
         crate::heap::inline_array_cell_words(INLINE_ARRAY_CAP as u32),
     )?;
+    let is_le_2 = builder
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, rest_count_32, 2);
     let is_le_4 = builder
         .ins()
         .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, rest_count_32, 4);
-    let r_small_win_off = builder
+    let is_le_6 = builder
         .ins()
-        .iconst(state.ptr_ty, i64::from(r_small_class.index()) * 8);
-    let r_large_win_off = builder
-        .ins()
-        .iconst(state.ptr_ty, i64::from(r_large_class.index()) * 8);
-    let r_win_off = builder
-        .ins()
-        .select(is_le_4, r_small_win_off, r_large_win_off);
-    let r_small_words = builder
-        .ins()
-        .iconst(types::I32, i64::from(r_small_class.words()));
-    let r_large_words = builder
-        .ins()
-        .iconst(types::I32, i64::from(r_large_class.words()));
-    let r_words = builder.ins().select(is_le_4, r_small_words, r_large_words);
-    let r_small_bytes = builder
-        .ins()
-        .iconst(types::I64, i64::from(r_small_class.words()) * 8);
-    let r_large_bytes = builder
-        .ins()
-        .iconst(types::I64, i64::from(r_large_class.words()) * 8);
-    let r_bytes = builder.ins().select(is_le_4, r_small_bytes, r_large_bytes);
+        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, rest_count_32, 6);
+    let select_class_val = |builder: &mut FunctionBuilder<'_>,
+                            ty: Type,
+                            v2: i64,
+                            v4: i64,
+                            v6: i64,
+                            v8: i64| {
+        let c8 = builder.ins().iconst(ty, v8);
+        let c6 = builder.ins().iconst(ty, v6);
+        let c4 = builder.ins().iconst(ty, v4);
+        let c2 = builder.ins().iconst(ty, v2);
+        let s = builder.ins().select(is_le_6, c6, c8);
+        let s = builder.ins().select(is_le_4, c4, s);
+        builder.ins().select(is_le_2, c2, s)
+    };
+    let r_win_off = select_class_val(
+        builder,
+        state.ptr_ty,
+        i64::from(r_class_2.index()) * 8,
+        i64::from(r_class_4.index()) * 8,
+        i64::from(r_class_6.index()) * 8,
+        i64::from(r_class_8.index()) * 8,
+    );
+    let r_words = select_class_val(
+        builder,
+        types::I32,
+        i64::from(r_class_2.words()),
+        i64::from(r_class_4.words()),
+        i64::from(r_class_6.words()),
+        i64::from(r_class_8.words()),
+    );
+    let r_bytes = select_class_val(
+        builder,
+        types::I64,
+        i64::from(r_class_2.words()) * 8,
+        i64::from(r_class_4.words()) * 8,
+        i64::from(r_class_6.words()) * 8,
+        i64::from(r_class_8.words()) * 8,
+    );
     let r_win_ptr = builder.ins().iadd(r_cursors, r_win_off);
     let r_cursor = builder
         .ins()
@@ -9147,27 +9180,38 @@ fn emit_direct_call_sequence_ext(
     let r_byte_off = builder.ins().ishl_imm_s(r_cell, 3);
     let r_hdr = builder.ins().iadd(state.arena_base, r_byte_off);
     let r_flags = crate::gc::header::CellFlags::EXTENSIBLE.with(crate::heap::ARRAY_FLAG_INLINE);
-    let r_word0_small = builder.ins().iconst(
+    let r_word0 = select_class_val(
+        builder,
         types::I64,
         crate::gc::header::encode_word0(
             FAST_META_INLINE_ARRAY,
             HeapKind::Array as u8,
             crate::gc::header::CellState::New,
-            r_small_class.index(),
+            r_class_2.index(),
             r_flags,
         ) as i64,
-    );
-    let r_word0_large = builder.ins().iconst(
-        types::I64,
         crate::gc::header::encode_word0(
             FAST_META_INLINE_ARRAY,
             HeapKind::Array as u8,
             crate::gc::header::CellState::New,
-            r_large_class.index(),
+            r_class_4.index(),
+            r_flags,
+        ) as i64,
+        crate::gc::header::encode_word0(
+            FAST_META_INLINE_ARRAY,
+            HeapKind::Array as u8,
+            crate::gc::header::CellState::New,
+            r_class_6.index(),
+            r_flags,
+        ) as i64,
+        crate::gc::header::encode_word0(
+            FAST_META_INLINE_ARRAY,
+            HeapKind::Array as u8,
+            crate::gc::header::CellState::New,
+            r_class_8.index(),
             r_flags,
         ) as i64,
     );
-    let r_word0 = builder.ins().select(is_le_4, r_word0_small, r_word0_large);
     builder
         .ins()
         .store(MemFlagsData::trusted(), r_word0, r_hdr, 0);
@@ -9218,6 +9262,34 @@ fn emit_direct_call_sequence_ext(
     builder.ins().jump(rest_inline_copy_hdr, &[]);
 
     builder.switch_to_block(rest_inline_done_blk);
+    // Zero-fill unused trailing inline slots so GC never scans stale words.
+    let r_elem_cap_32 = builder.ins().iadd_imm_s(r_words, -2);
+    let r_elem_cap = if state.ptr_ty == types::I32 {
+        r_elem_cap_32
+    } else {
+        builder.ins().uextend(state.ptr_ty, r_elem_cap_32)
+    };
+    let r_zero_i64 = builder.ins().iconst(types::I64, 0);
+    let r_z_idx = builder.declare_var(state.ptr_ty);
+    builder.def_var(r_z_idx, r_count_ptr);
+    let r_z_hdr = builder.create_block();
+    let r_z_body = builder.create_block();
+    let r_z_fin = builder.create_block();
+    builder.ins().jump(r_z_hdr, &[]);
+    builder.switch_to_block(r_z_hdr);
+    let r_zi = builder.use_var(r_z_idx);
+    let r_z_more = builder.ins().icmp(IntCC::UnsignedLessThan, r_zi, r_elem_cap);
+    builder.ins().brif(r_z_more, r_z_body, &[], r_z_fin, &[]);
+    builder.switch_to_block(r_z_body);
+    let r_zoff = builder.ins().imul(r_zi, eight);
+    let r_zdst = builder.ins().iadd(r_elems_dst, r_zoff);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), r_zero_i64, r_zdst, 0);
+    let r_znext = builder.ins().iadd(r_zi, one);
+    builder.def_var(r_z_idx, r_znext);
+    builder.ins().jump(r_z_hdr, &[]);
+    builder.switch_to_block(r_z_fin);
     let r_tag = builder
         .ins()
         .iconst(types::I64, ((ARRAY_HANDLE_PREFIX as u64) << 32) as i64);
@@ -15667,18 +15739,59 @@ fn emit_call(
             }
             builder.switch_to_block(try_direct_blk);
         }
-        emit_direct_call_sequence(
-            builder,
-            state,
-            pc,
-            callee_v,
-            this_v,
-            &arg_vals,
-            expected_proto_id,
-            false,
-            slow_blk,
-            done_blk,
-        )?;
+        let poly_js_targets = state
+            .proto
+            .call_ics
+            .get(call_ic_idx as usize)
+            .and_then(|ic| match ic.target {
+                crate::ic::CallTarget::PolyJs { targets, len } => Some((targets, len)),
+                _ => None,
+            });
+        if let Some((targets, len)) = poly_js_targets {
+            let (_fn_off, fn_hdr) =
+                emit_arena_kind_hdr(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, slow_blk);
+            let actual_proto_id = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
+            for &target_pid in &targets[..usize::from(len)] {
+                let hit_blk = builder.create_block();
+                let next_blk = builder.create_block();
+                let pid_eq = builder.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    actual_proto_id,
+                    i64::from(target_pid),
+                );
+                builder.ins().brif(pid_eq, hit_blk, &[], next_blk, &[]);
+                builder.switch_to_block(hit_blk);
+                emit_direct_call_sequence(
+                    builder,
+                    state,
+                    pc,
+                    callee_v,
+                    this_v,
+                    &arg_vals,
+                    Some(target_pid),
+                    false,
+                    slow_blk,
+                    done_blk,
+                )?;
+                builder.switch_to_block(next_blk);
+            }
+            builder.ins().jump(slow_blk, &[]);
+        } else {
+            emit_direct_call_sequence(
+                builder,
+                state,
+                pc,
+                callee_v,
+                this_v,
+                &arg_vals,
+                expected_proto_id,
+                false,
+                slow_blk,
+                done_blk,
+            )?;
+        }
 
         // Slow path: existing `jit_call` trampoline.
         builder.switch_to_block(slow_blk);

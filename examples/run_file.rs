@@ -76,6 +76,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_bg_discard_no_room,
             s.jit_bg_discard_unsupported,
         );
+        eprintln!(
+            "jit_call_exits: poly={} call_apply={} native={} bound={} not_compiled={} other={} spread={} construct={} setter_pub={} setter_priv={} getter_pub={} getter_priv={} priv_meth_in={} closure={} rest={} reentry={}",
+            s.jit_exit_call_poly_target,
+            s.jit_exit_call_fn_call_apply,
+            s.jit_exit_call_native,
+            s.jit_exit_call_bound,
+            s.jit_exit_call_not_compiled,
+            s.jit_exit_call_other,
+            s.jit_exit_call_spread,
+            s.jit_exit_construct_slow,
+            s.jit_exit_setter_public,
+            s.jit_exit_setter_private,
+            s.jit_exit_getter_public,
+            s.jit_exit_getter_private,
+            s.jit_exit_private_method_or_in,
+            s.jit_exit_closure_create,
+            s.jit_exit_rest_array_alloc,
+            s.jit_exit_reentry_from_jit,
+        );
         for info in realm.largest_optimized_fns(5) {
             eprintln!(
                 "jit_opt_fn proto={} name={} ops={} code_bytes={} bytes_per_op={:.1}",

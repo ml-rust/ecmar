@@ -1104,6 +1104,13 @@ pub enum CallTarget {
         /// Observed prototype identifier.
         proto_id: u32,
     },
+    /// Between two and [`MAX_POLY_ENTRIES`] distinct JS function prototypes observed.
+    PolyJs {
+        /// Observed prototype identifiers (only `targets[..len as usize]` are valid).
+        targets: [u32; MAX_POLY_ENTRIES],
+        /// Number of valid entries in `targets` (`2..=MAX_POLY_ENTRIES`).
+        len: u8,
+    },
     /// Exactly one tagged native intrinsic has been observed.
     NativeBuiltin {
         /// Observed intrinsic identifier.
@@ -1185,6 +1192,31 @@ impl CallIc {
                 true
             }
             CallTarget::JsProto { proto_id: prev } if prev == proto_id => false,
+            CallTarget::JsProto { proto_id: prev } => {
+                self.target = CallTarget::PolyJs {
+                    targets: [prev, proto_id, 0, 0],
+                    len: 2,
+                };
+                self.call_count = self.call_count.saturating_add(1);
+                true
+            }
+            CallTarget::PolyJs { mut targets, len } => {
+                let n = len as usize;
+                if targets[..n].contains(&proto_id) {
+                    return false;
+                }
+                if n < MAX_POLY_ENTRIES {
+                    targets[n] = proto_id;
+                    self.target = CallTarget::PolyJs {
+                        targets,
+                        len: (n + 1) as u8,
+                    };
+                } else {
+                    self.target = CallTarget::Polymorphic;
+                }
+                self.call_count = self.call_count.saturating_add(1);
+                true
+            }
             CallTarget::Polymorphic => false,
             _ => {
                 self.target = CallTarget::Polymorphic;

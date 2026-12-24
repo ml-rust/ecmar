@@ -19,14 +19,14 @@ use super::{
     MAP_HANDLE_PREFIX, OBJECT_HANDLE_PREFIX, SET_HANDLE_PREFIX, STRING_HANDLE_PREFIX, TAG_BOOL,
     TAG_EMPTY, TAG_INT, TAG_PREFIX_MASK, TAG_UNDEFINED, emit_arena_kind_hdr, emit_arena_object_hdr,
     emit_arena_slot_addr, emit_arena_write_barrier, emit_array_tag_and_data_ptr,
-    emit_cond_branch_with_loop_edges,
+    emit_cond_branch_with_loop_edges, emit_direct_call_sequence,
 };
 use crate::bytecode::OpCode;
 use crate::gc::header::{CellFlags, CellState, encode_word0, encode_word1};
 use crate::gc::size_class::SizeClass;
 use crate::heap::{
     ARRAY_FLAG_INLINE, FAST_ARRAY_ITER_SLOTS, FAST_META_INLINE_ARRAY, FAST_META_SLOW,
-    FastArrayIter, inline_array_cell_words,
+    FN_CELL_WORDS, FN_FLAG_DIRECT, FN_STATE_LAZY_PROTO, FastArrayIter, inline_array_cell_words,
 };
 use crate::jit::ir::{ObjectLiteralInitAction, VirtualAllocKind};
 use crate::jit::runtime::{
@@ -469,6 +469,243 @@ fn emit_inline_object_with_proto(
     Some(builder.ins().bor(tag, cell))
 }
 
+/// Lowers `OpCode::MakeClosure` with an inline nursery bump allocation for
+/// non-async, non-generator closures that do not capture lexical `this`/`new.target`
+/// and whose enclosing frame has no attached extras (no `with` stack).
+pub(super) fn emit_make_closure(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    child_id: u32,
+) -> Option<bool> {
+    let can_inline = (state.lookup_callee)(child_id).and_then(|child| {
+        let p = child.proto;
+        if !p.is_async && !p.is_generator && !(p.is_arrow && p.observes_lexical_this) {
+            Some(!p.is_arrow)
+        } else {
+            None
+        }
+    });
+
+    if let Some(has_lazy_proto) = can_inline
+        && let Some(class) = SizeClass::for_words(FN_CELL_WORDS)
+    {
+        let words = class.words();
+        let bytes = i64::from(words) * 8;
+        let flags = MemFlagsData::trusted();
+        let base = offset_of!(JitContext, alloc);
+        let ptr_ty = state.ptr_ty;
+
+        let slow = builder.create_block();
+        builder.set_cold_block(slow);
+        let done = builder.create_block();
+        let ready = builder.create_block();
+        let ctx_ok_blk = builder.create_block();
+        let fast = builder.create_block();
+
+        let cursors = load_ctx_word(
+            builder,
+            state,
+            ptr_ty,
+            base + offset_of!(JitAllocState, cursors),
+        );
+        let frame_stack = load_ctx_word(builder, state, ptr_ty, offset_of!(JitContext, frame_stack));
+        let cursors_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
+        let fs_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, frame_stack, 0);
+        let enabled = builder.ins().band(cursors_ok, fs_ok);
+        builder.ins().brif(enabled, ready, &[], slow, &[]);
+
+        builder.switch_to_block(ready);
+        let frame_idx_v = load_ctx_word(builder, state, ptr_ty, offset_of!(JitContext, frame_idx));
+        let is_shadow = builder.ins().icmp_imm_s(IntCC::Equal, frame_idx_v, -1);
+        let jf_len = builder.ins().load(
+            ptr_ty,
+            flags,
+            frame_stack,
+            offset_of!(crate::vm::FrameStackRaw, len) as i32,
+        );
+        let top_idx = builder.ins().iadd_imm_s(jf_len, -1);
+        let active_idx = builder.ins().select(is_shadow, top_idx, frame_idx_v);
+        let jf_ptr = builder.ins().load(
+            ptr_ty,
+            flags,
+            frame_stack,
+            offset_of!(crate::vm::FrameStackRaw, ptr) as i32,
+        );
+        let jf_stride = builder
+            .ins()
+            .iconst(ptr_ty, std::mem::size_of::<crate::jit::runtime::JitFrame>() as i64);
+        let jf_off = builder.ins().imul(active_idx, jf_stride);
+        let jf_entry = builder.ins().iadd(jf_ptr, jf_off);
+        let extras = builder.ins().load(
+            types::I32,
+            flags,
+            jf_entry,
+            offset_of!(crate::jit::runtime::JitFrame, extras) as i32,
+        );
+        let no_extras = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, extras, i64::from(crate::vm::NO_EXTRAS));
+        builder.ins().brif(no_extras, ctx_ok_blk, &[], slow, &[]);
+
+        builder.switch_to_block(ctx_ok_blk);
+        let raw_ctx = builder.ins().load(
+            types::I32,
+            flags,
+            jf_entry,
+            offset_of!(crate::jit::runtime::JitFrame, context) as i32,
+        );
+        let no_ctx = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, raw_ctx, i64::from(crate::vm::NO_CONTEXT));
+        let zero_i32 = builder.ins().iconst(types::I32, 0);
+        let ctx_idx = builder.ins().select(no_ctx, zero_i32, raw_ctx);
+
+        let window_off = i32::from(class.index()) * 8;
+        let cursor = builder.ins().load(types::I32, flags, cursors, window_off);
+        let end = builder
+            .ins()
+            .load(types::I32, flags, cursors, window_off + 4);
+        let room = builder.ins().isub(end, cursor);
+        let room_ok =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, room, i64::from(words));
+
+        let allocated_ptr = load_ctx_word(
+            builder,
+            state,
+            ptr_ty,
+            base + offset_of!(JitAllocState, allocated_since_gc),
+        );
+        let allocated = builder.ins().load(types::I64, flags, allocated_ptr, 0);
+        let nursery = load_ctx_word(
+            builder,
+            state,
+            types::I64,
+            base + offset_of!(JitAllocState, nursery_budget),
+        );
+        let nursery_ok = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, allocated, nursery);
+
+        let live_ptr = load_ctx_word(
+            builder,
+            state,
+            ptr_ty,
+            base + offset_of!(JitAllocState, live_bytes),
+        );
+        let live = builder.ins().load(types::I64, flags, live_ptr, 0);
+        let side_ptr = load_ctx_word(
+            builder,
+            state,
+            ptr_ty,
+            base + offset_of!(JitAllocState, side_bytes),
+        );
+        let side = builder.ins().load(types::I64, flags, side_ptr, 0);
+        let trigger_ptr = load_ctx_word(
+            builder,
+            state,
+            ptr_ty,
+            base + offset_of!(JitAllocState, next_full_trigger),
+        );
+        let trigger = builder.ins().load(types::I64, flags, trigger_ptr, 0);
+        let total = builder.ins().iadd(live, side);
+        let total = builder.ins().iadd_imm_s(total, bytes);
+        let budget_ok = builder.ins().icmp(IntCC::UnsignedLessThan, total, trigger);
+
+        let stress_ptr = load_ctx_word(
+            builder,
+            state,
+            ptr_ty,
+            base + offset_of!(JitAllocState, gc_stress),
+        );
+        let stress = builder.ins().load(types::I8, flags, stress_ptr, 0);
+        let stress_off = builder.ins().icmp_imm_s(IntCC::Equal, stress, 0);
+
+        let ok = builder.ins().band(room_ok, nursery_ok);
+        let ok = builder.ins().band(ok, budget_ok);
+        let ok = builder.ins().band(ok, stress_off);
+        builder.ins().brif(ok, fast, &[], slow, &[]);
+
+        builder.switch_to_block(fast);
+        let next = builder.ins().iadd_imm_s(cursor, i64::from(words));
+        builder.ins().store(flags, next, cursors, window_off);
+        let live_next = builder.ins().iadd_imm_s(live, bytes);
+        builder.ins().store(flags, live_next, live_ptr, 0);
+        let allocated_next = builder.ins().iadd_imm_s(allocated, bytes);
+        builder.ins().store(flags, allocated_next, allocated_ptr, 0);
+
+        let cell = builder.ins().uextend(types::I64, cursor);
+        let byte_off = builder.ins().ishl_imm_s(cell, 3);
+        let hdr = builder.ins().iadd(state.arena_base, byte_off);
+        let word0 = encode_word0(
+            child_id,
+            HeapKind::Function as u8,
+            CellState::New,
+            class.index(),
+            FN_FLAG_DIRECT,
+        );
+        let word0 = builder.ins().iconst(types::I64, word0 as i64);
+        builder.ins().store(flags, word0, hdr, 0);
+        let ctx_u64 = builder.ins().uextend(types::I64, ctx_idx);
+        let word1 = builder.ins().ishl_imm_s(ctx_u64, 32);
+        builder.ins().store(flags, word1, hdr, 8);
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder.ins().store(flags, zero, hdr, 16);
+        let state_bits = if has_lazy_proto {
+            u64::from(FN_STATE_LAZY_PROTO) << 32
+        } else {
+            0
+        };
+        let word3 = builder.ins().iconst(types::I64, state_bits as i64);
+        builder.ins().store(flags, word3, hdr, 24);
+        builder.ins().store(flags, zero, hdr, 32);
+        builder.ins().store(flags, zero, hdr, 40);
+
+        let tag = builder
+            .ins()
+            .iconst(types::I64, ((FUNCTION_HANDLE_PREFIX as u64) << 32) as i64);
+        let fast_val = builder.ins().bor(tag, cell);
+        builder.def_var(state.tmp_i64, fast_val);
+        builder.ins().jump(done, &[]);
+
+        builder.switch_to_block(slow);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, make_closure));
+        let child_v = builder.ins().iconst(types::I32, i64::from(child_id));
+        let inst = builder.ins().call_indirect(
+            state.sigs.make_closure,
+            fn_ptr,
+            &[state.ctx_ptr, child_v],
+        );
+        let slow_val = *builder.inst_results(inst).first()?;
+        state.check_helper_error(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.def_var(state.tmp_i64, slow_val);
+        builder.ins().jump(done, &[]);
+
+        builder.switch_to_block(done);
+        let final_val = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, final_val, pc + 1)?;
+        return Some(false);
+    }
+
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, make_closure));
+    let child_v = builder.ins().iconst(types::I32, i64::from(child_id));
+    let inst = builder.ins().call_indirect(
+        state.sigs.make_closure,
+        fn_ptr,
+        &[state.ctx_ptr, child_v],
+    );
+    let res = *builder.inst_results(inst).first()?;
+    state.check_helper_error(builder, pc + 1);
+    state.reload_fast_meta(builder);
+    state.write_reg(builder, dst, res, pc + 1)?;
+    Some(false)
+}
 /// Lowers `OpCode::NewObject`.
 pub(super) fn emit_new_object(
     builder: &mut FunctionBuilder<'_>,
@@ -740,13 +977,37 @@ fn emit_private(
         Private::Set { val } => Some(state.read_reg(builder, val, pc)?),
         _ => None,
     };
-    let entries = state
-        .proto
-        .ic_slot(ic_idx as usize)
-        .map(|ic| ic.entries())
-        .unwrap_or(&[]);
+    let ic_slot = state.proto.ic_slot(ic_idx as usize);
+    let entries = ic_slot.map(|ic| ic.entries()).unwrap_or(&[]);
+    let mut priv_getter_entries: Vec<crate::ic::ProtoIcEntry> = Vec::new();
+    let mut priv_setter_entries: Vec<crate::ic::ProtoSetterIcEntry> = Vec::new();
+    if let Some(full) = ic_slot.and_then(|s| s.as_full()) {
+        match access {
+            Private::Get { .. } => {
+                for slot in &full.proto_entries()[..full.proto_count()] {
+                    if let Some(e) = slot.as_ref()
+                        && e.getter.is_some()
+                        && e.getter_proto_id.is_some()
+                    {
+                        priv_getter_entries.push(e.clone());
+                    }
+                }
+            }
+            Private::Set { .. } => {
+                for slot in &full.setter_entries()[..full.setter_count()] {
+                    if let Some(e) = slot.as_ref()
+                        && e.setter_proto_id.is_some()
+                    {
+                        priv_setter_entries.push(e.clone());
+                    }
+                }
+            }
+            Private::Has { .. } => {}
+        }
+    }
+    let has_priv_accessors = !priv_getter_entries.is_empty() || !priv_setter_entries.is_empty();
     let slow = builder.create_block();
-    if !entries.is_empty() {
+    if !entries.is_empty() || has_priv_accessors {
         builder.set_cold_block(slow);
     }
     let done = builder.create_block();
@@ -783,7 +1044,7 @@ fn emit_private(
         }
     }
 
-    if entries.is_empty() {
+    if entries.is_empty() && !has_priv_accessors {
         builder.ins().jump(slow, &[]);
     } else {
         let (cell_off, hdr, shape) =
@@ -837,6 +1098,72 @@ fn emit_private(
             state.bump_ic_hit(builder);
             builder.ins().jump(done, &[]);
             builder.switch_to_block(next_check);
+        }
+        for entry in &priv_getter_entries {
+            if let Some(getter_val) = entry.getter
+                && let Some(g_pid) = entry.getter_proto_id
+            {
+                let shape_ok = builder.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    shape,
+                    i64::from(entry.receiver_shape.0 as i32),
+                );
+                let hit_block = builder.create_block();
+                let next_check = builder.create_block();
+                builder
+                    .ins()
+                    .brif(shape_ok, hit_block, &[], next_check, &[]);
+                builder.switch_to_block(hit_block);
+                let callee_v = builder
+                    .ins()
+                    .iconst(types::I64, getter_val.to_bits() as i64);
+                emit_direct_call_sequence(
+                    builder,
+                    state,
+                    pc,
+                    callee_v,
+                    obj_v,
+                    &[],
+                    Some(g_pid),
+                    true,
+                    slow,
+                    done,
+                )?;
+                builder.switch_to_block(next_check);
+            }
+        }
+        if let Some(v) = val_v {
+            for entry in &priv_setter_entries {
+                if let Some(s_pid) = entry.setter_proto_id {
+                    let shape_ok = builder.ins().icmp_imm_s(
+                        IntCC::Equal,
+                        shape,
+                        i64::from(entry.receiver_shape.0 as i32),
+                    );
+                    let hit_block = builder.create_block();
+                    let next_check = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(shape_ok, hit_block, &[], next_check, &[]);
+                    builder.switch_to_block(hit_block);
+                    let callee_v = builder
+                        .ins()
+                        .iconst(types::I64, entry.setter.to_bits() as i64);
+                    emit_direct_call_sequence(
+                        builder,
+                        state,
+                        pc,
+                        callee_v,
+                        obj_v,
+                        &[v],
+                        Some(s_pid),
+                        true,
+                        slow,
+                        done,
+                    )?;
+                    builder.switch_to_block(next_check);
+                }
+            }
         }
         builder.ins().jump(slow, &[]);
     }

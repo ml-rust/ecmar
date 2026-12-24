@@ -2753,6 +2753,22 @@ fn add_vm_stats(acc: &mut VmStats, s: VmStats) {
     acc.jit_baseline_compiles += s.jit_baseline_compiles;
     acc.jit_compile_failures += s.jit_compile_failures;
     acc.lazy_compilations += s.lazy_compilations;
+    acc.jit_exit_call_poly_target += s.jit_exit_call_poly_target;
+    acc.jit_exit_call_fn_call_apply += s.jit_exit_call_fn_call_apply;
+    acc.jit_exit_call_native += s.jit_exit_call_native;
+    acc.jit_exit_call_bound += s.jit_exit_call_bound;
+    acc.jit_exit_call_not_compiled += s.jit_exit_call_not_compiled;
+    acc.jit_exit_call_other += s.jit_exit_call_other;
+    acc.jit_exit_call_spread += s.jit_exit_call_spread;
+    acc.jit_exit_construct_slow += s.jit_exit_construct_slow;
+    acc.jit_exit_setter_public += s.jit_exit_setter_public;
+    acc.jit_exit_setter_private += s.jit_exit_setter_private;
+    acc.jit_exit_getter_public += s.jit_exit_getter_public;
+    acc.jit_exit_getter_private += s.jit_exit_getter_private;
+    acc.jit_exit_private_method_or_in += s.jit_exit_private_method_or_in;
+    acc.jit_exit_closure_create += s.jit_exit_closure_create;
+    acc.jit_exit_rest_array_alloc += s.jit_exit_rest_array_alloc;
+    acc.jit_exit_reentry_from_jit += s.jit_exit_reentry_from_jit;
 }
 
 fn build_iframe_churn_source(seed: usize) -> String {
@@ -3311,6 +3327,28 @@ fn main() -> Result<(), String> {
             print!(" {median_allocs:>12} {median_alloc_kb:>10.1}");
         }
         println!();
+        if std::env::var_os("JITSTATS").is_some() {
+            eprintln!(
+                "JITSTATS call_exits {id}: poly={poly} call_apply={ca} native={nat} bound={bnd} not_compiled={nc} other={oth} spread={spr} construct={con} setter_pub={spub} setter_priv={spriv} getter_pub={gpub} getter_priv={gpriv} priv_meth_in={pmi} closure={clo} rest={rst} reentry={re}",
+                id = spec.id,
+                poly = stats.jit_exit_call_poly_target,
+                ca = stats.jit_exit_call_fn_call_apply,
+                nat = stats.jit_exit_call_native,
+                bnd = stats.jit_exit_call_bound,
+                nc = stats.jit_exit_call_not_compiled,
+                oth = stats.jit_exit_call_other,
+                spr = stats.jit_exit_call_spread,
+                con = stats.jit_exit_construct_slow,
+                spub = stats.jit_exit_setter_public,
+                spriv = stats.jit_exit_setter_private,
+                gpub = stats.jit_exit_getter_public,
+                gpriv = stats.jit_exit_getter_private,
+                pmi = stats.jit_exit_private_method_or_in,
+                clo = stats.jit_exit_closure_create,
+                rst = stats.jit_exit_rest_array_alloc,
+                re = stats.jit_exit_reentry_from_jit,
+            );
+        }
     }
 
     if selected == 0 {

@@ -750,6 +750,11 @@ impl Vm {
                 return Some(Ok(JsValue::from_bits(bits)));
             }
         }
+        #[cfg(feature = "jit")]
+        if self.jit_prop_exit_kind == 1 {
+            self.stats.jit_exit_getter_public += 1;
+            self.jit_prop_exit_kind = 0;
+        }
         Some(self.call_value(getter, receiver, &[]))
     }
 
@@ -2281,7 +2286,14 @@ impl Vm {
         };
         if let Some(getter_opt) = getter {
             return match getter_opt {
-                Some(g) => self.call_value(g, receiver, &[]),
+                Some(g) => {
+                    #[cfg(feature = "jit")]
+                    if self.jit_prop_exit_kind == 1 {
+                        self.stats.jit_exit_getter_public += 1;
+                        self.jit_prop_exit_kind = 0;
+                    }
+                    self.call_value(g, receiver, &[])
+                }
                 None => Ok(JsValue::undefined()),
             };
         }
@@ -2599,7 +2611,14 @@ impl Vm {
                 OwnPropLookup::Data { value, .. } => return Ok(value),
                 OwnPropLookup::Accessor {
                     getter: Some(g), ..
-                } => return self.call_value(g, receiver, &[]),
+                } => {
+                    #[cfg(feature = "jit")]
+                    if self.jit_prop_exit_kind == 1 {
+                        self.stats.jit_exit_getter_public += 1;
+                        self.jit_prop_exit_kind = 0;
+                    }
+                    return self.call_value(g, receiver, &[]);
+                }
                 OwnPropLookup::Accessor { getter: None, .. } => return Ok(JsValue::undefined()),
                 OwnPropLookup::VirtualName => {
                     return match h.kind() {
@@ -3184,6 +3203,11 @@ impl Vm {
                         .map(|e| e.setter)
                 {
                     self.stats.ic_hits += 1;
+                    #[cfg(feature = "jit")]
+                    if self.jit_prop_exit_kind == 2 {
+                        self.stats.jit_exit_setter_public += 1;
+                        self.jit_prop_exit_kind = 0;
+                    }
                     let _ = self.call_value(setter, obj, &[val])?;
                     return Ok(());
                 }
@@ -3216,6 +3240,11 @@ impl Vm {
                     if let Some(setter) = setter_opt {
                         if !is_dict {
                             self.record_proto_setter_ic(shape, obj_proto, setter, proto_id, ic_idx);
+                        }
+                        #[cfg(feature = "jit")]
+                        if self.jit_prop_exit_kind == 2 {
+                            self.stats.jit_exit_setter_public += 1;
+                            self.jit_prop_exit_kind = 0;
                         }
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
