@@ -2460,9 +2460,10 @@ fn emit_get_iterator(
     let map_shape = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), map_hdr, 0);
-    let map_fast = builder
-        .ins()
-        .icmp_imm_s(IntCC::NotEqual, map_shape, i64::from(FAST_META_SLOW as i32));
+    let map_fast =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, map_shape, i64::from(FAST_META_SLOW as i32));
     let map_kind_v = builder.ins().iconst(types::I8, i64::from(FAST_ITER_MAP));
     builder.ins().brif(
         map_fast,
@@ -2482,9 +2483,7 @@ fn emit_get_iterator(
     let set_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, set_bit, 0);
     let set_ok = builder.ins().band(is_set_prefix, set_intact);
     let set_hdr_blk = builder.create_block();
-    builder
-        .ins()
-        .brif(set_ok, set_hdr_blk, &[], slow_blk, &[]);
+    builder.ins().brif(set_ok, set_hdr_blk, &[], slow_blk, &[]);
 
     builder.switch_to_block(set_hdr_blk);
     let (_set_off, set_hdr) =
@@ -2492,9 +2491,10 @@ fn emit_get_iterator(
     let set_shape = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), set_hdr, 0);
-    let set_fast = builder
-        .ins()
-        .icmp_imm_s(IntCC::NotEqual, set_shape, i64::from(FAST_META_SLOW as i32));
+    let set_fast =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, set_shape, i64::from(FAST_META_SLOW as i32));
     let set_kind_v = builder.ins().iconst(types::I8, i64::from(FAST_ITER_SET));
     builder.ins().brif(
         set_fast,

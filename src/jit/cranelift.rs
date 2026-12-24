@@ -1514,12 +1514,8 @@ fn collect_fast_iter_regs(proto: &FunctionProto) -> Vec<u16> {
                 }
                 if candidates.contains(&iter)
                     && !disallowed.contains(&iter)
-                    && crate::vm::Vm::match_for_of_at_loop_start(
-                        &proto.code,
-                        &proto.constants,
-                        pc,
-                    )
-                    .is_none()
+                    && crate::vm::Vm::match_for_of_at_loop_start(&proto.code, &proto.constants, pc)
+                        .is_none()
                 {
                     disallowed.push(iter);
                 }

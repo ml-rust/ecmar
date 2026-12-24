@@ -574,19 +574,25 @@ fn class_header_has_outer_new_target(class: &ClassDecl) -> bool {
         .super_class
         .as_deref()
         .is_some_and(expr_has_outer_new_target)
-        || class
-            .methods
-            .iter()
-            .any(|m| m.computed_key.as_ref().is_some_and(expr_has_outer_new_target))
-        || class
-            .fields
-            .iter()
-            .any(|f| f.computed_key.as_ref().is_some_and(expr_has_outer_new_target))
+        || class.methods.iter().any(|m| {
+            m.computed_key
+                .as_ref()
+                .is_some_and(expr_has_outer_new_target)
+        })
+        || class.fields.iter().any(|f| {
+            f.computed_key
+                .as_ref()
+                .is_some_and(expr_has_outer_new_target)
+        })
 }
 
 fn stmt_has_outer_new_target(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Function(_) | Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_)
+        Stmt::Function(_)
+        | Stmt::Empty
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Import(_)
         | Stmt::Export(_) => false,
         Stmt::Class(c) => class_header_has_outer_new_target(c),
         Stmt::Expr(e) | Stmt::Throw(e) => expr_has_outer_new_target(e),
