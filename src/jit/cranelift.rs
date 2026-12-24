@@ -212,6 +212,9 @@ pub struct DeoptSite {
     pub frames: Vec<DeoptFrame>,
 }
 
+/// Raw compiled machine-code bytes, boxed registers, deopt table, and embedded `proto_id`s.
+pub type CompiledBytes = (Vec<u8>, Vec<u16>, Vec<DeoptSite>, Vec<u32>);
+
 /// Native machine code compiled from an eligible [`FunctionProto`].
 #[derive(Debug)]
 pub struct CompiledNativeFn {
@@ -219,6 +222,7 @@ pub struct CompiledNativeFn {
     code_size: usize,
     boxed_regs: Vec<u16>,
     deopt_sites: Vec<DeoptSite>,
+    embedded_proto_ids: Box<[u32]>,
 }
 
 impl CompiledNativeFn {
@@ -277,7 +281,21 @@ impl CompiledNativeFn {
             code_size,
             boxed_regs,
             deopt_sites,
+            embedded_proto_ids: Box::new([]),
         })
+    }
+
+    /// Attaches the list of function `proto_id` constants embedded in this machine code.
+    #[inline]
+    pub fn with_embedded_proto_ids(mut self, embedded_proto_ids: Vec<u32>) -> Self {
+        self.embedded_proto_ids = embedded_proto_ids.into_boxed_slice();
+        self
+    }
+
+    /// Returns the function `proto_id` constants embedded in this machine code.
+    #[inline]
+    pub fn embedded_proto_ids(&self) -> &[u32] {
+        &self.embedded_proto_ids
     }
 
     /// Appends this code region to the perf map when `ECMAR_PERF_MAP=1`.
@@ -525,17 +543,19 @@ impl JitCompiler {
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
         let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
-        let Some((code_bytes, boxed_regs, deopt_sites)) = self.compile_bytes_with_view(
-            ProtoView::from_live(proto),
-            caller_proto_id,
-            None,
-            extra_boxed,
-            &lookup,
-            cur_proto_epoch,
-            object_proto_clean,
-            has_fuel_limit,
-            optimize,
-        ) else {
+        let Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids)) = self
+            .compile_bytes_with_view(
+                ProtoView::from_live(proto),
+                caller_proto_id,
+                None,
+                extra_boxed,
+                &lookup,
+                cur_proto_epoch,
+                object_proto_clean,
+                has_fuel_limit,
+                optimize,
+            )
+        else {
             return CompileOutcome::Unsupported;
         };
         let compiled = match CompiledNativeFn::from_bytes_with_deopt_checked(
@@ -545,7 +565,7 @@ impl JitCompiler {
             deopt_sites,
             arena,
         ) {
-            CompileOutcome::Compiled(c) => c,
+            CompileOutcome::Compiled(c) => c.with_embedded_proto_ids(embedded_proto_ids),
             CompileOutcome::Unsupported => return CompileOutcome::Unsupported,
             CompileOutcome::NoRoom => return CompileOutcome::NoRoom,
         };
@@ -607,17 +627,19 @@ impl JitCompiler {
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
         let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
-        let Some((code_bytes, boxed_regs, deopt_sites)) = self.compile_bytes_with_view(
-            ProtoView::from_live(proto),
-            caller_proto_id,
-            Some(entry_pc),
-            initial_boxed,
-            &lookup,
-            cur_proto_epoch,
-            object_proto_clean,
-            has_fuel_limit,
-            optimize,
-        ) else {
+        let Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids)) = self
+            .compile_bytes_with_view(
+                ProtoView::from_live(proto),
+                caller_proto_id,
+                Some(entry_pc),
+                initial_boxed,
+                &lookup,
+                cur_proto_epoch,
+                object_proto_clean,
+                has_fuel_limit,
+                optimize,
+            )
+        else {
             return CompileOutcome::Unsupported;
         };
         let compiled = match CompiledNativeFn::from_bytes_with_deopt_checked(
@@ -627,7 +649,7 @@ impl JitCompiler {
             deopt_sites,
             arena,
         ) {
-            CompileOutcome::Compiled(c) => c,
+            CompileOutcome::Compiled(c) => c.with_embedded_proto_ids(embedded_proto_ids),
             CompileOutcome::Unsupported => return CompileOutcome::Unsupported,
             CompileOutcome::NoRoom => return CompileOutcome::NoRoom,
         };
@@ -656,7 +678,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
-    ) -> Option<(Vec<u8>, Vec<u16>, Vec<DeoptSite>)> {
+    ) -> Option<CompiledBytes> {
         if !is_eligible(main.proto) {
             return None;
         }
@@ -671,7 +693,7 @@ impl JitCompiler {
             None => None,
         };
         let boxed_regs = collect_boxed_regs(main.proto, extra_boxed);
-        let (code_bytes, deopt_sites) = self.emit_machine_code(
+        let (code_bytes, deopt_sites, embedded_proto_ids) = self.emit_machine_code(
             main,
             caller_proto_id,
             osr_entry,
@@ -682,7 +704,7 @@ impl JitCompiler {
             has_fuel_limit,
             optimize,
         )?;
-        Some((code_bytes, boxed_regs, deopt_sites))
+        Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -697,7 +719,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
-    ) -> Option<(Vec<u8>, Vec<DeoptSite>)> {
+    ) -> Option<(Vec<u8>, Vec<DeoptSite>, Vec<u32>)> {
         self.ctx.clear();
         let isa = if optimize {
             self.isa.as_ref()
@@ -711,9 +733,9 @@ impl JitCompiler {
         signature.returns.push(AbiParam::new(types::I32));
         self.ctx.func.signature = signature;
 
-        let deopt_sites = {
+        let ir_out = {
             let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
-            let sites = build_ir(
+            let out = build_ir(
                 &mut builder,
                 main,
                 caller_proto_id,
@@ -728,20 +750,24 @@ impl JitCompiler {
                 has_fuel_limit,
                 optimize,
             );
-            if sites.is_some() {
+            if out.is_some() {
                 builder.seal_all_blocks();
                 builder.finalize(isa.frontend_config());
             }
-            sites
+            out
         };
-        let Some(deopt_sites) = deopt_sites else {
+        let Some((deopt_sites, embedded_proto_ids)) = ir_out else {
             self.fb_ctx = FunctionBuilderContext::new();
             return None;
         };
 
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
         let compiled = self.ctx.compile(isa, &mut trap_sink).ok()?;
-        Some((compiled.code_buffer().to_vec(), deopt_sites))
+        Some((
+            compiled.code_buffer().to_vec(),
+            deopt_sites,
+            embedded_proto_ids,
+        ))
     }
 }
 
@@ -1393,6 +1419,7 @@ struct IrState<'a> {
     proto: &'a FunctionProto,
     caller_proto_id: u32,
     deopt_sites: std::cell::RefCell<Vec<DeoptSite>>,
+    embedded_proto_ids: std::cell::RefCell<Vec<u32>>,
     live_proto_ics_base: usize,
     lookup_callee: &'a dyn Fn(u32) -> Option<ProtoView<'a>>,
     object_proto_clean: bool,
@@ -2727,7 +2754,7 @@ fn build_ir<'a>(
     object_proto_clean: bool,
     has_fuel_limit: bool,
     optimize: bool,
-) -> Option<Vec<DeoptSite>> {
+) -> Option<(Vec<DeoptSite>, Vec<u32>)> {
     let proto = main.proto;
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -2997,6 +3024,11 @@ fn build_ir<'a>(
         proto,
         caller_proto_id,
         deopt_sites: std::cell::RefCell::new(Vec::new()),
+        embedded_proto_ids: std::cell::RefCell::new({
+            let mut ids = Vec::new();
+            crate::jit::record_embedded_proto_id(&mut ids, caller_proto_id);
+            ids
+        }),
         live_proto_ics_base: main.live_proto_ics_base,
         lookup_callee,
         object_proto_clean,
@@ -3585,7 +3617,10 @@ fn build_ir<'a>(
     if !block_terminated {
         state.jump_deopt(builder, proto.code.len() as u32);
     }
-    Some(state.deopt_sites.into_inner())
+    Some((
+        state.deopt_sites.into_inner(),
+        state.embedded_proto_ids.into_inner(),
+    ))
 }
 
 fn emit_op(
@@ -5119,6 +5154,10 @@ fn emit_inlined_pure_callee(
     done_blk: Block,
 ) {
     let callee = callee_view.proto;
+    crate::jit::record_embedded_proto_id(
+        &mut state.embedded_proto_ids.borrow_mut(),
+        callee_proto_id,
+    );
     let inlined_site_id = state.record_deopt_site(vec![
         DeoptFrame {
             proto_id: state.caller_proto_id,
@@ -6911,6 +6950,10 @@ fn emit_direct_call_sequence_ext(
     let arrow_ok = builder.ins().band(is_bound_arrow, nt_ok);
     let callable = builder.ins().bor(is_direct, arrow_ok);
     let fn_ok = if let Some(target_proto_id) = expected_proto_id {
+        crate::jit::record_embedded_proto_id(
+            &mut state.embedded_proto_ids.borrow_mut(),
+            target_proto_id,
+        );
         let proto_ok =
             builder
                 .ins()
@@ -15165,9 +15208,8 @@ mod tests {
     fn run_proto(proto: FunctionProto, args: &[JsValue], this_val: JsValue) -> (Vm, JitOutcome) {
         let mut vm = Vm::new(VmConfig::default());
         crate::builtins::install_builtins(&mut vm).expect("install builtins");
-        let proto_id = vm.protos.len() as u32;
         let reg_count = proto.reg_count as usize;
-        vm.protos.push(proto.clone());
+        let proto_id = vm.alloc_proto(proto.clone());
         let frame_idx = vm
             .push_frame(Frame::new(proto_id, 0, reg_count, this_val))
             .expect("push frame");
@@ -15746,10 +15788,8 @@ mod tests {
         let get_fn = compiler.compile(&get_proto).expect("compile get_prop");
         let set_fn = compiler.compile(&set_proto).expect("compile set_prop");
 
-        let get_id = vm.protos.len() as u32;
-        vm.protos.push(get_proto);
-        let set_id = vm.protos.len() as u32;
-        vm.protos.push(set_proto);
+        let get_id = vm.alloc_proto(get_proto);
+        let set_id = vm.alloc_proto(set_proto);
 
         // Fast-path hit on matching shape.
         assert_eq!(
@@ -15842,10 +15882,8 @@ mod tests {
         let get_fn = compiler.compile(&get_proto).expect("compile get_index");
         let set_fn = compiler.compile(&set_proto).expect("compile set_index");
 
-        let get_id = vm.protos.len() as u32;
-        vm.protos.push(get_proto);
-        let set_id = vm.protos.len() as u32;
-        vm.protos.push(set_proto);
+        let get_id = vm.alloc_proto(get_proto);
+        let set_id = vm.alloc_proto(set_proto);
 
         // Dense hit read and write.
         assert_eq!(
@@ -15920,8 +15958,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let child_proto_id = vm.protos.len() as u32;
-        vm.protos.push(child_proto);
+        let child_proto_id = vm.alloc_proto(child_proto);
 
         // Reg layout:
         // r0 = obj, r1 = Object, r2 = Array, r3 = "x", r4 = 3, r5 = "a", r6 = 1
@@ -15979,8 +16016,7 @@ mod tests {
             "expected fallback + add_slow proto to be JIT-eligible"
         );
         let compiled = compiler.compile(&proto).expect("JIT compile succeeded");
-        let proto_id = vm.protos.len() as u32;
-        vm.protos.push(proto);
+        let proto_id = vm.alloc_proto(proto);
 
         let outcome = exec_on_vm(&mut vm, &compiled, proto_id, 13, &[obj, obj_ctor, arr_ctor]);
         let JitOutcome::Value(bits) = outcome else {
@@ -16205,8 +16241,7 @@ mod tests {
 
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
         let jit_fn = compiler.compile(&proto).expect("compile mat4 const ta");
-        let proto_id = vm.protos.len() as u32;
-        vm.protos.push(proto);
+        let proto_id = vm.alloc_proto(proto);
 
         // Fast path: Float32Array(16) executes straight-line and returns 28.0.
         let ok_out = exec_on_vm(&mut vm, &jit_fn, proto_id, 8, &[mat16]);

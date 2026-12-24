@@ -23,6 +23,8 @@ pub(crate) use runtime_ops::js_pow;
 #[cfg(feature = "jit")]
 pub(crate) use state::FrameExit;
 
+#[cfg(feature = "jit")]
+pub(crate) use state::GcReason;
 pub(crate) use state::lookup_regexp_results_cache_slice;
 pub(crate) use state::{
     ArrayPropBag, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch, NativeCallable,

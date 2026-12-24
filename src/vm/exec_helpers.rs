@@ -3649,7 +3649,9 @@ impl Vm {
         optimize: bool,
         extra_boxed: Vec<u16>,
     ) {
-        let key = (kind.clone(), optimize);
+        let main_pid = kind.proto_id();
+        let proto_gen = self.proto_gen(main_pid);
+        let key = (kind.clone(), optimize, proto_gen);
         if self.pending_bg_jobs.contains(&key) {
             self.set_bg_pending(&kind, true);
             return;
@@ -3660,7 +3662,6 @@ impl Vm {
         if self.jit_compiler.is_none() {
             return;
         }
-        let main_pid = kind.proto_id();
         let Some(main_op_count) = self.protos.get(main_pid as usize).map(|p| p.code.len()) else {
             return;
         };
@@ -3675,14 +3676,23 @@ impl Vm {
         let main_live_proto_ics_base = Self::proto_live_ics_base(main_proto);
         let ic_epoch = main_proto.ic_epoch;
         let main = main_proto.clone();
-        let mut callees: crate::fxhash::FxHashMap<u32, (crate::bytecode::FunctionProto, usize)> =
-            crate::fxhash::FxHashMap::default();
+        let mut callees: crate::fxhash::FxHashMap<
+            u32,
+            (crate::bytecode::FunctionProto, u32, usize),
+        > = crate::fxhash::FxHashMap::default();
         for call_ic in &main.call_ics {
             if let crate::ic::CallTarget::JsProto { proto_id } = call_ic.target
                 && !callees.contains_key(&proto_id)
                 && let Some(cp) = self.protos.get(proto_id as usize)
             {
-                callees.insert(proto_id, (cp.clone(), Self::proto_live_ics_base(cp)));
+                callees.insert(
+                    proto_id,
+                    (
+                        cp.clone(),
+                        self.proto_gen(proto_id),
+                        Self::proto_live_ics_base(cp),
+                    ),
+                );
             }
         }
         for prop_ic in &main.ics {
@@ -3691,7 +3701,14 @@ impl Vm {
                 && !callees.contains_key(&g_pid)
                 && let Some(gp) = self.protos.get(g_pid as usize)
             {
-                callees.insert(g_pid, (gp.clone(), Self::proto_live_ics_base(gp)));
+                callees.insert(
+                    g_pid,
+                    (
+                        gp.clone(),
+                        self.proto_gen(g_pid),
+                        Self::proto_live_ics_base(gp),
+                    ),
+                );
             }
         }
         let job = crate::jit::bg::BgCompileJob {
@@ -3702,6 +3719,7 @@ impl Vm {
             kind,
             priority,
             optimize,
+            proto_gen,
             main,
             main_live_proto_ics_base,
             callees,
@@ -3736,16 +3754,21 @@ impl Vm {
             std::mem::take(&mut *g)
         };
         for res in results {
-            let key = (res.kind.clone(), res.optimize);
+            let key = (res.kind.clone(), res.optimize, res.proto_gen);
             self.pending_bg_jobs.remove(&key);
             if let Some(est) = self.bg_pending_estimates.remove(&key) {
                 self.bg_pending_estimated_bytes =
                     self.bg_pending_estimated_bytes.saturating_sub(est);
             }
             self.bg_in_flight = self.bg_in_flight.saturating_sub(1);
-            self.set_bg_pending(&res.kind, false);
             self.stats.jit_bg_compile_ns =
                 self.stats.jit_bg_compile_ns.saturating_add(res.compile_ns);
+            let pid = res.kind.proto_id();
+            if self.proto_gen(pid) != res.proto_gen {
+                self.stats.jit_bg_discarded += 1;
+                continue;
+            }
+            self.set_bg_pending(&res.kind, false);
             if res.evicted {
                 self.stats.jit_bg_evicted += 1;
                 self.stats.jit_bg_discarded += 1;
@@ -3787,7 +3810,6 @@ impl Vm {
                 }
                 continue;
             }
-            let pid = res.kind.proto_id();
             let Some((param_count, reg_count, live_base)) = self
                 .protos
                 .get(pid as usize)
@@ -3807,12 +3829,18 @@ impl Vm {
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
-            let callees_valid = res.callee_live_bases.iter().all(|&(cid, cbase)| {
-                self.protos
-                    .get(cid as usize)
-                    .is_some_and(|cp| Self::proto_live_ics_base(cp) == cbase)
+            let callees_valid = res.callee_live_bases.iter().all(|&(cid, cgen, cbase)| {
+                self.proto_gen(cid) == cgen
+                    && self
+                        .protos
+                        .get(cid as usize)
+                        .is_some_and(|cp| !cp.is_dead() && Self::proto_live_ics_base(cp) == cbase)
             });
-            if !callees_valid {
+            let embedded_valid = res
+                .embedded_proto_ids
+                .iter()
+                .all(|&epid| self.protos.get(epid as usize).is_some_and(|p| !p.is_dead()));
+            if !callees_valid || !embedded_valid {
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
@@ -3867,7 +3895,9 @@ impl Vm {
                             deopt_sites,
                             Some(&mut self.code_arena),
                         )
-                        .map(std::sync::Arc::new)
+                        .map(|f| {
+                            std::sync::Arc::new(f.with_embedded_proto_ids(res.embedded_proto_ids))
+                        })
                     }
                 }
                 None => crate::jit::CompileOutcome::Unsupported,
@@ -4236,7 +4266,11 @@ impl Vm {
                                 entry_pc: target,
                                 boxed_key: Some(boxed.clone()),
                             };
-                            if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
+                            let proto_gen = self.proto_gen(proto_id);
+                            if !self
+                                .pending_bg_jobs
+                                .contains(&(kind.clone(), false, proto_gen))
+                            {
                                 self.enqueue_bg_compile(kind, 2, false, osr_boxed);
                             }
                             return OsrOutcome::Skip;
@@ -4630,7 +4664,11 @@ impl Vm {
                                 entry_pc: target,
                                 boxed_key: None,
                             };
-                            if !self.pending_bg_jobs.contains(&(kind.clone(), false)) {
+                            let proto_gen = self.proto_gen(proto_id);
+                            if !self
+                                .pending_bg_jobs
+                                .contains(&(kind.clone(), false, proto_gen))
+                            {
                                 self.enqueue_bg_compile(kind, 2, false, osr_boxed);
                             }
                             return OsrOutcome::Skip;
@@ -9325,7 +9363,7 @@ mod jit_deopt_tests {
         realm.vm_mut().pending_bg_jobs.clear();
         let _ = realm.eval("for (let i = 0; i < 10; i++) nontrivial(i, 2, 3);")?;
         assert!(
-            !realm.vm().pending_bg_jobs.iter().any(|(k, _)| matches!(
+            !realm.vm().pending_bg_jobs.iter().any(|(k, _, _)| matches!(
                 k,
                 crate::jit::bg::BgJobKind::WholeFn { proto_id } if *proto_id as usize == nt_pid
             )),
@@ -9639,21 +9677,29 @@ mod jit_deopt_tests {
         let cap = crate::jit::bg::MAX_BG_IN_FLIGHT_PER_REALM;
         realm.vm_mut().bg_in_flight = cap;
         let kind = crate::jit::bg::BgJobKind::WholeFn { proto_id: 0 };
+        let proto_gen = realm.vm().proto_gen(0);
         realm
             .vm_mut()
             .enqueue_bg_compile(kind.clone(), 0, true, Vec::new());
         assert_eq!(realm.vm().bg_in_flight, cap);
-        assert!(!realm.vm().pending_bg_jobs.contains(&(kind.clone(), true)));
+        assert!(
+            !realm
+                .vm()
+                .pending_bg_jobs
+                .contains(&(kind.clone(), true, proto_gen))
+        );
 
         // Draining a completed result decrements `bg_in_flight`.
         let res = crate::jit::bg::BgCompileResult {
             kind: kind.clone(),
             optimize: true,
+            proto_gen,
             ic_epoch: 0,
             proto_epoch: realm.vm().proto_epoch,
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
+            embedded_proto_ids: Vec::new(),
             compile_ns: 0,
             evicted: true,
         };
@@ -9677,6 +9723,7 @@ mod jit_deopt_tests {
                 kind: crate::jit::bg::BgJobKind::WholeFn { proto_id: 0 },
                 priority,
                 optimize: false,
+                proto_gen: 0,
                 main: proto.clone(),
                 main_live_proto_ics_base: 0,
                 callees: crate::fxhash::FxHashMap::default(),
@@ -10183,7 +10230,8 @@ mod code_cache_limit_tests {
         let kind = crate::jit::bg::BgJobKind::WholeFn {
             proto_id: pid as u32,
         };
-        let key = (kind.clone(), true);
+        let proto_gen = realm.vm().proto_gen(pid as u32);
+        let key = (kind.clone(), true, proto_gen);
 
         if realm.vm().jit_table.len() <= pid {
             realm.vm_mut().jit_table.resize_with(pid + 1, || None);
@@ -10210,11 +10258,13 @@ mod code_cache_limit_tests {
         let res = crate::jit::bg::BgCompileResult {
             kind,
             optimize: true,
+            proto_gen,
             ic_epoch: 0,
             proto_epoch: realm.vm().proto_epoch,
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: Some((vec![0xC3; 64], Vec::new(), Vec::new())),
+            embedded_proto_ids: Vec::new(),
             compile_ns: 0,
             evicted: false,
         };

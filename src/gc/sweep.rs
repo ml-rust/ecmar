@@ -14,6 +14,9 @@ use super::size_class::SizeClass;
 use super::stats::GcStats;
 use super::trace::GcHost;
 
+/// Number of newly emptied 16 KiB blocks kept warm (2 MiB) instead of calling `MADV_DONTNEED`.
+const WARM_EMPTY_RESERVE_BLOCKS: u32 = 128;
+
 /// Reports the dead cell at `cell` if the host needs it, then clears its header.
 #[inline]
 fn release_cell<H: GcHost + ?Sized>(
@@ -76,7 +79,7 @@ impl Gc {
         if free == cells {
             self.space.release_run(b, 1);
             if mode == SweepState::PendingFull {
-                self.arena.release_blocks_to_os(b, 1);
+                self.pending_os_release.push((b, 1));
             }
         } else if let Some(meta) = self.space.meta_mut(b) {
             meta.sweep = SweepState::Swept;
@@ -114,6 +117,59 @@ impl Gc {
             });
             list.next = 0;
         }
+        self.flush_os_release();
+    }
+
+    /// Coalesces newly emptied full-GC blocks into contiguous runs, keeps
+    /// [`WARM_EMPTY_RESERVE_BLOCKS`] untouched for upcoming allocations, and
+    /// releases each remaining run with one `madvise` call.
+    pub(super) fn flush_os_release(&mut self) {
+        if self.pending_os_release.is_empty() {
+            return;
+        }
+        let mut ranges = std::mem::take(&mut self.pending_os_release);
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        let mut skip = WARM_EMPTY_RESERVE_BLOCKS;
+        let mut run_start = 0u32;
+        let mut run_len = 0u32;
+        for &(start, count) in &ranges {
+            let end = start.saturating_add(count);
+            for b in start..end {
+                let is_empty = self
+                    .space
+                    .meta(b)
+                    .is_some_and(|m| m.usage == BlockUse::Empty);
+                if !is_empty {
+                    if run_len > 0 {
+                        self.arena.release_blocks_to_os(run_start, run_len);
+                        run_len = 0;
+                    }
+                    continue;
+                }
+                if run_len > 0 && b < run_start.saturating_add(run_len) {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                if run_len == 0 {
+                    run_start = b;
+                    run_len = 1;
+                } else if b == run_start.saturating_add(run_len) {
+                    run_len += 1;
+                } else {
+                    self.arena.release_blocks_to_os(run_start, run_len);
+                    run_start = b;
+                    run_len = 1;
+                }
+            }
+        }
+        if run_len > 0 {
+            self.arena.release_blocks_to_os(run_start, run_len);
+        }
+        ranges.clear();
+        self.pending_os_release = ranges;
     }
 
     /// Frees dead large cells at the end of a collection.
@@ -138,12 +194,15 @@ impl Gc {
                 release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
                 self.space.release_run(b, blocks);
                 if collection == Collection::Full {
-                    self.arena.release_blocks_to_os(b, blocks);
+                    self.pending_os_release.push((b, blocks));
                 }
                 self.space.large.swap_remove(i);
             } else {
                 i += 1;
             }
+        }
+        if collection == Collection::Full {
+            self.flush_os_release();
         }
     }
 }

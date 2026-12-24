@@ -49,8 +49,8 @@ impl BgJobKind {
     }
 }
 
-/// Deduplication key for pending background jobs on a VM: `(kind, optimize)`.
-pub type BgJobKey = (BgJobKind, bool);
+/// Deduplication key for pending background jobs on a VM: `(kind, optimize, proto_gen)`.
+pub type BgJobKey = (BgJobKind, bool, u32);
 
 /// Snapshot job submitted by a VM to the background compilation pool.
 pub struct BgCompileJob {
@@ -68,12 +68,14 @@ pub struct BgCompileJob {
     pub priority: u8,
     /// `true` for Tier-2 optimized compilation, `false` for Tier-1 fast compilation.
     pub optimize: bool,
+    /// Generation counter for `kind.proto_id()` when the snapshot was captured.
+    pub proto_gen: u32,
     /// Cloned snapshot of the main function prototype.
     pub main: FunctionProto,
     /// Target VM's `main.live_proto_ics.as_ptr() as usize` (`0` if empty; never dereferenced by worker).
     pub main_live_proto_ics_base: usize,
-    /// Cloned snapshots of reachable monomorphic callees paired with their target `live_proto_ics` bases.
-    pub callees: FxHashMap<u32, (FunctionProto, usize)>,
+    /// Cloned snapshots of reachable monomorphic callees paired with `(proto_gen, live_proto_ics_base)`.
+    pub callees: FxHashMap<u32, (FunctionProto, u32, usize)>,
     /// Extra boxed local registers (e.g. lazily captured or active frame-boxed locals).
     pub extra_boxed: Box<[u16]>,
     /// Owning VM's `proto_epoch` when the snapshot was captured.
@@ -92,16 +94,20 @@ pub struct BgCompileResult {
     pub kind: BgJobKind,
     /// `true` if compiled with Tier-2 optimizations.
     pub optimize: bool,
+    /// Generation counter for `kind.proto_id()` when the snapshot was captured.
+    pub proto_gen: u32,
     /// `main.ic_epoch` at snapshot time.
     pub ic_epoch: u32,
     /// Owning VM's `proto_epoch` at snapshot time.
     pub proto_epoch: u64,
     /// Target VM's `main.live_proto_ics.as_ptr() as usize` at snapshot time.
     pub main_live_proto_ics_base: usize,
-    /// Target VM's `(proto_id, live_proto_ics_base)` for every snapshotted callee.
-    pub callee_live_bases: Vec<(u32, usize)>,
+    /// Target VM's `(proto_id, proto_gen, live_proto_ics_base)` for every snapshotted callee.
+    pub callee_live_bases: Vec<(u32, u32, usize)>,
     /// Raw compiled machine-code bytes, boxed register list, and deopt table, or `None` if ineligible/failed.
     pub compiled: Option<(Vec<u8>, Vec<u16>, Vec<DeoptSite>)>,
+    /// Function `proto_id` constants embedded in the compiled machine code.
+    pub embedded_proto_ids: Vec<u32>,
     /// Wall-clock compile time in nanoseconds.
     pub compile_ns: u64,
     /// `true` when the job was evicted from a full queue before compiling.
@@ -190,11 +196,13 @@ impl BgCompilePool {
             completed.push(BgCompileResult {
                 kind: evicted_job.kind,
                 optimize: evicted_job.optimize,
+                proto_gen: evicted_job.proto_gen,
                 ic_epoch: evicted_job.ic_epoch,
                 proto_epoch: evicted_job.proto_epoch,
                 main_live_proto_ics_base: evicted_job.main_live_proto_ics_base,
                 callee_live_bases: Vec::new(),
                 compiled: None,
+                embedded_proto_ids: Vec::new(),
                 compile_ns: 0,
                 evicted: true,
             });
@@ -285,14 +293,14 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             live_proto_ics_base: job.main_live_proto_ics_base,
         };
         let lookup = |pid: u32| {
-            job.callees.get(&pid).map(|(proto, base)| ProtoView {
+            job.callees.get(&pid).map(|(proto, _, base)| ProtoView {
                 proto,
                 live_proto_ics_base: *base,
             })
         };
 
         let t0 = Instant::now();
-        let compiled = compiler.compile_bytes_with_view(
+        let (compiled, embedded_proto_ids) = match compiler.compile_bytes_with_view(
             main_view,
             caller_proto_id,
             entry_pc,
@@ -302,7 +310,13 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             job.object_proto_clean,
             job.has_fuel_limit,
             job.optimize,
-        );
+        ) {
+            Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids)) => (
+                Some((code_bytes, boxed_regs, deopt_sites)),
+                embedded_proto_ids,
+            ),
+            None => (None, Vec::new()),
+        };
         let compile_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         dirty = true;
 
@@ -313,16 +327,18 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         let callee_live_bases = job
             .callees
             .iter()
-            .map(|(&pid, (_, base))| (pid, *base))
+            .map(|(&pid, (_, proto_gen, base))| (pid, *proto_gen, *base))
             .collect();
         let result = BgCompileResult {
             kind: job.kind,
             optimize: job.optimize,
+            proto_gen: job.proto_gen,
             ic_epoch: job.ic_epoch,
             proto_epoch: job.proto_epoch,
             main_live_proto_ics_base: job.main_live_proto_ics_base,
             callee_live_bases,
             compiled,
+            embedded_proto_ids,
             compile_ns,
             evicted: false,
         };

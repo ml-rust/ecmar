@@ -1232,7 +1232,7 @@ fn with_ctx_vm_gc_retry<R>(
             vm.gc_safepoint()?;
             match f(vm, frame_idx, proto_id) {
                 Err(EcmaError::OutOfMemory) => {
-                    vm.collect_garbage();
+                    vm.collect_garbage_with_reason(crate::vm::GcReason::OverLimit);
                     f(vm, frame_idx, proto_id)
                 }
                 other => other,

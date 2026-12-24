@@ -157,6 +157,46 @@ pub struct VmStats {
     pub jit_code_slabs_released: u64,
     /// Number of lazily deferred inner function prototypes materialized on first call.
     pub lazy_compilations: u64,
+    /// Total full GC cycles completed.
+    pub gc_full_count: u64,
+    /// Total minor GC cycles completed.
+    pub gc_minor_count: u64,
+    /// Total wall time spent in full GC (nanoseconds).
+    pub gc_full_time_ns: u64,
+    /// Total wall time spent in minor GC (nanoseconds).
+    pub gc_minor_time_ns: u64,
+    /// GC requests triggered by automatic nursery or full heap thresholds.
+    pub gc_req_threshold: u64,
+    /// GC requests triggered by exceeding the hard heap limit or OOM retry.
+    pub gc_req_over_limit: u64,
+    /// GC requests triggered by TypedArray / ArrayBuffer backing-store reservations.
+    pub gc_req_buffer: u64,
+    /// GC requests triggered by explicit embedder or host `collect_garbage` calls.
+    pub gc_req_embedder: u64,
+    /// GC requests triggered by executable code-cache reclamation (`reclaim_code`).
+    pub gc_req_code_reclaim: u64,
+    /// Live heap bytes immediately after the last full GC.
+    pub gc_last_full_live_bytes: usize,
+    /// Number of currently live function prototypes (`!is_dead()`).
+    pub fn_ids_live: usize,
+    /// Total length of `Vm::protos` (all allocated function ID slots).
+    pub fn_ids_total: usize,
+}
+
+/// Reason a garbage collection cycle was requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GcReason {
+    /// Automatic nursery/full threshold trigger (`gc_safepoint` / `collect_garbage_auto`).
+    Threshold,
+    /// Over-hard-limit or OOM retry trigger.
+    OverLimit,
+    /// TypedArray / ArrayBuffer backing-store reservation trigger.
+    Buffer,
+    /// Explicit embedder or host `collect_garbage` call.
+    Embedder,
+    /// Executable code-cache reclamation trigger (`reclaim_code`).
+    #[cfg(feature = "jit")]
+    CodeReclaim,
 }
 
 /// Read-only snapshot of internal VM and GC memory usage.
@@ -646,6 +686,19 @@ pub struct Vm {
     pub(crate) reg_pool: Vec<Vec<JsValue>>,
     /// Compiled function prototypes.
     pub(crate) protos: Vec<FunctionProto>,
+    /// Free-list of reclaimed dead indices in [`Vm::protos`] available for reuse.
+    pub(crate) free_protos: Vec<u32>,
+    /// Dead indices in [`Vm::protos`] waiting for live or retired compiled code that embeds them to drop.
+    #[cfg(feature = "jit")]
+    pub(crate) pinned_dead_protos: Vec<u32>,
+    /// Monotonic generation counter per `proto_id` (bumped on reclaim; never shrunk).
+    pub(crate) proto_generations: Vec<u32>,
+    /// Indices of currently live slots in [`Vm::protos`].
+    pub(crate) live_protos: Vec<u32>,
+    /// Prototype IDs whose inline caches may reference a young GC cell.
+    pub(crate) ic_young_protos: Vec<u32>,
+    /// Dedup bit-vec indexed by `proto_id` for [`Vm::ic_young_protos`].
+    pub(crate) ic_young_seen: Vec<bool>,
     /// Global environment bindings.
     pub(crate) globals: FxHashMap<String, JsValue>,
     /// Top-level script `const` binding names.
@@ -1104,6 +1157,13 @@ impl Vm {
             key_scratch: String::new(),
             reg_pool: Vec::new(),
             protos: Vec::new(),
+            free_protos: Vec::new(),
+            #[cfg(feature = "jit")]
+            pinned_dead_protos: Vec::new(),
+            proto_generations: Vec::new(),
+            live_protos: Vec::new(),
+            ic_young_protos: Vec::new(),
+            ic_young_seen: Vec::new(),
             globals: FxHashMap::default(),
             global_consts: crate::fxhash::FxHashSet::default(),
             global_lex_decls: crate::fxhash::FxHashSet::default(),
@@ -1514,24 +1574,148 @@ impl Vm {
             })
             .collect()
     }
+}
 
-    /// Rebases `MakeClosure` prototype IDs in `new_protos` and appends them to `self.protos`.
-    pub(crate) fn rebase_and_load_protos(&mut self, new_protos: &mut Vec<FunctionProto>) -> u32 {
+/// Mapping from compiler-local `FunctionProto` indices to VM `protos` indices.
+pub(crate) enum ProtoRemap {
+    Base(u32),
+    Map(Vec<u32>),
+}
+
+impl ProtoRemap {
+    #[inline]
+    fn is_identity(&self) -> bool {
+        matches!(self, Self::Base(0))
+    }
+
+    #[inline]
+    fn map(&self, local_id: u32) -> u32 {
+        match self {
+            Self::Base(base) => local_id.saturating_add(*base),
+            Self::Map(map) => map.get(local_id as usize).copied().unwrap_or(local_id),
+        }
+    }
+}
+
+impl Vm {
+    /// Returns the current generation counter for `proto_id`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn proto_gen(&self, proto_id: u32) -> u32 {
+        self.proto_generations
+            .get(proto_id as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Marks `proto_id` as having an inline cache that may reference a young GC cell.
+    #[inline]
+    pub(crate) fn mark_proto_ic_young(&mut self, proto_id: u32) {
+        let idx = proto_id as usize;
+        if idx >= self.ic_young_seen.len() {
+            self.ic_young_seen.resize(idx + 1, false);
+        }
+        if !self.ic_young_seen[idx] {
+            self.ic_young_seen[idx] = true;
+            self.ic_young_protos.push(proto_id);
+        }
+    }
+
+    /// Allocates a single prototype slot, reusing a dead ID from [`Vm::free_protos`] if available.
+    #[cfg(all(test, feature = "jit"))]
+    pub(crate) fn alloc_proto(&mut self, proto: FunctionProto) -> u32 {
+        if let Some(pid) = self.free_protos.pop() {
+            let idx = pid as usize;
+            if let Some(slot) = self.protos.get_mut(idx) {
+                *slot = proto;
+            }
+            self.live_protos.push(pid);
+            pid
+        } else {
+            let pid = self.protos.len() as u32;
+            self.protos.push(proto);
+            if self.proto_generations.len() <= pid as usize {
+                self.proto_generations.push(0);
+            }
+            self.live_protos.push(pid);
+            pid
+        }
+    }
+
+    /// Rebases `MakeClosure` prototype IDs in `new_protos`, installs them into `self.protos`
+    /// (reusing dead IDs from [`Vm::free_protos`]), and returns the remapped `entry_id`.
+    pub(crate) fn rebase_and_load_protos(
+        &mut self,
+        new_protos: &mut Vec<FunctionProto>,
+        entry_id: u32,
+    ) -> u32 {
+        let remap = self.rebase_and_load_protos_with_map(new_protos);
+        remap.map(entry_id)
+    }
+
+    /// Rebases `MakeClosure` prototype IDs in `new_protos`, installs them into `self.protos`
+    /// (reusing dead IDs from [`Vm::free_protos`]), and returns the ID mapping.
+    pub(crate) fn rebase_and_load_protos_with_map(
+        &mut self,
+        new_protos: &mut Vec<FunctionProto>,
+    ) -> ProtoRemap {
         for proto in new_protos.iter_mut() {
             proto.const_keys = self.resolve_const_keys(&proto.constants);
         }
-        let base_id = self.protos.len() as u32;
-        if base_id > 0 {
-            for proto in new_protos.iter_mut() {
+        if self.free_protos.is_empty() {
+            let base_id = self.protos.len() as u32;
+            let count = new_protos.len() as u32;
+            if base_id > 0 {
+                for proto in new_protos.iter_mut() {
+                    for op in std::sync::Arc::make_mut(&mut proto.code) {
+                        if let OpCode::MakeClosure { proto_id, .. } = op {
+                            *proto_id = proto_id.saturating_add(base_id);
+                        }
+                    }
+                }
+            }
+            self.protos.append(new_protos);
+            let needed = self.protos.len();
+            if self.proto_generations.len() < needed {
+                self.proto_generations.resize(needed, 0);
+            }
+            self.live_protos.reserve(count as usize);
+            for offset in 0..count {
+                self.live_protos.push(base_id + offset);
+            }
+            return ProtoRemap::Base(base_id);
+        }
+        let count = new_protos.len();
+        let mut map = Vec::with_capacity(count);
+        for proto in new_protos.drain(..) {
+            let pid = if let Some(reused) = self.free_protos.pop() {
+                if let Some(slot) = self.protos.get_mut(reused as usize) {
+                    *slot = proto;
+                }
+                reused
+            } else {
+                let next = self.protos.len() as u32;
+                self.protos.push(proto);
+                if self.proto_generations.len() <= next as usize {
+                    self.proto_generations.push(0);
+                }
+                next
+            };
+            self.live_protos.push(pid);
+            map.push(pid);
+        }
+        for &pid in &map {
+            if let Some(proto) = self.protos.get_mut(pid as usize) {
                 for op in std::sync::Arc::make_mut(&mut proto.code) {
-                    if let OpCode::MakeClosure { proto_id, .. } = op {
-                        *proto_id = proto_id.saturating_add(base_id);
+                    if let OpCode::MakeClosure { proto_id, .. } = op
+                        && let Some(&mapped) = map.get(*proto_id as usize)
+                    {
+                        *proto_id = mapped;
                     }
                 }
             }
         }
-        self.protos.append(new_protos);
-        base_id
+        ProtoRemap::Map(map)
     }
 
     /// Materializes a lazily deferred inner function prototype on its first invocation.
@@ -1552,15 +1736,15 @@ impl Vm {
                 return Err(err);
             }
         };
-        let base_nested = self.rebase_and_load_protos(&mut nested);
+        let remap_nested = self.rebase_and_load_protos_with_map(&mut nested);
         let const_keys = self.resolve_const_keys(&compiled.constants);
-        if base_nested > 0 {
+        if !remap_nested.is_identity() {
             for op in std::sync::Arc::make_mut(&mut compiled.code) {
                 if let OpCode::MakeClosure {
                     proto_id: child_id, ..
                 } = op
                 {
-                    *child_id = child_id.saturating_add(base_nested);
+                    *child_id = remap_nested.map(*child_id);
                 }
             }
         }
@@ -2022,7 +2206,7 @@ impl Vm {
         }
         let class_env = direct.as_ref().and_then(|c| c.class_env.as_deref());
         let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, class_env)?;
-        let base_id = self.rebase_and_load_protos(&mut new_protos);
+        let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
         if !program.is_module && !is_strict_eval {
             self.predeclare_script_vars(&program, false)?;
         }
@@ -2033,8 +2217,7 @@ impl Vm {
             } else {
                 JsValue::undefined()
             };
-            let out =
-                self.run_script_with_this(base_id + entry_id, c.this_val, c.new_target, callee);
+            let out = self.run_script_with_this(entry_pid, c.this_val, c.new_target, callee);
             if c.allow_super_call
                 && c.this_val.is_empty()
                 && let Some((init_reg, init_ctx, this_reg, this_ctx)) = derived_this_slots
@@ -2063,7 +2246,7 @@ impl Vm {
             }
             out
         } else {
-            self.run_script(base_id + entry_id)
+            self.run_script(entry_pid)
         }
     }
 
@@ -2077,12 +2260,12 @@ impl Vm {
         let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
         let (mut new_protos, entry_id) =
             Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
-        let base_id = self.rebase_and_load_protos(&mut new_protos);
+        let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
         if !program.is_module {
             self.predeclare_script_vars(&program, true)
                 .map_err(|e| (EvalPhase::Runtime, e))?;
         }
-        self.run_script(base_id + entry_id)
+        self.run_script(entry_pid)
             .map_err(|e| (EvalPhase::Runtime, e))
     }
 
@@ -2913,10 +3096,20 @@ impl Vm {
                 match self.natives.get(id.0 as usize) {
                     Some(NativeCallable::Builtin(_, Some(bid))) => ic.record_builtin(*bid),
                     Some(NativeCallable::HostMethod(_)) => {
-                        ic.record_host_method(id.0, callee.to_bits())
+                        let changed = ic.record_host_method(id.0, callee.to_bits());
+                        if changed {
+                            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                            self.mark_proto_ic_young(proto_id);
+                        }
+                        return;
                     }
                     Some(NativeCallable::HostMethodFast { fast_id, .. }) => {
-                        ic.record_fast_host(*fast_id, callee.to_bits())
+                        let changed = ic.record_fast_host(*fast_id, callee.to_bits());
+                        if changed {
+                            proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+                            self.mark_proto_ic_young(proto_id);
+                        }
+                        return;
                     }
                     _ => ic.record_other(),
                 }
@@ -4073,31 +4266,52 @@ impl Vm {
         res
     }
 
-    fn push_async_continuation_roots(cont: &AsyncContinuation, roots: &mut Vec<JsValue>) {
-        roots.push(JsValue::from_handle(cont.result_promise));
+    fn visit_async_continuation_roots(
+        cont: &AsyncContinuation,
+        f: &mut impl FnMut(&'static str, JsValue),
+    ) {
+        f(
+            "async_continuations",
+            JsValue::from_handle(cont.result_promise),
+        );
         if let Some(gen_h) = cont.generator {
-            roots.push(JsValue::from_handle(gen_h));
+            f("async_continuations", JsValue::from_handle(gen_h));
         }
-        roots.extend(cont.regs.iter().copied());
-        cont.frame.push_roots(roots);
+        for &v in &cont.regs {
+            f("async_continuations", v);
+        }
+        cont.frame.visit_roots(f);
     }
 
-    fn gather_gc_roots(&self, roots: &mut Vec<JsValue>, include_proto_caches: bool) {
-        roots.clear();
-        roots.extend(self.globals.values().copied());
+    /// Visits every GC root value with its root group name. Shared by both GC root
+    /// gathering and [`Vm::retaining_path`].
+    pub(crate) fn visit_gc_roots(
+        &self,
+        include_proto_caches: bool,
+        mut f: impl FnMut(&'static str, JsValue),
+    ) {
+        for &v in self.globals.values() {
+            f("globals", v);
+        }
         if self.global_this.as_handle().is_some() {
-            roots.push(self.global_this);
+            f("global_this", self.global_this);
         }
         if let Some(nt) = self.active_new_target
             && nt.as_handle().is_some()
         {
-            roots.push(nt);
+            f("active_new_target", nt);
         }
-        roots.extend(self.temp_roots.iter().copied());
-        roots.extend(self.regexp_fast.roots());
+        for &v in &self.temp_roots {
+            f("temp_roots", v);
+        }
+        for v in self.regexp_fast.roots() {
+            f("regexp_fast", v);
+        }
         let active_top = self.reg_top.min(self.reg_stack.len());
-        roots.extend(self.reg_stack[..active_top].iter().copied());
-        self.frames.push_roots(roots);
+        for &v in &self.reg_stack[..active_top] {
+            f("reg_stack", v);
+        }
+        self.frames.visit_roots(&mut f);
         for task in &self.microtasks {
             match task {
                 Microtask::RunReaction {
@@ -4106,42 +4320,42 @@ impl Vm {
                     value,
                     ..
                 } => {
-                    roots.push(JsValue::from_handle(*result_promise));
+                    f("microtasks", JsValue::from_handle(*result_promise));
                     if let Some(h) = handler {
-                        roots.push(*h);
+                        f("microtasks", *h);
                     }
-                    roots.push(*value);
+                    f("microtasks", *value);
                 }
                 Microtask::RunCallback(cb) => {
-                    roots.push(*cb);
+                    f("microtasks", *cb);
                 }
                 Microtask::ResumeAsync {
                     continuation_id,
                     value,
                     ..
                 } => {
-                    roots.push(*value);
+                    f("microtasks", *value);
                     if !include_proto_caches
                         && let Some(cont) = self.async_continuations.get(continuation_id)
                     {
-                        Self::push_async_continuation_roots(cont, roots);
+                        Self::visit_async_continuation_roots(cont, &mut f);
                     }
                 }
                 Microtask::RunFinalizer {
                     callback,
                     held_value,
                 } => {
-                    roots.push(*callback);
-                    roots.push(*held_value);
+                    f("microtasks", *callback);
+                    f("microtasks", *held_value);
                 }
                 Microtask::ResolveThenable {
                     promise,
                     thenable,
                     then_fn,
                 } => {
-                    roots.push(JsValue::from_handle(*promise));
-                    roots.push(*thenable);
-                    roots.push(*then_fn);
+                    f("microtasks", JsValue::from_handle(*promise));
+                    f("microtasks", *thenable);
+                    f("microtasks", *then_fn);
                 }
                 Microtask::AsyncGen {
                     result,
@@ -4151,17 +4365,17 @@ impl Vm {
                     ..
                 } => {
                     if let Some(result) = result {
-                        roots.push(JsValue::from_handle(*result));
+                        f("microtasks", JsValue::from_handle(*result));
                     }
-                    roots.push(JsValue::from_handle(*generator));
+                    f("microtasks", JsValue::from_handle(*generator));
                     if let Some(target) = job.target() {
-                        roots.push(JsValue::from_handle(target));
+                        f("microtasks", JsValue::from_handle(target));
                     }
-                    roots.push(*value);
+                    f("microtasks", *value);
                 }
                 Microtask::ForwardPromise { promise, value, .. } => {
-                    roots.push(JsValue::from_handle(*promise));
-                    roots.push(*value);
+                    f("microtasks", JsValue::from_handle(*promise));
+                    f("microtasks", *value);
                 }
                 Microtask::AllElement {
                     cap_promise,
@@ -4169,9 +4383,9 @@ impl Vm {
                     value,
                     ..
                 } => {
-                    roots.push(JsValue::from_handle(*cap_promise));
-                    roots.push(JsValue::from_handle(*results));
-                    roots.push(*value);
+                    f("microtasks", JsValue::from_handle(*cap_promise));
+                    f("microtasks", JsValue::from_handle(*results));
+                    f("microtasks", *value);
                 }
             }
         }
@@ -4179,11 +4393,11 @@ impl Vm {
             // Minor GC: keep suspended async frames rooted so young refs inside them
             // are traced without write barriers on `async_continuations`.
             for cont in self.async_continuations.values() {
-                Self::push_async_continuation_roots(cont, roots);
+                Self::visit_async_continuation_roots(cont, &mut f);
             }
         }
         for ns in self.modules.values() {
-            roots.push(JsValue::from_handle(*ns));
+            f("modules", JsValue::from_handle(*ns));
         }
         if include_proto_caches {
             // Minor GC: `NativeCallable::Bound` is immutable and traced from young
@@ -4193,7 +4407,7 @@ impl Vm {
                 if let NativeCallable::HostCtor { prototype, .. }
                 | NativeCallable::BuiltinCtor { prototype, .. } = native
                 {
-                    roots.push(JsValue::from_handle(*prototype));
+                    f("natives", JsValue::from_handle(*prototype));
                 }
             }
         }
@@ -4231,59 +4445,580 @@ impl Vm {
         .into_iter()
         .flatten()
         {
-            roots.push(JsValue::from_handle(proto));
+            f("protos", JsValue::from_handle(proto));
         }
         for proto in self.typed_array_protos.iter().copied().flatten() {
-            roots.push(JsValue::from_handle(proto));
+            f("protos", JsValue::from_handle(proto));
         }
         for sym in self.symbol_registry.values() {
-            roots.push(JsValue::from_handle(*sym));
+            f("symbol_registry", JsValue::from_handle(*sym));
         }
         for proto in self.error_protos.values() {
-            roots.push(JsValue::from_handle(*proto));
+            f("protos", JsValue::from_handle(*proto));
         }
         for proto in self.instance_protos.values().copied().flatten() {
-            roots.push(JsValue::from_handle(proto));
+            f("protos", JsValue::from_handle(proto));
         }
         if include_proto_caches {
             for bag in self.native_props.values() {
-                roots.push(JsValue::from_handle(*bag));
+                f("native_props", JsValue::from_handle(*bag));
             }
             for proto in self.native_protos.values() {
-                roots.push(JsValue::from_handle(*proto));
+                f("native_protos", JsValue::from_handle(*proto));
             }
         }
         for s in self.typeof_strings.iter().copied().flatten() {
-            roots.push(JsValue::from_handle(s));
+            f("typeof_strings", JsValue::from_handle(s));
         }
         for s in self.ascii_chars.iter().copied().flatten() {
-            roots.push(JsValue::from_handle(s));
+            f("ascii_chars", JsValue::from_handle(s));
         }
         if include_proto_caches {
             for tpl in self.template_cache.values() {
-                roots.push(JsValue::from_handle(*tpl));
+                f("template_cache", JsValue::from_handle(*tpl));
             }
             for proto_strs in &self.proto_str_cache {
                 for s in proto_strs.iter().copied().flatten() {
-                    roots.push(JsValue::from_handle(s));
+                    f("proto_str_cache", JsValue::from_handle(s));
                 }
             }
         }
         if let Some(m) = &self.last_regexp_match {
-            roots.push(JsValue::from_handle(m.input));
+            f("last_regexp_match", JsValue::from_handle(m.input));
         }
         if let Some(exc) = self.pending_exception {
-            roots.push(exc);
+            f("pending_exception", exc);
         }
         for idx in 0..self.frames.len() {
             if let Some(e) = self.frames.extras(idx) {
                 for (_, _, exc) in &e.pending_throws {
                     if let Some(v) = exc {
-                        roots.push(*v);
+                        f("pending_throws", *v);
                     }
                 }
             }
         }
+    }
+
+    fn gather_gc_roots(&self, roots: &mut Vec<JsValue>, include_proto_caches: bool) {
+        roots.clear();
+        self.visit_gc_roots(include_proto_caches, |_, v| roots.push(v));
+    }
+
+    /// Returns the shortest retaining path from a GC root to `target` using the
+    /// exact same root set and cell-edge traversal as a full GC, or `None` if
+    /// `target` is unreachable or not a live heap handle.
+    pub fn retaining_path(&self, target: JsValue) -> Option<Vec<crate::RetainEdge>> {
+        use std::collections::VecDeque;
+
+        use crate::gc::header::{word0_kind, word0_shape};
+        use crate::heap::{
+            CellEdgeVisitor, EdgeDesc, INLINE_PROP_SLOTS, PAYLOAD_INDEX_OFFSET, RangeKind,
+            RetainEdge, RetainEdgeKind, cell_kind_name, visit_cell_edges,
+        };
+
+        let target_h = target.as_handle()?;
+        let target_cell = target_h.index();
+        if target_cell == 0 || !self.heap.is_cell_allocated(target_cell) {
+            return None;
+        }
+
+        struct ParentEntry {
+            parent: Option<u32>,
+            edge: RetainEdge,
+        }
+
+        struct BfsVisitor<'a> {
+            heap: &'a Heap,
+            arena: &'a crate::gc::Arena,
+            shapes: &'a ShapeTable,
+            current_cell: u32,
+            slots_owner: &'a mut FxHashMap<u32, u32>,
+            pending_edges: Vec<(u32, RetainEdge)>,
+            discovered_protos: Vec<u32>,
+            discovered_weak_maps: Vec<u32>,
+            live_continuations: &'a mut crate::fxhash::FxHashSet<u64>,
+        }
+
+        impl BfsVisitor<'_> {
+            fn resolve_slot_name(&self, obj_cell: u32, slot: u32) -> Option<String> {
+                let shape_id = crate::ShapeId(word0_shape(self.arena.read(obj_cell, 0)));
+                let key = self.shapes.key_at(shape_id, slot)?;
+                Some(self.shapes.atoms.name(key).into_owned())
+            }
+
+            fn make_edge(&self, desc: EdgeDesc, child: u32) -> RetainEdge {
+                let target_kind = cell_kind_name(word0_kind(self.arena.read(child, 0)));
+                match desc {
+                    EdgeDesc::Internal(name) => RetainEdge {
+                        kind: RetainEdgeKind::InternalSlot,
+                        detail: name.to_owned(),
+                        target_kind,
+                    },
+                    EdgeDesc::IndexedInternal(name, idx) => RetainEdge {
+                        kind: RetainEdgeKind::InternalSlot,
+                        detail: format!("{name}[{idx}]"),
+                        target_kind,
+                    },
+                    EdgeDesc::ArrayIndex(idx) => RetainEdge {
+                        kind: RetainEdgeKind::ArrayIndex,
+                        detail: idx.to_string(),
+                        target_kind,
+                    },
+                    EdgeDesc::DictKey(key) => RetainEdge {
+                        kind: RetainEdgeKind::PropertyKey,
+                        detail: self.shapes.atoms.name(key).into_owned(),
+                        target_kind,
+                    },
+                    EdgeDesc::AccessorKey { key, is_setter } => {
+                        let name = self.shapes.atoms.name(key);
+                        let suffix = if is_setter { "set" } else { "get" };
+                        RetainEdge {
+                            kind: RetainEdgeKind::PropertyKey,
+                            detail: format!("{suffix} {name}"),
+                            target_kind,
+                        }
+                    }
+                    EdgeDesc::NativeTable(name) => RetainEdge {
+                        kind: RetainEdgeKind::NativeTable,
+                        detail: name.to_owned(),
+                        target_kind,
+                    },
+                    EdgeDesc::HostData(name) => RetainEdge {
+                        kind: RetainEdgeKind::HostData,
+                        detail: name.to_owned(),
+                        target_kind,
+                    },
+                }
+            }
+        }
+
+        impl CellEdgeVisitor for BfsVisitor<'_> {
+            fn edge(&mut self, desc: EdgeDesc, cell: u32) {
+                if cell == 0 || !self.heap.is_cell_allocated(cell) {
+                    return;
+                }
+                if matches!(desc, EdgeDesc::Internal("storage")) {
+                    self.slots_owner.entry(cell).or_insert(self.current_cell);
+                }
+                let edge = self.make_edge(desc, cell);
+                self.pending_edges.push((cell, edge));
+            }
+
+            fn value_bits(&mut self, desc: EdgeDesc, bits: u64) {
+                if let Some(h) = JsValue::from_bits(bits).as_handle() {
+                    self.edge(desc, h.index());
+                }
+            }
+
+            fn values_range(
+                &mut self,
+                arena: &crate::gc::Arena,
+                cell: u32,
+                start_off: u32,
+                count: u32,
+                kind: RangeKind,
+            ) {
+                for i in 0..count {
+                    let bits = arena.read(cell, start_off + i);
+                    let Some(h) = JsValue::from_bits(bits).as_handle() else {
+                        continue;
+                    };
+                    let child = h.index();
+                    if child == 0 || !self.heap.is_cell_allocated(child) {
+                        continue;
+                    }
+                    let target_kind = cell_kind_name(word0_kind(arena.read(child, 0)));
+                    let edge = match kind {
+                        RangeKind::ObjInline => {
+                            let detail = self
+                                .resolve_slot_name(cell, i)
+                                .unwrap_or_else(|| format!("slot[{i}]"));
+                            RetainEdge {
+                                kind: RetainEdgeKind::PropertyKey,
+                                detail,
+                                target_kind,
+                            }
+                        }
+                        RangeKind::Slots => {
+                            let slot = INLINE_PROP_SLOTS as u32 + i;
+                            let detail = self
+                                .slots_owner
+                                .get(&cell)
+                                .and_then(|&owner| self.resolve_slot_name(owner, slot))
+                                .unwrap_or_else(|| format!("slot[{slot}]"));
+                            RetainEdge {
+                                kind: RetainEdgeKind::PropertyKey,
+                                detail,
+                                target_kind,
+                            }
+                        }
+                        RangeKind::Context => RetainEdge {
+                            kind: RetainEdgeKind::ContextSlot,
+                            detail: i.to_string(),
+                            target_kind,
+                        },
+                        RangeKind::FnBound => RetainEdge {
+                            kind: RetainEdgeKind::InternalSlot,
+                            detail: if i == 0 {
+                                "bound_this".to_owned()
+                            } else {
+                                "bound_new_target".to_owned()
+                            },
+                            target_kind,
+                        },
+                    };
+                    self.pending_edges.push((child, edge));
+                }
+            }
+
+            fn is_full(&self) -> bool {
+                true
+            }
+
+            fn record_weak_map(&mut self, cell: u32) {
+                self.discovered_weak_maps.push(cell);
+            }
+
+            fn record_fn_proto(&mut self, proto_id: u32) {
+                self.discovered_protos.push(proto_id);
+            }
+
+            fn insert_live_continuation(&mut self, id: u64) -> bool {
+                self.live_continuations.insert(id)
+            }
+        }
+
+        let arena = self.heap.arena();
+        let tables = self.heap.side_tables();
+        let native_tables = crate::heap::NativeGcTables {
+            natives: &self.natives,
+            native_props: &self.native_props,
+            native_protos: &self.native_protos,
+            async_continuations: &self.async_continuations,
+            regexp_match_slots: &self.regexp_match_slots,
+        };
+
+        let mut parents: FxHashMap<u32, ParentEntry> = FxHashMap::default();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        let mut slots_owner: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut live_protos = vec![false; self.protos.len()];
+        let mut live_continuations = crate::fxhash::FxHashSet::default();
+        let mut pending_ephemerons: FxHashMap<u32, Vec<(u32, u32)>> = FxHashMap::default();
+
+        // Map global handles to their binding names for clearer `RootGroup(globals:<name>)` logs.
+        let mut global_names: FxHashMap<u32, &str> = FxHashMap::default();
+        for (name, &val) in &self.globals {
+            if let Some(h) = val.as_handle() {
+                global_names.entry(h.index()).or_insert(name.as_str());
+            }
+        }
+
+        // Seed queue from the exact same root visitor as full GC.
+        self.visit_gc_roots(false, |group, val| {
+            let Some(h) = val.as_handle() else {
+                return;
+            };
+            let cell = h.index();
+            if cell == 0 || !self.heap.is_cell_allocated(cell) || parents.contains_key(&cell) {
+                return;
+            }
+            let detail = if group == "globals"
+                && let Some(&name) = global_names.get(&cell)
+            {
+                format!("globals:{name}")
+            } else {
+                group.to_owned()
+            };
+            parents.insert(
+                cell,
+                ParentEntry {
+                    parent: None,
+                    edge: RetainEdge {
+                        kind: RetainEdgeKind::RootGroup,
+                        detail,
+                        target_kind: cell_kind_name(word0_kind(arena.read(cell, 0))),
+                    },
+                },
+            );
+            queue.push_back(cell);
+        });
+
+        for task in &self.microtasks {
+            if let Microtask::ResumeAsync {
+                continuation_id, ..
+            } = task
+            {
+                live_continuations.insert(*continuation_id);
+            }
+        }
+
+        let enqueue_proto_closure =
+            |start_pid: u32,
+             owner: Option<u32>,
+             live_protos: &mut [bool],
+             parents: &mut FxHashMap<u32, ParentEntry>,
+             queue: &mut VecDeque<u32>| {
+                let mut stack = Vec::new();
+                if let Some(flag) = live_protos.get_mut(start_pid as usize)
+                    && !*flag
+                {
+                    *flag = true;
+                    stack.push(start_pid);
+                }
+                while let Some(pid) = stack.pop() {
+                    if let Some(row) = self.proto_str_cache.get(pid as usize) {
+                        for (slot, h) in row.iter().enumerate() {
+                            let Some(h) = h else { continue };
+                            let child = h.index();
+                            if child == 0
+                                || !self.heap.is_cell_allocated(child)
+                                || parents.contains_key(&child)
+                            {
+                                continue;
+                            }
+                            parents.insert(
+                                child,
+                                ParentEntry {
+                                    parent: owner,
+                                    edge: RetainEdge {
+                                        kind: RetainEdgeKind::ProtoCache,
+                                        detail: format!("proto_str_cache[{pid}][{slot}]"),
+                                        target_kind: cell_kind_name(word0_kind(
+                                            arena.read(child, 0),
+                                        )),
+                                    },
+                                },
+                            );
+                            queue.push_back(child);
+                        }
+                    }
+                    if let Some(proto) = self.protos.get(pid as usize) {
+                        for site in &proto.template_sites {
+                            let Some(&tpl_h) = self.template_cache.get(&site.site_id) else {
+                                continue;
+                            };
+                            let child = tpl_h.index();
+                            if child == 0
+                                || !self.heap.is_cell_allocated(child)
+                                || parents.contains_key(&child)
+                            {
+                                continue;
+                            }
+                            parents.insert(
+                                child,
+                                ParentEntry {
+                                    parent: owner,
+                                    edge: RetainEdge {
+                                        kind: RetainEdgeKind::ProtoCache,
+                                        detail: format!(
+                                            "template_cache[proto={pid},site={}]",
+                                            site.site_id
+                                        ),
+                                        target_kind: cell_kind_name(word0_kind(
+                                            arena.read(child, 0),
+                                        )),
+                                    },
+                                },
+                            );
+                            queue.push_back(child);
+                        }
+                        for op in proto.code.iter() {
+                            if let OpCode::MakeClosure {
+                                proto_id: child_pid,
+                                ..
+                            } = *op
+                                && let Some(flag) = live_protos.get_mut(child_pid as usize)
+                                && !*flag
+                            {
+                                *flag = true;
+                                stack.push(child_pid);
+                            }
+                        }
+                    }
+                }
+            };
+
+        // Seed live protos from active frames and microtask-rooted async continuations.
+        for frame in &self.frames {
+            enqueue_proto_closure(
+                frame.proto_id,
+                None,
+                &mut live_protos,
+                &mut parents,
+                &mut queue,
+            );
+        }
+        let initial_conts: Vec<u64> = live_continuations.iter().copied().collect();
+        for cid in initial_conts {
+            if let Some(cont) = self.async_continuations.get(&cid) {
+                enqueue_proto_closure(
+                    cont.frame.frame.proto_id,
+                    None,
+                    &mut live_protos,
+                    &mut parents,
+                    &mut queue,
+                );
+            }
+        }
+
+        let mut found = parents.contains_key(&target_cell);
+        while !found && let Some(cell) = queue.pop_front() {
+            // Release any WeakMap values waiting on `cell` as their key.
+            if let Some(waiting) = pending_ephemerons.remove(&cell) {
+                for (wm_cell, val_cell) in waiting {
+                    if !parents.contains_key(&val_cell) && self.heap.is_cell_allocated(val_cell) {
+                        parents.insert(
+                            val_cell,
+                            ParentEntry {
+                                parent: Some(wm_cell),
+                                edge: RetainEdge {
+                                    kind: RetainEdgeKind::WeakMapValue,
+                                    detail: format!("key={cell}"),
+                                    target_kind: cell_kind_name(word0_kind(
+                                        arena.read(val_cell, 0),
+                                    )),
+                                },
+                            },
+                        );
+                        if val_cell == target_cell {
+                            found = true;
+                            break;
+                        }
+                        queue.push_back(val_cell);
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+
+            let kind = word0_kind(arena.read(cell, 0));
+            let mut visitor = BfsVisitor {
+                heap: &self.heap,
+                arena,
+                shapes: &self.shapes,
+                current_cell: cell,
+                slots_owner: &mut slots_owner,
+                pending_edges: Vec::new(),
+                discovered_protos: Vec::new(),
+                discovered_weak_maps: Vec::new(),
+                live_continuations: &mut live_continuations,
+            };
+            visit_cell_edges(
+                arena,
+                tables,
+                &self.array_props,
+                &native_tables,
+                cell,
+                kind,
+                &mut visitor,
+            );
+            let BfsVisitor {
+                pending_edges,
+                discovered_protos,
+                discovered_weak_maps,
+                ..
+            } = visitor;
+
+            for (child, edge) in pending_edges {
+                if parents.contains_key(&child) {
+                    continue;
+                }
+                parents.insert(
+                    child,
+                    ParentEntry {
+                        parent: Some(cell),
+                        edge,
+                    },
+                );
+                if child == target_cell {
+                    found = true;
+                    break;
+                }
+                queue.push_back(child);
+            }
+            if found {
+                break;
+            }
+
+            for pid in discovered_protos {
+                enqueue_proto_closure(pid, Some(cell), &mut live_protos, &mut parents, &mut queue);
+            }
+            if parents.contains_key(&target_cell) {
+                found = true;
+                break;
+            }
+
+            for wm_cell in discovered_weak_maps {
+                let payload_idx = arena.read(wm_cell, PAYLOAD_INDEX_OFFSET) as u32;
+                let Some(wm) = tables.weak_maps.get(payload_idx) else {
+                    continue;
+                };
+                for (&key_h, &val) in &wm.entries {
+                    let Some(val_h) = val.as_handle() else {
+                        continue;
+                    };
+                    let key_cell = key_h.index();
+                    let val_cell = val_h.index();
+                    if val_cell == 0
+                        || !self.heap.is_cell_allocated(val_cell)
+                        || parents.contains_key(&val_cell)
+                    {
+                        continue;
+                    }
+                    if parents.contains_key(&key_cell) {
+                        parents.insert(
+                            val_cell,
+                            ParentEntry {
+                                parent: Some(wm_cell),
+                                edge: RetainEdge {
+                                    kind: RetainEdgeKind::WeakMapValue,
+                                    detail: format!("key={key_cell}"),
+                                    target_kind: cell_kind_name(word0_kind(
+                                        arena.read(val_cell, 0),
+                                    )),
+                                },
+                            },
+                        );
+                        if val_cell == target_cell {
+                            found = true;
+                            break;
+                        }
+                        queue.push_back(val_cell);
+                    } else {
+                        pending_ephemerons
+                            .entry(key_cell)
+                            .or_default()
+                            .push((wm_cell, val_cell));
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+        }
+
+        if !found {
+            return None;
+        }
+
+        let mut path = Vec::new();
+        let mut cursor = Some(target_cell);
+        while let Some(c) = cursor {
+            let entry = parents.get(&c)?;
+            // Skip synthetic `InternalSlot("storage")` hops into `KIND_SLOTS` overflow storage
+            // so the caller sees `PropertyKey(foo)` directly.
+            let is_storage_hop = entry.edge.kind == RetainEdgeKind::InternalSlot
+                && entry.edge.detail == "storage"
+                && entry.edge.target_kind == "Slots";
+            if !is_storage_hop {
+                path.push(entry.edge.clone());
+            }
+            cursor = entry.parent;
+        }
+        path.reverse();
+        Some(path)
     }
 
     /// Returns the effective `[[Prototype]]` for a non-`Object` built-in instance,
@@ -4340,7 +5075,7 @@ impl Vm {
         self.regexp_match_slots.remove(&handle.index())
     }
 
-    fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>) {
+    fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>, is_minor: bool) {
         self.last_regexp_hit = None;
         self.array_props.retain(|arr, _| self.heap.is_live(*arr));
         self.array_props_len = self.array_props.len() as u64;
@@ -4361,7 +5096,25 @@ impl Vm {
         let mut cleared_proto_ic = false;
         #[cfg(feature = "jit")]
         let jit_active = self.jit_code_active();
-        for (pid, proto) in self.protos.iter_mut().enumerate() {
+        let mut ic_young = std::mem::take(&mut self.ic_young_protos);
+        for &pid in &ic_young {
+            if let Some(flag) = self.ic_young_seen.get_mut(pid as usize) {
+                *flag = false;
+            }
+        }
+        let scan_ids: &[u32] = if is_minor {
+            &ic_young
+        } else {
+            &self.live_protos
+        };
+        for &pid_u32 in scan_ids {
+            let pid = pid_u32 as usize;
+            let Some(proto) = self.protos.get_mut(pid) else {
+                continue;
+            };
+            if proto.is_dead() {
+                continue;
+            }
             for (ic_idx, ic) in proto.ics.iter_mut().enumerate() {
                 let proto_dead = ic.proto_entries()[..ic.proto_count()].iter().any(|slot| {
                     slot.is_some_and(|entry| {
@@ -4441,6 +5194,8 @@ impl Vm {
             #[cfg(not(feature = "jit"))]
             let _ = pid;
         }
+        ic_young.clear();
+        self.ic_young_protos = ic_young;
         if cleared_proto_ic {
             self.bump_proto_epoch();
         }
@@ -4476,11 +5231,16 @@ impl Vm {
             .copied()
             .unwrap_or(0)
     }
-    fn reclaim_dead_protos(&mut self, live_protos: &[bool]) {
+    fn reclaim_dead_protos(&mut self, live_mask: &[bool]) {
         let mut reclaimed_any = false;
         #[cfg(feature = "jit")]
+        let mut newly_dead: Vec<u32> = Vec::new();
+        #[cfg(feature = "jit")]
         let jit_active = self.jit_code_active();
-        for (pid, &is_live) in live_protos.iter().enumerate() {
+        for idx in 0..self.live_protos.len() {
+            let pid_u32 = self.live_protos[idx];
+            let pid = pid_u32 as usize;
+            let is_live = live_mask.get(pid).copied().unwrap_or(false);
             if is_live {
                 let mut cleared_call_ic = false;
                 if let Some(proto) = self.protos.get_mut(pid) {
@@ -4488,10 +5248,7 @@ impl Vm {
                         if let crate::ic::CallTarget::JsProto {
                             proto_id: target_pid,
                         } = call_ic.target
-                            && !live_protos
-                                .get(target_pid as usize)
-                                .copied()
-                                .unwrap_or(false)
+                            && !live_mask.get(target_pid as usize).copied().unwrap_or(false)
                         {
                             call_ic.target = crate::ic::CallTarget::Uninitialized;
                             cleared_call_ic = true;
@@ -4558,26 +5315,58 @@ impl Vm {
                     *target = crate::jit::runtime::DirectCallTarget::default();
                 }
             }
+            if let Some(flag) = self.ic_young_seen.get_mut(pid) {
+                *flag = false;
+            }
+            if pid >= self.proto_generations.len() {
+                self.proto_generations.resize(pid + 1, 0);
+            }
+            self.proto_generations[pid] = self.proto_generations[pid].wrapping_add(1);
+            #[cfg(feature = "jit")]
+            newly_dead.push(pid_u32);
+            #[cfg(not(feature = "jit"))]
+            self.free_protos.push(pid_u32);
         }
+        self.live_protos
+            .retain(|&pid| live_mask.get(pid as usize).copied().unwrap_or(false));
         self.template_cache.retain(|_, h| self.heap.is_live(*h));
         #[cfg(feature = "jit")]
         {
             if reclaimed_any {
                 let retired = &mut self.jit_retired_code;
                 self.osr_unboxed_cache.retain(|&(pid, _), entry| {
-                    let keep = live_protos.get(pid as usize).copied().unwrap_or(false);
+                    let keep = live_mask.get(pid as usize).copied().unwrap_or(false);
                     if !keep {
                         Self::replace_jit_compiled(&mut entry.compiled, None, jit_active, retired);
                     }
                     keep
                 });
                 self.osr_boxed_cache.retain(|&(pid, _, _), entry| {
-                    let keep = live_protos.get(pid as usize).copied().unwrap_or(false);
+                    let keep = live_mask.get(pid as usize).copied().unwrap_or(false);
                     if !keep {
                         Self::replace_jit_compiled(&mut entry.compiled, None, jit_active, retired);
                     }
                     keep
                 });
+                if !self.pending_bg_jobs.is_empty() {
+                    self.pending_bg_jobs.retain(|key| {
+                        live_mask
+                            .get(key.0.proto_id() as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    });
+                    let est_total = &mut self.bg_pending_estimated_bytes;
+                    self.bg_pending_estimates.retain(|key, est| {
+                        let keep = live_mask
+                            .get(key.0.proto_id() as usize)
+                            .copied()
+                            .unwrap_or(false);
+                        if !keep {
+                            *est_total = est_total.saturating_sub(*est);
+                        }
+                        keep
+                    });
+                }
             }
             if !jit_active && !self.jit_retired_code.is_empty() {
                 self.jit_retired_code.clear();
@@ -4587,15 +5376,75 @@ impl Vm {
             }
             self.proto_backedge_work.truncate(self.protos.len());
         }
+        #[cfg(feature = "jit")]
+        let embedded_set: crate::fxhash::FxHashSet<u32> = if !newly_dead.is_empty()
+            || !self.pinned_dead_protos.is_empty()
+            || self.protos.last().is_some_and(FunctionProto::is_dead)
+        {
+            let mut set = crate::fxhash::FxHashSet::default();
+            for entry in self.jit_table.iter().flatten() {
+                if let Some(c) = &entry.compiled {
+                    set.extend(c.embedded_proto_ids().iter().copied());
+                }
+            }
+            for entry in self.osr_unboxed_cache.values() {
+                if let Some(c) = &entry.compiled {
+                    set.extend(c.embedded_proto_ids().iter().copied());
+                }
+            }
+            for entry in self.osr_boxed_cache.values() {
+                if let Some(c) = &entry.compiled {
+                    set.extend(c.embedded_proto_ids().iter().copied());
+                }
+            }
+            for c in &self.jit_retired_code {
+                set.extend(c.embedded_proto_ids().iter().copied());
+            }
+            set
+        } else {
+            crate::fxhash::FxHashSet::default()
+        };
+        #[cfg(feature = "jit")]
+        {
+            if !self.pinned_dead_protos.is_empty() {
+                let mut still_pinned = Vec::new();
+                for pid_u32 in self.pinned_dead_protos.drain(..) {
+                    if (pid_u32 as usize) < self.protos.len()
+                        && self.protos[pid_u32 as usize].is_dead()
+                    {
+                        if embedded_set.contains(&pid_u32) {
+                            still_pinned.push(pid_u32);
+                        } else {
+                            self.free_protos.push(pid_u32);
+                        }
+                    }
+                }
+                self.pinned_dead_protos = still_pinned;
+            }
+            for pid_u32 in newly_dead {
+                if embedded_set.contains(&pid_u32) {
+                    self.pinned_dead_protos.push(pid_u32);
+                } else {
+                    self.free_protos.push(pid_u32);
+                }
+            }
+        }
         let mut truncated = false;
         while self.protos.last().is_some_and(FunctionProto::is_dead) {
             let new_len = self.protos.len() - 1;
+            #[cfg(feature = "jit")]
+            if embedded_set.contains(&(new_len as u32)) {
+                break;
+            }
             self.protos.pop();
             if self.proto_str_cache.len() > new_len {
                 self.proto_str_cache.truncate(new_len);
             }
             if self.proto_global_ic.len() > new_len {
                 self.proto_global_ic.truncate(new_len);
+            }
+            if self.ic_young_seen.len() > new_len {
+                self.ic_young_seen.truncate(new_len);
             }
             #[cfg(feature = "jit")]
             {
@@ -4609,6 +5458,10 @@ impl Vm {
             truncated = true;
         }
         if truncated {
+            let len = self.protos.len();
+            self.free_protos.retain(|&p| (p as usize) < len);
+            #[cfg(feature = "jit")]
+            self.pinned_dead_protos.retain(|&p| (p as usize) < len);
             self.bump_proto_epoch();
         }
         let _ = reclaimed_any;
@@ -4664,10 +5517,67 @@ impl Vm {
         }
     }
 
+    /// Returns accumulated VM execution telemetry with live code-cache and function-ID counts.
+    #[inline]
+    pub fn stats(&self) -> VmStats {
+        let mut stats = self.stats;
+        #[cfg(feature = "jit")]
+        {
+            stats.jit_code_bytes_in_use = self.code_arena.allocated_bytes();
+        }
+        stats.fn_ids_total = self.protos.len();
+        stats.fn_ids_live = self.live_protos.len();
+        stats
+    }
+
+    /// Returns the number of dead function IDs currently pinned because live or retired
+    /// compiled code still embeds them as constants.
+    #[inline]
+    pub fn pinned_dead_proto_count(&self) -> usize {
+        #[cfg(feature = "jit")]
+        {
+            self.pinned_dead_protos.len()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    fn record_gc_reason(&mut self, reason: GcReason) {
+        match reason {
+            GcReason::Threshold => {
+                self.stats.gc_req_threshold = self.stats.gc_req_threshold.saturating_add(1);
+            }
+            GcReason::OverLimit => {
+                self.stats.gc_req_over_limit = self.stats.gc_req_over_limit.saturating_add(1);
+            }
+            GcReason::Buffer => {
+                self.stats.gc_req_buffer = self.stats.gc_req_buffer.saturating_add(1);
+            }
+            GcReason::Embedder => {
+                self.stats.gc_req_embedder = self.stats.gc_req_embedder.saturating_add(1);
+            }
+            #[cfg(feature = "jit")]
+            GcReason::CodeReclaim => {
+                self.stats.gc_req_code_reclaim = self.stats.gc_req_code_reclaim.saturating_add(1);
+            }
+        }
+    }
+
     /// Collects all GC roots and runs a full major mark-sweep collection, also reclaiming
     /// unreachable `FunctionProto`s, `proto_str_cache` rows, `template_cache` entries,
     /// and dead `NativeCallable` / `native_props` / `native_protos` entries.
     pub fn collect_garbage(&mut self) -> usize {
+        self.collect_garbage_with_reason(GcReason::Embedder)
+    }
+
+    /// Collects all GC roots and runs a full major mark-sweep collection, attributing the
+    /// cycle to `reason` in [`VmStats`].
+    pub(crate) fn collect_garbage_with_reason(&mut self, reason: GcReason) -> usize {
+        self.record_gc_reason(reason);
+        let start = std::time::Instant::now();
         self.sync_and_clear_fast_array_iters();
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
         self.gather_gc_roots(&mut roots, false);
@@ -4744,8 +5654,9 @@ impl Vm {
                     }
                 }
                 // Root `proto_str_cache` and `template_cache` entries only for live protos.
-                for (pid, &is_live) in live_protos.iter().enumerate() {
-                    if !is_live {
+                for &pid_u32 in &self.live_protos {
+                    let pid = pid_u32 as usize;
+                    if !live_protos.get(pid).copied().unwrap_or(false) {
                         continue;
                     }
                     if let Some(row) = proto_str_cache.get(pid) {
@@ -4769,13 +5680,26 @@ impl Vm {
             .retain(|cid, _| live_continuations.contains(cid));
         self.reclaim_dead_protos(&live_protos);
         self.reclaim_dead_natives(&live_natives);
-        self.finish_gc_sweep(pending_finalizers);
+        self.finish_gc_sweep(pending_finalizers, false);
+        let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.stats.gc_full_count = self.stats.gc_full_count.saturating_add(1);
+        self.stats.gc_full_time_ns = self.stats.gc_full_time_ns.saturating_add(elapsed_ns);
+        self.stats.gc_last_full_live_bytes = self.heap.live_bytes();
         reclaimed
     }
 
     /// Runs a young-generation minor GC when eligible, otherwise falls back to major GC.
+    #[cfg(test)]
     pub(crate) fn collect_garbage_auto(&mut self) -> usize {
+        self.collect_garbage_auto_with_reason(GcReason::Threshold)
+    }
+
+    /// Runs a young-generation minor GC when eligible, otherwise falls back to major GC,
+    /// attributing the cycle to `reason` in [`VmStats`].
+    pub(crate) fn collect_garbage_auto_with_reason(&mut self, reason: GcReason) -> usize {
         if self.heap.can_minor_collect() {
+            self.record_gc_reason(reason);
+            let start = std::time::Instant::now();
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
             self.gather_gc_roots(&mut roots, true);
             self.sync_and_clear_fast_array_iters();
@@ -4787,10 +5711,13 @@ impl Vm {
             );
             roots.clear();
             self.gc_roots_scratch = roots;
-            self.finish_gc_sweep(Vec::new());
+            self.finish_gc_sweep(Vec::new(), true);
+            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.stats.gc_minor_count = self.stats.gc_minor_count.saturating_add(1);
+            self.stats.gc_minor_time_ns = self.stats.gc_minor_time_ns.saturating_add(elapsed_ns);
             reclaimed
         } else {
-            self.collect_garbage()
+            self.collect_garbage_with_reason(reason)
         }
     }
 
@@ -4833,7 +5760,7 @@ impl Vm {
 
         // Step 2: run one full GC only for the first-full trigger; post-GC and timer clean-ups skip GC.
         if run_full_gc {
-            self.collect_garbage();
+            self.collect_garbage_with_reason(GcReason::CodeReclaim);
         }
         self.code_reclaim_ran_for_full_gc = Some(self.heap.full_gc_runs());
         self.clear_retired_jit_if_idle_raw();
@@ -5071,9 +5998,9 @@ impl Vm {
         if !self.heap.should_collect() {
             return Ok(());
         }
-        self.collect_garbage_auto();
+        self.collect_garbage_auto_with_reason(GcReason::Threshold);
         if self.heap.over_limit() {
-            self.collect_garbage();
+            self.collect_garbage_with_reason(GcReason::OverLimit);
             if self.heap.over_limit() {
                 return Err(EcmaError::OutOfMemory);
             }
@@ -5101,7 +6028,7 @@ impl Vm {
             return Ok(());
         }
         let _ = self.with_temp_roots(roots, |vm| {
-            vm.collect_garbage();
+            vm.collect_garbage_with_reason(GcReason::Buffer);
             Ok::<(), EcmaError>(())
         });
         if self
@@ -6298,6 +7225,59 @@ mod tests {
         let realm = crate::Realm::new()?;
         assert_ne!(realm.vm().fn_call_bits, 0);
         assert_ne!(realm.vm().fn_apply_bits, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn gc_stats_track_counts_reasons_times_and_fn_ids() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let initial = realm.stats();
+        assert_eq!(initial.gc_full_count, 0);
+        assert_eq!(initial.gc_minor_count, 0);
+        assert_eq!(initial.gc_req_embedder, 0);
+        assert_eq!(initial.gc_req_threshold, 0);
+        assert_eq!(initial.gc_req_buffer, 0);
+        assert_eq!(initial.gc_req_over_limit, 0);
+        assert_eq!(initial.gc_req_code_reclaim, 0);
+        assert_eq!(initial.fn_ids_total, realm.vm().protos.len());
+        assert_eq!(
+            initial.fn_ids_live,
+            realm.vm().protos.iter().filter(|p| !p.is_dead()).count()
+        );
+
+        let _ = realm.collect_garbage();
+        let after_embedder = realm.stats();
+        assert_eq!(after_embedder.gc_full_count, 1);
+        assert_eq!(after_embedder.gc_req_embedder, 1);
+        assert_eq!(after_embedder.gc_last_full_live_bytes, realm.live_bytes());
+        assert_eq!(
+            after_embedder.gc_full_time_ns,
+            realm.vm().stats().gc_full_time_ns
+        );
+        let _ = realm.eval("function f_stat() { return 1; } f_stat()");
+        let after_fn = realm.stats();
+        assert!(after_fn.fn_ids_total >= initial.fn_ids_total);
+        assert!(after_fn.fn_ids_live >= 1);
+
+        let _ = realm.vm_mut().collect_garbage_auto();
+        let after_auto = realm.stats();
+        assert_eq!(after_auto.gc_req_threshold, 1);
+        assert_eq!(after_auto.gc_full_count + after_auto.gc_minor_count, 2);
+
+        let cap = realm.vm().heap.max_heap_bytes();
+        let _ = realm
+            .vm_mut()
+            .reserve_buffer_bytes(cap.saturating_add(1), &[]);
+        let after_buf = realm.stats();
+        assert_eq!(after_buf.gc_req_buffer, 1);
+        assert_eq!(
+            after_buf.gc_full_count + after_buf.gc_minor_count,
+            after_buf.gc_req_threshold
+                + after_buf.gc_req_over_limit
+                + after_buf.gc_req_buffer
+                + after_buf.gc_req_embedder
+                + after_buf.gc_req_code_reclaim
+        );
         Ok(())
     }
 }

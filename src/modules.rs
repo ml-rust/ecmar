@@ -1243,14 +1243,14 @@ impl Vm {
             let (mut protos, entry_id) =
                 Compiler::compile_module(&program, ns_global, imported_bindings, exported_bindings)
                     .map_err(|e| (EvalPhase::Parse, e))?;
-            let base_id = self.rebase_and_load_protos(&mut protos);
+            let entry_pid = self.rebase_and_load_protos(&mut protos, entry_id);
 
             let prev_url = self.current_module_url.replace(resolved.to_owned());
             let is_async = self
                 .protos
-                .get((base_id + entry_id) as usize)
+                .get(entry_pid as usize)
                 .is_some_and(|p| p.is_async);
-            let run_res = self.run_script(base_id + entry_id);
+            let run_res = self.run_script(entry_pid);
             let drain_res = match &run_res {
                 Ok(completion) => {
                     // A top-level `await` leaves the body's promise as the completion.

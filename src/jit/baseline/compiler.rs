@@ -357,6 +357,7 @@ mod x86_64_impl {
         exit_fuel_patches: Vec<usize>,
         single_op_patches: Vec<usize>,
         pc_patches: Vec<(usize, u32)>,
+        embedded_proto_ids: Vec<u32>,
     }
 
     impl BaselineEmitter {
@@ -369,6 +370,7 @@ mod x86_64_impl {
                 exit_fuel_patches: Vec::new(),
                 single_op_patches: Vec::new(),
                 pc_patches: Vec::new(),
+                embedded_proto_ids: Vec::new(),
             }
         }
 
@@ -1677,6 +1679,7 @@ mod x86_64_impl {
                 proto_id: target_proto_id,
             }) = call_target
             {
+                crate::jit::record_embedded_proto_id(&mut self.embedded_proto_ids, target_proto_id);
                 // 1. Guard callee is a plain Function handle matching `target_proto_id`.
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(callee));
                 self.emit_guard_handle_prefix(FUNCTION_HANDLE_PREFIX, &mut miss);
@@ -3088,5 +3091,6 @@ mod x86_64_impl {
             boxed_regs,
             arena,
         )
+        .map(|f| f.with_embedded_proto_ids(e.embedded_proto_ids))
     }
 }

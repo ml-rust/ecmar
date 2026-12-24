@@ -284,6 +284,12 @@ impl Realm {
         self.vm.collect_garbage()
     }
 
+    /// Returns the shortest retaining path from a GC root to `target` using the
+    /// same root set and edge traversal as a full GC, or `None` if unreachable.
+    pub fn retaining_path(&self, target: JsValue) -> Option<Vec<crate::RetainEdge>> {
+        self.vm.retaining_path(target)
+    }
+
     /// Returns the number of live heap bytes currently accounted against the cap.
     #[inline]
     pub fn live_bytes(&self) -> usize {
@@ -326,16 +332,14 @@ impl Realm {
     /// Returns accumulated VM execution telemetry.
     #[inline]
     pub fn stats(&self) -> VmStats {
-        #[cfg(feature = "jit")]
-        {
-            let mut stats = self.vm.stats;
-            stats.jit_code_bytes_in_use = self.vm.code_arena.allocated_bytes();
-            stats
-        }
-        #[cfg(not(feature = "jit"))]
-        {
-            self.vm.stats
-        }
+        self.vm.stats()
+    }
+
+    /// Returns the number of dead function IDs currently pinned because live or retired
+    /// compiled code still embeds them as constants.
+    #[inline]
+    pub fn pinned_dead_proto_count(&self) -> usize {
+        self.vm.pinned_dead_proto_count()
     }
 
     /// Formats a [`JsValue`] into its human-readable ECMAScript string form.

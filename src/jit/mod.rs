@@ -25,3 +25,11 @@ pub use runtime::{
     DEFAULT_JIT_HELPERS, JitAllocState, JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_ERROR,
     SINGLE_OP_OK, SINGLE_OP_RETURN, SavedJitEntry,
 };
+
+/// Records a function `proto_id` embedded as a constant in generated machine code.
+#[inline]
+pub(crate) fn record_embedded_proto_id(list: &mut Vec<u32>, proto_id: u32) {
+    if proto_id != u32::MAX && !list.contains(&proto_id) {
+        list.push(proto_id);
+    }
+}

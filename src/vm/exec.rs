@@ -1295,6 +1295,7 @@ impl Vm {
                     fast_getter_id: None,
                     proto_epoch: self.proto_epoch,
                 };
+                let mut recorded_proto_ic = false;
                 if let Some(proto_meta) = self.protos.get_mut(proto_id as usize) {
                     let prev_count = proto_meta
                         .ics
@@ -1306,6 +1307,7 @@ impl Vm {
                         .get_mut(ic_idx as usize)
                         .is_some_and(|ic| ic.record_proto(entry))
                     {
+                        recorded_proto_ic = true;
                         let new_count = proto_meta
                             .ics
                             .get(ic_idx as usize)
@@ -1325,6 +1327,9 @@ impl Vm {
                             proto_meta.ic_epoch = proto_meta.ic_epoch.wrapping_add(1);
                         }
                     }
+                }
+                if recorded_proto_ic {
+                    self.mark_proto_ic_young(proto_id);
                 }
             }
         }

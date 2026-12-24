@@ -169,24 +169,26 @@ impl FrameExtras {
             && self.generator.is_none()
     }
 
-    /// Appends every GC-visible value held by this record to `roots`.
-    pub(crate) fn push_roots(&self, roots: &mut Vec<JsValue>) {
-        roots.extend(self.with_stack.iter().copied());
-        roots.push(self.new_target);
+    /// Visits every GC-visible value held by this record with its root group name.
+    pub(crate) fn visit_roots(&self, f: &mut impl FnMut(&'static str, JsValue)) {
+        for &v in &self.with_stack {
+            f("frames", v);
+        }
+        f("frames", self.new_target);
         if let Some(p) = self.async_promise {
-            roots.push(JsValue::from_handle(p));
+            f("frames", JsValue::from_handle(p));
         }
         if let Some(g) = self.generator {
-            roots.push(JsValue::from_handle(g));
+            f("frames", JsValue::from_handle(g));
         }
         for (_, _, exc) in &self.pending_throws {
             if let Some(v) = exc {
-                roots.push(*v);
+                f("pending_throws", *v);
             }
         }
         for h in &self.try_stack {
             if let Some(ctx) = h.context {
-                roots.push(JsValue::from_handle(ctx));
+                f("frames", JsValue::from_handle(ctx));
             }
         }
     }
@@ -213,15 +215,15 @@ impl SavedFrame {
         }
     }
 
-    /// Appends every GC-visible value held by this frame to `roots`.
-    pub(crate) fn push_roots(&self, roots: &mut Vec<JsValue>) {
-        roots.push(self.frame.this_val);
-        roots.push(self.frame.callee);
+    /// Visits every GC-visible value held by this frame with its root group name.
+    pub(crate) fn visit_roots(&self, f: &mut impl FnMut(&'static str, JsValue)) {
+        f("async_continuations", self.frame.this_val);
+        f("async_continuations", self.frame.callee);
         if let Some(ctx) = self.frame.context() {
-            roots.push(JsValue::from_handle(ctx));
+            f("async_continuations", JsValue::from_handle(ctx));
         }
         if let Some(e) = &self.extras {
-            e.push_roots(roots);
+            e.visit_roots(&mut |_, v| f("async_continuations", v));
         }
     }
 }
@@ -454,16 +456,16 @@ impl FrameStack {
         std::ptr::addr_of_mut!(self.raw)
     }
 
-    /// Appends GC roots held by active frames and their extras.
-    pub(crate) fn push_roots(&self, roots: &mut Vec<JsValue>) {
+    /// Visits GC roots held by active frames and their extras with their root group name.
+    pub(crate) fn visit_roots(&self, f: &mut impl FnMut(&'static str, JsValue)) {
         for (idx, frame) in self.iter().enumerate() {
-            roots.push(frame.this_val);
-            roots.push(frame.callee);
+            f("frames", frame.this_val);
+            f("frames", frame.callee);
             if let Some(ctx) = frame.context() {
-                roots.push(JsValue::from_handle(ctx));
+                f("frames", JsValue::from_handle(ctx));
             }
             if let Some(e) = self.extras(idx) {
-                e.push_roots(roots);
+                e.visit_roots(f);
             }
         }
     }
@@ -662,7 +664,7 @@ mod tests {
             });
         }
         let mut roots = Vec::new();
-        s.push_roots(&mut roots);
+        s.visit_roots(&mut |_, v| roots.push(v));
         assert!(roots.contains(&JsValue::from_handle(ctx0)));
         assert!(roots.contains(&JsValue::from_handle(try_ctx)));
         s[idx].set_context(None);

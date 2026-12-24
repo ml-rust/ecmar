@@ -57,7 +57,10 @@ pub mod vm;
 
 pub use atom::{Atom, AtomTable, PropertyKey};
 pub use error::{EcmaError, EcmaResult, EvalPhase};
-pub use heap::{DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId};
+pub use heap::{
+    DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId, RetainEdge, RetainEdgeKind,
+    format_retaining_path,
+};
 pub use ic::{IcEntry, IcState, IcStats, PropertyIc};
 pub use modules::ModuleLoader;
 pub use property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};

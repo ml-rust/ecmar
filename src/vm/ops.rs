@@ -822,6 +822,7 @@ impl Vm {
                 .is_some_and(|ic| ic.record_proto(entry))
         {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            self.mark_proto_ic_young(proto_id);
         }
     }
 
@@ -871,6 +872,7 @@ impl Vm {
             fast_getter_id,
             proto_epoch: self.proto_epoch,
         };
+        let mut recorded_proto_ic = false;
         if let Some(proto) = self.protos.get_mut(proto_id as usize) {
             let (prev_count, prev_entry) = proto
                 .ics
@@ -882,6 +884,7 @@ impl Vm {
                 .get_mut(ic_idx as usize)
                 .is_some_and(|ic| ic.record_proto(entry))
             {
+                recorded_proto_ic = true;
                 let new_count = proto
                     .ics
                     .get(ic_idx as usize)
@@ -918,6 +921,9 @@ impl Vm {
                 }
             }
         }
+        if recorded_proto_ic {
+            self.mark_proto_ic_young(proto_id);
+        }
     }
 
     fn record_proto_setter_ic(
@@ -953,6 +959,7 @@ impl Vm {
                 .is_some_and(|ic| ic.record_proto_setter(entry))
         {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
+            self.mark_proto_ic_young(proto_id);
         }
     }
 
@@ -2795,6 +2802,7 @@ impl Vm {
                     self.on_proto_mutated(handle);
                 }
                 let proto_epoch = self.proto_epoch;
+                let mut marked_young = false;
                 if cacheable
                     && !bump_proto
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
@@ -2806,18 +2814,23 @@ impl Vm {
                         && let Some((old_shape, old_slot_len)) = pre_transition
                         && new_shape != old_shape
                         && new_slot_len == old_slot_len + 1
-                    {
-                        changed |= ic.record_transition(crate::ic::TransitionIcEntry {
+                        && ic.record_transition(crate::ic::TransitionIcEntry {
                             old_shape,
                             new_shape,
                             slot: old_slot_len,
                             proto: obj_proto,
                             proto_epoch,
-                        });
+                        })
+                    {
+                        changed = true;
+                        marked_young = obj_proto.is_some();
                     }
                     if changed {
                         proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                     }
+                }
+                if marked_young {
+                    self.mark_proto_ic_young(proto_id);
                 }
                 Ok(())
             }
@@ -3030,6 +3043,7 @@ impl Vm {
                     self.on_proto_mutated(handle);
                 }
                 let proto_epoch = self.proto_epoch;
+                let mut marked_young = false;
                 if cacheable
                     && !bump_proto
                     && let Some(proto) = self.protos.get_mut(proto_id as usize)
@@ -3041,18 +3055,23 @@ impl Vm {
                         && let Some((old_shape, old_slot_len)) = pre_transition
                         && new_shape != old_shape
                         && new_slot_len == old_slot_len + 1
-                    {
-                        changed |= ic.record_transition(crate::ic::TransitionIcEntry {
+                        && ic.record_transition(crate::ic::TransitionIcEntry {
                             old_shape,
                             new_shape,
                             slot: old_slot_len,
                             proto: obj_proto,
                             proto_epoch,
-                        });
+                        })
+                    {
+                        changed = true;
+                        marked_young = obj_proto.is_some();
                     }
                     if changed {
                         proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                     }
+                }
+                if marked_young {
+                    self.mark_proto_ic_young(proto_id);
                 }
                 Ok(())
             }

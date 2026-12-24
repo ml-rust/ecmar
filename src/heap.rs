@@ -60,6 +60,8 @@ pub(crate) use fn_cell::{
     FN_STATE_OFFSET,
 };
 mod host;
+pub(crate) use host::{CellEdgeVisitor, EdgeDesc, RangeKind, cell_kind_name, visit_cell_edges};
+pub use host::{RetainEdge, RetainEdgeKind, format_retaining_path};
 mod view;
 
 #[allow(unused_imports)]
@@ -5141,6 +5143,24 @@ impl Heap {
         }
         let slot = shapes.lookup_key(ShapeId(self.gc.shape(cell)), key)?;
         arena_store::read_obj_slot(&self.gc, cell, slot)
+    }
+
+    /// Returns the underlying arena for read-only inspection (e.g. retaining-path BFS).
+    #[inline]
+    pub(crate) fn arena(&self) -> &crate::gc::Arena {
+        self.gc.arena()
+    }
+
+    /// Returns the side-table payloads for read-only inspection (e.g. retaining-path BFS).
+    #[inline]
+    pub(crate) fn side_tables(&self) -> &arena_store::SideTables {
+        &self.tables
+    }
+
+    /// Returns `true` when raw cell offset `cell` is currently allocated.
+    #[inline]
+    pub(crate) fn is_cell_allocated(&self, cell: u32) -> bool {
+        self.gc.is_allocated(cell)
     }
 
     /// Runs tracing mark-sweep collection starting from `roots`.

@@ -10,11 +10,835 @@ use super::fn_cell;
 use super::{
     INLINE_PROP_SLOTS, IteratorSource, JsString, NativeGcTables, PromiseReaction, PromiseState,
 };
+use std::fmt;
+
+use crate::atom::PropertyKey;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::gc::header::{word0_shape, word1_proto, word1_storage};
 use crate::gc::{Arena, CellFlags, Collection, GcHost, Tracer, WeakSweep, WeakView};
 use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
+
+/// Classification of a single retaining edge discovered by [`crate::Vm::retaining_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RetainEdgeKind {
+    /// A GC root group (`globals`, `frames`, `reg_stack`, `temp_roots`, etc.).
+    RootGroup,
+    /// An own property key or dictionary key on an object or property bag.
+    PropertyKey,
+    /// A captured variable slot index inside a lexical `Context`.
+    ContextSlot,
+    /// An internal slot (prototype, closure context, promise state, proxy target/handler, etc.).
+    InternalSlot,
+    /// A dense or sparse array element index.
+    ArrayIndex,
+    /// A per-function constant/string/template cache (`proto_str_cache`, `template_cache`).
+    ProtoCache,
+    /// A native callable table entry (`native_props`, `native_protos`, `natives`).
+    NativeTable,
+    /// Embedder/host-owned data or root (`host_data`, `native_fn_roots`).
+    HostData,
+    /// An ephemeron value kept alive because both its `WeakMap` and key are reachable.
+    WeakMapValue,
+}
+
+impl fmt::Display for RetainEdgeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::RootGroup => "RootGroup",
+            Self::PropertyKey => "PropertyKey",
+            Self::ContextSlot => "ContextSlot",
+            Self::InternalSlot => "InternalSlot",
+            Self::ArrayIndex => "ArrayIndex",
+            Self::ProtoCache => "ProtoCache",
+            Self::NativeTable => "NativeTable",
+            Self::HostData => "HostData",
+            Self::WeakMapValue => "WeakMapValue",
+        };
+        f.write_str(label)
+    }
+}
+
+/// A single edge in a retaining path returned by [`crate::Vm::retaining_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainEdge {
+    /// Category of the edge.
+    pub kind: RetainEdgeKind,
+    /// Edge-specific detail (root group name, property key, slot/array index, etc.).
+    pub detail: String,
+    /// Human-readable kind of the target cell (e.g. `"Object"`, `"Function"`, `"Array"`).
+    pub target_kind: &'static str,
+}
+
+impl fmt::Display for RetainEdge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({})", self.kind, self.detail)
+    }
+}
+
+/// Formats a retaining path as a single line (`RootGroup(globals) -> PropertyKey(foo) -> ...`).
+pub fn format_retaining_path(path: &[RetainEdge]) -> String {
+    let mut out = String::new();
+    for (i, edge) in path.iter().enumerate() {
+        if i > 0 {
+            out.push_str(" -> ");
+        }
+        use fmt::Write as _;
+        let _ = write!(out, "{edge}");
+    }
+    out
+}
+
+/// Lightweight, allocation-free edge description passed by the shared cell walker.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EdgeDesc {
+    Internal(&'static str),
+    IndexedInternal(&'static str, u32),
+    ArrayIndex(u32),
+    DictKey(PropertyKey),
+    AccessorKey { key: PropertyKey, is_setter: bool },
+    NativeTable(&'static str),
+    HostData(&'static str),
+}
+
+/// Kind of contiguous value slice inside a cell header/body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RangeKind {
+    ObjInline,
+    Slots,
+    Context,
+    FnBound,
+}
+
+/// Visitor shared between GC tracing ([`GcHost::trace_cell`]) and retaining-path BFS.
+pub(crate) trait CellEdgeVisitor {
+    fn edge(&mut self, desc: EdgeDesc, cell: u32);
+    fn value_bits(&mut self, desc: EdgeDesc, bits: u64);
+    fn values_range(
+        &mut self,
+        arena: &Arena,
+        cell: u32,
+        start_off: u32,
+        count: u32,
+        kind: RangeKind,
+    );
+    fn is_full(&self) -> bool;
+    fn record_weak_map(&mut self, _cell: u32) {}
+    fn record_weak_set(&mut self, _cell: u32) {}
+    fn record_weak_ref(&mut self, _cell: u32) {}
+    fn record_finalizer(&mut self, _cell: u32) {}
+    fn record_fn_proto(&mut self, _proto_id: u32) {}
+    fn record_native_id(&mut self, _native_id: u32) {}
+    fn insert_live_continuation(&mut self, _id: u64) -> bool {
+        true
+    }
+}
+
+/// Returns a stable human-readable name for a raw arena cell kind tag.
+pub(crate) fn cell_kind_name(kind: u8) -> &'static str {
+    if kind == KIND_SLOTS {
+        return "Slots";
+    }
+    match heap_kind_from_u8(kind) {
+        Some(HeapKind::Object) => "Object",
+        Some(HeapKind::Array) => "Array",
+        Some(HeapKind::String) => "String",
+        Some(HeapKind::Symbol) => "Symbol",
+        Some(HeapKind::BigInt) => "BigInt",
+        Some(HeapKind::Function) => "Function",
+        Some(HeapKind::NativeFn) => "NativeFn",
+        Some(HeapKind::Context) => "Context",
+        Some(HeapKind::Promise) => "Promise",
+        Some(HeapKind::Map) => "Map",
+        Some(HeapKind::Set) => "Set",
+        Some(HeapKind::TypedArray) => "TypedArray",
+        Some(HeapKind::RegExp) => "RegExp",
+        Some(HeapKind::ArrayBuffer) => "ArrayBuffer",
+        Some(HeapKind::SharedArrayBuffer) => "SharedArrayBuffer",
+        Some(HeapKind::DataView) => "DataView",
+        Some(HeapKind::Generator) => "Generator",
+        Some(HeapKind::Proxy) => "Proxy",
+        Some(HeapKind::Iterator) => "Iterator",
+        Some(HeapKind::WeakMap) => "WeakMap",
+        Some(HeapKind::WeakSet) => "WeakSet",
+        Some(HeapKind::WeakRef) => "WeakRef",
+        Some(HeapKind::FinalizationRegistry) => "FinalizationRegistry",
+        None => "Unknown",
+    }
+}
+
+#[inline]
+fn supports_array_props(kind: HeapKind) -> bool {
+    matches!(
+        kind,
+        HeapKind::Array
+            | HeapKind::Promise
+            | HeapKind::RegExp
+            | HeapKind::TypedArray
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::Generator
+            | HeapKind::Iterator
+    )
+}
+
+#[inline]
+fn visit_js_value<V: CellEdgeVisitor>(visitor: &mut V, desc: EdgeDesc, val: JsValue) {
+    if let Some(h) = val.as_handle() {
+        visitor.edge(desc, h.index());
+    }
+}
+
+#[inline]
+fn visit_handle<V: CellEdgeVisitor>(visitor: &mut V, desc: EdgeDesc, handle: Handle) {
+    visitor.edge(desc, handle.index());
+}
+
+fn visit_array_props<V: CellEdgeVisitor>(
+    array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
+    kind: HeapKind,
+    cell: u32,
+    visitor: &mut V,
+) {
+    if !array_props.is_empty()
+        && supports_array_props(kind)
+        && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = array_props.get(&Handle::new(kind, cell))
+    {
+        visitor.edge(EdgeDesc::Internal("props_bag"), bag.index());
+    }
+}
+
+fn visit_native_fn<V: CellEdgeVisitor>(
+    tables: &SideTables,
+    native_tables: &NativeGcTables<'_>,
+    cell: u32,
+    payload_idx: u32,
+    visitor: &mut V,
+) {
+    if !tables.native_fn_roots.is_empty()
+        && let Some(roots) = tables.native_fn_roots.get(&cell)
+    {
+        for &v in roots {
+            visit_js_value(visitor, EdgeDesc::HostData("native_fn_roots"), v);
+        }
+    }
+    let Some(&id) = tables.native_fns.get(payload_idx) else {
+        return;
+    };
+    visitor.record_native_id(id.0);
+    match native_tables.natives.get(id.0 as usize) {
+        Some(
+            crate::vm::NativeCallable::HostCtor { prototype, .. }
+            | crate::vm::NativeCallable::BuiltinCtor { prototype, .. },
+        ) => {
+            visit_handle(visitor, EdgeDesc::NativeTable("ctor_prototype"), *prototype);
+        }
+        Some(crate::vm::NativeCallable::Bound {
+            target,
+            this_arg,
+            bound_args,
+        }) => {
+            visit_js_value(visitor, EdgeDesc::NativeTable("bound_target"), *target);
+            visit_js_value(visitor, EdgeDesc::NativeTable("bound_this"), *this_arg);
+            for &v in bound_args {
+                visit_js_value(visitor, EdgeDesc::NativeTable("bound_arg"), v);
+            }
+        }
+        Some(
+            crate::vm::NativeCallable::PromiseResolve { promise, .. }
+            | crate::vm::NativeCallable::PromiseReject { promise, .. },
+        ) => {
+            visit_handle(visitor, EdgeDesc::Internal("promise"), *promise);
+        }
+        Some(crate::vm::NativeCallable::PromiseAllFulfill {
+            cap_promise,
+            results_arr,
+            ..
+        }) => {
+            visit_handle(visitor, EdgeDesc::Internal("cap_promise"), *cap_promise);
+            visit_handle(visitor, EdgeDesc::Internal("results_arr"), *results_arr);
+        }
+        Some(crate::vm::NativeCallable::PromiseAllReject { cap_promise }) => {
+            visit_handle(visitor, EdgeDesc::Internal("cap_promise"), *cap_promise);
+        }
+        _ => {}
+    }
+    if let Some(&bag) = native_tables.native_props.get(&id.0) {
+        visit_handle(visitor, EdgeDesc::NativeTable("native_props"), bag);
+    }
+    if let Some(&proto) = native_tables.native_protos.get(&id.0) {
+        visit_handle(visitor, EdgeDesc::NativeTable("native_protos"), proto);
+    }
+}
+
+fn visit_promise<V: CellEdgeVisitor>(
+    tables: &SideTables,
+    native_tables: &NativeGcTables<'_>,
+    payload_idx: u32,
+    visitor: &mut V,
+) {
+    let Some(p) = tables.promises.get(payload_idx) else {
+        return;
+    };
+    match p.state {
+        PromiseState::Pending => {}
+        PromiseState::Fulfilled(v) => {
+            visit_js_value(visitor, EdgeDesc::Internal("promise_value"), v);
+        }
+        PromiseState::Rejected(v) => {
+            visit_js_value(visitor, EdgeDesc::Internal("promise_reason"), v);
+        }
+    }
+    for r in &p.reactions {
+        match r {
+            PromiseReaction::Then {
+                result_promise,
+                on_fulfilled,
+                on_rejected,
+            } => {
+                visit_handle(
+                    visitor,
+                    EdgeDesc::Internal("result_promise"),
+                    *result_promise,
+                );
+                if let Some(v) = on_fulfilled {
+                    visit_js_value(visitor, EdgeDesc::Internal("on_fulfilled"), *v);
+                }
+                if let Some(v) = on_rejected {
+                    visit_js_value(visitor, EdgeDesc::Internal("on_rejected"), *v);
+                }
+            }
+            PromiseReaction::AsyncGen {
+                result,
+                generator,
+                job,
+            } => {
+                if let Some(result) = result {
+                    visit_handle(visitor, EdgeDesc::Internal("async_gen_result"), *result);
+                }
+                visit_handle(visitor, EdgeDesc::Internal("async_gen"), *generator);
+                if let Some(target) = job.target() {
+                    visit_handle(visitor, EdgeDesc::Internal("async_gen_target"), target);
+                }
+            }
+            PromiseReaction::Forward { promise } => {
+                visit_handle(visitor, EdgeDesc::Internal("forward_promise"), *promise);
+            }
+            PromiseReaction::AllElement {
+                cap_promise,
+                results,
+                ..
+            } => {
+                visit_handle(visitor, EdgeDesc::Internal("cap_promise"), *cap_promise);
+                visit_handle(visitor, EdgeDesc::Internal("all_results"), *results);
+            }
+            PromiseReaction::Await { continuation_id } => {
+                if visitor.insert_live_continuation(*continuation_id)
+                    && let Some(cont) = native_tables.async_continuations.get(continuation_id)
+                {
+                    visit_handle(
+                        visitor,
+                        EdgeDesc::Internal("await_result_promise"),
+                        cont.result_promise,
+                    );
+                    if let Some(gen_h) = cont.generator {
+                        visit_handle(visitor, EdgeDesc::Internal("await_generator"), gen_h);
+                    }
+                    let extras = cont.frame.extras_or_default();
+                    for (i, &v) in cont.regs.iter().enumerate() {
+                        visit_js_value(
+                            visitor,
+                            EdgeDesc::IndexedInternal("await_reg", i as u32),
+                            v,
+                        );
+                    }
+                    for (i, &v) in extras.with_stack.iter().enumerate() {
+                        visit_js_value(
+                            visitor,
+                            EdgeDesc::IndexedInternal("await_with_stack", i as u32),
+                            v,
+                        );
+                    }
+                    visit_js_value(
+                        visitor,
+                        EdgeDesc::Internal("await_this"),
+                        cont.frame.frame.this_val,
+                    );
+                    visit_js_value(
+                        visitor,
+                        EdgeDesc::Internal("await_callee"),
+                        cont.frame.frame.callee,
+                    );
+                    visit_js_value(
+                        visitor,
+                        EdgeDesc::Internal("await_new_target"),
+                        extras.new_target,
+                    );
+                    for (_, _, exc) in &extras.pending_throws {
+                        if let Some(v) = exc {
+                            visit_js_value(visitor, EdgeDesc::Internal("await_pending_throw"), *v);
+                        }
+                    }
+                    if let Some(ctx) = cont.frame.frame.context() {
+                        visit_handle(visitor, EdgeDesc::Internal("await_context"), ctx);
+                    }
+                    for h in &extras.try_stack {
+                        if let Some(ctx) = h.context {
+                            visit_handle(visitor, EdgeDesc::Internal("await_try_context"), ctx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn visit_object_sparse<V: CellEdgeVisitor>(tables: &SideTables, cell: u32, visitor: &mut V) {
+    if !tables.accessors.is_empty()
+        && let Some(pairs) = tables.accessors.get(&cell)
+    {
+        for (&key, pair) in pairs.iter() {
+            if let Some(g) = pair.getter {
+                visit_js_value(
+                    visitor,
+                    EdgeDesc::AccessorKey {
+                        key: PropertyKey::Index(key),
+                        is_setter: false,
+                    },
+                    g,
+                );
+            }
+            if let Some(s) = pair.setter {
+                visit_js_value(
+                    visitor,
+                    EdgeDesc::AccessorKey {
+                        key: PropertyKey::Index(key),
+                        is_setter: true,
+                    },
+                    s,
+                );
+            }
+        }
+    }
+    if !tables.dict_props.is_empty()
+        && let Some(dict) = tables.dict_props.get(&cell)
+    {
+        for &(key, val, ref desc_opt) in &dict.entries {
+            visit_js_value(visitor, EdgeDesc::DictKey(key), val);
+            if let Some(desc) = desc_opt
+                && let PropertyKind::Accessor { getter, setter } = desc.kind
+            {
+                if let Some(g) = getter {
+                    visit_js_value(
+                        visitor,
+                        EdgeDesc::AccessorKey {
+                            key,
+                            is_setter: false,
+                        },
+                        g,
+                    );
+                }
+                if let Some(s) = setter {
+                    visit_js_value(
+                        visitor,
+                        EdgeDesc::AccessorKey {
+                            key,
+                            is_setter: true,
+                        },
+                        s,
+                    );
+                }
+            }
+        }
+    }
+    if !tables.host_data.is_empty()
+        && let Some(host_data) = tables.host_data.get(&cell)
+    {
+        host_data.trace(&mut |val| {
+            visit_js_value(visitor, EdgeDesc::HostData("host_data"), val);
+        });
+    }
+}
+
+/// Visits every outgoing edge of the cell at `cell`, shared by both GC tracing and
+/// [`crate::Vm::retaining_path`].
+pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
+    arena: &Arena,
+    tables: &SideTables,
+    array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
+    native_tables: &NativeGcTables<'_>,
+    cell: u32,
+    kind: u8,
+    visitor: &mut V,
+) {
+    if kind == KIND_SLOTS {
+        let len = arena.read(cell, SLOTS_LEN_OFFSET) as u32;
+        visitor.values_range(arena, cell, SLOTS_DATA_OFFSET, len, RangeKind::Slots);
+        return;
+    }
+
+    let Some(hk) = heap_kind_from_u8(kind) else {
+        return;
+    };
+
+    let word1 = arena.read(cell, 1);
+    let proto = word1_proto(word1);
+    let storage = word1_storage(word1);
+
+    match hk {
+        HeapKind::Object => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
+            visitor.edge(EdgeDesc::Internal("storage"), storage);
+            let slot_len = arena.read(cell, OBJ_SLOT_LEN_OFFSET) as u32;
+            let inline_count = slot_len.min(INLINE_PROP_SLOTS as u32);
+            visitor.values_range(
+                arena,
+                cell,
+                OBJ_INLINE_OFFSET,
+                inline_count,
+                RangeKind::ObjInline,
+            );
+            visit_object_sparse(tables, cell, visitor);
+        }
+        HeapKind::Context => {
+            // Header `proto` holds the parent context handle; `storage` holds slot count.
+            visitor.edge(EdgeDesc::Internal("parent_context"), proto);
+            visitor.values_range(arena, cell, CTX_SLOTS_OFFSET, storage, RangeKind::Context);
+        }
+        HeapKind::Array => {
+            // Header `storage` holds the inline array length (not a cell handle).
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(elems) = tables.arrays.get(payload_idx) {
+                for (i, &v) in elems.iter().enumerate() {
+                    visit_js_value(visitor, EdgeDesc::ArrayIndex(i as u32), v);
+                }
+            }
+            if let Some(m) = native_tables.regexp_match_slots.get(&cell).copied() {
+                visit_js_value(visitor, EdgeDesc::Internal("regexp_match_input"), m.input);
+                visit_js_value(visitor, EdgeDesc::Internal("regexp_match_groups"), m.groups);
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::Function => {
+            if visitor.is_full() {
+                visitor.record_fn_proto(word0_shape(arena.read(cell, 0)));
+            }
+            fn_cell::visit_edges(arena, tables, cell, visitor);
+        }
+        HeapKind::String => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(JsString::Cons { left, right, .. }) = tables.strings.get(payload_idx) {
+                visit_handle(visitor, EdgeDesc::Internal("cons_left"), *left);
+                visit_handle(visitor, EdgeDesc::Internal("cons_right"), *right);
+            }
+        }
+        HeapKind::Symbol
+        | HeapKind::BigInt
+        | HeapKind::RegExp
+        | HeapKind::ArrayBuffer
+        | HeapKind::SharedArrayBuffer => {
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::NativeFn => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            visit_native_fn(tables, native_tables, cell, payload_idx, visitor);
+        }
+        HeapKind::Promise => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            visit_promise(tables, native_tables, payload_idx, visitor);
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::Map => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(m) = tables.maps.get(payload_idx) {
+                for (i, &(k, v)) in m.entries.iter().enumerate() {
+                    visit_js_value(visitor, EdgeDesc::IndexedInternal("map_key", i as u32), k);
+                    visit_js_value(visitor, EdgeDesc::IndexedInternal("map_val", i as u32), v);
+                }
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::Set => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(s) = tables.sets.get(payload_idx) {
+                for (i, &v) in s.entries.iter().enumerate() {
+                    visit_js_value(visitor, EdgeDesc::IndexedInternal("set_entry", i as u32), v);
+                }
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::TypedArray => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(ta) = tables.typed_arrays.get(payload_idx) {
+                visit_handle(visitor, EdgeDesc::Internal("buffer"), ta.buffer);
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::DataView => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(dv) = tables.data_views.get(payload_idx) {
+                visit_handle(visitor, EdgeDesc::Internal("buffer"), dv.buffer);
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::Generator => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(g) = tables.generators.get(payload_idx) {
+                if visitor.is_full() {
+                    visitor.record_fn_proto(g.proto_id);
+                }
+                for (i, &v) in g.regs.iter().enumerate() {
+                    visit_js_value(visitor, EdgeDesc::IndexedInternal("gen_reg", i as u32), v);
+                }
+                for (_, _, exc) in &g.pending_throws {
+                    if let Some(v) = exc {
+                        visit_js_value(visitor, EdgeDesc::Internal("gen_pending_throw"), *v);
+                    }
+                }
+                visit_js_value(visitor, EdgeDesc::Internal("gen_this"), g.this_val);
+                visit_js_value(visitor, EdgeDesc::Internal("gen_callee"), g.callee);
+                if let Some(ctx) = g.context {
+                    visit_handle(visitor, EdgeDesc::Internal("gen_context"), ctx);
+                }
+                for (_, _, _, ctx) in &g.try_stack {
+                    if let Some(ctx) = ctx {
+                        visit_handle(visitor, EdgeDesc::Internal("gen_try_context"), *ctx);
+                    }
+                }
+                for (_, arg, out) in &g.requests {
+                    visit_js_value(visitor, EdgeDesc::Internal("gen_request_arg"), *arg);
+                    visit_handle(visitor, EdgeDesc::Internal("gen_request_out"), *out);
+                }
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::Proxy => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(px) = tables.proxies.get(payload_idx) {
+                visit_js_value(visitor, EdgeDesc::Internal("proxy_target"), px.target);
+                visit_js_value(visitor, EdgeDesc::Internal("proxy_handler"), px.handler);
+            }
+        }
+        HeapKind::Iterator => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(it) = tables.iterators.get(payload_idx) {
+                match &it.source {
+                    IteratorSource::Wrapped(v) => {
+                        visit_js_value(visitor, EdgeDesc::Internal("iter_wrapped"), *v);
+                    }
+                    IteratorSource::Record { iter, next } => {
+                        visit_js_value(visitor, EdgeDesc::Internal("iter_record"), *iter);
+                        visit_js_value(visitor, EdgeDesc::Internal("iter_next"), *next);
+                    }
+                    IteratorSource::Array { array, .. }
+                    | IteratorSource::TypedArray { array, .. } => {
+                        visit_handle(visitor, EdgeDesc::Internal("iter_array"), *array);
+                    }
+                    IteratorSource::ArrayLike {
+                        target, exhausted, ..
+                    } => {
+                        if !*exhausted {
+                            visit_js_value(visitor, EdgeDesc::Internal("iter_target"), *target);
+                        }
+                    }
+                    IteratorSource::String { .. } => {}
+                    IteratorSource::AsyncFromSync { sync, next } => {
+                        visit_js_value(visitor, EdgeDesc::Internal("iter_sync"), *sync);
+                        visit_js_value(visitor, EdgeDesc::Internal("iter_next"), *next);
+                    }
+                    IteratorSource::Map { map, .. } => {
+                        visit_handle(visitor, EdgeDesc::Internal("iter_map"), *map);
+                    }
+                    IteratorSource::Set { set, .. } => {
+                        visit_handle(visitor, EdgeDesc::Internal("iter_set"), *set);
+                    }
+                    IteratorSource::MapOp {
+                        source, callback, ..
+                    }
+                    | IteratorSource::FilterOp {
+                        source, callback, ..
+                    } => {
+                        visit_handle(visitor, EdgeDesc::Internal("iter_source"), *source);
+                        visit_js_value(visitor, EdgeDesc::Internal("iter_callback"), *callback);
+                    }
+                    IteratorSource::TakeOp { source, .. }
+                    | IteratorSource::DropOp { source, .. } => {
+                        visit_handle(visitor, EdgeDesc::Internal("iter_source"), *source);
+                    }
+                    IteratorSource::FlatMapOp {
+                        source,
+                        callback,
+                        inner,
+                        ..
+                    } => {
+                        visit_handle(visitor, EdgeDesc::Internal("iter_source"), *source);
+                        visit_js_value(visitor, EdgeDesc::Internal("iter_callback"), *callback);
+                        if let Some(v) = inner {
+                            visit_js_value(visitor, EdgeDesc::Internal("iter_inner"), *v);
+                        }
+                    }
+                }
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::WeakMap => {
+            if !visitor.is_full() {
+                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+                if let Some(wm) = tables.weak_maps.get(payload_idx) {
+                    for (&k, &v) in &wm.entries {
+                        visit_handle(visitor, EdgeDesc::Internal("weak_map_key"), k);
+                        visit_js_value(visitor, EdgeDesc::Internal("weak_map_val"), v);
+                    }
+                }
+            } else {
+                visitor.record_weak_map(cell);
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::WeakSet => {
+            if !visitor.is_full() {
+                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+                if let Some(ws) = tables.weak_sets.get(payload_idx) {
+                    for &k in &ws.entries {
+                        visit_handle(visitor, EdgeDesc::Internal("weak_set_key"), k);
+                    }
+                }
+            } else {
+                visitor.record_weak_set(cell);
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::WeakRef => {
+            if !visitor.is_full() {
+                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+                if let Some(wr) = tables.weak_refs.get(payload_idx)
+                    && let Some(target) = wr.target
+                {
+                    visit_handle(visitor, EdgeDesc::Internal("weak_ref_target"), target);
+                }
+            } else {
+                visitor.record_weak_ref(cell);
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::FinalizationRegistry => {
+            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            if let Some(fr) = tables.finalization_registries.get(payload_idx) {
+                visit_js_value(
+                    visitor,
+                    EdgeDesc::Internal("finalizer_callback"),
+                    fr.callback,
+                );
+                for entry in &fr.entries {
+                    visit_js_value(
+                        visitor,
+                        EdgeDesc::Internal("finalizer_held_value"),
+                        entry.held_value,
+                    );
+                    if !visitor.is_full() {
+                        visit_handle(
+                            visitor,
+                            EdgeDesc::Internal("finalizer_target"),
+                            entry.target,
+                        );
+                    }
+                }
+            }
+            if visitor.is_full() {
+                visitor.record_finalizer(cell);
+            }
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+    }
+}
+
+struct GcEdgeVisitor<'a, 'b> {
+    tracer: &'a mut Tracer<'b>,
+    collect_extra: bool,
+    live_fn_protos: &'a mut Vec<u32>,
+    live_native_ids: &'a mut Vec<u32>,
+    live_continuations: &'a mut FxHashSet<u64>,
+    weak_maps: &'a mut Vec<u32>,
+    weak_sets: &'a mut Vec<u32>,
+    weak_refs: &'a mut Vec<u32>,
+    finalizers: &'a mut Vec<u32>,
+}
+
+impl CellEdgeVisitor for GcEdgeVisitor<'_, '_> {
+    #[inline]
+    fn edge(&mut self, _desc: EdgeDesc, cell: u32) {
+        self.tracer.edge(cell);
+    }
+
+    #[inline]
+    fn value_bits(&mut self, _desc: EdgeDesc, bits: u64) {
+        self.tracer.value(bits);
+    }
+
+    #[inline]
+    fn values_range(
+        &mut self,
+        arena: &Arena,
+        cell: u32,
+        start_off: u32,
+        count: u32,
+        _kind: RangeKind,
+    ) {
+        self.tracer.values(arena, cell, start_off, count);
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.tracer.collection() == Collection::Full
+    }
+
+    #[inline]
+    fn record_weak_map(&mut self, cell: u32) {
+        self.weak_maps.push(cell);
+    }
+
+    #[inline]
+    fn record_weak_set(&mut self, cell: u32) {
+        self.weak_sets.push(cell);
+    }
+
+    #[inline]
+    fn record_weak_ref(&mut self, cell: u32) {
+        self.weak_refs.push(cell);
+    }
+
+    #[inline]
+    fn record_finalizer(&mut self, cell: u32) {
+        self.finalizers.push(cell);
+    }
+
+    #[inline]
+    fn record_fn_proto(&mut self, proto_id: u32) {
+        if self.collect_extra {
+            self.live_fn_protos.push(proto_id);
+        }
+    }
+
+    #[inline]
+    fn record_native_id(&mut self, native_id: u32) {
+        if self.collect_extra {
+            self.live_native_ids.push(native_id);
+        }
+    }
+
+    #[inline]
+    fn insert_live_continuation(&mut self, id: u64) -> bool {
+        self.live_continuations.insert(id)
+    }
+}
 
 /// Post-mark callback invoked before ephemeron convergence and weak sweeping.
 pub type ExtraRootsHook<'a> =
@@ -84,237 +908,14 @@ impl<'a> HeapGcHost<'a> {
         self.extra_roots = Some(hook);
         self
     }
-
-    #[inline]
-    fn supports_array_props(kind: HeapKind) -> bool {
-        matches!(
-            kind,
-            HeapKind::Array
-                | HeapKind::Promise
-                | HeapKind::RegExp
-                | HeapKind::TypedArray
-                | HeapKind::Map
-                | HeapKind::Set
-                | HeapKind::WeakMap
-                | HeapKind::WeakSet
-                | HeapKind::ArrayBuffer
-                | HeapKind::SharedArrayBuffer
-                | HeapKind::DataView
-                | HeapKind::WeakRef
-                | HeapKind::FinalizationRegistry
-                | HeapKind::Generator
-                | HeapKind::Iterator
-        )
-    }
-
-    #[inline]
-    fn trace_js_value(tracer: &mut Tracer<'_>, val: JsValue) {
-        if let Some(h) = val.as_handle() {
-            tracer.edge(h.index());
-        }
-    }
-
-    #[inline]
-    fn trace_handle(tracer: &mut Tracer<'_>, handle: Handle) {
-        tracer.edge(handle.index());
-    }
-
-    fn trace_array_props(&self, kind: HeapKind, cell: u32, tracer: &mut Tracer<'_>) {
-        if !self.array_props.is_empty()
-            && Self::supports_array_props(kind)
-            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) =
-                self.array_props.get(&Handle::new(kind, cell))
-        {
-            tracer.edge(bag.index());
-        }
-    }
-
-    fn trace_native_fn(&mut self, cell: u32, payload_idx: u32, tracer: &mut Tracer<'_>) {
-        if !self.tables.native_fn_roots.is_empty()
-            && let Some(roots) = self.tables.native_fn_roots.get(&cell)
-        {
-            for &v in roots {
-                Self::trace_js_value(tracer, v);
-            }
-        }
-        let Some(&id) = self.tables.native_fns.get(payload_idx) else {
-            return;
-        };
-        if self.extra_roots.is_some() {
-            self.live_native_ids.push(id.0);
-        }
-        match self.native_tables.natives.get(id.0 as usize) {
-            Some(
-                crate::vm::NativeCallable::HostCtor { prototype, .. }
-                | crate::vm::NativeCallable::BuiltinCtor { prototype, .. },
-            ) => {
-                Self::trace_handle(tracer, *prototype);
-            }
-            Some(crate::vm::NativeCallable::Bound {
-                target,
-                this_arg,
-                bound_args,
-            }) => {
-                Self::trace_js_value(tracer, *target);
-                Self::trace_js_value(tracer, *this_arg);
-                for &v in bound_args {
-                    Self::trace_js_value(tracer, v);
-                }
-            }
-            Some(
-                crate::vm::NativeCallable::PromiseResolve { promise, .. }
-                | crate::vm::NativeCallable::PromiseReject { promise, .. },
-            ) => {
-                Self::trace_handle(tracer, *promise);
-            }
-            Some(crate::vm::NativeCallable::PromiseAllFulfill {
-                cap_promise,
-                results_arr,
-                ..
-            }) => {
-                Self::trace_handle(tracer, *cap_promise);
-                Self::trace_handle(tracer, *results_arr);
-            }
-            Some(crate::vm::NativeCallable::PromiseAllReject { cap_promise }) => {
-                Self::trace_handle(tracer, *cap_promise);
-            }
-            _ => {}
-        }
-        if let Some(&bag) = self.native_tables.native_props.get(&id.0) {
-            Self::trace_handle(tracer, bag);
-        }
-        if let Some(&proto) = self.native_tables.native_protos.get(&id.0) {
-            Self::trace_handle(tracer, proto);
-        }
-    }
-
-    fn trace_promise(&mut self, payload_idx: u32, tracer: &mut Tracer<'_>) {
-        let Some(p) = self.tables.promises.get(payload_idx) else {
-            return;
-        };
-        match p.state {
-            PromiseState::Pending => {}
-            PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
-                Self::trace_js_value(tracer, v);
-            }
-        }
-        for r in &p.reactions {
-            match r {
-                PromiseReaction::Then {
-                    result_promise,
-                    on_fulfilled,
-                    on_rejected,
-                } => {
-                    Self::trace_handle(tracer, *result_promise);
-                    if let Some(v) = on_fulfilled {
-                        Self::trace_js_value(tracer, *v);
-                    }
-                    if let Some(v) = on_rejected {
-                        Self::trace_js_value(tracer, *v);
-                    }
-                }
-                PromiseReaction::AsyncGen {
-                    result,
-                    generator,
-                    job,
-                } => {
-                    if let Some(result) = result {
-                        Self::trace_handle(tracer, *result);
-                    }
-                    Self::trace_handle(tracer, *generator);
-                    if let Some(target) = job.target() {
-                        Self::trace_handle(tracer, target);
-                    }
-                }
-                PromiseReaction::Forward { promise } => {
-                    Self::trace_handle(tracer, *promise);
-                }
-                PromiseReaction::AllElement {
-                    cap_promise,
-                    results,
-                    ..
-                } => {
-                    Self::trace_handle(tracer, *cap_promise);
-                    Self::trace_handle(tracer, *results);
-                }
-                PromiseReaction::Await { continuation_id } => {
-                    if self.live_continuations.insert(*continuation_id)
-                        && let Some(cont) =
-                            self.native_tables.async_continuations.get(continuation_id)
-                    {
-                        Self::trace_handle(tracer, cont.result_promise);
-                        if let Some(gen_h) = cont.generator {
-                            Self::trace_handle(tracer, gen_h);
-                        }
-                        let extras = cont.frame.extras_or_default();
-                        for &v in cont.regs.iter().chain(extras.with_stack.iter()).chain([
-                            &cont.frame.frame.this_val,
-                            &cont.frame.frame.callee,
-                            &extras.new_target,
-                        ]) {
-                            Self::trace_js_value(tracer, v);
-                        }
-                        for (_, _, exc) in &extras.pending_throws {
-                            if let Some(v) = exc {
-                                Self::trace_js_value(tracer, *v);
-                            }
-                        }
-                        if let Some(ctx) = cont.frame.frame.context() {
-                            Self::trace_handle(tracer, ctx);
-                        }
-                        for h in &extras.try_stack {
-                            if let Some(ctx) = h.context {
-                                Self::trace_handle(tracer, ctx);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn trace_object_sparse(&self, cell: u32, tracer: &mut Tracer<'_>) {
-        if !self.tables.accessors.is_empty()
-            && let Some(pairs) = self.tables.accessors.get(&cell)
-        {
-            for pair in pairs.values() {
-                if let Some(g) = pair.getter {
-                    Self::trace_js_value(tracer, g);
-                }
-                if let Some(s) = pair.setter {
-                    Self::trace_js_value(tracer, s);
-                }
-            }
-        }
-        if !self.tables.dict_props.is_empty()
-            && let Some(dict) = self.tables.dict_props.get(&cell)
-        {
-            for (_, val, desc_opt) in &dict.entries {
-                Self::trace_js_value(tracer, *val);
-                if let Some(desc) = desc_opt
-                    && let PropertyKind::Accessor { getter, setter } = desc.kind
-                {
-                    if let Some(g) = getter {
-                        Self::trace_js_value(tracer, g);
-                    }
-                    if let Some(s) = setter {
-                        Self::trace_js_value(tracer, s);
-                    }
-                }
-            }
-        }
-        if !self.tables.host_data.is_empty()
-            && let Some(host_data) = self.tables.host_data.get(&cell)
-        {
-            host_data.trace(&mut |val| Self::trace_js_value(tracer, val));
-        }
-    }
 }
 
 impl GcHost for HeapGcHost<'_> {
     fn trace_roots(&mut self, _arena: &Arena, tracer: &mut Tracer<'_>) {
         for &root in self.roots {
-            Self::trace_js_value(tracer, root);
+            if let Some(h) = root.as_handle() {
+                tracer.edge(h.index());
+            }
         }
     }
 
@@ -327,273 +928,27 @@ impl GcHost for HeapGcHost<'_> {
                 tracer.edge(val_cell);
             }
         }
-        if kind == KIND_SLOTS {
-            let len = arena.read(cell, SLOTS_LEN_OFFSET) as u32;
-            tracer.values(arena, cell, SLOTS_DATA_OFFSET, len);
-            return;
-        }
-
-        let Some(hk) = heap_kind_from_u8(kind) else {
-            return;
+        let collect_extra = self.extra_roots.is_some();
+        let mut visitor = GcEdgeVisitor {
+            tracer,
+            collect_extra,
+            live_fn_protos: &mut self.live_fn_protos,
+            live_native_ids: &mut self.live_native_ids,
+            live_continuations: self.live_continuations,
+            weak_maps: &mut self.weak_maps,
+            weak_sets: &mut self.weak_sets,
+            weak_refs: &mut self.weak_refs,
+            finalizers: &mut self.finalizers,
         };
-
-        let word1 = arena.read(cell, 1);
-        let proto = word1_proto(word1);
-        let storage = word1_storage(word1);
-
-        match hk {
-            HeapKind::Object => {
-                tracer.edge(proto);
-                tracer.edge(storage);
-                let slot_len = arena.read(cell, OBJ_SLOT_LEN_OFFSET) as u32;
-                let inline_count = slot_len.min(INLINE_PROP_SLOTS as u32);
-                tracer.values(arena, cell, OBJ_INLINE_OFFSET, inline_count);
-                self.trace_object_sparse(cell, tracer);
-            }
-            HeapKind::Context => {
-                // Header `proto` holds the parent context handle; `storage` holds slot count.
-                tracer.edge(proto);
-                tracer.values(arena, cell, CTX_SLOTS_OFFSET, storage);
-            }
-            HeapKind::Array => {
-                // Header `storage` holds the inline array length (not a cell handle).
-                tracer.edge(proto);
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(elems) = self.tables.arrays.get(payload_idx) {
-                    for &v in elems {
-                        Self::trace_js_value(tracer, v);
-                    }
-                }
-                if let Some(m) = self.native_tables.regexp_match_slots.get(&cell).copied() {
-                    Self::trace_js_value(tracer, m.input);
-                    Self::trace_js_value(tracer, m.groups);
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::Function => {
-                if self.extra_roots.is_some() && tracer.collection() == Collection::Full {
-                    self.live_fn_protos.push(word0_shape(arena.read(cell, 0)));
-                }
-                fn_cell::trace(arena, self.tables, cell, tracer);
-            }
-            HeapKind::String => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(JsString::Cons { left, right, .. }) =
-                    self.tables.strings.get(payload_idx)
-                {
-                    Self::trace_handle(tracer, *left);
-                    Self::trace_handle(tracer, *right);
-                }
-            }
-            HeapKind::Symbol
-            | HeapKind::BigInt
-            | HeapKind::RegExp
-            | HeapKind::ArrayBuffer
-            | HeapKind::SharedArrayBuffer => {
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::NativeFn => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                self.trace_native_fn(cell, payload_idx, tracer);
-            }
-            HeapKind::Promise => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                self.trace_promise(payload_idx, tracer);
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::Map => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(m) = self.tables.maps.get(payload_idx) {
-                    for &(k, v) in m.entries.iter() {
-                        Self::trace_js_value(tracer, k);
-                        Self::trace_js_value(tracer, v);
-                    }
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::Set => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(s) = self.tables.sets.get(payload_idx) {
-                    for &v in s.entries.iter() {
-                        Self::trace_js_value(tracer, v);
-                    }
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::TypedArray => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(ta) = self.tables.typed_arrays.get(payload_idx) {
-                    Self::trace_handle(tracer, ta.buffer);
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::DataView => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(dv) = self.tables.data_views.get(payload_idx) {
-                    Self::trace_handle(tracer, dv.buffer);
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::Generator => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(g) = self.tables.generators.get(payload_idx) {
-                    if self.extra_roots.is_some() && tracer.collection() == Collection::Full {
-                        self.live_fn_protos.push(g.proto_id);
-                    }
-                    for &v in &g.regs {
-                        Self::trace_js_value(tracer, v);
-                    }
-                    for (_, _, exc) in &g.pending_throws {
-                        if let Some(v) = exc {
-                            Self::trace_js_value(tracer, *v);
-                        }
-                    }
-                    Self::trace_js_value(tracer, g.this_val);
-                    Self::trace_js_value(tracer, g.callee);
-                    if let Some(ctx) = g.context {
-                        Self::trace_handle(tracer, ctx);
-                    }
-                    for (_, _, _, ctx) in &g.try_stack {
-                        if let Some(ctx) = ctx {
-                            Self::trace_handle(tracer, *ctx);
-                        }
-                    }
-                    for (_, arg, out) in &g.requests {
-                        Self::trace_js_value(tracer, *arg);
-                        Self::trace_handle(tracer, *out);
-                    }
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::Proxy => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(px) = self.tables.proxies.get(payload_idx) {
-                    Self::trace_js_value(tracer, px.target);
-                    Self::trace_js_value(tracer, px.handler);
-                }
-            }
-            HeapKind::Iterator => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(it) = self.tables.iterators.get(payload_idx) {
-                    match &it.source {
-                        IteratorSource::Wrapped(v) => Self::trace_js_value(tracer, *v),
-                        IteratorSource::Record { iter, next } => {
-                            Self::trace_js_value(tracer, *iter);
-                            Self::trace_js_value(tracer, *next);
-                        }
-                        IteratorSource::Array { array, .. }
-                        | IteratorSource::TypedArray { array, .. } => {
-                            Self::trace_handle(tracer, *array);
-                        }
-                        IteratorSource::ArrayLike {
-                            target, exhausted, ..
-                        } => {
-                            if !*exhausted {
-                                Self::trace_js_value(tracer, *target);
-                            }
-                        }
-                        IteratorSource::String { .. } => {}
-                        IteratorSource::AsyncFromSync { sync, next } => {
-                            Self::trace_js_value(tracer, *sync);
-                            Self::trace_js_value(tracer, *next);
-                        }
-                        IteratorSource::Map { map, .. } => Self::trace_handle(tracer, *map),
-                        IteratorSource::Set { set, .. } => Self::trace_handle(tracer, *set),
-                        IteratorSource::MapOp {
-                            source, callback, ..
-                        }
-                        | IteratorSource::FilterOp {
-                            source, callback, ..
-                        } => {
-                            Self::trace_handle(tracer, *source);
-                            Self::trace_js_value(tracer, *callback);
-                        }
-                        IteratorSource::TakeOp { source, .. }
-                        | IteratorSource::DropOp { source, .. } => {
-                            Self::trace_handle(tracer, *source);
-                        }
-                        IteratorSource::FlatMapOp {
-                            source,
-                            callback,
-                            inner,
-                            ..
-                        } => {
-                            Self::trace_handle(tracer, *source);
-                            Self::trace_js_value(tracer, *callback);
-                            if let Some(v) = inner {
-                                Self::trace_js_value(tracer, *v);
-                            }
-                        }
-                    }
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::WeakMap => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                match tracer.collection() {
-                    Collection::Minor => {
-                        if let Some(wm) = self.tables.weak_maps.get(payload_idx) {
-                            for (&k, &v) in &wm.entries {
-                                Self::trace_handle(tracer, k);
-                                Self::trace_js_value(tracer, v);
-                            }
-                        }
-                    }
-                    Collection::Full => {
-                        self.weak_maps.push(cell);
-                    }
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::WeakSet => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                match tracer.collection() {
-                    Collection::Minor => {
-                        if let Some(ws) = self.tables.weak_sets.get(payload_idx) {
-                            for &k in &ws.entries {
-                                Self::trace_handle(tracer, k);
-                            }
-                        }
-                    }
-                    Collection::Full => {
-                        self.weak_sets.push(cell);
-                    }
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::WeakRef => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                match tracer.collection() {
-                    Collection::Minor => {
-                        if let Some(wr) = self.tables.weak_refs.get(payload_idx)
-                            && let Some(target) = wr.target
-                        {
-                            Self::trace_handle(tracer, target);
-                        }
-                    }
-                    Collection::Full => {
-                        self.weak_refs.push(cell);
-                    }
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-            HeapKind::FinalizationRegistry => {
-                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(fr) = self.tables.finalization_registries.get(payload_idx) {
-                    Self::trace_js_value(tracer, fr.callback);
-                    for entry in &fr.entries {
-                        Self::trace_js_value(tracer, entry.held_value);
-                        if tracer.collection() == Collection::Minor {
-                            Self::trace_handle(tracer, entry.target);
-                        }
-                    }
-                }
-                if tracer.collection() == Collection::Full {
-                    self.finalizers.push(cell);
-                }
-                self.trace_array_props(hk, cell, tracer);
-            }
-        }
+        visit_cell_edges(
+            arena,
+            self.tables,
+            self.array_props,
+            self.native_tables,
+            cell,
+            kind,
+            &mut visitor,
+        );
     }
 
     fn trace_ephemerons(&mut self, weak: &WeakView<'_>, tracer: &mut Tracer<'_>) {

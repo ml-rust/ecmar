@@ -18,7 +18,7 @@
 use super::JsClosure;
 use super::arena_store::{FN_FLAG_DIRECT, SideTables, set_cell_flag};
 use crate::gc::header::{encode_word1, word1_proto, word1_storage};
-use crate::gc::{Arena, CellFlags, Gc, HEADER_WORDS, Tracer};
+use crate::gc::{Arena, CellFlags, Gc, HEADER_WORDS};
 use crate::value::{Handle, JsValue};
 
 /// Word holding the `prototype` and `props` handles.
@@ -237,28 +237,40 @@ pub(super) fn init(gc: &mut Gc, tables: &mut SideTables, cell: u32, f: JsClosure
     }
 }
 
-/// Reports every handle the closure at `cell` references.
-pub(super) fn trace(arena: &Arena, tables: &SideTables, cell: u32, tracer: &mut Tracer<'_>) {
+/// Reports every handle the closure at `cell` references to `visitor`.
+pub(super) fn visit_edges<V: super::host::CellEdgeVisitor>(
+    arena: &Arena,
+    tables: &SideTables,
+    cell: u32,
+    visitor: &mut V,
+) {
+    use super::host::{EdgeDesc, RangeKind};
     let word1 = arena.read(cell, 1);
-    tracer.edge(word1_proto(word1));
-    tracer.edge(word1_storage(word1));
+    visitor.edge(EdgeDesc::Internal("prototype"), word1_proto(word1));
+    visitor.edge(EdgeDesc::Internal("context"), word1_storage(word1));
     let prototype_props = arena.read(cell, PROTOTYPE_PROPS);
-    tracer.edge(prototype_props as u32);
-    tracer.edge((prototype_props >> 32) as u32);
+    visitor.edge(EdgeDesc::Internal("fn_prototype"), prototype_props as u32);
+    visitor.edge(
+        EdgeDesc::Internal("fn_props"),
+        (prototype_props >> 32) as u32,
+    );
     let super_and_bits = arena.read(cell, SUPER_AND_BITS);
-    tracer.edge(super_and_bits as u32);
-    tracer.values(arena, cell, BOUND_THIS, 2);
+    visitor.edge(EdgeDesc::Internal("super_ctor"), super_and_bits as u32);
+    visitor.values_range(arena, cell, BOUND_THIS, 2, RangeKind::FnBound);
     if (super_and_bits >> 32) as u32 & HAS_WITH_STACK != 0
         && let Some(stack) = tables.with_stacks.get(&cell)
     {
-        for &v in &stack.values {
-            tracer.value(v.to_bits());
+        for (i, &v) in stack.values.iter().enumerate() {
+            visitor.value_bits(
+                EdgeDesc::IndexedInternal("with_stack", i as u32),
+                v.to_bits(),
+            );
         }
     }
     if (super_and_bits >> 32) as u32 & HAS_ACTIVE_FN != 0
         && let Some(&h) = tables.active_fns.get(&cell)
     {
-        tracer.edge(h.index());
+        visitor.edge(EdgeDesc::Internal("active_fn"), h.index());
     }
 }
 
