@@ -4629,7 +4629,7 @@ impl Vm {
         proto_id: u32,
         target: u32,
     ) -> OsrOutcome {
-        if self.jit_compiler.is_none() {
+        if self.jit_compiler.is_none() || self.watchdog.is_some() {
             return OsrOutcome::Skip;
         }
         if !self.sync_jit {
@@ -6421,6 +6421,7 @@ impl Vm {
         self.fuel = fuel;
         self.stats.ic_hits += ic_hits;
         self.stats.native_jit_executions += 1;
+        self.sync_and_clear_fast_array_iters();
 
         if let Some(saved) = saved {
             let saved_proto_id = saved.proto_id;
