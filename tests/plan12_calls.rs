@@ -1,8 +1,13 @@
 //! Integration tests for Plan 12 Item C (calls staying in JIT code).
 
+#![allow(clippy::panic, clippy::unwrap_used)]
 use ecmar::{EcmaResult, Realm, VmConfig, VmStats};
 
-fn run_with_stats(source: &str, config: VmConfig, jit_enabled: bool) -> EcmaResult<(String, VmStats)> {
+fn run_with_stats(
+    source: &str,
+    config: VmConfig,
+    jit_enabled: bool,
+) -> EcmaResult<(String, VmStats)> {
     let mut realm = Realm::with_config(config)?;
     if !jit_enabled {
         realm.set_jit_enabled(false);
@@ -106,7 +111,9 @@ console.log(lastPub, lastPriv, o.q, o.p, sum);
     assert_all_modes_with_stats(
         src,
         expected.get_or_insert_with(|| {
-            run_with_stats(src, modes().into_iter().next().unwrap().1, false).unwrap().0
+            run_with_stats(src, modes().into_iter().next().unwrap().1, false)
+                .unwrap()
+                .0
         }),
         |mode, stats| {
             let max_slow = 1000; // < 1% of 100500 setter calls (2 public setters * 50250)
@@ -159,7 +166,9 @@ run(500);
 run(10000);
 console.log(s, o.has(o), o.has(plain));
 "#;
-    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false).unwrap().0;
+    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false)
+        .unwrap()
+        .0;
     assert_all_modes_with_stats(src, &expected, |mode, stats| {
         let max_slow = 105; // < 1% of 10500
         assert!(
@@ -186,7 +195,9 @@ var a = callArr(L1, 10000);
 var b = callArr(L2, 10000);
 console.log(a, b);
 "#;
-    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false).unwrap().0;
+    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false)
+        .unwrap()
+        .0;
     assert_all_modes_with_stats(src, &expected, |mode, stats| {
         let max_slow = 200; // < 1% of 20000
         assert!(
@@ -232,7 +243,9 @@ var pa = add.apply(obj, [5, 6]);
 Function.prototype.apply = origApply;
 console.log(c1, a1, a2, pc, patchedCalls, pa, patchedApplies);
 "#;
-    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false).unwrap().0;
+    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false)
+        .unwrap()
+        .0;
     assert_all_modes(src, &expected);
 }
 
@@ -277,7 +290,9 @@ var mutRes = r(...A);
 Array.prototype[Symbol.iterator] = origIter;
 console.log(s1, s2, subRes, mutRes);
 "#;
-    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false).unwrap().0;
+    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false)
+        .unwrap()
+        .0;
     assert_all_modes(src, &expected);
     assert!(expected.ends_with(" 50 201"), "got: {expected}");
 }
@@ -304,7 +319,9 @@ function makeCapturing(x) {
 }
 console.log(makeHolders(10000), makeCapturing(41));
 "#;
-    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false).unwrap().0;
+    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false)
+        .unwrap()
+        .0;
     assert_all_modes_with_stats(src, &expected, |mode, stats| {
         assert!(
             stats.jit_exit_closure_create < 200,
@@ -363,7 +380,9 @@ var stackOk = st.indexOf("leafStack") >= 0 && st.indexOf("midStack") >= 0;
 
 console.log(overflowOk, ntOk, aliasSum, deoptRes, stackOk);
 "#;
-    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false).unwrap().0;
+    let expected = run_with_stats(src, modes().into_iter().next().unwrap().1, false)
+        .unwrap()
+        .0;
     assert_all_modes(src, &expected);
     assert!(expected.starts_with("true true "), "got: {expected}");
     assert!(expected.ends_with(" true"), "got: {expected}");

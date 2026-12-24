@@ -1,5 +1,6 @@
 //! Integration tests for Plan 12 Item B (unsigned 32-bit values).
 
+#![allow(clippy::panic, clippy::unwrap_used)]
 use ecmar::{EcmaResult, Realm, VmConfig};
 
 fn run_console(source: &str, config: VmConfig, jit_enabled: bool) -> EcmaResult<String> {

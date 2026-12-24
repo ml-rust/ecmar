@@ -234,7 +234,7 @@ fn reg_bit(reg: u16) -> u64 {
 /// Returns `Some(u)` if `n` is an exact integer in `0x8000_0000..=0xffff_ffff`.
 #[inline]
 pub fn u32_const_value(n: f64) -> Option<u32> {
-    if n >= 2_147_483_648.0 && n <= 4_294_967_295.0 && n.trunc() == n {
+    if (2_147_483_648.0..=4_294_967_295.0).contains(&n) && n.trunc() == n {
         Some(n as u32)
     } else {
         None
@@ -330,9 +330,7 @@ fn find_wrapping_fusions(
                     {
                         Some((dst, false))
                     }
-                    OpCode::UShr { dst, a: oa, b: ob } if oa == tmp && ob == z => {
-                        Some((dst, true))
-                    }
+                    OpCode::UShr { dst, a: oa, b: ob } if oa == tmp && ob == z => Some((dst, true)),
                     _ => None,
                 }
                 && dst < 64
@@ -377,10 +375,7 @@ fn find_wrapping_fusions(
                         Some((dst, false))
                     }
                     OpCode::UShr { dst, a: oa, b: ob }
-                        if oa == tmp
-                            && ob < 64
-                            && ob != tmp
-                            && (known_zero & reg_bit(ob)) != 0 =>
+                        if oa == tmp && ob < 64 && ob != tmp && (known_zero & reg_bit(ob)) != 0 =>
                     {
                         Some((dst, true))
                     }
@@ -2018,9 +2013,12 @@ pub fn analyze(
 
         let writes_all = writes_i32 | writes_u32 | writes_f64 | writes_other;
 
-        let modified_i32_mask = writes_i32 & !writes_u32 & !writes_f64 & !writes_other & non_boxed_64;
-        let modified_u32_mask = writes_u32 & !writes_i32 & !writes_f64 & !writes_other & non_boxed_64;
-        let modified_f64_mask = writes_f64 & !writes_i32 & !writes_u32 & !writes_other & non_boxed_64;
+        let modified_i32_mask =
+            writes_i32 & !writes_u32 & !writes_f64 & !writes_other & non_boxed_64;
+        let modified_u32_mask =
+            writes_u32 & !writes_i32 & !writes_f64 & !writes_other & non_boxed_64;
+        let modified_f64_mask =
+            writes_f64 & !writes_i32 & !writes_u32 & !writes_other & non_boxed_64;
 
         // Registers marked live at `header` (e.g. by a conservative `EndFinally`
         // handler edge in a `for-of` loop) that have no definition before

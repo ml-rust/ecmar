@@ -1,9 +1,45 @@
 //! Integration tests for Plan 12 Item A (class fields and strict writes).
 
+#![allow(clippy::panic, clippy::unwrap_used)]
+
 use ecmar::{EcmaResult, Realm, VmConfig};
 
-const FIELDS_JS: &str = include_str!("../.agents/prep/12-repro/fields.js");
-const RO_WRITE_JS: &str = include_str!("../.agents/prep/12-repro/ro-write.js");
+const FIELDS_JS: &str = r#"function T(n,f){var r;try{r=f();}catch(e){r='!'+e.name;}console.log(n+' = '+r);}
+T('strict set getter-only own',()=>{'use strict';var o={get a(){return 1;}};o.a=2;return 'no throw';});
+T('strict set getter-only inherited cold',()=>{'use strict';var o=Object.create({get a(){return 1;}});o.a=2;return 'no throw '+Object.keys(o);});
+T('strict class getter only',()=>{class A{get x(){return 1;}s(){this.x=2;}}new A().s();return 'no throw';});
+T('field over setter',()=>{class A{set v(x){this.k=x;}}class B extends A{v=1;}return Object.keys(new B).join();});
+T('field over getter',()=>{class A{get v(){return 5;}}class B extends A{v=1;}var b=new B;return b.v+Object.keys(b).join();});
+T('field own accessor',()=>{class A{v=1;get v(){return 9;}}return new A().v;});
+T('field frozen proto',()=>{class A{}Object.freeze(Object.assign(A.prototype,{v:0}));class B extends A{v=1;}return new B().v;});
+T('computed field',()=>{var k='q';class A{set q(x){this.z=1;}}class B extends A{[k]=2;}return Object.keys(new B).join();});
+T('static field',()=>{class A{static set v(x){this.k=1;}}class B extends A{static v=1;}return Object.getOwnPropertyNames(B).includes('v');});
+T('field no init',()=>{class A{set v(x){this.k=1;}}class B extends A{v;}return Object.getOwnPropertyNames(new B).join();});
+T('sloppy getter-only',()=>{var o=Object.create({get a(){return 1;}});o.a=2;return o.a+Object.keys(o).join();});
+"#;
+
+const RO_WRITE_JS: &str = r#"function w(o,v){'use strict';try{o.a=v;}catch(e){return e.name;}return Object.prototype.hasOwnProperty.call(o,'a');}
+function T(n,mkp,change){var p=mkp(),r=[];for(var i=0;i<30;i++)w(Object.create(p),i);change(p);for(i=0;i<3;i++)r.push(w(Object.create(p),i));console.log(n,r.join());}
+var plain=()=>({a:1}),none=()=>({}),two=()=>Object.create({a:1}),R={value:1,writable:false,configurable:true};
+console.log('cold',w(Object.create(Object.freeze({a:1})),1));
+T('readonly after hot',plain,p=>Object.defineProperty(p,'a',R));
+T('new readonly after hot',none,p=>Object.defineProperty(p,'a',R));
+T('freeze after hot',plain,p=>Object.freeze(p));
+T('freeze grandparent',two,p=>Object.freeze(Object.getPrototypeOf(p)));
+T('readonly grandparent',two,p=>Object.defineProperty(Object.getPrototypeOf(p),'a',R));
+T('setter after hot',none,p=>Object.defineProperty(p,'a',{set(v){},configurable:true}));
+T('getter only after hot',none,p=>Object.defineProperty(p,'a',{get(){return 1;},configurable:true}));
+T('setter grandparent',()=>Object.create({}),p=>Object.defineProperty(Object.getPrototypeOf(p),'a',{set(v){},configurable:true}));
+T('setproto to readonly',none,p=>Object.setPrototypeOf(p,Object.freeze({a:1})));
+T('setproto to setter',none,p=>Object.setPrototypeOf(p,{set a(v){}}));
+T('proxy proto',none,p=>Object.setPrototypeOf(p,new Proxy({},{set(){return false;}})));
+T('shared proto swap',none,p=>{});
+(function(){var p1={},p2=Object.freeze({a:1});for(var i=0;i<30;i++)w(Object.create(p1),i);console.log('other proto readonly',w(Object.create(p2),1),w(Object.create(p1),1));})();
+(function(){class A{constructor(){this.v=1;}}for(var i=0;i<30;i++)new A;Object.defineProperty(A.prototype,'v',{set(x){this.k=x;},configurable:true});var o=new A;console.log('ctor field',Object.keys(o).join());})();
+(function(){class A{v=1;}for(var i=0;i<30;i++)new A;Object.defineProperty(A.prototype,'v',{set(x){this.k=x;},configurable:true});var o=new A;console.log('class field',Object.keys(o).join());})();
+(function(){function g(){return {v:1};}for(var i=0;i<30;i++)g();Object.defineProperty(Object.prototype,'v',{set(x){this.k=x;},configurable:true});console.log('literal',Object.keys(g()).join());delete Object.prototype.v;})();
+(function(){function g(a){a[a.length]=1;return a.length;}for(var i=0;i<30;i++)g([]);Object.defineProperty(Array.prototype,0,{set(x){},configurable:true});console.log('array index setter',g([]));delete Array.prototype[0];})();
+"#;
 
 const FIELDS_JS_EXPECTED: &str = "\
 strict set getter-only own = !TypeError
