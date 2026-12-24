@@ -308,13 +308,13 @@ fn lookup_to_string_tag(vm: &mut Vm, target: JsValue) -> EcmaResult<Option<Strin
 
 fn obj_proto_has_own_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let key_val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let key = to_property_key_throwing(vm, key_val)?;
+    let prim_key = to_property_key_primitive_throwing(vm, key_val)?;
     if this.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    has_own_key_impl(vm, this, key)
+    has_own_prim_key_impl(vm, this, prim_key)
 }
 
 pub(crate) fn obj_proto_to_string(
@@ -4153,7 +4153,7 @@ fn primitive_to_property_key(vm: &Vm, val: JsValue) -> String {
     vm.to_property_key(val).into_owned()
 }
 
-fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+fn to_property_key_primitive_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     if let Some(h) = val.as_handle()
         && is_object_like_handle(h)
     {
@@ -4182,7 +4182,7 @@ fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
                         "Cannot convert object to primitive value".into(),
                     ));
                 }
-                return Ok(primitive_to_property_key(vm, res));
+                return Ok(res);
             }
         }
         let to_string = vm.get_property(val, "toString")?;
@@ -4192,7 +4192,7 @@ fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
         {
             let res = vm.call_value(to_string, val, &[])?;
             if res.as_handle().is_none_or(|rh| !is_object_like_handle(rh)) {
-                return Ok(primitive_to_property_key(vm, res));
+                return Ok(res);
             }
         }
         let value_of = vm.get_property(val, "valueOf")?;
@@ -4202,15 +4202,25 @@ fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
         {
             let res = vm.call_value(value_of, val, &[])?;
             if res.as_handle().is_none_or(|rh| !is_object_like_handle(rh)) {
-                return Ok(primitive_to_property_key(vm, res));
+                return Ok(res);
             }
         }
         return Err(EcmaError::TypeError(
             "Cannot convert object to primitive value".into(),
         ));
     }
-    vm.record_symbol_description(val);
-    Ok(primitive_to_property_key(vm, val))
+    if val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+    {
+        vm.record_symbol_description(val);
+    }
+    Ok(val)
+}
+
+fn to_property_key_throwing(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    let prim = to_property_key_primitive_throwing(vm, val)?;
+    Ok(primitive_to_property_key(vm, prim))
 }
 
 fn obj_group_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -5046,48 +5056,76 @@ fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<Js
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let key = to_property_key_throwing(vm, key_val)?;
-    has_own_key_impl(vm, target, key)
+    let prim_key = to_property_key_primitive_throwing(vm, key_val)?;
+    has_own_prim_key_impl(vm, target, prim_key)
 }
 
-fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsValue> {
+fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> EcmaResult<JsValue> {
     let Some(h) = target.as_handle() else {
         return Ok(JsValue::from_bool(false));
     };
+    if h.kind() == HeapKind::Proxy {
+        let key_val = if prim_key
+            .as_handle()
+            .is_some_and(|kh| matches!(kh.kind(), HeapKind::String | HeapKind::Symbol))
+        {
+            prim_key
+        } else {
+            let key_owned = primitive_to_property_key(vm, prim_key);
+            vm.heap.alloc_string_from_key(&key_owned)?
+        };
+        let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
+        return Ok(JsValue::from_bool(!desc.is_undefined()));
+    }
+    let mut buf = [0u8; 64];
+    let key = vm.primitive_property_key_cow(prim_key, &mut buf);
+    let prop_key = vm.shapes.atoms.lookup_key(&key);
     let has = match h.kind() {
         HeapKind::Object => {
-            vm.heap.get_own_property(h, &key, &vm.shapes).is_some()
-                || (Some(h) == vm.global_this.as_handle() && vm.globals.contains_key(&key))
+            prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
+                || (Some(h) == vm.global_this.as_handle() && vm.globals.contains_key(key.as_ref()))
         }
         HeapKind::Array => {
-            if key == "length" {
+            if key.as_ref() == "length" {
                 true
-            } else if let Ok(idx) = key.parse::<usize>()
+            } else if let Some(crate::atom::PropertyKey::Index(idx)) = prop_key
                 && let Some(a) = vm.heap.array(h)
-                && idx < a.len()
-                && !a[idx].is_empty()
+                && (idx as usize) < a.len()
+                && !a[idx as usize].is_empty()
             {
                 true
             } else {
-                vm.array_props
-                    .get(&h)
-                    .copied()
-                    .is_some_and(|crate::vm::ArrayPropBag::Obj(bag)| {
-                        vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                    })
+                (vm.array_props_len > 0
+                    && prop_key.is_some_and(|k| {
+                        vm.array_props.get(&h).copied().is_some_and(
+                            |crate::vm::ArrayPropBag::Obj(bag)| {
+                                vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some()
+                            },
+                        )
+                    }))
                     || (vm.get_regexp_match(h).is_some()
                         && matches!(key.as_ref(), "index" | "input" | "groups"))
             }
         }
-        HeapKind::String => key == "length",
+        HeapKind::String => {
+            key.as_ref() == "length"
+                || matches!(prop_key, Some(crate::atom::PropertyKey::Index(idx))
+                    if (idx as usize) < vm.heap.str_utf16_len(h).unwrap_or(0))
+        }
         HeapKind::TypedArray => {
             let in_bag = vm.array_props_len > 0
-                && matches!(
-                    vm.array_props.get(&h),
-                    Some(&crate::vm::ArrayPropBag::Obj(bag))
-                        if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                );
-            if in_bag || key == "length" || key == "byteLength" || key == "buffer" {
+                && prop_key.is_some_and(|k| {
+                    matches!(
+                        vm.array_props.get(&h),
+                        Some(&crate::vm::ArrayPropBag::Obj(bag))
+                            if vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some()
+                    )
+                });
+            if in_bag
+                || key.as_ref() == "length"
+                || key.as_ref() == "byteLength"
+                || key.as_ref() == "buffer"
+            {
                 true
             } else if let Some(num_idx) = canonical_numeric_index_string(vm, &key) {
                 is_valid_integer_index(vm, h, num_idx).is_some()
@@ -5100,30 +5138,36 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
                 key.as_ref(),
                 "source" | "flags" | "ignoreCase" | "multiline" | "dotAll" | "global" | "lastIndex"
             ) || (vm.array_props_len > 0
-                && matches!(
-                    vm.array_props.get(&h),
-                    Some(&crate::vm::ArrayPropBag::Obj(bag))
-                        if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                ))
-        }
-        HeapKind::Symbol => key == "description",
-        HeapKind::ArrayBuffer => {
-            key == "byteLength"
-                || (vm.array_props_len > 0
-                    && matches!(
+                && prop_key.is_some_and(|k| {
+                    matches!(
                         vm.array_props.get(&h),
                         Some(&crate::vm::ArrayPropBag::Obj(bag))
-                            if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                    ))
+                            if vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some()
+                    )
+                }))
+        }
+        HeapKind::Symbol => key.as_ref() == "description",
+        HeapKind::ArrayBuffer => {
+            key.as_ref() == "byteLength"
+                || (vm.array_props_len > 0
+                    && prop_key.is_some_and(|k| {
+                        matches!(
+                            vm.array_props.get(&h),
+                            Some(&crate::vm::ArrayPropBag::Obj(bag))
+                                if vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some()
+                        )
+                    }))
         }
         HeapKind::Map | HeapKind::Set => {
-            key == "size"
+            key.as_ref() == "size"
                 || (vm.array_props_len > 0
-                    && matches!(
-                        vm.array_props.get(&h),
-                        Some(&crate::vm::ArrayPropBag::Obj(bag))
-                            if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                    ))
+                    && prop_key.is_some_and(|k| {
+                        matches!(
+                            vm.array_props.get(&h),
+                            Some(&crate::vm::ArrayPropBag::Obj(bag))
+                                if vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some()
+                        )
+                    }))
         }
         HeapKind::WeakMap
         | HeapKind::WeakSet
@@ -5134,19 +5178,22 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
         | HeapKind::Generator
         | HeapKind::Iterator => {
             vm.array_props_len > 0
-                && matches!(
-                    vm.array_props.get(&h),
-                    Some(&crate::vm::ArrayPropBag::Obj(bag))
-                        if vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
-                )
+                && prop_key.is_some_and(|k| {
+                    matches!(
+                        vm.array_props.get(&h),
+                        Some(&crate::vm::ArrayPropBag::Obj(bag))
+                            if vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some()
+                    )
+                })
         }
         HeapKind::Function => {
             let (props, has_proto) = match vm.heap.func(h) {
                 Some(f) => (f.props(), f.prototype().is_some() || f.has_lazy_proto()),
                 _ => (None, false),
             };
-            let in_bag =
-                props.is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
+            let in_bag = prop_key.is_some_and(|k| {
+                props.is_some_and(|p| vm.heap.get_own_property_key(p, k, &vm.shapes).is_some())
+            });
             in_bag
                 || match key.as_ref() {
                     "name" => !props.is_some_and(|p| {
@@ -5166,8 +5213,9 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
         HeapKind::NativeFn => match vm.heap.native_fn(h) {
             Some(id) => {
                 let bag = vm.native_props.get(&id.0).copied();
-                let in_bag =
-                    bag.is_some_and(|p| vm.heap.get_own_property(p, &key, &vm.shapes).is_some());
+                let in_bag = prop_key.is_some_and(|k| {
+                    bag.is_some_and(|p| vm.heap.get_own_property_key(p, k, &vm.shapes).is_some())
+                });
                 in_bag
                     || match key.as_ref() {
                         "name" => !bag.is_some_and(|p| {
@@ -5199,22 +5247,16 @@ fn has_own_key_impl(vm: &mut Vm, target: JsValue, key: String) -> EcmaResult<JsV
             }
             _ => false,
         },
-        HeapKind::Proxy => {
-            let key_owned = key;
-            let key_val = vm.heap.alloc_string_from_key(&key_owned)?;
-            let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
-            !desc.is_undefined()
-        }
         HeapKind::Promise => {
             if vm.array_props_len > 0
                 && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
             {
-                vm.heap.get_own_property(bag, &key, &vm.shapes).is_some()
+                prop_key.is_some_and(|k| vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some())
             } else {
                 false
             }
         }
-        HeapKind::BigInt | HeapKind::Context => false,
+        HeapKind::Proxy | HeapKind::BigInt | HeapKind::Context => false,
     };
     Ok(JsValue::from_bool(has))
 }

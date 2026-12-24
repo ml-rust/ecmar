@@ -5,7 +5,7 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::heap::CellRef;
 use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::state::{ArrayPropBag, NativeCallable, SYMBOL_KEY_PREFIX, Vm};
+use crate::vm::state::{ArrayPropBag, NativeCallable, SYMBOL_KEY_PREFIX, Vm, format_u64_stack};
 
 /// Hidden key in `array_props` storing logical length for sparse arrays.
 /// Uses `SYMBOL_KEY_PREFIX` so `own_keys` skips it automatically.
@@ -3796,14 +3796,15 @@ impl Vm {
                 self.get_proto_property(self.effective_builtin_proto(handle, ta_proto), obj, &name)
             }
             HeapKind::Object => {
-                let name = self.to_property_key(key);
+                let mut buf = [0u8; 64];
+                let name = self.primitive_property_key_cow(key, &mut buf);
+                let prop_key = self.shapes.atoms.lookup_key(&name);
                 let (own_slot, proto) = match self.heap.obj(handle) {
                     Some(o) => {
                         let slot = if let Some(dict) = o.dict() {
-                            dict.get_index_str(&self.shapes.atoms, &name)
-                                .map(|i| i as u32)
+                            prop_key.and_then(|k| dict.get_index(k).map(|i| i as u32))
                         } else {
-                            self.shapes.lookup(o.shape(), &name)
+                            prop_key.and_then(|k| self.shapes.lookup_key(o.shape(), k))
                         };
                         (slot, o.proto())
                     }
@@ -3817,8 +3818,19 @@ impl Vm {
                 {
                     return Ok(gval);
                 }
+                if proto.is_none() {
+                    return Ok(JsValue::undefined());
+                }
+                let mut call_buf = [0u8; 64];
+                if name.len() <= call_buf.len() {
+                    let len = name.len();
+                    call_buf[..len].copy_from_slice(name.as_bytes());
+                    if let Ok(st) = std::str::from_utf8(&call_buf[..len]) {
+                        return self.get_proto_property_keyed(proto, obj, st, prop_key);
+                    }
+                }
                 let owned = name.into_owned();
-                self.get_proto_property(proto, obj, &owned)
+                self.get_proto_property_keyed(proto, obj, &owned, prop_key)
             }
             HeapKind::Function | HeapKind::NativeFn => {
                 let name = self.to_property_key(key).into_owned();
@@ -3850,8 +3862,27 @@ impl Vm {
         if let Some(handle) = obj.as_handle()
             && handle.kind() == HeapKind::Object
         {
-            let name = self.to_property_key(key).into_owned();
-            if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &name) {
+            let mut key_buf = [0u8; 64];
+            let mut call_buf = [0u8; 64];
+            let owned_name;
+            let name: &str = {
+                let cow = self.primitive_property_key_cow(key, &mut key_buf);
+                if cow.len() <= call_buf.len() {
+                    let len = cow.len();
+                    call_buf[..len].copy_from_slice(cow.as_bytes());
+                    match std::str::from_utf8(&call_buf[..len]) {
+                        Ok(st) => st,
+                        Err(_) => {
+                            owned_name = cow.into_owned();
+                            &owned_name
+                        }
+                    }
+                } else {
+                    owned_name = cow.into_owned();
+                    &owned_name
+                }
+            };
+            if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, name) {
                 if !ok {
                     return Err(EcmaError::TypeError(format!(
                         "Cannot write to immutable ArrayBuffer{}",
@@ -3860,7 +3891,7 @@ impl Vm {
                 }
                 return Ok(());
             }
-            if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+            if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
                 if let Some(setter) = setter_opt {
                     let _ = self.call_value(setter, obj, &[val])?;
                     return Ok(());
@@ -3870,7 +3901,7 @@ impl Vm {
                     self.format_stack_suffix()
                 )));
             }
-            if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, &name) {
+            if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, name) {
                 let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
                 if !ok {
                     return Err(EcmaError::TypeError(format!(
@@ -3886,10 +3917,10 @@ impl Vm {
             };
             let own_desc = self
                 .heap
-                .get_property_descriptor(handle, &name, &self.shapes);
+                .get_property_descriptor(handle, name, &self.shapes);
             let can_write = match own_desc {
                 Some((_, desc)) => !frozen && desc.attrs.writable,
-                None => !frozen && extensible && !self.is_non_writable_for_set(handle, &name),
+                None => !frozen && extensible && !self.is_non_writable_for_set(handle, name),
             };
             if !can_write {
                 return Err(EcmaError::TypeError(format!(
@@ -3899,8 +3930,8 @@ impl Vm {
             }
             let _ = self
                 .heap
-                .set_property(handle, &name, val, &mut self.shapes)?;
-            self.sync_global_this_write(handle, &name, val);
+                .set_property(handle, name, val, &mut self.shapes)?;
+            self.sync_global_this_write(handle, name, val);
             if self.heap.obj(handle).is_some_and(|o| o.is_prototype()) {
                 self.on_proto_mutated(handle);
             }
@@ -3953,9 +3984,10 @@ impl Vm {
                 _ => false,
             };
             if is_hole {
-                let name = idx.to_string();
+                let mut buf = [0u8; 64];
+                let name = format_u64_stack(idx as u64, &mut buf);
                 let proto = self.effective_builtin_proto(handle, self.array_proto);
-                if let Some(setter_opt) = self.find_accessor_setter(proto, &name) {
+                if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
                         return Ok(());
@@ -4050,8 +4082,9 @@ impl Vm {
                 {
                     let idx = i as usize;
                     if self.effective_builtin_proto(handle, self.array_proto) != self.array_proto {
-                        let idx_str = idx.to_string();
-                        if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &idx_str)
+                        let mut buf = [0u8; 64];
+                        let idx_str = format_u64_stack(idx as u64, &mut buf);
+                        if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, idx_str)
                         {
                             if !ok && self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
@@ -4082,8 +4115,9 @@ impl Vm {
                 {
                     let idx = num as usize;
                     if self.effective_builtin_proto(handle, self.array_proto) != self.array_proto {
-                        let idx_str = idx.to_string();
-                        if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &idx_str)
+                        let mut buf = [0u8; 64];
+                        let idx_str = format_u64_stack(idx as u64, &mut buf);
+                        if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, idx_str)
                         {
                             if !ok && self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
@@ -4207,25 +4241,25 @@ impl Vm {
                 Ok(())
             }
             HeapKind::Object => {
+                let mut key_buf = [0u8; 64];
                 let mut stack_buf = [0u8; 64];
                 let owned_name;
-                let name: &str = if let Some(kh) = key.as_handle()
-                    && kh.kind() == HeapKind::String
-                    && let Some(s) = self.heap.flatten_string(kh)
-                    && s.len() <= stack_buf.len()
-                {
-                    let len = s.len();
-                    stack_buf[..len].copy_from_slice(s.as_bytes());
-                    match std::str::from_utf8(&stack_buf[..len]) {
-                        Ok(st) => st,
-                        Err(_) => {
-                            owned_name = self.to_property_key(key).into_owned();
-                            &owned_name
+                let name: &str = {
+                    let cow = self.primitive_property_key_cow(key, &mut key_buf);
+                    if cow.len() <= stack_buf.len() {
+                        let len = cow.len();
+                        stack_buf[..len].copy_from_slice(cow.as_bytes());
+                        match std::str::from_utf8(&stack_buf[..len]) {
+                            Ok(st) => st,
+                            Err(_) => {
+                                owned_name = cow.into_owned();
+                                &owned_name
+                            }
                         }
+                    } else {
+                        owned_name = cow.into_owned();
+                        &owned_name
                     }
-                } else {
-                    owned_name = self.to_property_key(key).into_owned();
-                    &owned_name
                 };
                 let skip_setter = name != "__proto__"
                     && Some(handle) != self.global_this.as_handle()
@@ -5326,8 +5360,74 @@ impl Vm {
         } else {
             raw_key
         };
-        let key_str = self.to_property_key(raw_key).into_owned();
-        let key = self.shapes.atoms.lookup_key(&key_str);
+        let proxy_hit = {
+            let mut buf = [0u8; 64];
+            let key_str = self.primitive_property_key_cow(raw_key, &mut buf);
+            let key = self.shapes.atoms.lookup_key(&key_str);
+            let mut cur = Some(handle);
+            let mut guard = 0usize;
+            let mut hit = None;
+            while let Some(h) = cur {
+                if guard > 64 {
+                    break;
+                }
+                guard += 1;
+                if h.kind() == HeapKind::Object
+                    && Some(h) == self.global_this.as_handle()
+                    && self.globals.contains_key(key_str.as_ref())
+                {
+                    return Ok(JsValue::from_bool(true));
+                }
+                if h.kind() == HeapKind::Function
+                    && key_str.as_ref() == "prototype"
+                    && self
+                        .heap
+                        .func(h)
+                        .is_some_and(|f| f.prototype().is_some() || f.has_lazy_proto())
+                {
+                    return Ok(JsValue::from_bool(true));
+                }
+                match self.own_property_of_handle(h, &key_str, key) {
+                    OwnPropLookup::Data { .. }
+                    | OwnPropLookup::Accessor { .. }
+                    | OwnPropLookup::VirtualName => return Ok(JsValue::from_bool(true)),
+                    OwnPropLookup::StopAbsent => return Ok(JsValue::from_bool(false)),
+                    OwnPropLookup::Proxy(ph) => {
+                        let owned = if raw_key.as_handle().is_some_and(|kh| {
+                            matches!(kh.kind(), HeapKind::String | HeapKind::Symbol)
+                        }) {
+                            None
+                        } else {
+                            Some(key_str.into_owned())
+                        };
+                        hit = Some((ph, owned));
+                        break;
+                    }
+                    OwnPropLookup::Absent => {
+                        cur = self.direct_proto_of_handle(h);
+                    }
+                }
+            }
+            hit
+        };
+        if let Some((ph, owned)) = proxy_hit {
+            let key_val = match owned {
+                Some(k) => self.heap.alloc_string_from_key(&k)?,
+                None => raw_key,
+            };
+            let has = crate::builtins::proxy_has(self, ph, key_val)?;
+            return Ok(JsValue::from_bool(has));
+        }
+        Ok(JsValue::from_bool(false))
+    }
+
+    /// Checks whether canonical array index `idx` exists on `handle` or its prototype chain
+    /// without allocating a string key.
+    #[inline]
+    pub(crate) fn has_property_index_unified(&self, handle: Handle, idx: u32) -> bool {
+        let key = PropertyKey::Index(idx);
+        let mut buf = [0u8; 64];
+        let mut idx_str: Option<&str> = None;
         let mut cur = Some(handle);
         let mut guard = 0usize;
         while let Some(h) = cur {
@@ -5335,49 +5435,52 @@ impl Vm {
                 break;
             }
             guard += 1;
-            if h.kind() == HeapKind::Object
-                && Some(h) == self.global_this.as_handle()
-                && self.globals.contains_key(key_str.as_str())
-            {
-                return Ok(JsValue::from_bool(true));
+            if h.kind() == HeapKind::Object {
+                match self.lookup_object_own_prop(h, Some(key)) {
+                    OwnPropLookup::Data { .. } | OwnPropLookup::Accessor { .. } => return true,
+                    OwnPropLookup::Absent => {
+                        cur = self.direct_proto_of_handle(h);
+                        continue;
+                    }
+                    _ => {}
+                }
             }
-            if h.kind() == HeapKind::Function
-                && key_str == "prototype"
-                && self
-                    .heap
-                    .func(h)
-                    .is_some_and(|f| f.prototype().is_some() || f.has_lazy_proto())
+            let name = match idx_str {
+                Some(s) => s,
+                None => {
+                    let s = format_u64_stack(u64::from(idx), &mut buf);
+                    idx_str = Some(s);
+                    s
+                }
+            };
+            if h.kind() == HeapKind::String
+                && (idx as usize) < self.heap.str_utf16_len(h).unwrap_or(0)
             {
-                return Ok(JsValue::from_bool(true));
+                return true;
             }
-            match self.own_property_of_handle(h, &key_str, key) {
+            match self.own_property_of_handle(h, name, Some(key)) {
                 OwnPropLookup::Data { .. }
                 | OwnPropLookup::Accessor { .. }
-                | OwnPropLookup::VirtualName => return Ok(JsValue::from_bool(true)),
-                OwnPropLookup::StopAbsent => return Ok(JsValue::from_bool(false)),
-                OwnPropLookup::Proxy(ph) => {
-                    let key_val = if raw_key
-                        .as_handle()
-                        .is_some_and(|kh| matches!(kh.kind(), HeapKind::String | HeapKind::Symbol))
-                    {
-                        raw_key
-                    } else {
-                        self.heap.alloc_string_from_key(&key_str)?
-                    };
-                    let has = crate::builtins::proxy_has(self, ph, key_val)?;
-                    return Ok(JsValue::from_bool(has));
-                }
+                | OwnPropLookup::VirtualName => return true,
+                OwnPropLookup::StopAbsent => return false,
+                OwnPropLookup::Proxy(ph) => match self.heap.proxy(ph) {
+                    Some(px) if !px.revoked => {
+                        cur = px.target.as_handle();
+                    }
+                    _ => return false,
+                },
                 OwnPropLookup::Absent => {
-                    cur = self.prototype_of_handle(h)?;
+                    cur = self.direct_proto_of_handle(h);
                 }
             }
         }
-        Ok(JsValue::from_bool(false))
+        false
     }
 
     /// Checks whether `key` exists on `obj` or its prototype chain (`in` operator).
     pub(crate) fn has_property(&self, obj: JsValue, key: JsValue) -> bool {
-        let key_str = self.to_property_key(key);
+        let mut buf = [0u8; 64];
+        let key_str = self.primitive_property_key_cow(key, &mut buf);
         self.has_property_str_unified(obj, &key_str)
     }
 

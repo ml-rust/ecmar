@@ -1423,8 +1423,18 @@ fn array_proto_has_index_in_range(vm: &Vm, start: usize, end: usize) -> bool {
     if start >= end || end.saturating_sub(start) > 256 {
         return false;
     }
-    let proto = JsValue::from_handle(proto_h);
-    (start..end).any(|idx| vm.has_property(proto, Vm::number_to_value(idx as f64)))
+    (start..end).any(|idx| {
+        if let Ok(i) = u32::try_from(idx)
+            && i <= crate::atom::MAX_ARRAY_INDEX
+        {
+            vm.has_property_index_unified(proto_h, i)
+        } else {
+            vm.has_property(
+                JsValue::from_handle(proto_h),
+                Vm::number_to_value(idx as f64),
+            )
+        }
+    })
 }
 
 const MAX_SAFE_LENGTH: f64 = 9_007_199_254_740_991.0;
@@ -1869,21 +1879,26 @@ fn arr_push(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     for arg in args {
         let mut handled_by_proto = false;
         if let Some(h) = array_handle(vm, this) {
-            let idx_str = len.to_string();
+            let mut idx_buf = [0u8; 64];
+            let idx_str = crate::vm::format_u64_stack(len as u64, &mut idx_buf);
+            let idx_key = u32::try_from(len)
+                .ok()
+                .filter(|&i| i <= crate::atom::MAX_ARRAY_INDEX)
+                .map(crate::atom::PropertyKey::Index);
             let has_own = match vm.heap.array(h) {
                 Some(a) => a.get(len).is_some_and(|v| !v.is_empty()),
                 _ => false,
             } || matches!(
                 vm.array_props.get(&h),
                 Some(&crate::vm::ArrayPropBag::Obj(bag))
-                    if vm.heap.get_own_property(bag, &idx_str, &vm.shapes).is_some()
+                    if idx_key.is_some_and(|k| vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some())
             );
             if !has_own {
                 let mut cur = vm.array_proto();
                 while let Some(proto_h) = cur {
                     if let Some((_, desc)) = vm
                         .heap
-                        .get_property_descriptor(proto_h, &idx_str, &vm.shapes)
+                        .get_property_descriptor(proto_h, idx_str, &vm.shapes)
                     {
                         match desc.kind {
                             crate::property::PropertyKind::Accessor { setter, .. } => {

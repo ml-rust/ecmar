@@ -28,7 +28,7 @@ pub(crate) use state::GcReason;
 pub(crate) use state::lookup_regexp_results_cache_slice;
 pub(crate) use state::{
     ArrayPropBag, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch, NativeCallable,
-    RegExpMatchMeta, SYMBOL_KEY_PREFIX,
+    RegExpMatchMeta, SYMBOL_KEY_PREFIX, format_u64_stack,
 };
 pub use state::{
     ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,

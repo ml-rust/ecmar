@@ -24,6 +24,125 @@ pub const DEFAULT_FUEL: u64 = 50_000_000;
 /// Internal prefix used to encode unique `Symbol` property keys without colliding with strings.
 pub(crate) const SYMBOL_KEY_PREFIX: &str = "\u{0001}__sym_";
 
+/// Formats a `u64` into the tail of `buf` without allocating.
+#[inline]
+pub(crate) fn format_u64_stack(mut n: u64, buf: &mut [u8; 64]) -> &str {
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+/// Formats an `i64` into the tail of `buf` without allocating.
+#[inline]
+pub(crate) fn format_i64_stack(n: i64, buf: &mut [u8; 64]) -> &str {
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    let mut pos = buf.len();
+    if mag == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+/// Formats an internal encoded symbol key into `buf` without allocating.
+#[inline]
+pub(crate) fn format_symbol_key_stack(id: u64, buf: &mut [u8; 64]) -> &str {
+    let prefix = SYMBOL_KEY_PREFIX.as_bytes();
+    let plen = prefix.len();
+    let mut mag = id;
+    let mut digits = [0u8; 20];
+    let mut dpos = digits.len();
+    if mag == 0 {
+        dpos -= 1;
+        digits[dpos] = b'0';
+    } else {
+        while mag > 0 {
+            dpos -= 1;
+            digits[dpos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    let dlen = digits.len() - dpos;
+    let total = plen + dlen;
+    buf[..plen].copy_from_slice(prefix);
+    buf[plen..total].copy_from_slice(&digits[dpos..]);
+    std::str::from_utf8(&buf[..total]).unwrap_or("")
+}
+
+/// Formats `NaN`, infinities, zero, and safe integers into `buf` without allocating.
+#[inline]
+pub(crate) fn format_js_f64_stack(f: f64, buf: &mut [u8; 64]) -> Option<&str> {
+    if f.is_nan() {
+        return Some("NaN");
+    }
+    if f.is_infinite() {
+        return Some(if f.is_sign_positive() {
+            "Infinity"
+        } else {
+            "-Infinity"
+        });
+    }
+    if f == 0.0 {
+        return Some("0");
+    }
+    if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
+        return Some(format_i64_stack(f as i64, buf));
+    }
+    None
+}
+
+/// Formats an arbitrary `f64` using ECMAScript number-to-string rules.
+pub(crate) fn format_js_f64_owned(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    if f == 0.0 {
+        return "0".into();
+    }
+    let abs = f.abs();
+    if !(1e-6..1e21).contains(&abs) {
+        let s = format!("{f:e}");
+        if let Some((mant, exp_str)) = s.split_once('e')
+            && let Ok(exp) = exp_str.parse::<i32>()
+        {
+            return if exp >= 0 {
+                format!("{mant}e+{exp}")
+            } else {
+                format!("{mant}e{exp}")
+            };
+        }
+        return s;
+    }
+    format!("{f}")
+}
+
 /// Default hotness threshold before promoting a function from Tier-0 to Tier-1.
 pub const DEFAULT_HOT_THRESHOLD: u32 = 16;
 
@@ -6893,6 +7012,44 @@ impl Vm {
             && let Some(sym) = self.heap.symbol(h)
         {
             return Cow::Owned(format!("{SYMBOL_KEY_PREFIX}{}", sym.id));
+        }
+        Cow::Owned(self.format_value(key))
+    }
+
+    /// Resolves a primitive property key into a borrowed `&str` or stack buffer `buf`
+    /// with zero heap allocations for flat strings, integers, booleans, nullish values,
+    /// and symbols.
+    #[inline]
+    pub(crate) fn primitive_property_key_cow<'a>(
+        &'a self,
+        key: JsValue,
+        buf: &'a mut [u8; 64],
+    ) -> Cow<'a, str> {
+        if let Some(s) = self.heap.as_str_key(key) {
+            return s;
+        }
+        if let Some(i) = key.as_int() {
+            return Cow::Borrowed(format_i64_stack(i64::from(i), buf));
+        }
+        if let Some(b) = key.as_bool() {
+            return Cow::Borrowed(if b { "true" } else { "false" });
+        }
+        if key.is_undefined() {
+            return Cow::Borrowed("undefined");
+        }
+        if key.is_null() {
+            return Cow::Borrowed("null");
+        }
+        if let Some(f) = key.as_f64() {
+            if let Some(s) = format_js_f64_stack(f, buf) {
+                return Cow::Borrowed(s);
+            }
+            return Cow::Owned(format_js_f64_owned(f));
+        }
+        if let Some(h) = key.as_handle()
+            && let Some(sym) = self.heap.symbol(h)
+        {
+            return Cow::Borrowed(format_symbol_key_stack(sym.id, buf));
         }
         Cow::Owned(self.format_value(key))
     }
