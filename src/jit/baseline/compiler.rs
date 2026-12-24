@@ -3233,7 +3233,7 @@ mod x86_64_impl {
         if proto
             .code
             .iter()
-            .any(|op| matches!(op, OpCode::HasWithProp { .. }))
+            .any(|op| matches!(op, OpCode::HasWithProp { .. } | OpCode::Throw { .. }))
         {
             return CompileOutcome::Unsupported;
         }
