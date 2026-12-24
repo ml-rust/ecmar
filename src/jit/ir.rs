@@ -27,19 +27,22 @@ pub enum WrappingOp {
     Mul,
 }
 
-/// Describes a fused `(a ± b) | 0` or `(a * b) | 0` bytecode sequence starting at `pc`.
+/// Describes a fused `(a ± b) | 0`, `(a ± b) >>> 0`, `(a * b) | 0`, or `(a * b) >>> 0`
+/// bytecode sequence starting at `pc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WrappingFusion {
     /// Wrapping operation (`Add`, `Sub`, or `Mul`).
     pub op: WrappingOp,
-    /// Destination register of the final `BitOr`.
+    /// Destination register of the final `BitOr` or `UShr`.
     pub dst: u16,
     /// Left operand register of the `Add`/`Sub`/`Mul`.
     pub a: u16,
     /// Right operand register of the `Add`/`Sub`/`Mul`.
     pub b: u16,
-    /// Exclusive end PC (`bitor_pc + 1`); instructions in `(pc + 1)..end_pc` are skipped.
+    /// Exclusive end PC (`bitor_or_ushr_pc + 1`); instructions in `(pc + 1)..end_pc` are skipped.
     pub end_pc: usize,
+    /// `true` for `>>> 0` (produces `u32` in `0..=4294967295`); `false` for `| 0` (produces `i32`).
+    pub unsigned: bool,
 }
 
 /// Maximum number of loop-invariant TypedArrays hoisted per `TypedLoop`.
@@ -70,12 +73,18 @@ pub struct TypedLoop {
     pub i32_mask: u64,
     /// Subset of `i32_mask` modified inside the loop body (must be re-boxed on loop exits).
     pub modified_i32_mask: u64,
+    /// Registers kept unboxed as `u32` (`0..=4294967295`) inside the loop (includes loop-invariant `u32`s).
+    pub u32_mask: u64,
+    /// Subset of `u32_mask` modified inside the loop body (must be re-boxed on loop exits).
+    pub modified_u32_mask: u64,
     /// Registers kept unboxed as `f64` inside the loop (includes loop-invariant `f64`s).
     pub f64_mask: u64,
     /// Subset of `f64_mask` modified inside the loop body (must be re-boxed on loop exits).
     pub modified_f64_mask: u64,
     /// Registers in `i32_mask` that are live entering `header` and need a pre-header guard.
     pub guard_i32_mask: u64,
+    /// Registers in `u32_mask` that are live entering `header` and need a pre-header guard.
+    pub guard_u32_mask: u64,
     /// Registers in `f64_mask` that are live entering `header` and need a pre-header guard.
     pub guard_f64_mask: u64,
     /// Subset of `modified_i32_mask` induction registers proven `< i32::MAX` before their sole `IncLocal`.
@@ -207,6 +216,8 @@ pub struct JitIrAnalysis {
     pub typed_loops: Vec<TypedLoop>,
     /// Union of `i32_mask` across all [`TypedLoop`]s.
     pub any_i32_mask: u64,
+    /// Union of `u32_mask` across all [`TypedLoop`]s.
+    pub any_u32_mask: u64,
     /// Union of `f64_mask` across all [`TypedLoop`]s.
     pub any_f64_mask: u64,
     /// Intra-block escape analysis & scalar replacement plan.
@@ -218,6 +229,16 @@ pub struct JitIrAnalysis {
 #[inline]
 fn reg_bit(reg: u16) -> u64 {
     if (reg as usize) < 64 { 1u64 << reg } else { 0 }
+}
+
+/// Returns `Some(u)` if `n` is an exact integer in `0x8000_0000..=0xffff_ffff`.
+#[inline]
+pub fn u32_const_value(n: f64) -> Option<u32> {
+    if n >= 2_147_483_648.0 && n <= 4_294_967_295.0 && n.trunc() == n {
+        Some(n as u32)
+    } else {
+        None
+    }
 }
 
 /// Collects every bytecode PC targeted by a jump, branch, exception handler, or OSR entry.
@@ -295,7 +316,7 @@ fn find_wrapping_fusions(
             && b < 64
             && !is_boxed(boxed_mask, tmp)
         {
-            // Try 3-op pattern: Add/Sub/Mul; LoadSmi 0; BitOr
+            // Try 3-op pattern: Add/Sub/Mul; LoadSmi 0; BitOr|UShr
             if pc + 2 < n
                 && !jump_targets.contains(&(pc + 1))
                 && !jump_targets.contains(&(pc + 2))
@@ -303,10 +324,19 @@ fn find_wrapping_fusions(
                 && z < 64
                 && z != tmp
                 && !is_boxed(boxed_mask, z)
-                && let OpCode::BitOr { dst, a: oa, b: ob } = code[pc + 2]
+                && let Some((dst, unsigned)) = match code[pc + 2] {
+                    OpCode::BitOr { dst, a: oa, b: ob }
+                        if (oa == tmp && ob == z) || (oa == z && ob == tmp) =>
+                    {
+                        Some((dst, false))
+                    }
+                    OpCode::UShr { dst, a: oa, b: ob } if oa == tmp && ob == z => {
+                        Some((dst, true))
+                    }
+                    _ => None,
+                }
                 && dst < 64
                 && !is_boxed(boxed_mask, dst)
-                && ((oa == tmp && ob == z) || (oa == z && ob == tmp))
             {
                 let live_after = live_at.get(pc + 3).copied().unwrap_or(0);
                 let tmp_dead = tmp == dst || (live_after & reg_bit(tmp)) == 0;
@@ -318,6 +348,7 @@ fn find_wrapping_fusions(
                         a,
                         b,
                         end_pc: pc + 3,
+                        unsigned,
                     });
                     known_zero &= !reg_bit(tmp);
                     known_zero &= !reg_bit(dst);
@@ -329,32 +360,50 @@ fn find_wrapping_fusions(
                 }
             }
 
-            // Try 2-op pattern: Add/Sub/Mul; BitOr with known-zero reg
+            // Try 2-op pattern: Add/Sub/Mul; BitOr|UShr with known-zero reg
             if pc + 1 < n
                 && !jump_targets.contains(&(pc + 1))
-                && let OpCode::BitOr { dst, a: oa, b: ob } = code[pc + 1]
+                && let Some((dst, unsigned)) = match code[pc + 1] {
+                    OpCode::BitOr { dst, a: oa, b: ob }
+                        if (oa == tmp
+                            && ob < 64
+                            && ob != tmp
+                            && (known_zero & reg_bit(ob)) != 0)
+                            || (ob == tmp
+                                && oa < 64
+                                && oa != tmp
+                                && (known_zero & reg_bit(oa)) != 0) =>
+                    {
+                        Some((dst, false))
+                    }
+                    OpCode::UShr { dst, a: oa, b: ob }
+                        if oa == tmp
+                            && ob < 64
+                            && ob != tmp
+                            && (known_zero & reg_bit(ob)) != 0 =>
+                    {
+                        Some((dst, true))
+                    }
+                    _ => None,
+                }
                 && dst < 64
                 && !is_boxed(boxed_mask, dst)
             {
-                let is_tmp_and_zero =
-                    (oa == tmp && ob < 64 && ob != tmp && (known_zero & reg_bit(ob)) != 0)
-                        || (ob == tmp && oa < 64 && oa != tmp && (known_zero & reg_bit(oa)) != 0);
-                if is_tmp_and_zero {
-                    let live_after = live_at.get(pc + 2).copied().unwrap_or(0);
-                    let tmp_dead = tmp == dst || (live_after & reg_bit(tmp)) == 0;
-                    if tmp_dead {
-                        fusions[pc] = Some(WrappingFusion {
-                            op: wop,
-                            dst,
-                            a,
-                            b,
-                            end_pc: pc + 2,
-                        });
-                        known_zero &= !reg_bit(tmp);
-                        known_zero &= !reg_bit(dst);
-                        pc += 2;
-                        continue;
-                    }
+                let live_after = live_at.get(pc + 2).copied().unwrap_or(0);
+                let tmp_dead = tmp == dst || (live_after & reg_bit(tmp)) == 0;
+                if tmp_dead {
+                    fusions[pc] = Some(WrappingFusion {
+                        op: wop,
+                        dst,
+                        a,
+                        b,
+                        end_pc: pc + 2,
+                        unsigned,
+                    });
+                    known_zero &= !reg_bit(tmp);
+                    known_zero &= !reg_bit(dst);
+                    pc += 2;
+                    continue;
                 }
             }
         }
@@ -1437,6 +1486,7 @@ pub fn analyze(
 
     let mut typed_loops = Vec::new();
     let mut any_i32_mask: u64 = 0;
+    let mut any_u32_mask: u64 = 0;
     let mut any_f64_mask: u64 = 0;
 
     for (back_pc, &op) in code.iter().enumerate() {
@@ -1642,9 +1692,11 @@ pub fn analyze(
         }
 
         let mut writes_i32: u64 = 0;
+        let mut writes_u32: u64 = 0;
         let mut writes_f64: u64 = 0;
         let mut writes_other: u64 = 0;
         let mut reads_i32_ctx: u64 = 0;
+        let mut reads_u32_ctx: u64 = 0;
         let mut reads_f64_ctx: u64 = 0;
         let mut reads_other_ctx: u64 = 0;
         let mut loop_moves: Vec<(u16, u16)> = Vec::new();
@@ -1654,7 +1706,11 @@ pub fn analyze(
             if let Some(fusion) = wrapping_i32_ops.get(pc).copied().flatten()
                 && fusion.end_pc <= back_pc + 1
             {
-                writes_i32 |= reg_bit(fusion.dst);
+                if fusion.unsigned {
+                    writes_u32 |= reg_bit(fusion.dst);
+                } else {
+                    writes_i32 |= reg_bit(fusion.dst);
+                }
                 reads_i32_ctx |= reg_bit(fusion.a) | reg_bit(fusion.b);
                 pc = fusion.end_pc;
                 continue;
@@ -1689,7 +1745,7 @@ pub fn analyze(
                     reads_i32_ctx |= reg_bit(src);
                 }
                 OpCode::UShr { dst, a, b } => {
-                    writes_other |= reg_bit(dst);
+                    writes_u32 |= reg_bit(dst);
                     reads_i32_ctx |= reg_bit(a) | reg_bit(b);
                 }
                 OpCode::Add { dst, a, b }
@@ -1705,8 +1761,12 @@ pub fn analyze(
                     reads_f64_ctx |= reg_bit(src);
                 }
                 OpCode::LoadConst { dst, idx } => {
-                    if matches!(proto.constants.get(idx as usize), Some(Constant::Number(_))) {
-                        writes_f64 |= reg_bit(dst);
+                    if let Some(Constant::Number(n)) = proto.constants.get(idx as usize) {
+                        if u32_const_value(*n).is_some() {
+                            writes_u32 |= reg_bit(dst);
+                        } else {
+                            writes_f64 |= reg_bit(dst);
+                        }
                     } else {
                         writes_other |= reg_bit(dst);
                     }
@@ -1754,7 +1814,7 @@ pub fn analyze(
                                 reads_i32_ctx |= reg_bit(key);
                             }
                             FAST_META_TA_U32 => {
-                                writes_other |= reg_bit(dst);
+                                writes_u32 |= reg_bit(dst);
                                 reads_i32_ctx |= reg_bit(key);
                             }
                             _ => {
@@ -1863,7 +1923,7 @@ pub fn analyze(
             let max_iters = loop_moves.len().min(8);
             for _ in 0..max_iters {
                 let mut changed = false;
-                let writes_all = writes_i32 | writes_f64 | writes_other;
+                let writes_all = writes_i32 | writes_u32 | writes_f64 | writes_other;
                 for &(dst, src) in &loop_moves {
                     let dbit = reg_bit(dst);
                     let sbit = reg_bit(src);
@@ -1871,19 +1931,30 @@ pub fn analyze(
                         continue;
                     }
                     let src_pure_f64 = ((writes_f64 & sbit) != 0
-                        && ((writes_i32 | writes_other) & sbit) == 0)
+                        && ((writes_i32 | writes_u32 | writes_other) & sbit) == 0)
                         || ((writes_all & sbit) == 0
                             && (reads_f64_ctx & sbit) != 0
-                            && ((reads_i32_ctx | reads_other_ctx) & sbit) == 0);
+                            && ((reads_i32_ctx | reads_u32_ctx | reads_other_ctx) & sbit) == 0);
+                    let src_pure_u32 = ((writes_u32 & sbit) != 0
+                        && ((writes_i32 | writes_f64 | writes_other) & sbit) == 0)
+                        || ((writes_all & sbit) == 0
+                            && (reads_u32_ctx & sbit) != 0
+                            && ((reads_i32_ctx | reads_f64_ctx | reads_other_ctx) & sbit) == 0);
                     let src_pure_i32 = ((writes_i32 & sbit) != 0
-                        && ((writes_f64 | writes_other) & sbit) == 0)
+                        && ((writes_u32 | writes_f64 | writes_other) & sbit) == 0)
                         || ((writes_all & sbit) == 0
                             && (reads_i32_ctx & sbit) != 0
-                            && ((reads_f64_ctx | reads_other_ctx) & sbit) == 0);
+                            && ((reads_u32_ctx | reads_f64_ctx | reads_other_ctx) & sbit) == 0);
                     if src_pure_f64 {
                         if (writes_f64 & dbit) == 0 || (reads_f64_ctx & sbit) == 0 {
                             writes_f64 |= dbit;
                             reads_f64_ctx |= sbit;
+                            changed = true;
+                        }
+                    } else if src_pure_u32 {
+                        if (writes_u32 & dbit) == 0 || (reads_u32_ctx & sbit) == 0 {
+                            writes_u32 |= dbit;
+                            reads_u32_ctx |= sbit;
                             changed = true;
                         }
                     } else if src_pure_i32
@@ -1900,23 +1971,32 @@ pub fn analyze(
             }
             for _ in 0..max_iters {
                 let mut changed = false;
-                let writes_all = writes_i32 | writes_f64 | writes_other;
+                let writes_all = writes_i32 | writes_u32 | writes_f64 | writes_other;
                 for &(dst, src) in &loop_moves {
                     let dbit = reg_bit(dst);
                     let sbit = reg_bit(src);
                     let src_pure_f64 = ((writes_f64 & sbit) != 0
-                        && ((writes_i32 | writes_other) & sbit) == 0)
+                        && ((writes_i32 | writes_u32 | writes_other) & sbit) == 0)
                         || ((writes_all & sbit) == 0
                             && (reads_f64_ctx & sbit) != 0
-                            && ((reads_i32_ctx | reads_other_ctx) & sbit) == 0);
+                            && ((reads_i32_ctx | reads_u32_ctx | reads_other_ctx) & sbit) == 0);
+                    let src_pure_u32 = ((writes_u32 & sbit) != 0
+                        && ((writes_i32 | writes_f64 | writes_other) & sbit) == 0)
+                        || ((writes_all & sbit) == 0
+                            && (reads_u32_ctx & sbit) != 0
+                            && ((reads_i32_ctx | reads_f64_ctx | reads_other_ctx) & sbit) == 0);
                     let src_pure_i32 = ((writes_i32 & sbit) != 0
-                        && ((writes_f64 | writes_other) & sbit) == 0)
+                        && ((writes_u32 | writes_f64 | writes_other) & sbit) == 0)
                         || ((writes_all & sbit) == 0
                             && (reads_i32_ctx & sbit) != 0
-                            && ((reads_f64_ctx | reads_other_ctx) & sbit) == 0);
-                    let conflict = ((writes_i32 & writes_f64) & dbit) != 0
+                            && ((reads_u32_ctx | reads_f64_ctx | reads_other_ctx) & sbit) == 0);
+                    let conflict = (((writes_i32 & writes_f64)
+                        | (writes_u32 & writes_f64)
+                        | (writes_i32 & writes_u32))
+                        & dbit)
+                        != 0
                         || (writes_other & (dbit | sbit)) != 0;
-                    if (!src_pure_f64 && !src_pure_i32) || conflict {
+                    if (!src_pure_f64 && !src_pure_u32 && !src_pure_i32) || conflict {
                         let prev_w = writes_other;
                         let prev_r = reads_other_ctx;
                         writes_other |= dbit;
@@ -1936,23 +2016,11 @@ pub fn analyze(
         // would deopt on the first iteration.
         writes_other |= string_valued_regs(proto, header, back_pc);
 
-        let writes_all = writes_i32 | writes_f64 | writes_other;
+        let writes_all = writes_i32 | writes_u32 | writes_f64 | writes_other;
 
-        let modified_i32_mask = writes_i32 & !writes_f64 & !writes_other & non_boxed_64;
-        let modified_f64_mask = writes_f64 & !writes_i32 & !writes_other & non_boxed_64;
-
-        let inv_i32 = (!writes_all)
-            & reads_i32_ctx
-            & !reads_f64_ctx
-            & !reads_other_ctx
-            & non_boxed_64
-            & live_header;
-        let inv_f64 = (!writes_all)
-            & reads_f64_ctx
-            & !reads_i32_ctx
-            & !reads_other_ctx
-            & non_boxed_64
-            & live_header;
+        let modified_i32_mask = writes_i32 & !writes_u32 & !writes_f64 & !writes_other & non_boxed_64;
+        let modified_u32_mask = writes_u32 & !writes_i32 & !writes_f64 & !writes_other & non_boxed_64;
+        let modified_f64_mask = writes_f64 & !writes_i32 & !writes_u32 & !writes_other & non_boxed_64;
 
         // Registers marked live at `header` (e.g. by a conservative `EndFinally`
         // handler edge in a `for-of` loop) that have no definition before
@@ -1963,7 +2031,16 @@ pub fn analyze(
         } else {
             (1u64 << proto.param_count) - 1
         };
+        let mut u32_const_before_header: u64 = 0;
         for &op in &code[..header] {
+            if let OpCode::LoadConst { dst, idx } = op
+                && let Some(Constant::Number(n)) = proto.constants.get(idx as usize)
+                && u32_const_value(*n).is_some()
+            {
+                u32_const_before_header |= reg_bit(dst);
+                defined_before_header |= reg_bit(dst);
+                continue;
+            }
             if let Some(d) = op_simple_def(op).or(match op {
                 OpCode::Call { dst, .. }
                 | OpCode::CallMethod { dst, .. }
@@ -1972,23 +2049,54 @@ pub fn analyze(
                 | OpCode::ConcatN { dst, .. } => Some(dst),
                 _ => None,
             }) {
+                u32_const_before_header &= !reg_bit(d);
                 defined_before_header |= reg_bit(d);
             }
         }
         let undef_live_at_header = live_header & !defined_before_header;
 
+        let inv_u32 = (!writes_all)
+            & (reads_u32_ctx | (reads_i32_ctx & u32_const_before_header))
+            & !reads_f64_ctx
+            & !reads_other_ctx
+            & non_boxed_64
+            & live_header;
+        let inv_i32 = (!writes_all)
+            & reads_i32_ctx
+            & !inv_u32
+            & !reads_f64_ctx
+            & !reads_other_ctx
+            & non_boxed_64
+            & live_header;
+        let inv_f64 = (!writes_all)
+            & reads_f64_ctx
+            & !reads_i32_ctx
+            & !reads_u32_ctx
+            & !reads_other_ctx
+            & non_boxed_64
+            & live_header;
+
         // Disjoint invariant.
-        let i32_mask =
-            (modified_i32_mask | inv_i32) & !(modified_f64_mask | inv_f64) & !undef_live_at_header;
-        let f64_mask = (modified_f64_mask | inv_f64) & !i32_mask & !undef_live_at_header;
+        let i32_mask = (modified_i32_mask | inv_i32)
+            & !(modified_u32_mask | inv_u32)
+            & !(modified_f64_mask | inv_f64)
+            & !undef_live_at_header;
+        let u32_mask = (modified_u32_mask | inv_u32)
+            & !i32_mask
+            & !(modified_f64_mask | inv_f64)
+            & !undef_live_at_header;
+        let f64_mask =
+            (modified_f64_mask | inv_f64) & !i32_mask & !u32_mask & !undef_live_at_header;
         let modified_i32_mask = modified_i32_mask & i32_mask;
+        let modified_u32_mask = modified_u32_mask & u32_mask;
         let modified_f64_mask = modified_f64_mask & f64_mask;
 
-        if modified_i32_mask == 0 && modified_f64_mask == 0 {
+        if modified_i32_mask == 0 && modified_u32_mask == 0 && modified_f64_mask == 0 {
             continue;
         }
 
         let guard_i32_mask = i32_mask & live_header;
+        let guard_u32_mask = u32_mask & live_header;
         let guard_f64_mask = f64_mask & live_header;
         let no_overflow_inc_mask = compute_no_overflow_inc_mask(
             code,
@@ -2095,15 +2203,19 @@ pub fn analyze(
         }
 
         any_i32_mask |= i32_mask;
+        any_u32_mask |= u32_mask;
         any_f64_mask |= f64_mask;
         typed_loops.push(TypedLoop {
             header,
             back_pc,
             i32_mask,
             modified_i32_mask,
+            u32_mask,
+            modified_u32_mask,
             f64_mask,
             modified_f64_mask,
             guard_i32_mask,
+            guard_u32_mask,
             guard_f64_mask,
             no_overflow_inc_mask,
             bce_iv,
@@ -2115,6 +2227,7 @@ pub fn analyze(
         wrapping_i32_ops,
         typed_loops,
         any_i32_mask,
+        any_u32_mask,
         any_f64_mask,
         virtual_allocs,
         object_literal_inits,
