@@ -6,7 +6,9 @@ use crate::modules::ModuleLoader;
 use crate::property::{HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
-use crate::vm::{ConsoleEntry, HostFn, HostMethodFn, OptFnCodeSize, Vm, VmConfig, VmStats};
+use crate::vm::{
+    ConsoleEntry, HostFn, HostMethodFn, OptFnCodeSize, RealmId, Vm, VmConfig, VmStats,
+};
 pub use crate::vm::{FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec};
 
 /// A JavaScript environment with its own global variables and heap.
@@ -66,6 +68,76 @@ impl Realm {
     /// [`EcmaError`] if parsing, compilation, or evaluation fails.
     pub fn eval_with_phase(&mut self, source: &str) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.vm.eval_source_with_phase(source)
+    }
+
+    /// Returns the identifier of the currently active realm.
+    #[inline]
+    pub fn current_realm(&self) -> RealmId {
+        self.vm.current_realm()
+    }
+
+    /// Creates a new isolated realm sharing this VM's heap, shapes, and caches.
+    pub fn create_realm(&mut self) -> EcmaResult<RealmId> {
+        self.vm.create_realm()
+    }
+
+    /// Detaches and schedules reclamation of `id`. Returns `false` if invalid or root.
+    pub fn drop_realm(&mut self, id: RealmId) -> bool {
+        self.vm.drop_realm(id)
+    }
+
+    /// Runs `f` with `id` installed as the current realm, restoring the previous realm on exit.
+    pub fn with_realm<R>(
+        &mut self,
+        id: RealmId,
+        f: impl FnOnce(&mut Vm) -> EcmaResult<R>,
+    ) -> EcmaResult<R> {
+        self.vm.with_realm(id, f)
+    }
+
+    /// Evaluates `source` inside realm `id`.
+    pub fn eval_in_realm(&mut self, id: RealmId, source: &str) -> EcmaResult<JsValue> {
+        self.vm.eval_in_realm(id, source)
+    }
+
+    /// Evaluates `source` inside realm `id`, reporting the [`EvalPhase`] on failure.
+    pub fn eval_in_realm_with_phase(
+        &mut self,
+        id: RealmId,
+        source: &str,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.vm.eval_in_realm_with_phase(id, source)
+    }
+
+    /// Stores opaque host data typed as `T` on realm `id`. Returns `false` if unavailable.
+    pub fn set_realm_data<T: std::any::Any + 'static>(&mut self, id: RealmId, data: T) -> bool {
+        self.vm.set_realm_data(id, data)
+    }
+
+    /// Returns a shared reference to the host data stored on realm `id`, if present and typed `T`.
+    pub fn realm_data<T: std::any::Any + 'static>(&self, id: RealmId) -> Option<&T> {
+        self.vm.realm_data::<T>(id)
+    }
+
+    /// Returns a mutable reference to the host data stored on realm `id`, if present and typed `T`.
+    pub fn realm_data_mut<T: std::any::Any + 'static>(&mut self, id: RealmId) -> Option<&mut T> {
+        self.vm.realm_data_mut::<T>(id)
+    }
+
+    /// Returns the global object of realm `id`, or `None` if `id` is not live.
+    #[inline]
+    pub fn realm_global(&self, id: RealmId) -> Option<JsValue> {
+        self.vm.realm_global(id)
+    }
+
+    /// Returns the persistent global proxy object for realm `id`.
+    pub fn global_proxy(&mut self, id: RealmId) -> EcmaResult<JsValue> {
+        self.vm.global_proxy(id)
+    }
+
+    /// Re-targets `proxy` to delegate to `new_realm` while keeping its identity stable.
+    pub fn navigate_global_proxy(&mut self, proxy: JsValue, new_realm: RealmId) -> EcmaResult<()> {
+        self.vm.navigate_global_proxy(proxy, new_realm)
     }
 
     /// Installs or clears the host [`ModuleLoader`] for ES module imports.

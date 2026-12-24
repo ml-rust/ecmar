@@ -22,6 +22,33 @@ pub(crate) use super::frame::{
 /// Default cooperative fuel budget (50 million loop/call ticks).
 pub const DEFAULT_FUEL: u64 = 50_000_000;
 
+/// Generational identifier for a JS realm inside a [`Vm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RealmId {
+    pub(crate) index: u32,
+    pub(crate) generation: u32,
+}
+
+impl RealmId {
+    /// The initial root realm created with the `Vm`.
+    pub const ROOT: Self = Self {
+        index: 0,
+        generation: 0,
+    };
+
+    /// Slot index of this realm.
+    #[inline]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Generation counter preventing stale IDs from aliasing reused slots.
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
 /// Internal prefix used to encode unique `Symbol` property keys without colliding with strings.
 pub(crate) const SYMBOL_KEY_PREFIX: &str = "\u{0001}__sym_";
 
@@ -3059,6 +3086,97 @@ impl Vm {
         source: &str,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.eval_source_with_kind_and_phase(source, ScriptCacheKind::Script)
+    }
+
+    /// Returns the identifier of the currently active realm.
+    #[inline]
+    pub fn current_realm(&self) -> RealmId {
+        RealmId::ROOT
+    }
+
+    /// Creates a new isolated realm sharing this VM's heap, shapes, and caches.
+    pub fn create_realm(&mut self) -> EcmaResult<RealmId> {
+        Err(EcmaError::TypeError(
+            "multi-realm not yet implemented".into(),
+        ))
+    }
+
+    /// Detaches and schedules reclamation of `id`. Returns `false` if invalid or root.
+    pub fn drop_realm(&mut self, _id: RealmId) -> bool {
+        false
+    }
+
+    /// Runs `f` with `id` installed as the current realm, restoring the previous realm on exit.
+    pub fn with_realm<R>(
+        &mut self,
+        id: RealmId,
+        f: impl FnOnce(&mut Self) -> EcmaResult<R>,
+    ) -> EcmaResult<R> {
+        if id == RealmId::ROOT {
+            f(self)
+        } else {
+            Err(EcmaError::TypeError("unknown realm".into()))
+        }
+    }
+
+    /// Evaluates `source` inside realm `id`.
+    pub fn eval_in_realm(&mut self, id: RealmId, source: &str) -> EcmaResult<JsValue> {
+        self.with_realm(id, |vm| vm.eval_source(source))
+    }
+
+    /// Evaluates `source` inside realm `id`, reporting the [`EvalPhase`] on failure.
+    pub fn eval_in_realm_with_phase(
+        &mut self,
+        id: RealmId,
+        source: &str,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        if id == RealmId::ROOT {
+            self.eval_source_with_phase(source)
+        } else {
+            Err((
+                EvalPhase::Runtime,
+                EcmaError::TypeError("unknown realm".into()),
+            ))
+        }
+    }
+
+    /// Stores opaque host data typed as `T` on realm `id`. Returns `false` if unavailable.
+    pub fn set_realm_data<T: std::any::Any + 'static>(&mut self, _id: RealmId, _data: T) -> bool {
+        false
+    }
+
+    /// Returns a shared reference to the host data stored on realm `id`, if present and typed `T`.
+    pub fn realm_data<T: std::any::Any + 'static>(&self, _id: RealmId) -> Option<&T> {
+        None
+    }
+
+    /// Returns a mutable reference to the host data stored on realm `id`, if present and typed `T`.
+    pub fn realm_data_mut<T: std::any::Any + 'static>(&mut self, _id: RealmId) -> Option<&mut T> {
+        None
+    }
+
+    /// Returns the global object of realm `id`, or `None` if `id` is not live.
+    #[inline]
+    pub fn realm_global(&self, id: RealmId) -> Option<JsValue> {
+        if id == RealmId::ROOT {
+            Some(self.global_this)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the persistent global proxy object for realm `id`.
+    pub fn global_proxy(&mut self, _id: RealmId) -> EcmaResult<JsValue> {
+        Err(EcmaError::TypeError(
+            "global_proxy not yet implemented".into(),
+        ))
+    }
+
+    /// Re-targets `proxy` to delegate to `new_realm` while keeping its identity stable.
+    pub fn navigate_global_proxy(&mut self, _proxy: JsValue, _new_realm: RealmId) -> EcmaResult<()> {
+        Err(EcmaError::TypeError(
+            "navigate_global_proxy not yet implemented".into(),
+        ))
     }
 
     /// Returns `true` if the script body starts with a `"use strict"` directive.
