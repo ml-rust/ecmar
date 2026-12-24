@@ -567,8 +567,8 @@ impl Vm {
                 if ic_idx != u16::MAX
                     && let Some(b) = bag
                     && obj.as_handle() == Some(b)
-                    && let Some(shape) =
-                        self.heap.obj(b).filter(|o| !o.is_dict()).map(|o| o.shape())
+                    && let Some((shape, slot, _attrs)) =
+                        self.heap.private_slot(b, key, &self.shapes)
                     && let Some(gh) = g.as_handle()
                     && let Some(getter_proto_id) = match self.heap.cell(gh) {
                         Some(CellRef::Function(f))
@@ -589,9 +589,9 @@ impl Vm {
                         receiver_shape: shape,
                         expected_proto: None,
                         proto_shape: None,
-                        holder_handle: gh,
-                        holder_slot: 0,
-                        getter: Some(g),
+                        holder_handle: Handle::new(HeapKind::Object, 0),
+                        holder_slot: slot,
+                        getter: None,
                         getter_proto_id: Some(getter_proto_id),
                         getter_has_context,
                         fast_getter_id: None,
@@ -757,8 +757,8 @@ impl Vm {
                 if ic_idx != u16::MAX
                     && let Some(b) = bag
                     && obj.as_handle() == Some(b)
-                    && let Some(shape) =
-                        self.heap.obj(b).filter(|o| !o.is_dict()).map(|o| o.shape())
+                    && let Some((shape, slot, _attrs)) =
+                        self.heap.private_slot(b, key, &self.shapes)
                     && let Some(setter_proto_id) =
                         match s.as_handle().and_then(|h| self.heap.cell(h)) {
                             Some(CellRef::Function(f))
@@ -775,7 +775,8 @@ impl Vm {
                     let ic_entry = crate::ic::ProtoSetterIcEntry {
                         receiver_shape: shape,
                         expected_proto: None,
-                        setter: s,
+                        holder_slot: slot,
+                        setter: JsValue::undefined(),
                         setter_proto_id: Some(setter_proto_id),
                         cell: None,
                     };

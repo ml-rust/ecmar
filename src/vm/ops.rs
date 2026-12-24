@@ -1054,6 +1054,7 @@ impl Vm {
         let entry = crate::ic::ProtoSetterIcEntry {
             receiver_shape,
             expected_proto,
+            holder_slot: 0,
             setter,
             setter_proto_id,
             cell: self.validity_cell_guard_for(expected_proto),
@@ -3311,7 +3312,12 @@ impl Vm {
                 }
                 if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
                     if let Some(setter) = setter_opt {
-                        if !is_dict {
+                        if !is_dict
+                            && self
+                                .heap
+                                .get_own_property(handle, name, &self.shapes)
+                                .is_none()
+                        {
                             self.record_proto_setter_ic(shape, obj_proto, setter, proto_id, ic_idx);
                         }
                         #[cfg(feature = "jit")]

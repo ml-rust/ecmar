@@ -5248,7 +5248,11 @@ impl Heap {
             )));
         }
         let stored_val = if attrs.is_accessor() {
-            JsValue::undefined()
+            match (pair.getter, pair.setter) {
+                (Some(g), None) => g,
+                (None, Some(s)) => s,
+                _ => JsValue::undefined(),
+            }
         } else {
             value
         };
@@ -5569,6 +5573,13 @@ impl Heap {
         }
         let slot = shapes.lookup_key(ShapeId(self.gc.shape(cell)), key)?;
         arena_store::read_obj_slot(&self.gc, cell, slot)
+    }
+
+    /// Returns the accessor pair stored at `(cell, slot)`, if any.
+    #[inline]
+    #[cfg(feature = "jit")]
+    pub(crate) fn get_accessor(&self, cell: u32, slot: u32) -> Option<AccessorPair> {
+        self.tables.get_accessor(cell, slot)
     }
 
     /// Returns the underlying arena for read-only inspection (e.g. retaining-path BFS).

@@ -1251,6 +1251,7 @@ struct HelperSigs {
     make_closure: SigRef,
     load_new_target: SigRef,
     has_private: SigRef,
+    load_private_accessor: SigRef,
     runtime_op: SigRef,
     construct: SigRef,
     iterator_next: SigRef,
@@ -1420,6 +1421,10 @@ impl HelperSigs {
             )),
             has_private: builder.import_signature(mk(
                 &[ptr_ty, types::I64, types::I32, types::I32, types::I32],
+                types::I64,
+            )),
+            load_private_accessor: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I32, types::I32],
                 types::I64,
             )),
             runtime_op: builder.import_signature(mk(

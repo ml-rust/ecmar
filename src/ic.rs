@@ -354,6 +354,8 @@ pub struct ProtoSetterIcEntry {
     pub receiver_shape: ShapeId,
     /// Expected direct prototype handle of the receiver.
     pub expected_proto: Option<Handle>,
+    /// Slot index inside the receiver for private accessor setters (`0` for public proto setters).
+    pub holder_slot: u32,
     /// Setter function value to invoke on cache hit.
     pub setter: JsValue,
     /// Prototype id of `setter` when it is an unbound, non-async, non-generator JS function.
@@ -702,6 +704,10 @@ impl PropertyIc {
                     || (existing.expected_proto.is_none()
                         && existing.proto_shape.is_some()
                         && existing.proto_shape == entry.proto_shape))
+                && (entry.expected_proto.is_some()
+                    || entry.proto_shape.is_some()
+                    || (existing.holder_slot == entry.holder_slot
+                        && existing.getter_proto_id == entry.getter_proto_id))
             {
                 if *existing == entry {
                     return false;
@@ -781,6 +787,9 @@ impl PropertyIc {
             if let Some(existing) = slot
                 && existing.receiver_shape == entry.receiver_shape
                 && existing.expected_proto == entry.expected_proto
+                && (entry.expected_proto.is_some()
+                    || (existing.holder_slot == entry.holder_slot
+                        && existing.setter_proto_id == entry.setter_proto_id))
             {
                 if *existing == entry {
                     return false;

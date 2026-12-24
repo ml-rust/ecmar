@@ -1015,7 +1015,7 @@ fn emit_private(
             Private::Get { .. } => {
                 for slot in &full.proto_entries()[..full.proto_count()] {
                     if let Some(e) = slot.as_ref()
-                        && e.getter.is_some()
+                        && e.expected_proto.is_none()
                         && e.getter_proto_id.is_some()
                     {
                         priv_getter_entries.push(e.clone());
@@ -1025,6 +1025,7 @@ fn emit_private(
             Private::Set { .. } => {
                 for slot in &full.setter_entries()[..full.setter_count()] {
                     if let Some(e) = slot.as_ref()
+                        && e.expected_proto.is_none()
                         && e.setter_proto_id.is_some()
                     {
                         priv_setter_entries.push(e.clone());
@@ -1129,23 +1130,57 @@ fn emit_private(
             builder.switch_to_block(next_check);
         }
         for entry in &priv_getter_entries {
-            if let Some(getter_val) = entry.getter
-                && let Some(g_pid) = entry.getter_proto_id
-            {
+            if let Some(g_pid) = entry.getter_proto_id {
                 let shape_ok = builder.ins().icmp_imm_s(
                     IntCC::Equal,
                     shape,
                     i64::from(entry.receiver_shape.0 as i32),
                 );
+                let in_range = builder.ins().icmp_imm_s(
+                    IntCC::UnsignedGreaterThan,
+                    slot_len,
+                    i64::from(entry.holder_slot),
+                );
+                let hit = builder.ins().band(shape_ok, in_range);
                 let hit_block = builder.create_block();
                 let next_check = builder.create_block();
-                builder
-                    .ins()
-                    .brif(shape_ok, hit_block, &[], next_check, &[]);
+                builder.ins().brif(hit, hit_block, &[], next_check, &[]);
                 builder.switch_to_block(hit_block);
-                let callee_v = builder
-                    .ins()
-                    .iconst(types::I64, getter_val.to_bits() as i64);
+                let slot =
+                    emit_arena_slot_addr(builder, state, cell_off, hdr, entry.holder_slot, slow);
+                let slot_val =
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+                let is_undef = builder.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    slot_val,
+                    crate::value::JsValue::undefined().to_bits() as i64,
+                );
+                let load_slow = builder.create_block();
+                let call_blk = builder.create_block();
+                builder.append_block_param(call_blk, types::I64);
+                builder.ins().brif(
+                    is_undef,
+                    load_slow,
+                    &[],
+                    call_blk,
+                    &[BlockArg::Value(slot_val)],
+                );
+                builder.switch_to_block(load_slow);
+                let fn_ptr =
+                    state.load_helper_fn(builder, offset_of!(JitHelpers, load_private_accessor));
+                let slot_idx_v = imm32(builder, entry.holder_slot);
+                let is_setter_v = imm32(builder, 0);
+                let inst = builder.ins().call_indirect(
+                    state.sigs.load_private_accessor,
+                    fn_ptr,
+                    &[state.ctx_ptr, obj_v, slot_idx_v, is_setter_v],
+                );
+                let loaded = *builder.inst_results(inst).first()?;
+                builder.ins().jump(call_blk, &[BlockArg::Value(loaded)]);
+                builder.switch_to_block(call_blk);
+                let callee_v = builder.block_params(call_blk)[0];
                 emit_direct_call_sequence(
                     builder,
                     state,
@@ -1169,15 +1204,57 @@ fn emit_private(
                         shape,
                         i64::from(entry.receiver_shape.0 as i32),
                     );
+                    let in_range = builder.ins().icmp_imm_s(
+                        IntCC::UnsignedGreaterThan,
+                        slot_len,
+                        i64::from(entry.holder_slot),
+                    );
+                    let hit = builder.ins().band(shape_ok, in_range);
                     let hit_block = builder.create_block();
                     let next_check = builder.create_block();
-                    builder
-                        .ins()
-                        .brif(shape_ok, hit_block, &[], next_check, &[]);
+                    builder.ins().brif(hit, hit_block, &[], next_check, &[]);
                     builder.switch_to_block(hit_block);
-                    let callee_v = builder
-                        .ins()
-                        .iconst(types::I64, entry.setter.to_bits() as i64);
+                    let slot = emit_arena_slot_addr(
+                        builder,
+                        state,
+                        cell_off,
+                        hdr,
+                        entry.holder_slot,
+                        slow,
+                    );
+                    let slot_val =
+                        builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+                    let is_undef = builder.ins().icmp_imm_s(
+                        IntCC::Equal,
+                        slot_val,
+                        crate::value::JsValue::undefined().to_bits() as i64,
+                    );
+                    let load_slow = builder.create_block();
+                    let call_blk = builder.create_block();
+                    builder.append_block_param(call_blk, types::I64);
+                    builder.ins().brif(
+                        is_undef,
+                        load_slow,
+                        &[],
+                        call_blk,
+                        &[BlockArg::Value(slot_val)],
+                    );
+                    builder.switch_to_block(load_slow);
+                    let fn_ptr = state
+                        .load_helper_fn(builder, offset_of!(JitHelpers, load_private_accessor));
+                    let slot_idx_v = imm32(builder, entry.holder_slot);
+                    let is_setter_v = imm32(builder, 1);
+                    let inst = builder.ins().call_indirect(
+                        state.sigs.load_private_accessor,
+                        fn_ptr,
+                        &[state.ctx_ptr, obj_v, slot_idx_v, is_setter_v],
+                    );
+                    let loaded = *builder.inst_results(inst).first()?;
+                    builder.ins().jump(call_blk, &[BlockArg::Value(loaded)]);
+                    builder.switch_to_block(call_blk);
+                    let callee_v = builder.block_params(call_blk)[0];
                     emit_direct_call_sequence(
                         builder,
                         state,

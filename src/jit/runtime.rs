@@ -469,6 +469,8 @@ pub struct JitHelpers {
     pub load_new_target: extern "C" fn(*mut JitContext) -> u64,
     /// Evaluates `#name in obj`: `(obj, name_idx, ic_idx, pc)`.
     pub has_private: extern "C" fn(*mut JitContext, u64, u32, u32, u32) -> u64,
+    /// Loads a private accessor's getter/setter closure: `(obj, slot, is_setter)`.
+    pub load_private_accessor: extern "C" fn(*mut JitContext, u64, u32, u32) -> u64,
     /// Runs a [`RuntimeOp`]: `(op, imm, a, b, pc)`.
     pub runtime_op: extern "C" fn(*mut JitContext, u32, u32, u64, u64, u32) -> u64,
     /// Evaluates `new`: `(callee, args_ptr, argc, pc)`.
@@ -551,6 +553,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     make_closure: jit_make_closure,
     load_new_target: jit_load_new_target,
     has_private: jit_has_private,
+    load_private_accessor: jit_load_private_accessor,
     runtime_op: jit_runtime_op,
     construct: jit_construct,
     iterator_next: jit_iterator_next,
@@ -867,6 +870,39 @@ fn with_ctx_vm_op<R>(
         }
         res
     })
+}
+
+/// Loads a private accessor's getter (`is_setter == 0`) or setter (`is_setter != 0`)
+/// directly from the object's side table without allocating or throwing.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_load_private_accessor(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    slot: u32,
+    is_setter: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` stay live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: the JIT never holds a Rust reference to `Vm` across a helper call.
+    let vm = unsafe { &*vm_ptr };
+    let Some(handle) = JsValue::from_bits(obj_bits).as_handle() else {
+        return JsValue::undefined().to_bits();
+    };
+    let Some(pair) = vm.heap.get_accessor(handle.index(), slot) else {
+        return JsValue::undefined().to_bits();
+    };
+    let val = if is_setter == 0 {
+        pair.getter
+    } else {
+        pair.setter
+    };
+    val.unwrap_or_else(JsValue::undefined).to_bits()
 }
 
 /// Reads a private member (`#name`) and records the site's inline cache.
