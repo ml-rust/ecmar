@@ -610,6 +610,13 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
         let info = Arc::new(RegExpInfo {
             groups: named_groups(vm, source),
             anchored: std::sync::OnceLock::new(),
+            fast: crate::builtins::regexp_fast::FastMatcher::compile(
+                source,
+                ignore_case,
+                multiline,
+                sticky,
+                parsed.unicode_sets,
+            ),
         });
         if vm.regex_cache.len() < REGEX_CACHE_LIMIT {
             vm.regex_cache

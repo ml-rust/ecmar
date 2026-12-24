@@ -1798,6 +1798,8 @@ pub struct RegExpInfo {
     /// Start-anchored matcher for sticky use, built on first use. Holds `None` when the
     /// pattern reads text before the match start and so cannot run on a suffix.
     pub anchored: std::sync::OnceLock<Option<std::sync::Arc<regexr::Regex>>>,
+    /// Specialized matcher for anchored char-class patterns (e.g. `/^\s+|\s+$/g`).
+    pub(crate) fast: Option<crate::builtins::regexp_fast::FastMatcher>,
 }
 
 /// The named capture groups of a pattern.
