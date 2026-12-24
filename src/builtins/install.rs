@@ -56,18 +56,6 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.cur_realm.set_proto = Some(set_proto);
     collections::install_set(vm, set_proto)?;
 
-    let bigint_proto = vm.heap.alloc_object(Some(obj_proto))?;
-    vm.heap.mark_as_prototype(bigint_proto);
-    vm.cur_realm.bigint_proto = Some(bigint_proto);
-    bigint::install(vm, bigint_proto)?;
-
-    let typed_array_proto = vm.heap.alloc_object(Some(obj_proto))?;
-    vm.heap.mark_as_prototype(typed_array_proto);
-    vm.cur_realm.typed_array_proto = Some(typed_array_proto);
-    typed_array::install_array_buffer(vm)?;
-    typed_array::install_typed_arrays(vm, typed_array_proto)?;
-    typed_array::install_data_view_and_atomics(vm, obj_proto)?;
-
     install_symbol_iterators(vm)?;
 
     let regexp_proto = vm.heap.alloc_object(Some(obj_proto))?;
@@ -75,11 +63,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.cur_realm.regexp_proto = Some(regexp_proto);
     date_symbol_regex::install_regexp(vm, regexp_proto)?;
 
-    date::install(vm, obj_proto)?;
     error_builtins::install_errors(vm, obj_proto)?;
-    disposable::install(vm, obj_proto)?;
-    weak::install(vm, obj_proto)?;
-    proxy::install(vm, obj_proto)?;
 
     object_math::install_object(vm, obj_proto)?;
     object_math::install_function(vm, obj_proto)?;
@@ -104,8 +88,6 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     object_math::install_math(vm, obj_proto)?;
     object_math::install_console(vm, obj_proto)?;
     json::install(vm, obj_proto)?;
-    intl::install_intl(vm, obj_proto)?;
-    super::temporal::install(vm)?;
     uri::install(vm)?;
     eval_fn::install(vm)?;
     {
@@ -115,13 +97,10 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
         let async_fn_proto = vm.heap.alloc_object(vm.cur_realm.function_proto)?;
         vm.heap.mark_as_prototype(async_fn_proto);
         vm.cur_realm.async_fn_proto = Some(async_fn_proto);
-        let async_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
-        vm.native_realms.push(vm.current_realm);
-        vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+        let async_fn_ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
             ctor: eval_fn::async_fn_ctor,
             prototype: async_fn_proto,
         });
-        vm.mark_native_dirty(async_fn_ctor_id.0);
         let async_fn_ctor =
             JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(async_fn_ctor_id))?);
         if let Some(ctor_h) = async_fn_ctor.as_handle() {
@@ -232,6 +211,88 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     super::regexp_fast::capture_intrinsics(vm);
 
     Ok(())
+}
+
+/// Installs the deferred `Symbol.iterator` method onto `typed_array_proto`.
+fn install_typed_array_symbol_iterator(
+    vm: &mut Vm,
+    proto: crate::value::Handle,
+) -> EcmaResult<()> {
+    let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied() else {
+        return Ok(());
+    };
+    let sym = vm.get_prop_ic(sym_ctor, "iterator", u32::MAX, 0)?;
+    if sym.is_undefined() {
+        return Ok(());
+    }
+    let iter_key = vm.to_property_key(sym).into_owned();
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let method = match vm.heap.get_own_property(proto, "values", &vm.shapes) {
+        Some(existing) => existing,
+        None => {
+            let func = vm.alloc_builtin(symbol_iterator_this)?;
+            set_native_fn_meta(vm, func, "[Symbol.iterator]", 0)?;
+            func
+        }
+    };
+    let _ = vm
+        .heap
+        .define_property(proto, &iter_key, method, desc, &mut vm.shapes)?;
+    Ok(())
+}
+
+/// Ensures the deferred built-in group identified by `bit` (`LAZY_*`) is installed
+/// in the currently active realm.
+pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
+    use crate::vm::realm_state::*;
+    if (vm.cur_realm.lazy_builtins & bit) != 0 {
+        return Ok(());
+    }
+    // Set the bit up front to avoid re-entrant recursion while installing.
+    vm.cur_realm.lazy_builtins |= bit;
+    let Some(obj_proto) = vm.cur_realm.object_proto else {
+        return Ok(());
+    };
+    let res = match bit {
+        LAZY_TEMPORAL => super::temporal::install(vm),
+        LAZY_INTL => intl::install_intl(vm, obj_proto),
+        LAZY_DISPOSABLE => disposable::install(vm, obj_proto),
+        LAZY_WEAK => weak::install(vm, obj_proto)
+            .and_then(|()| ensure_builtin_fn_meta(vm, "WeakMap", 0))
+            .and_then(|()| ensure_builtin_fn_meta(vm, "WeakSet", 0)),
+        LAZY_BIGINT => {
+            let bigint_proto = vm.heap.alloc_object(Some(obj_proto))?;
+            vm.heap.mark_as_prototype(bigint_proto);
+            vm.cur_realm.bigint_proto = Some(bigint_proto);
+            bigint::install(vm, bigint_proto)
+                .and_then(|()| ensure_builtin_fn_meta(vm, "BigInt", 1))
+        }
+        LAZY_TYPED_ARRAY => {
+            let typed_array_proto = vm.heap.alloc_object(Some(obj_proto))?;
+            vm.heap.mark_as_prototype(typed_array_proto);
+            vm.cur_realm.typed_array_proto = Some(typed_array_proto);
+            typed_array::install_array_buffer(vm)
+                .and_then(|()| typed_array::install_typed_arrays(vm, typed_array_proto))
+                .and_then(|()| typed_array::install_data_view_and_atomics(vm, obj_proto))
+                .and_then(|()| install_typed_array_symbol_iterator(vm, typed_array_proto))
+                .and_then(|()| ensure_builtin_fn_meta(vm, "ArrayBuffer", 1))
+                .and_then(|()| ensure_builtin_fn_meta(vm, "SharedArrayBuffer", 1))
+                .and_then(|()| ensure_builtin_fn_meta(vm, "DataView", 1))
+        }
+        LAZY_PROXY => {
+            proxy::install(vm, obj_proto).and_then(|()| ensure_builtin_fn_meta(vm, "Proxy", 2))
+        }
+        LAZY_DATE => {
+            date::install(vm, obj_proto).and_then(|()| ensure_builtin_fn_meta(vm, "Date", 7))
+        }
+        _ => Ok(()),
+    };
+    if res.is_ok() {
+        vm.bump_global_epoch();
+    } else {
+        vm.cur_realm.lazy_builtins &= !bit;
+    }
+    res
 }
 
 fn set_native_fn_meta(vm: &mut Vm, val: JsValue, name: &str, length: i32) -> EcmaResult<()> {

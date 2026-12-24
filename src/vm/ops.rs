@@ -1356,11 +1356,13 @@ impl Vm {
                     }
                 }
 
-                if let Some(gt_realm) = self.realm_of_global_this(handle)
-                    && let Some(&gval) =
+                if let Some(gt_realm) = self.realm_of_global_this(handle) {
+                    self.ensure_lazy_global_in_realm(gt_realm, name)?;
+                    if let Some(&gval) =
                         self.realm_state(gt_realm).and_then(|s| s.globals.get(name))
-                {
-                    return Ok(gval);
+                    {
+                        return Ok(gval);
+                    }
                 }
                 // Prototype chain walk.
                 let proto = match self.heap.obj(handle) {
@@ -1979,7 +1981,10 @@ impl Vm {
                 }
                 self.get_proto_property_keyed(proto, obj, name, key)
             }
-            HeapKind::BigInt => self.get_proto_property(self.cur_realm.bigint_proto, obj, name),
+            HeapKind::BigInt => {
+                self.ensure_lazy_bigint()?;
+                self.get_proto_property(self.cur_realm.bigint_proto, obj, name)
+            }
             HeapKind::Iterator => {
                 if self.array_props_len > 0
                     && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
@@ -3944,7 +3949,10 @@ impl Vm {
                 let proto = match handle.kind() {
                     HeapKind::Symbol => self.cur_realm.symbol_proto,
                     HeapKind::String => self.cur_realm.string_proto,
-                    HeapKind::BigInt => self.cur_realm.bigint_proto,
+                    HeapKind::BigInt => {
+                        self.ensure_lazy_bigint()?;
+                        self.cur_realm.bigint_proto
+                    }
                     _ => None,
                 };
                 if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
@@ -4175,12 +4183,27 @@ impl Vm {
                 if let Some(slot) = own_slot {
                     return self.read_object_slot(handle, slot, obj);
                 }
-                if let Some(gt_realm) = self.realm_of_global_this(handle)
-                    && let Some(&gval) = self
+                if let Some(gt_realm) = self.realm_of_global_this(handle) {
+                    if let Some(&gval) = self
                         .realm_state(gt_realm)
                         .and_then(|s| s.globals.get(name.as_ref()))
-                {
-                    return Ok(gval);
+                    {
+                        return Ok(gval);
+                    }
+                    if Self::lazy_builtin_bit(name.as_ref()) != 0 {
+                        let owned_name = name.into_owned();
+                        self.ensure_lazy_global_in_realm(gt_realm, &owned_name)?;
+                        if let Some(&gval) = self
+                            .realm_state(gt_realm)
+                            .and_then(|s| s.globals.get(owned_name.as_str()))
+                        {
+                            return Ok(gval);
+                        }
+                        if proto.is_none() {
+                            return Ok(JsValue::undefined());
+                        }
+                        return self.get_proto_property(proto, obj, &owned_name);
+                    }
                 }
                 if proto.is_none() {
                     return Ok(JsValue::undefined());
@@ -5855,7 +5878,11 @@ impl Vm {
             guard += 1;
             if h.kind() == HeapKind::Object
                 && Some(h) == self.cur_realm.global_this.as_handle()
-                && self.cur_realm.globals.contains_key(key_str)
+                && (self.cur_realm.globals.contains_key(key_str)
+                    || {
+                        let bit = Self::lazy_builtin_bit(key_str);
+                        bit != 0 && (self.cur_realm.lazy_builtins & bit) == 0
+                    })
             {
                 return true;
             }
@@ -5933,10 +5960,25 @@ impl Vm {
                 }
                 guard += 1;
                 if h.kind() == HeapKind::Object
-                    && Some(h) == self.cur_realm.global_this.as_handle()
-                    && self.cur_realm.globals.contains_key(key_str.as_ref())
+                    && let Some(gt_realm) = self.realm_of_global_this(h)
                 {
-                    return Ok(JsValue::from_bool(true));
+                    if self
+                        .realm_state(gt_realm)
+                        .is_some_and(|s| s.globals.contains_key(key_str.as_ref()))
+                    {
+                        return Ok(JsValue::from_bool(true));
+                    }
+                    if Self::lazy_builtin_bit(key_str.as_ref()) != 0 {
+                        let owned_key = key_str.into_owned();
+                        self.ensure_lazy_global_in_realm(gt_realm, &owned_key)?;
+                        if self
+                            .realm_state(gt_realm)
+                            .is_some_and(|s| s.globals.contains_key(owned_key.as_str()))
+                        {
+                            return Ok(JsValue::from_bool(true));
+                        }
+                        return Ok(JsValue::from_bool(false));
+                    }
                 }
                 if h.kind() == HeapKind::Function
                     && key_str.as_ref() == "prototype"
@@ -6246,6 +6288,9 @@ impl Vm {
             HeapKind::Object => {
                 let k = self.to_property_key(key).into_owned();
                 let is_global_this = Some(h) == self.cur_realm.global_this.as_handle();
+                if is_global_this {
+                    self.ensure_lazy_global(&k)?;
+                }
                 if is_global_this
                     && self.heap.get_own_property(h, &k, &self.shapes).is_none()
                     && self.cur_realm.globals.contains_key(&k)

@@ -493,7 +493,6 @@ fn dropped_realm_lifetime_and_generation() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn thousand_realm_cycles_return_memory_and_slots() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let script = "let x = 1; const a = [x, x + 1, x + 2]; a.reduce((s, v) => s + v, 0)";
@@ -519,6 +518,13 @@ fn thousand_realm_cycles_return_memory_and_slots() -> EcmaResult<()> {
     let after_live = realm.live_bytes();
     let after_code = realm.memory_breakdown().compiled_code_bytes;
 
+    let r_last = realm.create_realm()?;
+    assert!(
+        r_last.index() <= 4,
+        "realm slots grew instead of reusing freed slots: r_last.index()={}",
+        r_last.index()
+    );
+    assert!(realm.drop_realm(r_last));
     assert!(
         after_live <= baseline_live + 256 * 1024,
         "live bytes grew too much: baseline={baseline_live} after={after_live}"

@@ -116,13 +116,10 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .heap
             .define_property(proto, name, val, method_desc, &mut vm.shapes)?;
     }
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: string_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(crate::heap::HeapObject::NativeFn(id))?);
     set_fn_meta(vm, ctor, "String", 1)?;
     let ctor_desc = crate::property::PropertyDescriptor::data(

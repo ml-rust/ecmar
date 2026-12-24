@@ -457,13 +457,10 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         &mut vm.shapes,
     )?;
 
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: iterator_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor = JsValue::from_handle(ctor_handle);
     set_fn_meta(vm, ctor, "Iterator", 0)?;

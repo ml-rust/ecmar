@@ -53,13 +53,10 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let method_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
     );
-    let proxy_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let proxy_ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: proxy_ctor,
         prototype: object_proto,
     });
-    vm.mark_native_dirty(proxy_ctor_id.0);
     let proxy_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(proxy_ctor_id))?);
     set_fn_meta(vm, proxy_ctor, "Proxy", 2)?;
     if let Some(h) = proxy_ctor.as_handle() {
@@ -1950,6 +1947,11 @@ fn reflect_construct(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
 
 fn reflect_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_object_arg(args, "ownKeys")?;
+    if let Some(h) = target.as_handle()
+        && let Some(gt_realm) = vm.realm_of_global_this(h)
+    {
+        vm.ensure_all_lazy_globals(gt_realm)?;
+    }
     let keys = if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy
     {

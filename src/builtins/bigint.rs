@@ -77,13 +77,10 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         .define_property(proto, "valueOf", val_of, non_enum, &mut vm.shapes)?;
     crate::builtins::intl::set_to_string_tag(vm, proto, "BigInt")?;
 
-    let ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: bigint_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(ctor_id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(crate::heap::HeapObject::NativeFn(ctor_id))?);
     set_fn_meta(vm, ctor, "BigInt", 1)?;
     if let Some(h) = ctor.as_handle()

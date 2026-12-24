@@ -76,13 +76,10 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         ro_desc,
         &mut vm.shapes,
     )?;
-    let gen_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(NativeCallable::BuiltinCtor {
+    let gen_fn_ctor_id = vm.alloc_native_id(NativeCallable::BuiltinCtor {
         ctor: crate::builtins::eval_fn::generator_fn_ctor,
         prototype: gen_fn_proto,
     });
-    vm.mark_native_dirty(gen_fn_ctor_id.0);
     let gen_fn_ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(gen_fn_ctor_id))?);
     if let Some(ctor_h) = gen_fn_ctor.as_handle() {
         let ctor_bag = vm.resolve_prop_target(ctor_h)?;
@@ -169,13 +166,10 @@ pub(crate) fn install(vm: &mut Vm, gen_proto: Handle, async_gen_proto: Handle) -
         ro_desc,
         &mut vm.shapes,
     )?;
-    let async_gen_fn_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(NativeCallable::BuiltinCtor {
+    let async_gen_fn_ctor_id = vm.alloc_native_id(NativeCallable::BuiltinCtor {
         ctor: crate::builtins::eval_fn::async_generator_fn_ctor,
         prototype: async_gen_fn_proto,
     });
-    vm.mark_native_dirty(async_gen_fn_ctor_id.0);
     let async_gen_fn_ctor =
         JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(async_gen_fn_ctor_id))?);
     if let Some(ctor_h) = async_gen_fn_ctor.as_handle() {

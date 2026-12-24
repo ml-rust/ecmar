@@ -290,13 +290,10 @@ pub(crate) fn create_intl_ctor<F>(
 where
     F: Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue> + 'static,
 {
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::HostCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::HostCtor {
         ctor: Box::new(ctor),
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor_val = JsValue::from_handle(ctor_h);
     let ctor_len = match name {

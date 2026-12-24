@@ -484,13 +484,10 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
         }
     }
 
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: date_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let statics: [(&str, i32, crate::vm::BuiltinFn); 3] = [
         ("now", 0, |_vm, _, _| Ok(JsValue::from_f64(now_ms()))),

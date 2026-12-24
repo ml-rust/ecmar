@@ -12,7 +12,7 @@ use crate::builtins::temporal::{
     TemporalZonedDateTimeData, iso_to_cal_ymd,
 };
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{HeapObject, NativeFnId};
+use crate::heap::HeapObject;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{NativeCallable, Vm};
@@ -1820,14 +1820,11 @@ fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         return Ok(f);
     }
     let target = vm.alloc_builtin(nf_format)?;
-    let id = NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(NativeCallable::Bound {
+    let id = vm.alloc_native_id(NativeCallable::Bound {
         target,
         this_arg: this,
         bound_args: Vec::new(),
     });
-    vm.mark_native_dirty(id.0);
     let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let bound = JsValue::from_handle(bh);
     set_fn_meta(vm, bound, "", 1)?;
@@ -3945,14 +3942,11 @@ fn dtf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         return Ok(f);
     }
     let target = vm.alloc_builtin(dtf_format)?;
-    let id = NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(NativeCallable::Bound {
+    let id = vm.alloc_native_id(NativeCallable::Bound {
         target,
         this_arg: this,
         bound_args: Vec::new(),
     });
-    vm.mark_native_dirty(id.0);
     let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let bound = JsValue::from_handle(bh);
     set_fn_meta(vm, bound, "", 1)?;
@@ -4700,14 +4694,11 @@ fn collator_compare_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
         return Ok(f);
     }
     let target = vm.alloc_builtin(collator_compare)?;
-    let id = NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(NativeCallable::Bound {
+    let id = vm.alloc_native_id(NativeCallable::Bound {
         target,
         this_arg: this,
         bound_args: Vec::new(),
     });
-    vm.mark_native_dirty(id.0);
     let bh = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let bound = JsValue::from_handle(bh);
     set_fn_meta(vm, bound, "", 2)?;

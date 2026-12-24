@@ -9,7 +9,7 @@ mod disposable;
 mod error_builtins;
 mod eval_fn;
 pub(crate) mod generator;
-mod install;
+pub(crate) mod install;
 mod intl;
 mod iterator;
 mod json;

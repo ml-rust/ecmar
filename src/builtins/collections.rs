@@ -215,13 +215,10 @@ pub(crate) fn install_promise(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     }
     set_to_string_tag(vm, proto, "Promise")?;
 
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: promise_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor_val = JsValue::from_handle(ctor_handle);
     set_fn_meta(vm, ctor_val, "Promise", 1)?;
@@ -1837,13 +1834,10 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             vm.heap
                 .define_property(map_iter_proto, "next", next_fn, non_enum, &mut vm.shapes)?;
     }
-    let map_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let map_ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: map_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(map_ctor_id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(map_ctor_id))?);
     set_fn_meta(vm, ctor, "Map", 0)?;
     if let Some(ctor_h) = ctor.as_handle() {
@@ -2475,9 +2469,7 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             vm.heap
                 .define_property(set_iter_proto, "next", next_fn, non_enum, &mut vm.shapes)?;
     }
-    let set_ctor_id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let set_ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, this, args| {
             if this
                 .as_handle()
@@ -2532,7 +2524,6 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         },
         prototype: proto,
     });
-    vm.mark_native_dirty(set_ctor_id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(set_ctor_id))?);
     set_fn_meta(vm, ctor, "Set", 0)?;
     if let Some(ctor_h) = ctor.as_handle() {

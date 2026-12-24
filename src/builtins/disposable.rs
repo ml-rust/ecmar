@@ -3,7 +3,7 @@
 use std::any::Any;
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{HeapObject, NativeFnId, PromiseReaction, PromiseState};
+use crate::heap::{HeapObject, PromiseReaction, PromiseState};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{BuiltinFn, NativeCallable, Vm};
@@ -506,13 +506,10 @@ fn install_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()>
     }
     set_to_string_tag(vm, proto, "DisposableStack")?;
 
-    let id = NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(NativeCallable::BuiltinCtor {
         ctor: ds_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     attach_proto_and_ctor(vm, ctor_handle, proto, "DisposableStack", 0)?;
     vm.cur_realm.globals
@@ -729,13 +726,10 @@ fn install_async_disposable_stack(vm: &mut Vm, object_proto: Handle) -> EcmaResu
     }
     set_to_string_tag(vm, proto, "AsyncDisposableStack")?;
 
-    let id = NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(NativeCallable::BuiltinCtor {
         ctor: ads_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor_handle = vm.heap.alloc(HeapObject::NativeFn(id))?;
     attach_proto_and_ctor(vm, ctor_handle, proto, "AsyncDisposableStack", 0)?;
     vm.cur_realm.globals.insert(

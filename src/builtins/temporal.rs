@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{HeapObject, NativeFnId};
+use crate::heap::HeapObject;
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{BuiltinFn, NativeCallable, Vm};
@@ -7879,13 +7879,10 @@ fn register_temporal_ctor(
     proto: Handle,
     ctor_fn: BuiltinFn,
 ) -> EcmaResult<u32> {
-    let id = NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(NativeCallable::BuiltinCtor {
         ctor: ctor_fn,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor_val = JsValue::from_handle(ctor_h);
     set_meta(vm, ctor_val, name, ctor_len)?;

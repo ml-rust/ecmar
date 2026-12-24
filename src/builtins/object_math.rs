@@ -27,13 +27,10 @@ fn set_builtin_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> Ec
 }
 
 pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: obj_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     set_builtin_meta(vm, ctor, "Object", 1)?;
     let methods: [(&str, crate::vm::BuiltinFn, i32); 23] = [
@@ -148,13 +145,10 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
         vm.heap
             .define_property(bool_proto, "valueOf", value_of_fn, non_enum, &mut vm.shapes)?;
 
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: boolean_ctor,
         prototype: bool_proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     let non_enum_fixed = PropertyDescriptor::data(PropertyAttributes::new(false, false, false));
     if let Some(ctor_h) = ctor.as_handle() {
@@ -3732,6 +3726,9 @@ fn obj_get_own_property_descriptor(
         return crate::builtins::proxy_get_own_descriptor(vm, target_h, key_arg);
     }
     let key = to_property_key_throwing(vm, key_val)?;
+    if let Some(gt_realm) = vm.realm_of_global_this(target_h) {
+        vm.ensure_lazy_global_in_realm(gt_realm, &key)?;
+    }
     let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? else {
         return Ok(JsValue::undefined());
     };
@@ -3753,6 +3750,9 @@ fn obj_get_own_property_descriptors(
     let Some(target_h) = target.as_handle() else {
         return Ok(JsValue::from_handle(out));
     };
+    if let Some(gt_realm) = vm.realm_of_global_this(target_h) {
+        vm.ensure_all_lazy_globals(gt_realm)?;
+    }
     let out_data_desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, true));
     match target_h.kind() {
         HeapKind::Object => {
@@ -3905,6 +3905,11 @@ fn obj_get_own_property_names(
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
+    }
+    if let Some(h) = target.as_handle()
+        && let Some(gt_realm) = vm.realm_of_global_this(h)
+    {
+        vm.ensure_all_lazy_globals(gt_realm)?;
     }
     let keys = if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Proxy

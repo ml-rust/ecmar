@@ -5,7 +5,7 @@ mod exec_helpers;
 mod frame;
 mod ops;
 mod promise;
-mod realm_state;
+pub(crate) mod realm_state;
 mod runtime_ops;
 mod script_cache;
 mod state;

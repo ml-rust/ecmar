@@ -12,6 +12,25 @@ use crate::heap::{FAST_ARRAY_ITER_SLOTS, FastArrayIter};
 use crate::ic::BUILTIN_ID_COUNT;
 use crate::value::{Handle, JsValue};
 
+/// Lazy built-in group bit: `Temporal`.
+pub(crate) const LAZY_TEMPORAL: u16 = 1 << 0;
+/// Lazy built-in group bit: `Intl`.
+pub(crate) const LAZY_INTL: u16 = 1 << 1;
+/// Lazy built-in group bit: `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`.
+pub(crate) const LAZY_DISPOSABLE: u16 = 1 << 2;
+/// Lazy built-in group bit: `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`.
+pub(crate) const LAZY_WEAK: u16 = 1 << 3;
+/// Lazy built-in group bit: `BigInt`.
+pub(crate) const LAZY_BIGINT: u16 = 1 << 4;
+/// Lazy built-in group bit: `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, `Atomics`, TypedArrays.
+pub(crate) const LAZY_TYPED_ARRAY: u16 = 1 << 5;
+/// Lazy built-in group bit: `Proxy`, `Reflect`.
+pub(crate) const LAZY_PROXY: u16 = 1 << 6;
+/// Lazy built-in group bit: `Date`.
+pub(crate) const LAZY_DATE: u16 = 1 << 7;
+/// Mask with all lazy built-in groups installed.
+pub(crate) const LAZY_ALL: u16 = (1 << 8) - 1;
+
 /// Per-realm state swapped into [`crate::vm::Vm::cur_realm`] when switching realms.
 pub(crate) struct RealmState {
     // ── Globals ────────────────────────────────────────────────────────────────
@@ -139,6 +158,8 @@ pub(crate) struct RealmState {
     /// Cached `(object_proto_cell.version(), is_clean)` result for `object_proto` having no
     /// enumerable keys and no `Proxy` along its prototype chain.
     pub(crate) for_in_object_proto_clean: Cell<(u32, bool)>,
+    /// Bitmask of deferred built-in namespaces already installed in this realm (`LAZY_*`).
+    pub(crate) lazy_builtins: u16,
 }
 
 impl RealmState {
@@ -209,6 +230,7 @@ impl RealmState {
             for_in_proto_ver: 1,
             virtual_alloc_clean_cache: Cell::new((0, false)),
             for_in_object_proto_clean: Cell::new((0, false)),
+            lazy_builtins: 0,
         }
     }
 

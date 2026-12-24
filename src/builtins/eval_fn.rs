@@ -12,13 +12,10 @@ pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     vm.cur_realm.globals.insert("eval".into(), eval_fn);
 
     let func_ctor = if let Some(fn_proto) = vm.cur_realm.function_proto {
-        let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-        vm.native_realms.push(vm.current_realm);
-        vm.natives.push(NativeCallable::BuiltinCtor {
+        let id = vm.alloc_native_id(NativeCallable::BuiltinCtor {
             ctor: function_ctor,
             prototype: fn_proto,
         });
-        vm.mark_native_dirty(id.0);
         JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?)
     } else {
         vm.alloc_builtin(function_ctor)?

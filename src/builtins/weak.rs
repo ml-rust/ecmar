@@ -61,13 +61,10 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .heap
             .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: wm_ctor,
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     crate::builtins::intl::set_to_string_tag(vm, proto, "WeakMap")?;
@@ -376,9 +373,7 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .heap
             .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, _args| {
             let h = vm.heap.alloc(HeapObject::WeakSet(JsWeakSet::default()))?;
             vm.stamp_non_root_proto(h, vm.cur_realm.weak_set_proto);
@@ -386,7 +381,6 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         },
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     crate::builtins::intl::set_to_string_tag(vm, proto, "WeakSet")?;
@@ -458,9 +452,7 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "deref", deref, non_enum, &mut vm.shapes)?;
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, args| {
             let target = require_weak_target(
                 vm,
@@ -474,7 +466,6 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         },
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.cur_realm.globals.insert("WeakRef".into(), ctor);
@@ -507,9 +498,7 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "unregister", unregister, non_enum, &mut vm.shapes)?;
-    let id = crate::heap::NativeFnId(vm.natives.len() as u32);
-    vm.native_realms.push(vm.current_realm);
-    vm.natives.push(crate::vm::NativeCallable::BuiltinCtor {
+    let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, args| {
             let callback = args.first().copied().unwrap_or_else(JsValue::undefined);
             let is_fn = callback
@@ -530,7 +519,6 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         },
         prototype: proto,
     });
-    vm.mark_native_dirty(id.0);
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.cur_realm.globals.insert("FinalizationRegistry".into(), ctor);

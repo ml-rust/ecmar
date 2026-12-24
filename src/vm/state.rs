@@ -4099,6 +4099,31 @@ impl Vm {
 
     /// Inserts `callable` into a free slot of [`Vm::natives`] (reusing tombstoned slots)
     /// and returns its [`crate::heap::NativeFnId`].
+    pub(crate) fn alloc_native_id(
+        &mut self,
+        callable: NativeCallable,
+    ) -> crate::heap::NativeFnId {
+        while let Some(id) = self.free_natives.pop() {
+            if let Some(slot) = self.natives.get_mut(id as usize)
+                && matches!(slot, NativeCallable::Dead)
+            {
+                *slot = callable;
+                if let Some(r) = self.native_realms.get_mut(id as usize) {
+                    *r = self.current_realm;
+                }
+                self.mark_native_dirty(id);
+                return crate::heap::NativeFnId(id);
+            }
+        }
+        let id = self.natives.len() as u32;
+        self.natives.push(callable);
+        self.native_realms.push(self.current_realm);
+        self.mark_native_dirty(id);
+        crate::heap::NativeFnId(id)
+    }
+
+    /// Inserts `callable` into a free slot of [`Vm::natives`] (reusing tombstoned slots)
+    /// and returns its [`crate::heap::NativeFnId`].
     pub(crate) fn alloc_native(
         &mut self,
         callable: NativeCallable,
@@ -4525,11 +4550,158 @@ impl Vm {
     /// 1. `self.cur_realm.globals` (unless shadowed by an own accessor on `globalThis`).
     /// 2. `globalThis` or its prototype chain (never cached in `proto_global_ic`).
     /// 3. `undefined` when `allow_missing_for_typeof` is `true`, otherwise `ReferenceError`.
+    /// Maps a global name to its `LAZY_*` bitmask if it belongs to a deferred built-in group.
+    #[inline]
+    pub(crate) fn lazy_builtin_bit(name: &str) -> u16 {
+        use crate::vm::realm_state::*;
+        let Some(&b) = name.as_bytes().first() else {
+            return 0;
+        };
+        match b {
+            b'T' if name == "Temporal" => LAZY_TEMPORAL,
+            b'I' => match name {
+                "Intl" => LAZY_INTL,
+                "Int8Array" | "Int16Array" | "Int32Array" => LAZY_TYPED_ARRAY,
+                _ => 0,
+            },
+            b'D' => match name {
+                "Date" => LAZY_DATE,
+                "DisposableStack" => LAZY_DISPOSABLE,
+                "DataView" => LAZY_TYPED_ARRAY,
+                _ => 0,
+            },
+            b'A' => match name {
+                "AsyncDisposableStack" => LAZY_DISPOSABLE,
+                "ArrayBuffer" | "Atomics" => LAZY_TYPED_ARRAY,
+                _ => 0,
+            },
+            b'S' => match name {
+                "SuppressedError" => LAZY_DISPOSABLE,
+                "SharedArrayBuffer" => LAZY_TYPED_ARRAY,
+                _ => 0,
+            },
+            b'W' => match name {
+                "WeakMap" | "WeakSet" | "WeakRef" => LAZY_WEAK,
+                _ => 0,
+            },
+            b'F' => match name {
+                "FinalizationRegistry" => LAZY_WEAK,
+                "Float16Array" | "Float32Array" | "Float64Array" => LAZY_TYPED_ARRAY,
+                _ => 0,
+            },
+            b'B' => match name {
+                "BigInt" => LAZY_BIGINT,
+                "BigInt64Array" | "BigUint64Array" => LAZY_TYPED_ARRAY,
+                _ => 0,
+            },
+            b'U' => match name {
+                "Uint8Array" | "Uint8ClampedArray" | "Uint16Array" | "Uint32Array" => {
+                    LAZY_TYPED_ARRAY
+                }
+                _ => 0,
+            },
+            b'P' if name == "Proxy" => LAZY_PROXY,
+            b'R' if name == "Reflect" => LAZY_PROXY,
+            _ => 0,
+        }
+    }
+
+    /// Ensures the lazy built-in group owning `name` (if any) is installed in the current realm.
+    #[inline]
+    pub(crate) fn ensure_lazy_global(&mut self, name: &str) -> EcmaResult<()> {
+        if self.cur_realm.lazy_builtins == crate::vm::realm_state::LAZY_ALL {
+            return Ok(());
+        }
+        let bit = Self::lazy_builtin_bit(name);
+        if bit != 0 && (self.cur_realm.lazy_builtins & bit) == 0 {
+            return crate::builtins::install::install_lazy_group(self, bit);
+        }
+        Ok(())
+    }
+
+    /// Ensures the lazy built-in group owning `name` (if any) is installed in `target_realm`.
+    #[inline]
+    pub(crate) fn ensure_lazy_global_in_realm(
+        &mut self,
+        target_realm: RealmId,
+        name: &str,
+    ) -> EcmaResult<()> {
+        let bit = Self::lazy_builtin_bit(name);
+        if bit == 0 {
+            return Ok(());
+        }
+        let already = self
+            .realm_state(target_realm)
+            .is_some_and(|s| (s.lazy_builtins & bit) != 0);
+        if already {
+            return Ok(());
+        }
+        if target_realm == self.current_realm {
+            return crate::builtins::install::install_lazy_group(self, bit);
+        }
+        let prev = self.switch_realm(target_realm);
+        let res = crate::builtins::install::install_lazy_group(self, bit);
+        self.switch_realm(prev);
+        res
+    }
+
+    /// Ensures all deferred built-in groups are installed in `target_realm`.
+    pub(crate) fn ensure_all_lazy_globals(&mut self, target_realm: RealmId) -> EcmaResult<()> {
+        use crate::vm::realm_state::*;
+        let missing = match self.realm_state(target_realm) {
+            Some(s) => LAZY_ALL & !s.lazy_builtins,
+            None => return Ok(()),
+        };
+        if missing == 0 {
+            return Ok(());
+        }
+        let prev = if target_realm != self.current_realm {
+            Some(self.switch_realm(target_realm))
+        } else {
+            None
+        };
+        let mut res = Ok(());
+        for bit in [
+            LAZY_TEMPORAL,
+            LAZY_INTL,
+            LAZY_DISPOSABLE,
+            LAZY_WEAK,
+            LAZY_BIGINT,
+            LAZY_TYPED_ARRAY,
+            LAZY_PROXY,
+            LAZY_DATE,
+        ] {
+            if (missing & bit) != 0 {
+                res = crate::builtins::install::install_lazy_group(self, bit);
+                if res.is_err() {
+                    break;
+                }
+            }
+        }
+        if let Some(p) = prev {
+            self.switch_realm(p);
+        }
+        res
+    }
+
+    /// Ensures `BigInt.prototype` is installed in the current realm.
+    #[inline]
+    pub(crate) fn ensure_lazy_bigint(&mut self) -> EcmaResult<()> {
+        if (self.cur_realm.lazy_builtins & crate::vm::realm_state::LAZY_BIGINT) == 0 {
+            return crate::builtins::install::install_lazy_group(
+                self,
+                crate::vm::realm_state::LAZY_BIGINT,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_global_value(
         &mut self,
         name: &str,
         allow_missing_for_typeof: bool,
     ) -> EcmaResult<JsValue> {
+        self.ensure_lazy_global(name)?;
         if let Some(v) = self.cur_realm.globals.get(name).copied() {
             if !self.cur_realm.global_non_plain.is_empty()
                 && self.cur_realm.global_non_plain.contains(name)
@@ -4564,6 +4736,7 @@ impl Vm {
         strict: bool,
         allow_missing_create: bool,
     ) -> EcmaResult<()> {
+        self.ensure_lazy_global(name)?;
         if self.cur_realm.global_consts.contains(name) && self.cur_realm.globals.contains_key(name) {
             return Err(EcmaError::TypeError(format!(
                 "Assignment to constant variable '{name}'"
