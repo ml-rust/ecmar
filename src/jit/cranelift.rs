@@ -14863,12 +14863,16 @@ fn emit_call(
         builder.set_cold_block(slow_blk);
         let done_blk = builder.create_block();
         let hit_blk = builder.create_block();
+        let dyn_check_blk = builder.create_block();
+        let dyn_hit_blk = builder.create_block();
 
         let expected_callee_v = builder.ins().iconst(types::I64, info.callee_bits as i64);
         let callee_eq = builder
             .ins()
             .icmp(IntCC::Equal, callee_v, expected_callee_v);
-        builder.ins().brif(callee_eq, hit_blk, &[], slow_blk, &[]);
+        builder
+            .ins()
+            .brif(callee_eq, hit_blk, &[], dyn_check_blk, &[]);
 
         builder.switch_to_block(hit_blk);
         let target_v = builder.ins().iconst(types::I64, info.target_bits as i64);
@@ -14887,6 +14891,81 @@ fn emit_call(
             target_v,
             bound_this_v,
             &combined_args,
+            Some(info.target_proto_id),
+            true,
+            slow_blk,
+            done_blk,
+        )?;
+
+        // Secondary hit: refreshed `ctx.last_bound_call` handles recreated bound wrappers
+        // targeting the same JS `FunctionProto` without poisoning the IC or recompiling.
+        builder.switch_to_block(dyn_check_blk);
+        let lb_base = offset_of!(JitContext, last_bound_call);
+        let lb_callee = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            (lb_base + offset_of!(crate::ic::BoundCallIc, callee_bits)) as i32,
+        );
+        let lb_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, lb_callee, 0);
+        let lb_callee_eq = builder.ins().icmp(IntCC::Equal, callee_v, lb_callee);
+        let lb_pid = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            (lb_base + offset_of!(crate::ic::BoundCallIc, target_proto_id)) as i32,
+        );
+        let lb_pid_eq =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, lb_pid, i64::from(info.target_proto_id));
+        let lb_argc = builder.ins().load(
+            types::I8,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            (lb_base + offset_of!(crate::ic::BoundCallIc, bound_argc)) as i32,
+        );
+        let lb_argc_eq =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, lb_argc, i64::from(info.bound_argc));
+        let lb_ok1 = builder.ins().band(lb_nz, lb_callee_eq);
+        let lb_ok2 = builder.ins().band(lb_pid_eq, lb_argc_eq);
+        let lb_ok = builder.ins().band(lb_ok1, lb_ok2);
+        builder.ins().brif(lb_ok, dyn_hit_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(dyn_hit_blk);
+        let dyn_target_v = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            (lb_base + offset_of!(crate::ic::BoundCallIc, target_bits)) as i32,
+        );
+        let dyn_bound_this_v = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            (lb_base + offset_of!(crate::ic::BoundCallIc, bound_this_bits)) as i32,
+        );
+        let mut dyn_combined_args =
+            Vec::with_capacity(usize::from(info.bound_argc) + arg_vals.len());
+        let lb_args_off = lb_base + offset_of!(crate::ic::BoundCallIc, bound_args);
+        for i in 0..usize::from(info.bound_argc) {
+            dyn_combined_args.push(builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                (lb_args_off + i * 8) as i32,
+            ));
+        }
+        dyn_combined_args.extend_from_slice(&arg_vals);
+        emit_direct_call_sequence(
+            builder,
+            state,
+            pc,
+            dyn_target_v,
+            dyn_bound_this_v,
+            &dyn_combined_args,
             Some(info.target_proto_id),
             true,
             slow_blk,
@@ -17006,6 +17085,7 @@ mod tests {
             builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             fn_call_bits: 0,
             fn_apply_bits: 0,
+            last_bound_call: crate::ic::BoundCallIc::EMPTY,
             iteration_intact_ptr: std::ptr::null(),
             fast_array_iters_ptr: std::ptr::null_mut(),
             direct_targets_ptr,
@@ -17447,6 +17527,7 @@ mod tests {
             builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             fn_call_bits: 0,
             fn_apply_bits: 0,
+            last_bound_call: crate::ic::BoundCallIc::EMPTY,
             iteration_intact_ptr: std::ptr::null(),
             fast_array_iters_ptr: std::ptr::null_mut(),
             direct_targets_ptr,

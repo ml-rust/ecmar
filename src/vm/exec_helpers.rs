@@ -6769,6 +6769,7 @@ impl Vm {
             builtin_fn_bits: self.builtin_fn_bits,
             fn_call_bits: self.fn_call_bits,
             fn_apply_bits: self.fn_apply_bits,
+            last_bound_call: crate::ic::BoundCallIc::EMPTY,
             direct_targets_ptr,
             direct_targets_len,
             frame_stack,

@@ -118,6 +118,10 @@ pub struct JitContext {
     pub fn_call_bits: u64,
     /// Raw NaN-boxed `JsValue` bits of built-in `Function.prototype.apply` (`0` when unset).
     pub fn_apply_bits: u64,
+    /// Most recently observed monomorphic `BoundFn` target for zero-recompile rebinding.
+    ///
+    /// Cleared on GC sweep so it never retains dead handles across collections.
+    pub last_bound_call: crate::ic::BoundCallIc,
     /// Base pointer to `Vm::jit_direct_targets`.
     pub direct_targets_ptr: *const DirectCallTarget,
     /// Number of entries in `direct_targets_ptr`.
@@ -281,6 +285,7 @@ impl JitContext {
             builtin_fn_bits,
             fn_call_bits,
             fn_apply_bits,
+            last_bound_call: crate::ic::BoundCallIc::EMPTY,
             direct_targets_ptr: std::ptr::null(),
             direct_targets_len: 0,
             frame_stack: std::ptr::null_mut(),
@@ -2060,6 +2065,17 @@ pub(crate) extern "C" fn jit_call(
             let callee = JsValue::from_bits(callee_bits);
             if call_ic_idx < u32::from(u16::MAX) {
                 vm.record_call_ic(proto_id, call_ic_idx as u16, callee);
+                if let Some(info) = vm
+                    .protos
+                    .get(proto_id as usize)
+                    .and_then(|p| p.bound_call_ic(call_ic_idx as u16))
+                    && info.callee_bits == callee_bits
+                {
+                    // SAFETY: `ctx` is valid and exclusively accessed for this trampoline call.
+                    unsafe {
+                        (*ctx).last_bound_call = info;
+                    }
+                }
             }
             let this_val = JsValue::from_bits(this_bits);
             let saved_roots = vm.save_roots();

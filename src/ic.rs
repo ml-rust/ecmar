@@ -1058,6 +1058,7 @@ pub enum CallTarget {
 }
 
 /// Cached direct-call metadata for a monomorphic `Function.prototype.bind` call site.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundCallIc {
     /// NaN-boxed handle bits of the bound wrapper (`HeapKind::NativeFn`).
@@ -1072,6 +1073,18 @@ pub struct BoundCallIc {
     pub bound_argc: u8,
     /// Inline bound arguments prepended before call-site arguments.
     pub bound_args: [u64; 4],
+}
+
+impl BoundCallIc {
+    /// Empty or GC-cleared bound-call cache entry.
+    pub const EMPTY: Self = Self {
+        callee_bits: 0,
+        target_proto_id: 0,
+        target_bits: 0,
+        bound_this_bits: 0,
+        bound_argc: 0,
+        bound_args: [0; 4],
+    };
 }
 
 /// Inline call-site feedback tracking the observed callee target and invocation count.
@@ -1193,6 +1206,16 @@ impl CallIc {
                 callee_bits: prev_bits,
                 target_proto_id: prev_pid,
             } if prev_bits == callee_bits && prev_pid == target_proto_id => false,
+            CallTarget::BoundFn {
+                target_proto_id: prev_pid,
+                ..
+            } if prev_pid == target_proto_id => {
+                self.target = CallTarget::BoundFn {
+                    callee_bits,
+                    target_proto_id,
+                };
+                false
+            }
             CallTarget::Polymorphic => false,
             _ => {
                 self.target = CallTarget::Polymorphic;

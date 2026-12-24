@@ -6202,6 +6202,10 @@ impl Vm {
                     cleared_call_ic = true;
                 }
             }
+            #[cfg(feature = "jit")]
+            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                ctx.last_bound_call = crate::ic::BoundCallIc::EMPTY;
+            }
             let mut cleared_instanceof_ic = false;
             for (_, ic) in &mut proto.instanceof_ics {
                 let n = ic.count as usize;
