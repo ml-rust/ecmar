@@ -50,8 +50,12 @@ fn root_realm_default_api_works() -> EcmaResult<()> {
     assert!(matches!(parse_err, Err((EvalPhase::Parse, _))));
 
     assert!(realm.realm_data::<u32>(RealmId::ROOT).is_none());
-    assert!(!realm.set_realm_data::<u32>(RealmId::ROOT, 1));
-    assert!(realm.realm_data_mut::<u32>(RealmId::ROOT).is_none());
+    assert!(realm.set_realm_data::<u32>(RealmId::ROOT, 1));
+    assert_eq!(realm.realm_data::<u32>(RealmId::ROOT).copied(), Some(1));
+    if let Some(d) = realm.realm_data_mut::<u32>(RealmId::ROOT) {
+        *d = 2;
+    }
+    assert_eq!(realm.realm_data::<u32>(RealmId::ROOT).copied(), Some(2));
 
     Ok(())
 }
@@ -389,7 +393,6 @@ fn shared_script_cache_two_realms_alternating() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn host_fn_sees_own_realm_and_realm_data() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;
@@ -419,7 +422,6 @@ fn host_fn_sees_own_realm_and_realm_data() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn global_proxy_identity_and_navigation() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let r1 = realm.create_realm()?;
@@ -455,7 +457,6 @@ fn global_proxy_identity_and_navigation() -> EcmaResult<()> {
 }
 
 #[test]
-#[ignore = "Plan 15 Items C-F"]
 fn dropped_realm_lifetime_and_generation() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let root_global = realm.realm_global(RealmId::ROOT).and_then(JsValue::as_handle).unwrap();
@@ -484,6 +485,8 @@ fn dropped_realm_lifetime_and_generation() -> EcmaResult<()> {
     let _ = realm.collect_garbage();
     let r2 = realm.create_realm()?;
     assert_ne!(r1, r2);
+    assert_eq!(r2.index(), r1.index(), "dropped realm slot should be reclaimed by full GC");
+    assert!(r2.generation() > r1.generation(), "reused slot must advance generation");
     assert!(realm.realm_global(r1).is_none());
     assert!(realm.eval_in_realm(r1, "1").is_err());
     Ok(())

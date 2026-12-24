@@ -5638,7 +5638,7 @@ impl Heap {
             array_props,
             &empty_natives,
             &mut live_continuations,
-            |_, _, _, _, _| {},
+            |_, _, _, _, _, _, _| {},
         )
     }
 
@@ -5710,8 +5710,19 @@ impl Heap {
         }
     }
 
+    /// Replaces a proxy's target value in place, preserving proxy object identity.
+    #[inline]
+    pub(crate) fn set_proxy_target(&mut self, handle: Handle, target: JsValue) {
+        if let Some(px) = self.proxy_mut(handle) {
+            px.target = target;
+        }
+        if target.as_handle().is_some() {
+            self.write_barrier(handle.index() as usize);
+        }
+    }
+
     /// Runs tracing mark-sweep collection with an arena-native post-mark hook that receives
-    /// newly marked `(live_fn_protos, live_eval_ids, live_native_ids, worklist, live_continuations)`
+    /// newly marked `(live_fn_protos, live_eval_ids, live_native_ids, live_fn_realms, weak, worklist, live_continuations)`
     /// before ephemeron convergence and weak-reference clearing.
     pub(crate) fn collect_garbage_with_proto_roots<F>(
         &mut self,
@@ -5722,7 +5733,15 @@ impl Heap {
         mut extra_roots_from_marked: F,
     ) -> (usize, Vec<(JsValue, JsValue)>)
     where
-        F: FnMut(&[u32], &[u64], &[u32], &mut Vec<Handle>, &FxHashSet<u64>),
+        F: FnMut(
+            &[u32],
+            &[u64],
+            &[u32],
+            &[crate::vm::RealmId],
+            &crate::gc::WeakView<'_>,
+            &mut Vec<Handle>,
+            &FxHashSet<u64>,
+        ),
     {
         let live_before = self.gc.live_bytes() as usize;
         let total_before = live_before.saturating_add(self.side_bytes);

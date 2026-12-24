@@ -1951,6 +1951,7 @@ pub(crate) extern "C" fn jit_call_host_method(
         }
 
         let id = native_id as usize;
+        let callee_realm = vm.native_realm(crate::heap::NativeFnId(native_id));
         let res = if let Some(slot) = vm.natives.get_mut(id) {
             let dummy = crate::vm::NativeCallable::Builtin(
                 |_, _, _| {
@@ -1961,12 +1962,20 @@ pub(crate) extern "C" fn jit_call_host_method(
                 None,
             );
             let mut callable = std::mem::replace(slot, dummy);
+            let prev_realm = if callee_realm != vm.current_realm {
+                Some(vm.switch_realm(callee_realm))
+            } else {
+                None
+            };
             let r = match &mut callable {
                 crate::vm::NativeCallable::HostMethod(f) => f(vm, this_val, args),
                 _ => Err(crate::EcmaError::TypeError(
                     "Invalid host method target".into(),
                 )),
             };
+            if let Some(prev) = prev_realm {
+                vm.switch_realm(prev);
+            }
             if let Some(slot_back) = vm.natives.get_mut(id) {
                 *slot_back = callable;
             }

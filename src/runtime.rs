@@ -39,6 +39,12 @@ impl Realm {
         config.max_heap_bytes = user_limit.saturating_add(BOOTSTRAP_HEADROOM);
         let mut vm = Vm::new(config);
         install_builtins(&mut vm)?;
+        if vm.cur_realm.global_this.is_undefined() {
+            let g = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+            let gv = JsValue::from_handle(g);
+            vm.cur_realm.global_this = gv;
+            vm.cur_realm.globals.insert("globalThis".into(), gv);
+        }
         let cap = vm.heap.live_bytes().saturating_add(user_limit);
         vm.heap.set_max_heap_bytes(cap);
         Ok(Self { vm })

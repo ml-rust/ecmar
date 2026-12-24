@@ -2993,6 +2993,18 @@ impl Vm {
         }
         slot.state.as_deref()
     }
+    /// Mutably borrows the [`RealmState`] for `id` without switching realms.
+    #[inline]
+    pub(crate) fn realm_state_mut(&mut self, id: RealmId) -> Option<&mut crate::vm::RealmState> {
+        if id == self.current_realm {
+            return Some(&mut self.cur_realm);
+        }
+        let slot = self.realms.get_mut(id.index as usize)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        slot.state.as_deref_mut()
+    }
 
     /// Returns the realm owning `handle` if it is a live realm's `global_this` object.
     #[inline]
@@ -3213,9 +3225,17 @@ impl Vm {
         Ok(new_id)
     }
 
-    /// Detaches and schedules reclamation of `id`. Returns `false` if invalid or root.
-    pub fn drop_realm(&mut self, _id: RealmId) -> bool {
-        false
+    /// Detaches and schedules reclamation of `id`. Returns `false` if invalid, active, or root.
+    pub fn drop_realm(&mut self, id: RealmId) -> bool {
+        if id == RealmId::ROOT || id == self.current_realm || !self.is_realm_live(id) {
+            return false;
+        }
+        let Some(slot) = self.realms.get_mut(id.index as usize) else {
+            return false;
+        };
+        slot.dropped = true;
+        slot.data = None;
+        true
     }
 
     /// Runs `f` with `id` installed as the current realm, restoring the previous realm on exit.
@@ -3257,18 +3277,36 @@ impl Vm {
     }
 
     /// Stores opaque host data typed as `T` on realm `id`. Returns `false` if unavailable.
-    pub fn set_realm_data<T: std::any::Any + 'static>(&mut self, _id: RealmId, _data: T) -> bool {
-        false
+    pub fn set_realm_data<T: std::any::Any + 'static>(&mut self, id: RealmId, data: T) -> bool {
+        let is_cur = id == self.current_realm;
+        let Some(slot) = self.realms.get_mut(id.index as usize) else {
+            return false;
+        };
+        if slot.generation != id.generation || slot.dropped || (!is_cur && slot.state.is_none()) {
+            return false;
+        }
+        slot.data = Some(Box::new(data));
+        true
     }
 
     /// Returns a shared reference to the host data stored on realm `id`, if present and typed `T`.
-    pub fn realm_data<T: std::any::Any + 'static>(&self, _id: RealmId) -> Option<&T> {
-        None
+    pub fn realm_data<T: std::any::Any + 'static>(&self, id: RealmId) -> Option<&T> {
+        let is_cur = id == self.current_realm;
+        let slot = self.realms.get(id.index as usize)?;
+        if slot.generation != id.generation || slot.dropped || (!is_cur && slot.state.is_none()) {
+            return None;
+        }
+        slot.data.as_deref().and_then(|d| d.downcast_ref::<T>())
     }
 
     /// Returns a mutable reference to the host data stored on realm `id`, if present and typed `T`.
-    pub fn realm_data_mut<T: std::any::Any + 'static>(&mut self, _id: RealmId) -> Option<&mut T> {
-        None
+    pub fn realm_data_mut<T: std::any::Any + 'static>(&mut self, id: RealmId) -> Option<&mut T> {
+        let is_cur = id == self.current_realm;
+        let slot = self.realms.get_mut(id.index as usize)?;
+        if slot.generation != id.generation || slot.dropped || (!is_cur && slot.state.is_none()) {
+            return None;
+        }
+        slot.data.as_deref_mut().and_then(|d| d.downcast_mut::<T>())
     }
 
     /// Returns the global object of realm `id`, or `None` if `id` is not live.
@@ -3286,17 +3324,52 @@ impl Vm {
     }
 
     /// Returns the persistent global proxy object for realm `id`.
-    pub fn global_proxy(&mut self, _id: RealmId) -> EcmaResult<JsValue> {
-        Err(EcmaError::TypeError(
-            "global_proxy not yet implemented".into(),
-        ))
+    pub fn global_proxy(&mut self, id: RealmId) -> EcmaResult<JsValue> {
+        if !self.is_realm_live(id) {
+            return Err(EcmaError::TypeError("unknown or dropped realm".into()));
+        }
+        if let Some(h) = self.realm_state(id).and_then(|s| s.global_proxy) {
+            return Ok(JsValue::from_handle(h));
+        }
+        let (target, object_proto) = match self.realm_state(id) {
+            Some(s) if !s.global_this.is_undefined() => (s.global_this, s.object_proto),
+            _ => {
+                return Err(EcmaError::TypeError("unknown or dropped realm".into()));
+            }
+        };
+        let handler_h = self.heap.alloc_object(object_proto)?;
+        let root_mark = self.save_roots();
+        self.push_root(JsValue::from_handle(handler_h));
+        let proxy_res = self.heap.alloc(HeapObject::Proxy(crate::heap::JsProxy {
+            target,
+            handler: JsValue::from_handle(handler_h),
+            revoked: false,
+            callable: false,
+        }));
+        self.restore_roots(root_mark);
+        let proxy_h = proxy_res?;
+        if let Some(state) = self.realm_state_mut(id) {
+            state.global_proxy = Some(proxy_h);
+        }
+        Ok(JsValue::from_handle(proxy_h))
     }
 
     /// Re-targets `proxy` to delegate to `new_realm` while keeping its identity stable.
-    pub fn navigate_global_proxy(&mut self, _proxy: JsValue, _new_realm: RealmId) -> EcmaResult<()> {
-        Err(EcmaError::TypeError(
-            "navigate_global_proxy not yet implemented".into(),
-        ))
+    pub fn navigate_global_proxy(&mut self, proxy: JsValue, new_realm: RealmId) -> EcmaResult<()> {
+        if !self.is_realm_live(new_realm) {
+            return Err(EcmaError::TypeError("unknown or dropped realm".into()));
+        }
+        let Some(new_global) = self.realm_global(new_realm) else {
+            return Err(EcmaError::TypeError("unknown or dropped realm".into()));
+        };
+        let Some(ph) = proxy.as_handle().filter(|h| h.kind() == HeapKind::Proxy) else {
+            return Err(EcmaError::TypeError("expected global proxy".into()));
+        };
+        self.heap.set_proxy_target(ph, new_global);
+        if let Some(state) = self.realm_state_mut(new_realm) {
+            state.global_proxy = Some(ph);
+        }
+        Ok(())
     }
 
     /// Returns `true` if the script body starts with a `"use strict"` directive.
@@ -5965,7 +6038,9 @@ impl Vm {
     ) {
         self.cur_realm.trace_roots(&mut f);
         for slot in &self.realms {
-            if let Some(state) = &slot.state {
+            if (include_proto_caches || !slot.dropped)
+                && let Some(state) = &slot.state
+            {
                 state.trace_roots(&mut f);
             }
         }
@@ -7683,6 +7758,7 @@ impl Vm {
         let mut live_protos = vec![false; self.protos.len()];
         let mut live_eval_ids = crate::fxhash::FxHashSet::default();
         let mut live_natives = vec![false; self.natives.len()];
+        let mut live_dropped_realms = vec![false; self.realms.len()];
         let mut live_continuations = crate::fxhash::FxHashSet::default();
         for task in &self.microtasks {
             if let Microtask::ResumeAsync {
@@ -7697,6 +7773,10 @@ impl Vm {
         let async_continuations = &self.async_continuations;
         let proto_str_cache = &self.proto_str_cache;
         let eval_templates = &self.eval_templates;
+        let realms = &self.realms;
+        let native_realms = &self.native_realms;
+        let microtasks = &self.microtasks;
+        let has_dropped_realms = realms.iter().any(|s| s.dropped && s.state.is_some());
         let native_tables = crate::heap::NativeGcTables {
             natives: &self.natives,
             native_props: &self.native_props,
@@ -7710,7 +7790,13 @@ impl Vm {
             &self.array_props,
             &native_tables,
             &mut live_continuations,
-            |live_fn_protos, live_fn_eval_ids, live_native_ids, worklist, live_continuations| {
+            |live_fn_protos,
+             live_fn_eval_ids,
+             live_native_ids,
+             live_fn_realms,
+             weak,
+             worklist,
+             live_continuations| {
                 let mut proto_stack: Vec<u32> = Vec::new();
                 let mut mark_proto = |pid: u32| {
                     let idx = pid as usize;
@@ -7721,29 +7807,61 @@ impl Vm {
                         proto_stack.push(pid);
                     }
                 };
-                let mut mark_eval_id = |eid: u64| {
+                let mut mark_eval_id = |eid: u64, out: &mut Vec<Handle>| {
                     if eid != 0
                         && live_eval_ids.insert(eid)
                         && let Some(sites) = eval_templates.get(&eid)
                     {
                         for &tpl_h in sites.values() {
-                            worklist.push(tpl_h);
+                            out.push(tpl_h);
                         }
+                    }
+                };
+                let mut mark_dropped_realm = |rid: RealmId, out: &mut Vec<Handle>| {
+                    let idx = rid.index as usize;
+                    if let Some(flag) = live_dropped_realms.get_mut(idx)
+                        && !*flag
+                        && let Some(slot) = realms.get(idx)
+                        && slot.generation == rid.generation
+                        && slot.dropped
+                        && let Some(state) = slot.state.as_deref()
+                    {
+                        *flag = true;
+                        state.trace_roots(&mut |_, val: JsValue| {
+                            if let Some(h) = val.as_handle() {
+                                out.push(h);
+                            }
+                        });
                     }
                 };
                 for idx in 0..frames.len() {
                     if let Some(frame) = frames.get(idx) {
                         mark_proto(frame.proto_id);
                     }
-                    if let Some(eid) = frames.extras(idx).map(|e| e.eval_id) {
-                        mark_eval_id(eid);
+                    if let Some(extras) = frames.extras(idx) {
+                        mark_eval_id(extras.eval_id, worklist);
+                        if has_dropped_realms
+                            && let Some(rid) = extras.caller_realm
+                        {
+                            mark_dropped_realm(rid, worklist);
+                        }
+                    }
+                }
+                if has_dropped_realms {
+                    for task in microtasks {
+                        if let Microtask::RunReaction { realm, .. } = *task {
+                            mark_dropped_realm(realm, worklist);
+                        }
                     }
                 }
                 for cid in live_continuations {
                     if let Some(cont) = async_continuations.get(cid) {
                         mark_proto(cont.frame.frame.proto_id);
                         if let Some(eid) = cont.frame.extras.as_ref().map(|e| e.eval_id) {
-                            mark_eval_id(eid);
+                            mark_eval_id(eid, worklist);
+                        }
+                        if has_dropped_realms {
+                            mark_dropped_realm(cont.realm, worklist);
                         }
                     }
                 }
@@ -7751,13 +7869,41 @@ impl Vm {
                     mark_proto(pid);
                 }
                 for &eid in live_fn_eval_ids {
-                    mark_eval_id(eid);
+                    mark_eval_id(eid, worklist);
                 }
                 for &nid in live_native_ids {
                     if let Some(flag) = live_natives.get_mut(nid as usize) {
                         *flag = true;
                     }
+                    if has_dropped_realms
+                        && let Some(&rid) = native_realms.get(nid as usize)
+                    {
+                        mark_dropped_realm(rid, worklist);
+                    }
                 }
+                if has_dropped_realms {
+                    for &rid in live_fn_realms {
+                        mark_dropped_realm(rid, worklist);
+                    }
+                    for (idx, slot) in realms.iter().enumerate() {
+                        if slot.dropped
+                            && let Some(state) = slot.state.as_deref()
+                            && state
+                                .global_this
+                                .as_handle()
+                                .is_some_and(|h| weak.is_live(h.index()))
+                        {
+                            mark_dropped_realm(
+                                RealmId {
+                                    index: idx as u32,
+                                    generation: slot.generation,
+                                },
+                                worklist,
+                            );
+                        }
+                    }
+                }
+                drop(mark_dropped_realm);
                 drop(mark_proto);
                 drop(mark_eval_id);
                 // Transitive closure over nested `MakeClosure` references in live protos.
@@ -7797,6 +7943,21 @@ impl Vm {
         self.young_template_handles.clear();
         self.async_continuations
             .retain(|cid, _| live_continuations.contains(cid));
+        // Reclaim dropped realms that were not reached during this full GC.
+        if has_dropped_realms {
+            let cur_idx = self.current_realm.index as usize;
+            for (idx, slot) in self.realms.iter_mut().enumerate() {
+                if idx != cur_idx
+                    && slot.dropped
+                    && slot.state.is_some()
+                    && !live_dropped_realms.get(idx).copied().unwrap_or(false)
+                {
+                    slot.state = None;
+                    slot.data = None;
+                    slot.generation = slot.generation.wrapping_add(1);
+                }
+            }
+        }
         let heap_before = self.heap.live_bytes().saturating_add(reclaimed);
         let ext_before = self.heap.external_bytes();
         let max_heap = self.heap.max_heap_bytes();

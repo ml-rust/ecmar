@@ -2815,25 +2815,35 @@ impl Vm {
 
     #[inline]
     fn sync_global_this_write(&mut self, handle: Handle, name: &str, val: JsValue) {
-        if Some(handle) == self.cur_realm.global_this.as_handle() && self.cur_realm.globals.contains_key(name) {
-            if matches!(name, "NaN" | "Infinity" | "undefined")
-                && self
-                    .heap
-                    .get_own_property(handle, name, &self.shapes)
-                    .is_none()
-            {
-                return;
-            }
-            let writable_data = match self
+        let Some(owner) = self.realm_of_global_this(handle) else {
+            return;
+        };
+        let contains = self
+            .realm_state(owner)
+            .is_some_and(|s| s.globals.contains_key(name));
+        if !contains {
+            return;
+        }
+        if matches!(name, "NaN" | "Infinity" | "undefined")
+            && self
                 .heap
-                .get_property_descriptor(handle, name, &self.shapes)
-            {
-                Some((_, desc)) => matches!(desc.kind, PropertyKind::Data) && desc.attrs.writable,
-                None => true,
-            };
-            if writable_data {
-                self.cur_realm.globals.insert(name.to_owned(), val);
-                self.bump_global_epoch();
+                .get_own_property(handle, name, &self.shapes)
+                .is_none()
+        {
+            return;
+        }
+        let writable_data = match self
+            .heap
+            .get_property_descriptor(handle, name, &self.shapes)
+        {
+            Some((_, desc)) => matches!(desc.kind, PropertyKind::Data) && desc.attrs.writable,
+            None => true,
+        };
+        if writable_data {
+            let epoch = self.alloc_global_epoch();
+            if let Some(state) = self.realm_state_mut(owner) {
+                state.globals.insert(name.to_owned(), val);
+                state.global_epoch = epoch;
             }
         }
     }
