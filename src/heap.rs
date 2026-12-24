@@ -5207,6 +5207,12 @@ impl Heap {
                 shapes.lookup_key(shape, key),
             )
         };
+        if existing.is_some() && !attrs.is_accessor() {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot initialize private field '{}' twice on the same object",
+                shapes.key_name(key)
+            )));
+        }
         let desc = private_dict_desc(attrs, pair);
         if is_dict {
             if existing.is_none() {
@@ -5300,8 +5306,14 @@ impl Heap {
         shapes: &mut ShapeTable,
     ) -> EcmaResult<()> {
         let setter = match self.get_private(handle, key, shapes) {
-            Some(PrivateEntry::Accessor { set, .. }) => set,
-            _ => None,
+            Some(PrivateEntry::Accessor { get: None, set }) => set,
+            Some(_) => {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot initialize private member '{}' twice on the same object",
+                    shapes.key_name(key)
+                )));
+            }
+            None => None,
         };
         let pair = AccessorPair {
             getter: Some(getter),
@@ -5326,8 +5338,14 @@ impl Heap {
         shapes: &mut ShapeTable,
     ) -> EcmaResult<()> {
         let getter = match self.get_private(handle, key, shapes) {
-            Some(PrivateEntry::Accessor { get, .. }) => get,
-            _ => None,
+            Some(PrivateEntry::Accessor { get, set: None }) => get,
+            Some(_) => {
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot initialize private member '{}' twice on the same object",
+                    shapes.key_name(key)
+                )));
+            }
+            None => None,
         };
         let pair = AccessorPair {
             getter,

@@ -221,7 +221,7 @@ impl Vm {
                 }
                 _ => crate::builtins::collect_iterable(self, s)?,
             },
-            None => Vec::new(),
+            None => crate::builtins::collect_iterable(self, s)?,
         };
         if let Some(h) = a.as_handle()
             && !items.is_empty()
