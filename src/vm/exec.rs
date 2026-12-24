@@ -190,6 +190,17 @@ enum ArgSource {
 impl Vm {
     /// Executes a compiled top-level script prototype.
     pub(crate) fn run_script(&mut self, entry_id: u32) -> EcmaResult<JsValue> {
+        self.run_script_with_context(entry_id, None)
+    }
+
+    /// Executes a compiled top-level script or module prototype with an optional
+    /// initial closure context (used by ES modules for per-instance bindings and
+    /// `import.meta.url`).
+    pub(crate) fn run_script_with_context(
+        &mut self,
+        entry_id: u32,
+        initial_context: Option<Handle>,
+    ) -> EcmaResult<JsValue> {
         self.pending_exception = None;
         let (reg_count, is_async) = self
             .protos
@@ -207,6 +218,7 @@ impl Vm {
             v
         };
         let mut frame = Frame::new(entry_id, 0, reg_count as usize, global_this);
+        frame.set_context(initial_context);
         let async_promise = if is_async {
             frame.flags |= FRAME_ASYNC;
             Some(self.heap.alloc_promise()?)
@@ -4329,7 +4341,7 @@ impl Vm {
                             }
                         }
                     }
-                    let referrer = self.current_module_url.clone().unwrap_or_default();
+                    let referrer = self.current_module_url_for_frame(frame_idx);
                     if phase == 1 {
                         self.eval_module_specifier(&spec, &referrer, import_type.as_deref())?;
                         Err(EcmaError::SyntaxError(

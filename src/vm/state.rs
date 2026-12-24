@@ -2008,14 +2008,14 @@ impl ProtoRemap {
     }
 
     #[inline]
-    fn map(&self, local_id: u32) -> u32 {
+    pub(crate) fn map(&self, local_id: u32) -> u32 {
         match self {
             Self::Base(base) => local_id.saturating_add(*base),
             Self::Map(map) => map.get(local_id as usize).copied().unwrap_or(local_id),
         }
     }
 
-    fn into_proto_ids(self, count: usize) -> Vec<u32> {
+    pub(crate) fn into_proto_ids(self, count: usize) -> Vec<u32> {
         match self {
             Self::Base(base) => (0..count).map(|i| base.saturating_add(i as u32)).collect(),
             Self::Map(map) => map,
@@ -2767,6 +2767,8 @@ impl Vm {
     }
 
     /// Executes a compiled script prototype using `this_val` as the frame receiver.
+    /// Executes a script/module entry prototype starting in `initial_context`.
+
     /// A function in `callee` makes the script start in that function's closure context.
     pub(crate) fn run_script_with_this(
         &mut self,
@@ -2775,6 +2777,21 @@ impl Vm {
         new_target: JsValue,
         callee: JsValue,
     ) -> EcmaResult<JsValue> {
+        let initial_context = callee
+            .as_handle()
+            .and_then(|h| self.heap.func(h))
+            .and_then(|f| f.context());
+        self.run_script_with_this_and_context(entry_id, this_val, new_target, callee, initial_context)
+    }
+
+    fn run_script_with_this_and_context(
+        &mut self,
+        entry_id: u32,
+        this_val: JsValue,
+        new_target: JsValue,
+        callee: JsValue,
+        initial_context: Option<Handle>,
+    ) -> EcmaResult<JsValue> {
         self.pending_exception = None;
         let reg_count = self
             .protos
@@ -2782,12 +2799,7 @@ impl Vm {
             .map_or(1, |p| p.reg_count);
         let mut frame = Frame::new(entry_id, 0, reg_count as usize, this_val);
         frame.callee = callee;
-        frame.set_context(
-            callee
-                .as_handle()
-                .and_then(|h| self.heap.func(h))
-                .and_then(|f| f.context()),
-        );
+        frame.set_context(initial_context);
         let frame_idx = self.push_frame(frame)?;
         if !new_target.is_undefined()
             && let Some(extras) = self.frames.extras_or_alloc(frame_idx)
@@ -4155,26 +4167,60 @@ impl Vm {
         true
     }
 
+    /// Returns the resolved ES module URL for `frame_idx`.
+    ///
+    /// For functions compiled inside a module (`CALL_FLAG_MODULE`), reads `mod_ctx[1]`
+    /// from the outermost context in the frame's closure chain so closures retain the
+    /// correct URL even after module evaluation returns or another module with identical
+    /// source text is loaded.
+    pub(crate) fn current_module_url_for_frame(&self, frame_idx: usize) -> String {
+        let frame = if frame_idx == usize::MAX {
+            self.frames.last().filter(|f| f.is_jit())
+        } else {
+            self.frames.get(frame_idx)
+        };
+        if let Some(f) = frame {
+            let is_mod = self
+                .protos
+                .get(f.proto_id as usize)
+                .is_some_and(|p| (p.call_flags & crate::bytecode::CALL_FLAG_MODULE) != 0);
+            if is_mod {
+                let mut cur = f.context().or_else(|| {
+                    f.callee
+                        .as_handle()
+                        .and_then(|h| self.heap.func(h))
+                        .and_then(|fn_obj| fn_obj.context())
+                });
+                while let Some(c) = cur {
+                    match self.heap.context_parent(c) {
+                        Some(p) => cur = Some(p),
+                        None => {
+                            if let Some(url_val) = self.heap.context_slot(c, 1)
+                                && let Some(h) = url_val.as_handle()
+                                && let Some(s) = self.heap.get_string(h)
+                            {
+                                return s.into_owned();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.current_module_url.clone().unwrap_or_default()
+    }
+
     /// Reads a global binding by `name`.
     ///
     /// Resolves in order:
-    /// 1. Internal module namespace bindings (`__ecmar_mod_ns_*`).
-    /// 2. `self.globals` (unless shadowed by an own accessor on `globalThis`).
-    /// 3. `globalThis` or its prototype chain (never cached in `proto_global_ic`).
-    /// 4. `undefined` when `allow_missing_for_typeof` is `true`, otherwise `ReferenceError`.
+    /// 1. `self.globals` (unless shadowed by an own accessor on `globalThis`).
+    /// 2. `globalThis` or its prototype chain (never cached in `proto_global_ic`).
+    /// 3. `undefined` when `allow_missing_for_typeof` is `true`, otherwise `ReferenceError`.
     pub(crate) fn get_global_value(
         &mut self,
         name: &str,
         allow_missing_for_typeof: bool,
     ) -> EcmaResult<JsValue> {
-        if let Some(mod_url) = name.strip_prefix("__ecmar_mod_ns_") {
-            return Ok(self
-                .modules
-                .get(mod_url)
-                .copied()
-                .map(JsValue::from_handle)
-                .unwrap_or_else(JsValue::undefined));
-        }
         if let Some(v) = self.globals.get(name).copied() {
             if !self.global_non_plain.is_empty()
                 && self.global_non_plain.contains(name)
@@ -4494,7 +4540,7 @@ impl Vm {
     }
 
     /// Fast cap check after inserting a new script into the cache.
-    fn evict_script_cache_over_cap(&mut self) {
+    pub(crate) fn evict_script_cache_over_cap(&mut self) {
         if self.script_cache_total_bytes() > self.script_cache_cap() {
             self.evict_script_cache_with_liveness(None, false);
         }

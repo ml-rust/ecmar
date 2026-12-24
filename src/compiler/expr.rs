@@ -398,21 +398,30 @@ impl Compiler {
         if let Some(b) = self.resolve_outer_binding(frame_idx, name) {
             return self.emit_load_ctx_ref(b, dst, name);
         }
-        if let Some((ns_global, exported)) = self.imported_bindings.get(name).cloned() {
-            let ns_reg = self.alloc_temp()?;
-            let ns_idx = self.cur_mut()?.add_string_const(&ns_global)?;
-            self.cur_mut()?.emit(OpCode::GetGlobal {
-                dst: ns_reg,
-                name_idx: ns_idx,
-            });
-            let name_idx = self.cur_mut()?.add_string_const(&exported)?;
-            let ic_idx = self.cur_mut()?.add_ic()?;
-            self.cur_mut()?.emit(OpCode::GetPropIc {
-                dst,
-                obj: ns_reg,
-                name_idx,
-                ic_idx,
-            });
+        if let Some((mod_slot, exported)) = self.imported_bindings.get(name).cloned() {
+            let depth = self.module_ctx_depth()?;
+            if exported.is_empty() {
+                self.cur_mut()?.emit(OpCode::LoadCtx {
+                    dst,
+                    depth,
+                    slot: mod_slot,
+                });
+            } else {
+                let ns_reg = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::LoadCtx {
+                    dst: ns_reg,
+                    depth,
+                    slot: mod_slot,
+                });
+                let name_idx = self.cur_mut()?.add_string_const(&exported)?;
+                let ic_idx = self.cur_mut()?.add_ic()?;
+                self.cur_mut()?.emit(OpCode::GetPropIc {
+                    dst,
+                    obj: ns_reg,
+                    name_idx,
+                    ic_idx,
+                });
+            }
             return Ok(());
         }
         let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -589,11 +598,10 @@ impl Compiler {
         }
         let name_idx = self.cur_mut()?.add_string_const(name)?;
         self.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src });
-        if let (Some(ns), Some(exp)) = (
-            self.module_ns_global.clone(),
-            self.exported_bindings.get(name).cloned(),
-        ) {
-            self.emit_set_module_export(&ns, &exp, src)?;
+        if self.is_module
+            && let Some(exp) = self.exported_bindings.get(name).cloned()
+        {
+            self.emit_set_module_export(&exp, src)?;
         }
         Ok(())
     }

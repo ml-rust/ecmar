@@ -6,7 +6,7 @@
 
 #![allow(clippy::panic, clippy::unwrap_used)]
 
-use ecmar::{EcmaResult, Realm, VmConfig};
+use ecmar::{EcmaResult, PropertyAttributes, Realm, VmConfig};
 
 fn new_realm(config: VmConfig, jit_enabled: bool) -> EcmaResult<Realm> {
     let mut realm = Realm::with_config(config)?;
@@ -400,6 +400,151 @@ fn high_heap_over_seven_eighths_evicts_unused_scripts() -> EcmaResult<()> {
     assert!(
         stats.script_cache_evictions >= 1,
         "expected unused warm script evicted when live_bytes > 7/8 max_heap_bytes, got {stats:?}"
+    );
+    Ok(())
+}
+
+/// 8. Plan 14 Item D: two live modules with identical source text and different URLs
+///    share compiled code while keeping independent `import.meta.url`, independent
+///    exported closure `let` state, and independent live export bindings.
+#[test]
+fn two_live_modules_same_source_keep_independent_meta_and_live_exports() -> EcmaResult<()> {
+    let source = r#"
+        export let count = 0;
+        export function bump() {
+            count += 1;
+            return count;
+        }
+        export function getUrl() {
+            return import.meta.url;
+        }
+    "#;
+    let url_a = "https://example.test/live-a.js";
+    let url_b = "https://example.test/live-b.js";
+    let mut realm = new_realm(VmConfig::default(), false)?;
+
+    let ns_a = realm.eval_module(url_a, source)?;
+    let ns_b = realm.eval_module(url_b, source)?;
+    let gt = realm.eval("globalThis")?.as_handle().unwrap();
+    realm.define_property(gt, "modA", ns_a, PropertyAttributes::default())?;
+    realm.define_property(gt, "modB", ns_b, PropertyAttributes::default())?;
+
+    let check = realm.eval(
+        r#"
+        [
+            modA.getUrl(),
+            modB.getUrl(),
+            modA.bump(),
+            modA.bump(),
+            modA.count,
+            modB.count,
+            modB.bump(),
+            modA.count,
+            modB.count,
+        ].join("|")
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(check),
+        format!("{url_a}|{url_b}|1|2|2|0|1|2|1")
+    );
+
+    let stats = realm.stats();
+    assert!(
+        stats.script_cache_hits >= 1,
+        "expected >= 1 script cache hit for second live module, got {stats:?}"
+    );
+    Ok(())
+}
+
+/// 9. Plan 14 Item D: 60 reloads (evict + eval) of the same module source text
+///    compile only once and stay well under the JIT compile budget.
+#[test]
+fn module_reloaded_60_times_compiles_once() -> EcmaResult<()> {
+    let source = r#"
+        let sum = 0;
+        export function work(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += i;
+            return s;
+        }
+        sum = work(200);
+        export const last = sum;
+    "#;
+    let url = "https://example.test/reload-60.js";
+    let mut realm = new_realm(VmConfig::default(), true)?;
+
+    for i in 0..60 {
+        let _ = realm.eval_module(url, source)?;
+        if i < 59 {
+            assert!(realm.evict_module(url));
+        }
+    }
+
+    let stats = realm.stats();
+    let total_jit = stats.jit_baseline_compiles + stats.jit_tier1_compiles + stats.jit_tier2_compiles;
+    assert!(
+        stats.script_cache_misses <= 1,
+        "expected <= 1 script cache miss across 60 module reloads, got {stats:?}"
+    );
+    assert!(
+        stats.script_cache_hits >= 59,
+        "expected >= 59 script cache hits across 60 module reloads, got {stats:?}"
+    );
+    assert!(
+        total_jit <= 20,
+        "expected <= 20 JIT compiles across 60 module reloads, got {total_jit} ({stats:?})"
+    );
+    Ok(())
+}
+
+/// 10. Plan 14 Item D: a module that throws during evaluation does not poison
+///     subsequent cached loads (each load evaluates fresh).
+#[test]
+fn throwing_module_does_not_poison_cached_loads() -> EcmaResult<()> {
+    let source = r#"
+        export const url = import.meta.url;
+        if (globalThis.__shouldThrow) {
+            throw new Error("boom:" + import.meta.url);
+        }
+    "#;
+    let url_a = "https://example.test/throw-a.js";
+    let url_b = "https://example.test/throw-b.js";
+    let mut realm = new_realm(VmConfig::default(), false)?;
+
+    let _ = realm.eval("globalThis.__shouldThrow = true;")?;
+    let err_a = realm.eval_module(url_a, source).unwrap_err();
+    assert!(
+        format!("{err_a}").contains(url_a),
+        "expected error from {url_a}, got {err_a}"
+    );
+
+    // Same URL remains cached as failed per ECMA-262 until evicted.
+    let err_a_again = realm.eval_module(url_a, source).unwrap_err();
+    assert!(
+        format!("{err_a_again}").contains(url_a),
+        "expected cached error from {url_a}, got {err_a_again}"
+    );
+
+    // A different URL with identical source hits the script cache and runs fresh.
+    let _ = realm.eval("globalThis.__shouldThrow = false;")?;
+    let gt = realm.eval("globalThis")?.as_handle().unwrap();
+    let ns_b = realm.eval_module(url_b, source)?;
+    realm.define_property(gt, "modB", ns_b, PropertyAttributes::default())?;
+    let v_b = realm.eval("modB.url")?;
+    assert_eq!(realm.format_value(v_b), url_b);
+
+    // Evicting url_a lets it re-evaluate fresh using the cached compiled code.
+    assert!(realm.evict_module(url_a));
+    let ns_a2 = realm.eval_module(url_a, source)?;
+    realm.define_property(gt, "modA2", ns_a2, PropertyAttributes::default())?;
+    let v_a2 = realm.eval("modA2.url")?;
+    assert_eq!(realm.format_value(v_a2), url_a);
+
+    let stats = realm.stats();
+    assert!(
+        stats.script_cache_hits >= 2,
+        "expected >= 2 script cache hits across url_b and reloaded url_a, got {stats:?}"
     );
     Ok(())
 }

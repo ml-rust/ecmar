@@ -1086,13 +1086,13 @@ impl Compiler {
             crate::ast::ExportDecl::Default(expr) => match &**expr {
                 Expr::Function(f) if f.name.is_some() => {
                     self.compile_func_stmt(f)?;
-                    if let Some(ns_global) = self.module_ns_global.clone()
+                    if self.is_module
                         && let Some(name) = f.name.as_deref()
                         && self.exported_bindings.get(name).map(String::as_str) != Some("default")
                         && let Some((reg, _)) = self.lookup_local_in_scope(name)
                     {
                         self.emit_load_local(reg)?;
-                        self.emit_set_module_export(&ns_global, "default", reg)?;
+                        self.emit_set_module_export("default", reg)?;
                     }
                     Ok(())
                 }
@@ -1108,19 +1108,19 @@ impl Compiler {
                     if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
                         self.sync_module_export_if_needed(&class_name, reg)?;
                     }
-                    if let Some(ns_global) = self.module_ns_global.clone()
+                    if self.is_module
                         && self.exported_bindings.get(&class_name).map(String::as_str)
                             != Some("default")
                     {
-                        self.emit_set_module_export(&ns_global, "default", reg)?;
+                        self.emit_set_module_export("default", reg)?;
                     }
                     Ok(())
                 }
                 _ => self.with_saved_regs(|c| {
                     let tmp = c.alloc_temp()?;
                     c.compile_expr_named(expr, tmp, "default")?;
-                    if let Some(ns_global) = c.module_ns_global.clone() {
-                        c.emit_set_module_export(&ns_global, "default", tmp)?;
+                    if c.is_module {
+                        c.emit_set_module_export("default", tmp)?;
                     }
                     Ok(())
                 }),
@@ -1134,12 +1134,12 @@ impl Compiler {
                 source: None,
                 ..
             } => {
-                if let Some(ns_global) = self.module_ns_global.clone() {
+                if self.is_module {
                     for spec in specs {
                         self.with_saved_regs(|c| {
                             let tmp = c.alloc_temp()?;
                             c.emit_read_ident(&spec.local, tmp)?;
-                            c.emit_set_module_export(&ns_global, &spec.exported, tmp)?;
+                            c.emit_set_module_export(&spec.exported, tmp)?;
                             Ok(())
                         })?;
                     }
@@ -1155,16 +1155,16 @@ impl Compiler {
 
     pub(super) fn emit_set_module_export(
         &mut self,
-        ns_global: &str,
         export_name: &str,
         val_reg: u16,
     ) -> EcmaResult<()> {
         self.with_saved_regs(|c| {
             let ns_reg = c.alloc_temp()?;
-            let ns_idx = c.cur_mut()?.add_string_const(ns_global)?;
-            c.cur_mut()?.emit(OpCode::GetGlobal {
+            let depth = c.module_ctx_depth()?;
+            c.cur_mut()?.emit(OpCode::LoadCtx {
                 dst: ns_reg,
-                name_idx: ns_idx,
+                depth,
+                slot: 0,
             });
             let name_idx = c.cur_mut()?.add_string_const(export_name)?;
             let ic_idx = c.cur_mut()?.add_ic()?;
@@ -1202,13 +1202,11 @@ impl Compiler {
         val_reg: u16,
     ) -> EcmaResult<()> {
         let frame_idx = self.funcs.len().saturating_sub(1);
-        if self.is_module_top_level_binding(frame_idx, name)
-            && let (Some(ns), Some(exp)) = (
-                self.module_ns_global.clone(),
-                self.exported_bindings.get(name).cloned(),
-            )
+        if self.is_module
+            && self.is_module_top_level_binding(frame_idx, name)
+            && let Some(exp) = self.exported_bindings.get(name).cloned()
         {
-            self.emit_set_module_export(&ns, &exp, val_reg)?;
+            self.emit_set_module_export(&exp, val_reg)?;
         }
         Ok(())
     }
@@ -1673,11 +1671,10 @@ impl Compiler {
                         let name_idx = c.cur_mut()?.add_string_const(name)?;
                         c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
                     }
-                    if let (Some(ns), Some(exp)) = (
-                        c.module_ns_global.clone(),
-                        c.exported_bindings.get(name).cloned(),
-                    ) {
-                        c.emit_set_module_export(&ns, &exp, tmp)?;
+                    if c.is_module
+                        && let Some(exp) = c.exported_bindings.get(name).cloned()
+                    {
+                        c.emit_set_module_export(&exp, tmp)?;
                     }
                     Ok(())
                 });
@@ -1832,11 +1829,10 @@ impl Compiler {
                 c.compile_func_value(func, tmp)?;
                 let name_idx = c.cur_mut()?.add_string_const(&name)?;
                 c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
-                if let (Some(ns), Some(exp)) = (
-                    c.module_ns_global.clone(),
-                    c.exported_bindings.get(&name).cloned(),
-                ) {
-                    c.emit_set_module_export(&ns, &exp, tmp)?;
+                if c.is_module
+                    && let Some(exp) = c.exported_bindings.get(&name).cloned()
+                {
+                    c.emit_set_module_export(&exp, tmp)?;
                 }
                 Ok(())
             })
@@ -2847,7 +2843,6 @@ impl Compiler {
             funcs: Vec::new(),
             finished: Vec::new(),
             is_module: false,
-            module_ns_global: None,
             imported_bindings: std::collections::HashMap::new(),
             exported_bindings: std::collections::HashMap::new(),
             private_scopes: Vec::new(),
@@ -3546,11 +3541,10 @@ impl Compiler {
             let name_idx = self.cur_mut()?.add_string_const(global_name)?;
             self.cur_mut()?
                 .emit(OpCode::SetGlobal { name_idx, src: dst });
-            if let (Some(ns), Some(exp)) = (
-                self.module_ns_global.clone(),
-                self.exported_bindings.get(global_name).cloned(),
-            ) {
-                self.emit_set_module_export(&ns, &exp, dst)?;
+            if self.is_module
+                && let Some(exp) = self.exported_bindings.get(global_name).cloned()
+            {
+                self.emit_set_module_export(&exp, dst)?;
             }
         }
         if let Some(inner_reg) = inner_binding_reg {

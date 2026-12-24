@@ -1147,9 +1147,14 @@ pub const CALL_FLAG_USES_NEW_TARGET: u32 = 1 << 10;
 pub const CALL_FLAG_USES_SUPER_CALL: u32 = 1 << 11;
 /// `FunctionProto::call_flags`: function contains `try`/`finally`/`with` opcodes.
 pub const CALL_FLAG_HAS_TRY_OR_WITH: u32 = 1 << 12;
+/// Set on every prototype compiled as part of an ES module so `import.meta` and
+/// dynamic `import()` read the module URL from the closure's root `mod_ctx`.
+pub const CALL_FLAG_MODULE: u32 = 1 << 13;
 /// Mask of `CALL_FLAG_*` bits computed from bytecode that `sync_call_flags` preserves.
-const CALL_FLAG_CODE_MASK: u32 =
-    CALL_FLAG_USES_NEW_TARGET | CALL_FLAG_USES_SUPER_CALL | CALL_FLAG_HAS_TRY_OR_WITH;
+const CALL_FLAG_CODE_MASK: u32 = CALL_FLAG_USES_NEW_TARGET
+    | CALL_FLAG_USES_SUPER_CALL
+    | CALL_FLAG_HAS_TRY_OR_WITH
+    | CALL_FLAG_MODULE;
 
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]

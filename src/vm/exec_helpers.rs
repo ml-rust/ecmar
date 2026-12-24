@@ -4108,7 +4108,7 @@ impl Vm {
     #[inline(never)]
     pub(super) fn exec_import_meta(&mut self, frame_idx: usize, dst: u16) -> EcmaResult<()> {
         let obj = self.heap.alloc_object(self.object_proto)?;
-        let url_str = self.current_module_url.clone().unwrap_or_default();
+        let url_str = self.current_module_url_for_frame(frame_idx);
         let url_val = self.heap.alloc_string(url_str)?;
         let _ = self
             .heap

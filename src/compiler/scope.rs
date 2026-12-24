@@ -567,11 +567,10 @@ pub struct Compiler {
     pub(super) finished: Vec<FunctionProto>,
     /// Whether compiling an ES module (disables Annex B quirks).
     pub(super) is_module: bool,
-    /// Global variable holding the current module's namespace object.
-    pub(super) module_ns_global: Option<String>,
-    /// Maps local imported identifier -> `(ns_global_name, exported_name)`.
-    pub(super) imported_bindings: HashMap<String, (String, String)>,
-    /// Maps exported local identifier -> exported property name on `module_ns_global`.
+    /// Maps local imported identifier -> `(mod_ctx_slot, exported_name)`.
+    /// Empty `exported_name` means the slot holds the namespace object itself.
+    pub(super) imported_bindings: HashMap<String, (u16, String)>,
+    /// Maps exported local identifier -> exported property name on `mod_ctx[0]`.
     pub(super) exported_bindings: HashMap<String, String>,
     /// Stack of lexical private-name environments for enclosing classes.
     pub(super) private_scopes: Vec<PrivateScope>,
@@ -598,7 +597,7 @@ impl Compiler {
     ///
     /// The returned `entry_id` indexes the top-level script prototype.
     pub fn compile(program: &Program) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, None, HashMap::new(), HashMap::new(), None)
+        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None)
     }
 
     /// Compiles a direct `eval` [`Program`] inside the caller's class environment.
@@ -608,29 +607,32 @@ impl Compiler {
         program: &Program,
         env: Option<&EvalClassEnv>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, None, HashMap::new(), HashMap::new(), env)
+        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), env)
     }
 
-    /// Compiles an ES module [`Program`] with pre-linked import namespace globals.
+    /// Compiles an ES module [`Program`] using URL-free `mod_ctx` slot indices.
+    ///
+    /// `mod_ctx[0]` holds this module instance's namespace object, `mod_ctx[1]` holds
+    /// its resolved URL string, and `mod_ctx[2 + i]` holds linked dependency namespaces.
     pub fn compile_module(
         program: &Program,
-        module_ns_global: String,
-        imported_bindings: HashMap<String, (String, String)>,
+        imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(
-            program,
-            Some(module_ns_global),
-            imported_bindings,
-            exported_bindings,
-            None,
-        )
+        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None)
+    }
+
+    /// Returns the context depth from the current instruction's active context
+    /// up to the enclosing module's instance context (`mod_ctx`).
+    pub(super) fn module_ctx_depth(&self) -> EcmaResult<u16> {
+        let depth: u32 = self.funcs.iter().map(FuncState::active_ctx_count).sum();
+        u16::try_from(depth)
+            .map_err(|_| EcmaError::RangeError("Module context nesting too deep".into()))
     }
 
     fn compile_with_module_env(
         program: &Program,
-        module_ns_global: Option<String>,
-        imported_bindings: HashMap<String, (String, String)>,
+        imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
         eval_env: Option<&EvalClassEnv>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
@@ -640,7 +642,6 @@ impl Compiler {
             funcs: Vec::new(),
             finished: Vec::new(),
             is_module: program.is_module,
-            module_ns_global,
             imported_bindings,
             exported_bindings,
             private_scopes: Vec::new(),
@@ -679,6 +680,11 @@ impl Compiler {
             compiler
                 .finished
                 .push(entry_state.finish(&compiler.finished));
+            if program.is_module {
+                for proto in &mut compiler.finished {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_MODULE;
+                }
+            }
             return Ok((compiler.finished, entry_id));
         }
         Err(EcmaError::SyntaxError(

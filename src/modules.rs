@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::ast::{ExportDecl, Program, Stmt};
 use crate::compiler::Compiler;
@@ -11,13 +12,7 @@ use crate::parser::Parser;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::HeapKind;
 use crate::value::{Handle, JsValue};
-use crate::vm::Vm;
-
-type LinkedModuleBindings = (
-    HashMap<String, (String, String)>,
-    HashMap<String, String>,
-    Vec<Handle>,
-);
+use crate::vm::{ModuleImportMeta, ModuleReexportMeta, ModuleStaticMeta, Vm};
 
 #[derive(Default)]
 struct ModuleExportMeta {
@@ -398,8 +393,68 @@ impl Vm {
         Ok(proxy_h)
     }
 
+    fn get_or_cache_module_meta(
+        &mut self,
+        source: &str,
+        import_type: Option<&str>,
+    ) -> Result<Arc<ModuleStaticMeta>, (EvalPhase, EcmaError)> {
+        if let Some(meta) = self.script_cache.get_module_meta(source, import_type) {
+            return Ok(meta);
+        }
+        let (_, meta, _) = self.compile_and_cache_module(source, import_type)?;
+        Ok(meta)
+    }
+
+    fn compile_and_cache_module(
+        &mut self,
+        source: &str,
+        import_type: Option<&str>,
+    ) -> Result<(u32, Arc<ModuleStaticMeta>, Vec<u32>), (EvalPhase, EcmaError)> {
+        self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
+        let program = Parser::parse_module_source(source).map_err(|e| (EvalPhase::Parse, e))?;
+        let meta = Arc::new(collect_module_static_meta(&program));
+        let (mut protos, entry_id) = Compiler::compile_module(
+            &program,
+            meta.imported_bindings.clone(),
+            meta.exported_bindings.clone(),
+        )
+        .map_err(|e| (EvalPhase::Parse, e))?;
+        let count = protos.len();
+        let remap = self.rebase_and_load_protos_with_map(&mut protos);
+        let entry_pid = remap.map(entry_id);
+        let proto_ids = remap.into_proto_ids(count);
+        if self.script_cache_cap() > 0 {
+            self.script_cache.insert_module(
+                source,
+                import_type,
+                entry_pid,
+                proto_ids.clone(),
+                Arc::clone(&meta),
+            );
+            self.sync_script_cache_bytes();
+            self.evict_script_cache_over_cap();
+        }
+        Ok((entry_pid, meta, proto_ids))
+    }
+
+    fn get_or_compile_module_cached(
+        &mut self,
+        source: &str,
+        import_type: Option<&str>,
+    ) -> Result<(u32, Arc<ModuleStaticMeta>), (EvalPhase, EcmaError)> {
+        if let Some((entry_pid, meta, proto_ids)) =
+            self.script_cache.get_and_touch_module(source, import_type)
+        {
+            self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+            self.bump_proto_eval_ids(&proto_ids);
+            return Ok((entry_pid, meta));
+        }
+        let (entry_pid, meta, _) = self.compile_and_cache_module(source, import_type)?;
+        Ok((entry_pid, meta))
+    }
+
     fn gather_async_transitive_deps(
-        &self,
+        &mut self,
         resolved: &str,
         seen: &mut HashSet<String>,
         out: &mut Vec<(String, String)>,
@@ -413,32 +468,40 @@ impl Vm {
         {
             return Ok(());
         }
-        let Some(loader) = self.module_loader.as_ref() else {
-            return Ok(());
+        let source = {
+            let Some(loader) = self.module_loader.as_ref() else {
+                return Ok(());
+            };
+            loader.load(resolved, None)?
         };
-        let source = loader.load(resolved, None)?;
-        let program = Parser::parse_module_source(&source)?;
-        if has_top_level_await(&program.body) {
+        let meta = self
+            .get_or_cache_module_meta(&source, None)
+            .map_err(|(_, e)| e)?;
+        if meta.has_top_level_await {
             out.push((resolved.to_owned(), source));
             return Ok(());
         }
         let mut child_specs: Vec<String> = Vec::new();
-        for stmt in &program.body {
-            match stmt {
-                Stmt::Import(imp) if !imp.deferred && !imp.source_phase => {
-                    child_specs.push(imp.source.clone());
+        for imp in &meta.imports {
+            if !imp.deferred && !imp.source_phase {
+                child_specs.push(imp.source.clone());
+            }
+        }
+        for re in &meta.reexports {
+            match re {
+                ModuleReexportMeta::Named { source, .. }
+                | ModuleReexportMeta::All { source, .. } => {
+                    child_specs.push(source.clone());
                 }
-                Stmt::Export(ExportDecl::Named {
-                    source: Some(src), ..
-                })
-                | Stmt::Export(ExportDecl::All { source: src, .. }) => {
-                    child_specs.push(src.clone());
-                }
-                _ => {}
             }
         }
         for spec in child_specs {
-            let child_url = loader.resolve(&spec, resolved)?;
+            let child_url = {
+                let Some(loader) = self.module_loader.as_ref() else {
+                    return Ok(());
+                };
+                loader.resolve(&spec, resolved)?
+            };
             self.gather_async_transitive_deps(&child_url, seen, out)?;
         }
         Ok(())
@@ -817,9 +880,10 @@ impl Vm {
                 map.borrow_mut().insert((vm_id, resolved.clone()), meta);
             });
         } else {
-            let program =
-                Parser::parse_module_source(&source).map_err(|e| (EvalPhase::Resolution, e))?;
-            self.register_module_meta(vm_id, &resolved, &program);
+            let meta = self
+                .get_or_cache_module_meta(&source, import_type)
+                .map_err(|(_, e)| (EvalPhase::Resolution, e))?;
+            self.register_module_meta(vm_id, &resolved, &meta);
         }
         let proxy_h = self
             .alloc_deferred_namespace(resolved.clone(), source, import_type.map(str::to_owned))
@@ -1233,24 +1297,36 @@ impl Vm {
                 return Ok(ns_handle);
             }
 
-            let program = Parser::parse_module_source(source).map_err(|e| (EvalPhase::Parse, e))?;
-            let ns_global = format!("__ecmar_mod_ns_{resolved}");
-            self.register_module_meta(vm_id, resolved, &program);
+            let (entry_pid, meta) = self.get_or_compile_module_cached(source, import_type)?;
+            self.register_module_meta(vm_id, resolved, &meta);
 
-            let (imported_bindings, exported_bindings, star_reexports) =
-                self.link_module_deps(vm_id, resolved, ns_handle, &program)?;
+            let (dep_handles, star_reexports) =
+                self.link_module_deps(vm_id, resolved, ns_handle, &meta)?;
 
-            let (mut protos, entry_id) =
-                Compiler::compile_module(&program, ns_global, imported_bindings, exported_bindings)
-                    .map_err(|e| (EvalPhase::Parse, e))?;
-            let entry_pid = self.rebase_and_load_protos(&mut protos, entry_id);
+            let url_val = self
+                .heap
+                .alloc_string(resolved)
+                .map_err(|e| (EvalPhase::Runtime, e))?;
+            let mod_ctx = self
+                .heap
+                .alloc_context(None, 2 + dep_handles.len())
+                .map_err(|e| (EvalPhase::Runtime, e))?;
+            let _ = self
+                .heap
+                .set_context_slot(mod_ctx, 0, JsValue::from_handle(ns_handle));
+            let _ = self.heap.set_context_slot(mod_ctx, 1, url_val);
+            for (i, h) in dep_handles.into_iter().enumerate() {
+                let _ = self
+                    .heap
+                    .set_context_slot(mod_ctx, (2 + i) as u16, JsValue::from_handle(h));
+            }
 
             let prev_url = self.current_module_url.replace(resolved.to_owned());
             let is_async = self
                 .protos
                 .get(entry_pid as usize)
                 .is_some_and(|p| p.is_async);
-            let run_res = self.run_script(entry_pid);
+            let run_res = self.run_script_with_context(entry_pid, Some(mod_ctx));
             let drain_res = match &run_res {
                 Ok(completion) => {
                     // A top-level `await` leaves the body's promise as the completion.
@@ -1270,6 +1346,7 @@ impl Vm {
             self.current_module_url = prev_url;
             run_res.map_err(|e| (EvalPhase::Runtime, e))?;
             drain_res.map_err(|e| (EvalPhase::Runtime, e))?;
+            self.evict_script_cache_over_cap();
 
             // Post-eval pass for cyclic `export *` re-exports whose dependencies
             // populated additional keys after linking began.
@@ -1314,12 +1391,9 @@ impl Vm {
         res
     }
 
-    fn register_module_meta(&self, vm_id: usize, resolved: &str, program: &Program) {
+    fn register_module_meta(&self, vm_id: usize, resolved: &str, static_meta: &ModuleStaticMeta) {
         let mut import_entries: HashMap<String, (String, String)> = HashMap::new();
-        for stmt in &program.body {
-            let Stmt::Import(imp) = stmt else {
-                continue;
-            };
+        for imp in &static_meta.imports {
             if imp.source_phase {
                 continue;
             }
@@ -1336,74 +1410,38 @@ impl Vm {
             if let Some(ns_name) = &imp.namespace_binding {
                 import_entries.insert(ns_name.clone(), (target_url.clone(), "*namespace*".into()));
             }
-            for spec in &imp.named {
-                import_entries.insert(
-                    spec.local.clone(),
-                    (target_url.clone(), spec.imported.clone()),
-                );
+            for (local, imported) in &imp.named {
+                import_entries.insert(local.clone(), (target_url.clone(), imported.clone()));
             }
         }
 
         let mut meta = ModuleExportMeta::default();
-        let mut decl_exports = HashMap::new();
-        for stmt in &program.body {
-            let Stmt::Export(exp) = stmt else {
-                continue;
-            };
-            match exp {
-                ExportDecl::Decl(inner) => {
-                    decl_exports.clear();
-                    collect_decl_exports(inner, &mut decl_exports);
-                    for (local, exported) in decl_exports.drain() {
-                        meta.local_exports.insert(exported, local);
-                    }
-                }
-                ExportDecl::Default(expr) => {
-                    let local = match &**expr {
-                        crate::ast::Expr::Function(f) => {
-                            f.name.clone().unwrap_or_else(|| "*default*".into())
-                        }
-                        crate::ast::Expr::Class(c) => {
-                            c.name.clone().unwrap_or_else(|| "*default*".into())
-                        }
-                        _ => "*default*".into(),
-                    };
-                    meta.local_exports.insert("default".into(), local);
-                }
-                ExportDecl::Named {
-                    specs,
-                    source: None,
-                    ..
-                } => {
-                    for spec in specs {
-                        if let Some(target) = import_entries.get(&spec.local) {
-                            meta.indirect_exports
-                                .insert(spec.exported.clone(), target.clone());
-                        } else {
-                            meta.local_exports
-                                .insert(spec.exported.clone(), spec.local.clone());
-                        }
-                    }
-                }
-                ExportDecl::Named {
-                    specs,
-                    source: Some(src),
-                    ..
-                } => {
+        for (exported, local) in &static_meta.local_exports {
+            meta.local_exports.insert(exported.clone(), local.clone());
+        }
+        for (local, exported) in &static_meta.named_exports {
+            if let Some(target) = import_entries.get(local) {
+                meta.indirect_exports
+                    .insert(exported.clone(), target.clone());
+            } else {
+                meta.local_exports.insert(exported.clone(), local.clone());
+            }
+        }
+        for re in &static_meta.reexports {
+            match re {
+                ModuleReexportMeta::Named { source, specs, .. } => {
                     if let Some(target_url) = self
                         .module_loader
                         .as_ref()
-                        .and_then(|l| l.resolve(src, resolved).ok())
+                        .and_then(|l| l.resolve(source, resolved).ok())
                     {
-                        for spec in specs {
-                            meta.indirect_exports.insert(
-                                spec.exported.clone(),
-                                (target_url.clone(), spec.local.clone()),
-                            );
+                        for (local, exported) in specs {
+                            meta.indirect_exports
+                                .insert(exported.clone(), (target_url.clone(), local.clone()));
                         }
                     }
                 }
-                ExportDecl::All {
+                ModuleReexportMeta::All {
                     namespace, source, ..
                 } => {
                     if let Some(alias) = namespace {
@@ -1438,156 +1476,117 @@ impl Vm {
         vm_id: usize,
         referrer: &str,
         ns_handle: Handle,
-        program: &Program,
-    ) -> Result<LinkedModuleBindings, (EvalPhase, EcmaError)> {
-        let mut imported_bindings = HashMap::new();
-        let mut exported_bindings = HashMap::new();
+        static_meta: &ModuleStaticMeta,
+    ) -> Result<(Vec<Handle>, Vec<Handle>), (EvalPhase, EcmaError)> {
+        let mut raw_deps: Vec<Option<Handle>> = vec![None; static_meta.imports.len()];
+        let mut proxy_deps: Vec<Option<Handle>> = vec![None; static_meta.imports.len()];
         let mut star_reexports = Vec::new();
 
-        for stmt in &program.body {
-            match stmt {
-                Stmt::Import(imp) => {
-                    if imp.source_phase {
-                        return Err((
-                            EvalPhase::Resolution,
-                            EcmaError::SyntaxError(format!(
-                                "Source phase import is not supported for module '{}'",
-                                imp.source
-                            )),
-                        ));
+        for (idx, imp) in static_meta.imports.iter().enumerate() {
+            if imp.source_phase {
+                return Err((
+                    EvalPhase::Resolution,
+                    EcmaError::SyntaxError(format!(
+                        "Source phase import is not supported for module '{}'",
+                        imp.source
+                    )),
+                ));
+            }
+            if imp.deferred {
+                let (dep_resolved, dep_ns) = self.resolve_and_defer_module(
+                    &imp.source,
+                    referrer,
+                    imp.import_type.as_deref(),
+                )?;
+                if imp.import_type.is_none() {
+                    let mut seen = HashSet::new();
+                    let mut async_deps = Vec::new();
+                    self.gather_async_transitive_deps(&dep_resolved, &mut seen, &mut async_deps)
+                        .map_err(|e| (EvalPhase::Resolution, e))?;
+                    for (dep_url, dep_src) in async_deps {
+                        self.load_and_eval_module(&dep_url, &dep_src, None)?;
                     }
-                    if imp.deferred {
-                        let (dep_resolved, dep_ns) = self.resolve_and_defer_module(
-                            &imp.source,
-                            referrer,
-                            imp.import_type.as_deref(),
-                        )?;
-                        if imp.import_type.is_none() {
-                            let mut seen = HashSet::new();
-                            let mut async_deps = Vec::new();
-                            self.gather_async_transitive_deps(
-                                &dep_resolved,
-                                &mut seen,
-                                &mut async_deps,
-                            )
-                            .map_err(|e| (EvalPhase::Resolution, e))?;
-                            for (dep_url, dep_src) in async_deps {
-                                self.load_and_eval_module(&dep_url, &dep_src, None)?;
-                            }
-                        }
-                        if let Some(ns_name) = &imp.namespace_binding {
-                            self.globals
-                                .insert(ns_name.clone(), JsValue::from_handle(dep_ns));
-                            self.bump_global_epoch();
-                        }
-                        continue;
-                    }
-                    let (dep_resolved, dep_ns) = self.resolve_and_eval_module(
-                        &imp.source,
-                        referrer,
-                        imp.import_type.as_deref(),
-                    )?;
-                    let dep_global = format!("__ecmar_mod_ns_{dep_resolved}");
+                }
+                proxy_deps[idx] = Some(dep_ns);
+                continue;
+            }
+            let (dep_resolved, dep_ns) =
+                self.resolve_and_eval_module(&imp.source, referrer, imp.import_type.as_deref())?;
+            raw_deps[idx] = Some(dep_ns);
 
-                    if let Some(def_name) = &imp.default_binding {
-                        resolve_export_checked(vm_id, &dep_resolved, "default", &imp.source)?;
-                        imported_bindings
-                            .insert(def_name.clone(), (dep_global.clone(), "default".into()));
+            if imp.default_binding.is_some() {
+                resolve_export_checked(vm_id, &dep_resolved, "default", &imp.source)?;
+            }
+            if imp.namespace_binding.is_some() {
+                let dep_ns_obj = self
+                    .get_or_alloc_module_namespace(&dep_resolved, dep_ns)
+                    .map_err(|e| (EvalPhase::Resolution, e))?;
+                proxy_deps[idx] = Some(dep_ns_obj);
+            }
+            for (_, imported) in &imp.named {
+                resolve_export_checked(vm_id, &dep_resolved, imported, &imp.source)?;
+            }
+        }
+
+        for re in &static_meta.reexports {
+            match re {
+                ModuleReexportMeta::Named {
+                    source,
+                    import_type,
+                    specs,
+                } => {
+                    let (_, dep_ns) =
+                        self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
+                    for (local, exported) in specs {
+                        resolve_export_checked(vm_id, referrer, exported, source)?;
+                        self.define_reexport_getter(ns_handle, dep_ns, exported, local)
+                            .map_err(|e| (EvalPhase::Resolution, e))?;
                     }
-                    if let Some(ns_name) = &imp.namespace_binding {
+                }
+                ModuleReexportMeta::All {
+                    namespace,
+                    source,
+                    import_type,
+                } => {
+                    let (dep_resolved, dep_ns) =
+                        self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
+                    if let Some(alias) = namespace {
                         let dep_ns_obj = self
                             .get_or_alloc_module_namespace(&dep_resolved, dep_ns)
                             .map_err(|e| (EvalPhase::Resolution, e))?;
-                        self.globals
-                            .insert(ns_name.clone(), JsValue::from_handle(dep_ns_obj));
-                        self.bump_global_epoch();
-                    }
-                    for spec in &imp.named {
-                        resolve_export_checked(vm_id, &dep_resolved, &spec.imported, &imp.source)?;
-                        imported_bindings.insert(
-                            spec.local.clone(),
-                            (dep_global.clone(), spec.imported.clone()),
-                        );
-                    }
-                }
-                Stmt::Export(exp) => match exp {
-                    ExportDecl::Decl(inner) => collect_decl_exports(inner, &mut exported_bindings),
-                    ExportDecl::Named {
-                        specs,
-                        source: None,
-                        ..
-                    } => {
-                        for spec in specs {
-                            exported_bindings.insert(spec.local.clone(), spec.exported.clone());
-                        }
-                    }
-                    ExportDecl::Named {
-                        specs,
-                        source: Some(src),
-                        import_type,
-                    } => {
-                        let (_, dep_ns) =
-                            self.resolve_and_eval_module(src, referrer, import_type.as_deref())?;
-                        for spec in specs {
-                            resolve_export_checked(vm_id, referrer, &spec.exported, src)?;
-                            self.define_reexport_getter(
+                        let _ = self
+                            .heap
+                            .set_property(
                                 ns_handle,
-                                dep_ns,
-                                &spec.exported,
-                                &spec.local,
+                                alias,
+                                JsValue::from_handle(dep_ns_obj),
+                                &mut self.shapes,
                             )
                             .map_err(|e| (EvalPhase::Resolution, e))?;
-                        }
-                    }
-                    ExportDecl::All {
-                        namespace,
-                        source,
-                        import_type,
-                    } => {
-                        let (dep_resolved, dep_ns) =
-                            self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
-                        if let Some(alias) = namespace {
-                            let dep_ns_obj = self
-                                .get_or_alloc_module_namespace(&dep_resolved, dep_ns)
-                                .map_err(|e| (EvalPhase::Resolution, e))?;
-                            let _ = self
-                                .heap
-                                .set_property(
-                                    ns_handle,
-                                    alias,
-                                    JsValue::from_handle(dep_ns_obj),
-                                    &mut self.shapes,
-                                )
-                                .map_err(|e| (EvalPhase::Resolution, e))?;
-                        } else {
-                            star_reexports.push(dep_ns);
-                            let keys = self.own_keys(JsValue::from_handle(dep_ns));
-                            for key in keys {
-                                if key != "default" && !is_export_ambiguous(vm_id, referrer, &key) {
-                                    self.define_reexport_getter(ns_handle, dep_ns, &key, &key)
-                                        .map_err(|e| (EvalPhase::Resolution, e))?;
-                                }
+                    } else {
+                        star_reexports.push(dep_ns);
+                        let keys = self.own_keys(JsValue::from_handle(dep_ns));
+                        for key in keys {
+                            if key != "default" && !is_export_ambiguous(vm_id, referrer, &key) {
+                                self.define_reexport_getter(ns_handle, dep_ns, &key, &key)
+                                    .map_err(|e| (EvalPhase::Resolution, e))?;
                             }
                         }
                     }
-                    ExportDecl::Default(expr) => match &**expr {
-                        crate::ast::Expr::Function(f) => {
-                            if let Some(name) = &f.name {
-                                exported_bindings.insert(name.clone(), "default".into());
-                            }
-                        }
-                        crate::ast::Expr::Class(c) => {
-                            if let Some(name) = &c.name {
-                                exported_bindings.insert(name.clone(), "default".into());
-                            }
-                        }
-                        _ => {}
-                    },
-                },
-                _ => {}
+                }
             }
         }
-        Ok((imported_bindings, exported_bindings, star_reexports))
+
+        let mut dep_handles = Vec::with_capacity(static_meta.dep_slots.len());
+        for &(imp_idx, is_ns) in &static_meta.dep_slots {
+            let h = if is_ns {
+                proxy_deps[imp_idx].unwrap_or(ns_handle)
+            } else {
+                raw_deps[imp_idx].unwrap_or(ns_handle)
+            };
+            dep_handles.push(h);
+        }
+        Ok((dep_handles, star_reexports))
     }
 
     fn define_reexport_getter(
@@ -1625,6 +1624,141 @@ impl Vm {
         )?;
         Ok(())
     }
+}
+
+/// Extracts URL-free, Handle-free static metadata from a parsed ES module AST.
+fn collect_module_static_meta(program: &Program) -> ModuleStaticMeta {
+    let mut meta = ModuleStaticMeta {
+        has_top_level_await: has_top_level_await(&program.body),
+        ..ModuleStaticMeta::default()
+    };
+    let mut decl_exports = HashMap::new();
+    for stmt in &program.body {
+        match stmt {
+            Stmt::Import(imp) => {
+                let imp_idx = meta.imports.len();
+                let mut raw_slot: Option<u16> = None;
+                let mut ensure_raw_slot = |dep_slots: &mut Vec<(usize, bool)>| -> u16 {
+                    if let Some(s) = raw_slot {
+                        return s;
+                    }
+                    let slot = (2 + dep_slots.len()) as u16;
+                    dep_slots.push((imp_idx, false));
+                    raw_slot = Some(slot);
+                    slot
+                };
+                if let Some(def_name) = &imp.default_binding
+                    && !imp.source_phase
+                    && !imp.deferred
+                {
+                    let slot = ensure_raw_slot(&mut meta.dep_slots);
+                    meta.imported_bindings
+                        .insert(def_name.clone(), (slot, "default".into()));
+                }
+                if let Some(ns_name) = &imp.namespace_binding
+                    && !imp.source_phase
+                {
+                    let slot = (2 + meta.dep_slots.len()) as u16;
+                    meta.dep_slots.push((imp_idx, true));
+                    meta.imported_bindings
+                        .insert(ns_name.clone(), (slot, String::new()));
+                }
+                if !imp.source_phase && !imp.deferred {
+                    for spec in &imp.named {
+                        let slot = ensure_raw_slot(&mut meta.dep_slots);
+                        meta.imported_bindings
+                            .insert(spec.local.clone(), (slot, spec.imported.clone()));
+                    }
+                }
+                meta.imports.push(ModuleImportMeta {
+                    source: imp.source.clone(),
+                    import_type: imp.import_type.clone(),
+                    deferred: imp.deferred,
+                    source_phase: imp.source_phase,
+                    default_binding: imp.default_binding.clone(),
+                    namespace_binding: imp.namespace_binding.clone(),
+                    named: imp
+                        .named
+                        .iter()
+                        .map(|s| (s.local.clone(), s.imported.clone()))
+                        .collect(),
+                });
+            }
+            Stmt::Export(exp) => match exp {
+                ExportDecl::Decl(inner) => {
+                    decl_exports.clear();
+                    collect_decl_exports(inner, &mut decl_exports);
+                    for (local, exported) in decl_exports.drain() {
+                        meta.local_exports.push((exported.clone(), local.clone()));
+                        meta.exported_bindings.insert(local, exported);
+                    }
+                }
+                ExportDecl::Default(expr) => {
+                    let local = match &**expr {
+                        crate::ast::Expr::Function(f) => {
+                            if let Some(name) = &f.name {
+                                meta.exported_bindings
+                                    .insert(name.clone(), "default".into());
+                                name.clone()
+                            } else {
+                                "*default*".into()
+                            }
+                        }
+                        crate::ast::Expr::Class(c) => {
+                            if let Some(name) = &c.name {
+                                meta.exported_bindings
+                                    .insert(name.clone(), "default".into());
+                                name.clone()
+                            } else {
+                                "*default*".into()
+                            }
+                        }
+                        _ => "*default*".into(),
+                    };
+                    meta.local_exports.push(("default".into(), local));
+                }
+                ExportDecl::Named {
+                    specs,
+                    source: None,
+                    ..
+                } => {
+                    for spec in specs {
+                        meta.named_exports
+                            .push((spec.local.clone(), spec.exported.clone()));
+                        meta.exported_bindings
+                            .insert(spec.local.clone(), spec.exported.clone());
+                    }
+                }
+                ExportDecl::Named {
+                    specs,
+                    source: Some(src),
+                    import_type,
+                } => {
+                    meta.reexports.push(ModuleReexportMeta::Named {
+                        source: src.clone(),
+                        import_type: import_type.clone(),
+                        specs: specs
+                            .iter()
+                            .map(|s| (s.local.clone(), s.exported.clone()))
+                            .collect(),
+                    });
+                }
+                ExportDecl::All {
+                    namespace,
+                    source,
+                    import_type,
+                } => {
+                    meta.reexports.push(ModuleReexportMeta::All {
+                        namespace: namespace.clone(),
+                        source: source.clone(),
+                        import_type: import_type.clone(),
+                    });
+                }
+            },
+            _ => {}
+        }
+    }
+    meta
 }
 
 fn collect_decl_exports(stmt: &Stmt, out: &mut HashMap<String, String>) {
