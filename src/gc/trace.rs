@@ -152,8 +152,8 @@ pub trait GcHost {
     /// Called when the sweeper frees `cell`. Drop its side-table payload here.
     ///
     /// Small cells are swept lazily, so this can run inside a later allocation.
-    fn cell_freed(&mut self, cell: u32, kind: u8, payload_word: u64) {
-        let _ = (cell, kind, payload_word);
+    fn cell_freed(&mut self, cell: u32, kind: u8, flags: CellFlags, payload_word: u64) {
+        let _ = (cell, kind, flags, payload_word);
     }
 }
 

@@ -4,7 +4,7 @@ use super::arena::Arena;
 use super::block::BLOCK_BYTES;
 use super::collector::{CellInit, Gc, GcConfig};
 use super::error::GcError;
-use super::header::word0_shape;
+use super::header::{CellFlags, word0_shape};
 use super::policy::Collection;
 use super::trace::{GcHost, Tracer, WeakSweep, WeakView};
 
@@ -86,7 +86,7 @@ impl GcHost for TestHost {
         }
     }
 
-    fn cell_freed(&mut self, cell: u32, kind: u8, _payload_word: u64) {
+    fn cell_freed(&mut self, cell: u32, kind: u8, _flags: CellFlags, _payload_word: u64) {
         self.freed.push((cell, kind));
         self.weak_cells.retain(|&w| w != cell);
         self.ephemerons.retain(|&e| e != cell);

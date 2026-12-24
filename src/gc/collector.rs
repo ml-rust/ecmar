@@ -430,6 +430,18 @@ impl Gc {
         self.arena.read(cell, off)
     }
 
+    /// Returns a contiguous slice of `len` words starting at word `off` of `cell`.
+    #[inline]
+    pub fn slice(&self, cell: u32, off: u32, len: u32) -> &[u64] {
+        self.arena.slice(cell, off, len)
+    }
+
+    /// Returns a mutable contiguous slice of `len` words starting at word `off` of `cell`.
+    #[inline]
+    pub fn slice_mut(&mut self, cell: u32, off: u32, len: u32) -> &mut [u64] {
+        self.arena.slice_mut(cell, off, len)
+    }
+
     /// Reads the low 32 bits of word `off` of `cell` as a handle.
     #[inline]
     pub fn read_handle(&self, cell: u32, off: u32) -> u32 {

@@ -27,9 +27,10 @@ fn release_cell<H: GcHost + ?Sized>(
     word0: u64,
 ) {
     let kind = word0_kind(word0);
-    if host.needs_free_callback(kind, word0_flags(word0)) {
+    let flags = word0_flags(word0);
+    if host.needs_free_callback(kind, flags) {
         let payload_word = arena.read(cell, HEADER_WORDS);
-        host.cell_freed(cell, kind, payload_word);
+        host.cell_freed(cell, kind, flags, payload_word);
     }
     arena.write(cell, 0, 0);
     arena.write(cell, 1, 0);

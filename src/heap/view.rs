@@ -14,9 +14,11 @@
 use std::ops::{Deref, DerefMut, RangeBounds};
 
 use super::arena_store::{
-    BIGINT_FLAG_LARGE, BIGINT_HI_OFFSET, BIGINT_LO_OFFSET, CTX_SLOTS_OFFSET, OBJ_SLOT_LEN_OFFSET,
-    PAYLOAD_INDEX_OFFSET, SideTables, cache_is_current, handle_from_cell, heap_kind_from_u8,
-    read_obj_slot, set_cell_flag, sync_array_cell, write_obj_slot,
+    ARRAY_FLAG_INLINE, BIGINT_FLAG_LARGE, BIGINT_HI_OFFSET, BIGINT_LO_OFFSET, CTX_SLOTS_OFFSET,
+    OBJ_SLOT_LEN_OFFSET, PAYLOAD_INDEX_OFFSET, SideTables, array_side_cost, cache_is_current,
+    handle_from_cell, heap_kind_from_u8, inline_array_cap, inline_array_slice,
+    inline_array_slice_mut, promote_inline_array, read_obj_slot, set_cell_flag, sync_array_cell,
+    write_obj_slot,
 };
 use super::fn_cell::{self, HandleField};
 use super::{
@@ -25,6 +27,7 @@ use super::{
     JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
 };
 use crate::fxhash::FxHashMap;
+use crate::gc::header::{HEADER_WORDS, encode_word1};
 use crate::gc::{CellFlags, Gc};
 use crate::property::{AccessorPair, HostData};
 use crate::shape::ShapeId;
@@ -420,100 +423,289 @@ impl Deref for ArrayView<'_> {
     }
 }
 
-/// Mutable view of a dense array.
+/// Mutable view of a dense array (either inline in the arena cell or `Vec`-backed).
 ///
 /// Dereferences to the element slice. Length changes go through the methods.
-/// Dropping the view synchronizes the arena cell's cached length and element pointer.
+/// Growing past inline capacity promotes the cell to a `SideTables::arrays` `Vec`.
+/// Dropping the view synchronizes the arena cell's cached length/pointer and `side_bytes`.
 pub struct ArrayViewMut<'a> {
     gc: &'a mut Gc,
+    tables: &'a mut SideTables,
+    side_bytes: &'a mut usize,
     cell: u32,
-    elems: &'a mut Vec<JsValue>,
+    /// `u32::MAX` while inline; otherwise the `SideTables::arrays` slot index.
+    payload_idx: u32,
+    /// Length of the `Vec` payload when the view was created (`0` if created inline).
+    old_vec_len: usize,
 }
 
 impl Drop for ArrayViewMut<'_> {
     #[inline]
     fn drop(&mut self) {
-        sync_array_cell(self.gc, self.cell, self.elems);
+        if self.payload_idx != u32::MAX
+            && let Some(elems) = self.tables.arrays.get(self.payload_idx)
+        {
+            sync_array_cell(self.gc, self.cell, elems);
+            let old_cost = array_side_cost(self.old_vec_len);
+            let new_cost = array_side_cost(elems.len());
+            if new_cost > old_cost {
+                *self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
+            } else if old_cost > new_cost {
+                *self.side_bytes = self.side_bytes.saturating_sub(old_cost - new_cost);
+            }
+        }
     }
 }
 
 impl ArrayViewMut<'_> {
+    /// Returns `true` if elements currently live inline in the arena cell.
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        self.payload_idx == u32::MAX
+    }
+
+    #[inline]
+    fn inline_len(&self) -> usize {
+        self.gc.storage(self.cell) as usize
+    }
+
+    #[inline]
+    fn set_inline_len(&mut self, len: usize) {
+        self.gc.write_raw(self.cell, 1, encode_word1(0, len as u32));
+    }
+
+    #[inline]
+    fn ensure_vec(&mut self) -> Option<&mut Vec<JsValue>> {
+        if self.payload_idx == u32::MAX {
+            self.payload_idx = promote_inline_array(self.gc, self.tables, self.cell);
+        }
+        self.tables.arrays.get_mut(self.payload_idx)
+    }
+
     /// Returns element `index` by copy.
     #[inline]
     pub fn at(&self, index: usize) -> Option<JsValue> {
-        self.elems.get(index).copied()
+        if self.payload_idx == u32::MAX {
+            let len = self.inline_len();
+            if index < len {
+                Some(JsValue::from_bits(
+                    self.gc.read(self.cell, HEADER_WORDS + index as u32),
+                ))
+            } else {
+                None
+            }
+        } else {
+            self.tables
+                .arrays
+                .get(self.payload_idx)
+                .and_then(|v| v.get(index).copied())
+        }
     }
 
     /// Writes element `index`. Returns `false` if `index` is out of bounds.
     #[inline]
     pub fn set(&mut self, index: usize, val: JsValue) -> bool {
-        match self.elems.get_mut(index) {
-            Some(cell) => {
-                *cell = val;
+        if self.payload_idx == u32::MAX {
+            let len = self.inline_len();
+            if index < len {
+                self.gc
+                    .write_raw(self.cell, HEADER_WORDS + index as u32, val.to_bits());
                 true
+            } else {
+                false
             }
-            None => false,
+        } else if let Some(slot) = self
+            .tables
+            .arrays
+            .get_mut(self.payload_idx)
+            .and_then(|v| v.get_mut(index))
+        {
+            *slot = val;
+            true
+        } else {
+            false
         }
     }
 
     /// Appends one element.
     #[inline]
     pub fn push(&mut self, val: JsValue) {
-        self.elems.push(val);
+        if self.payload_idx == u32::MAX {
+            let len = self.inline_len();
+            let cap = inline_array_cap(self.gc, self.cell);
+            if len < cap {
+                self.gc
+                    .write_raw(self.cell, HEADER_WORDS + len as u32, val.to_bits());
+                self.set_inline_len(len + 1);
+                return;
+            }
+        }
+        if let Some(v) = self.ensure_vec() {
+            v.push(val);
+        }
     }
 
     /// Removes and returns the last element.
     #[inline]
     pub fn pop(&mut self) -> Option<JsValue> {
-        self.elems.pop()
+        if self.payload_idx == u32::MAX {
+            let len = self.inline_len();
+            if len == 0 {
+                return None;
+            }
+            let last = JsValue::from_bits(self.gc.read(self.cell, HEADER_WORDS + (len - 1) as u32));
+            self.gc
+                .write_raw(self.cell, HEADER_WORDS + (len - 1) as u32, 0);
+            self.set_inline_len(len - 1);
+            Some(last)
+        } else {
+            self.tables.arrays.get_mut(self.payload_idx)?.pop()
+        }
     }
 
     /// Shortens the array to `len` elements.
     #[inline]
     pub fn truncate(&mut self, len: usize) {
-        self.elems.truncate(len);
+        if self.payload_idx == u32::MAX {
+            let cur = self.inline_len();
+            if len < cur {
+                for i in len..cur {
+                    self.gc.write_raw(self.cell, HEADER_WORDS + i as u32, 0);
+                }
+                self.set_inline_len(len);
+            }
+        } else if let Some(v) = self.tables.arrays.get_mut(self.payload_idx) {
+            v.truncate(len);
+        }
     }
 
     /// Resizes the array to `len`, filling new elements with `fill`.
     #[inline]
     pub fn resize(&mut self, len: usize, fill: JsValue) {
-        self.elems.resize(len, fill);
+        if self.payload_idx == u32::MAX {
+            let cap = inline_array_cap(self.gc, self.cell);
+            if len <= cap {
+                let cur = self.inline_len();
+                if len > cur {
+                    let bits = fill.to_bits();
+                    for i in cur..len {
+                        self.gc.write_raw(self.cell, HEADER_WORDS + i as u32, bits);
+                    }
+                } else {
+                    for i in len..cur {
+                        self.gc.write_raw(self.cell, HEADER_WORDS + i as u32, 0);
+                    }
+                }
+                self.set_inline_len(len);
+                return;
+            }
+        }
+        if let Some(v) = self.ensure_vec() {
+            v.resize(len, fill);
+        }
     }
 
     /// Inserts `val` at `index`, shifting later elements up.
     #[inline]
     pub fn insert(&mut self, index: usize, val: JsValue) {
-        self.elems.insert(index, val);
+        if self.payload_idx == u32::MAX {
+            let cur = self.inline_len();
+            let cap = inline_array_cap(self.gc, self.cell);
+            if cur < cap && index <= cur {
+                for i in (index..cur).rev() {
+                    let bits = self.gc.read(self.cell, HEADER_WORDS + i as u32);
+                    self.gc
+                        .write_raw(self.cell, HEADER_WORDS + (i + 1) as u32, bits);
+                }
+                self.gc
+                    .write_raw(self.cell, HEADER_WORDS + index as u32, val.to_bits());
+                self.set_inline_len(cur + 1);
+                return;
+            }
+        }
+        if let Some(v) = self.ensure_vec() {
+            v.insert(index, val);
+        }
     }
 
     /// Removes the element at `index`, shifting later elements down.
     #[inline]
     pub fn remove(&mut self, index: usize) -> Option<JsValue> {
-        (index < self.elems.len()).then(|| self.elems.remove(index))
+        if self.payload_idx == u32::MAX {
+            let cur = self.inline_len();
+            if index >= cur {
+                return None;
+            }
+            let removed = JsValue::from_bits(self.gc.read(self.cell, HEADER_WORDS + index as u32));
+            for i in index..(cur - 1) {
+                let bits = self.gc.read(self.cell, HEADER_WORDS + (i + 1) as u32);
+                self.gc.write_raw(self.cell, HEADER_WORDS + i as u32, bits);
+            }
+            self.gc
+                .write_raw(self.cell, HEADER_WORDS + (cur - 1) as u32, 0);
+            self.set_inline_len(cur - 1);
+            Some(removed)
+        } else {
+            let v = self.tables.arrays.get_mut(self.payload_idx)?;
+            (index < v.len()).then(|| v.remove(index))
+        }
     }
 
     /// Removes all elements.
     #[inline]
     pub fn clear(&mut self) {
-        self.elems.clear();
+        if self.payload_idx == u32::MAX {
+            let cur = self.inline_len();
+            for i in 0..cur {
+                self.gc.write_raw(self.cell, HEADER_WORDS + i as u32, 0);
+            }
+            self.set_inline_len(0);
+        } else if let Some(v) = self.tables.arrays.get_mut(self.payload_idx) {
+            v.clear();
+        }
     }
 
     /// Reserves capacity for `additional` more elements.
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
-        self.elems.reserve(additional);
+        if self.payload_idx == u32::MAX {
+            let cur = self.inline_len();
+            let cap = inline_array_cap(self.gc, self.cell);
+            if cur.saturating_add(additional) <= cap {
+                return;
+            }
+        }
+        if let Some(v) = self.ensure_vec() {
+            v.reserve(additional);
+        }
     }
 
     /// Appends every element of `vals`.
     #[inline]
     pub fn extend_from_slice(&mut self, vals: &[JsValue]) {
-        self.elems.extend_from_slice(vals);
+        if self.payload_idx == u32::MAX {
+            let cur = self.inline_len();
+            let cap = inline_array_cap(self.gc, self.cell);
+            if cur.saturating_add(vals.len()) <= cap {
+                for (i, &v) in vals.iter().enumerate() {
+                    self.gc
+                        .write_raw(self.cell, HEADER_WORDS + (cur + i) as u32, v.to_bits());
+                }
+                self.set_inline_len(cur + vals.len());
+                return;
+            }
+        }
+        if let Some(v) = self.ensure_vec() {
+            v.extend_from_slice(vals);
+        }
     }
 
     /// Appends every element yielded by `vals`.
     #[inline]
     pub fn extend<I: IntoIterator<Item = JsValue>>(&mut self, vals: I) {
-        self.elems.extend(vals);
+        if let Some(v) = self.ensure_vec() {
+            v.extend(vals);
+        }
     }
 
     /// Replaces `range` with `replace_with` and returns the removed elements.
@@ -523,25 +715,55 @@ impl ArrayViewMut<'_> {
         R: RangeBounds<usize>,
         I: IntoIterator<Item = JsValue>,
     {
-        self.elems.splice(range, replace_with).collect()
+        self.ensure_vec()
+            .map_or_else(Vec::new, |v| v.splice(range, replace_with).collect())
     }
 
     /// Removes `range` and returns the removed elements.
     #[inline]
     pub fn drain<R: RangeBounds<usize>>(&mut self, range: R) -> Vec<JsValue> {
-        self.elems.drain(range).collect()
+        self.ensure_vec()
+            .map_or_else(Vec::new, |v| v.drain(range).collect())
     }
 
     /// Replaces all elements with `vals`.
     #[inline]
     pub fn replace_all(&mut self, vals: Vec<JsValue>) -> Vec<JsValue> {
-        std::mem::replace(self.elems, vals)
+        if self.payload_idx == u32::MAX {
+            let cur = self.inline_len();
+            let mut old = Vec::with_capacity(cur);
+            for i in 0..cur {
+                old.push(JsValue::from_bits(
+                    self.gc.read(self.cell, HEADER_WORDS + i as u32),
+                ));
+            }
+            let cap = inline_array_cap(self.gc, self.cell);
+            if vals.len() <= cap {
+                for (i, &v) in vals.iter().enumerate() {
+                    self.gc
+                        .write_raw(self.cell, HEADER_WORDS + i as u32, v.to_bits());
+                }
+                for i in vals.len()..cur {
+                    self.gc.write_raw(self.cell, HEADER_WORDS + i as u32, 0);
+                }
+                self.set_inline_len(vals.len());
+                return old;
+            }
+        }
+        self.ensure_vec()
+            .map_or_else(Vec::new, |v| std::mem::replace(v, vals))
     }
 
     /// Runs `f` with the element vector for edits the other methods do not cover.
     #[inline]
     pub fn with_vec<R>(&mut self, f: impl FnOnce(&mut Vec<JsValue>) -> R) -> R {
-        f(self.elems)
+        match self.ensure_vec() {
+            Some(v) => f(v),
+            None => {
+                let mut empty = Vec::new();
+                f(&mut empty)
+            }
+        }
     }
 }
 
@@ -550,14 +772,28 @@ impl Deref for ArrayViewMut<'_> {
 
     #[inline]
     fn deref(&self) -> &[JsValue] {
-        self.elems.as_slice()
+        if self.payload_idx == u32::MAX {
+            inline_array_slice(self.gc, self.cell)
+        } else {
+            self.tables
+                .arrays
+                .get(self.payload_idx)
+                .map_or(&[], Vec::as_slice)
+        }
     }
 }
 
 impl DerefMut for ArrayViewMut<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [JsValue] {
-        self.elems.as_mut_slice()
+        if self.payload_idx == u32::MAX {
+            inline_array_slice_mut(self.gc, self.cell)
+        } else {
+            self.tables
+                .arrays
+                .get_mut(self.payload_idx)
+                .map_or(&mut [], Vec::as_mut_slice)
+        }
     }
 }
 
@@ -1100,9 +1336,14 @@ impl super::Heap {
                 tables: &self.tables,
                 cell,
             }),
-            HeapKind::Array => CellRef::Array(ArrayView {
-                elems: self.tables.arrays.get(idx)?,
-            }),
+            HeapKind::Array => {
+                let elems = if self.gc.flags(cell).contains(ARRAY_FLAG_INLINE) {
+                    inline_array_slice(&self.gc, cell)
+                } else {
+                    self.tables.arrays.get(idx)?.as_slice()
+                };
+                CellRef::Array(ArrayView { elems })
+            }
             HeapKind::Function => CellRef::Function(FnView {
                 gc: &self.gc,
                 tables: &self.tables,
@@ -1164,11 +1405,23 @@ impl super::Heap {
                 tables: &mut self.tables,
                 cell,
             }),
-            HeapKind::Array => CellMut::Array(ArrayViewMut {
-                gc: &mut self.gc,
-                cell,
-                elems: self.tables.arrays.get_mut(idx)?,
-            }),
+            HeapKind::Array => {
+                let (payload_idx, old_vec_len) = if self.gc.flags(cell).contains(ARRAY_FLAG_INLINE)
+                {
+                    (u32::MAX, 0)
+                } else {
+                    let len = self.tables.arrays.get(idx)?.len();
+                    (idx, len)
+                };
+                CellMut::Array(ArrayViewMut {
+                    gc: &mut self.gc,
+                    tables: &mut self.tables,
+                    side_bytes: &mut self.side_bytes,
+                    cell,
+                    payload_idx,
+                    old_vec_len,
+                })
+            }
             HeapKind::Function => CellMut::Function(FnViewMut {
                 gc: &mut self.gc,
                 tables: &mut self.tables,
@@ -1279,10 +1532,13 @@ impl super::Heap {
             return None;
         }
         debug_assert!(cache_is_current(&self.gc, &self.tables, cell));
-        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-        Some(ArrayView {
-            elems: self.tables.arrays.get(idx)?,
-        })
+        let elems = if self.gc.flags(cell).contains(ARRAY_FLAG_INLINE) {
+            inline_array_slice(&self.gc, cell)
+        } else {
+            let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            self.tables.arrays.get(idx)?.as_slice()
+        };
+        Some(ArrayView { elems })
     }
 
     /// Returns a mutable view of the dense array at `handle`.
@@ -1295,11 +1551,20 @@ impl super::Heap {
             return None;
         }
         self.gc.barrier(cell);
-        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        let (payload_idx, old_vec_len) = if self.gc.flags(cell).contains(ARRAY_FLAG_INLINE) {
+            (u32::MAX, 0)
+        } else {
+            let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            let len = self.tables.arrays.get(idx)?.len();
+            (idx, len)
+        };
         Some(ArrayViewMut {
             gc: &mut self.gc,
+            tables: &mut self.tables,
+            side_bytes: &mut self.side_bytes,
             cell,
-            elems: self.tables.arrays.get_mut(idx)?,
+            payload_idx,
+            old_vec_len,
         })
     }
 
@@ -1329,10 +1594,27 @@ impl super::Heap {
             return None;
         }
         self.gc.barrier(cell);
-        let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+        let (idx, old_vec_len) = if self.gc.flags(cell).contains(ARRAY_FLAG_INLINE) {
+            (
+                promote_inline_array(&mut self.gc, &mut self.tables, cell),
+                0,
+            )
+        } else {
+            let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+            let len = self.tables.arrays.get(idx)?.len();
+            (idx, len)
+        };
         let elems = self.tables.arrays.get_mut(idx)?;
         let out = f(elems);
+        let new_vec_len = elems.len();
         sync_array_cell(&mut self.gc, cell, elems);
+        let old_cost = array_side_cost(old_vec_len);
+        let new_cost = array_side_cost(new_vec_len);
+        if new_cost > old_cost {
+            self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
+        } else if old_cost > new_cost {
+            self.shrink_accounting(old_cost - new_cost);
+        }
         Some(out)
     }
 

@@ -10169,7 +10169,7 @@ mod code_cache_limit_tests {
             }
             let name = format!("coldFn_{i}");
             let src = format!(
-                "{}\nglobalThis.__cold.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}",
+                "{}\nglobalThis.__cold.push({name});\nfor (let r = 0; r < 6; r++) {{ {name}(r); }}\nhotFn(1);",
                 define_hot_fn_src(&name, 100 + i)
             );
             let _ = realm.eval(&src)?;
@@ -11011,12 +11011,14 @@ mod code_cache_limit_tests {
         // Also verify that a tier-up failure on an existing JitTableEntry with
         // compiled.is_some() sets optimized = true and max_recompiles so
         // repeated maybe_compile_native_jit calls never retry.
-        let pid = realm
+        let Some(pid) = realm
             .vm()
             .protos
             .iter()
             .position(|p| p.name.as_deref() == Some("unsupported"))
-            .expect("unsupported proto");
+        else {
+            return Err(EcmaError::TypeError("missing unsupported proto".into()));
+        };
         let existing = realm.vm().jit_table.get(pid).and_then(Option::as_ref);
         let baseline_fn = {
             let mut realm2 = crate::Realm::with_config(VmConfig {
@@ -11029,12 +11031,14 @@ mod code_cache_limit_tests {
             let _ = realm2.eval(
                 "function ok(x) { let s = x; for (let i = 0; i < 2; i++) s += i; return s; } for (let i = 0; i < 20; i++) ok(i);",
             )?;
-            let ok_pid = realm2
+            let Some(ok_pid) = realm2
                 .vm()
                 .protos
                 .iter()
                 .position(|p| p.name.as_deref() == Some("ok"))
-                .expect("ok proto");
+            else {
+                return Err(EcmaError::TypeError("missing ok proto".into()));
+            };
             realm2.vm().jit_table[ok_pid]
                 .as_ref()
                 .and_then(|e| e.compiled.clone())
@@ -11066,7 +11070,9 @@ mod code_cache_limit_tests {
                 before + 1,
                 "tier-up failure must not retry on subsequent calls"
             );
-            let entry = vm.jit_table[pid].as_ref().expect("entry");
+            let Some(entry) = vm.jit_table[pid].as_ref() else {
+                return Err(EcmaError::TypeError("missing jit_table entry".into()));
+            };
             assert!(entry.optimized);
             assert!(entry.recompile_count >= MAX_JIT_RECOMPILES);
         }

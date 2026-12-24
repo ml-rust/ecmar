@@ -3,8 +3,8 @@
 //! Zero `unsafe`.
 
 use super::arena_store::{
-    CTX_SLOTS_OFFSET, KIND_SLOTS, OBJ_INLINE_OFFSET, OBJ_SLOT_LEN_OFFSET, PAYLOAD_INDEX_OFFSET,
-    SLOTS_DATA_OFFSET, SLOTS_LEN_OFFSET, SideTables, heap_kind_from_u8,
+    ARRAY_FLAG_INLINE, CTX_SLOTS_OFFSET, KIND_SLOTS, OBJ_INLINE_OFFSET, OBJ_SLOT_LEN_OFFSET,
+    PAYLOAD_INDEX_OFFSET, SLOTS_DATA_OFFSET, SLOTS_LEN_OFFSET, SideTables, heap_kind_from_u8,
 };
 use super::fn_cell;
 use super::{
@@ -14,7 +14,7 @@ use std::fmt;
 
 use crate::atom::PropertyKey;
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::gc::header::{word0_shape, word1_proto, word1_storage};
+use crate::gc::header::{HEADER_WORDS, word0_flags, word0_shape, word1_proto, word1_storage};
 use crate::gc::{Arena, CellFlags, Collection, GcHost, Tracer, WeakSweep, WeakView};
 use crate::property::PropertyKind;
 use crate::value::{Handle, HeapKind, JsValue};
@@ -108,6 +108,7 @@ pub(crate) enum RangeKind {
     Slots,
     Context,
     FnBound,
+    ArrayInline,
 }
 
 /// Visitor shared between GC tracing ([`GcHost::trace_cell`]) and retaining-path BFS.
@@ -527,12 +528,16 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visitor.values_range(arena, cell, CTX_SLOTS_OFFSET, storage, RangeKind::Context);
         }
         HeapKind::Array => {
-            // Header `storage` holds the inline array length (not a cell handle).
+            // Header `storage` holds the array length (not a cell handle).
             visitor.edge(EdgeDesc::Internal("prototype"), proto);
-            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-            if let Some(elems) = tables.arrays.get(payload_idx) {
-                for (i, &v) in elems.iter().enumerate() {
-                    visit_js_value(visitor, EdgeDesc::ArrayIndex(i as u32), v);
+            if word0_flags(arena.read(cell, 0)).contains(ARRAY_FLAG_INLINE) {
+                visitor.values_range(arena, cell, HEADER_WORDS, storage, RangeKind::ArrayInline);
+            } else {
+                let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
+                if let Some(elems) = tables.arrays.get(payload_idx) {
+                    for (i, &v) in elems.iter().enumerate() {
+                        visit_js_value(visitor, EdgeDesc::ArrayIndex(i as u32), v);
+                    }
                 }
             }
             if let Some(m) = native_tables.regexp_match_slots.get(&cell).copied() {
@@ -1082,10 +1087,11 @@ impl GcHost for HeapGcHost<'_> {
     }
 
     #[inline]
-    fn cell_freed(&mut self, cell: u32, kind: u8, payload_word: u64) {
+    fn cell_freed(&mut self, cell: u32, kind: u8, flags: CellFlags, payload_word: u64) {
         if kind == KIND_SLOTS {
             return;
         }
-        self.tables.free_cell(cell, kind, payload_word as u32);
+        self.tables
+            .free_cell(cell, kind, flags, payload_word as u32);
     }
 }

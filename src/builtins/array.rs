@@ -4017,7 +4017,18 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     };
     sort_elements(vm, &mut elems, cmp)?;
     if !write_via_ops && let Some(h) = opt_h {
-        vm.heap.update_array_elems(h, |a| a.replace_all(elems));
+        vm.heap.update_array_elems(h, |a| {
+            if a.len() == elems.len() {
+                a.replace_all(elems);
+            } else {
+                if a.len() < elems.len() {
+                    a.resize(elems.len(), JsValue::empty());
+                }
+                for (i, val) in elems.into_iter().enumerate() {
+                    a.set(i, val);
+                }
+            }
+        });
     } else {
         for (i, val) in elems.iter().enumerate() {
             write_array_like_slot(vm, this, i, *val)?;

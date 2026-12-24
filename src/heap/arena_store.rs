@@ -43,12 +43,12 @@
 
 use super::fn_cell::WithStack;
 use super::{
-    DictProperties, FAST_META_SLOW, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8,
-    FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16,
-    FAST_META_TA_U32, INLINE_PROP_SLOTS, JsArrayBuffer, JsDataView, JsFinalizationRegistry,
-    JsGenerator, JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol,
-    JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId, TypedArrayKind, VALUE_BYTES,
-    WEAK_MAP_ENTRY_BYTES, WEAK_SET_ENTRY_BYTES,
+    DictProperties, FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_SLOW, FAST_META_TA_F32,
+    FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8,
+    FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32, INLINE_PROP_SLOTS, JsArrayBuffer,
+    JsDataView, JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsPromise, JsProxy,
+    JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
+    TypedArrayKind, VALUE_BYTES, WEAK_MAP_ENTRY_BYTES, WEAK_SET_ENTRY_BYTES,
 };
 use crate::fxhash::FxHashMap;
 use crate::gc::header::{HEADER_WORDS, encode_word1};
@@ -195,6 +195,85 @@ pub const ARRAY_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
 
 /// Total word size of an `Array` arena cell (`header + payload_idx + data_ptr`).
 pub const ARRAY_CELL_WORDS: u32 = HEADER_WORDS + 2;
+
+/// Maximum number of elements stored inline in an `Array` arena cell.
+pub const INLINE_ARRAY_CAP: usize = 8;
+
+/// Header flag on `HeapKind::Array` cells indicating elements live inline in
+/// words `HEADER_WORDS .. HEADER_WORDS + cap` instead of a [`SideTables::arrays`] `Vec`.
+/// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on array cells.
+pub const ARRAY_FLAG_INLINE: CellFlags = CellFlags::HAS_ELEMENTS;
+
+/// Total word size for an inline `Array` cell holding up to `len` elements
+/// (at least 4 words so size class 0 holds 2 inline elements).
+#[inline]
+pub const fn inline_array_cell_words(len: u32) -> u32 {
+    let cap = if len < 2 { 2 } else { len };
+    HEADER_WORDS + cap
+}
+
+/// Returns the inline element capacity of the array cell at `cell`.
+#[inline]
+pub fn inline_array_cap(gc: &Gc, cell: u32) -> usize {
+    gc.cell_words(cell)
+        .map_or(0, |w| w.saturating_sub(HEADER_WORDS) as usize)
+}
+
+const _: () = assert!(
+    std::mem::size_of::<JsValue>() == std::mem::size_of::<u64>()
+        && std::mem::align_of::<JsValue>() == std::mem::align_of::<u64>()
+);
+
+/// Returns a slice of the live elements stored inline in `cell`.
+#[inline]
+#[allow(unsafe_code)]
+pub fn inline_array_slice(gc: &Gc, cell: u32) -> &[JsValue] {
+    let len = gc.storage(cell);
+    let words = gc.slice(cell, HEADER_WORDS, len);
+    // SAFETY: `JsValue` is `#[repr(transparent)]` over `u64` (verified by const assert above).
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<JsValue>(), words.len()) }
+}
+
+/// Returns a mutable slice of the live elements stored inline in `cell`.
+#[inline]
+#[allow(unsafe_code)]
+pub fn inline_array_slice_mut(gc: &mut Gc, cell: u32) -> &mut [JsValue] {
+    let len = gc.storage(cell);
+    let words = gc.slice_mut(cell, HEADER_WORDS, len);
+    // SAFETY: `JsValue` is `#[repr(transparent)]` over `u64` (verified by const assert above).
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<JsValue>(), words.len()) }
+}
+
+/// Promotes an inline `Array` cell to a [`SideTables::arrays`] `Vec` payload.
+///
+/// Clears [`ARRAY_FLAG_INLINE`], preserves `FAST_META_SLOW` if already demoted,
+/// otherwise updates `word0.shape` to `FAST_META_ARRAY`, writes the new slot index
+/// and cached `data_ptr`, and returns the slot index.
+pub fn promote_inline_array(gc: &mut Gc, tables: &mut SideTables, cell: u32) -> u32 {
+    let len = gc.storage(cell) as usize;
+    let cap = inline_array_cap(gc, cell);
+    let mut vec = tables.free_array_vecs.pop().unwrap_or_default();
+    vec.clear();
+    vec.reserve(len);
+    for i in 0..len {
+        let bits = gc.read(cell, HEADER_WORDS + i as u32);
+        vec.push(JsValue::from_bits(bits));
+    }
+    for i in 0..cap {
+        gc.write_raw(cell, HEADER_WORDS + i as u32, 0);
+    }
+    let idx = tables.arrays.alloc(vec);
+    let flags = gc.flags(cell).without(ARRAY_FLAG_INLINE);
+    gc.set_flags(cell, flags);
+    if gc.shape(cell) == FAST_META_INLINE_ARRAY {
+        gc.set_shape(cell, FAST_META_ARRAY);
+    }
+    gc.write_raw(cell, PAYLOAD_INDEX_OFFSET, idx as u64);
+    if let Some(elems) = tables.arrays.get(idx) {
+        sync_array_cell(gc, cell, elems);
+    }
+    idx
+}
 
 /// Header flag on `HeapKind::String` cells indicating all bytes are ASCII (`< 0x80`).
 /// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on string cells.
@@ -532,7 +611,7 @@ impl SideTables {
     ///
     /// Called from [`crate::gc::GcHost::cell_freed`].
     #[inline]
-    pub fn free_cell(&mut self, cell_offset: u32, kind: u8, payload_idx: u32) {
+    pub fn free_cell(&mut self, cell_offset: u32, kind: u8, flags: CellFlags, payload_idx: u32) {
         // Read first: writing 0 would commit an untouched page.
         if let Some(slot) = self
             .embedder_slots
@@ -556,7 +635,9 @@ impl SideTables {
                     }
                 }
                 HeapKind::Array => {
-                    if let Some(mut elems) = self.arrays.free(payload_idx) {
+                    if !flags.contains(ARRAY_FLAG_INLINE)
+                        && let Some(mut elems) = self.arrays.free(payload_idx)
+                    {
                         freed_bytes = freed_bytes.saturating_add(array_side_cost(elems.len()));
                         if self.free_array_vecs.len() < MAX_FREE_ARRAY_VECS
                             && elems.capacity() >= 2
@@ -762,6 +843,10 @@ pub const fn owns_side_data(kind: u8, flags: CellFlags) -> bool {
     if kind == KIND_SLOTS {
         return false;
     }
+    if matches!(heap_kind_from_u8(kind), Some(HeapKind::Array)) && flags.contains(ARRAY_FLAG_INLINE)
+    {
+        return false;
+    }
     if matches!(
         heap_kind_from_u8(kind),
         Some(HeapKind::Object | HeapKind::Context | HeapKind::BigInt | HeapKind::Function)
@@ -794,11 +879,11 @@ impl GcHost for SweepHost<'_> {
     }
 
     #[inline]
-    fn cell_freed(&mut self, cell: u32, kind: u8, payload_word: u64) {
+    fn cell_freed(&mut self, cell: u32, kind: u8, flags: CellFlags, payload_word: u64) {
         if kind == KIND_SLOTS {
             return;
         }
-        self.0.free_cell(cell, kind, payload_word as u32);
+        self.0.free_cell(cell, kind, flags, payload_word as u32);
     }
 }
 
@@ -994,11 +1079,17 @@ pub fn sync_array_cell(gc: &mut Gc, cell: u32, elems: &[JsValue]) {
 pub fn cache_is_current(gc: &Gc, tables: &SideTables, cell: u32) -> bool {
     let payload_idx = gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
     match heap_kind_from_u8(gc.kind(cell)) {
-        Some(HeapKind::Array) => tables.arrays.get(payload_idx).is_none_or(|elems| {
-            let len = elems.len().min(u32::MAX as usize) as u32;
-            gc.read(cell, 1) == encode_word1(0, len)
-                && gc.read(cell, ARRAY_DATA_PTR_OFFSET) == elems.as_ptr() as usize as u64
-        }),
+        Some(HeapKind::Array) => {
+            if gc.flags(cell).contains(ARRAY_FLAG_INLINE) {
+                gc.storage(cell) as usize <= inline_array_cap(gc, cell)
+            } else {
+                tables.arrays.get(payload_idx).is_none_or(|elems| {
+                    let len = elems.len().min(u32::MAX as usize) as u32;
+                    gc.read(cell, 1) == encode_word1(0, len)
+                        && gc.read(cell, ARRAY_DATA_PTR_OFFSET) == elems.as_ptr() as usize as u64
+                })
+            }
+        }
         Some(HeapKind::String) => tables.strings.get(payload_idx).is_none_or(|s| {
             let len = s.utf16_len().min(u32::MAX as usize) as u32;
             gc.flags(cell).contains(STR_FLAG_ASCII) == s.is_ascii()

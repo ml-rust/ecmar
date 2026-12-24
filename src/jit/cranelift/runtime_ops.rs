@@ -18,12 +18,15 @@ use super::{
     ARRAY_HANDLE_PREFIX, FUNCTION_HANDLE_PREFIX, INLINE_PROP_SLOTS, IrState, OBJECT_HANDLE_PREFIX,
     STRING_HANDLE_PREFIX, TAG_BOOL, TAG_EMPTY, TAG_INT, TAG_PREFIX_MASK, TAG_UNDEFINED,
     emit_arena_kind_hdr, emit_arena_object_hdr, emit_arena_slot_addr, emit_arena_write_barrier,
-    emit_cond_branch_with_loop_edges,
+    emit_array_tag_and_data_ptr, emit_cond_branch_with_loop_edges,
 };
 use crate::bytecode::OpCode;
-use crate::gc::header::{CellFlags, CellState, encode_word0};
+use crate::gc::header::{CellFlags, CellState, encode_word0, encode_word1};
 use crate::gc::size_class::SizeClass;
-use crate::heap::{FAST_ARRAY_ITER_SLOTS, FAST_META_ARRAY, FastArrayIter};
+use crate::heap::{
+    ARRAY_FLAG_INLINE, FAST_ARRAY_ITER_SLOTS, FAST_META_INLINE_ARRAY, FastArrayIter,
+    inline_array_cell_words,
+};
 use crate::jit::ir::{ObjectLiteralInitAction, VirtualAllocKind};
 use crate::jit::runtime::{
     ITER_STEP_DONE, ITER_STEP_OBJECT, JitAllocState, JitContext, JitHelpers, SPREAD_CALL,
@@ -471,6 +474,137 @@ pub(super) fn emit_new_object(
     let val = builder.use_var(state.tmp_i64);
     state.write_reg(builder, dst, val, pc + 1)?;
     Some(false)
+}
+
+/// Emits an inline bump-allocated `HeapKind::Array` cell with `vals.len() <= INLINE_ARRAY_CAP`.
+///
+/// Branches to `slow` when the runtime helper must run: exhausted window,
+/// collection or budget due, or GC stress. Returns the boxed handle.
+pub(super) fn emit_inline_array(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    vals: &[Value],
+    slow: Block,
+) -> Option<Value> {
+    let class = SizeClass::for_words(inline_array_cell_words(vals.len() as u32))?;
+    let words = class.words();
+    let bytes = i64::from(words) * 8;
+    let flags = MemFlagsData::trusted();
+    let base = offset_of!(JitContext, alloc);
+    let ptr_ty = state.ptr_ty;
+
+    let cursors = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, cursors),
+    );
+    let enabled = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
+    let ready = builder.create_block();
+    builder.ins().brif(enabled, ready, &[], slow, &[]);
+    builder.switch_to_block(ready);
+
+    let window_off = i32::from(class.index()) * 8;
+    let cursor = builder.ins().load(types::I32, flags, cursors, window_off);
+    let end = builder
+        .ins()
+        .load(types::I32, flags, cursors, window_off + 4);
+    let room = builder.ins().isub(end, cursor);
+    let room_ok =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, room, i64::from(words));
+
+    let allocated_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, allocated_since_gc),
+    );
+    let allocated = builder.ins().load(types::I64, flags, allocated_ptr, 0);
+    let nursery = load_ctx_word(
+        builder,
+        state,
+        types::I64,
+        base + offset_of!(JitAllocState, nursery_budget),
+    );
+    let nursery_ok = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, allocated, nursery);
+
+    let live_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, live_bytes),
+    );
+    let live = builder.ins().load(types::I64, flags, live_ptr, 0);
+    let side_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, side_bytes),
+    );
+    let side = builder.ins().load(types::I64, flags, side_ptr, 0);
+    let trigger_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, next_full_trigger),
+    );
+    let trigger = builder.ins().load(types::I64, flags, trigger_ptr, 0);
+    let total = builder.ins().iadd(live, side);
+    let total = builder.ins().iadd_imm_s(total, bytes);
+    let budget_ok = builder.ins().icmp(IntCC::UnsignedLessThan, total, trigger);
+
+    let stress_ptr = load_ctx_word(
+        builder,
+        state,
+        ptr_ty,
+        base + offset_of!(JitAllocState, gc_stress),
+    );
+    let stress = builder.ins().load(types::I8, flags, stress_ptr, 0);
+    let stress_off = builder.ins().icmp_imm_s(IntCC::Equal, stress, 0);
+
+    let ok = builder.ins().band(room_ok, nursery_ok);
+    let ok = builder.ins().band(ok, budget_ok);
+    let ok = builder.ins().band(ok, stress_off);
+    let fast = builder.create_block();
+    builder.ins().brif(ok, fast, &[], slow, &[]);
+    builder.switch_to_block(fast);
+
+    let next = builder.ins().iadd_imm_s(cursor, i64::from(words));
+    builder.ins().store(flags, next, cursors, window_off);
+    let live_next = builder.ins().iadd_imm_s(live, bytes);
+    builder.ins().store(flags, live_next, live_ptr, 0);
+    let allocated_next = builder.ins().iadd_imm_s(allocated, bytes);
+    builder.ins().store(flags, allocated_next, allocated_ptr, 0);
+
+    let cell = builder.ins().uextend(types::I64, cursor);
+    let byte_off = builder.ins().ishl_imm_s(cell, 3);
+    let hdr = builder.ins().iadd(state.arena_base, byte_off);
+    let word0 = encode_word0(
+        FAST_META_INLINE_ARRAY,
+        HeapKind::Array as u8,
+        CellState::New,
+        class.index(),
+        CellFlags::EXTENSIBLE.with(ARRAY_FLAG_INLINE),
+    );
+    let word0 = builder.ins().iconst(types::I64, word0 as i64);
+    builder.ins().store(flags, word0, hdr, 0);
+    let word1 = encode_word1(0, vals.len() as u32);
+    let word1 = builder.ins().iconst(types::I64, word1 as i64);
+    builder.ins().store(flags, word1, hdr, 8);
+    let zero = builder.ins().iconst(types::I64, 0);
+    for i in 0..(words as usize - 2) {
+        let word = vals.get(i).copied().unwrap_or(zero);
+        builder.ins().store(flags, word, hdr, (16 + i * 8) as i32);
+    }
+
+    let tag = builder
+        .ins()
+        .iconst(types::I64, ((ARRAY_HANDLE_PREFIX as u64) << 32) as i64);
+    Some(builder.ins().bor(tag, cell))
 }
 
 /// Allocates the object of a literal whose `count` values sit in the literal slot.
@@ -975,15 +1109,13 @@ fn emit_instanceof(
 
     let known_fact = state.get_shape_fact(va);
     let mut entries = Vec::with_capacity(ic.count as usize);
-    for slot in &ic.entries[..ic.count as usize] {
-        if let Some(entry) = slot {
-            if let Some(fact) = known_fact
-                && entry.receiver_shape != fact.shape
-            {
-                continue;
-            }
-            entries.push(*entry);
+    for entry in ic.entries[..ic.count as usize].iter().flatten() {
+        if let Some(fact) = known_fact
+            && entry.receiver_shape != fact.shape
+        {
+            continue;
         }
+        entries.push(*entry);
     }
     if entries.is_empty() {
         let pc_v = imm32(builder, pc);
@@ -1359,17 +1491,10 @@ fn emit_iterator_next(
     );
     let (_arr_off, arr_hdr) =
         emit_arena_kind_hdr(builder, state, arr_v, ARRAY_HANDLE_PREFIX, slow_block);
-    let tag = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), arr_hdr, 0);
     let arr_len = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
-    let data_ptr = builder
-        .ins()
-        .load(state.ptr_ty, MemFlagsData::trusted(), arr_hdr, 24);
-    let want_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-    let is_arr = builder.ins().icmp(IntCC::Equal, tag, want_tag);
+    let (is_arr, data_ptr) = emit_array_tag_and_data_ptr(builder, state, arr_hdr);
     let len_ok = builder
         .ins()
         .icmp_imm_s(IntCC::NotEqual, arr_len, i64::from(u32::MAX as i32));

@@ -22,10 +22,11 @@ use target_lexicon::Triple;
 
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::heap::{
-    FAST_META_ARRAY, FAST_META_NO_PROTO, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8,
-    FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16,
-    FAST_META_TA_U32, FN_BOUND_NEW_TARGET_OFFSET, FN_BOUND_THIS_OFFSET, FN_STATE_ARROW_MASK,
-    FN_STATE_BOUND_THIS, FN_STATE_OFFSET, INLINE_PROP_SLOTS,
+    FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_NO_PROTO, FAST_META_TA_F32,
+    FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8,
+    FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32, FN_BOUND_NEW_TARGET_OFFSET,
+    FN_BOUND_THIS_OFFSET, FN_STATE_ARROW_MASK, FN_STATE_BOUND_THIS, FN_STATE_OFFSET,
+    INLINE_ARRAY_CAP, INLINE_PROP_SLOTS,
 };
 use crate::jit::exec_mem::ExecMem;
 use crate::jit::ir::{
@@ -1428,6 +1429,9 @@ struct LocalTaEntry {
     checked_min_len: u32,
 }
 
+type ColdExitCache =
+    std::cell::RefCell<std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>>;
+
 struct IrState<'a> {
     proto: &'a FunctionProto,
     caller_proto_id: u32,
@@ -1487,11 +1491,9 @@ struct IrState<'a> {
     fuel_exhausted_block: Block,
     bailout_block: Block,
     error_block: Block,
-    deopt_stubs:
-        std::cell::RefCell<std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>>,
+    deopt_stubs: ColdExitCache,
     error_stubs: std::cell::RefCell<std::collections::HashMap<u32, Block>>,
-    error_flush_stubs:
-        std::cell::RefCell<std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>>,
+    error_flush_stubs: ColdExitCache,
 }
 
 #[derive(Clone, Copy)]
@@ -1767,9 +1769,7 @@ impl<'a> IrState<'a> {
         target_pc: u32,
         mask: &RegSet,
         dest_block: Block,
-        cache: &std::cell::RefCell<
-            std::collections::HashMap<(u32, Vec<(u16, DeoptRegVal)>), Block>,
-        >,
+        cache: &ColdExitCache,
     ) {
         let vals = self.collect_flush_vals(builder, mask);
         let key = (target_pc, vals);
@@ -5054,6 +5054,32 @@ fn emit_object_literal_init_action(
     }
 }
 
+/// Checks whether `arr_hdr` is a dense `FAST_META_ARRAY` or `FAST_META_INLINE_ARRAY`
+/// and returns `(is_arr, data_ptr)` without branching.
+#[inline]
+fn emit_array_tag_and_data_ptr(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    arr_hdr: Value,
+) -> (Value, Value) {
+    let shape = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), arr_hdr, 0);
+    let vec_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+    let inline_tag = builder
+        .ins()
+        .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+    let is_vec = builder.ins().icmp(IntCC::Equal, shape, vec_tag);
+    let is_inline = builder.ins().icmp(IntCC::Equal, shape, inline_tag);
+    let is_arr = builder.ins().bor(is_vec, is_inline);
+    let vec_ptr = builder
+        .ins()
+        .load(state.ptr_ty, MemFlagsData::trusted(), arr_hdr, 24);
+    let inline_ptr = builder.ins().iadd_imm_s(arr_hdr, 16);
+    let data_ptr = builder.ins().select(is_inline, inline_ptr, vec_ptr);
+    (is_arr, data_ptr)
+}
+
 fn emit_new_array(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -5062,6 +5088,50 @@ fn emit_new_array(
     start: u16,
     count: u16,
 ) -> Option<bool> {
+    if usize::from(count) <= INLINE_ARRAY_CAP {
+        let mut vals = Vec::with_capacity(usize::from(count));
+        for i in 0..count {
+            vals.push(state.read_reg(builder, start + i, pc)?);
+        }
+        let slow = builder.create_block();
+        builder.set_cold_block(slow);
+        let done = builder.create_block();
+        let fast_val = runtime_ops::emit_inline_array(builder, state, &vals, slow)?;
+        builder.def_var(state.tmp_i64, fast_val);
+        builder.ins().jump(done, &[]);
+
+        builder.switch_to_block(slow);
+        let elems_ptr = if count > 0 {
+            let slot = state.args_slot?;
+            let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+            for (i, &elem_v) in vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), elem_v, ptr, (i * 8) as i32);
+            }
+            ptr
+        } else {
+            builder.ins().iconst(state.ptr_ty, 0)
+        };
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        let count_v = builder.ins().iconst(types::I32, i64::from(count));
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_array));
+        let inst = builder.ins().call_indirect(
+            state.sigs.new_array,
+            fn_ptr,
+            &[state.ctx_ptr, elems_ptr, count_v],
+        );
+        let slow_val = *builder.inst_results(inst).first()?;
+        state.check_helper_error(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.def_var(state.tmp_i64, slow_val);
+        builder.ins().jump(done, &[]);
+
+        builder.switch_to_block(done);
+        let val = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, val, pc + 1)?;
+        return Some(false);
+    }
     let elems_ptr = if count > 0 {
         let slot = state.args_slot?;
         let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
@@ -6777,7 +6847,12 @@ fn emit_inlined_pure_callee(
                             .ins()
                             .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
                     let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-                    let is_arr = builder.ins().icmp(IntCC::Equal, meta_shape, arr_tag);
+                    let inline_tag = builder
+                        .ins()
+                        .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+                    let is_vec = builder.ins().icmp(IntCC::Equal, meta_shape, arr_tag);
+                    let is_inline = builder.ins().icmp(IntCC::Equal, meta_shape, inline_tag);
+                    let is_arr = builder.ins().bor(is_vec, is_inline);
                     let len_ok = builder.ins().icmp_imm_s(
                         IntCC::UnsignedLessThanOrEqual,
                         meta_len,
@@ -7334,18 +7409,10 @@ fn emit_inlined_pure_callee(
                 let key_v = read_local(builder, key);
                 let (_arr_off, arr_hdr) =
                     emit_arena_kind_hdr(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_blk);
-                let shape = builder
-                    .ins()
-                    .load(types::I32, MemFlagsData::trusted(), arr_hdr, 0);
                 let len = builder
                     .ins()
                     .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
-                let data_ptr =
-                    builder
-                        .ins()
-                        .load(state.ptr_ty, MemFlagsData::trusted(), arr_hdr, 24);
-                let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-                let is_arr = builder.ins().icmp(IntCC::Equal, shape, arr_tag);
+                let (is_arr, data_ptr) = emit_array_tag_and_data_ptr(builder, state, arr_hdr);
                 let len_ok =
                     builder
                         .ins()
@@ -7534,17 +7601,10 @@ fn emit_load_dense_array_args(
 
     let (_arr_off, arr_hdr) =
         emit_arena_kind_hdr(builder, state, arr_v, ARRAY_HANDLE_PREFIX, slow_blk);
-    let tag = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), arr_hdr, 0);
     let arr_len = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
-    let data_ptr = builder
-        .ins()
-        .load(state.ptr_ty, MemFlagsData::trusted(), arr_hdr, 24);
-    let want_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-    let is_arr = builder.ins().icmp(IntCC::Equal, tag, want_tag);
+    let (is_arr, data_ptr) = emit_array_tag_and_data_ptr(builder, state, arr_hdr);
     let len_ok = builder
         .ins()
         .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, arr_len, 8);
@@ -8915,7 +8975,12 @@ fn emit_get_prop(
             .ins()
             .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
         let want_arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-        let arr_tag_ok = builder.ins().icmp(IntCC::Equal, arr_tag, want_arr_tag);
+        let want_inline_tag = builder
+            .ins()
+            .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+        let is_vec_tag = builder.ins().icmp(IntCC::Equal, arr_tag, want_arr_tag);
+        let is_inline_tag = builder.ins().icmp(IntCC::Equal, arr_tag, want_inline_tag);
+        let arr_tag_ok = builder.ins().bor(is_vec_tag, is_inline_tag);
         let arr_len_ok =
             builder
                 .ins()
@@ -12025,17 +12090,10 @@ fn emit_get_index(
             builder.switch_to_block(arr_check);
             let (_arr_off, arr_hdr) =
                 emit_arena_kind_hdr(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_block);
-            let tag = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), arr_hdr, 0);
             let arr_len = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
-            let data_ptr = builder
-                .ins()
-                .load(state.ptr_ty, MemFlagsData::trusted(), arr_hdr, 24);
-            let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-            let is_arr = builder.ins().icmp(IntCC::Equal, tag, arr_tag);
+            let (is_arr, data_ptr) = emit_array_tag_and_data_ptr(builder, state, arr_hdr);
             let len_ok =
                 builder
                     .ins()
@@ -12671,17 +12729,10 @@ fn emit_set_index(
             builder.switch_to_block(arr_check);
             let (arr_off, arr_hdr) =
                 emit_arena_kind_hdr(builder, state, obj_v, ARRAY_HANDLE_PREFIX, slow_block);
-            let tag = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), arr_hdr, 0);
             let arr_len = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), arr_hdr, 12);
-            let data_ptr = builder
-                .ins()
-                .load(state.ptr_ty, MemFlagsData::trusted(), arr_hdr, 24);
-            let arr_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
-            let is_arr = builder.ins().icmp(IntCC::Equal, tag, arr_tag);
+            let (is_arr, data_ptr) = emit_array_tag_and_data_ptr(builder, state, arr_hdr);
             let len_ok =
                 builder
                     .ins()

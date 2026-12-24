@@ -66,9 +66,9 @@ mod view;
 
 #[allow(unused_imports)]
 pub(crate) use arena_store::{
-    ARRAY_CELL_WORDS, ARRAY_DATA_PTR_OFFSET, FN_CELL_WORDS, FN_FLAG_DIRECT, PAYLOAD_INDEX_OFFSET,
-    STR_CELL_WORDS, STR_DATA_PTR_OFFSET, STR_FLAG_ASCII, TA_CELL_WORDS, TA_DATA_PTR_OFFSET,
-    ta_fast_tag,
+    ARRAY_CELL_WORDS, ARRAY_DATA_PTR_OFFSET, ARRAY_FLAG_INLINE, FN_CELL_WORDS, FN_FLAG_DIRECT,
+    INLINE_ARRAY_CAP, PAYLOAD_INDEX_OFFSET, STR_CELL_WORDS, STR_DATA_PTR_OFFSET, STR_FLAG_ASCII,
+    TA_CELL_WORDS, TA_DATA_PTR_OFFSET, inline_array_cell_words, ta_fast_tag,
 };
 pub use view::{
     ArrayView, ArrayViewMut, CellMut, CellRef, CtxView, CtxViewMut, FnView, FnViewMut, ObjView,
@@ -1953,6 +1953,10 @@ pub const FAST_META_SLOW: u32 = u32::MAX;
 /// Sentinel `shape_or_tag` meaning a mutable, non-frozen array with direct `elements` pointer.
 pub const FAST_META_ARRAY: u32 = u32::MAX - 1;
 
+/// Sentinel `shape_or_tag` meaning a mutable, non-frozen array whose elements live inline
+/// in words `HEADER_WORDS .. HEADER_WORDS + len` right after the arena cell header.
+pub const FAST_META_INLINE_ARRAY: u32 = u32::MAX - 13;
+
 /// Bit set in `FastSlotMeta::shape_or_tag` for plain objects that have no accessors
 /// and no dict storage, but are frozen or carry at least one non-writable descriptor.
 /// Readers (`GetPropIc` / `ProtoIc`) mask this bit off before comparing `ShapeId`;
@@ -2244,9 +2248,11 @@ impl Heap {
         }
         match arena_store::heap_kind_from_u8(self.gc.kind(cell)) {
             Some(HeapKind::Array) => {
-                let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
-                if let Some(elems) = self.tables.arrays.get(idx) {
-                    arena_store::sync_array_cell(&mut self.gc, cell, elems);
+                if !self.gc.flags(cell).contains(arena_store::ARRAY_FLAG_INLINE) {
+                    let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+                    if let Some(elems) = self.tables.arrays.get(idx) {
+                        arena_store::sync_array_cell(&mut self.gc, cell, elems);
+                    }
                 }
             }
             Some(HeapKind::Function) => fn_cell::sync_direct_flag(&mut self.gc, cell),
@@ -2834,18 +2840,37 @@ impl Heap {
                 Ok(Handle::new(HeapKind::Context, cell))
             }
             HeapObject::Array(a) => {
-                let init = CellInit::new(HeapKind::Array as u8)
-                    .with_shape(FAST_META_ARRAY)
-                    .with_flags(CellFlags::EXTENSIBLE);
-                let cell = self.alloc_arena_cell(arena_store::ARRAY_CELL_WORDS, init)?;
-                let idx = self.tables.arrays.alloc(a);
-                self.gc
-                    .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
-                if let Some(elems) = self.tables.arrays.get(idx) {
-                    arena_store::sync_array_cell(&mut self.gc, cell, elems);
+                if a.len() <= arena_store::INLINE_ARRAY_CAP {
+                    let len = a.len() as u32;
+                    let init = CellInit::new(HeapKind::Array as u8)
+                        .with_shape(FAST_META_INLINE_ARRAY)
+                        .with_flags(CellFlags::EXTENSIBLE.with(arena_store::ARRAY_FLAG_INLINE));
+                    let cell =
+                        self.alloc_arena_cell(arena_store::inline_array_cell_words(len), init)?;
+                    self.gc
+                        .write_raw(cell, 1, crate::gc::header::encode_word1(0, len));
+                    for (i, &v) in a.iter().enumerate() {
+                        self.gc.write_value(
+                            cell,
+                            crate::gc::header::HEADER_WORDS + i as u32,
+                            v.to_bits(),
+                        );
+                    }
+                    Ok(Handle::new(HeapKind::Array, cell))
+                } else {
+                    let init = CellInit::new(HeapKind::Array as u8)
+                        .with_shape(FAST_META_ARRAY)
+                        .with_flags(CellFlags::EXTENSIBLE);
+                    let cell = self.alloc_arena_cell(arena_store::ARRAY_CELL_WORDS, init)?;
+                    let idx = self.tables.arrays.alloc(a);
+                    self.gc
+                        .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                    if let Some(elems) = self.tables.arrays.get(idx) {
+                        arena_store::sync_array_cell(&mut self.gc, cell, elems);
+                    }
+                    self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                    Ok(Handle::new(HeapKind::Array, cell))
                 }
-                self.side_bytes = self.side_bytes.saturating_add(side_cost);
-                Ok(Handle::new(HeapKind::Array, cell))
             }
             HeapObject::Function(f) => {
                 let init = CellInit::new(HeapKind::Function as u8)
@@ -3944,19 +3969,6 @@ impl Heap {
         self.side_bytes = self.side_bytes.saturating_sub(delta);
     }
 
-    /// Adjusts `side_bytes` after an array element vector changes length from
-    /// `old_len` to `new_len`, using the same `array_side_cost` as `free_cell`.
-    #[inline]
-    pub(crate) fn account_array_len_delta(&mut self, old_len: usize, new_len: usize) {
-        let old_cost = arena_store::array_side_cost(old_len);
-        let new_cost = arena_store::array_side_cost(new_len);
-        if new_cost > old_cost {
-            self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
-        } else if old_cost > new_cost {
-            self.shrink_accounting(old_cost - new_cost);
-        }
-    }
-
     /// Mutates array `handle`'s element vector and updates `side_bytes` by the
     /// exact delta between old and new `array_side_cost`.
     #[inline]
@@ -3965,15 +3977,10 @@ impl Heap {
         handle: Handle,
         f: impl FnOnce(&mut view::ArrayViewMut<'_>) -> R,
     ) -> Option<R> {
-        let (old_len, new_len, ret) = {
-            let mut a = self.array_mut(handle)?;
-            let old_len = a.len();
-            let ret = f(&mut a);
-            let new_len = a.len();
-            (old_len, new_len, ret)
-        };
-        self.account_array_len_delta(old_len, new_len);
-        Some(ret)
+        // `ArrayViewMut::drop` synchronizes the cell and updates `side_bytes`
+        // for both inline and `Vec`-backed arrays (including promotion).
+        let mut a = self.array_mut(handle)?;
+        Some(f(&mut a))
     }
 
     /// Adjusts `side_bytes` after a generator's `regs` vector changes length from
@@ -4021,6 +4028,24 @@ impl Heap {
         if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
             return None;
         }
+        if self.gc.flags(cell).contains(arena_store::ARRAY_FLAG_INLINE) {
+            let len = self.gc.storage(cell) as usize;
+            let cap = arena_store::inline_array_cap(&self.gc, cell);
+            if len >= cap || len >= i32::MAX as usize {
+                return None;
+            }
+            self.gc.write_value(
+                cell,
+                crate::gc::header::HEADER_WORDS + len as u32,
+                val.to_bits(),
+            );
+            self.gc.write_raw(
+                cell,
+                1,
+                crate::gc::header::encode_word1(0, (len + 1) as u32),
+            );
+            return Some((len + 1) as i32);
+        }
         let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
         let elems = self.tables.arrays.get_mut(idx)?;
         if elems.len() >= i32::MAX as usize {
@@ -4046,6 +4071,24 @@ impl Heap {
         let cell = handle.index();
         if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
             return None;
+        }
+        if self.gc.flags(cell).contains(arena_store::ARRAY_FLAG_INLINE) {
+            let len = self.gc.storage(cell) as usize;
+            if len == 0 {
+                return Some(JsValue::undefined());
+            }
+            let last_off = crate::gc::header::HEADER_WORDS + (len - 1) as u32;
+            let last = JsValue::from_bits(self.gc.read(cell, last_off));
+            if last.is_empty() {
+                return None;
+            }
+            self.gc.write_raw(cell, last_off, 0);
+            self.gc.write_raw(
+                cell,
+                1,
+                crate::gc::header::encode_word1(0, (len - 1) as u32),
+            );
+            return Some(last);
         }
         let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
         let elems = self.tables.arrays.get_mut(idx)?;

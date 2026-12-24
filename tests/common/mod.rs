@@ -30,7 +30,13 @@ impl GcHost for GraphHost {
         }
     }
 
-    fn cell_freed(&mut self, cell: u32, _kind: u8, _payload_word: u64) {
+    fn cell_freed(
+        &mut self,
+        cell: u32,
+        _kind: u8,
+        _flags: ecmar::gc::CellFlags,
+        _payload_word: u64,
+    ) {
         self.freed.push(cell);
     }
 }

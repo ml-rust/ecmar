@@ -115,6 +115,22 @@ impl Arena {
         self.words[i] = bits;
     }
 
+    /// Returns a contiguous slice of `len` words starting at word `off` of `cell`.
+    #[inline]
+    pub fn slice(&self, cell: u32, off: u32, len: u32) -> &[u64] {
+        let start = self.index(cell, off);
+        let end = start.saturating_add(len as usize).min(self.words.len());
+        &self.words[start..end]
+    }
+
+    /// Returns a mutable contiguous slice of `len` words starting at word `off` of `cell`.
+    #[inline]
+    pub fn slice_mut(&mut self, cell: u32, off: u32, len: u32) -> &mut [u64] {
+        let start = self.index(cell, off);
+        let end = start.saturating_add(len as usize).min(self.words.len());
+        &mut self.words[start..end]
+    }
+
     /// Zeroes `count` words starting at word `off` of `cell`.
     pub(super) fn zero(&mut self, cell: u32, off: u32, count: u32) {
         for k in 0..count {

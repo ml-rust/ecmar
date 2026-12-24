@@ -5485,6 +5485,11 @@ impl Vm {
                             },
                             target_kind,
                         },
+                        RangeKind::ArrayInline => RetainEdge {
+                            kind: RetainEdgeKind::ArrayIndex,
+                            detail: i.to_string(),
+                            target_kind,
+                        },
                     };
                     self.pending_edges.push((child, edge));
                 }
