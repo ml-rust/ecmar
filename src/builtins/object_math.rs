@@ -4792,13 +4792,18 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
         }
         vm.on_proto_mutated(th);
         let mut dirty_native_proto = None;
+        let mut record_instance_proto = false;
         match vm.heap.cell_mut(th) {
             Some(CellMut::Object(mut o)) => {
                 o.set_proto(proto);
             }
             Some(CellMut::Function(mut f)) => {
                 f.set_proto(proto);
-                vm.instance_protos.insert(th, proto);
+                if proto.is_some() {
+                    vm.instance_protos.remove(&th);
+                } else {
+                    vm.instance_protos.insert(th, None);
+                }
             }
             Some(CellMut::NativeFn(id)) => {
                 let nid = id.0;
@@ -4826,9 +4831,12 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
                 | CellMut::WeakRef(_)
                 | CellMut::FinalizationRegistry(_),
             ) => {
-                vm.instance_protos.insert(th, proto);
+                record_instance_proto = true;
             }
             _ => {}
+        }
+        if record_instance_proto {
+            vm.set_instance_proto(th, proto);
         }
         if let Some(nid) = dirty_native_proto {
             vm.mark_native_proto_dirty(nid);

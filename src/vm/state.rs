@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::heap::{CellRef, DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject};
 use crate::modules::ModuleLoader;
 use crate::parser::Parser;
@@ -1036,6 +1036,8 @@ pub struct Vm {
     pub(crate) has_regexp_own_props: bool,
     /// Per-instance custom `[[Prototype]]` for non-`Object` built-ins (`Array`, `RegExp`, `Map`, etc.).
     pub(crate) instance_protos: FxHashMap<Handle, Option<Handle>>,
+    /// Keys in `instance_protos` whose value was written since the last GC, rooted in minor GC.
+    pub(crate) dirty_instance_protos: FxHashSet<Handle>,
     /// Cached tagged template objects keyed by monotonic source site id (ECMA-262 §13.2.8.4).
     pub(crate) template_cache: FxHashMap<u64, Handle>,
     /// Most recent successful `RegExp` match backing lazy static getters.
@@ -1427,6 +1429,7 @@ impl Vm {
             regexp_match_handles: Vec::new(),
             has_regexp_own_props: false,
             instance_protos: FxHashMap::default(),
+            dirty_instance_protos: FxHashSet::default(),
             template_cache: FxHashMap::default(),
             last_regexp_match: None,
             regexp_match_bag_shape: None,
@@ -1821,6 +1824,16 @@ impl Vm {
         }
     }
 
+    /// Sets a custom `[[Prototype]]` for a non-`Object` cell in `instance_protos`
+    /// and marks the entry dirty so minor GC roots the newly written value.
+    #[inline]
+    pub(crate) fn set_instance_proto(&mut self, obj: Handle, proto: Option<Handle>) {
+        self.instance_protos.insert(obj, proto);
+        if proto.is_some() {
+            self.dirty_instance_protos.insert(obj);
+        }
+    }
+
     /// Clears all minor-GC dirty root lists after a minor or full GC completes.
     fn clear_minor_root_dirty(&mut self) {
         for pid in self.dirty_str_cache_protos.drain(..) {
@@ -1843,6 +1856,7 @@ impl Vm {
                 *flag = false;
             }
         }
+        self.dirty_instance_protos.clear();
     }
 
     /// Returns tracked off-heap function data bytes (counted in the full-GC trigger only).
@@ -4785,10 +4799,12 @@ impl Vm {
         for proto in self.error_protos.values() {
             f("protos", JsValue::from_handle(*proto));
         }
-        for proto in self.instance_protos.values().copied().flatten() {
-            f("protos", JsValue::from_handle(proto));
-        }
         if include_proto_caches {
+            for &h in &self.dirty_instance_protos {
+                if let Some(&Some(proto)) = self.instance_protos.get(&h) {
+                    f("instance_protos", JsValue::from_handle(proto));
+                }
+            }
             for &id in &self.dirty_native_props {
                 if let Some(&bag) = self.native_props.get(&id) {
                     f("native_props", JsValue::from_handle(bag));
@@ -5058,7 +5074,11 @@ impl Vm {
                     if let Some(mut f) = self.heap.func_mut(snap.target) {
                         f.set_proto(snap.proto);
                     }
-                    self.instance_protos.insert(snap.target, snap.proto);
+                    if snap.proto.is_some() {
+                        self.instance_protos.remove(&snap.target);
+                    } else {
+                        self.instance_protos.insert(snap.target, None);
+                    }
                 }
                 HeapKind::NativeFn => {
                     if let Some(id) = self.heap.native_fn(snap.target) {
@@ -5081,7 +5101,7 @@ impl Vm {
                     }
                 }
                 _ => {
-                    self.instance_protos.insert(snap.target, snap.proto);
+                    self.set_instance_proto(snap.target, snap.proto);
                 }
             }
         }
@@ -5286,6 +5306,7 @@ impl Vm {
             natives: &self.natives,
             native_props: &self.native_props,
             native_protos: &self.native_protos,
+            instance_protos: &self.instance_protos,
             async_continuations: &self.async_continuations,
             regexp_match_slots: &self.regexp_match_slots,
         };
@@ -6210,6 +6231,7 @@ impl Vm {
             natives: &self.natives,
             native_props: &self.native_props,
             native_protos: &self.native_protos,
+            instance_protos: &self.instance_protos,
             async_continuations: &self.async_continuations,
             regexp_match_slots: &self.regexp_match_slots,
         };
@@ -6327,6 +6349,7 @@ impl Vm {
             let reclaimed = self.heap.collect_minor_garbage(
                 &roots,
                 &self.array_props,
+                &self.instance_protos,
                 &self.natives,
                 &self.regexp_match_slots,
             );
@@ -6376,6 +6399,7 @@ impl Vm {
         let reclaimed = self.heap.collect_minor_garbage(
             &roots,
             &self.array_props,
+            &self.instance_protos,
             &self.natives,
             &self.regexp_match_slots,
         );

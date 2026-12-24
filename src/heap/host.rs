@@ -215,6 +215,20 @@ fn visit_array_props<V: CellEdgeVisitor>(
     }
 }
 
+fn visit_instance_proto<V: CellEdgeVisitor>(
+    instance_protos: &FxHashMap<Handle, Option<Handle>>,
+    kind: HeapKind,
+    cell: u32,
+    visitor: &mut V,
+) {
+    if !instance_protos.is_empty()
+        && !matches!(kind, HeapKind::Object | HeapKind::Context)
+        && let Some(&Some(proto)) = instance_protos.get(&Handle::new(kind, cell))
+    {
+        visitor.edge(EdgeDesc::Internal("instance_proto"), proto.index());
+    }
+}
+
 fn visit_native_fn<V: CellEdgeVisitor>(
     tables: &SideTables,
     native_tables: &NativeGcTables<'_>,
@@ -758,6 +772,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
     }
+    visit_instance_proto(native_tables.instance_protos, hk, cell, visitor);
 }
 
 struct GcEdgeVisitor<'a, 'b> {

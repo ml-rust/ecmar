@@ -521,6 +521,7 @@ pub(crate) struct NativeGcTables<'a> {
     pub(crate) natives: &'a [crate::vm::NativeCallable],
     pub(crate) native_props: &'a FxHashMap<u32, Handle>,
     pub(crate) native_protos: &'a FxHashMap<u32, Handle>,
+    pub(crate) instance_protos: &'a FxHashMap<Handle, Option<Handle>>,
     pub(crate) async_continuations: &'a FxHashMap<u64, crate::vm::AsyncContinuation>,
     pub(crate) regexp_match_slots: &'a FxHashMap<u32, crate::vm::RegExpMatchMeta>,
 }
@@ -5403,6 +5404,7 @@ impl Heap {
     ) -> (usize, Vec<(JsValue, JsValue)>) {
         let empty_props = FxHashMap::default();
         let empty_protos = FxHashMap::default();
+        let empty_instance_protos = FxHashMap::default();
         let empty_async = FxHashMap::default();
         let empty_re = FxHashMap::default();
         let mut live_continuations = FxHashSet::default();
@@ -5410,6 +5412,7 @@ impl Heap {
             natives: &[],
             native_props: &empty_props,
             native_protos: &empty_protos,
+            instance_protos: &empty_instance_protos,
             async_continuations: &empty_async,
             regexp_match_slots: &empty_re,
         };
@@ -5491,6 +5494,7 @@ impl Heap {
         &mut self,
         roots: &[JsValue],
         array_props: &FxHashMap<Handle, crate::vm::ArrayPropBag>,
+        instance_protos: &FxHashMap<Handle, Option<Handle>>,
         natives: &[crate::vm::NativeCallable],
         regexp_match_slots: &FxHashMap<u32, crate::vm::RegExpMatchMeta>,
     ) -> usize {
@@ -5505,6 +5509,7 @@ impl Heap {
             natives,
             native_props: &empty_props,
             native_protos: &empty_protos,
+            instance_protos,
             async_continuations: &empty_async,
             regexp_match_slots,
         };
@@ -5642,9 +5647,11 @@ mod tests {
         let empty_re = FxHashMap::default();
         // Two strings stay far below the nursery budget: stress mode asks for the minor GC.
         heap.set_gc_stress(true);
+        let empty_instance_protos = FxHashMap::default();
         let reclaimed = heap.collect_minor_garbage(
             &[JsValue::from_handle(old_obj)],
             &FxHashMap::default(),
+            &empty_instance_protos,
             &[],
             &empty_re,
         );

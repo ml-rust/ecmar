@@ -1830,6 +1830,7 @@ impl Vm {
                 if final_proto != proto
                     && let Some(oh) = result.as_handle()
                 {
+                    let mut record_instance_proto = false;
                     let bumped = match self.heap.cell_mut(oh) {
                         Some(CellMut::Object(mut o)) if o.proto() == Some(proto) => {
                             o.set_proto(Some(final_proto));
@@ -1856,11 +1857,14 @@ impl Vm {
                             | CellMut::WeakRef(_)
                             | CellMut::FinalizationRegistry(_),
                         ) => {
-                            self.instance_protos.insert(oh, Some(final_proto));
+                            record_instance_proto = true;
                             true
                         }
                         _ => false,
                     };
+                    if record_instance_proto {
+                        self.set_instance_proto(oh, Some(final_proto));
+                    }
                     if bumped {
                         self.bump_proto_epoch();
                     }
