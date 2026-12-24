@@ -236,7 +236,6 @@ fn array_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         let len = n as usize;
         if len > crate::vm::MAX_DENSE_ARRAY_LEN {
             let h = vm.heap.alloc_array(Vec::new())?;
-            vm.stamp_non_root_proto(h, vm.cur_realm.array_proto);
             vm.set_array_sparse_length(h, len)?;
             return Ok(JsValue::from_handle(h));
         }
@@ -246,7 +245,6 @@ fn array_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         args.to_vec()
     };
     let h = vm.heap.alloc_array(elems)?;
-    vm.stamp_non_root_proto(h, vm.cur_realm.array_proto);
     Ok(JsValue::from_handle(h))
 }
 
@@ -2252,7 +2250,6 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
                     *slot = mapped;
                 }
                 let ah = vm.heap.alloc_array(out)?;
-                vm.stamp_non_root_proto(ah, vm.cur_realm.array_proto);
                 Ok(JsValue::from_handle(ah))
             })();
             #[cfg(feature = "jit")]
@@ -2306,7 +2303,6 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
             *slot = mapped;
         }
         let ah = vm.heap.alloc_array(out)?;
-        vm.stamp_non_root_proto(ah, vm.cur_realm.array_proto);
         Ok(JsValue::from_handle(ah))
     })
 }
@@ -2395,7 +2391,6 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                     }
                 }
                 let ah = vm.heap.alloc_array(out)?;
-                vm.stamp_non_root_proto(ah, vm.cur_realm.array_proto);
                 Ok(JsValue::from_handle(ah))
             })();
             #[cfg(feature = "jit")]
@@ -2451,7 +2446,6 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             }
         }
         let ah = vm.heap.alloc_array(out)?;
-        vm.stamp_non_root_proto(ah, vm.cur_realm.array_proto);
         Ok(JsValue::from_handle(ah))
     })
 }
@@ -2775,7 +2769,6 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             return finish_species_array(vm, target, sliced, true);
         }
         let out = vm.heap.alloc_array(sliced)?;
-        vm.stamp_non_root_proto(out, vm.cur_realm.array_proto);
         return Ok(JsValue::from_handle(out));
     }
 
@@ -2820,7 +2813,6 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         sliced.push(elem);
     }
     let out = vm.heap.alloc_array(sliced)?;
-    vm.stamp_non_root_proto(out, vm.cur_realm.array_proto);
     Ok(JsValue::from_handle(out))
 }
 

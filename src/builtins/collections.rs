@@ -437,7 +437,6 @@ fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         ));
     }
     let promise = vm.heap.alloc_promise()?;
-    vm.stamp_non_root_proto(promise, vm.cur_realm.promise_proto);
     let promise_val = JsValue::from_handle(promise);
     let already_resolved = std::rc::Rc::new(std::cell::Cell::new(false));
     let root_mark = vm.save_roots();
@@ -1893,7 +1892,6 @@ fn map_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         ));
     }
     let h = vm.heap.alloc(HeapObject::Map(Box::default()))?;
-    vm.stamp_non_root_proto(h, vm.cur_realm.map_proto);
     let map_val = JsValue::from_handle(h);
     if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
         let root_mark = vm.save_roots();
@@ -2485,7 +2483,6 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
                 ));
             }
             let h = vm.heap.alloc(HeapObject::Set(Box::default()))?;
-            vm.stamp_non_root_proto(h, vm.cur_realm.set_proto);
             let set_val = JsValue::from_handle(h);
             if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
                 let root_mark = vm.save_roots();

@@ -1983,32 +1983,22 @@ impl Vm {
     /// Updates the custom `[[Prototype]]` side-table for a non-`Object` built-in instance,
     /// updates header word 0 (`FAST_META_SLOW`) so JIT proto-IC fast paths reject custom
     /// prototypes in a single load, and notifies validity cells if `obj` is itself a prototype.
-    /// Stamps a non-root realm's default intrinsic prototype on a freshly allocated
-    /// built-in instance so `get_proto_handle` / `instanceof` observe the owning
-    /// realm's prototype from any realm. No-op in `RealmId::ROOT`.
-    #[inline]
-    pub(crate) fn stamp_non_root_proto(&mut self, obj: Handle, proto: Option<Handle>) {
-        if self.current_realm != RealmId::ROOT {
-            self.set_instance_proto(obj, proto);
-        }
-    }
-
     #[inline]
     pub(crate) fn set_instance_proto(&mut self, obj: Handle, proto: Option<Handle>) {
-        let root = self.realm_state(RealmId::ROOT).unwrap_or(&self.cur_realm);
+        let obj_realm = self.obj_realm_state(obj);
         let default_proto = match obj.kind() {
-            HeapKind::Array => root.array_proto,
-            HeapKind::Map => root.map_proto,
-            HeapKind::Set => root.set_proto,
-            HeapKind::RegExp => root.regexp_proto,
-            HeapKind::DataView => root.data_view_proto,
-            HeapKind::Promise => root.promise_proto,
-            HeapKind::ArrayBuffer => root.array_buffer_proto,
-            HeapKind::SharedArrayBuffer => root.shared_array_buffer_proto,
-            HeapKind::WeakMap => root.weak_map_proto,
-            HeapKind::WeakSet => root.weak_set_proto,
-            HeapKind::WeakRef => root.weak_ref_proto,
-            HeapKind::FinalizationRegistry => root.finalization_registry_proto,
+            HeapKind::Array => obj_realm.array_proto,
+            HeapKind::Map => obj_realm.map_proto,
+            HeapKind::Set => obj_realm.set_proto,
+            HeapKind::RegExp => obj_realm.regexp_proto,
+            HeapKind::DataView => obj_realm.data_view_proto,
+            HeapKind::Promise => obj_realm.promise_proto,
+            HeapKind::ArrayBuffer => obj_realm.array_buffer_proto,
+            HeapKind::SharedArrayBuffer => obj_realm.shared_array_buffer_proto,
+            HeapKind::WeakMap => obj_realm.weak_map_proto,
+            HeapKind::WeakSet => obj_realm.weak_set_proto,
+            HeapKind::WeakRef => obj_realm.weak_ref_proto,
+            HeapKind::FinalizationRegistry => obj_realm.finalization_registry_proto,
             HeapKind::TypedArray => None,
             _ => {
                 let old_proto = self.instance_protos.insert(obj, proto).flatten();
@@ -3052,6 +3042,7 @@ impl Vm {
         let old_state = std::mem::replace(&mut self.cur_realm, new_state);
         self.realms[old.index as usize].state = Some(old_state);
         self.current_realm = target;
+        self.heap.set_current_realm(target);
         #[cfg(feature = "jit")]
         self.sync_jit_ctx_realm();
         old
@@ -7218,18 +7209,78 @@ impl Vm {
         Some(path)
     }
 
+    /// Returns the realm state in which `h` was created (falls back to `cur_realm`).
+    #[inline]
+    pub(crate) fn obj_realm_state(&self, h: Handle) -> &crate::vm::RealmState {
+        let rid = self.heap.cell_realm(h);
+        if rid == self.current_realm {
+            &self.cur_realm
+        } else {
+            self.realm_state(rid).unwrap_or(&self.cur_realm)
+        }
+    }
+
+    /// Returns the default intrinsic prototype for a built-in handle in `realm`.
+    #[inline]
+    pub(crate) fn default_proto_for_handle(
+        &self,
+        realm: &crate::vm::RealmState,
+        h: Handle,
+    ) -> Option<Handle> {
+        match h.kind() {
+            HeapKind::Array => realm.array_proto,
+            HeapKind::Promise => realm.promise_proto,
+            HeapKind::Map => realm.map_proto,
+            HeapKind::Set => realm.set_proto,
+            HeapKind::RegExp => realm.regexp_proto,
+            HeapKind::TypedArray => match self.heap.typed_array(h) {
+                Some(ta) => realm
+                    .typed_array_protos
+                    .get(ta.kind as usize)
+                    .copied()
+                    .flatten()
+                    .or(realm.typed_array_proto),
+                None => realm.typed_array_proto,
+            },
+            HeapKind::Generator => match self.heap.generator(h) {
+                Some(g) if g.is_async => realm.async_generator_proto,
+                _ => realm.generator_proto,
+            },
+            HeapKind::ArrayBuffer => realm.array_buffer_proto.or(realm.object_proto),
+            HeapKind::SharedArrayBuffer => realm.shared_array_buffer_proto.or(realm.object_proto),
+            HeapKind::DataView => realm.data_view_proto.or(realm.object_proto),
+            HeapKind::WeakMap => realm.weak_map_proto,
+            HeapKind::WeakSet => realm.weak_set_proto,
+            HeapKind::WeakRef => realm.weak_ref_proto,
+            HeapKind::FinalizationRegistry => realm.finalization_registry_proto,
+            HeapKind::Object => self.heap.obj(h).and_then(|o| o.proto()),
+            _ => None,
+        }
+    }
+
     /// Returns the effective `[[Prototype]]` for a non-`Object` built-in instance,
-    /// consulting `instance_protos` only when non-empty.
+    /// consulting `instance_protos` first and then the object's creating realm.
     #[inline]
     pub(crate) fn effective_builtin_proto(
         &self,
         h: Handle,
         default: Option<Handle>,
     ) -> Option<Handle> {
-        if self.instance_protos.is_empty() {
+        if !self.instance_protos.is_empty()
+            && let Some(&p) = self.instance_protos.get(&h)
+        {
+            return p;
+        }
+        if self.realms.len() == 1 {
             return default;
         }
-        self.instance_protos.get(&h).copied().unwrap_or(default)
+        let rid = self.heap.cell_realm(h);
+        if rid == self.current_realm {
+            default
+        } else {
+            let realm = self.realm_state(rid).unwrap_or(&self.cur_realm);
+            self.default_proto_for_handle(realm, h).or(default)
+        }
     }
 
     /// Stores lazy `RegExp.exec` match metadata for `handle` in the O(1) side-table.

@@ -463,6 +463,9 @@ pub struct SideTables {
     pub fn_eval_ids: FxHashMap<u32, u64>,
     /// Sparse per-closure owning realm IDs (keyed by cell offset; omitted for `RealmId::ROOT`).
     pub(crate) fn_realms: FxHashMap<u32, crate::vm::RealmId>,
+    /// Sparse per-cell creating realm IDs for built-in instances allocated outside
+    /// `RealmId::ROOT` (keyed by cell offset; omitted for `RealmId::ROOT`).
+    pub(crate) cell_realms: FxHashMap<u32, crate::vm::RealmId>,
     /// String payloads (`HeapKind::String`).
     pub strings: SlotTable<JsString>,
     /// Symbol payloads (`HeapKind::Symbol`).
@@ -809,6 +812,9 @@ impl SideTables {
         if !self.fn_realms.is_empty() {
             self.fn_realms.remove(&cell_offset);
         }
+        if !self.cell_realms.is_empty() {
+            self.cell_realms.remove(&cell_offset);
+        }
     }
 
     /// Returns the accessor pair for `(cell, slot)`, if present.
@@ -855,7 +861,7 @@ pub const fn owns_side_data(kind: u8, flags: CellFlags) -> bool {
     }
     if matches!(heap_kind_from_u8(kind), Some(HeapKind::Array)) && flags.contains(ARRAY_FLAG_INLINE)
     {
-        return false;
+        return flags.contains(CellFlags::HAS_SPARSE_DATA);
     }
     if matches!(
         heap_kind_from_u8(kind),
@@ -1151,7 +1157,9 @@ pub fn sync_typed_array_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
     };
     let tag = ta_fast_tag(ta.kind);
     let (writable, len, data_ptr) = ta_cached_fields(gc, tables, ta);
-    gc.set_shape(cell, tag);
+    if gc.shape(cell) != FAST_META_SLOW {
+        gc.set_shape(cell, tag);
+    }
     gc.write_raw(cell, 1, encode_word1(writable, len));
     gc.write_raw(cell, TA_DATA_PTR_OFFSET, data_ptr);
 }

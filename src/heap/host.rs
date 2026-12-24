@@ -510,6 +510,13 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
     let proto = word1_proto(word1);
     let storage = word1_storage(word1);
 
+    if visitor.is_full()
+        && !tables.cell_realms.is_empty()
+        && let Some(&realm) = tables.cell_realms.get(&cell)
+    {
+        visitor.record_fn_realm(realm);
+    }
+
     match hk {
         HeapKind::Object => {
             visitor.edge(EdgeDesc::Internal("prototype"), proto);

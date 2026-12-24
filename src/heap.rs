@@ -2078,6 +2078,10 @@ pub struct Heap {
     /// Tracked `(backing_buffer, cell)` entries for `TypedArray` arena cells so
     /// buffer detach/resize can sync inline headers in O(# live TypedArrays).
     ta_cells: Vec<(Handle, u32)>,
+    /// Currently active realm (`RealmId::ROOT` unless `Vm::switch_realm` switched it).
+    /// Non-root built-in allocations record this in `tables.cell_realms` and set
+    /// `FAST_META_SLOW` so prototype lookups and ICs resolve against the creating realm.
+    current_realm: crate::vm::RealmId,
     /// Test-only countdown: when `Some(1)`, the next `check_budget` call returns `OutOfMemory`.
     #[cfg(test)]
     fail_check_budget_after: std::cell::Cell<Option<usize>>,
@@ -2109,6 +2113,7 @@ impl Heap {
             full_gc_runs: 0,
             minor_gc_runs: 0,
             ta_cells: Vec::new(),
+            current_realm: crate::vm::RealmId::ROOT,
             #[cfg(test)]
             fail_check_budget_after: std::cell::Cell::new(None),
         }
@@ -2296,6 +2301,41 @@ impl Heap {
         }
     }
 
+    /// Synchronizes the heap's active realm with `Vm::current_realm`.
+    #[inline]
+    pub(crate) fn set_current_realm(&mut self, realm: crate::vm::RealmId) {
+        self.current_realm = realm;
+    }
+
+    /// Returns the creating realm recorded for `handle`, or `RealmId::ROOT`.
+    #[inline]
+    pub(crate) fn cell_realm(&self, handle: Handle) -> crate::vm::RealmId {
+        if self.tables.cell_realms.is_empty() {
+            return crate::vm::RealmId::ROOT;
+        }
+        self.tables
+            .cell_realms
+            .get(&handle.index())
+            .copied()
+            .unwrap_or(crate::vm::RealmId::ROOT)
+    }
+
+    /// Returns `true` when `cell` was allocated in a non-root realm.
+    #[inline]
+    fn is_non_root_cell(&self, cell: u32) -> bool {
+        !self.tables.cell_realms.is_empty() && self.tables.cell_realms.contains_key(&cell)
+    }
+
+    /// Records `self.current_realm` on a freshly allocated non-root built-in cell
+    /// and sets `FAST_META_SLOW` so JIT proto-IC fast paths bail out to the slow path.
+    #[inline]
+    fn record_cell_realm(&mut self, cell: u32) {
+        self.gc
+            .set_flags(cell, self.gc.flags(cell).with(CellFlags::HAS_SPARSE_DATA));
+        self.tables.cell_realms.insert(cell, self.current_realm);
+        self.gc.set_shape(cell, FAST_META_SLOW);
+    }
+
     /// Restores an array cell's shape word from `FAST_META_SLOW` back to `FAST_META_ARRAY`
     /// (or `FAST_META_INLINE_ARRAY` if inline) after removing its property bag.
     #[inline]
@@ -2304,6 +2344,9 @@ impl Heap {
             return;
         }
         let cell = handle.index();
+        if self.is_non_root_cell(cell) {
+            return;
+        }
         if !self.gc.is_allocated(cell) || self.gc.shape(cell) != FAST_META_SLOW {
             return;
         }
@@ -2330,6 +2373,9 @@ impl Heap {
             return;
         }
         let cell = handle.index();
+        if self.is_non_root_cell(cell) {
+            return;
+        }
         if self.gc.is_allocated(cell) && self.gc.shape(cell) == FAST_META_SLOW {
             self.gc.set_shape(cell, 0);
         }
@@ -2346,6 +2392,9 @@ impl Heap {
     #[inline]
     pub(crate) fn mark_builtin_fast(&mut self, handle: Handle) {
         let cell = handle.index();
+        if self.is_non_root_cell(cell) {
+            return;
+        }
         if self.gc.is_allocated(cell) && self.gc.shape(cell) == FAST_META_SLOW {
             self.gc.set_shape(cell, 0);
         }
@@ -2782,6 +2831,11 @@ impl Heap {
         self.gc
             .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, payload_idx as u64);
         self.side_bytes = self.side_bytes.saturating_add(side_cost);
+        if self.current_realm != crate::vm::RealmId::ROOT
+            && !matches!(kind, HeapKind::Symbol | HeapKind::NativeFn | HeapKind::Proxy)
+        {
+            self.record_cell_realm(cell);
+        }
         Ok(Handle::new(kind, cell))
     }
 
@@ -2938,6 +2992,9 @@ impl Heap {
                             v.to_bits(),
                         );
                     }
+                    if self.current_realm != crate::vm::RealmId::ROOT {
+                        self.record_cell_realm(cell);
+                    }
                     Ok(Handle::new(HeapKind::Array, cell))
                 } else {
                     let init = CellInit::new(HeapKind::Array as u8)
@@ -2951,6 +3008,9 @@ impl Heap {
                         arena_store::sync_array_cell(&mut self.gc, cell, elems);
                     }
                     self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                    if self.current_realm != crate::vm::RealmId::ROOT {
+                        self.record_cell_realm(cell);
+                    }
                     Ok(Handle::new(HeapKind::Array, cell))
                 }
             }
@@ -3064,6 +3124,9 @@ impl Heap {
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
                 self.ta_cells.push((buf_h, cell));
+                if self.current_realm != crate::vm::RealmId::ROOT {
+                    self.record_cell_realm(cell);
+                }
                 Ok(Handle::new(HeapKind::TypedArray, cell))
             }
             HeapObject::DataView(d) => {
@@ -3905,6 +3968,9 @@ impl Heap {
         for (i, &b) in bits.iter().enumerate() {
             self.gc
                 .write_value(cell, crate::gc::header::HEADER_WORDS + i as u32, b);
+        }
+        if self.current_realm != crate::vm::RealmId::ROOT {
+            self.record_cell_realm(cell);
         }
         Ok(Handle::new(HeapKind::Array, cell))
     }

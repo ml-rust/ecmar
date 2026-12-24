@@ -100,7 +100,6 @@ fn wm_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         ));
     }
     let h = vm.heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
-    vm.stamp_non_root_proto(h, vm.cur_realm.weak_map_proto);
     let wm_val = JsValue::from_handle(h);
     if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
         let root_mark = vm.save_roots();
@@ -377,7 +376,6 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, _args| {
             let h = vm.heap.alloc(HeapObject::WeakSet(JsWeakSet::default()))?;
-            vm.stamp_non_root_proto(h, vm.cur_realm.weak_set_proto);
             Ok(JsValue::from_handle(h))
         },
         prototype: proto,

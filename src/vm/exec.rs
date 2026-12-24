@@ -1163,12 +1163,6 @@ impl Vm {
             },
         };
         let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
-        let gen_proto = if is_async {
-            self.cur_realm.async_generator_proto
-        } else {
-            self.cur_realm.generator_proto
-        };
-        self.stamp_non_root_proto(gh, gen_proto);
         Ok(JsValue::from_handle(gh))
     }
 
@@ -3736,7 +3730,6 @@ impl Vm {
                     elems.push(self.read_reg(frame_idx, start + i));
                 }
                 let h = self.heap.alloc_array(elems)?;
-                self.stamp_non_root_proto(h, self.cur_realm.array_proto);
                 self.write_reg(frame_idx, dst, JsValue::from_handle(h));
             }
             OpCode::GetTemplateObject { dst, idx } => {

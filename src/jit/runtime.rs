@@ -671,10 +671,7 @@ pub extern "C" fn jit_alloc_rest_array(
     };
     vm.restore_roots(mark);
     match res {
-        Ok(h) => {
-            vm.stamp_non_root_proto(h, vm.cur_realm.array_proto);
-            JsValue::from_handle(h).to_bits()
-        }
+        Ok(h) => JsValue::from_handle(h).to_bits(),
         Err(err) => {
             record_error(ctx, err);
             empty_bits
@@ -2648,7 +2645,6 @@ pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, cou
             };
             vm.restore_roots(saved);
             let h = res?;
-            vm.stamp_non_root_proto(h, vm.cur_realm.array_proto);
             Ok(JsValue::from_handle(h).to_bits())
         },
     )
@@ -3614,7 +3610,6 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                 items.push(val);
             }
             if ok && let Ok(arr_h) = vm.heap.alloc_array(items) {
-                vm.stamp_non_root_proto(arr_h, vm.cur_realm.array_proto);
                 vm.set_regexp_match(
                     arr_h,
                     u32::try_from(m0_start).unwrap_or(u32::MAX),

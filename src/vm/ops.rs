@@ -547,13 +547,13 @@ impl Vm {
                         == entry.expected_proto
             }
             HeapKind::DataView => {
+                let dv_proto = self
+                    .cur_realm
+                    .data_view_proto
+                    .or(self.cur_realm.object_proto);
                 self.instance_protos.is_empty()
                     && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
-                    && self
-                        .cur_realm
-                        .data_view_proto
-                        .or(self.cur_realm.object_proto)
-                        == entry.expected_proto
+                    && self.effective_builtin_proto(handle, dv_proto) == entry.expected_proto
             }
             HeapKind::TypedArray => {
                 let Some(ta) = self.heap.typed_array(handle) else {
@@ -574,9 +574,9 @@ impl Vm {
                     .or(self.cur_realm.typed_array_proto);
                 self.instance_protos.is_empty()
                     && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
-                    && ta_proto == entry.expected_proto
+                    && self.effective_builtin_proto(handle, ta_proto) == entry.expected_proto
             }
-            HeapKind::String => true,
+            HeapKind::String => self.cur_realm.string_proto == entry.expected_proto,
             HeapKind::Map
             | HeapKind::Set
             | HeapKind::Promise
@@ -586,10 +586,32 @@ impl Vm {
             | HeapKind::FinalizationRegistry
             | HeapKind::ArrayBuffer
             | HeapKind::SharedArrayBuffer => {
+                let default = match handle.kind() {
+                    HeapKind::Map => self.cur_realm.map_proto,
+                    HeapKind::Set => self.cur_realm.set_proto,
+                    HeapKind::Promise => self.cur_realm.promise_proto,
+                    HeapKind::WeakMap => self.cur_realm.weak_map_proto,
+                    HeapKind::WeakSet => self.cur_realm.weak_set_proto,
+                    HeapKind::WeakRef => self.cur_realm.weak_ref_proto,
+                    HeapKind::FinalizationRegistry => self.cur_realm.finalization_registry_proto,
+                    HeapKind::ArrayBuffer => self
+                        .cur_realm
+                        .array_buffer_proto
+                        .or(self.cur_realm.object_proto),
+                    HeapKind::SharedArrayBuffer => self
+                        .cur_realm
+                        .shared_array_buffer_proto
+                        .or(self.cur_realm.object_proto),
+                    _ => None,
+                };
                 self.instance_protos.is_empty()
                     && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                    && self.effective_builtin_proto(handle, default) == entry.expected_proto
             }
-            HeapKind::Symbol => self.instance_protos.is_empty(),
+            HeapKind::Symbol => {
+                self.instance_protos.is_empty()
+                    && self.cur_realm.symbol_proto == entry.expected_proto
+            }
             HeapKind::Function => {
                 if entry.holder_handle.kind() == HeapKind::Function {
                     let Some(f) = self.heap.func(handle) else {
