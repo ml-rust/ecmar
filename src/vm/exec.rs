@@ -2587,8 +2587,12 @@ impl Vm {
                 _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
             };
 
-            let mut frame =
-                Frame::new(snapshot.proto_id, 0, snapshot.regs.len(), snapshot.this_val);
+            let frame_reg_count = self
+                .protos
+                .get(snapshot.proto_id as usize)
+                .map_or(snapshot.regs.len(), |p| usize::from(p.reg_count))
+                .max(snapshot.regs.len());
+            let mut frame = Frame::new(snapshot.proto_id, 0, frame_reg_count, snapshot.this_val);
             frame.ip = snapshot.ip;
             frame.set_context(snapshot.context);
             frame.callee = snapshot.callee;
@@ -2623,7 +2627,11 @@ impl Vm {
                 extras: Some(extras),
             };
 
-            let frame_idx = self.push_saved_frame_with_regs(saved_frame, &snapshot.regs)?;
+            let mut padded_regs = snapshot.regs;
+            if padded_regs.len() < frame_reg_count {
+                padded_regs.resize(frame_reg_count, JsValue::undefined());
+            }
+            let frame_idx = self.push_saved_frame_with_regs(saved_frame, &padded_regs)?;
             self.pending_exception = Some(return_val);
             let sentinel = EcmaError::Thrown(Self::GEN_RETURN_SENTINEL.to_owned());
             let handled = match self.handle_exception(frame_idx, &sentinel) {
@@ -2653,30 +2661,12 @@ impl Vm {
             }
 
             let res = self.run_frame_loop(frame_idx);
-            let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
-                self.frame_regs(frame_idx).to_vec()
-            } else {
-                Vec::new()
-            };
-            let saved = self.pop_frame_saved();
+            if let Ok(FrameExit::SuspendedYield { dst, .. }) = res {
+                self.suspend_generator_frame(gen_h, frame_idx, dst);
+            }
+            let _ = self.pop_frame();
             match res {
-                Ok(FrameExit::SuspendedYield { value, dst }) => {
-                    if let Some(f) = saved {
-                        self.heap.update_generator(gen_h, |g| {
-                            let extras = f.extras.unwrap_or_default();
-                            g.ip = f.frame.ip;
-                            g.regs = saved_regs;
-                            g.context = f.frame.context();
-                            g.try_stack = extras
-                                .try_stack
-                                .into_iter()
-                                .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
-                                .collect();
-                            g.pending_throws = extras.pending_throws;
-                            g.yield_dst = dst;
-                            g.state = GeneratorState::SuspendedYield;
-                        });
-                    }
+                Ok(FrameExit::SuspendedYield { value, .. }) => {
                     let step = crate::builtins::make_iter_result(self, value, false)?;
                     if let Some(p) = async_promise {
                         self.fulfill_promise_plain(p, step);

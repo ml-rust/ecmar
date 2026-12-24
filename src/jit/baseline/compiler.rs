@@ -3139,9 +3139,7 @@ mod x86_64_impl {
         arena: Option<&mut CodeArena>,
         osr_entry: Option<usize>,
     ) -> CompileOutcome<CompiledNativeFn> {
-        if proto.is_async
-            || proto.is_generator
-            || proto.has_rest
+        if proto.has_rest
             || proto.arguments_reg.is_some()
             || proto.code.len() < 3
             || proto.reg_count == 0
@@ -3169,6 +3167,30 @@ mod x86_64_impl {
         if let Some(epc) = osr_entry {
             let j_osr = e.a.jmp_rel32();
             e.pc_patches.push((j_osr, epc as u32));
+        } else if proto.is_generator || proto.is_async {
+            let resume_pcs: Vec<u32> = proto
+                .code
+                .iter()
+                .enumerate()
+                .filter_map(|(pc, op)| {
+                    matches!(op, OpCode::Yield { .. } | OpCode::Await { .. })
+                        .then_some((pc + 1) as u32)
+                })
+                .collect();
+            if !resume_pcs.is_empty() {
+                e.a.mov_rm32(Reg::Rax, CTX, OFF_RESUME_PC);
+                e.a.test_rr32(Reg::Rax, Reg::Rax);
+                let j_start = e.a.jcc_rel32(Cond::E);
+                for rpc in resume_pcs {
+                    e.a.cmp_ri32(Reg::Rax, rpc as i32);
+                    let j = e.a.jcc_rel32(Cond::E);
+                    e.pc_patches.push((j, rpc));
+                }
+                let j_bail = e.a.jmp_rel32();
+                e.exit_bailout_patches.push(j_bail);
+                let start_pos = e.a.pos();
+                e.a.patch_rel32(j_start, start_pos);
+            }
         }
 
         let mut slow_ops = 0usize;
@@ -3176,6 +3198,13 @@ mod x86_64_impl {
         for (pc_usize, &op) in proto.code.iter().enumerate() {
             pc_offsets.push(e.a.pos());
             let pc = pc_usize as u32;
+            if matches!(op, OpCode::Yield { .. } | OpCode::Await { .. }) {
+                e.a.mov_ri32(Reg::Rcx, pc);
+                e.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rcx);
+                let j_bail = e.a.jmp_rel32();
+                e.exit_bailout_patches.push(j_bail);
+                continue;
+            }
             if super::touches_boxed(op, &boxed_regs) {
                 slow_ops += 1;
                 e.emit_single_op(pc);

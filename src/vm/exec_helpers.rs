@@ -2434,31 +2434,50 @@ impl Vm {
 
     /// Pushes the frame of a suspended generator and moves its saved state onto it.
     ///
-    /// Registers are copied from the generator. The `try` and `finally` records move into
-    /// the pooled frame extras, so neither side allocates once their capacity is warm.
+    /// Copies only the saved live register prefix directly into `reg_stack` (filling only
+    /// the remaining tail with `undefined`) and skips allocating `FrameExtras` when there
+    /// are no `try`/`finally` handlers and no outer `async` promise.
     fn push_generator_frame(
         &mut self,
         gen_h: Handle,
-        frame: Frame,
+        mut frame: Frame,
         async_promise: Option<Handle>,
     ) -> EcmaResult<usize> {
-        let mut regs = self
-            .heap
-            .update_generator(gen_h, |g| std::mem::take(&mut g.regs))
-            .unwrap_or_default();
-        let pushed = self.push_saved_frame_with_regs(
-            crate::vm::state::SavedFrame {
-                frame,
-                extras: None,
-            },
-            &regs,
-        );
-        regs.clear();
-        let frame_idx = pushed?;
+        let base = self.reg_top;
+        let Some(new_top) = base.checked_add(frame.reg_count) else {
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        };
+        if new_top > crate::vm::state::MAX_REG_STACK {
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        }
+        if new_top > self.reg_stack.len() {
+            self.reg_stack.resize(new_top, JsValue::undefined());
+        }
+        self.reg_top = new_top;
+        frame.reg_base = base;
+        let frame_idx = self.frames.push(frame);
+        let reg_stack = &mut self.reg_stack;
         let frames = &mut self.frames;
-        self.heap.update_generator(gen_h, |g| {
-            g.regs = regs;
-            if let Some(e) = frames.extras_or_alloc(frame_idx) {
+        let needs_async_extras = async_promise.is_some();
+        let filled = self.heap.generator_mut(gen_h).map(|g| {
+            let live_len = g.regs.len().min(frame.reg_count);
+            if let Some(src) = g.regs.get(..live_len)
+                && let Some(dst) = reg_stack.get_mut(base..base.saturating_add(live_len))
+            {
+                dst.copy_from_slice(src);
+            }
+            if live_len < frame.reg_count
+                && let Some(tail) = reg_stack.get_mut(base.saturating_add(live_len)..new_top)
+            {
+                tail.fill(JsValue::undefined());
+            }
+            let has_extras =
+                needs_async_extras || !g.try_stack.is_empty() || !g.pending_throws.is_empty();
+            if has_extras && let Some(e) = frames.extras_or_alloc(frame_idx) {
                 e.try_stack.extend(g.try_stack.drain(..).map(
                     |(catch_target, catch_reg, finally_target, context)| TryHandler {
                         catch_target,
@@ -2473,11 +2492,23 @@ impl Vm {
                 e.generator = Some(gen_h);
             }
         });
+        if filled.is_none()
+            && let Some(slice) = self.reg_stack.get_mut(base..new_top)
+        {
+            slice.fill(JsValue::undefined());
+        }
         Ok(frame_idx)
     }
 
-    /// Moves the state of the yielding frame `frame_idx` back into its generator.
-    fn suspend_generator_frame(&mut self, gen_h: Handle, frame_idx: usize, yield_dst: u16) {
+    /// Moves the state of the yielding frame `frame_idx` back into its generator,
+    /// reusing the existing `g.regs` buffer and storing only up to the highest non-`undefined`
+    /// live register.
+    pub(super) fn suspend_generator_frame(
+        &mut self,
+        gen_h: Handle,
+        frame_idx: usize,
+        yield_dst: u16,
+    ) {
         let Some(frame) = self.frames.get(frame_idx).copied() else {
             return;
         };
@@ -2488,7 +2519,13 @@ impl Vm {
         self.heap.update_generator(gen_h, |g| {
             g.regs.clear();
             if let Some(window) = reg_stack.get(start..end) {
-                g.regs.extend_from_slice(window);
+                let live_len = window
+                    .iter()
+                    .rposition(|v| !v.is_undefined())
+                    .map_or(0, |i| i + 1);
+                if let Some(live) = window.get(..live_len) {
+                    g.regs.extend_from_slice(live);
+                }
             }
             g.try_stack.clear();
             g.pending_throws.clear();
@@ -2505,6 +2542,109 @@ impl Vm {
             g.yield_dst = yield_dst;
             g.state = GeneratorState::SuspendedYield;
         });
+    }
+
+    /// Runs a resumed generator or async frame via the Baseline JIT when compiled and eligible,
+    /// falling back to the bytecode interpreter on bailout or exception.
+    fn run_generator_frame(&mut self, frame_idx: usize, proto_id: u32) -> EcmaResult<FrameExit> {
+        #[cfg(feature = "jit")]
+        {
+            if self.baseline_threshold > 0
+                && self.baseline_threshold < u32::MAX
+                && self
+                    .jit_table
+                    .get(proto_id as usize)
+                    .and_then(Option::as_ref)
+                    .is_none()
+            {
+                let crossed = self.protos.get_mut(proto_id as usize).is_some_and(|p| {
+                    p.hotness = p.hotness.saturating_add(1);
+                    p.hotness == self.baseline_threshold
+                });
+                if crossed {
+                    self.maybe_compile_baseline_jit(proto_id);
+                }
+            }
+            let has_baseline = self
+                .jit_table
+                .get(proto_id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| {
+                    !entry.disabled
+                        && entry.tier == JitCodeTier::Baseline
+                        && entry.compiled.is_some()
+                });
+            if has_baseline
+                && let Some(frame) = self.frames.get(frame_idx).copied()
+                && self.ensure_jit_ctx_initialized().is_some()
+            {
+                let context_bits = frame
+                    .context()
+                    .map_or(0, |h| JsValue::from_handle(h).to_bits());
+                self.ensure_jit_reg_headroom();
+                self.heap.enable_fast_meta();
+                let mut saved = None;
+                let ctx_ptr = self.begin_jit_entry(
+                    &mut saved,
+                    frame_idx,
+                    proto_id,
+                    frame.reg_base,
+                    frame.reg_count,
+                    frame.this_val.to_bits(),
+                    context_bits,
+                    frame.ip as u32,
+                    u64::MAX,
+                );
+                let compiled_ptr = self
+                    .jit_table
+                    .get(proto_id as usize)
+                    .and_then(Option::as_ref)
+                    .filter(|entry| !entry.disabled)
+                    .and_then(|entry| entry.compiled.as_ref())
+                    .map(std::sync::Arc::as_ptr);
+                if let Some(compiled_ptr) = compiled_ptr {
+                    let (outcome, effective_pc, _inlined_protos) =
+                        crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
+                    let (
+                        _ctx_fuel,
+                        _ctx_ic_hits,
+                        _ctx_deopt_site_id,
+                        _ctx_baseline_osr_budget,
+                        mut ctx_pending_error,
+                    ) = self.end_jit_entry(saved);
+                    return match outcome {
+                        crate::jit::JitOutcome::Value(bits) => {
+                            Ok(FrameExit::Return(JsValue::from_bits(bits)))
+                        }
+                        crate::jit::JitOutcome::FuelExhausted { .. } => {
+                            Err(EcmaError::FuelExhausted)
+                        }
+                        crate::jit::JitOutcome::Error { .. } => {
+                            let err = ctx_pending_error.take().unwrap_or_else(|| {
+                                EcmaError::TypeError("JIT runtime error".into())
+                            });
+                            if let Some(f) = self.frames.get_mut(frame_idx) {
+                                f.ip = effective_pc as usize;
+                            }
+                            if self.handle_exception(frame_idx, &err)? {
+                                self.run_frame_loop(frame_idx)
+                            } else {
+                                Err(err)
+                            }
+                        }
+                        crate::jit::JitOutcome::Bailout { .. } => {
+                            if let Some(f) = self.frames.get_mut(frame_idx) {
+                                f.ip = effective_pc as usize;
+                            }
+                            self.run_frame_loop(frame_idx)
+                        }
+                    };
+                }
+                let _ = self.end_jit_entry(saved);
+            }
+        }
+        let _ = proto_id;
+        self.run_frame_loop(frame_idx)
     }
 
     /// Resumes a suspended `async` function frame after its awaited promise settles.
@@ -2578,7 +2718,12 @@ impl Vm {
                 }
             }
 
-            let res = self.run_frame_loop(frame_idx);
+            let proto_id = self.frames.get(frame_idx).map_or(0, |f| f.proto_id);
+            let res = if is_fulfill {
+                self.run_generator_frame(frame_idx, proto_id)
+            } else {
+                self.run_frame_loop(frame_idx)
+            };
             if let (Ok(FrameExit::SuspendedYield { dst, .. }), Some(gh)) = (&res, gen_handle) {
                 self.suspend_generator_frame(gh, frame_idx, *dst);
             }
@@ -2859,7 +3004,7 @@ impl Vm {
             self.push_root(err_v);
         }
         let body_res = (|| -> EcmaResult<GeneratorStep> {
-            let (proto_id, ip, reg_count, context, this_val, yield_dst, is_async, was_start) =
+            let (proto_id, ip, saved_reg_len, context, this_val, yield_dst, is_async, was_start) =
                 match self.heap.generator_mut(gen_h) {
                     Some(g) => match g.state {
                         GeneratorState::Completed => {
@@ -2908,6 +3053,11 @@ impl Vm {
                     _ => return Err(EcmaError::TypeError("Expected Generator receiver".into())),
                 };
 
+            let reg_count = self
+                .protos
+                .get(proto_id as usize)
+                .map_or(saved_reg_len, |p| usize::from(p.reg_count))
+                .max(saved_reg_len);
             let mut frame = Frame::new(proto_id, 0, reg_count, this_val);
             frame.ip = ip;
             frame.set_context(context);
@@ -2963,7 +3113,11 @@ impl Vm {
                 self.write_reg(frame_idx, yield_dst, input);
             }
 
-            let res = self.run_frame_loop(frame_idx);
+            let res = if throw_val.is_none() {
+                self.run_generator_frame(frame_idx, proto_id)
+            } else {
+                self.run_frame_loop(frame_idx)
+            };
             if let Ok(FrameExit::SuspendedYield { dst, .. }) = res {
                 self.suspend_generator_frame(gen_h, frame_idx, dst);
             }
@@ -3003,6 +3157,18 @@ impl Vm {
                 }
                 Err(err) => {
                     self.complete_generator(gen_h);
+                    if matches!(&err, EcmaError::Thrown(s) if s == Self::GEN_RETURN_SENTINEL) {
+                        let val = self
+                            .pending_exception
+                            .take()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let Some(p) = async_promise {
+                            let step = crate::builtins::make_iter_result(self, val, true)?;
+                            self.fulfill_promise_plain(p, step);
+                            return Ok(GeneratorStep::AsyncPromise(p));
+                        }
+                        return Ok(GeneratorStep::Value(val, true));
+                    }
                     if let Some(p) = async_promise {
                         let reason = if let Some(exc) = self.pending_exception.take() {
                             exc

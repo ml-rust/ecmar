@@ -522,13 +522,17 @@ fn gen_throw_yield_star(
             };
             let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
             if done {
-                if let Some(g) = vm.heap.generator_mut(gen_h) {
-                    if let Some(slot) = g.regs.get_mut(step_reg as usize) {
+                vm.heap.update_generator(gen_h, |g| {
+                    let idx = step_reg as usize;
+                    if g.regs.len() <= idx {
+                        g.regs.resize(idx + 1, JsValue::undefined());
+                    }
+                    if let Some(slot) = g.regs.get_mut(idx) {
                         *slot = inner_res;
                     }
                     g.ip = done_pc as usize;
                     g.state = GeneratorState::SuspendedYield;
-                }
+                });
                 return vm.resume_generator(gen_h, JsValue::undefined(), None);
             }
             set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
@@ -777,13 +781,17 @@ fn delegate_step(
     };
     let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
     if done && let Some((step_reg, done_pc)) = resume {
-        if let Some(g) = vm.heap.generator_mut(gen_h) {
-            if let Some(slot) = g.regs.get_mut(step_reg as usize) {
+        vm.heap.update_generator(gen_h, |g| {
+            let idx = step_reg as usize;
+            if g.regs.len() <= idx {
+                g.regs.resize(idx + 1, JsValue::undefined());
+            }
+            if let Some(slot) = g.regs.get_mut(idx) {
                 *slot = awaited;
             }
             g.ip = done_pc as usize;
             g.state = GeneratorState::SuspendedYield;
-        }
+        });
         return vm.resume_generator(gen_h, JsValue::undefined(), None);
     }
     let value = match vm.get_property(awaited, "value") {
