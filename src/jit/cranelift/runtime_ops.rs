@@ -25,8 +25,8 @@ use crate::bytecode::OpCode;
 use crate::gc::header::{CellFlags, CellState, encode_word0, encode_word1};
 use crate::gc::size_class::SizeClass;
 use crate::heap::{
-    ARRAY_FLAG_INLINE, FAST_ARRAY_ITER_SLOTS, FAST_META_INLINE_ARRAY, FastArrayIter,
-    inline_array_cell_words,
+    ARRAY_FLAG_INLINE, FAST_ARRAY_ITER_SLOTS, FAST_META_INLINE_ARRAY, FAST_META_SLOW,
+    FastArrayIter, inline_array_cell_words,
 };
 use crate::jit::ir::{ObjectLiteralInitAction, VirtualAllocKind};
 use crate::jit::runtime::{
@@ -1934,7 +1934,7 @@ fn emit_iterator_next(
         return Some(false);
     };
 
-    let old = state.read_reg(builder, site.val_reg, pc)?;
+    let undef_val = builder.ins().iconst(types::I64, TAG_UNDEFINED);
     let slow_block = builder.create_block();
     builder.append_block_param(slow_block, types::I64);
     builder.set_cold_block(slow_block);
@@ -1981,21 +1981,10 @@ fn emit_iterator_next(
             .ins()
             .band_imm_s(intact, i64::from(Vm::ITER_INTACT_ARRAY));
         let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, arr_bit, 0);
-        let ap_ptr = builder.ins().load(
-            state.ptr_ty,
-            MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, array_props_len_ptr) as i32,
-        );
-        let ap_len = builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
-        let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
-        let arr_env_ok = builder.ins().band(arr_intact, no_props);
         let arr_hdr_blk = builder.create_block();
         builder
             .ins()
-            .brif(arr_env_ok, arr_hdr_blk, &[], mat_block, &[]);
+            .brif(arr_intact, arr_hdr_blk, &[], mat_block, &[]);
 
         builder.switch_to_block(arr_hdr_blk);
         let (_arr_off, arr_hdr) =
@@ -2027,7 +2016,7 @@ fn emit_iterator_next(
         let done_one = builder.ins().iconst(types::I8, 1);
         builder.ins().jump(
             unboxed_block,
-            &[BlockArg::Value(old), BlockArg::Value(done_one)],
+            &[BlockArg::Value(undef_val), BlockArg::Value(done_one)],
         );
 
         builder.switch_to_block(arr_load);
@@ -2125,10 +2114,9 @@ fn emit_iterator_next(
             builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, coll_status, i64::from(ITER_STEP_DONE));
-        let coll_val = builder.ins().select(coll_done, old, coll_out);
         builder.ins().jump(
             unboxed_block,
-            &[BlockArg::Value(coll_val), BlockArg::Value(coll_done)],
+            &[BlockArg::Value(coll_out), BlockArg::Value(coll_done)],
         );
 
         // Cold materialization: turn `(kind, src_v, cur_idx)` into a real `JsIterator`.
@@ -2239,7 +2227,7 @@ fn emit_iterator_next(
     let done_one = builder.ins().iconst(types::I8, 1);
     builder.ins().jump(
         unboxed_block,
-        &[BlockArg::Value(old), BlockArg::Value(done_one)],
+        &[BlockArg::Value(undef_val), BlockArg::Value(done_one)],
     );
 
     builder.switch_to_block(load_elem_block);
@@ -2313,28 +2301,48 @@ fn emit_iterator_next(
     let slow_done = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, status, i64::from(ITER_STEP_DONE));
-    let slow_value = builder.ins().select(slow_done, old, out);
     builder.ins().jump(
         unboxed_block,
-        &[BlockArg::Value(slow_value), BlockArg::Value(slow_done)],
+        &[BlockArg::Value(out), BlockArg::Value(slow_done)],
     );
 
     builder.switch_to_block(unboxed_block);
     let value = builder.block_params(unboxed_block)[0];
     let done = builder.block_params(unboxed_block)[1];
-    state.write_reg(builder, site.val_reg, value, site.after_pc)?;
     let done_bits = state.box_bool(builder, done);
     state.write_reg(builder, site.done_reg, done_bits, site.after_pc)?;
-    state.clear_local_const_smi(site.val_reg);
     state.clear_local_const_smi(site.done_reg);
+    let val_write_blk = builder.create_block();
+    let done_exit_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(done, done_exit_blk, &[], val_write_blk, &[]);
+
+    builder.switch_to_block(val_write_blk);
+    state.write_reg(builder, site.val_reg, value, site.after_pc)?;
+    state.clear_local_const_smi(site.val_reg);
     state.flush_and_clear_local_f64(builder);
+    let zero_done = builder.ins().iconst(types::I8, 0);
     emit_cond_branch_with_loop_edges(
         builder,
         state,
         site.after_pc - 1,
         blocks,
         blocks.get(site.after_pc as usize).copied().flatten(),
-        done,
+        zero_done,
+        site.done_pc,
+    )?;
+
+    builder.switch_to_block(done_exit_blk);
+    state.flush_and_clear_local_f64(builder);
+    let one_done = builder.ins().iconst(types::I8, 1);
+    emit_cond_branch_with_loop_edges(
+        builder,
+        state,
+        site.after_pc - 1,
+        blocks,
+        blocks.get(site.after_pc as usize).copied().flatten(),
+        one_done,
         site.done_pc,
     )?;
 
@@ -2377,18 +2385,7 @@ fn emit_get_iterator(
         );
     };
     let src_v = state.read_reg(builder, src, pc)?;
-    let ap_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, array_props_len_ptr) as i32,
-    );
-    let ap_len = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
-    let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
 
-    let check_blk = builder.create_block();
     let arr_blk = builder.create_block();
     let map_or_set_blk = builder.create_block();
     let set_blk = builder.create_block();
@@ -2398,9 +2395,6 @@ fn emit_get_iterator(
     builder.append_block_param(hit_blk, types::I8);
     let done_blk = builder.create_block();
 
-    builder.ins().brif(no_props, check_blk, &[], slow_blk, &[]);
-
-    builder.switch_to_block(check_blk);
     let intact_ptr = builder.ins().load(
         state.ptr_ty,
         MemFlagsData::trusted(),
@@ -2455,9 +2449,23 @@ fn emit_get_iterator(
         .ins()
         .band_imm_s(intact, i64::from(Vm::ITER_INTACT_MAP));
     let map_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, map_bit, 0);
+    let map_hdr_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(map_intact, map_hdr_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(map_hdr_blk);
+    let (_map_off, map_hdr) =
+        emit_arena_kind_hdr(builder, state, src_v, MAP_HANDLE_PREFIX, slow_blk);
+    let map_shape = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), map_hdr, 0);
+    let map_fast = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, map_shape, i64::from(FAST_META_SLOW as i32));
     let map_kind_v = builder.ins().iconst(types::I8, i64::from(FAST_ITER_MAP));
     builder.ins().brif(
-        map_intact,
+        map_fast,
         hit_blk,
         &[BlockArg::Value(map_kind_v)],
         slow_blk,
@@ -2473,9 +2481,23 @@ fn emit_get_iterator(
         .band_imm_s(intact, i64::from(Vm::ITER_INTACT_SET));
     let set_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, set_bit, 0);
     let set_ok = builder.ins().band(is_set_prefix, set_intact);
+    let set_hdr_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(set_ok, set_hdr_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(set_hdr_blk);
+    let (_set_off, set_hdr) =
+        emit_arena_kind_hdr(builder, state, src_v, SET_HANDLE_PREFIX, slow_blk);
+    let set_shape = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), set_hdr, 0);
+    let set_fast = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, set_shape, i64::from(FAST_META_SLOW as i32));
     let set_kind_v = builder.ins().iconst(types::I8, i64::from(FAST_ITER_SET));
     builder.ins().brif(
-        set_ok,
+        set_fast,
         hit_blk,
         &[BlockArg::Value(set_kind_v)],
         slow_blk,
@@ -2578,18 +2600,7 @@ pub(super) fn emit_fast_iter_get_return(
     let need_m = builder.ins().select(is_arr, arr_m, m23);
     let bit = builder.ins().band(intact, need_m);
     let is_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, bit, 0);
-    let ap_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, array_props_len_ptr) as i32,
-    );
-    let ap_len = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
-    let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
-    let ok = builder.ins().band(is_intact, no_props);
-    builder.ins().brif(ok, fast_undef, &[], mat_blk, &[]);
+    builder.ins().brif(is_intact, fast_undef, &[], mat_blk, &[]);
 
     builder.switch_to_block(fast_undef);
     let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);

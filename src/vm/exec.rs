@@ -1095,7 +1095,12 @@ impl Vm {
                 )
             };
             #[cfg(feature = "jit")]
-            let jit_crossed = proto.hotness == target_jit_threshold;
+            let jit_crossed = proto.hotness >= target_jit_threshold
+                && self
+                    .jit_table
+                    .get(proto_id as usize)
+                    .and_then(Option::as_ref)
+                    .is_none();
             #[cfg(not(feature = "jit"))]
             let jit_crossed = false;
             (

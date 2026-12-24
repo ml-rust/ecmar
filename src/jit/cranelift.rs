@@ -3914,23 +3914,14 @@ fn build_ir<'a>(
                 .ins()
                 .band_imm_s(intact, i64::from(crate::vm::Vm::ITER_INTACT_ARRAY));
             let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, arr_bit, 0);
-            let ap_ptr = builder.ins().load(
-                ptr_ty,
-                MemFlagsData::trusted(),
-                ctx_ptr,
-                offset_of!(JitContext, array_props_len_ptr) as i32,
-            );
-            let ap_len = builder
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
-            let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
-            let env_ok = builder.ins().band(arr_intact, no_props);
 
             let table_check = builder.create_block();
             let hit_blk = builder.create_block();
             let miss_blk = builder.create_block();
             let next_blk = builder.create_block();
-            builder.ins().brif(env_ok, table_check, &[], miss_blk, &[]);
+            builder
+                .ins()
+                .brif(arr_intact, table_check, &[], miss_blk, &[]);
 
             builder.switch_to_block(table_check);
             builder.seal_block(table_check);
@@ -8024,19 +8015,8 @@ fn emit_load_dense_array_args(
             .ins()
             .band_imm_s(intact, i64::from(crate::vm::Vm::ITER_INTACT_ARRAY));
         let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, intact_bit, 0);
-        let ap_ptr = builder.ins().load(
-            state.ptr_ty,
-            MemFlagsData::trusted(),
-            state.ctx_ptr,
-            offset_of!(JitContext, array_props_len_ptr) as i32,
-        );
-        let ap_len = builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
-        let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
-        let ok = builder.ins().band(arr_intact, no_props);
         let next_blk = builder.create_block();
-        builder.ins().brif(ok, next_blk, &[], slow_blk, &[]);
+        builder.ins().brif(arr_intact, next_blk, &[], slow_blk, &[]);
         builder.switch_to_block(next_blk);
     }
 

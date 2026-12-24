@@ -1947,9 +1947,33 @@ pub fn analyze(
             & non_boxed_64
             & live_header;
 
+        // Registers marked live at `header` (e.g. by a conservative `EndFinally`
+        // handler edge in a `for-of` loop) that have no definition before
+        // `header` still hold `TAG_UNDEFINED` on loop entry. Guarding them at
+        // the preheader would always deopt.
+        let mut defined_before_header: u64 = if proto.param_count >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << proto.param_count) - 1
+        };
+        for &op in &code[..header] {
+            if let Some(d) = op_simple_def(op).or(match op {
+                OpCode::Call { dst, .. }
+                | OpCode::CallMethod { dst, .. }
+                | OpCode::SuperCall { dst, .. }
+                | OpCode::SuperCallSpread { dst, .. }
+                | OpCode::ConcatN { dst, .. } => Some(dst),
+                _ => None,
+            }) {
+                defined_before_header |= reg_bit(d);
+            }
+        }
+        let undef_live_at_header = live_header & !defined_before_header;
+
         // Disjoint invariant.
-        let i32_mask = (modified_i32_mask | inv_i32) & !(modified_f64_mask | inv_f64);
-        let f64_mask = (modified_f64_mask | inv_f64) & !i32_mask;
+        let i32_mask =
+            (modified_i32_mask | inv_i32) & !(modified_f64_mask | inv_f64) & !undef_live_at_header;
+        let f64_mask = (modified_f64_mask | inv_f64) & !i32_mask & !undef_live_at_header;
         let modified_i32_mask = modified_i32_mask & i32_mask;
         let modified_f64_mask = modified_f64_mask & f64_mask;
 

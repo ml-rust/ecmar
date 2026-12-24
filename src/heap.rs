@@ -2305,6 +2305,26 @@ impl Heap {
         self.gc.set_shape(cell, shape);
     }
 
+    /// Demotes a `Map` or `Set` cell's shape word from `0` to `FAST_META_SLOW`.
+    #[inline]
+    pub(crate) fn mark_collection_slow(&mut self, handle: Handle) {
+        if matches!(handle.kind(), HeapKind::Map | HeapKind::Set) {
+            self.gc.set_shape(handle.index(), FAST_META_SLOW);
+        }
+    }
+
+    /// Restores a `Map` or `Set` cell's shape word from `FAST_META_SLOW` back to `0`.
+    #[inline]
+    pub(crate) fn mark_collection_fast(&mut self, handle: Handle) {
+        if !matches!(handle.kind(), HeapKind::Map | HeapKind::Set) {
+            return;
+        }
+        let cell = handle.index();
+        if self.gc.is_allocated(cell) && self.gc.shape(cell) == FAST_META_SLOW {
+            self.gc.set_shape(cell, 0);
+        }
+    }
+
     /// Copies shape, inline slots, and overflow slots from `src` into `dst`.
     #[inline]
     pub(crate) fn clone_object_slots_into(&mut self, src: Handle, dst: Handle, shape: ShapeId) {

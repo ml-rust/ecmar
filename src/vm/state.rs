@@ -1986,11 +1986,41 @@ impl Vm {
 
     /// Sets a custom `[[Prototype]]` for a non-`Object` cell in `instance_protos`
     /// and marks the entry dirty so minor GC roots the newly written value.
+    /// Also updates header word 0 (`FAST_META_SLOW`) for `Array`, `Map`, and `Set`
+    /// so JIT fast paths reject custom prototypes in a single load.
     #[inline]
     pub(crate) fn set_instance_proto(&mut self, obj: Handle, proto: Option<Handle>) {
-        self.instance_protos.insert(obj, proto);
-        if proto.is_some() {
-            self.dirty_instance_protos.insert(obj);
+        let default_proto = match obj.kind() {
+            HeapKind::Array => self.array_proto,
+            HeapKind::Map => self.map_proto,
+            HeapKind::Set => self.set_proto,
+            _ => {
+                self.instance_protos.insert(obj, proto);
+                if proto.is_some() {
+                    self.dirty_instance_protos.insert(obj);
+                }
+                return;
+            }
+        };
+        if proto == default_proto {
+            self.instance_protos.remove(&obj);
+            if !self.array_props.contains_key(&obj) {
+                match obj.kind() {
+                    HeapKind::Array => self.heap.mark_array_fast(obj),
+                    HeapKind::Map | HeapKind::Set => self.heap.mark_collection_fast(obj),
+                    _ => {}
+                }
+            }
+        } else {
+            self.instance_protos.insert(obj, proto);
+            if proto.is_some() {
+                self.dirty_instance_protos.insert(obj);
+            }
+            match obj.kind() {
+                HeapKind::Array => self.heap.mark_array_slow(obj),
+                HeapKind::Map | HeapKind::Set => self.heap.mark_collection_slow(obj),
+                _ => {}
+            }
         }
     }
 
@@ -4519,6 +4549,11 @@ impl Vm {
             self.has_regexp_own_props = true;
         } else if obj.kind() == crate::value::HeapKind::Array {
             self.heap.mark_array_slow(obj);
+        } else if matches!(
+            obj.kind(),
+            crate::value::HeapKind::Map | crate::value::HeapKind::Set
+        ) {
+            self.heap.mark_collection_slow(obj);
         }
         self.heap.write_barrier(obj.index() as usize);
     }
@@ -4545,8 +4580,26 @@ impl Vm {
     pub(crate) fn remove_array_prop_bag(&mut self, obj: Handle) {
         if self.array_props.remove(&obj).is_some() {
             self.array_props_len = self.array_props.len() as u64;
-            if obj.kind() == crate::value::HeapKind::Array {
-                self.heap.mark_array_fast(obj);
+            match obj.kind() {
+                crate::value::HeapKind::Array => {
+                    let default = self.array_proto;
+                    if self.effective_builtin_proto(obj, default) == default {
+                        self.heap.mark_array_fast(obj);
+                    }
+                }
+                crate::value::HeapKind::Map => {
+                    let default = self.map_proto;
+                    if self.effective_builtin_proto(obj, default) == default {
+                        self.heap.mark_collection_fast(obj);
+                    }
+                }
+                crate::value::HeapKind::Set => {
+                    let default = self.set_proto;
+                    if self.effective_builtin_proto(obj, default) == default {
+                        self.heap.mark_collection_fast(obj);
+                    }
+                }
+                _ => {}
             }
         }
     }

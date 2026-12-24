@@ -5495,13 +5495,14 @@ impl Vm {
         };
         self.heap.enable_fast_meta();
         self.ensure_jit_reg_headroom();
-        if (self.iteration_intact & Self::ITER_INTACT_ARRAY) != 0 && self.array_props.is_empty() {
+        if (self.iteration_intact & Self::ITER_INTACT_ARRAY) != 0 {
             let end = reg_base.saturating_add(reg_count).min(self.reg_stack.len());
             for idx in reg_base..end {
                 if let Some(iter_h) = self.reg_stack[idx].as_handle()
                     && iter_h.kind() == HeapKind::Iterator
                     && let Some(it) = self.heap.iterator(iter_h)
                     && let crate::heap::IteratorSource::Array { array, index } = it.source
+                    && self.can_fast_iterate_array(array)
                     && let Ok(idx_u32) = u32::try_from(index)
                 {
                     self.record_fast_array_iter_at(iter_h, array, idx_u32);
