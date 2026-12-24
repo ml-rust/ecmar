@@ -2881,9 +2881,7 @@ impl Vm {
             let entry_pid = remap.map(entry_id);
             let proto_ids = remap.into_proto_ids(count);
             let decls = Self::extract_script_decl_meta(&program, is_strict_eval);
-            if self.script_cache_cap() > 0
-                && !Self::script_uses_private_members(&self.protos, &proto_ids, source)
-            {
+            if self.script_cache_cap() > 0 {
                 self.script_cache.insert(
                     ScriptCacheKind::IndirectEval,
                     false,
@@ -3032,9 +3030,7 @@ impl Vm {
         let entry_pid = remap.map(entry_id);
         let proto_ids = remap.into_proto_ids(count);
         let decls = Self::extract_script_decl_meta(&program, false);
-        if self.script_cache_cap() > 0
-            && !Self::script_uses_private_members(&self.protos, &proto_ids, source)
-        {
+        if self.script_cache_cap() > 0 {
             self.script_cache
                 .insert(kind, false, source, entry_pid, proto_ids, decls.clone());
             self.sync_script_cache_bytes();
@@ -4383,31 +4379,6 @@ impl Vm {
         }
     }
 
-    /// Returns `true` if any prototype in `proto_ids` uses compile-time private brand IDs
-    /// (which must be unique per `ClassDefinitionEvaluation` per ECMA-262 §15.7.14).
-    fn script_uses_private_members(
-        protos: &[FunctionProto],
-        proto_ids: &[u32],
-        source: &str,
-    ) -> bool {
-        if !source.contains('#') {
-            return false;
-        }
-        proto_ids.iter().any(|&pid| {
-            protos.get(pid as usize).is_some_and(|p| {
-                (p.call_flags & crate::bytecode::CALL_FLAG_LAZY) != 0
-                    || p.code.iter().any(|op| {
-                        matches!(
-                            op,
-                            OpCode::GetPrivate { .. }
-                                | OpCode::SetPrivate { .. }
-                                | OpCode::InitPrivate { .. }
-                                | OpCode::HasPrivate { .. }
-                        )
-                    })
-            })
-        })
-    }
     /// Returns the template-object evaluation epoch for `proto_id`.
     #[inline]
     pub(crate) fn eval_id_for_proto(&self, proto_id: u32) -> u64 {

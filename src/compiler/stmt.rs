@@ -3258,7 +3258,7 @@ impl Compiler {
             || class.methods.iter().any(|m| m.is_static && m.is_private);
         let pushed_private_scope = if has_inst_private || has_static_private {
             let class_id = next_private_class_id();
-            let brand_binding = if !self.cur()?.is_script {
+            let brand_binding = {
                 if !pushed_super_scope {
                     self.push_scope()?;
                     pushed_super_scope = true;
@@ -3268,8 +3268,6 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::NewObject { dst: breg });
                 self.emit_sync_local(breg)?;
                 Some(bname)
-            } else {
-                None
             };
             let inst_slot = format!("\0brand_i_{class_id}");
             let static_slot = format!("\0brand_s_{class_id}");
@@ -3337,26 +3335,13 @@ impl Compiler {
             .filter(|m| !m.is_static && m.is_private)
         {
             let pm_name = next_pm_bind_name();
-            if self.cur()?.is_script {
-                self.with_saved_regs(|c| {
-                    let pm_reg = c.alloc_temp()?;
-                    c.compile_func_value_with_super(&pm.func, pm_reg, inst_super_ctx.clone())?;
-                    let name_idx = c.cur_mut()?.add_string_const(&pm_name)?;
-                    c.cur_mut()?.emit(OpCode::SetGlobal {
-                        name_idx,
-                        src: pm_reg,
-                    });
-                    Ok(())
-                })?;
-            } else {
-                if !pushed_super_scope {
-                    self.push_scope()?;
-                    pushed_super_scope = true;
-                }
-                let pm_reg = self.declare_local(&pm_name, true)?;
-                self.compile_func_value_with_super(&pm.func, pm_reg, inst_super_ctx.clone())?;
-                self.emit_sync_local(pm_reg)?;
+            if !pushed_super_scope {
+                self.push_scope()?;
+                pushed_super_scope = true;
             }
+            let pm_reg = self.declare_local(&pm_name, true)?;
+            self.compile_func_value_with_super(&pm.func, pm_reg, inst_super_ctx.clone())?;
+            self.emit_sync_local(pm_reg)?;
             let mut stub = pm.clone();
             stub.func.body = std::sync::Arc::from([Stmt::Expr(Expr::Ident(pm_name))]);
             hoisted_inst_pm.push(stub);
