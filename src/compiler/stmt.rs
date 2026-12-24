@@ -539,6 +539,202 @@ fn node_has_direct_eval(expr: &Expr) -> bool {
     }
 }
 
+fn func_has_outer_new_target(func: &FuncDecl) -> bool {
+    func.params.iter().any(|p| {
+        pattern_has_outer_new_target(&p.pattern)
+            || p.default.as_ref().is_some_and(expr_has_outer_new_target)
+    }) || func.body.iter().any(stmt_has_outer_new_target)
+}
+
+fn pattern_has_outer_new_target(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Ident(_) => false,
+        Pattern::Array(elems) => elems.iter().any(|e| {
+            e.pattern.as_ref().is_some_and(pattern_has_outer_new_target)
+                || e.default.as_ref().is_some_and(expr_has_outer_new_target)
+        }),
+        Pattern::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectPatProp::Key {
+                key,
+                computed,
+                pattern,
+                default,
+            } => {
+                (*computed && expr_has_outer_new_target(key))
+                    || pattern_has_outer_new_target(pattern)
+                    || default.as_ref().is_some_and(expr_has_outer_new_target)
+            }
+            crate::ast::ObjectPatProp::Rest(_) => false,
+        }),
+    }
+}
+
+fn class_header_has_outer_new_target(class: &ClassDecl) -> bool {
+    class
+        .super_class
+        .as_deref()
+        .is_some_and(expr_has_outer_new_target)
+        || class
+            .methods
+            .iter()
+            .any(|m| m.computed_key.as_ref().is_some_and(expr_has_outer_new_target))
+        || class
+            .fields
+            .iter()
+            .any(|f| f.computed_key.as_ref().is_some_and(expr_has_outer_new_target))
+}
+
+fn stmt_has_outer_new_target(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Function(_) | Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_)
+        | Stmt::Export(_) => false,
+        Stmt::Class(c) => class_header_has_outer_new_target(c),
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_outer_new_target(e),
+        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_outer_new_target),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_outer_new_target),
+        Stmt::VarDecl { pattern, init, .. } => {
+            pattern_has_outer_new_target(pattern)
+                || init.as_ref().is_some_and(expr_has_outer_new_target)
+        }
+        Stmt::Labeled { body, .. } => stmt_has_outer_new_target(body),
+        Stmt::Switch { discr, cases } => {
+            expr_has_outer_new_target(discr)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_outer_new_target)
+                        || c.body.iter().any(stmt_has_outer_new_target)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_outer_new_target(cond)
+                || stmt_has_outer_new_target(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(stmt_has_outer_new_target)
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_has_outer_new_target(cond) || stmt_has_outer_new_target(body)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            let init_has = match init {
+                Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(p, init)| {
+                    pattern_has_outer_new_target(p)
+                        || init.as_ref().is_some_and(expr_has_outer_new_target)
+                }),
+                Some(crate::ast::ForInit::Expr(e)) => expr_has_outer_new_target(e),
+                None => false,
+            };
+            init_has
+                || cond.as_ref().is_some_and(expr_has_outer_new_target)
+                || update.as_ref().is_some_and(expr_has_outer_new_target)
+                || stmt_has_outer_new_target(body)
+        }
+        Stmt::ForIn {
+            pattern,
+            object: rhs,
+            body,
+            ..
+        }
+        | Stmt::ForOf {
+            pattern,
+            iterable: rhs,
+            body,
+            ..
+        } => {
+            pattern_has_outer_new_target(pattern)
+                || expr_has_outer_new_target(rhs)
+                || stmt_has_outer_new_target(body)
+        }
+        Stmt::Try(t) => {
+            t.block.iter().any(stmt_has_outer_new_target)
+                || t.catch_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(stmt_has_outer_new_target))
+                || t.finally_body
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(stmt_has_outer_new_target))
+        }
+        Stmt::With { object, body } => {
+            expr_has_outer_new_target(object) || stmt_has_outer_new_target(body)
+        }
+    }
+}
+
+fn expr_has_outer_new_target(expr: &Expr) -> bool {
+    expr.any_along_spine(node_has_outer_new_target)
+}
+
+/// Checks one node of a chain, without its chain child.
+fn node_has_outer_new_target(expr: &Expr) -> bool {
+    match expr {
+        Expr::NewTarget => true,
+        Expr::Function(f) => f.is_arrow && func_has_outer_new_target(f),
+        Expr::Class(c) => class_header_has_outer_new_target(c),
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp { .. }
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::Super
+        | Expr::Ident(_)
+        | Expr::TemplateObject { .. }
+        | Expr::ImportMeta => false,
+        Expr::Array(elems) => elems.iter().any(|e| match e {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+                expr_has_outer_new_target(x)
+            }
+            crate::ast::ArrayElem::Hole => false,
+        }),
+        Expr::Object(props) => props.iter().any(|p| match p {
+            crate::ast::ObjectProp::KeyValue {
+                key,
+                computed,
+                value,
+            } => (*computed && expr_has_outer_new_target(key)) || expr_has_outer_new_target(value),
+            crate::ast::ObjectProp::Accessor { key, computed, .. } => {
+                *computed && expr_has_outer_new_target(key)
+            }
+            crate::ast::ObjectProp::Spread(x) => expr_has_outer_new_target(x),
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+            exprs.iter().any(expr_has_outer_new_target)
+        }
+        Expr::Unary { arg, .. } => expr_has_outer_new_target(arg),
+        Expr::Update { target, .. } => expr_has_outer_new_target(target),
+        Expr::Binary { right, .. } => expr_has_outer_new_target(right),
+        Expr::HasPrivate { object, .. } => expr_has_outer_new_target(object),
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_outer_new_target(cond)
+                || expr_has_outer_new_target(then_expr)
+                || expr_has_outer_new_target(else_expr)
+        }
+        Expr::Assign { target, value, .. } => {
+            expr_has_outer_new_target(target) || expr_has_outer_new_target(value)
+        }
+        Expr::Member { .. } => false,
+        Expr::Index { index, .. } => expr_has_outer_new_target(index),
+        Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
+            CallArg::Value(x) | CallArg::Spread(x) => expr_has_outer_new_target(x),
+        }),
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_outer_new_target),
+        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_outer_new_target(e),
+    }
+}
+
 fn scan_using_decls(stmt: &Stmt, has_using: &mut bool, has_await_using: &mut bool) {
     match stmt {
         Stmt::VarDecl {
@@ -1892,7 +2088,9 @@ impl Compiler {
             for field in fields {
                 let val_reg = c.alloc_temp()?;
                 if let Some(init) = &field.init {
-                    if expr_has_direct_eval(init) {
+                    if expr_has_direct_eval(init)
+                        || (!field.is_static && expr_has_outer_new_target(init))
+                    {
                         let field_fn = FuncDecl {
                             name: Some("<field_init>".into()),
                             params: std::sync::Arc::from([]),

@@ -1354,7 +1354,7 @@ impl Parser {
                         self.in_method = true;
                         self.in_derived_ctor = false;
                         self.in_function = false;
-                        self.in_new_target = false;
+                        self.in_new_target = true;
                         self.loop_depth = 0;
                         self.switch_depth = 0;
                         self.active_labels.clear();
