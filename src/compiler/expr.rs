@@ -3653,26 +3653,84 @@ impl Compiler {
                 name_idx,
                 ic_idx,
             });
-            if *optional {
-                exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                    val: fn_reg,
-                    target: 0,
-                }));
-            }
-            self.emit_call_method_with_args(cur_reg, this_reg, fn_reg, args)?;
-            let j_after = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+            let j_resolved = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
             let miss_pc = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_miss, miss_pc);
             self.emit_read_ident_lexical(name, fn_reg)?;
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
+            let resolved_pc = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_resolved, resolved_pc);
+
+            // Both lookups share one copy of the arguments. Compiling them once per
+            // lookup would double the bytecode for every level of nested optional calls.
             if *optional {
                 exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
                     val: fn_reg,
                     target: 0,
                 }));
             }
-            self.emit_call_plain_with_args(cur_reg, fn_reg, args)?;
-            let after_pc = self.cur()?.code.len() as u32;
-            self.cur_mut()?.patch_jump(j_after, after_pc);
+            let is_direct_eval = !*optional && name == "eval";
+            if is_direct_eval {
+                self.record_eval_class_env()?;
+                let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+                let base = self.cur()?.next_reg;
+                let (call, eval_call) = if has_spread {
+                    let args_arr = self.alloc_temp()?;
+                    self.compile_call_args_array(args, args_arr)?;
+                    (
+                        OpCode::CallMethodSpread {
+                            dst: cur_reg,
+                            this_reg,
+                            callee: fn_reg,
+                            args_arr,
+                        },
+                        OpCode::DirectCallSpread {
+                            dst: cur_reg,
+                            callee: fn_reg,
+                            args_arr,
+                        },
+                    )
+                } else {
+                    for arg in args {
+                        let r = self.alloc_temp()?;
+                        if let CallArg::Value(expr) = arg {
+                            self.compile_expr(expr, r)?;
+                        }
+                    }
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+                    (
+                        OpCode::CallMethod {
+                            dst: cur_reg,
+                            this_reg,
+                            callee: fn_reg,
+                            base,
+                            argc: args.len() as u16,
+                            call_ic_idx,
+                        },
+                        OpCode::DirectCall {
+                            dst: cur_reg,
+                            callee: fn_reg,
+                            base,
+                            argc: args.len() as u16,
+                            call_ic_idx,
+                        },
+                    )
+                };
+                let j_eval = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                    cond: hit_reg,
+                    target: 0,
+                });
+                self.cur_mut()?.emit(call);
+                let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                let eval_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_eval, eval_pc);
+                self.cur_mut()?.emit(eval_call);
+                let end_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_end, end_pc);
+                self.cur_mut()?.restore_regs(base);
+            } else {
+                self.emit_call_method_with_args(cur_reg, this_reg, fn_reg, args)?;
+            }
             self.cur_mut()?.restore_regs(link_regs);
             i = 1;
         } else {
