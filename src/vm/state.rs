@@ -7063,7 +7063,12 @@ impl Vm {
             reg_count: u32::from(proto.reg_count),
             param_count: u32::from(proto.param_count),
             is_strict: u32::from(proto.is_strict || proto.is_arrow),
-            has_rest: u32::from(proto.has_rest),
+            has_rest: u32::from(proto.has_rest)
+                | if (proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0 {
+                    crate::jit::runtime::DT_FLAG_UNESCAPED_ARGS
+                } else {
+                    0
+                },
             uses_new_target: u32::from(has_new_target || has_super_call),
             runs: prev_runs,
             global_ics_ptr,

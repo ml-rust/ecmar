@@ -892,6 +892,8 @@ fn is_single_op_fallback(op: OpCode) -> bool {
         op,
         OpCode::DirectCall { .. }
             | OpCode::GetTemplateObject { .. }
+            | OpCode::GetArgIndex { .. }
+            | OpCode::CallApplyArgs { .. }
             | OpCode::AttachMethod { .. }
             | OpCode::AttachMethodKey { .. }
             | OpCode::AttachAccessor { .. }
@@ -1094,7 +1096,15 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::NewRegExp { dst, .. }
         | OpCode::LoadNewTarget { dst }
         | OpCode::GetTemplateObject { dst, .. }
+        | OpCode::GetArgCount { dst }
         | OpCode::Throw { src: dst } => valid_reg(dst),
+        OpCode::GetArgIndex { dst, idx } => valid_reg(dst) && valid_reg(idx),
+        OpCode::CallApplyArgs {
+            dst,
+            callee,
+            this_arg,
+            ..
+        } => valid_reg(dst) && valid_reg(callee) && valid_reg(this_arg),
         OpCode::PushContext { .. } | OpCode::PopContext | OpCode::CopyContext => true,
         OpCode::ThrowTypeError { .. } => true,
         OpCode::PrepareIndexKey { obj, key } => valid_reg(obj) && valid_reg(key),
@@ -1264,6 +1274,7 @@ struct HelperSigs {
     pop_try: SigRef,
     call_spread: SigRef,
     alloc_rest_array: SigRef,
+    call_apply_args: SigRef,
     alloc_ctor_instance: SigRef,
     materialize_iter: SigRef,
     collection_iter_next: SigRef,
@@ -1479,6 +1490,10 @@ impl HelperSigs {
             )),
             alloc_rest_array: builder
                 .import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
+            call_apply_args: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I64, types::I32],
+                types::I64,
+            )),
             alloc_ctor_instance: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             materialize_iter: builder.import_signature(mk(
                 &[ptr_ty, types::I32, types::I64, types::I32],
@@ -3273,9 +3288,24 @@ fn op_use_def(op: OpCode, all_mask: &RegSet, uses: &mut RegSet, defs: &mut RegSe
         | OpCode::LoadCtxChecked { dst, .. }
         | OpCode::NewObject { dst }
         | OpCode::GetTemplateObject { dst, .. }
+        | OpCode::GetArgCount { dst }
         | OpCode::NewRegExp { dst, .. }
         | OpCode::MakeClosure { dst, .. }
         | OpCode::ImportMeta { dst } => {
+            defs.insert(dst as usize);
+        }
+        OpCode::GetArgIndex { dst, idx } => {
+            uses.insert(idx as usize);
+            defs.insert(dst as usize);
+        }
+        OpCode::CallApplyArgs {
+            dst,
+            callee,
+            this_arg,
+            ..
+        } => {
+            uses.insert(callee as usize);
+            uses.insert(this_arg as usize);
             defs.insert(dst as usize);
         }
 
@@ -5294,6 +5324,191 @@ fn emit_op(
         | OpCode::NewSpread { .. } => runtime_ops::emit(builder, state, pc, op, blocks),
         OpCode::DirectCall { dst, .. } | OpCode::GetTemplateObject { dst, .. } => {
             emit_single_op_fallback(builder, state, pc, Some(dst))
+        }
+        OpCode::GetArgCount { dst } => {
+            let argc_32 = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, cur_argc) as i32,
+            );
+            let boxed = state.box_i32(builder, argc_32);
+            state.write_reg(builder, dst, boxed, pc + 1)?;
+            Some(false)
+        }
+        OpCode::GetArgIndex { dst, idx } => {
+            let idx_v = state.read_reg(builder, idx, pc)?;
+            let mask = builder.ins().iconst(types::I64, TAG_MASK);
+            let masked = builder.ins().band(idx_v, mask);
+            let is_int = builder.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+            let int_blk = builder.create_block();
+            let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
+            let in_bounds_blk = builder.create_block();
+            let oob_blk = builder.create_block();
+            let done_blk = builder.create_block();
+            builder.ins().brif(is_int, int_blk, &[], slow_blk, &[]);
+
+            builder.switch_to_block(int_blk);
+            let idx_i32 = builder.ins().ireduce(types::I32, idx_v);
+            let cur_argc = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, cur_argc) as i32,
+            );
+            let in_bounds = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, idx_i32, cur_argc);
+            builder
+                .ins()
+                .brif(in_bounds, in_bounds_blk, &[], oob_blk, &[]);
+
+            builder.switch_to_block(in_bounds_blk);
+            let rs_base = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, reg_stack_base_ptr) as i32,
+            );
+            let args_base = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, cur_args_base) as i32,
+            );
+            let idx_ptr = if state.ptr_ty == types::I32 {
+                idx_i32
+            } else {
+                builder.ins().uextend(state.ptr_ty, idx_i32)
+            };
+            let slot_idx = builder.ins().iadd(args_base, idx_ptr);
+            let slot_off = builder.ins().ishl_imm_s(slot_idx, 3);
+            let slot_addr = builder.ins().iadd(rs_base, slot_off);
+            let arg_val = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), slot_addr, 0);
+            builder.def_var(state.tmp_i64, arg_val);
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(oob_blk);
+            let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+            builder.def_var(state.tmp_i64, undef_v);
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(slow_blk);
+            emit_single_op_fallback(builder, state, pc, Some(dst))?;
+            let fb_val = state.read_reg(builder, dst, pc)?;
+            builder.def_var(state.tmp_i64, fb_val);
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            let res_v = builder.use_var(state.tmp_i64);
+            state.write_reg(builder, dst, res_v, pc + 1)?;
+            Some(false)
+        }
+        OpCode::CallApplyArgs {
+            dst,
+            callee,
+            this_arg,
+            call_ic_idx,
+        } => {
+            let callee_v = state.read_reg(builder, callee, pc)?;
+            let this_v = state.read_reg(builder, this_arg, pc)?;
+            let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
+            let done_blk = builder.create_block();
+
+            // Guard Function.prototype.apply is intact.
+            let fn_apply_bits = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, fn_apply_bits) as i32,
+            );
+            let apply_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, fn_apply_bits, 0);
+            let check_fn_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(apply_intact, check_fn_blk, &[], slow_blk, &[]);
+
+            builder.switch_to_block(check_fn_blk);
+            let (_fn_off, fn_hdr) =
+                emit_arena_kind_hdr(builder, state, callee_v, FUNCTION_HANDLE_PREFIX, slow_blk);
+            // Default [[Prototype]] (word 1 low half == 0) and no own props (word 2 high half == 0).
+            let fn_proto_h = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), fn_hdr, 8);
+            let fn_props_h = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                fn_hdr,
+                FN_PROTOTYPE_OFFSET + 4,
+            );
+            let no_proto_override = builder.ins().icmp_imm_s(IntCC::Equal, fn_proto_h, 0);
+            let no_own_props = builder.ins().icmp_imm_s(IntCC::Equal, fn_props_h, 0);
+            let clean_apply = builder.ins().band(no_proto_override, no_own_props);
+            let fast_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(clean_apply, fast_blk, &[], slow_blk, &[]);
+
+            builder.switch_to_block(fast_blk);
+            let rs_base = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, reg_stack_base_ptr) as i32,
+            );
+            let args_base = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, cur_args_base) as i32,
+            );
+            let cur_argc = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, cur_argc) as i32,
+            );
+            let args_off = builder.ins().ishl_imm_s(args_base, 3);
+            let src_args_ptr = builder.ins().iadd(rs_base, args_off);
+            emit_direct_call_sequence_ext(
+                builder,
+                state,
+                pc,
+                callee_v,
+                this_v,
+                &[],
+                Some((src_args_ptr, cur_argc)),
+                None,
+                false,
+                false,
+                false,
+                slow_blk,
+                done_blk,
+            )?;
+
+            builder.switch_to_block(slow_blk);
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            let helper_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call_apply_args));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.call_apply_args,
+                helper_fn,
+                &[state.ctx_ptr, callee_v, this_v, ic_v],
+            );
+            let slow_res = *builder.inst_results(call_inst).first()?;
+            state.reload_fast_meta(builder);
+            state.check_helper_error(builder, pc);
+            builder.def_var(state.tmp_i64, slow_res);
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            let res_v = builder.use_var(state.tmp_i64);
+            state.write_reg(builder, dst, res_v, pc + 1)?;
+            Some(false)
         }
         OpCode::MakeClosure {
             dst,
@@ -9400,7 +9615,30 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, reg_stack_cap) as i32,
     );
-    let new_top = builder.ins().iadd(caller_top, target_reg_count);
+    let target_has_rest_flags = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        target_ptr,
+        offset_of!(DirectCallTarget, has_rest) as i32,
+    );
+    let is_unescaped_args_bit = builder.ins().band_imm_s(
+        target_has_rest_flags,
+        i64::from(crate::jit::runtime::DT_FLAG_UNESCAPED_ARGS),
+    );
+    let is_unescaped_args = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, is_unescaped_args_bit, 0);
+    let argc_ptr_guard = if state.ptr_ty == types::I32 {
+        argc_v32
+    } else {
+        builder.ins().uextend(state.ptr_ty, argc_v32)
+    };
+    let zero_ptr_guard = builder.ins().iconst(state.ptr_ty, 0);
+    let extra_args_slots = builder
+        .ins()
+        .select(is_unescaped_args, argc_ptr_guard, zero_ptr_guard);
+    let frame_end = builder.ins().iadd(caller_top, target_reg_count);
+    let new_top = builder.ins().iadd(frame_end, extra_args_slots);
     let no_wrap = builder
         .ins()
         .icmp(IntCC::UnsignedGreaterThanOrEqual, new_top, caller_top);
@@ -9688,15 +9926,13 @@ fn emit_direct_call_sequence_ext(
 
     // Build rest-parameter array when `target.has_rest != 0`. At this point the
     // callee frame and its copied argument slots are live GC roots on the VM stack.
-    let target_has_rest = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        target_ptr,
-        offset_of!(DirectCallTarget, has_rest) as i32,
+    let target_has_rest_bit = builder.ins().band_imm_s(
+        target_has_rest_flags,
+        i64::from(crate::jit::runtime::DT_FLAG_HAS_REST),
     );
     let is_rest = builder
         .ins()
-        .icmp_imm_s(IntCC::NotEqual, target_has_rest, 0);
+        .icmp_imm_s(IntCC::NotEqual, target_has_rest_bit, 0);
     let rest_blk = builder.create_block();
     let after_rest_blk = builder.create_block();
     let callee_regs_ptr_var = builder.declare_var(state.ptr_ty);
@@ -10109,6 +10345,51 @@ fn emit_direct_call_sequence_ext(
     builder.switch_to_block(after_rest_blk);
     let callee_regs_ptr = builder.use_var(callee_regs_ptr_var);
 
+    // Populate the callee's unescaped-arguments tail (`reg_base + reg_count .. +argc`)
+    // when `DT_FLAG_UNESCAPED_ARGS` is set.
+    let uargs_blk = builder.create_block();
+    let after_uargs_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(is_unescaped_args, uargs_blk, &[], after_uargs_blk, &[]);
+    builder.switch_to_block(uargs_blk);
+    let uargs_off = builder.ins().imul(target_reg_count, eight);
+    let uargs_dst_ptr = builder.ins().iadd(callee_regs_ptr, uargs_off);
+    if let Some((dyn_src_ptr, _)) = dyn_args {
+        let u_idx_var = builder.declare_var(state.ptr_ty);
+        builder.def_var(u_idx_var, zero_ptr_guard);
+        let u_hdr = builder.create_block();
+        let u_body = builder.create_block();
+        let u_done = builder.create_block();
+        builder.ins().jump(u_hdr, &[]);
+        builder.switch_to_block(u_hdr);
+        let ui = builder.use_var(u_idx_var);
+        let u_more = builder.ins().icmp(IntCC::UnsignedLessThan, ui, argc_ptr);
+        builder.ins().brif(u_more, u_body, &[], u_done, &[]);
+        builder.switch_to_block(u_body);
+        let u_off = builder.ins().imul(ui, eight);
+        let u_src = builder.ins().iadd(dyn_src_ptr, u_off);
+        let u_dst = builder.ins().iadd(uargs_dst_ptr, u_off);
+        let u_val = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), u_src, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), u_val, u_dst, 0);
+        let u_next = builder.ins().iadd(ui, one);
+        builder.def_var(u_idx_var, u_next);
+        builder.ins().jump(u_hdr, &[]);
+        builder.switch_to_block(u_done);
+    } else {
+        for (i, &av) in arg_vals.iter().enumerate() {
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), av, uargs_dst_ptr, (i * 8) as i32);
+        }
+    }
+    builder.ins().jump(after_uargs_blk, &[]);
+    builder.switch_to_block(after_uargs_blk);
+
     // Save caller's dynamic per-frame fields in SSA values before reusing `state.ctx_ptr`.
     // `proto_id` and `reg_count` are compile-time constants of this function (except standalone
     // unit-test compilations where `caller_proto_id == u32::MAX`).
@@ -10146,6 +10427,25 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, reg_base) as i32,
     );
+    let caller_cur_args_base = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, cur_args_base) as i32,
+    );
+    let caller_cur_argc = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, cur_argc) as i32,
+    );
+    let child_cur_args_base =
+        builder
+            .ins()
+            .select(is_unescaped_args, frame_end, caller_cur_args_base);
+    let child_cur_argc = builder
+        .ins()
+        .select(is_unescaped_args, argc_v32, caller_cur_argc);
     let caller_gics_ptr = builder.ins().load(
         state.ptr_ty,
         MemFlagsData::trusted(),
@@ -10194,6 +10494,18 @@ fn emit_direct_call_sequence_ext(
         child_context_bits,
         state.ctx_ptr,
         offset_of!(JitContext, context_bits) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        child_cur_args_base,
+        state.ctx_ptr,
+        offset_of!(JitContext, cur_args_base) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        child_cur_argc,
+        state.ctx_ptr,
+        offset_of!(JitContext, cur_argc) as i32,
     );
     builder.ins().store(
         MemFlagsData::trusted(),
@@ -10346,6 +10658,18 @@ fn emit_direct_call_sequence_ext(
     );
     builder.ins().store(
         MemFlagsData::trusted(),
+        caller_cur_args_base,
+        state.ctx_ptr,
+        offset_of!(JitContext, cur_args_base) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        caller_cur_argc,
+        state.ctx_ptr,
+        offset_of!(JitContext, cur_argc) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
         caller_gics_ptr,
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_ptr) as i32,
@@ -10469,6 +10793,18 @@ fn emit_direct_call_sequence_ext(
         caller_reg_base,
         state.ctx_ptr,
         offset_of!(JitContext, reg_base) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        caller_cur_args_base,
+        state.ctx_ptr,
+        offset_of!(JitContext, cur_args_base) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        caller_cur_argc,
+        state.ctx_ptr,
+        offset_of!(JitContext, cur_argc) as i32,
     );
     builder.ins().store(
         MemFlagsData::trusted(),
@@ -19081,6 +19417,8 @@ mod tests {
             reg_base,
             regs_ptr: reg_stack_base_ptr.wrapping_add(reg_base),
             reg_count,
+            cur_args_base: 0,
+            cur_argc: 0,
             fuel: 1000,
             out_bits: 0,
             resume_pc: 0,
@@ -19554,6 +19892,8 @@ mod tests {
             reg_base,
             regs_ptr: reg_stack_base_ptr.wrapping_add(reg_base),
             reg_count,
+            cur_args_base: 0,
+            cur_argc: 0,
             fuel: 1000,
             out_bits: 0,
             resume_pc: 0,

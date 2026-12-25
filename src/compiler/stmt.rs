@@ -2582,14 +2582,32 @@ impl Compiler {
             .params
             .iter()
             .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+        let has_eval = !func.is_arrow
+            && !param_shadows_arguments
+            && func.body.iter().any(stmt_has_direct_eval);
         if !func.is_arrow
             && !param_shadows_arguments
-            && (params_mention_ident(&func.params, "arguments")
+            && (has_eval
+                || params_mention_ident(&func.params, "arguments")
                 || stmts_mention_ident(&func.body, "arguments"))
         {
-            let args_reg = self.declare_local("arguments", false)?;
-            self.cur_mut()?.arguments_reg = Some(args_reg);
-            self.emit_sync_local(args_reg)?;
+            if !has_eval
+                && !func.is_generator
+                && !func.is_async
+                && !params_mention_ident(&func.params, "arguments")
+                && !super::scope::arguments_escapes(
+                    &func.params,
+                    &func.body,
+                    self.cur()?.is_strict,
+                    has_eval,
+                )
+            {
+                self.cur_mut()?.unescaped_arguments = true;
+            } else {
+                let args_reg = self.declare_local("arguments", false)?;
+                self.cur_mut()?.arguments_reg = Some(args_reg);
+                self.emit_sync_local(args_reg)?;
+            }
         }
 
         if has_param_inits {
@@ -3097,14 +3115,30 @@ impl Compiler {
             .params
             .iter()
             .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+        let has_eval = !lazy.is_arrow
+            && !param_shadows_arguments
+            && lazy.body.iter().any(stmt_has_direct_eval);
         if !lazy.is_arrow
             && !param_shadows_arguments
-            && (params_mention_ident(&lazy.params, "arguments")
+            && (has_eval
+                || params_mention_ident(&lazy.params, "arguments")
                 || stmts_mention_ident(&lazy.body, "arguments"))
         {
-            let args_reg = self.declare_local("arguments", false)?;
-            self.cur_mut()?.arguments_reg = Some(args_reg);
-            self.emit_sync_local(args_reg)?;
+            if !has_eval
+                && !params_mention_ident(&lazy.params, "arguments")
+                && !super::scope::arguments_escapes(
+                    &lazy.params,
+                    &lazy.body,
+                    self.cur()?.is_strict,
+                    has_eval,
+                )
+            {
+                self.cur_mut()?.unescaped_arguments = true;
+            } else {
+                let args_reg = self.declare_local("arguments", false)?;
+                self.cur_mut()?.arguments_reg = Some(args_reg);
+                self.emit_sync_local(args_reg)?;
+            }
         }
 
         if has_param_inits {

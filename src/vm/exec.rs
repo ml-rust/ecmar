@@ -40,6 +40,9 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::NewObject { dst }
         | OpCode::NewArray { dst, .. }
         | OpCode::GetTemplateObject { dst, .. }
+        | OpCode::GetArgCount { dst }
+        | OpCode::GetArgIndex { dst, .. }
+        | OpCode::CallApplyArgs { dst, .. }
         | OpCode::ArraySlice { dst, .. }
         | OpCode::ObjectRest { dst, .. }
         | OpCode::NewRegExp { dst, .. }
@@ -151,6 +154,7 @@ struct CallLayout {
     reg_count: usize,
     param_count: usize,
     has_rest: bool,
+    has_unescaped_args: bool,
     arguments_reg: Option<u16>,
     is_strict: bool,
 }
@@ -680,6 +684,112 @@ impl Vm {
         Ok((rest_val, Some(args_val?)))
     }
 
+    /// Reads `arguments[idx]` from the current frame's unescaped argument slice.
+    fn get_unescaped_arg_index(
+        &mut self,
+        frame_idx: usize,
+        idx_val: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let Some(frame) = self.frames.get(frame_idx) else {
+            return Ok(JsValue::undefined());
+        };
+        let args_base = frame.reg_base + frame.reg_count;
+        let argc = usize::from(frame.argc);
+        if let Some(i) = idx_val.as_int() {
+            if i >= 0 && (i as usize) < argc {
+                return Ok(self
+                    .reg_stack
+                    .get(args_base + i as usize)
+                    .copied()
+                    .unwrap_or_else(JsValue::undefined));
+            }
+            return Ok(JsValue::undefined());
+        }
+        let key = self.to_property_key(idx_val);
+        if key == "length" {
+            return Ok(JsValue::from_int(argc as i32));
+        }
+        if let Ok(i) = key.parse::<usize>()
+            && i < argc
+            && i.to_string() == key.as_ref()
+        {
+            return Ok(self
+                .reg_stack
+                .get(args_base + i)
+                .copied()
+                .unwrap_or_else(JsValue::undefined));
+        }
+        Ok(JsValue::undefined())
+    }
+
+    /// Executes `callee.apply(this_val, arguments)` using the caller frame's unescaped
+    /// argument slice in `reg_stack[args_base..args_base + argc]`.
+    ///
+    /// Falls back to materializing a real `arguments` object when `Function.prototype.apply`
+    /// or `callee.apply` has been overridden.
+    pub(crate) fn call_apply_args_value(
+        &mut self,
+        callee_val: JsValue,
+        this_val: JsValue,
+        args_base: usize,
+        argc: usize,
+        _proto_id: u32,
+        _call_ic_idx: u16,
+    ) -> EcmaResult<JsValue> {
+        let mut stack_buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+        let heap_buf;
+        let args: &[JsValue] = if argc <= INLINE_ARGS_CAP {
+            for (i, slot) in stack_buf[..argc].iter_mut().enumerate() {
+                *slot = self
+                    .reg_stack
+                    .get(args_base + i)
+                    .copied()
+                    .unwrap_or_else(JsValue::undefined);
+            }
+            &stack_buf[..argc]
+        } else {
+            let end = args_base.saturating_add(argc).min(self.reg_stack.len());
+            heap_buf = self
+                .reg_stack
+                .get(args_base..end)
+                .map_or_else(Vec::new, |s| s.to_vec());
+            &heap_buf
+        };
+        let apply_val = self.get_property(callee_val, "apply")?;
+        #[cfg(feature = "jit")]
+        {
+            self.sync_fn_call_apply_bits();
+            let fn_apply_bits = self.cur_realm.fn_apply_bits;
+            if fn_apply_bits != 0 && apply_val.to_bits() == fn_apply_bits {
+                return self.call_value(callee_val, this_val, args);
+            }
+        }
+        #[cfg(not(feature = "jit"))]
+        if let Some(fp) = self.cur_realm.function_proto
+            && let Some(orig_apply) = self.heap.get_own_property(fp, "apply", &self.shapes)
+            && orig_apply.to_bits() == apply_val.to_bits()
+        {
+            return self.call_value(callee_val, this_val, args);
+        }
+        let caller_handle = self.frames.last().and_then(|f| f.callee.as_handle());
+        let is_strict = self
+            .frames
+            .last()
+            .and_then(|f| self.protos.get(f.proto_id as usize))
+            .is_some_and(|p| p.is_strict);
+        let args_obj = if let Some(h) = caller_handle {
+            self.build_arguments_object(h, args, is_strict)?
+        } else {
+            self.heap
+                .alloc_array(args.to_vec())
+                .map(JsValue::from_handle)?
+        };
+        let root_mark = self.save_roots();
+        self.push_root(args_obj);
+        let res = self.call_value(apply_val, callee_val, &[this_val, args_obj]);
+        self.restore_roots(root_mark);
+        res
+    }
     /// Allocates the `arguments` object for a call to `handle`.
     fn build_arguments_object(
         &mut self,
@@ -816,6 +926,29 @@ impl Vm {
             && let Some(slot) = regs.get_mut(reg as usize)
         {
             *slot = av;
+        }
+        if layout.has_unescaped_args && !args.is_empty() {
+            let argc = args.len().min(u16::MAX as usize);
+            let args_base = self.reg_top;
+            let Some(new_top) = args_base.checked_add(argc) else {
+                let _ = self.pop_frame();
+                return Err(EcmaError::RangeError(
+                    "Maximum call stack size exceeded".to_owned(),
+                ));
+            };
+            if new_top > crate::vm::state::MAX_REG_STACK {
+                let _ = self.pop_frame();
+                return Err(EcmaError::RangeError(
+                    "Maximum call stack size exceeded".to_owned(),
+                ));
+            }
+            if new_top > self.reg_stack.len() {
+                self.reg_stack.resize(new_top, JsValue::undefined());
+            }
+            if let Some(dst) = self.reg_stack.get_mut(args_base..new_top) {
+                dst.copy_from_slice(&args[..argc]);
+            }
+            self.reg_top = new_top;
         }
         Ok(frame_idx)
     }
@@ -970,6 +1103,8 @@ impl Vm {
                     reg_count: p.reg_count as usize,
                     param_count: p.param_count as usize,
                     has_rest: (p.call_flags & crate::bytecode::CALL_FLAG_HAS_REST) != 0,
+                    has_unescaped_args: (p.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS)
+                        != 0,
                     arguments_reg: p.arguments_reg,
                     is_strict: (p.call_flags & crate::bytecode::CALL_FLAG_STRICT) != 0,
                 },
@@ -1164,7 +1299,20 @@ impl Vm {
             (None, None)
         };
         let base = self.reg_top;
-        let Some(new_top) = base.checked_add(layout.reg_count) else {
+        let extra_uargs = if layout.has_unescaped_args {
+            args.len().min(u16::MAX as usize)
+        } else {
+            0
+        };
+        let Some(frame_end) = base.checked_add(layout.reg_count) else {
+            if let Some(prev) = prev_realm {
+                self.switch_realm(prev);
+            }
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        };
+        let Some(new_top) = frame_end.checked_add(extra_uargs) else {
             if let Some(prev) = prev_realm {
                 self.switch_realm(prev);
             }
@@ -1184,7 +1332,7 @@ impl Vm {
             self.reg_stack.resize(new_top, JsValue::undefined());
         }
         let copied = layout.param_count.min(args.len()).min(layout.reg_count);
-        if let Some(dst) = self.reg_stack.get_mut(base..new_top) {
+        if let Some(dst) = self.reg_stack.get_mut(base..frame_end) {
             dst[..copied].copy_from_slice(&args[..copied]);
             dst[copied..].fill(JsValue::undefined());
             let (rest_val, args_val) = arg_objects;
@@ -1199,6 +1347,11 @@ impl Vm {
             {
                 *slot = av;
             }
+        }
+        if extra_uargs > 0
+            && let Some(uargs_dst) = self.reg_stack.get_mut(frame_end..new_top)
+        {
+            uargs_dst.copy_from_slice(&args[..extra_uargs]);
         }
         self.reg_top = new_top;
         let mut frame = Frame::new(proto_id, base, layout.reg_count, effective_this);
@@ -4142,6 +4295,40 @@ impl Vm {
             }
             OpCode::GetTemplateObject { dst, idx } => {
                 let val = self.get_template_object(frame_idx, proto_id, idx)?;
+                self.write_reg(frame_idx, dst, val);
+            }
+            OpCode::GetArgCount { dst } => {
+                let argc = self
+                    .frames
+                    .get(frame_idx)
+                    .map_or(0i32, |f| i32::from(f.argc));
+                self.write_reg(frame_idx, dst, JsValue::from_int(argc));
+            }
+            OpCode::GetArgIndex { dst, idx } => {
+                let idx_val = self.read_reg(frame_idx, idx);
+                let val = self.get_unescaped_arg_index(frame_idx, idx_val)?;
+                self.write_reg(frame_idx, dst, val);
+            }
+            OpCode::CallApplyArgs {
+                dst,
+                callee,
+                this_arg,
+                call_ic_idx,
+            } => {
+                let callee_val = self.read_reg(frame_idx, callee);
+                let this_val = self.read_reg(frame_idx, this_arg);
+                let (args_base, argc) = self
+                    .frames
+                    .get(frame_idx)
+                    .map_or((0, 0), |f| (f.reg_base + f.reg_count, usize::from(f.argc)));
+                let val = self.call_apply_args_value(
+                    callee_val,
+                    this_val,
+                    args_base,
+                    argc,
+                    proto_id,
+                    call_ic_idx,
+                )?;
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::ArrayPush { arr, val } => {

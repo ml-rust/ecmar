@@ -2343,6 +2343,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
         || proto.is_generator
         || proto.has_rest
         || proto.arguments_reg.is_some()
+        || (proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0
         || proto.code.is_empty()
         || proto.reg_count == 0
         || proto.code.len() > MAX_BASELINE_ARM64_CODE_LEN

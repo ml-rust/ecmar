@@ -267,6 +267,30 @@ pub enum OpCode {
         /// Index into `FunctionProto::template_sites`.
         idx: u16,
     },
+    /// Reads the current call frame's argument count (`arguments.length`) as an integer.
+    GetArgCount {
+        /// Destination register.
+        dst: u16,
+    },
+    /// Reads the current call frame's argument at index `idx` (`arguments[idx]`).
+    GetArgIndex {
+        /// Destination register.
+        dst: u16,
+        /// Index register (integer fast path, `ToPropertyKey` fallback).
+        idx: u16,
+    },
+    /// Calls `callee` with `this_arg` and the current frame's unescaped argument slice
+    /// (`callee.apply(this_arg, arguments)`), guarding against patched `Function.prototype.apply`.
+    CallApplyArgs {
+        /// Destination register receiving the call result.
+        dst: u16,
+        /// Callee function register.
+        callee: u16,
+        /// Receiver (`this`) argument register.
+        this_arg: u16,
+        /// Call-site inline cache index.
+        call_ic_idx: u16,
+    },
     /// Pushes `val` onto array `arr`.
     ArrayPush {
         /// Array register.
@@ -1152,12 +1176,15 @@ pub const CALL_FLAG_HAS_TRY_OR_WITH: u32 = 1 << 12;
 pub const CALL_FLAG_MODULE: u32 = 1 << 13;
 /// `FunctionProto::call_flags`: function is a non-constructor concise method or accessor.
 pub const CALL_FLAG_NON_CONSTRUCTOR: u32 = 1 << 14;
+/// `FunctionProto::call_flags`: function uses unescaped `arguments` via frame-arg opcodes.
+pub const CALL_FLAG_UNESCAPED_ARGS: u32 = 1 << 15;
 /// Mask of `CALL_FLAG_*` bits computed from bytecode that `sync_call_flags` preserves.
 const CALL_FLAG_CODE_MASK: u32 = CALL_FLAG_USES_NEW_TARGET
     | CALL_FLAG_USES_SUPER_CALL
     | CALL_FLAG_HAS_TRY_OR_WITH
     | CALL_FLAG_MODULE
-    | CALL_FLAG_NON_CONSTRUCTOR;
+    | CALL_FLAG_NON_CONSTRUCTOR
+    | CALL_FLAG_UNESCAPED_ARGS;
 
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]

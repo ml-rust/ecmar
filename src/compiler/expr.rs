@@ -2627,6 +2627,14 @@ impl Compiler {
         optional: bool,
         dst: u16,
     ) -> EcmaResult<()> {
+        if !optional
+            && property == "length"
+            && matches!(object, Expr::Ident(n) if n == "arguments")
+            && self.cur()?.unescaped_arguments
+        {
+            self.cur_mut()?.emit(OpCode::GetArgCount { dst });
+            return Ok(());
+        }
         let saved_regs = self.cur()?.next_reg;
         if matches!(object, Expr::Super)
             && !property.starts_with('#')
@@ -2689,6 +2697,18 @@ impl Compiler {
         optional: bool,
         dst: u16,
     ) -> EcmaResult<()> {
+        if !optional
+            && matches!(object, Expr::Ident(n) if n == "arguments")
+            && self.cur()?.unescaped_arguments
+        {
+            let saved_regs = self.cur()?.next_reg;
+            let idx_reg = self.alloc_temp()?;
+            self.compile_expr(index, idx_reg)?;
+            self.cur_mut()?
+                .emit(OpCode::GetArgIndex { dst, idx: idx_reg });
+            self.cur_mut()?.restore_regs(saved_regs);
+            return Ok(());
+        }
         let saved_regs = self.cur()?.next_reg;
         if matches!(object, Expr::Super)
             && let Some(super_ctx) = self.cur()?.super_ctx.clone()
@@ -2792,6 +2812,36 @@ impl Compiler {
         optional: bool,
         dst: u16,
     ) -> EcmaResult<()> {
+        if !optional
+            && args.len() == 2
+            && self.cur()?.unescaped_arguments
+            && let (
+                Expr::Member {
+                    object,
+                    property,
+                    optional: false,
+                },
+                CallArg::Value(this_arg),
+                CallArg::Value(second_arg),
+            ) = (callee, &args[0], &args[1])
+            && property == "apply"
+            && matches!(second_arg, Expr::Ident(n) if n == "arguments")
+        {
+            let saved_regs = self.cur()?.next_reg;
+            let callee_reg = self.alloc_temp()?;
+            let this_reg = self.alloc_temp()?;
+            self.compile_expr(object, callee_reg)?;
+            self.compile_expr(this_arg, this_reg)?;
+            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+            self.cur_mut()?.emit(OpCode::CallApplyArgs {
+                dst,
+                callee: callee_reg,
+                this_arg: this_reg,
+                call_ic_idx,
+            });
+            self.cur_mut()?.restore_regs(saved_regs);
+            return Ok(());
+        }
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         match callee {
             Expr::Ident(name) if self.should_check_with(name) && name != "undefined" => {

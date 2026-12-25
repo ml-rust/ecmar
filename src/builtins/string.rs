@@ -1769,6 +1769,20 @@ pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     str_replace_plain(vm, this, search, rep_arg)
 }
 
+#[inline(always)]
+fn call_str_cb(
+    vm: &mut Vm,
+    cb: JsValue,
+    #[cfg(feature = "jit")] fast_cb: &mut Option<crate::vm::FastJsComparator>,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    #[cfg(feature = "jit")]
+    if let Some(fast) = fast_cb.as_mut() {
+        return vm.call_fast_callback(fast, cb, args);
+    }
+    vm.call_value(cb, JsValue::undefined(), args)
+}
+
 pub(crate) fn str_replace_plain(
     vm: &mut Vm,
     this: JsValue,
@@ -1787,37 +1801,119 @@ pub(crate) fn str_replace_plain(
         return super::date_symbol_regex::regexp_symbol_replace(vm, search, &[this, rep_arg]);
     }
     if is_callable(rep_arg) {
-        let needle = if let Some(s) = vm.heap.as_str(search) {
-            s.into_owned()
+        let search_is_str = search
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::String);
+        let owned_needle = if search_is_str {
+            None
         } else {
-            to_string_checked(vm, search)?
+            Some(to_string_checked(vm, search)?)
         };
-        let (s, is_ascii) = {
-            let (s, a) = receiver_str_info(vm, this)?;
-            (s.into_owned(), a)
-        };
-        if let Some(pos) = s.find(&needle) {
-            let needle_len = needle.len();
-            let m_val = vm.heap.alloc_string(needle)?;
-            let char_idx = if is_ascii {
-                pos
+        let fast_match = if let (None, Some(sh)) = (
+            owned_needle.as_ref(),
+            search.as_handle().filter(|h| h.kind() == HeapKind::String),
+        ) {
+            if let (Some(s_js), Some(n_js)) =
+                (vm.heap.js_string(receiver_handle), vm.heap.js_string(sh))
+                && let (Some(sb), Some(nb)) = (s_js.as_flat_bytes(), n_js.as_flat_bytes())
+            {
+                Some(find_bytes(sb, nb).map(|pos| {
+                    let char_idx = if s_js.is_ascii() {
+                        pos
+                    } else {
+                        std::str::from_utf8(&sb[..pos]).map_or(pos, |prefix| prefix.chars().count())
+                    } as i32;
+                    (pos, nb.len(), char_idx)
+                }))
             } else {
-                s[..pos].chars().count()
-            } as i32;
-            let src_val = vm.heap.alloc_string(&s)?;
-            let res = vm.call_value(
+                None
+            }
+        } else {
+            None
+        };
+        let match_info: Option<(usize, usize, i32)> = match fast_match {
+            Some(info) => info,
+            None => {
+                let (s, is_ascii) = receiver_str_info(vm, this)?;
+                let needle_cow = if owned_needle.is_none() {
+                    vm.heap.as_str(search)
+                } else {
+                    None
+                };
+                let needle = owned_needle
+                    .as_deref()
+                    .or(needle_cow.as_deref())
+                    .unwrap_or("");
+                s.find(needle).map(|pos| {
+                    let char_idx = if is_ascii {
+                        pos
+                    } else {
+                        s[..pos].chars().count()
+                    } as i32;
+                    (pos, needle.len(), char_idx)
+                })
+            }
+        };
+        let Some((pos, needle_len, char_idx)) = match_info else {
+            return Ok(this);
+        };
+        let m_val = if let Some(n) = owned_needle {
+            vm.heap.alloc_string(n)?
+        } else {
+            search
+        };
+        let call_args = [m_val, JsValue::from_int(char_idx), this];
+        let res = vm.with_temp_roots(&[this, rep_arg, m_val], |vm| {
+            #[cfg(feature = "jit")]
+            let mut fast_cb = vm.prepare_fast_callback(rep_arg, JsValue::undefined(), 3, 4);
+            let out = call_str_cb(
+                vm,
                 rep_arg,
-                JsValue::undefined(),
-                &[m_val, JsValue::from_int(char_idx), src_val],
-            )?;
-            let rep_str = to_string_checked(vm, res)?;
-            let mut out = String::with_capacity(s.len());
-            out.push_str(&s[..pos]);
-            out.push_str(&rep_str);
-            out.push_str(&s[pos + needle_len..]);
-            return vm.heap.alloc_string(out);
+                #[cfg(feature = "jit")]
+                &mut fast_cb,
+                &call_args,
+            );
+            #[cfg(feature = "jit")]
+            if let Some(fast) = fast_cb {
+                vm.finish_fast_callback(fast);
+            }
+            out
+        })?;
+        if res == m_val {
+            return Ok(this);
         }
-        return Ok(this);
+        let rep_is_str = res
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::String);
+        let owned_rep = if rep_is_str {
+            None
+        } else {
+            Some(to_string_checked(vm, res)?)
+        };
+        let out: SmallStrBuf = {
+            let (s, _) = receiver_str_info(vm, this)?;
+            let rep_cow = if owned_rep.is_none() {
+                vm.heap.as_str(res)
+            } else {
+                None
+            };
+            let rep_str = owned_rep.as_deref().or(rep_cow.as_deref()).unwrap_or("");
+            let new_len = (s.len() - needle_len).saturating_add(rep_str.len());
+            if new_len <= crate::heap::INLINE_STR_MAX_BYTES {
+                let mut buf = SmallStrBuf::new();
+                buf.push_str(&s[..pos]);
+                buf.push_str(rep_str);
+                buf.push_str(&s[pos + needle_len..]);
+                buf
+            } else {
+                let mut buf = String::with_capacity(new_len);
+                buf.push_str(&s[..pos]);
+                buf.push_str(rep_str);
+                buf.push_str(&s[pos + needle_len..]);
+                SmallStrBuf::Heap(buf)
+            }
+        };
+        return out.alloc_in(&mut vm.heap);
     }
     let search_is_str = search
         .as_handle()
@@ -2007,57 +2103,122 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             let (s, a) = receiver_str_info(vm, this)?;
             (s.into_owned(), a)
         };
-        let mut out = String::with_capacity(s.len());
-        let src_val = vm.heap.alloc_string(&s)?;
         if needle.is_empty() {
             let empty_val = vm.heap.alloc_string("")?;
-            let mut char_idx = 0i32;
-            for ch in s.chars() {
-                let res = vm.call_value(
-                    rep_arg,
-                    JsValue::undefined(),
-                    &[empty_val, JsValue::from_int(char_idx), src_val],
-                )?;
-                out.push_str(&to_string_checked(vm, res)?);
-                out.push(ch);
-                char_idx += 1;
-            }
-            let res = vm.call_value(
-                rep_arg,
-                JsValue::undefined(),
-                &[empty_val, JsValue::from_int(char_idx), src_val],
-            )?;
-            out.push_str(&to_string_checked(vm, res)?);
+            #[cfg(feature = "jit")]
+            let estimated = s.len().saturating_add(1);
+            let out = vm.with_temp_roots(&[this, rep_arg, empty_val], |vm| {
+                #[cfg(feature = "jit")]
+                let mut fast_cb =
+                    vm.prepare_fast_callback(rep_arg, JsValue::undefined(), 3, estimated);
+                let res = (|| -> EcmaResult<String> {
+                    let mut out = String::with_capacity(s.len());
+                    let mut char_idx = 0i32;
+                    for (iter, ch) in s.chars().enumerate() {
+                        if iter & 0x3FF == 0 {
+                            vm.check_stop_signal()?;
+                        }
+                        let call_args = [empty_val, JsValue::from_int(char_idx), this];
+                        let val = call_str_cb(
+                            vm,
+                            rep_arg,
+                            #[cfg(feature = "jit")]
+                            &mut fast_cb,
+                            &call_args,
+                        )?;
+                        if let Some(rs) = vm.heap.as_str(val) {
+                            out.push_str(&rs);
+                        } else {
+                            out.push_str(&to_string_checked(vm, val)?);
+                        }
+                        out.push(ch);
+                        char_idx += 1;
+                    }
+                    let call_args = [empty_val, JsValue::from_int(char_idx), this];
+                    let val = call_str_cb(
+                        vm,
+                        rep_arg,
+                        #[cfg(feature = "jit")]
+                        &mut fast_cb,
+                        &call_args,
+                    )?;
+                    if let Some(rs) = vm.heap.as_str(val) {
+                        out.push_str(&rs);
+                    } else {
+                        out.push_str(&to_string_checked(vm, val)?);
+                    }
+                    Ok(out)
+                })();
+                #[cfg(feature = "jit")]
+                if let Some(fast) = fast_cb {
+                    vm.finish_fast_callback(fast);
+                }
+                res
+            })?;
             return vm.heap.alloc_string(out);
         }
-        let mut pos = 0usize;
-        let mut last_char_byte = 0usize;
-        let mut last_char_idx = 0usize;
-        let mut iter = 0usize;
-        while let Some(rel) = s[pos..].find(&needle) {
-            if iter & 0x3FF == 0 {
-                vm.check_stop_signal()?;
+        let Some(first_rel) = s.find(&needle) else {
+            return Ok(this);
+        };
+        let m_val = if search
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::String)
+        {
+            search
+        } else {
+            vm.heap.alloc_string(&needle)?
+        };
+        #[cfg(feature = "jit")]
+        let estimated = (s.len() / needle.len()).max(4);
+        let out = vm.with_temp_roots(&[this, rep_arg, m_val], |vm| {
+            #[cfg(feature = "jit")]
+            let mut fast_cb = vm.prepare_fast_callback(rep_arg, JsValue::undefined(), 3, estimated);
+            let res = (|| -> EcmaResult<String> {
+                let mut out = String::with_capacity(s.len());
+                let mut pos = 0usize;
+                let mut last_char_byte = 0usize;
+                let mut last_char_idx = 0usize;
+                let mut iter = 0usize;
+                let mut next_rel = Some(first_rel);
+                while let Some(rel) = next_rel {
+                    if iter & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
+                    iter += 1;
+                    let abs = pos + rel;
+                    out.push_str(&s[pos..abs]);
+                    let char_idx = if is_ascii {
+                        abs
+                    } else {
+                        last_char_idx += s[last_char_byte..abs].chars().count();
+                        last_char_byte = abs;
+                        last_char_idx
+                    } as i32;
+                    let call_args = [m_val, JsValue::from_int(char_idx), this];
+                    let val = call_str_cb(
+                        vm,
+                        rep_arg,
+                        #[cfg(feature = "jit")]
+                        &mut fast_cb,
+                        &call_args,
+                    )?;
+                    if let Some(rs) = vm.heap.as_str(val) {
+                        out.push_str(&rs);
+                    } else {
+                        out.push_str(&to_string_checked(vm, val)?);
+                    }
+                    pos = abs + needle.len();
+                    next_rel = s[pos..].find(&needle);
+                }
+                out.push_str(&s[pos..]);
+                Ok(out)
+            })();
+            #[cfg(feature = "jit")]
+            if let Some(fast) = fast_cb {
+                vm.finish_fast_callback(fast);
             }
-            iter += 1;
-            let abs = pos + rel;
-            out.push_str(&s[pos..abs]);
-            let m_val = vm.heap.alloc_string(&needle)?;
-            let char_idx = if is_ascii {
-                abs
-            } else {
-                last_char_idx += s[last_char_byte..abs].chars().count();
-                last_char_byte = abs;
-                last_char_idx
-            } as i32;
-            let res = vm.call_value(
-                rep_arg,
-                JsValue::undefined(),
-                &[m_val, JsValue::from_int(char_idx), src_val],
-            )?;
-            out.push_str(&to_string_checked(vm, res)?);
-            pos = abs + needle.len();
-        }
-        out.push_str(&s[pos..]);
+            res
+        })?;
         return vm.heap.alloc_string(out);
     }
     let replacement = to_string_checked(vm, rep_arg)?;

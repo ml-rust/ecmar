@@ -7699,12 +7699,17 @@ impl Vm {
             ctx.obj_has_own_prop_bits = obj_has_own_prop_bits;
             ctx.object_proto_clean = object_proto_clean;
         }
+        let cur_argc = self.frames.get(frame_idx).map_or(0, |f| u32::from(f.argc));
         ctx.frame_idx = frame_idx;
         ctx.proto_id = proto_id;
-        ctx.has_error = 0;
+        if ctx.has_error != 0 {
+            ctx.has_error = 0;
+        }
         ctx.reg_base = reg_base;
         ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(reg_base);
         ctx.reg_count = reg_count;
+        ctx.cur_args_base = reg_base + reg_count;
+        ctx.cur_argc = cur_argc;
         ctx.fuel = fuel;
         ctx.out_bits = JsValue::undefined().to_bits();
         ctx.resume_pc = resume_pc;
@@ -7715,18 +7720,28 @@ impl Vm {
         ctx.slot_gen_ptr = slot_gen_ptr;
         ctx.global_ics_ptr = global_ics_ptr;
         ctx.global_ics_len = global_ics_len;
-        ctx.ic_hits = 0;
+        if ctx.ic_hits != 0 {
+            ctx.ic_hits = 0;
+        }
         ctx.direct_targets_ptr = direct_targets_ptr;
         ctx.direct_targets_len = direct_targets_len;
         ctx.frame_stack = frame_stack;
         ctx.reg_stack_base_ptr = reg_stack_base_ptr;
         ctx.reg_stack_cap = reg_stack_cap;
-        ctx.global_this_bits = global_this_bits;
+        if ctx.global_this_bits != global_this_bits {
+            ctx.global_this_bits = global_this_bits;
+        }
         ctx.vm_frames_depth = vm_frames_depth;
         ctx.context_bits = context_bits;
-        ctx.fast_status = 0;
-        ctx.deopt_site_id = u32::MAX;
-        ctx.pending_error = None;
+        if ctx.fast_status != 0 {
+            ctx.fast_status = 0;
+        }
+        if ctx.deopt_site_id != u32::MAX {
+            ctx.deopt_site_id = u32::MAX;
+        }
+        if ctx.pending_error.is_some() {
+            ctx.pending_error = None;
+        }
         ctx.baseline_osr_budget = baseline_osr_budget;
         std::ptr::from_mut(ctx)
     }
@@ -7962,6 +7977,29 @@ impl Vm {
             {
                 *slot = rv;
             }
+        }
+        if (call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0 && !args.is_empty() {
+            let argc = args.len().min(u16::MAX as usize);
+            let args_base = self.reg_top;
+            let Some(new_top) = args_base.checked_add(argc) else {
+                let _ = self.pop_frame();
+                return Some(Err(EcmaError::RangeError(
+                    "Maximum call stack size exceeded".to_owned(),
+                )));
+            };
+            if new_top > crate::vm::state::MAX_REG_STACK {
+                let _ = self.pop_frame();
+                return Some(Err(EcmaError::RangeError(
+                    "Maximum call stack size exceeded".to_owned(),
+                )));
+            }
+            if new_top > self.reg_stack.len() {
+                self.reg_stack.resize(new_top, JsValue::undefined());
+            }
+            if let Some(dst) = self.reg_stack.get_mut(args_base..new_top) {
+                dst.copy_from_slice(&args[..argc]);
+            }
+            self.reg_top = new_top;
         }
         let reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
         self.ensure_jit_reg_headroom();
@@ -8352,6 +8390,8 @@ impl Vm {
             reg_base: base,
             regs_ptr: reg_stack_base_ptr.wrapping_add(base),
             reg_count,
+            cur_args_base: base + reg_count,
+            cur_argc: 0,
             fuel: self.fuel,
             out_bits: JsValue::undefined().to_bits(),
             resume_pc: 0,

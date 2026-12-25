@@ -3312,6 +3312,7 @@ mod x86_64_impl {
     ) -> CompileOutcome<CompiledNativeFn> {
         if proto.has_rest
             || proto.arguments_reg.is_some()
+            || (proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0
             || proto.code.len() < 3
             || proto.reg_count == 0
             || proto.code.len() > MAX_BASELINE_CODE_LEN

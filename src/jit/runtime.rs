@@ -11,6 +11,11 @@ use crate::ic::GlobalIcSlot;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{BuiltinFn, GlobalIcEntry, IterStep, NativeCallable, RuntimeOp, Vm};
 
+/// `DirectCallTarget::has_rest` bit: callee has a `...rest` parameter.
+pub const DT_FLAG_HAS_REST: u32 = 1 << 0;
+/// `DirectCallTarget::has_rest` bit: callee uses unescaped `arguments` via frame-arg opcodes.
+pub const DT_FLAG_UNESCAPED_ARGS: u32 = 1 << 1;
+
 /// Fixed-layout (`#[repr(C)]`) direct native-to-native call target descriptor.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,6 +86,10 @@ pub struct JitContext {
     pub regs_ptr: *mut u64,
     /// Number of entries in `regs_ptr`.
     pub reg_count: usize,
+    /// Slot offset in `Vm::reg_stack` where the current frame's unescaped arguments start.
+    pub cur_args_base: usize,
+    /// Number of caller-supplied arguments in the current frame.
+    pub cur_argc: u32,
     /// Remaining cooperative fuel budget.
     pub fuel: u64,
     /// Return value bit pattern written before returning `JIT_STATUS_OK_VALUE`.
@@ -241,6 +250,10 @@ pub struct SavedJitEntry {
     pub reg_base: usize,
     /// Number of entries in `regs_ptr`.
     pub reg_count: usize,
+    /// Slot offset in `Vm::reg_stack` where the current frame's unescaped arguments start.
+    pub cur_args_base: usize,
+    /// Number of caller-supplied arguments in the current frame.
+    pub cur_argc: u32,
     /// Return value bit pattern written before returning `JIT_STATUS_OK_VALUE`.
     pub out_bits: u64,
     /// Bytecode PC at which the interpreter resumes on deopt, error, or fuel exhaustion.
@@ -297,6 +310,8 @@ impl JitContext {
             reg_base: 0,
             regs_ptr: std::ptr::null_mut(),
             reg_count: 0,
+            cur_args_base: 0,
+            cur_argc: 0,
             fuel: 0,
             out_bits: JsValue::undefined().to_bits(),
             resume_pc: 0,
@@ -359,6 +374,8 @@ impl JitContext {
             has_error: self.has_error,
             reg_base: self.reg_base,
             reg_count: self.reg_count,
+            cur_args_base: self.cur_args_base,
+            cur_argc: self.cur_argc,
             out_bits: self.out_bits,
             resume_pc: self.resume_pc,
             this_bits: self.this_bits,
@@ -380,6 +397,8 @@ impl JitContext {
         self.has_error = saved.has_error;
         self.reg_base = saved.reg_base;
         self.reg_count = saved.reg_count;
+        self.cur_args_base = saved.cur_args_base;
+        self.cur_argc = saved.cur_argc;
         self.out_bits = saved.out_bits;
         self.resume_pc = saved.resume_pc;
         self.this_bits = saved.this_bits;
@@ -525,6 +544,8 @@ pub struct JitHelpers {
     pub call_spread: extern "C" fn(*mut JitContext, u32, u64, u64, u64, u32) -> u64,
     /// Allocates a rest-parameter array from `(args_ptr, count)`; returns `TAG_EMPTY` on error.
     pub alloc_rest_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
+    /// Executes `callee.apply(this_arg, arguments)` using `ctx.cur_args_base..+ctx.cur_argc`.
+    pub call_apply_args: extern "C" fn(*mut JitContext, u64, u64, u32) -> u64,
     /// Allocates a fresh instance for a non-derived constructor `callee`; returns `TAG_EMPTY` to fall back.
     pub alloc_ctor_instance: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Materializes a real `JsIterator` at `(kind, source_bits, index)`.
@@ -600,6 +621,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     pop_try: jit_pop_try,
     call_spread: jit_call_spread,
     alloc_rest_array: jit_alloc_rest_array,
+    call_apply_args: jit_call_apply_args,
     alloc_ctor_instance: jit_alloc_ctor_instance,
     materialize_iter: jit_materialize_iter,
     collection_iter_next: jit_collection_iter_next,
@@ -666,6 +688,46 @@ pub extern "C" fn jit_concat_n(
 ///
 /// Returns `JsValue::empty().to_bits()` on allocation error so the caller falls back
 /// to the slow path.
+/// Runtime fallback for `OpCode::CallApplyArgs` when the callee is not a direct JIT target
+/// or when `Function.prototype.apply` / `callee.apply` may have been overridden.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_call_apply_args(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    this_bits: u64,
+    call_ic_idx: u32,
+) -> u64 {
+    let Some(c) = (unsafe { ctx.as_mut() }) else {
+        return JsValue::undefined().to_bits();
+    };
+    let Some(vm) = (unsafe { c.vm.as_mut() }) else {
+        return JsValue::undefined().to_bits();
+    };
+    let args_base = c.cur_args_base;
+    let argc = c.cur_argc as usize;
+    let callee_val = JsValue::from_bits(callee_bits);
+    let this_val = JsValue::from_bits(this_bits);
+    let _ = vm;
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::empty().to_bits(),
+        |vm, _frame_idx, proto_id| {
+            vm.with_temp_roots(&[callee_val, this_val], |vm| {
+                vm.call_apply_args_value(
+                    callee_val,
+                    this_val,
+                    args_base,
+                    argc,
+                    proto_id,
+                    call_ic_idx as u16,
+                )
+                .map(JsValue::to_bits)
+            })
+        },
+    )
+}
+
+/// Allocates a JS rest-parameter array from `count` NaN-boxed argument values at `args_ptr`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_alloc_rest_array(
     ctx: *mut JitContext,

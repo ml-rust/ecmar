@@ -1889,6 +1889,20 @@ pub(crate) fn replace(
     Ok(Some(result_val))
 }
 
+#[inline(always)]
+fn call_replace_cb(
+    vm: &mut Vm,
+    cb: JsValue,
+    #[cfg(feature = "jit")] fast_cb: &mut Option<crate::vm::FastJsComparator>,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    #[cfg(feature = "jit")]
+    if let Some(fast) = fast_cb.as_mut() {
+        return vm.call_fast_callback(fast, cb, args);
+    }
+    vm.call_value(cb, JsValue::undefined(), args)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replace_with_function(
     vm: &mut Vm,
@@ -1900,123 +1914,198 @@ fn replace_with_function(
     spans: &[Span],
     stride: usize,
 ) -> EcmaResult<JsValue> {
+    let match_count = if stride == 0 { 0 } else { spans.len() / stride };
+    if match_count == 0 {
+        return Ok(s_val);
+    }
     let max_len = vm.heap.max_heap_bytes();
     let (_, ascii) = text_and_ascii(vm, s_val)?;
-    if let Some(enc) = encoded {
-        let mut out: Vec<u16> = Vec::new();
-        let mut copied = 0usize;
-        let (mut byte, mut unit) = (0usize, 0usize);
-        let mut args = Vec::with_capacity(stride + 3);
-        for caps in spans.chunks_exact(stride) {
-            let Some((start, end)) = caps.first().copied().flatten() else {
-                continue;
-            };
-            args.clear();
-            for span in caps {
-                args.push(match *span {
-                    Some((a, b)) => alloc_pua_substring(vm, enc, a, b)?,
-                    None => JsValue::undefined(),
-                });
+    let arg_count = stride + 2 + usize::from(names.is_some());
+    #[cfg(feature = "jit")]
+    let estimated_calls = match_count.max(4);
+    let simple_match = stride == 1 && names.is_none();
+    vm.with_temp_roots(&[s_val, function], |vm| {
+        #[cfg(feature = "jit")]
+        let mut fast_cb =
+            vm.prepare_fast_callback(function, JsValue::undefined(), arg_count, estimated_calls);
+        let res = (|| -> EcmaResult<JsValue> {
+            if let Some(enc) = encoded {
+                let mut out: Vec<u16> = Vec::new();
+                let mut copied = 0usize;
+                let (mut byte, mut unit) = (0usize, 0usize);
+                let mut args = if simple_match {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(arg_count)
+                };
+                for (iter, caps) in spans.chunks_exact(stride).enumerate() {
+                    if iter & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
+                    let Some((start, end)) = caps.first().copied().flatten() else {
+                        continue;
+                    };
+                    let result = if simple_match {
+                        let m_val = alloc_pua_substring(vm, enc, start, end)?;
+                        unit += pua_byte_to_utf16(&enc[byte..], start - byte, unicode);
+                        byte = start;
+                        let fixed = [m_val, Vm::number_to_value(unit as f64), s_val];
+                        call_replace_cb(
+                            vm,
+                            function,
+                            #[cfg(feature = "jit")]
+                            &mut fast_cb,
+                            &fixed,
+                        )?
+                    } else {
+                        args.clear();
+                        for span in caps {
+                            args.push(match *span {
+                                Some((a, b)) => alloc_pua_substring(vm, enc, a, b)?,
+                                None => JsValue::undefined(),
+                            });
+                        }
+                        unit += pua_byte_to_utf16(&enc[byte..], start - byte, unicode);
+                        byte = start;
+                        let groups = match names {
+                            Some(named) => Some(groups_object(vm, named, &args)?),
+                            None => None,
+                        };
+                        args.push(Vm::number_to_value(unit as f64));
+                        args.push(s_val);
+                        args.extend(groups);
+                        call_replace_cb(
+                            vm,
+                            function,
+                            #[cfg(feature = "jit")]
+                            &mut fast_cb,
+                            &args,
+                        )?
+                    };
+                    let result_val = if result
+                        .as_handle()
+                        .is_some_and(|h| h.kind() == HeapKind::String)
+                    {
+                        result
+                    } else {
+                        let s = vm.to_js_string(result)?;
+                        vm.heap.alloc_string(s)?
+                    };
+                    if start >= copied {
+                        push_pua_slice_to_utf16(&mut out, enc, copied, start, max_len)?;
+                        let rep_u16 = js_string_to_utf16_vec(vm, result_val)?;
+                        push_utf16_slice(&mut out, &rep_u16, max_len)?;
+                        copied = end;
+                    }
+                }
+                push_pua_slice_to_utf16(&mut out, enc, copied, enc.len(), max_len)?;
+                return vm
+                    .heap
+                    .alloc_utf16_string_vec(out)
+                    .map(JsValue::from_handle);
             }
-            unit += pua_byte_to_utf16(&enc[byte..], start - byte, unicode);
-            byte = start;
-            let groups = match names {
-                Some(named) => Some(groups_object(vm, named, &args)?),
-                None => None,
-            };
-            args.push(Vm::number_to_value(unit as f64));
-            args.push(s_val);
-            args.extend(groups);
-            let result = vm.call_value(function, JsValue::undefined(), &args)?;
-            let result_val = if result
-                .as_handle()
-                .is_some_and(|h| h.kind() == HeapKind::String)
-            {
-                result
+            let mut out = String::new();
+            let mut out_u16: Option<Vec<u16>> = None;
+            let mut copied = 0;
+            // Byte offset and its UTF-16 offset, advanced match by match.
+            let (mut byte, mut unit) = (0, 0);
+            let mut args = if simple_match {
+                Vec::new()
             } else {
-                let s = vm.to_js_string(result)?;
-                vm.heap.alloc_string(s)?
+                Vec::with_capacity(arg_count)
             };
-            if start >= copied {
-                push_pua_slice_to_utf16(&mut out, enc, copied, start, max_len)?;
-                let rep_u16 = js_string_to_utf16_vec(vm, result_val)?;
-                push_utf16_slice(&mut out, &rep_u16, max_len)?;
-                copied = end;
+            for (iter, caps) in spans.chunks_exact(stride).enumerate() {
+                if iter & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
+                let Some((start, end)) = caps.first().copied().flatten() else {
+                    continue;
+                };
+                let result = if simple_match {
+                    let m_val = alloc_substring(vm, s_val, start, end)?;
+                    let s = text(vm, s_val)?;
+                    unit += byte_to_utf16_offset(&s[byte..], ascii, start - byte);
+                    byte = start;
+                    let fixed = [m_val, Vm::number_to_value(unit as f64), s_val];
+                    call_replace_cb(
+                        vm,
+                        function,
+                        #[cfg(feature = "jit")]
+                        &mut fast_cb,
+                        &fixed,
+                    )?
+                } else {
+                    args.clear();
+                    for span in caps {
+                        args.push(match *span {
+                            Some((a, b)) => alloc_substring(vm, s_val, a, b)?,
+                            None => JsValue::undefined(),
+                        });
+                    }
+                    let s = text(vm, s_val)?;
+                    unit += byte_to_utf16_offset(&s[byte..], ascii, start - byte);
+                    byte = start;
+                    let groups = match names {
+                        Some(named) => Some(groups_object(vm, named, &args)?),
+                        None => None,
+                    };
+                    args.push(Vm::number_to_value(unit as f64));
+                    args.push(s_val);
+                    args.extend(groups);
+                    call_replace_cb(
+                        vm,
+                        function,
+                        #[cfg(feature = "jit")]
+                        &mut fast_cb,
+                        &args,
+                    )?
+                };
+                let result_val = if result
+                    .as_handle()
+                    .is_some_and(|h| h.kind() == HeapKind::String)
+                {
+                    result
+                } else {
+                    let s = vm.to_js_string(result)?;
+                    vm.heap.alloc_string(s)?
+                };
+                if start >= copied {
+                    let has_lone = js_string_has_lone_surrogate(vm, result_val);
+                    if has_lone && out_u16.is_none() {
+                        out_u16 = Some(out.encode_utf16().collect());
+                    }
+                    if let Some(buf) = out_u16.as_mut() {
+                        let s = text(vm, s_val)?;
+                        let mid: Vec<u16> = s[copied..start].encode_utf16().collect();
+                        push_utf16_slice(buf, &mid, max_len)?;
+                        let rep_u16 = js_string_to_utf16_vec(vm, result_val)?;
+                        push_utf16_slice(buf, &rep_u16, max_len)?;
+                    } else {
+                        let rep = text(vm, result_val)?;
+                        push(&mut out, &text(vm, s_val)?[copied..start], max_len)?;
+                        push(&mut out, &rep, max_len)?;
+                    }
+                    copied = end;
+                }
             }
-        }
-        push_pua_slice_to_utf16(&mut out, enc, copied, enc.len(), max_len)?;
-        return vm
-            .heap
-            .alloc_utf16_string_vec(out)
-            .map(JsValue::from_handle);
-    }
-    let mut out = String::new();
-    let mut out_u16: Option<Vec<u16>> = None;
-    let mut copied = 0;
-    // Byte offset and its UTF-16 offset, advanced match by match.
-    let (mut byte, mut unit) = (0, 0);
-    let mut args = Vec::with_capacity(stride + 3);
-    for caps in spans.chunks_exact(stride) {
-        let Some((start, end)) = caps.first().copied().flatten() else {
-            continue;
-        };
-        args.clear();
-        for span in caps {
-            args.push(match *span {
-                Some((a, b)) => alloc_substring(vm, s_val, a, b)?,
-                None => JsValue::undefined(),
-            });
-        }
-        let s = text(vm, s_val)?;
-        unit += byte_to_utf16_offset(&s[byte..], ascii, start - byte);
-        byte = start;
-        let groups = match names {
-            Some(named) => Some(groups_object(vm, named, &args)?),
-            None => None,
-        };
-        args.push(Vm::number_to_value(unit as f64));
-        args.push(s_val);
-        args.extend(groups);
-        let result = vm.call_value(function, JsValue::undefined(), &args)?;
-        let result_val = if result
-            .as_handle()
-            .is_some_and(|h| h.kind() == HeapKind::String)
-        {
-            result
-        } else {
-            let s = vm.to_js_string(result)?;
-            vm.heap.alloc_string(s)?
-        };
-        if start >= copied {
-            let has_lone = js_string_has_lone_surrogate(vm, result_val);
-            if has_lone && out_u16.is_none() {
-                out_u16 = Some(out.encode_utf16().collect());
-            }
-            if let Some(buf) = out_u16.as_mut() {
+            if let Some(mut buf) = out_u16 {
                 let s = text(vm, s_val)?;
-                let mid: Vec<u16> = s[copied..start].encode_utf16().collect();
-                push_utf16_slice(buf, &mid, max_len)?;
-                let rep_u16 = js_string_to_utf16_vec(vm, result_val)?;
-                push_utf16_slice(buf, &rep_u16, max_len)?;
-            } else {
-                let rep = text(vm, result_val)?;
-                push(&mut out, &text(vm, s_val)?[copied..start], max_len)?;
-                push(&mut out, &rep, max_len)?;
+                let tail: Vec<u16> = s[copied..].encode_utf16().collect();
+                push_utf16_slice(&mut buf, &tail, max_len)?;
+                return vm
+                    .heap
+                    .alloc_utf16_string_vec(buf)
+                    .map(JsValue::from_handle);
             }
-            copied = end;
+            push(&mut out, &text(vm, s_val)?[copied..], max_len)?;
+            vm.heap.alloc_string(out)
+        })();
+        #[cfg(feature = "jit")]
+        if let Some(fast) = fast_cb {
+            vm.finish_fast_callback(fast);
         }
-    }
-    if let Some(mut buf) = out_u16 {
-        let s = text(vm, s_val)?;
-        let tail: Vec<u16> = s[copied..].encode_utf16().collect();
-        push_utf16_slice(&mut buf, &tail, max_len)?;
-        return vm
-            .heap
-            .alloc_utf16_string_vec(buf)
-            .map(JsValue::from_handle);
-    }
-    push(&mut out, &text(vm, s_val)?[copied..], max_len)?;
-    vm.heap.alloc_string(out)
+        res
+    })
 }
 
 /// Global `RegExp.prototype[Symbol.match]` for an [`unmodified`] regex.
