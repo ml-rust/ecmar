@@ -2137,6 +2137,15 @@ impl Compiler {
         fields: &[ClassField],
         private_methods: &[ClassMethod],
     ) -> EcmaResult<()> {
+        self.emit_instance_inits_inner(fields, private_methods, true)
+    }
+
+    fn emit_instance_inits_inner(
+        &mut self,
+        fields: &[ClassField],
+        private_methods: &[ClassMethod],
+        emit_brand: bool,
+    ) -> EcmaResult<()> {
         let super_ctx = self.cur()?.super_ctx.clone();
         self.with_saved_regs(|c| {
             let this_reg = c.alloc_temp()?;
@@ -2167,7 +2176,9 @@ impl Compiler {
                 let ok_pc = c.cur()?.code.len() as u32;
                 c.cur_mut()?.patch_jump(j_ok, ok_pc);
             }
-            if let Some((brand_binding, brand_slot)) = c.cur_private_brand_init(is_static_init) {
+            if emit_brand
+                && let Some((brand_binding, brand_slot)) = c.cur_private_brand_init(is_static_init)
+            {
                 let breg = c.alloc_temp()?;
                 c.emit_read_ident(&brand_binding, breg)?;
                 let b_idx = c.cur_mut()?.add_string_const(&brand_slot)?;
@@ -2613,17 +2624,24 @@ impl Compiler {
         }
 
         if !static_order.is_empty() {
+            let mut brand_emitted = false;
             if !private_methods.is_empty() {
                 let pm_vec: Vec<ClassMethod> =
                     private_methods.iter().map(|&pm| pm.clone()).collect();
-                self.emit_instance_inits(&[], &pm_vec)?;
+                self.emit_instance_inits_inner(&[], &pm_vec, true)?;
+                brand_emitted = true;
             }
             let mut field_idx = 0usize;
             let mut block_idx = 0usize;
             for &is_field in static_order {
                 if is_field {
                     if let Some(field) = fields.get(field_idx) {
-                        self.emit_instance_inits(std::slice::from_ref(field), &[])?;
+                        self.emit_instance_inits_inner(
+                            std::slice::from_ref(field),
+                            &[],
+                            !brand_emitted,
+                        )?;
+                        brand_emitted = true;
                     }
                     field_idx += 1;
                 } else {
