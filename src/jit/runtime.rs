@@ -2441,7 +2441,6 @@ pub(crate) extern "C" fn jit_call(
                                 prev_ic_target,
                                 Some(
                                     crate::ic::CallTarget::Polymorphic
-                                        | crate::ic::CallTarget::PolyJs { .. }
                                         | crate::ic::CallTarget::NativeBuiltin { .. }
                                         | crate::ic::CallTarget::HostMethod { .. }
                                         | crate::ic::CallTarget::FastHost { .. }
@@ -2450,6 +2449,10 @@ pub(crate) extern "C" fn jit_call(
                             ) || matches!(
                                 prev_ic_target,
                                 Some(crate::ic::CallTarget::JsProto { proto_id: prev }) if prev != pid
+                            ) || matches!(
+                                prev_ic_target,
+                                Some(crate::ic::CallTarget::PolyJs { targets, .. })
+                                    if !targets.contains(&pid)
                             );
                             if is_poly_or_miss {
                                 vm.stats.jit_exit_call_poly_target += 1;
@@ -3176,11 +3179,68 @@ pub extern "C" fn jit_resume_child_in_place(
 
     match status {
         crate::jit::JIT_STATUS_ERROR => {
-            if let Some(top) = vm.frames.len().checked_sub(1).filter(|&i| {
+            let top_match = vm.frames.len().checked_sub(1).filter(|&i| {
                 vm.frames.get(i).is_some_and(|f| {
                     f.is_jit() && f.proto_id == child_proto_id && f.reg_base == child_reg_base
                 })
-            }) {
+            });
+            if let Some(top) = top_match
+                && vm
+                    .frames
+                    .extras(top)
+                    .is_some_and(|e| !e.try_stack.is_empty())
+            {
+                // SAFETY: `ctx` is valid and exclusively accessed.
+                let err = unsafe {
+                    (*ctx).has_error = 0;
+                    (*ctx)
+                        .pending_error
+                        .take()
+                        .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))
+                };
+                let res = vm.resume_direct_child_error(
+                    top,
+                    child_reg_count as usize,
+                    JsValue::from_bits(child_this_bits),
+                    err,
+                );
+                let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+                let inline_slots_ptr = vm.heap.inline_slots_raw();
+                let slot_gen_ptr = vm.heap.slot_gen_raw();
+                // SAFETY: `ctx` is valid and exclusively accessed.
+                let parent_proto_id = unsafe { (*ctx).proto_id };
+                let (gic_ptr, gic_len) = vm.global_ic_raw(parent_proto_id);
+                let dt_ptr = vm.jit_direct_targets.as_ptr();
+                let dt_len = vm.jit_direct_targets.len();
+                let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+                let rs_cap = vm.reg_stack.len();
+                // SAFETY: Refresh cached pointers in case the resumed interpreter reallocated.
+                unsafe {
+                    (*ctx).fuel = vm.fuel;
+                    (*ctx).fast_meta_ptr = fm_ptr;
+                    (*ctx).fast_meta_len = fm_len;
+                    (*ctx).inline_slots_ptr = inline_slots_ptr;
+                    (*ctx).slot_gen_ptr = slot_gen_ptr;
+                    (*ctx).global_ics_ptr = gic_ptr;
+                    (*ctx).global_ics_len = gic_len;
+                    (*ctx).direct_targets_ptr = dt_ptr;
+                    (*ctx).direct_targets_len = dt_len;
+                    (*ctx).reg_stack_base_ptr = rs_base;
+                    (*ctx).reg_stack_cap = rs_cap;
+                    let p_base = (*ctx).reg_base;
+                    if p_base <= rs_cap {
+                        (*ctx).regs_ptr = rs_base.add(p_base);
+                    }
+                }
+                return match res {
+                    Ok(v) => v.to_bits(),
+                    Err(e) => {
+                        record_error(ctx, e);
+                        JsValue::undefined().to_bits()
+                    }
+                };
+            }
+            if let Some(top) = top_match {
                 vm.frames.release_extras_at(top);
             }
             // SAFETY: `ctx` is valid and exclusively accessed.

@@ -6816,17 +6816,19 @@ impl Vm {
         let base_eligible =
             !proto.is_generator && !proto.is_async && proto.arguments_reg.is_none() && !has_with;
         let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
+        // Baseline functions do not increment hotness on direct-call entry, so publishing
+        // `JitCodeTier::Baseline` here would trap hot callees in Baseline and prevent Tier-2
+        // Cranelift promotion. Only publish Cranelift targets.
         let jit_entry = if base_eligible {
             self.jit_table
                 .get(idx)
                 .and_then(Option::as_ref)
                 .filter(|e| {
-                    !e.disabled && (e.tier == JitCodeTier::Baseline || e.optimized || !is_large_fn)
+                    !e.disabled && e.tier != JitCodeTier::Baseline && (e.optimized || !is_large_fn)
                 })
         } else {
             None
         };
-        let is_baseline = jit_entry.is_some_and(|e| e.tier == JitCodeTier::Baseline);
         let entry_ptr = jit_entry
             .and_then(|e| e.compiled.as_ref())
             .map_or(std::ptr::null(), |c| c.entry_ptr());
@@ -6835,7 +6837,7 @@ impl Vm {
         } else {
             std::ptr::null()
         };
-        let construct_fn_ptr = if !proto.is_arrow && !has_new_target && !is_baseline {
+        let construct_fn_ptr = if !proto.is_arrow && !has_new_target {
             entry_ptr
         } else {
             std::ptr::null()

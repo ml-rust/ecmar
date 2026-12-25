@@ -7117,6 +7117,35 @@ impl Vm {
         res
     }
 
+    /// Handles an exception thrown inside a direct-called JIT child that has an active
+    /// `try`/`catch`/`finally` handler on its `try_stack`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn resume_direct_child_error(
+        &mut self,
+        top: usize,
+        reg_count: usize,
+        this_val: JsValue,
+        err: EcmaError,
+    ) -> EcmaResult<JsValue> {
+        if let Some(f) = self.frames.get_mut(top) {
+            f.flags &= !crate::vm::FRAME_JIT;
+            f.reg_count = reg_count;
+            f.this_val = this_val;
+        }
+        let caught = self.handle_exception(top, &err)?;
+        if !caught {
+            let _ = self.pop_frame();
+            return Err(err);
+        }
+        let res = self.run_frame_loop(top).map(|exit| match exit {
+            FrameExit::Return(v) => v,
+            FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
+            FrameExit::SuspendedYield { value, .. } => value,
+        });
+        let _ = self.pop_frame();
+        res
+    }
+
     /// Lazily allocates the persistent `Box<JitContext>` owned by `Vm` and caches `typeof_bits`.
     #[cfg(feature = "jit")]
     #[inline]

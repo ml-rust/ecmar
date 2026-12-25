@@ -5335,7 +5335,8 @@ fn emit_op(
         OpCode::SuperCallSpread { dst, .. } => {
             emit_single_op_fallback(builder, state, pc, Some(dst))
         }
-        OpCode::PushTry { .. } | OpCode::PopTry | OpCode::EndFinally { .. } => {
+        OpCode::PushTry { .. } | OpCode::PopTry => runtime_ops::emit_try_op(builder, state, op),
+        OpCode::EndFinally { .. } => {
             let frame_idx_v = builder.ins().load(
                 state.ptr_ty,
                 MemFlagsData::trusted(),
@@ -5351,11 +5352,7 @@ fn emit_op(
             state.jump_deopt(builder, pc);
             builder.switch_to_block(real_bb);
             builder.seal_block(real_bb);
-            if matches!(op, OpCode::EndFinally { .. }) {
-                emit_single_op_fallback(builder, state, pc, None)
-            } else {
-                runtime_ops::emit_try_op(builder, state, op)
-            }
+            emit_single_op_fallback(builder, state, pc, None)
         }
         OpCode::PrepareIndexKey { obj, key } => {
             if state.find_active_hoisted_ta(obj).is_some()
