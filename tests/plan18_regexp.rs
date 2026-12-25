@@ -334,3 +334,110 @@ fn fast_ascii_char_class_and_byte_capture() -> EcmaResult<()> {
         "false|true|1:<|&<`'|borderTopLeftRadius|ab-C|abC|false|-z:null|-z,z,3,5,z|x:3|-b:b:5|trailing-",
     )
 }
+
+#[test]
+fn fast_bracket_class_non_ascii_whitespace_and_mixed_s() -> EcmaResult<()> {
+    let src = r#"
+        const e1 = /[\xA0a]+$/.exec("b\u00a0");
+        const e2 = /[\u3000]/.exec("a\u3000b");
+        [
+            /[\u00A0a]/.test("\u00a0"),
+            /^[\u00A0 ]+$/.test("\u00a0 "),
+            e1 ? e1.index + ":" + e1[0].charCodeAt(0).toString(16) : "null",
+            "x\u00a0".replace(/[\u00a0]/g, "&nbsp;"),
+            "\u00a0a\u00a0".replace(/[\u00a0\u3000]/g, "_"),
+            "\u2028x\u2029".replace(/[\u2028\u2029]/g, "!"),
+            /[\u2028\u2029]/.test("\u2028"),
+            /[\ufeff]/.test("\ufeff"),
+            e2 ? e2.index : -1,
+            /[\sa]/.test("\u00a0"),
+            /[\sa]/.test("a"),
+            /[\sa]/.test("b"),
+            "a\u00a0b".replace(/[\sa]/g, "_"),
+            /[\s_]/.test("_"),
+            /[\s_]/.test("\u3000"),
+            /[\s\uFEFF\xA0]/.test("\u2028"),
+            /[\u00a0\s]/.test("\u2028"),
+            /[\u00a0\s]/.test("\u00a0"),
+            /[\u00a0\s]/.test("a"),
+        ].join("|");
+    "#;
+    assert_eval_str(
+        src,
+        "true|true|1:a0|x&nbsp;|_a_|!x!|true|true|1|true|true|false|__b|true|true|true|true|true|false",
+    )
+}
+
+#[test]
+fn fast_matchers_unicode_and_ignore_case_equivalence() -> EcmaResult<()> {
+    let src = r#"
+        const stickyAlt = /foo|bar/y;
+        stickyAlt.lastIndex = 1;
+        const sa = stickyAlt.test("xbar");
+        const saLi = stickyAlt.lastIndex;
+
+        const stickyEnd = /^s+|s+$/y;
+        stickyEnd.lastIndex = 1;
+        const se = stickyEnd.test("xs");
+
+        const stickyCap = /-([a-z])/y;
+        stickyCap.lastIndex = 1;
+        const sc = stickyCap.exec("x-z");
+
+        [
+            // StartAltEnd
+            "ssx".replace(/^s+|s+$/g, "_"),
+            "\u017fx".replace(/^s+|s+$/gi, "_"),
+            "\u017fx".replace(/^s+|s+$/giu, "_"),
+            "\u017fx".replace(/^s+|s+$/giv, "_"),
+            "x\u017f".replace(/^s+|s+$/giu, "_"),
+            "s\ns".replace(/^s+|s+$/gm, "_"),
+            /^s+|s+$/y.test("s"),
+            se,
+            // EndAnchored
+            /k+$/i.test("x\u212a"),
+            /k+$/iu.test("x\u212a"),
+            /k+$/iv.test("x\u212a"),
+            /k+$/iu.exec("x\u212a").index,
+            /k+$/i.test("xK"),
+            /k+$/m.test("k\na"),
+            /k+$/.test("k\na"),
+            /k+$/.test("\ud83d\ude00k"),
+            /k+$/.test("\ud83d\ude00"),
+            // StartAltEscapedEnd
+            "\u017fx".replace(/^s+|((?:^|[^\\])(?:\\.)*)s+$/gi, "$1"),
+            "\u017fx".replace(/^s+|((?:^|[^\\])(?:\\.)*)s+$/giu, "$1"),
+            "x\u017f".replace(/^s+|((?:^|[^\\])(?:\\.)*)s+$/giv, "$1"),
+            "a\ns".replace(/^s+|((?:^|[^\\])(?:\\.)*)s+$/gs, "$1"),
+            "a\\s".replace(/^s+|((?:^|[^\\])(?:\\.)*)s+$/g, "$1"),
+            // LiteralAlt
+            /script/i.test("\u017fcript"),
+            /script/iu.test("\u017fcript"),
+            /script/iv.test("\u017fcript"),
+            /foo|bar/i.test("xBAR"),
+            sa,
+            saLi,
+            /^foo|^bar/m.test("x\nbar"),
+            /foo|bar/.exec("\ud83d\ude00\u00a0bar").index,
+            // AsciiCharClass
+            /[a-z]/i.test("\u017f"),
+            /[a-z]/i.test("\u212a"),
+            /[a-z]/iu.test("\u017f"),
+            /[a-z]/iu.test("\u212a"),
+            /[a-z]/iv.test("\u017f"),
+            /[a-z]/iv.test("\u212a"),
+            /[a-z]/.test("\u2028\u2029\ufeff\u3000\u00a0\ud83d\ude00"),
+            "a\u00a0B\ud83d\ude00".replace(/[a-z]/gi, "_"),
+            // AsciiBytePlusClassCapture
+            "-\u017f".replace(/-([a-z])/gi, "$1"),
+            "-\u017f".replace(/-([a-z])/giu, "$1"),
+            "-\u212a".replace(/-([a-z])/giv, "$1"),
+            "-B".replace(/-([a-z])/gi, "$1"),
+            sc ? sc[1] : "null",
+        ].join("|");
+    "#;
+    assert_eval_str(
+        src,
+        "_x|\u{017f}x|_x|_x|x_|_\n_|true|true|false|true|true|1|true|true|false|true|false|\u{017f}x|x|x|a\n|a\\s|false|true|true|true|true|4|true|3|false|false|true|true|true|true|false|_\u{00a0}_😀|-\u{017f}|\u{017f}|\u{212a}|B|z",
+    )
+}

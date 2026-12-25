@@ -403,6 +403,8 @@ fn parse_bracket_class(source: &str, pos: usize, ignore_case: bool) -> Option<(F
                 && lo < 0x80
             {
                 ascii_bitmap_set(&mut bits, lo, ignore_case);
+            } else if !has_s {
+                return None;
             }
             any = true;
             p = after_lo;
@@ -560,7 +562,8 @@ impl FastMatcher {
         unicode: bool,
         unicode_sets: bool,
     ) -> Option<Self> {
-        if unicode_sets {
+        // In unicode mode with `i`, non-ASCII characters (`ſ`, `K`) fold to ASCII.
+        if unicode_sets || (ignore_case && unicode) {
             return None;
         }
         let bytes = source.as_bytes();
@@ -608,10 +611,6 @@ impl FastMatcher {
             {
                 return Some(Self::EndAnchored { class, min });
             }
-        }
-        // In unicode mode with `i`, non-ASCII characters (`ſ`, `K`) fold to ASCII.
-        if ignore_case && unicode {
-            return None;
         }
         if let Some((FastClass::Ascii(bits), end)) = parse_bracket_class(source, 0, ignore_case)
             && end == bytes.len()
@@ -1778,6 +1777,222 @@ mod tests {
             ),
             "2,3|0|0,1,2|1,2"
         );
+    }
+
+    #[test]
+    fn fast_matcher_matches_regexr_across_variants_flags_and_offsets() {
+        use super::{FastMatch, FastMatcher};
+        use crate::builtins::date_symbol_regex::{
+            alloc_regexp, captures_from_offset, extract_regexp,
+        };
+
+        // Rejected patterns: non-ASCII bracket classes, mixed `\s`, `/iu`, `/v`.
+        let rejected: &[(&str, bool, bool, bool, bool, bool, bool)] = &[
+            (r"[\u00a0]", false, false, false, false, false, false),
+            (r"[\xA0a]", false, false, false, false, false, false),
+            (r"[\u2028\u2029]", false, false, false, false, false, false),
+            (r"[\u00a0\u3000]", false, false, false, false, false, false),
+            (r"[\u00a0\s]", false, false, false, false, false, false),
+            (r"[\sa]", false, false, false, false, false, false),
+            (r"[\s_]", false, false, false, false, false, false),
+            (r"[a-z]", true, false, false, false, true, false),
+            (r"^s+|s+$", true, false, false, false, true, false),
+            (r"k+$", true, false, false, false, true, false),
+            (
+                r"^s+|((?:^|[^\\])(?:\\.)*)s+$",
+                true,
+                false,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (r"-([a-z])", true, false, false, false, true, false),
+            (r"foo|bar", true, false, false, false, true, false),
+            (r"[a-z]", false, false, false, false, false, true),
+        ];
+        for &(src, i, m, s, y, u, v) in rejected {
+            assert!(
+                FastMatcher::compile(src, i, m, s, y, u, v).is_none(),
+                "expected None for /{src}/ (i={i} m={m} s={s} y={y} u={u} v={v})"
+            );
+        }
+
+        // Verify each FastMatcher variant is actually exercised.
+        assert!(matches!(
+            FastMatcher::compile(
+                r"^[\s\uFEFF\xA0]+|[\s\uFEFF\xA0]+$",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(FastMatcher::StartAltEnd { .. })
+        ));
+        assert!(matches!(
+            FastMatcher::compile(
+                r"^[\x20\t\r\n\f]+|((?:^|[^\\])(?:\\.)*)[\x20\t\r\n\f]+$",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(FastMatcher::StartAltEscapedEnd { .. })
+        ));
+        assert!(matches!(
+            FastMatcher::compile(r"k+$", false, false, false, false, false, false),
+            Some(FastMatcher::EndAnchored { .. })
+        ));
+        assert!(matches!(
+            FastMatcher::compile(r"foo|bar", false, false, false, false, false, false),
+            Some(FastMatcher::LiteralAlt { .. })
+        ));
+        assert!(matches!(
+            FastMatcher::compile(r"[a-z]", false, false, false, false, false, false),
+            Some(FastMatcher::AsciiCharClass { .. })
+        ));
+        assert!(matches!(
+            FastMatcher::compile(r"-([a-z])", false, false, false, false, false, false),
+            Some(FastMatcher::AsciiBytePlusClassCapture { .. })
+        ));
+
+        let patterns = [
+            r"^\s+|\s+$",
+            r"^[\s\uFEFF\xA0]+|[\s\uFEFF\xA0]+$",
+            r"^s+|s+$",
+            r#"^['"]+|['"]+$"#,
+            r"^-+|-+$",
+            r"^[\x20\t\r\n\f]+|((?:^|[^\\])(?:\\.)*)[\x20\t\r\n\f]+$",
+            r"^s+|((?:^|[^\\])(?:\\.)*)s+$",
+            r"\s+$",
+            r"k+$",
+            r"[a-z]+$",
+            r"foo|bar",
+            r"^-ms-",
+            r"<script|<style|<link",
+            r"ab|abc",
+            r"[a-z]",
+            r#"[&<>"'=]"#,
+            r"[0-9a-f]",
+            r"-([a-z])",
+            r"\\([a-z0-9])",
+        ];
+
+        let flag_sets: &[(&str, bool, bool, bool, bool, bool, bool)] = &[
+            ("", false, false, false, false, false, false),
+            ("i", true, false, false, false, false, false),
+            ("m", false, true, false, false, false, false),
+            ("s", false, false, true, false, false, false),
+            ("y", false, false, false, true, false, false),
+            ("u", false, false, false, false, true, false),
+            ("iu", true, false, false, false, true, false),
+            ("iv", true, false, false, false, false, true),
+            ("v", false, false, false, false, false, true),
+        ];
+
+        let inputs = [
+            "",
+            "abc",
+            "   ",
+            "  abc  ",
+            "\t\n\r\x0C\x0B ",
+            "\u{00a0}",
+            " \u{00a0}a\u{00a0} ",
+            "\u{feff}hello\u{00a0}",
+            "\u{2028}x\u{2029}",
+            "\u{3000}hi\u{3000}",
+            "\u{017f}",
+            "\u{017f}cript",
+            "-\u{017f}",
+            "\u{212a}",
+            "x\u{212a}",
+            "😀",
+            "😀\u{00a0}bar",
+            "a😀k",
+            "a\\ ",
+            "a\\\\ ",
+            "\\s",
+            "a\\s",
+            "a-b-C",
+            "<STYLE>x",
+            "a\nb\nbar",
+        ];
+
+        let mut realm = Realm::new().expect("realm init");
+        let mut fast_spans = Vec::new();
+        for &src in &patterns {
+            for &(flags, i, m, s, y, u, v) in flag_sets {
+                let Some(fm) = FastMatcher::compile(src, i, m, s, y, u, v) else {
+                    continue;
+                };
+                let rx_val = alloc_regexp(realm.vm_mut(), src, flags).expect("alloc_regexp");
+                let (rx, _, _, _) = extract_regexp(realm.vm(), rx_val)
+                    .expect("extract_regexp")
+                    .expect("regexp handle");
+
+                let is_start_alt_end = matches!(
+                    fm,
+                    FastMatcher::StartAltEnd { .. } | FastMatcher::StartAltEscapedEnd { .. }
+                );
+                for &input in &inputs {
+                    if i && !u && !v && (input.contains('\u{017f}') || input.contains('\u{212a}')) {
+                        // `regexr` currently folds U+017F/U+212A without `/u` (fixed in Plan 18b item 3e).
+                        continue;
+                    }
+                    let starts: Vec<usize> = if is_start_alt_end {
+                        // `regexr` currently misses the second alternative of `/^A|B$/` at
+                        // `start > 0` (fixed in Plan 18b item 3d); compare at `start == 0` here.
+                        vec![0]
+                    } else {
+                        input
+                            .char_indices()
+                            .map(|(idx, _)| idx)
+                            .chain(std::iter::once(input.len()))
+                            .collect()
+                    };
+                    for start in starts {
+                        fast_spans.clear();
+                        let res = fm.match_into(input, start, y, true, &mut fast_spans);
+                        if matches!(res, FastMatch::Fallback) {
+                            continue;
+                        }
+                        let ref_caps = captures_from_offset(&rx, input, start, y)
+                            .expect("regexr captures_from_offset")
+                            .filter(|(caps, base)| {
+                                !y || caps.get(0).is_some_and(|m| base + m.start() == start)
+                            });
+                        match (res, ref_caps) {
+                            (FastMatch::NoMatch, None) => {}
+                            (FastMatch::Matched, Some((caps, base))) => {
+                                let expected: Vec<Option<(usize, usize)>> = (0..caps.len())
+                                    .map(|g| {
+                                        caps.get(g)
+                                            .map(|mat| (base + mat.start(), base + mat.end()))
+                                    })
+                                    .collect();
+                                assert_eq!(
+                                    fast_spans, expected,
+                                    "span mismatch for /{src}/{flags} on {input:?} at {start}"
+                                );
+                            }
+                            (FastMatch::Matched, None) => panic!(
+                                "FastMatcher matched {fast_spans:?} but regexr returned None for /{src}/{flags} on {input:?} at {start}"
+                            ),
+                            (FastMatch::NoMatch, Some((caps, base))) => panic!(
+                                "FastMatcher returned NoMatch but regexr matched {:?} for /{src}/{flags} on {input:?} at {start}",
+                                caps.get(0)
+                                    .map(|mat| (base + mat.start(), base + mat.end()))
+                            ),
+                            (FastMatch::Fallback, _) => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
