@@ -1244,6 +1244,8 @@ pub struct FunctionProto {
     pub eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
     /// Exact source text for dynamic functions (`CreateDynamicFunction` `toString`).
     pub source_text: Option<Box<str>>,
+    /// Cached child `proto_id`s referenced by `OpCode::MakeClosure` in `code`.
+    pub child_protos: Box<[u32]>,
 }
 
 pub(crate) static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCode>>> =
@@ -1293,6 +1295,7 @@ impl Default for FunctionProto {
             eval_lex_names: Vec::new(),
             eval_class_env: None,
             source_text: None,
+            child_protos: Box::new([]),
         }
     }
 }
@@ -1564,6 +1567,7 @@ impl FunctionProto {
             eval_lex_names: Vec::new(),
             eval_class_env: None,
             source_text: self.source_text.clone(),
+            child_protos: Box::new([]),
         }
     }
 
@@ -1844,6 +1848,18 @@ impl FunctionProto {
         self.eval_class_env = None;
         self.ic_gc_epoch = 0;
         self.has_ic_handles = false;
+        self.child_protos = Box::new([]);
+    }
+
+    /// Recomputes `child_protos` from `OpCode::MakeClosure` instructions in `code`.
+    pub fn refresh_child_protos(&mut self) {
+        let mut children = Vec::new();
+        for op in self.code.iter() {
+            if let OpCode::MakeClosure { proto_id, .. } = *op {
+                children.push(proto_id);
+            }
+        }
+        self.child_protos = children.into_boxed_slice();
     }
 
     /// Clears all weak heap-handle inline cache entries on this prototype and updates

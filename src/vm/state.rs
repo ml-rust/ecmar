@@ -2940,14 +2940,15 @@ impl Vm {
         if self.free_protos.is_empty() {
             let base_id = self.protos.len() as u32;
             let count = new_protos.len() as u32;
-            if base_id > 0 {
-                for proto in new_protos.iter_mut() {
+            for proto in new_protos.iter_mut() {
+                if base_id > 0 {
                     for op in std::sync::Arc::make_mut(&mut proto.code) {
                         if let OpCode::MakeClosure { proto_id, .. } = op {
                             *proto_id = proto_id.saturating_add(base_id);
                         }
                     }
                 }
+                proto.refresh_child_protos();
             }
             self.protos.append(new_protos);
             let needed = self.protos.len();
@@ -2990,6 +2991,7 @@ impl Vm {
                         *proto_id = mapped;
                     }
                 }
+                proto.refresh_child_protos();
             }
             self.sync_proto_external_bytes(pid as usize);
         }
@@ -3041,6 +3043,7 @@ impl Vm {
             slot.observes_lexical_this = compiled.observes_lexical_this;
             slot.call_flags = compiled.call_flags;
             slot.lazy_body = None;
+            slot.refresh_child_protos();
             slot.sync_call_flags();
         }
         self.sync_proto_external_bytes(proto_id as usize);
@@ -9601,11 +9604,8 @@ impl Vm {
                 // Transitive closure over nested `MakeClosure` references in live protos.
                 while let Some(pid) = proto_stack.pop() {
                     if let Some(proto) = protos.get(pid as usize) {
-                        for op in proto.code.iter() {
-                            if let OpCode::MakeClosure {
-                                proto_id: child, ..
-                            } = *op
-                                && let Some(flag) = live_protos.get_mut(child as usize)
+                        for &child in proto.child_protos.iter() {
+                            if let Some(flag) = live_protos.get_mut(child as usize)
                                 && !*flag
                             {
                                 *flag = true;
