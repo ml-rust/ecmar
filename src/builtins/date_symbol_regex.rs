@@ -4811,6 +4811,7 @@ fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult
     let mut has_operand = false;
     let mut mode: Option<char> = None; // Some('&') or Some('-')
     let mut expect_operand = false;
+    let mut prev_was_range = false;
     while *i < chars.len() {
         let ch = chars[*i];
         match ch {
@@ -4832,6 +4833,7 @@ fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult
                 validate_unicode_sets_class_body(chars, i)?;
                 has_operand = true;
                 expect_operand = false;
+                prev_was_range = false;
             }
             '\\' => {
                 let Some((next, _is_cc)) = consume_class_atom(chars, *i) else {
@@ -4842,6 +4844,7 @@ fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult
                 *i = next;
                 has_operand = true;
                 expect_operand = false;
+                prev_was_range = false;
             }
             '-' => {
                 if chars.get(*i + 1) == Some(&'-') {
@@ -4856,9 +4859,10 @@ fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult
                     }
                     mode = Some('-');
                     expect_operand = true;
+                    prev_was_range = false;
                     *i += 2;
                 } else {
-                    if !has_operand || expect_operand || mode.is_some() {
+                    if !has_operand || expect_operand || mode.is_some() || prev_was_range {
                         return Err(EcmaError::SyntaxError(
                             "Invalid RegExp: invalid '-' in character class with v flag".into(),
                         ));
@@ -4877,6 +4881,7 @@ fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult
                     *i = after_second;
                     has_operand = true;
                     expect_operand = false;
+                    prev_was_range = true;
                 }
             }
             '&' if chars.get(*i + 1) == Some(&'&') => {
@@ -4891,6 +4896,7 @@ fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult
                 }
                 mode = Some('&');
                 expect_operand = true;
+                prev_was_range = false;
                 *i += 2;
             }
             _ => {
@@ -4902,6 +4908,7 @@ fn validate_unicode_sets_class_body(chars: &[char], i: &mut usize) -> EcmaResult
                 *i += 1;
                 has_operand = true;
                 expect_operand = false;
+                prev_was_range = false;
             }
         }
     }

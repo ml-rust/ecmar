@@ -5412,3 +5412,41 @@ fn global_this_proxy_allows_var_and_function_declarations() -> ecmar::EcmaResult
     assert_eq!(trap_realm.format_value(out), "7,2");
     Ok(())
 }
+
+#[test]
+fn regexp_v_flag_dash_after_range_syntax_error() -> ecmar::EcmaResult<()> {
+    let mut realm = Realm::new()?;
+
+    for src in [
+        r"/[a-z-]/v",
+        r"new RegExp('[a-z-]', 'v')",
+        r"/[a-z-_]/v",
+        r"new RegExp('[a-z-_]', 'v')",
+        r"/[\cA-\cZ-_]/v",
+        r"new RegExp('[\\cA-\\cZ-_]', 'v')",
+    ] {
+        let res = realm.eval(src);
+        assert!(
+            matches!(res, Err(ecmar::EcmaError::SyntaxError(_))),
+            "expected SyntaxError for {src}, got {res:?}"
+        );
+    }
+
+    for src in [
+        r"/[a-z\-_]/v",
+        r"new RegExp('[a-z\\-_]', 'v')",
+        r"/[a-z--[b]]/v",
+        r"new RegExp('[a-z--[b]]', 'v')",
+        r"/[a-z0-9]/v",
+        r"new RegExp('[a-z0-9]', 'v')",
+        r"/[a-z-_]/u",
+        r"new RegExp('[a-z-_]', 'u')",
+        r"/[a-z-_]/",
+        r"new RegExp('[a-z-_]')",
+    ] {
+        let res = realm.eval(src);
+        assert!(res.is_ok(), "expected {src} to succeed, got {res:?}");
+    }
+
+    Ok(())
+}
