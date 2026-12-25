@@ -34,7 +34,10 @@ pub(super) struct ParserCtx {
 /// Recursive-descent and Pratt parser producing an AST [`Program`].
 pub struct Parser {
     pub(super) tokens: Vec<Token>,
+    pub(super) matching_delim: Vec<u32>,
+    pub(super) next_legacy_octal: Vec<u32>,
     pub(super) pos: usize,
+    pub(super) step_count: usize,
     pub(super) depth: usize,
     pub(super) is_module: bool,
     pub(super) is_strict: bool,
@@ -56,9 +59,66 @@ pub struct Parser {
 impl Parser {
     /// Creates a parser from a pre-tokenized stream.
     pub fn new(tokens: Vec<Token>) -> Self {
+        let n = tokens.len();
+        let mut matching_delim = vec![u32::MAX; n];
+        let mut next_legacy_octal = vec![u32::MAX; n];
+        let mut stack: Vec<(usize, u8)> = Vec::new();
+        let mut next_octal_fill = 0usize;
+        for (i, tok) in tokens.iter().enumerate() {
+            if tok.has_legacy_octal {
+                next_legacy_octal[next_octal_fill..=i].fill(i as u32);
+                next_octal_fill = i + 1;
+            }
+            match &tok.kind {
+                TokenKind::LParen => stack.push((i, 0)),
+                TokenKind::LBracket => stack.push((i, 1)),
+                TokenKind::LBrace => stack.push((i, 2)),
+                TokenKind::TemplateHead { .. } => stack.push((i, 3)),
+                TokenKind::RParen => {
+                    if let Some(&(open, 0)) = stack.last() {
+                        stack.pop();
+                        matching_delim[open] = i as u32;
+                        matching_delim[i] = open as u32;
+                    }
+                }
+                TokenKind::RBracket => {
+                    if let Some(&(open, 1)) = stack.last() {
+                        stack.pop();
+                        matching_delim[open] = i as u32;
+                        matching_delim[i] = open as u32;
+                    }
+                }
+                TokenKind::RBrace => {
+                    if let Some(&(open, 2)) = stack.last() {
+                        stack.pop();
+                        matching_delim[open] = i as u32;
+                        matching_delim[i] = open as u32;
+                    }
+                }
+                TokenKind::TemplateMiddle { .. } => {
+                    if let Some(&(open, 3)) = stack.last() {
+                        stack.pop();
+                        matching_delim[open] = i as u32;
+                        matching_delim[i] = open as u32;
+                        stack.push((i, 3));
+                    }
+                }
+                TokenKind::TemplateTail { .. } => {
+                    if let Some(&(open, 3)) = stack.last() {
+                        stack.pop();
+                        matching_delim[open] = i as u32;
+                        matching_delim[i] = open as u32;
+                    }
+                }
+                _ => {}
+            }
+        }
         Self {
             tokens,
+            matching_delim,
+            next_legacy_octal,
             pos: 0,
+            step_count: 0,
             depth: 0,
             is_module: false,
             is_strict: false,
@@ -339,6 +399,15 @@ impl Parser {
         parser.parse_program(false)
     }
 
+    #[doc(hidden)]
+    pub fn parse_source_step_count_for_test(source: &str) -> EcmaResult<(usize, usize)> {
+        let tokens = Lexer::new(source).tokenize()?;
+        let token_count = tokens.len();
+        let mut parser = Self::new(tokens);
+        parser.parse_program(false)?;
+        Ok((token_count, parser.step_count))
+    }
+
     /// Lexes and parses direct `eval` source using the caller frame's static context.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn parse_direct_eval_source(
@@ -426,10 +495,11 @@ impl Parser {
     }
 
     fn check_legacy_octal_in_range(&self, start: usize, end: usize) -> EcmaResult<()> {
-        if self
-            .tokens
-            .get(start..end)
-            .is_some_and(|slice| slice.iter().any(|t| t.has_legacy_octal))
+        if start < end
+            && self
+                .next_legacy_octal
+                .get(start)
+                .is_some_and(|&idx| (idx as usize) < end)
         {
             return Err(EcmaError::SyntaxError(
                 "Octal literals and octal/non-octal escape sequences are not allowed in strict mode"
@@ -526,6 +596,7 @@ impl Parser {
     }
 
     pub(super) fn advance(&mut self) -> &TokenKind {
+        self.step_count += 1;
         let idx = self.pos;
         if self.pos < self.tokens.len() {
             self.pos += 1;
@@ -1733,7 +1804,7 @@ impl Parser {
                 ));
             }
             self.validate_assign_target(&init_expr)?;
-            Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
+            self.check_lhs_rest_trailing_comma(lhs_start, lhs_end)?;
             let iterable = self.parse_assign_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
@@ -1741,7 +1812,7 @@ impl Parser {
         }
         if self.eat(&TokenKind::In) {
             self.validate_assign_target(&init_expr)?;
-            Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..lhs_end])?;
+            self.check_lhs_rest_trailing_comma(lhs_start, lhs_end)?;
             let object = self.parse_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;

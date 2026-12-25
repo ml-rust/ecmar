@@ -43,76 +43,86 @@ fn format_js_number_key(f: f64) -> String {
     format!("{f}")
 }
 
-fn skip_expr_until(tokens: &[Token], i: &mut usize, stop_at_comma: bool, close: &TokenKind) {
-    let mut depth_paren = 0usize;
-    let mut depth_brack = 0usize;
-    let mut depth_brace = 0usize;
-    while *i < tokens.len() {
+fn skip_expr_until(
+    tokens: &[Token],
+    matching_delim: &[u32],
+    i: &mut usize,
+    end: usize,
+    stop_at_comma: bool,
+    close: &TokenKind,
+) {
+    while *i < end {
         let kind = &tokens[*i].kind;
-        if depth_paren == 0
-            && depth_brack == 0
-            && depth_brace == 0
-            && (kind == close || (stop_at_comma && matches!(kind, TokenKind::Comma)))
-        {
+        if kind == close || (stop_at_comma && matches!(kind, TokenKind::Comma)) {
             break;
         }
         match kind {
-            TokenKind::LParen => depth_paren += 1,
-            TokenKind::RParen => depth_paren = depth_paren.saturating_sub(1),
-            TokenKind::LBracket => depth_brack += 1,
-            TokenKind::RBracket => depth_brack = depth_brack.saturating_sub(1),
-            TokenKind::LBrace => depth_brace += 1,
-            TokenKind::RBrace => depth_brace = depth_brace.saturating_sub(1),
-            _ => {}
+            TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::LBrace
+            | TokenKind::TemplateHead { .. }
+            | TokenKind::TemplateMiddle { .. } => {
+                let m = matching_delim[*i];
+                if m != u32::MAX && (m as usize) < end {
+                    *i = m as usize + 1;
+                } else {
+                    *i = end;
+                }
+            }
+            _ => *i += 1,
         }
-        *i += 1;
     }
 }
 
-fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
-    let Some(tok) = tokens.get(*i) else {
+fn scan_pattern_tokens(
+    tokens: &[Token],
+    matching_delim: &[u32],
+    i: &mut usize,
+    end: usize,
+) -> EcmaResult<()> {
+    if *i >= end {
         return Ok(());
-    };
-    match &tok.kind {
+    }
+    match &tokens[*i].kind {
         TokenKind::LBracket => {
             *i += 1;
-            while *i < tokens.len() && !matches!(tokens[*i].kind, TokenKind::RBracket) {
+            while *i < end && !matches!(tokens[*i].kind, TokenKind::RBracket) {
                 if matches!(tokens[*i].kind, TokenKind::Comma) {
                     *i += 1;
                     continue;
                 }
                 if matches!(tokens[*i].kind, TokenKind::Ellipsis) {
                     *i += 1;
-                    scan_pattern_tokens(tokens, i)?;
-                    skip_expr_until(tokens, i, true, &TokenKind::RBracket);
-                    if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Comma) {
+                    scan_pattern_tokens(tokens, matching_delim, i, end)?;
+                    skip_expr_until(tokens, matching_delim, i, end, true, &TokenKind::RBracket);
+                    if *i < end && matches!(tokens[*i].kind, TokenKind::Comma) {
                         return Err(EcmaError::SyntaxError(
                             "Rest element must not have a trailing comma".into(),
                         ));
                     }
                     break;
                 }
-                scan_pattern_tokens(tokens, i)?;
-                skip_expr_until(tokens, i, true, &TokenKind::RBracket);
-                if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Comma) {
+                scan_pattern_tokens(tokens, matching_delim, i, end)?;
+                skip_expr_until(tokens, matching_delim, i, end, true, &TokenKind::RBracket);
+                if *i < end && matches!(tokens[*i].kind, TokenKind::Comma) {
                     *i += 1;
                 }
             }
-            if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RBracket) {
+            if *i < end && matches!(tokens[*i].kind, TokenKind::RBracket) {
                 *i += 1;
             }
         }
         TokenKind::LBrace => {
             *i += 1;
-            while *i < tokens.len() && !matches!(tokens[*i].kind, TokenKind::RBrace) {
+            while *i < end && !matches!(tokens[*i].kind, TokenKind::RBrace) {
                 if matches!(tokens[*i].kind, TokenKind::Comma) {
                     *i += 1;
                     continue;
                 }
                 if matches!(tokens[*i].kind, TokenKind::Ellipsis) {
                     *i += 1;
-                    skip_expr_until(tokens, i, true, &TokenKind::RBrace);
-                    if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Comma) {
+                    skip_expr_until(tokens, matching_delim, i, end, true, &TokenKind::RBrace);
+                    if *i < end && matches!(tokens[*i].kind, TokenKind::Comma) {
                         return Err(EcmaError::SyntaxError(
                             "Rest element must not have a trailing comma".into(),
                         ));
@@ -121,72 +131,76 @@ fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
                 }
                 if matches!(tokens[*i].kind, TokenKind::LBracket) {
                     *i += 1;
-                    skip_expr_until(tokens, i, false, &TokenKind::RBracket);
-                    if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RBracket) {
+                    skip_expr_until(tokens, matching_delim, i, end, false, &TokenKind::RBracket);
+                    if *i < end && matches!(tokens[*i].kind, TokenKind::RBracket) {
                         *i += 1;
                     }
                 } else {
                     *i += 1;
                 }
-                if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Colon) {
+                if *i < end && matches!(tokens[*i].kind, TokenKind::Colon) {
                     *i += 1;
-                    scan_pattern_tokens(tokens, i)?;
+                    scan_pattern_tokens(tokens, matching_delim, i, end)?;
                 }
-                skip_expr_until(tokens, i, true, &TokenKind::RBrace);
-                if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::Comma) {
+                skip_expr_until(tokens, matching_delim, i, end, true, &TokenKind::RBrace);
+                if *i < end && matches!(tokens[*i].kind, TokenKind::Comma) {
                     *i += 1;
                 }
             }
-            if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RBrace) {
+            if *i < end && matches!(tokens[*i].kind, TokenKind::RBrace) {
                 *i += 1;
             }
         }
         TokenKind::LParen => {
+            let lparen = *i;
             *i += 1;
-            if let Some(first) = tokens.get(*i) {
+            if *i < end {
+                let first = &tokens[*i];
                 let is_pattern_open = matches!(first.kind, TokenKind::LBrace | TokenKind::LBracket);
-                let mut j = *i;
-                let mut depth_paren = 0usize;
-                let mut depth_brack = 0usize;
-                let mut depth_brace = 0usize;
-                let mut first_eq = false;
-                while j < tokens.len() {
-                    let kind = &tokens[j].kind;
-                    if depth_paren == 0 && depth_brack == 0 && depth_brace == 0 {
-                        if matches!(kind, TokenKind::RParen) {
-                            break;
-                        }
-                        if matches!(kind, TokenKind::Eq) {
-                            first_eq = true;
-                        }
-                    }
-                    match kind {
-                        TokenKind::LParen => depth_paren += 1,
-                        TokenKind::RParen => depth_paren = depth_paren.saturating_sub(1),
-                        TokenKind::LBracket => depth_brack += 1,
-                        TokenKind::RBracket => depth_brack = depth_brack.saturating_sub(1),
-                        TokenKind::LBrace => depth_brace += 1,
-                        TokenKind::RBrace => depth_brace = depth_brace.saturating_sub(1),
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                let is_member_or_call_base = tokens.get(j + 1).is_some_and(|next| {
-                    matches!(
-                        next.kind,
+                let rparen = matching_delim[lparen];
+                let j = if rparen != u32::MAX && (rparen as usize) < end {
+                    rparen as usize
+                } else {
+                    end
+                };
+                let is_member_or_call_base = j + 1 < end
+                    && matches!(
+                        tokens[j + 1].kind,
                         TokenKind::Dot
                             | TokenKind::LBracket
                             | TokenKind::LParen
                             | TokenKind::TemplateNoSub { .. }
                             | TokenKind::TemplateHead { .. }
-                    )
-                });
+                    );
                 if is_member_or_call_base {
                     *i = j;
-                    if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RParen) {
+                    if *i < end && matches!(tokens[*i].kind, TokenKind::RParen) {
                         *i += 1;
                     }
                     return Ok(());
+                }
+                let mut first_eq = false;
+                let mut k = *i;
+                while k < j {
+                    match &tokens[k].kind {
+                        TokenKind::Eq => {
+                            first_eq = true;
+                            break;
+                        }
+                        TokenKind::LParen
+                        | TokenKind::LBracket
+                        | TokenKind::LBrace
+                        | TokenKind::TemplateHead { .. }
+                        | TokenKind::TemplateMiddle { .. } => {
+                            let m = matching_delim[k];
+                            if m != u32::MAX && (m as usize) < j {
+                                k = m as usize + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => k += 1,
+                    }
                 }
                 if first_eq {
                     return Err(EcmaError::SyntaxError(
@@ -194,42 +208,8 @@ fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
                     ));
                 }
                 if is_pattern_open {
-                    let open_tok = &first.kind;
-                    let mut k = *i + 1;
-                    let mut dp = 0usize;
-                    let mut db = 0usize;
-                    let mut dc = 0usize;
-                    while k < j {
-                        match &tokens[k].kind {
-                            TokenKind::LParen => dp += 1,
-                            TokenKind::RParen => dp = dp.saturating_sub(1),
-                            TokenKind::LBracket => db += 1,
-                            TokenKind::RBracket => {
-                                if matches!(open_tok, TokenKind::LBracket)
-                                    && dp == 0
-                                    && db == 0
-                                    && dc == 0
-                                {
-                                    break;
-                                }
-                                db = db.saturating_sub(1);
-                            }
-                            TokenKind::LBrace => dc += 1,
-                            TokenKind::RBrace => {
-                                if matches!(open_tok, TokenKind::LBrace)
-                                    && dp == 0
-                                    && db == 0
-                                    && dc == 0
-                                {
-                                    break;
-                                }
-                                dc = dc.saturating_sub(1);
-                            }
-                            _ => {}
-                        }
-                        k += 1;
-                    }
-                    if k + 1 == j {
+                    let m = matching_delim[*i];
+                    if m != u32::MAX && (m as usize) + 1 == j {
                         return Err(EcmaError::SyntaxError(
                             "Invalid destructuring assignment target".into(),
                         ));
@@ -237,7 +217,7 @@ fn scan_pattern_tokens(tokens: &[Token], i: &mut usize) -> EcmaResult<()> {
                 }
                 *i = j;
             }
-            if *i < tokens.len() && matches!(tokens[*i].kind, TokenKind::RParen) {
+            if *i < end && matches!(tokens[*i].kind, TokenKind::RParen) {
                 *i += 1;
             }
         }
@@ -324,7 +304,7 @@ impl Parser {
             ));
         }
         self.validate_assign_target(&left)?;
-        Self::check_lhs_rest_trailing_comma(&self.tokens[lhs_start..self.pos])?;
+        self.check_lhs_rest_trailing_comma(lhs_start, self.pos)?;
         self.advance();
         let target = Box::new(left);
         let value = Box::new(self.parse_assign_expr()?);
@@ -338,9 +318,9 @@ impl Parser {
     /// Reject trailing commas immediately after rest elements (`[...x,]`, `{...x,}`)
     /// in destructuring assignment target token slices while ignoring default
     /// value initializers and computed property keys.
-    pub(super) fn check_lhs_rest_trailing_comma(tokens: &[Token]) -> EcmaResult<()> {
-        let mut i = 0;
-        scan_pattern_tokens(tokens, &mut i)
+    pub(super) fn check_lhs_rest_trailing_comma(&self, start: usize, end: usize) -> EcmaResult<()> {
+        let mut i = start;
+        scan_pattern_tokens(&self.tokens, &self.matching_delim, &mut i, end)
     }
 
     pub(super) fn validate_assign_target(&self, expr: &Expr) -> EcmaResult<()> {
@@ -447,15 +427,32 @@ impl Parser {
                     is_rest: false,
                 }])
             }
-            TokenKind::LParen => match self.parse_params() {
-                Ok(p)
-                    if matches!(self.peek(), TokenKind::Arrow)
-                        && self.current_line() == self.prev_line() =>
-                {
-                    Some(p)
+            TokenKind::LParen => {
+                let rparen = self.matching_delim[self.pos];
+                let is_arrow = rparen != u32::MAX
+                    && self.tokens.get(rparen as usize + 1).is_some_and(|t| {
+                        t.kind == TokenKind::Arrow
+                            && self.tokens[rparen as usize].span.line == t.span.line
+                    });
+                if !is_arrow {
+                    None
+                } else {
+                    match self.parse_params() {
+                        Ok(p)
+                            if matches!(self.peek(), TokenKind::Arrow)
+                                && self.current_line() == self.prev_line() =>
+                        {
+                            Some(p)
+                        }
+                        Err(e) => {
+                            self.in_async = saved_param_async;
+                            self.in_async_params = saved_param_async_params;
+                            return Err(e);
+                        }
+                        _ => None,
+                    }
                 }
-                _ => None,
-            },
+            }
             _ => None,
         };
         self.in_async = saved_param_async;
@@ -1429,6 +1426,7 @@ impl Parser {
     }
 
     fn parse_object_literal(&mut self) -> EcmaResult<Expr> {
+        let lbrace_pos = self.pos;
         self.expect(&TokenKind::LBrace)?;
         let mut proto_data_count: u8 = 0;
         let props = self.with_allow_in(true, |p| {
@@ -1437,7 +1435,7 @@ impl Parser {
                 if p.eat(&TokenKind::Ellipsis) {
                     props.push(ObjectProp::Spread(p.parse_assign_expr()?));
                 } else {
-                    props.push(p.parse_object_prop(&mut proto_data_count)?);
+                    props.push(p.parse_object_prop(&mut proto_data_count, lbrace_pos)?);
                 }
                 if !p.eat(&TokenKind::Comma) {
                     break;
@@ -1463,7 +1461,11 @@ impl Parser {
         Ok(Expr::Object(props))
     }
 
-    fn parse_object_prop(&mut self, proto_data_count: &mut u8) -> EcmaResult<ObjectProp> {
+    fn parse_object_prop(
+        &mut self,
+        proto_data_count: &mut u8,
+        lbrace_pos: usize,
+    ) -> EcmaResult<ObjectProp> {
         let is_non_modifier_next = |tok: &TokenKind| {
             matches!(
                 tok,
@@ -1623,7 +1625,13 @@ impl Parser {
                 computed: false,
             })
         } else if self.eat(&TokenKind::Eq) {
-            if !is_ident_key || !Self::cover_init_is_assign_target(&self.tokens, self.pos) {
+            if !is_ident_key
+                || !Self::cover_init_is_assign_target(
+                    &self.tokens,
+                    &self.matching_delim,
+                    lbrace_pos,
+                )
+            {
                 return Err(EcmaError::SyntaxError(
                     "Invalid shorthand property initializer".into(),
                 ));
@@ -1691,36 +1699,16 @@ impl Parser {
 
     /// Returns `true` if a `CoverInitializedName` (`{ a = ... }`) inside the current object
     /// literal is followed (at the current or enclosing `{`/`[` level) by `=`, `in`, or `of`.
-    fn cover_init_is_assign_target(tokens: &[Token], start: usize) -> bool {
-        let mut i = start;
-        let mut inner_paren = 0usize;
-        let mut inner_bracket = 0usize;
-        let mut inner_brace = 1usize;
-        while i < tokens.len() && inner_brace > 0 {
-            match tokens[i].kind {
-                TokenKind::LParen => inner_paren += 1,
-                TokenKind::RParen => {
-                    if inner_paren == 0 {
-                        return false;
-                    }
-                    inner_paren -= 1;
-                }
-                TokenKind::LBracket => inner_bracket += 1,
-                TokenKind::RBracket => {
-                    if inner_bracket == 0 {
-                        return false;
-                    }
-                    inner_bracket -= 1;
-                }
-                TokenKind::LBrace => inner_brace += 1,
-                TokenKind::RBrace => inner_brace -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
-        if inner_brace != 0 {
+    fn cover_init_is_assign_target(
+        tokens: &[Token],
+        matching_delim: &[u32],
+        lbrace_pos: usize,
+    ) -> bool {
+        let rbrace = matching_delim[lbrace_pos];
+        if rbrace == u32::MAX {
             return false;
         }
+        let mut i = rbrace as usize + 1;
         while i < tokens.len() {
             match tokens[i].kind {
                 TokenKind::Eq | TokenKind::In | TokenKind::Of => return true,
@@ -1729,38 +1717,24 @@ impl Parser {
                 }
                 TokenKind::Comma => {
                     i += 1;
-                    let mut p = 0usize;
-                    let mut b = 0usize;
-                    let mut c = 0usize;
                     while i < tokens.len() {
                         match tokens[i].kind {
-                            TokenKind::LParen => p += 1,
-                            TokenKind::RParen => {
-                                if p == 0 {
+                            TokenKind::LParen
+                            | TokenKind::LBracket
+                            | TokenKind::LBrace
+                            | TokenKind::TemplateHead { .. }
+                            | TokenKind::TemplateMiddle { .. } => {
+                                let m = matching_delim[i];
+                                if m == u32::MAX {
                                     return false;
                                 }
-                                p -= 1;
+                                i = m as usize + 1;
                             }
-                            TokenKind::LBracket => b += 1,
-                            TokenKind::RBracket => {
-                                if b == 0 {
-                                    break;
-                                }
-                                b -= 1;
-                            }
-                            TokenKind::LBrace => c += 1,
-                            TokenKind::RBrace => {
-                                if c == 0 {
-                                    break;
-                                }
-                                c -= 1;
-                            }
-                            TokenKind::Semi | TokenKind::Eof if p == 0 && b == 0 && c == 0 => {
-                                return false;
-                            }
-                            _ => {}
+                            TokenKind::RParen => return false,
+                            TokenKind::RBracket | TokenKind::RBrace => break,
+                            TokenKind::Semi | TokenKind::Eof => return false,
+                            _ => i += 1,
                         }
-                        i += 1;
                     }
                 }
                 _ => return false,
