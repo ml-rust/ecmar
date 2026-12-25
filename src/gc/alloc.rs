@@ -12,7 +12,9 @@
 use super::block::{BLOCK_BYTES, BLOCK_WORDS, BlockUse, SweepState, block_start};
 use super::collector::{AllocCursor, CellInit, Gc};
 use super::error::GcError;
-use super::header::{CellState, HEADER_WORDS, LARGE_SIZE_CLASS, encode_word0, encode_word1};
+use super::header::{
+    CellState, HEADER_WORDS, LARGE_SIZE_CLASS, encode_word0, encode_word1, word0_state_bits,
+};
 use super::policy::Collection;
 use super::size_class::{NUM_SIZE_CLASSES, SizeClass};
 use super::trace::GcHost;
@@ -208,15 +210,26 @@ impl Gc {
         let Some(scan) = self.space.meta(b).map(|m| u32::from(m.scan)) else {
             return false;
         };
-        let is_free =
-            |gc: &Self, i: u32| gc.arena.state_bits(start + i * w) == CellState::Free.bits();
+        let block = self.arena.slice(start, 0, BLOCK_WORDS);
+        let step = w as usize;
         let mut i = scan;
-        while i < cells && !is_free(self, i) {
+        let mut off = (i * w) as usize;
+        while i < cells
+            && block
+                .get(off)
+                .is_none_or(|&word0| word0_state_bits(word0) != CellState::Free.bits())
+        {
             i += 1;
+            off += step;
         }
         let mut j = i;
-        while j < cells && is_free(self, j) {
+        while j < cells
+            && block
+                .get(off)
+                .is_some_and(|&word0| word0_state_bits(word0) == CellState::Free.bits())
+        {
             j += 1;
+            off += step;
         }
         let mut pushed_new = false;
         if let Some(meta) = self.space.meta_mut(b) {

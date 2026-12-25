@@ -116,6 +116,14 @@ impl BlockMeta {
         self.marks[(g / 64) as usize] & (1u64 << (g % 64)) != 0
     }
 
+    /// Returns the mark bit for block-relative granule `g = rel / GRANULE_WORDS`.
+    #[inline]
+    pub(super) fn is_granule_marked(&self, g: usize) -> bool {
+        self.marks
+            .get(g >> 6)
+            .is_some_and(|&word| word & (1u64 << (g & 63)) != 0)
+    }
+
     /// Sets the mark bit for block-relative word `rel`. Returns `true` if it was clear.
     pub(super) fn set_mark(&mut self, rel: u32) -> bool {
         let g = (rel & (BLOCK_WORDS - 1)) / GRANULE_WORDS;

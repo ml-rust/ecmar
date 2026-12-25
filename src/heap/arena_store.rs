@@ -630,18 +630,23 @@ impl SideTables {
         {
             *slot = 0;
         }
+        const SPARSE_CELL_FLAGS: u8 = CellFlags::HAS_SPARSE_DATA.bits()
+            | CellFlags::DICT_MODE.bits()
+            | CellFlags::HAS_HOST_DATA.bits();
         let mut freed_bytes = 0usize;
+        let mut maybe_sparse = flags.bits() & SPARSE_CELL_FLAGS != 0;
         if let Some(hk) = heap_kind_from_u8(kind) {
             match hk {
                 // Fields live in the arena. Sparse entries are dropped below.
-                HeapKind::Object | HeapKind::Context | HeapKind::Function => {}
-                HeapKind::BigInt => {
-                    if !self.large_bigint_cells.is_empty()
-                        && let Some(b) = self.large_bigint_cells.remove(&cell_offset)
-                    {
-                        freed_bytes =
-                            freed_bytes.saturating_add(large_bigint_side_cost(b.limbs.len()));
+                HeapKind::Object | HeapKind::Context => {}
+                HeapKind::Function => {
+                    maybe_sparse |= !self.fn_realms.is_empty();
+                }
+                HeapKind::String => {
+                    if let Some(s) = self.strings.free(payload_idx) {
+                        freed_bytes = freed_bytes.saturating_add(string_side_cost(&s));
                     }
+                    maybe_sparse = false;
                 }
                 HeapKind::Array => {
                     if !flags.contains(ARRAY_FLAG_INLINE)
@@ -657,20 +662,25 @@ impl SideTables {
                         }
                     }
                 }
-                HeapKind::String => {
-                    if let Some(s) = self.strings.free(payload_idx) {
-                        freed_bytes = freed_bytes.saturating_add(string_side_cost(&s));
+                HeapKind::BigInt => {
+                    if !self.large_bigint_cells.is_empty()
+                        && let Some(b) = self.large_bigint_cells.remove(&cell_offset)
+                    {
+                        freed_bytes =
+                            freed_bytes.saturating_add(large_bigint_side_cost(b.limbs.len()));
                     }
                 }
                 HeapKind::Symbol => {
                     if let Some(sym) = self.symbols.free(payload_idx) {
                         freed_bytes = freed_bytes.saturating_add(symbol_side_cost(&sym));
                     }
+                    maybe_sparse = false;
                 }
                 HeapKind::NativeFn => {
                     if self.native_fns.free(payload_idx).is_some() {
                         freed_bytes = freed_bytes.saturating_add(NATIVE_FN_SIDE_BYTES);
                     }
+                    maybe_sparse |= !self.native_fn_roots.is_empty();
                 }
                 HeapKind::Promise => {
                     if let Some(p) = self.promises.free(payload_idx) {
@@ -725,6 +735,7 @@ impl SideTables {
                     if let Some(buf) = self.shared_array_buffers.free(payload_idx) {
                         freed_bytes = freed_bytes.saturating_add(buf.len());
                     }
+                    maybe_sparse |= !self.sab_max_byte_lengths.is_empty();
                 }
                 HeapKind::TypedArray => {
                     if self.typed_arrays.free(payload_idx).is_some() {
@@ -754,10 +765,7 @@ impl SideTables {
             }
         }
         self.freed_side_bytes = self.freed_side_bytes.saturating_add(freed_bytes);
-        if !matches!(
-            heap_kind_from_u8(kind),
-            Some(HeapKind::String | HeapKind::Symbol)
-        ) {
+        if maybe_sparse {
             self.clear_sparse_for(cell_offset);
         }
     }
@@ -780,6 +788,7 @@ impl SideTables {
     }
 
     /// Drops any sparse per-handle metadata attached to `cell_offset`.
+    #[inline]
     pub fn clear_sparse_for(&mut self, cell_offset: u32) {
         if !self.host_data.is_empty() {
             self.host_data.remove(&cell_offset);

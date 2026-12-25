@@ -42,7 +42,7 @@ impl Gc {
     ///
     /// A block left with no live cell returns to the empty pool.
     pub(super) fn sweep_block<H: GcHost + ?Sized>(&mut self, host: &mut H, b: u32) {
-        let Some(meta) = self.space.meta(b) else {
+        let Some(meta) = self.space.metas.get(b as usize) else {
             return;
         };
         let BlockUse::Small(ci) = meta.usage else {
@@ -59,23 +59,38 @@ impl Gc {
         let cells = class.cells_per_block();
         let start = block_start(b);
         let mut free = 0u32;
-        for i in 0..cells {
-            let cell = start + i * w;
-            let word0 = self.arena.read(cell, 0);
-            let state = word0_state_bits(word0);
-            if state == CellState::Free.bits() {
-                free += 1;
-                continue;
+        match mode {
+            SweepState::PendingMinor => {
+                let mut cell = start;
+                for _ in 0..cells {
+                    let word0 = self.arena.read(cell, 0);
+                    let state = word0_state_bits(word0);
+                    if state == CellState::Free.bits() {
+                        free += 1;
+                    } else if state == CellState::New.bits() {
+                        release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
+                        free += 1;
+                    }
+                    cell += w;
+                }
             }
-            let dead = match mode {
-                SweepState::PendingMinor => state == CellState::New.bits(),
-                SweepState::PendingFull => !meta.is_marked(i * w),
-                SweepState::Swept => false,
-            };
-            if dead {
-                release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
-                free += 1;
+            SweepState::PendingFull => {
+                let dg = (w / 2) as usize;
+                let mut g = 0usize;
+                let mut cell = start;
+                for _ in 0..cells {
+                    let word0 = self.arena.read(cell, 0);
+                    if word0_state_bits(word0) == CellState::Free.bits() {
+                        free += 1;
+                    } else if !meta.is_granule_marked(g) {
+                        release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
+                        free += 1;
+                    }
+                    cell += w;
+                    g += dg;
+                }
             }
+            SweepState::Swept => {}
         }
         if free == cells {
             self.space.release_run(b, 1);
