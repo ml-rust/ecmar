@@ -1946,6 +1946,7 @@ mod x86_64_impl {
             self.a.patch_rel32(j_end, end_pos);
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn emit_smi_binary_f64(
             &mut self,
             pc: u32,

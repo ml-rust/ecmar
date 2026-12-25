@@ -7152,14 +7152,20 @@ impl Vm {
         let base_eligible =
             !proto.is_generator && !proto.is_async && proto.arguments_reg.is_none() && !has_with;
         let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
-        // Publish both Baseline and Cranelift targets so direct calls jump straight into
-        // compiled Baseline code without leaving the JIT. Direct calls increment
-        // `DirectCallTarget::runs`, which `flush_direct_call_runs` folds into `fast_execs`.
+        // Publish Baseline targets to DirectCallTarget when the function stays in Baseline
+        // (either `!proto_benefits_from_tier2` or Tier 2 is disabled/high-threshold). Functions
+        // that benefit from Tier 2 keep warming through `try_exec_native_jit` so they promote.
+        let baseline_direct_ok =
+            !Self::proto_benefits_from_tier2(proto) || self.hot_threshold >= 10_000_000;
         let jit_entry = if base_eligible {
             self.jit_table
                 .get(idx)
                 .and_then(Option::as_ref)
-                .filter(|e| !e.disabled && (e.optimized || !is_large_fn))
+                .filter(|e| {
+                    !e.disabled
+                        && (e.optimized || !is_large_fn)
+                        && (e.tier != JitCodeTier::Baseline || baseline_direct_ok)
+                })
         } else {
             None
         };

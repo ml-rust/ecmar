@@ -1,5 +1,7 @@
 //! Tests for Plan 22 Item B detailed JIT exit, single-op, reentry, and IC miss counters.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 #[cfg(feature = "jit")]
 mod plan22_item_b_tests {
     use ecmar::{Realm, VmConfig};
@@ -43,10 +45,9 @@ mod plan22_item_b_tests {
         );
         assert!(eval_res.is_ok(), "eval failed: {eval_res:?}");
 
-        let Some(snap) = realm.jit_detail_stats_snapshot() else {
-            assert!(false, "missing jit detail stats snapshot");
-            return;
-        };
+        let snap = realm
+            .jit_detail_stats_snapshot()
+            .expect("missing jit detail stats snapshot");
         let summary = snap.format_summary();
         let has_single_op = !snap.single_op_counts.is_empty();
         if has_single_op {
@@ -134,10 +135,9 @@ mod plan22_item_b_tests {
         assert!(eval_res.is_ok(), "eval failed: {eval_res:?}");
 
         let stats = realm.stats();
-        let Some(snap) = realm.jit_detail_stats_snapshot() else {
-            assert!(false, "missing jit detail stats snapshot");
-            return;
-        };
+        let snap = realm
+            .jit_detail_stats_snapshot()
+            .expect("missing jit detail stats snapshot");
         let summary = snap.format_summary();
 
         if stats.jit_exit_call_no_direct_target > 0 {
@@ -203,10 +203,9 @@ mod plan22_item_b_tests {
         );
         assert!(eval_res.is_ok(), "eval failed: {eval_res:?}");
 
-        let Some(snap) = realm.jit_detail_stats_snapshot() else {
-            assert!(false, "missing jit detail stats snapshot");
-            return;
-        };
+        let snap = realm
+            .jit_detail_stats_snapshot()
+            .expect("missing jit detail stats snapshot");
         let ic = &snap.ic_miss_by_reason;
         assert!(
             ic.get("uninitialized").copied().unwrap_or(0) > 0,

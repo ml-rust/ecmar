@@ -1,6 +1,8 @@
 //! Tests for Plan 22 Item D: single entry pointer (`DirectCallTarget`) for Baseline and Tier 2,
 //! plus epoch-cached `JitContext` reuse across JIT entries.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 #[cfg(feature = "jit")]
 mod plan22_item_d_tests {
     use ecmar::{Realm, VmConfig};

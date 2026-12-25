@@ -4,6 +4,8 @@
 //! plus `jit_detail_stats_snapshot().single_op_counts` staying zero for the
 //! lowered hot ops on a Cranelift function.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 #[cfg(feature = "jit")]
 mod plan22_item_c_tests {
     use ecmar::{Realm, VmConfig};
