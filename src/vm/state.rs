@@ -1312,9 +1312,12 @@ pub struct Vm {
     /// after filling runs a full GC even if a prior 3/4 clean-up ran for the same GC count.
     #[cfg(feature = "jit")]
     pub(crate) code_reclaim_first_full_pending: bool,
-    /// Set by `check_jit_code_room` once the retry wait has elapsed while `code_cache_full` is set.
+    /// Set by `poll_code_reclaim_timer` once the retry wait has elapsed while `code_cache_full` is set.
     #[cfg(feature = "jit")]
     pub(crate) code_reclaim_due: bool,
+    /// Lightweight poll counter incremented while `code_cache_full` is set to rate-limit clock reads.
+    #[cfg(feature = "jit")]
+    pub(crate) code_full_poll_ticks: u64,
     /// Timestamp (in ms from `jit_clock_fn`) of the most recent `reclaim_code` pass.
     #[cfg(feature = "jit")]
     pub(crate) last_code_reclaim_ms: u64,
@@ -1465,6 +1468,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) last_used_epoch: u64,
     /// `Vm::code_cleanup_epoch` at which this entry was evicted due to code pressure.
     pub(crate) evicted_in_cleanup_epoch: Option<u64>,
+    /// `Vm::code_cleanup_epoch` at which a compile request for this entry found no room.
+    pub(crate) no_room_cleanup_epoch: Option<u64>,
 }
 
 /// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
@@ -1499,6 +1504,8 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) last_used_epoch: u64,
     /// `Vm::code_cleanup_epoch` at which this entry was evicted due to code pressure.
     pub(crate) evicted_in_cleanup_epoch: Option<u64>,
+    /// `Vm::code_cleanup_epoch` at which a compile request for this entry found no room.
+    pub(crate) no_room_cleanup_epoch: Option<u64>,
 }
 
 impl std::fmt::Debug for Vm {
@@ -1667,6 +1674,8 @@ impl Vm {
             code_reclaim_first_full_pending: false,
             #[cfg(feature = "jit")]
             code_reclaim_due: false,
+            #[cfg(feature = "jit")]
+            code_full_poll_ticks: 0,
             #[cfg(feature = "jit")]
             last_code_reclaim_ms: 0,
             #[cfg(feature = "jit")]

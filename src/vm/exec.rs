@@ -1194,7 +1194,7 @@ impl Vm {
         } else {
             Vec::new()
         };
-        let (baseline_crossed, jit_crossed, is_hot) = {
+        let (baseline_crossed, jit_crossed, is_hot, hit_no_room) = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
                 return false;
             };
@@ -1215,15 +1215,20 @@ impl Vm {
                 }
             }
             #[cfg(feature = "jit")]
-            let can_compile = self
+            let (can_compile, hit_no_room) = self
                 .jit_table
                 .get(proto_id as usize)
                 .and_then(Option::as_ref)
-                .is_none_or(|e| {
-                    e.compiled.is_none()
+                .map_or((true, false), |e| {
+                    let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
+                    let can = e.compiled.is_none()
                         && !e.disabled
                         && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
+                        && !no_room;
+                    (can, no_room)
                 });
+            #[cfg(not(feature = "jit"))]
+            let hit_no_room = false;
             #[cfg(feature = "jit")]
             let baseline_crossed = self.baseline_threshold > 0
                 && self.baseline_threshold < u32::MAX
@@ -1249,8 +1254,15 @@ impl Vm {
                 baseline_crossed,
                 jit_crossed,
                 proto.hotness >= self.hot_threshold,
+                hit_no_room,
             )
         };
+        #[cfg(feature = "jit")]
+        if hit_no_room {
+            self.poll_code_reclaim_timer();
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = hit_no_room;
         #[cfg(feature = "jit")]
         if baseline_crossed {
             self.maybe_compile_baseline_jit(proto_id);

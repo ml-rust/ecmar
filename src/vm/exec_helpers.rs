@@ -4366,20 +4366,129 @@ impl Vm {
 
     #[cfg(feature = "jit")]
     #[inline]
-    pub(crate) fn check_jit_code_room(&mut self, estimate: usize) -> bool {
-        if self.jit_code_has_room(estimate) {
-            return true;
+    pub(crate) fn poll_code_reclaim_timer(&mut self) {
+        if !self.code_cache_full {
+            return;
         }
-        self.mark_code_cache_full();
-        let skipped = self.stats.jit_compiles_skipped_no_room.saturating_add(1);
-        self.stats.jit_compiles_skipped_no_room = skipped;
-        if (skipped & crate::vm::state::CODE_RECLAIM_CHECK_MASK) == 0 {
+        let ticks = self.code_full_poll_ticks.wrapping_add(1);
+        self.code_full_poll_ticks = ticks;
+        if (ticks & crate::vm::state::CODE_RECLAIM_CHECK_MASK) == 0 {
             let now_ms = self.jit_clock_now_ms();
             if now_ms.saturating_sub(self.last_code_reclaim_ms) >= self.code_reclaim_wait_ms {
                 self.code_reclaim_due = true;
             }
         }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn check_jit_code_room(&mut self, estimate: usize) -> bool {
+        if self.jit_code_has_room(estimate) {
+            return true;
+        }
+        self.mark_code_cache_full();
+        self.stats.jit_compiles_skipped_no_room =
+            self.stats.jit_compiles_skipped_no_room.saturating_add(1);
+        self.poll_code_reclaim_timer();
         false
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn mark_proto_no_room(&mut self, proto_id: u32) {
+        let idx = proto_id as usize;
+        if self.jit_table.len() <= idx {
+            self.jit_table.resize_with(idx + 1, || None);
+        }
+        let epoch = self.code_cleanup_epoch;
+        let entry = self.jit_table[idx].get_or_insert_with(|| JitTableEntry {
+            compiled: None,
+            tier: JitCodeTier::CraneliftFast,
+            deopt_count: 0,
+            disabled: false,
+            compiled_ic_epoch: 0,
+            recompile_count: 0,
+            optimized: false,
+            fast_execs: 0,
+            bg_pending: false,
+            used: false,
+            last_used_epoch: 0,
+            evicted_in_cleanup_epoch: None,
+            no_room_cleanup_epoch: None,
+        });
+        entry.no_room_cleanup_epoch = Some(epoch);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn mark_osr_boxed_no_room(&mut self, key: &(u32, u32, Box<[u16]>)) {
+        let epoch = self.code_cleanup_epoch;
+        if let Some(entry) = self.osr_boxed_cache.get_mut(key) {
+            entry.no_room_cleanup_epoch = Some(epoch);
+        } else if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len() < MAX_OSR_CACHE_ENTRIES
+        {
+            self.osr_boxed_cache.insert(
+                key.clone(),
+                OsrCacheEntry {
+                    compiled: None,
+                    deopt_count: 0,
+                    disabled: false,
+                    compiled_ic_epoch: 0,
+                    recompile_count: 0,
+                    optimized: false,
+                    fast_execs: 0,
+                    bg_pending: false,
+                    used: false,
+                    last_used_epoch: 0,
+                    evicted_in_cleanup_epoch: None,
+                    no_room_cleanup_epoch: Some(epoch),
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn mark_osr_unboxed_no_room(&mut self, key: &(u32, u32)) {
+        let epoch = self.code_cleanup_epoch;
+        if let Some(entry) = self.osr_unboxed_cache.get_mut(key) {
+            entry.no_room_cleanup_epoch = Some(epoch);
+        } else if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len() < MAX_OSR_CACHE_ENTRIES
+        {
+            self.osr_unboxed_cache.insert(
+                *key,
+                OsrCacheEntry {
+                    compiled: None,
+                    deopt_count: 0,
+                    disabled: false,
+                    compiled_ic_epoch: 0,
+                    recompile_count: 0,
+                    optimized: false,
+                    fast_execs: 0,
+                    bg_pending: false,
+                    used: false,
+                    last_used_epoch: 0,
+                    evicted_in_cleanup_epoch: None,
+                    no_room_cleanup_epoch: Some(epoch),
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn mark_bg_kind_no_room(&mut self, kind: &crate::jit::bg::BgJobKind) {
+        match kind {
+            crate::jit::bg::BgJobKind::WholeFn { proto_id } => self.mark_proto_no_room(*proto_id),
+            crate::jit::bg::BgJobKind::Osr {
+                proto_id,
+                entry_pc,
+                boxed_key,
+            } => match boxed_key {
+                Some(boxed) => self.mark_osr_boxed_no_room(&(*proto_id, *entry_pc, boxed.clone())),
+                None => self.mark_osr_unboxed_no_room(&(*proto_id, *entry_pc)),
+            },
+        }
     }
 
     #[cfg(feature = "jit")]
@@ -4405,6 +4514,7 @@ impl Vm {
                 .is_some_and(|entry| {
                     entry.disabled
                         || entry.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch)
+                        || entry.no_room_cleanup_epoch == Some(self.code_cleanup_epoch)
                         || (entry.optimized && !optimize)
                         || (entry.optimized && ic_epoch < entry.compiled_ic_epoch)
                 }),
@@ -4422,6 +4532,7 @@ impl Vm {
                 entry.is_some_and(|e| {
                     e.disabled
                         || e.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch)
+                        || e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch)
                         || (e.optimized && !optimize)
                         || (e.optimized && ic_epoch < e.compiled_ic_epoch)
                 })
@@ -4484,6 +4595,7 @@ impl Vm {
         let estimate = self.estimate_cranelift_code_bytes(main_op_count);
         let reserved = self.bg_pending_estimated_bytes.saturating_add(estimate);
         if !self.check_jit_code_room(reserved) {
+            self.mark_bg_kind_no_room(&kind);
             return;
         }
         let Some(main_proto) = self.protos.get(main_pid as usize) else {
@@ -4759,6 +4871,7 @@ impl Vm {
                 crate::jit::CompileOutcome::Compiled(f) => Some(f),
                 crate::jit::CompileOutcome::NoRoom => {
                     self.note_jit_no_room();
+                    self.mark_bg_kind_no_room(&res.kind);
                     self.stats.jit_bg_discard_no_room += 1;
                     self.stats.jit_bg_discarded += 1;
                     continue;
@@ -4852,6 +4965,7 @@ impl Vm {
                                 used: true,
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
+                                no_room_cleanup_epoch: None,
                             });
                         }
                     }
@@ -4911,6 +5025,7 @@ impl Vm {
                                     used: true,
                                     last_used_epoch,
                                     evicted_in_cleanup_epoch: None,
+                                    no_room_cleanup_epoch: None,
                                 },
                             );
                         }
@@ -4963,6 +5078,7 @@ impl Vm {
                                     used: true,
                                     last_used_epoch,
                                     evicted_in_cleanup_epoch: None,
+                                    no_room_cleanup_epoch: None,
                                 },
                             );
                         }
@@ -5019,14 +5135,23 @@ impl Vm {
             {
                 return OsrOutcome::Skip;
             }
-            let needs_tier_up = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
+            let no_room_this_epoch = self
+                .osr_boxed_cache
+                .get(&key)
+                .is_some_and(|e| e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch));
+            if no_room_this_epoch {
+                self.poll_code_reclaim_timer();
+            }
+            let needs_tier_up = !no_room_this_epoch
+                && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && !entry.bg_pending
                     && entry.compiled.is_some()
                     && !entry.optimized
                     && entry.fast_execs >= osr_tier_up_threshold
             });
-            let needs_recompile = self.osr_boxed_cache.get(&key).is_some_and(|entry| {
+            let needs_recompile = !no_room_this_epoch
+                && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && !entry.bg_pending
                     && entry.compiled.is_some()
@@ -5035,7 +5160,8 @@ impl Vm {
             });
             let baseline_enabled =
                 self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
-            let needs_baseline_respec = !self.sync_jit
+            let needs_baseline_respec = !no_room_this_epoch
+                && !self.sync_jit
                 && baseline_enabled
                 && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                     !entry.disabled
@@ -5050,7 +5176,9 @@ impl Vm {
                     .get(proto_id as usize)
                     .map_or(0, |p| p.code.len());
                 let estimate = self.estimate_baseline_code_bytes(op_count);
-                if self.check_jit_code_room(estimate) {
+                if !self.check_jit_code_room(estimate) {
+                    self.mark_osr_boxed_no_room(&key);
+                } else {
                     let mut osr_boxed = boxed.to_vec();
                     osr_boxed.extend(self.collect_captured_local_regs(proto_id));
                     let respec = match self.protos.get(proto_id as usize) {
@@ -5095,17 +5223,19 @@ impl Vm {
                         }
                         crate::jit::CompileOutcome::NoRoom => {
                             self.note_jit_no_room();
+                            self.mark_osr_boxed_no_room(&key);
                         }
                         crate::jit::CompileOutcome::Unsupported => {}
                     }
                 }
             }
-            let boxed_needs_compile = self.osr_boxed_cache.get(&key).is_none_or(|e| {
-                e.compiled.is_none()
-                    && !e.disabled
-                    && !e.bg_pending
-                    && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
-            });
+            let boxed_needs_compile = !no_room_this_epoch
+                && self.osr_boxed_cache.get(&key).is_none_or(|e| {
+                    e.compiled.is_none()
+                        && !e.disabled
+                        && !e.bg_pending
+                        && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
+                });
             if boxed_needs_compile {
                 if !self.osr_boxed_cache.contains_key(&key)
                     && self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
@@ -5124,6 +5254,7 @@ impl Vm {
                 let baseline_outcome = if !self.sync_jit && baseline_enabled {
                     let estimate = self.estimate_baseline_code_bytes(op_count);
                     if !self.check_jit_code_room(estimate) {
+                        self.mark_osr_boxed_no_room(&key);
                         return OsrOutcome::Skip;
                     }
                     match self.protos.get(proto_id as usize) {
@@ -5175,11 +5306,13 @@ impl Vm {
                                 used: true,
                                 last_used_epoch: self.code_age_epoch,
                                 evicted_in_cleanup_epoch: None,
+                                no_room_cleanup_epoch: None,
                             },
                         );
                     }
                     crate::jit::CompileOutcome::NoRoom => {
                         self.note_jit_no_room();
+                        self.mark_osr_boxed_no_room(&key);
                         return OsrOutcome::Skip;
                     }
                     crate::jit::CompileOutcome::Unsupported => {
@@ -5200,6 +5333,7 @@ impl Vm {
                         }
                         let estimate = self.estimate_cranelift_code_bytes(op_count);
                         if !self.check_jit_code_room(estimate) {
+                            self.mark_osr_boxed_no_room(&key);
                             return OsrOutcome::Skip;
                         }
                         let Some(compiler) = self.jit_compiler.as_mut() else {
@@ -5240,6 +5374,7 @@ impl Vm {
                             }
                             crate::jit::CompileOutcome::NoRoom => {
                                 self.note_jit_no_room();
+                                self.mark_osr_boxed_no_room(&key);
                                 return OsrOutcome::Skip;
                             }
                             crate::jit::CompileOutcome::Unsupported => {
@@ -5267,6 +5402,7 @@ impl Vm {
                                 used: true,
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
+                                no_room_cleanup_epoch: None,
                             },
                         );
                     }
@@ -5295,7 +5431,9 @@ impl Vm {
                         .get(proto_id as usize)
                         .map_or(0, |p| p.code.len());
                     let estimate = self.estimate_cranelift_code_bytes(op_count);
-                    if self.check_jit_code_room(estimate) {
+                    if !self.check_jit_code_room(estimate) {
+                        self.mark_osr_boxed_no_room(&key);
+                    } else {
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -5347,6 +5485,7 @@ impl Vm {
                             }
                             crate::jit::CompileOutcome::NoRoom => {
                                 self.note_jit_no_room();
+                                self.mark_osr_boxed_no_room(&key);
                             }
                             crate::jit::CompileOutcome::Unsupported => {
                                 self.stats.jit_compile_failures += 1;
@@ -5380,7 +5519,9 @@ impl Vm {
                         .get(proto_id as usize)
                         .map_or(0, |p| p.code.len());
                     let estimate = self.estimate_cranelift_code_bytes(op_count);
-                    if self.check_jit_code_room(estimate) {
+                    if !self.check_jit_code_room(estimate) {
+                        self.mark_osr_boxed_no_room(&key);
+                    } else {
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -5435,6 +5576,7 @@ impl Vm {
                             }
                             crate::jit::CompileOutcome::NoRoom => {
                                 self.note_jit_no_room();
+                                self.mark_osr_boxed_no_room(&key);
                             }
                             crate::jit::CompileOutcome::Unsupported => {
                                 self.stats.jit_compile_failures += 1;
@@ -5464,14 +5606,23 @@ impl Vm {
             (compiled, is_unopt)
         } else {
             let key = (proto_id, target);
-            let needs_tier_up = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
+            let no_room_this_epoch = self
+                .osr_unboxed_cache
+                .get(&key)
+                .is_some_and(|e| e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch));
+            if no_room_this_epoch {
+                self.poll_code_reclaim_timer();
+            }
+            let needs_tier_up = !no_room_this_epoch
+                && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && !entry.bg_pending
                     && entry.compiled.is_some()
                     && !entry.optimized
                     && entry.fast_execs >= osr_tier_up_threshold
             });
-            let needs_recompile = self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
+            let needs_recompile = !no_room_this_epoch
+                && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
                 !entry.disabled
                     && !entry.bg_pending
                     && entry.compiled.is_some()
@@ -5480,7 +5631,8 @@ impl Vm {
             });
             let baseline_enabled =
                 self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
-            let needs_baseline_respec = !self.sync_jit
+            let needs_baseline_respec = !no_room_this_epoch
+                && !self.sync_jit
                 && baseline_enabled
                 && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
                     !entry.disabled
@@ -5495,7 +5647,9 @@ impl Vm {
                     .get(proto_id as usize)
                     .map_or(0, |p| p.code.len());
                 let estimate = self.estimate_baseline_code_bytes(op_count);
-                if self.check_jit_code_room(estimate) {
+                if !self.check_jit_code_room(estimate) {
+                    self.mark_osr_unboxed_no_room(&key);
+                } else {
                     let osr_boxed = self.collect_captured_local_regs(proto_id);
                     let respec = match self.protos.get(proto_id as usize) {
                         Some(proto) => {
@@ -5539,6 +5693,7 @@ impl Vm {
                         }
                         crate::jit::CompileOutcome::NoRoom => {
                             self.note_jit_no_room();
+                            self.mark_osr_unboxed_no_room(&key);
                         }
                         crate::jit::CompileOutcome::Unsupported => {}
                     }
@@ -5551,12 +5706,13 @@ impl Vm {
             {
                 return OsrOutcome::Skip;
             }
-            let unboxed_needs_compile = self.osr_unboxed_cache.get(&key).is_none_or(|e| {
-                e.compiled.is_none()
-                    && !e.disabled
-                    && !e.bg_pending
-                    && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
-            });
+            let unboxed_needs_compile = !no_room_this_epoch
+                && self.osr_unboxed_cache.get(&key).is_none_or(|e| {
+                    e.compiled.is_none()
+                        && !e.disabled
+                        && !e.bg_pending
+                        && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
+                });
             if unboxed_needs_compile {
                 if !self.osr_unboxed_cache.contains_key(&key)
                     && self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
@@ -5574,6 +5730,7 @@ impl Vm {
                 let baseline_outcome = if !self.sync_jit && baseline_enabled {
                     let estimate = self.estimate_baseline_code_bytes(op_count);
                     if !self.check_jit_code_room(estimate) {
+                        self.mark_osr_unboxed_no_room(&key);
                         return OsrOutcome::Skip;
                     }
                     match self.protos.get(proto_id as usize) {
@@ -5625,11 +5782,13 @@ impl Vm {
                                 used: true,
                                 last_used_epoch: self.code_age_epoch,
                                 evicted_in_cleanup_epoch: None,
+                                no_room_cleanup_epoch: None,
                             },
                         );
                     }
                     crate::jit::CompileOutcome::NoRoom => {
                         self.note_jit_no_room();
+                        self.mark_osr_unboxed_no_room(&key);
                         return OsrOutcome::Skip;
                     }
                     crate::jit::CompileOutcome::Unsupported => {
@@ -5650,6 +5809,7 @@ impl Vm {
                         }
                         let estimate = self.estimate_cranelift_code_bytes(op_count);
                         if !self.check_jit_code_room(estimate) {
+                            self.mark_osr_unboxed_no_room(&key);
                             return OsrOutcome::Skip;
                         }
                         let Some(compiler) = self.jit_compiler.as_mut() else {
@@ -5690,6 +5850,7 @@ impl Vm {
                             }
                             crate::jit::CompileOutcome::NoRoom => {
                                 self.note_jit_no_room();
+                                self.mark_osr_unboxed_no_room(&key);
                                 return OsrOutcome::Skip;
                             }
                             crate::jit::CompileOutcome::Unsupported => {
@@ -5717,6 +5878,7 @@ impl Vm {
                                 used: true,
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
+                                no_room_cleanup_epoch: None,
                             },
                         );
                     }
@@ -5744,7 +5906,9 @@ impl Vm {
                         .get(proto_id as usize)
                         .map_or(0, |p| p.code.len());
                     let estimate = self.estimate_cranelift_code_bytes(op_count);
-                    if self.check_jit_code_room(estimate) {
+                    if !self.check_jit_code_room(estimate) {
+                        self.mark_osr_unboxed_no_room(&key);
+                    } else {
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -5796,6 +5960,7 @@ impl Vm {
                             }
                             crate::jit::CompileOutcome::NoRoom => {
                                 self.note_jit_no_room();
+                                self.mark_osr_unboxed_no_room(&key);
                             }
                             crate::jit::CompileOutcome::Unsupported => {
                                 self.stats.jit_compile_failures += 1;
@@ -5831,7 +5996,9 @@ impl Vm {
                         .get(proto_id as usize)
                         .map_or(0, |p| p.code.len());
                     let estimate = self.estimate_cranelift_code_bytes(op_count);
-                    if self.check_jit_code_room(estimate) {
+                    if !self.check_jit_code_room(estimate) {
+                        self.mark_osr_unboxed_no_room(&key);
+                    } else {
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -5884,6 +6051,7 @@ impl Vm {
                             }
                             crate::jit::CompileOutcome::NoRoom => {
                                 self.note_jit_no_room();
+                                self.mark_osr_unboxed_no_room(&key);
                             }
                             crate::jit::CompileOutcome::Unsupported => {
                                 self.stats.jit_compile_failures += 1;
@@ -6256,12 +6424,17 @@ impl Vm {
             return;
         }
         let idx = proto_id as usize;
-        if self.jit_table.get(idx).and_then(Option::as_ref).is_some_and(|e| {
-            e.compiled.is_some()
+        if let Some(e) = self.jit_table.get(idx).and_then(Option::as_ref) {
+            if e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch) {
+                self.poll_code_reclaim_timer();
+                return;
+            }
+            if e.compiled.is_some()
                 || e.disabled
                 || e.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch)
-        }) {
-            return;
+            {
+                return;
+            }
         }
         if self
             .osr_unboxed_cache
@@ -6324,6 +6497,7 @@ impl Vm {
         }
         let estimate = self.estimate_baseline_code_bytes(op_count);
         if !self.check_jit_code_room(estimate) {
+            self.mark_proto_no_room(proto_id);
             return;
         }
         let Some(proto) = self.protos.get(idx) else {
@@ -6344,6 +6518,7 @@ impl Vm {
             crate::jit::CompileOutcome::Compiled(c) => c,
             crate::jit::CompileOutcome::NoRoom => {
                 self.note_jit_no_room();
+                self.mark_proto_no_room(proto_id);
                 return;
             }
             crate::jit::CompileOutcome::Unsupported => {
@@ -6377,6 +6552,7 @@ impl Vm {
                 used: true,
                 last_used_epoch: self.code_age_epoch,
                 evicted_in_cleanup_epoch: None,
+                no_room_cleanup_epoch: None,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -6426,6 +6602,10 @@ impl Vm {
             .map(crate::vm::ValidityCellGuard::capture);
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         if let Some(entry) = self.jit_table.get(idx).and_then(Option::as_ref) {
+            if entry.no_room_cleanup_epoch == Some(self.code_cleanup_epoch) {
+                self.poll_code_reclaim_timer();
+                return;
+            }
             if entry.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch) || entry.disabled {
                 return;
             }
@@ -6504,6 +6684,7 @@ impl Vm {
             let op_count = self.protos.get(idx).map_or(0, |p| p.code.len());
             let estimate = self.estimate_cranelift_code_bytes(op_count);
             if !self.check_jit_code_room(estimate) {
+                self.mark_proto_no_room(proto_id);
                 return;
             }
             let t0 = std::time::Instant::now();
@@ -6549,6 +6730,7 @@ impl Vm {
                 }
                 crate::jit::CompileOutcome::NoRoom => {
                     self.note_jit_no_room();
+                    self.mark_proto_no_room(proto_id);
                     return;
                 }
                 crate::jit::CompileOutcome::Unsupported => {
@@ -6608,6 +6790,7 @@ impl Vm {
         let op_count = self.protos.get(idx).map_or(0, |p| p.code.len());
         let estimate = self.estimate_cranelift_code_bytes(op_count);
         if !self.check_jit_code_room(estimate) {
+            self.mark_proto_no_room(proto_id);
             return;
         }
         let Some(compiler) = self.jit_compiler.as_mut() else {
@@ -6648,6 +6831,7 @@ impl Vm {
             }
             crate::jit::CompileOutcome::NoRoom => {
                 self.note_jit_no_room();
+                self.mark_proto_no_room(proto_id);
                 return;
             }
             crate::jit::CompileOutcome::Unsupported => {
@@ -6681,6 +6865,7 @@ impl Vm {
                 used: true,
                 last_used_epoch,
                 evicted_in_cleanup_epoch: None,
+                no_room_cleanup_epoch: None,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -11537,6 +11722,7 @@ mod code_cache_limit_tests {
             used: false,
             last_used_epoch: 0,
             evicted_in_cleanup_epoch: None,
+            no_room_cleanup_epoch: None,
         });
         entry.bg_pending = true;
         realm.vm_mut().pending_bg_jobs.insert(key.clone());
@@ -11705,6 +11891,7 @@ mod code_cache_limit_tests {
         let cleanups_before = realm.vm().stats.jit_code_cleanups;
         let evicted_before = realm.vm().stats.jit_code_evicted_fns;
         realm.vm_mut().stats.jit_compiles_skipped_no_room = 0;
+        realm.vm_mut().code_full_poll_ticks = 0;
 
         // Advance fake clock past 500 ms and issue exactly 4,096 refusals.
         set_fake_clock(realm.vm().last_code_reclaim_ms + 500);
@@ -11774,6 +11961,7 @@ mod code_cache_limit_tests {
         realm.vm_mut().last_code_reclaim_ms = 0;
         realm.vm_mut().code_reclaim_wait_ms = crate::vm::state::CODE_RECLAIM_INITIAL_WAIT_MS;
         realm.vm_mut().stats.jit_compiles_skipped_no_room = 0;
+        realm.vm_mut().code_full_poll_ticks = 0;
         let evicted_before = realm.vm().stats.jit_code_evicted_fns;
 
         let expected_waits = [500_u64, 1_000, 2_000, 4_000, 8_000, 8_000];
@@ -11840,6 +12028,7 @@ mod code_cache_limit_tests {
         realm.vm_mut().code_cache_full = true;
         realm.vm_mut().code_reclaim_due = false;
         realm.vm_mut().stats.jit_compiles_skipped_no_room = 0;
+        realm.vm_mut().code_full_poll_ticks = 0;
         set_fake_clock(realm.vm().last_code_reclaim_ms + 1_000);
         for _ in 0..4_096 {
             assert!(!realm.vm_mut().check_jit_code_room(1024));
@@ -12163,6 +12352,7 @@ mod code_cache_limit_tests {
                 used: true,
                 last_used_epoch: vm.code_age_epoch,
                 evicted_in_cleanup_epoch: None,
+                no_room_cleanup_epoch: None,
             });
             let before = vm.stats.jit_compile_failures;
             for _ in 0..1000 {
@@ -12221,6 +12411,7 @@ mod code_cache_limit_tests {
             used: true,
             last_used_epoch: 0,
             evicted_in_cleanup_epoch: None,
+            no_room_cleanup_epoch: None,
         });
         vm.pending_bg_jobs.insert(key.clone());
         vm.bg_pending_estimates.insert(key.clone(), 1024);
