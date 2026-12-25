@@ -153,6 +153,9 @@ fn new_promise_capability(vm: &mut Vm, ctor: JsValue) -> EcmaResult<PromiseCapab
 }
 
 fn reject_abrupt(vm: &mut Vm, cap: &PromiseCapability, err: &EcmaError) -> EcmaResult<JsValue> {
+    if matches!(err, EcmaError::Timeout) {
+        return Err(EcmaError::Timeout);
+    }
     let reason = err_to_js_value(vm, err)?;
     let root_mark = vm.save_roots();
     vm.push_root(cap.promise);
@@ -981,6 +984,11 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let mut lazy_reject: Option<JsValue> = None;
     let mut lazy_reject_has_meta = false;
     let loop_err: Option<EcmaError> = loop {
+        if index & 0x3FF == 0
+            && let Err(err) = vm.check_stop_signal()
+        {
+            break Some(err);
+        }
         let next_value = if let Some(arr_h) = direct_arr {
             match vm.heap.array(arr_h) {
                 Some(a) => match a.get(index).copied() {
@@ -2283,6 +2291,10 @@ fn map_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     vm.push_root(this_arg);
     let mut i = 0usize;
     loop {
+        if let Err(err) = vm.check_stop_signal() {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
         let entry = match vm.heap.map(map_h) {
             Some(m) => m.entries.next_from(i).map(|(next, &e)| (next, e)),
             _ => None,
@@ -2679,6 +2691,7 @@ fn next_keys_iter_value(
     raw_iter: JsValue,
     next_fn: JsValue,
 ) -> EcmaResult<Option<JsValue>> {
+    vm.check_stop_signal()?;
     let rm = vm.save_roots();
     vm.push_root(raw_iter);
     vm.push_root(next_fn);
@@ -2756,6 +2769,7 @@ fn set_intersection(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let mut set = JsSet::default();
     if (a.len() as f64) <= other_rec.size {
         for v in a {
+            vm.check_stop_signal()?;
             let in_other = vm.call_value(other_rec.has, other_rec.set_object, &[v])?;
             if vm.is_truthy(in_other) {
                 let norm = canonicalize_key(v);
@@ -2802,6 +2816,7 @@ fn set_difference(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let a = clone_set_entries(vm, this)?;
     if (a.len() as f64) <= other_rec.size {
         for v in a {
+            vm.check_stop_signal()?;
             let in_other = vm.call_value(other_rec.has, other_rec.set_object, &[v])?;
             if vm.is_truthy(in_other) {
                 let lookup = CollectionKeyRef::from_value(&vm.heap, v);
@@ -2890,6 +2905,7 @@ fn set_is_subset_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let mut ok = true;
     let res = (|| -> EcmaResult<()> {
         loop {
+            vm.check_stop_signal()?;
             let entry = match vm.heap.js_set(this_h) {
                 Some(s) => s.entries.next_from(i).map(|(next, &v)| (next, v)),
                 _ => None,
@@ -2966,6 +2982,7 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         let mut ok = true;
         let res = (|| -> EcmaResult<()> {
             loop {
+                vm.check_stop_signal()?;
                 let entry = match vm.heap.js_set(this_h) {
                     Some(s) => s.entries.next_from(i).map(|(next, &v)| (next, v)),
                     _ => None,
@@ -3121,6 +3138,10 @@ fn set_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     vm.push_root(this_arg);
     let mut i = 0usize;
     loop {
+        if let Err(err) = vm.check_stop_signal() {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
         let entry = match vm.heap.js_set(set_h) {
             Some(s) => s.entries.next_from(i).map(|(next, &v)| (next, v)),
             _ => None,

@@ -916,6 +916,7 @@ pub(crate) fn read_iter_result_value(vm: &mut Vm, step: JsValue) -> EcmaResult<O
 /// `GetIterator` decides fast vs generic once at loop entry; fast `IteratorSource::Array`
 /// loops do not re-test `ITER_INTACT_ARRAY` per step.
 pub(crate) fn next_iterator_value(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Option<JsValue>> {
+    vm.check_stop_signal()?;
     vm.sync_fast_array_iter(iter_h);
     if let Some((iter, next_fn)) = vm.heap.iterator(iter_h).and_then(|it| match it.source {
         IteratorSource::Record { iter, next } => Some((iter, next)),
@@ -2488,6 +2489,7 @@ fn step_direct_iterator(
     target: JsValue,
     next_method: JsValue,
 ) -> EcmaResult<Option<JsValue>> {
+    vm.check_stop_signal()?;
     if let Some(h) = target
         .as_handle()
         .filter(|h| h.kind() == HeapKind::Iterator)

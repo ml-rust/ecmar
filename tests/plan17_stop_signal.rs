@@ -311,3 +311,96 @@ fn builtins_honor_pre_armed_stop_signal() {
         assert_eq!(ok.as_number(), Some(2.0));
     }
 }
+
+#[test]
+fn large_array_like_and_infinite_iterator_builtins_stop_promptly() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "indexOf",
+            "Array.prototype.indexOf.call({length:2**53-1},1)",
+        ),
+        (
+            "includes",
+            "Array.prototype.includes.call({length:2**53-1},1)",
+        ),
+        (
+            "lastIndexOf",
+            "Array.prototype.lastIndexOf.call({length:2**53-1},1)",
+        ),
+        (
+            "every",
+            "Array.prototype.every.call({length:2**53-1},x=>1)",
+        ),
+        (
+            "reduce",
+            "Array.prototype.reduce.call({length:2**53-1},x=>0)",
+        ),
+        (
+            "fill",
+            "Array.prototype.fill.call({length:2**53-1},1)",
+        ),
+        (
+            "copyWithin",
+            "Array.prototype.copyWithin.call({length:2**53-1},0,5)",
+        ),
+        (
+            "splice",
+            "Array.prototype.splice.call({length:2**53-1},0,1)",
+        ),
+        (
+            "shift",
+            "Array.prototype.shift.call({length:2**53-1})",
+        ),
+        (
+            "flat",
+            "Array.prototype.flat.call({length:2**53-1})",
+        ),
+        (
+            "concat",
+            "var o={length:2**53-1,[Symbol.isConcatSpreadable]:true};[].concat(o)",
+        ),
+        (
+            "new_set_inf",
+            "var g={[Symbol.iterator](){return {next(){return {value:1,done:false}}}}};new Set(g)",
+        ),
+        (
+            "from_entries_inf",
+            "var g={[Symbol.iterator](){return {next(){return {value:[1,1],done:false}}}}};Object.fromEntries(g)",
+        ),
+        (
+            "promise_all_inf",
+            "var g={[Symbol.iterator](){return {next(){return {value:1,done:false}}}}};Promise.all(g)",
+        ),
+        (
+            "spread_inf",
+            "var g={[Symbol.iterator](){return {next(){return {value:1,done:false}}}}};[...g]",
+        ),
+        (
+            "iter_helper_inf",
+            "function*g(){while(1)yield 1} g().filter(()=>false).next()",
+        ),
+        (
+            "microrec",
+            "function f(){Promise.resolve().then(f)} f()",
+        ),
+    ];
+
+    for &(name, src) in cases {
+        let mut realm = make_realm(Mode::Interpreter);
+        let handle = realm.stop_handle();
+        let turn = realm.begin_turn();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            handle.request_stop(turn);
+        });
+        let start = Instant::now();
+        let res = realm.eval(src).and_then(|_| realm.drain_microtasks().map(|_| ecmar::JsValue::undefined()));
+        let elapsed = start.elapsed();
+        let _ = stopper.join();
+        realm.end_turn();
+        assert_eq!(res, Err(EcmaError::Timeout), "case={name}");
+        assert!(elapsed < Duration::from_secs(2), "case={name} took {elapsed:?}");
+        let ok = realm.eval("1 + 1").expect("usable after stop");
+        assert_eq!(ok.as_number(), Some(2.0), "case={name}");
+    }
+}

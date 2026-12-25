@@ -2132,6 +2132,9 @@ fn arr_shift(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
     }
     let first = vm.get_index(this, JsValue::from_int(0))?;
     for k in 1..len {
+        if k & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let from = Vm::number_to_value(k as f64);
         let to = Vm::number_to_value((k - 1) as f64);
         if has_property_mop(vm, this, from)? {
@@ -2198,6 +2201,9 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
                 let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
                 let res = (|| -> EcmaResult<JsValue> {
                     for i in 0..len {
+                        if i & 0x3FF == 0 {
+                            vm.check_stop_signal()?;
+                        }
                         let elem = match dense_array_slot(vm, h, i) {
                             None => break,
                             Some(raw) if raw.is_empty() => {
@@ -2234,6 +2240,9 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
             let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
             let res = (|| -> EcmaResult<JsValue> {
                 for (i, slot) in out.iter_mut().enumerate().take(len) {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     let elem = match dense_array_slot(vm, h, i) {
                         None => break,
                         Some(raw) if raw.is_empty() => {
@@ -2280,6 +2289,9 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     if let Some(target) = species {
         return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
             for i in 0..len {
+                if i & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
                 if !has_array_like_index(vm, this, i) {
                     continue;
                 }
@@ -2299,6 +2311,9 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
         let mut out = vec![JsValue::empty(); len];
         for (i, slot) in out.iter_mut().enumerate().take(len) {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             if !has_array_like_index(vm, this, i) {
                 continue;
             }
@@ -2334,6 +2349,9 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
                 let res = (|| -> EcmaResult<JsValue> {
                     for i in 0..len {
+                        if i & 0x3FF == 0 {
+                            vm.check_stop_signal()?;
+                        }
                         let elem = match dense_array_slot(vm, h, i) {
                             None => break,
                             Some(raw) if raw.is_empty() => {
@@ -2373,6 +2391,9 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
             let res = (|| -> EcmaResult<JsValue> {
                 for i in 0..len {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     let elem = match dense_array_slot(vm, h, i) {
                         None => break,
                         Some(raw) if raw.is_empty() => {
@@ -2422,6 +2443,9 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
             let mut to = 0usize;
             for i in 0..len {
+                if i & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
                 if !has_array_like_index(vm, this, i) {
                     continue;
                 }
@@ -2440,6 +2464,9 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
         let mut out = Vec::new();
         for i in 0..len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             if !has_array_like_index(vm, this, i) {
                 continue;
             }
@@ -2469,6 +2496,9 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             } else {
                 let mut found = None;
                 for i in 0..len {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     match dense_array_slot(vm, h, i) {
                         None => break,
                         Some(raw) if raw.is_empty() => {
@@ -2497,6 +2527,9 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 vm.prepare_fast_callback(cb, JsValue::undefined(), 4, len.saturating_sub(start));
             let res = (|| -> EcmaResult<JsValue> {
                 for i in start..len {
+                    if (i - start) & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     let elem = match dense_array_slot(vm, h, i) {
                         None => break,
                         Some(raw) if raw.is_empty() => {
@@ -2540,6 +2573,9 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         } else {
             let mut found = None;
             for i in 0..len {
+                if i & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
                 if has_array_like_index(vm, this, i) {
                     let key = Vm::number_to_value(i as f64);
                     let first = vm.get_index(this, key)?;
@@ -2557,6 +2593,9 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         };
         vm.push_root(acc);
         for i in start..len {
+            if (i - start) & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             if !has_array_like_index(vm, this, i) {
                 continue;
             }
@@ -2583,7 +2622,10 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
                 (init, len)
             } else {
                 let mut found = None;
-                for i in (0..len).rev() {
+                for (iters, i) in (0..len).rev().enumerate() {
+                    if iters & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     match dense_array_slot(vm, h, i) {
                         None => continue,
                         Some(raw) if raw.is_empty() => {
@@ -2607,7 +2649,10 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
                 }
             };
             vm.push_root(acc);
-            for i in (0..start_exclusive).rev() {
+            for (iters, i) in (0..start_exclusive).rev().enumerate() {
+                if iters & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
                 let elem = match dense_array_slot(vm, h, i) {
                     None => continue,
                     Some(raw) if raw.is_empty() => {
@@ -2641,7 +2686,10 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             (init, len)
         } else {
             let mut found = None;
-            for i in (0..len).rev() {
+            for (iters, i) in (0..len).rev().enumerate() {
+                if iters & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
                 if has_array_like_index(vm, this, i) {
                     let key = Vm::number_to_value(i as f64);
                     let last = vm.get_index(this, key)?;
@@ -2658,7 +2706,10 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             }
         };
         vm.push_root(acc);
-        for i in (0..start_exclusive).rev() {
+        for (iters, i) in (0..start_exclusive).rev().enumerate() {
+            if iters & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             if !has_array_like_index(vm, this, i) {
                 continue;
             }
@@ -2689,6 +2740,9 @@ fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
             let res = (|| -> EcmaResult<JsValue> {
                 for i in 0..len {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     let elem = match dense_array_slot(vm, h, i) {
                         None => break,
                         Some(raw) if raw.is_empty() => {
@@ -2730,6 +2784,9 @@ fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     }
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
         for i in 0..len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             if !has_array_like_index(vm, this, i) {
                 continue;
             }
@@ -2958,6 +3015,9 @@ fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         && dense_array_handle(vm, this) == Some(h)
     {
         for i in start..len {
+            if (i - start) & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let Some(e) = dense_array_slot(vm, h, i) else {
                 break;
             };
@@ -2968,6 +3028,9 @@ fn arr_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         return Ok(JsValue::from_bool(false));
     }
     for i in start..len {
+        if (i - start) & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let key = Vm::number_to_value(i as f64);
         let elem = vm.get_index(this, key)?;
         if vm.same_value_zero(elem, needle) {
@@ -2995,6 +3058,9 @@ fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             0
         };
         for i in start..len {
+            if (i - start) & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let Some(e) = dense_array_slot(vm, h, i) else {
                 let key = Vm::number_to_value(i as f64);
                 if has_property_mop(vm, this, key)? {
@@ -3033,6 +3099,9 @@ fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         0
     };
     for i in start..len {
+        if (i - start) & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         if has_array_like_index(vm, this, i) {
             let key = Vm::number_to_value(i as f64);
             let elem = vm.get_index(this, key)?;
@@ -3071,7 +3140,10 @@ fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         if start < 0 {
             return Ok(JsValue::from_int(-1));
         }
-        for i in (0..=start as usize).rev() {
+        for (iters, i) in (0..=start as usize).rev().enumerate() {
+            if iters & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let Some(e) = dense_array_slot(vm, h, i) else {
                 let key = Vm::number_to_value(i as f64);
                 if has_property_mop(vm, this, key)? {
@@ -3112,7 +3184,10 @@ fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     if k < 0.0 {
         return Ok(JsValue::from_int(-1));
     }
-    for i in (0..=k as usize).rev() {
+    for (iters, i) in (0..=k as usize).rev().enumerate() {
+        if iters & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         if has_array_like_index(vm, this, i) {
             let key = Vm::number_to_value(i as f64);
             let elem = vm.get_index(this, key)?;
@@ -3142,6 +3217,9 @@ fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
             let res = (|| -> EcmaResult<JsValue> {
                 for i in 0..len {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     let elem = match dense_array_slot(vm, h, i) {
                         None => JsValue::undefined(),
                         Some(raw) if raw.is_empty() => {
@@ -3184,6 +3262,9 @@ fn arr_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     }
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
         for i in 0..len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let key = Vm::number_to_value(i as f64);
             let elem = vm.get_index(this, key)?;
             vm.push_root(elem);
@@ -3214,6 +3295,9 @@ fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
             let res = (|| -> EcmaResult<JsValue> {
                 for i in 0..len {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     let elem = match dense_array_slot(vm, h, i) {
                         None => JsValue::undefined(),
                         Some(raw) if raw.is_empty() => {
@@ -3255,6 +3339,9 @@ fn arr_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     }
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
         for i in 0..len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let key = Vm::number_to_value(i as f64);
             let elem = vm.get_index(this, key)?;
             let ok = vm.call_value(cb, this_arg, &[elem, key, this])?;
@@ -3280,7 +3367,10 @@ fn arr_find_last(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         ));
     }
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
-        for i in (0..len).rev() {
+        for (iters, i) in (0..len).rev().enumerate() {
+            if iters & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let key = Vm::number_to_value(i as f64);
             let elem = vm.get_index(this, key)?;
             vm.push_root(elem);
@@ -3307,7 +3397,10 @@ fn arr_find_last_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         ));
     }
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
-        for i in (0..len).rev() {
+        for (iters, i) in (0..len).rev().enumerate() {
+            if iters & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let key = Vm::number_to_value(i as f64);
             let elem = vm.get_index(this, key)?;
             let ok = vm.call_value(cb, this_arg, &[elem, key, this])?;
@@ -3337,6 +3430,9 @@ fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
             let res = (|| -> EcmaResult<JsValue> {
                 for i in 0..len {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     let elem = match dense_array_slot(vm, h, i) {
                         None => break,
                         Some(raw) if raw.is_empty() => {
@@ -3381,6 +3477,9 @@ fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     }
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
         for i in 0..len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             if !has_array_like_index(vm, this, i) {
                 continue;
             }
@@ -3413,6 +3512,9 @@ fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
             let res = (|| -> EcmaResult<JsValue> {
                 for i in 0..len {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     let elem = match dense_array_slot(vm, h, i) {
                         None => break,
                         Some(raw) if raw.is_empty() => {
@@ -3457,6 +3559,9 @@ fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     }
     vm.with_temp_roots(&[this, cb, this_arg], |vm| {
         for i in 0..len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             if !has_array_like_index(vm, this, i) {
                 continue;
             }
@@ -3528,6 +3633,9 @@ fn splice_array_in_place(
         let new_len = len - del_count + insert_count;
         if insert_count < del_count {
             for k in start..(len - del_count) {
+                if (k - start) & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
                 let from_idx = k + del_count;
                 let to_idx = k + insert_count;
                 let from_key = Vm::number_to_value(from_idx as f64);
@@ -3542,7 +3650,12 @@ fn splice_array_in_place(
                 }
             }
             let mut k = len;
+            let mut iters = 0usize;
             while k > new_len {
+                if iters & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
+                iters += 1;
                 let del_idx = k - 1;
                 let del_key = Vm::number_to_value(del_idx as f64);
                 if !vm.delete_property(this, del_key)? {
@@ -3554,7 +3667,12 @@ fn splice_array_in_place(
             }
         } else if insert_count > del_count {
             let mut k = len - del_count;
+            let mut iters = 0usize;
             while k > start {
+                if iters & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
+                iters += 1;
                 let from_idx = k + del_count - 1;
                 let to_idx = k + insert_count - 1;
                 let from_key = Vm::number_to_value(from_idx as f64);
@@ -3957,7 +4075,10 @@ fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> Ec
             }
             let mut keyed: Vec<(String, JsValue)> = Vec::with_capacity(def_len);
             let res = (|| -> EcmaResult<()> {
-                for &v in &elems[..def_len] {
+                for (i, &v) in elems[..def_len].iter().enumerate() {
+                    if i & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
                     keyed.push((vm.to_js_string(v)?, v));
                 }
                 Ok(())
@@ -4031,6 +4152,9 @@ fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         let len = len.min(65_535);
         let mut elems = Vec::with_capacity(len.min(1024));
         for i in 0..len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let key = Vm::number_to_value(i as f64);
             if has_property_mop(vm, this, key)? {
                 elems.push(vm.get_index(this, key)?);
@@ -4084,6 +4208,12 @@ fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         vm.push_root(cmp_fn);
     }
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            if let Err(err) = vm.check_stop_signal() {
+                vm.restore_roots(mark);
+                return Err(err);
+            }
+        }
         let key = Vm::number_to_value(i as f64);
         match vm.get_index(this, key) {
             Ok(v) => {
@@ -4186,6 +4316,9 @@ fn arr_to_reversed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
     vm.push_root(this);
     let res = (|| -> EcmaResult<()> {
         for k in 0..len {
+            if k & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let from = len - k - 1;
             let key = Vm::number_to_value(from as f64);
             let val = vm.get_index(this, key)?;
@@ -4221,6 +4354,12 @@ fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     vm.push_root(this);
     vm.push_root(value);
     for k in 0..len {
+        if k & 0x3FF == 0 {
+            if let Err(err) = vm.check_stop_signal() {
+                vm.restore_roots(mark);
+                return Err(err);
+            }
+        }
         if k == idx {
             elems.push(value);
         } else {
@@ -4304,6 +4443,9 @@ fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                         ));
                     }
                     for k in 0..len {
+                        if k & 0x3FF == 0 {
+                            vm.check_stop_signal()?;
+                        }
                         if has_array_like_index_checked(vm, item, k)? {
                             let key = Vm::number_to_value(k as f64);
                             let elem = vm.get_index(item, key)?;
@@ -4335,6 +4477,9 @@ fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                         ));
                     }
                     for k in 0..len {
+                        if k & 0x3FF == 0 {
+                            vm.check_stop_signal()?;
+                        }
                         if has_array_like_index_checked(vm, item, k)? {
                             let key = Vm::number_to_value(k as f64);
                             let elem = vm.get_index(item, key)?;
@@ -4374,6 +4519,9 @@ fn flatten_into_array(
     }
     let res = (|| -> EcmaResult<()> {
         for i in 0..source_len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let key = Vm::number_to_value(i as f64);
             if !has_property_mop(vm, source, key)? {
                 continue;
@@ -4542,6 +4690,9 @@ fn arr_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         _ => len,
     };
     for i in start..end {
+        if (i - start) & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         vm.set_index_strict(this, Vm::number_to_value(i as f64), val)?;
     }
     Ok(this)
@@ -4581,7 +4732,10 @@ fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         (start, target, false)
     };
     let proxy_h = this.as_handle().filter(|h| h.kind() == HeapKind::Proxy);
-    for _ in 0..count {
+    for iters in 0..count {
+        if iters & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let from_key = Vm::number_to_value(from as f64);
         let to_key = Vm::number_to_value(to as f64);
         let from_present = if let Some(h) = proxy_h {

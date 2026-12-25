@@ -1018,7 +1018,12 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         } else {
             let sep_units = vm.heap.collect_utf16_units(sep_h);
             let mut pos = 0usize;
+            let mut iters = 0usize;
             while vals.len() < lim_usize {
+                if iters & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
+                iters += 1;
                 let tail = &units[pos..];
                 let found = tail
                     .windows(sep_units.len())
@@ -1042,7 +1047,12 @@ fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let sep = arg_str(vm, sep_val)?;
     let sep_len = arg_bytes(vm, &sep).len();
     let mut pos = 0usize;
+    let mut iters = 0usize;
     while vals.len() < lim_usize {
+        if iters & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
+        iters += 1;
         // Borrow again on each turn: allocating a part can move string table entries.
         let (end, next) = {
             let (s, _) = receiver_bytes(vm, this)?;
@@ -2082,7 +2092,12 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         } else {
             let mut buf = String::with_capacity(s.len());
             let mut pos = 0usize;
+            let mut iters = 0usize;
             while let Some(rel) = s[pos..].find(&needle) {
+                if iters & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
+                iters += 1;
                 let abs = pos + rel;
                 let end = abs + needle.len();
                 buf.push_str(&s[pos..abs]);

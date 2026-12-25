@@ -148,6 +148,10 @@ fn populate_weak_map_from_iterable(vm: &mut Vm, wm_val: JsValue, iter: JsValue) 
         }
         vm.push_root(next_method);
         loop {
+            if let Err(err) = vm.check_stop_signal() {
+                vm.restore_roots(root_mark);
+                return Err(err);
+            }
             let iter_mark = vm.save_roots();
             let step = match vm.call_value(next_method, iter_val, &[]) {
                 Ok(v) => v,

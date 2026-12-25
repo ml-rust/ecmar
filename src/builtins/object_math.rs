@@ -964,6 +964,9 @@ pub(crate) fn fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             };
             let mut items = Vec::with_capacity(len.min(64));
             for i in 0..len {
+                if i & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
                 let key = if i <= i32::MAX as usize {
                     JsValue::from_int(i as i32)
                 } else {

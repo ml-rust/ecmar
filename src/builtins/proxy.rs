@@ -1863,6 +1863,9 @@ fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<Vec
     };
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let key = i32::try_from(i)
             .map(JsValue::from_int)
             .unwrap_or_else(|_| JsValue::from_f64(i as f64));

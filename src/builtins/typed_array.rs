@@ -2952,6 +2952,9 @@ fn typed_array_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let out_val = JsValue::from_handle(out);
     vm.with_temp_roots(&[out_val], |vm| {
         for i in 0..len {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             let elem = element_or_undefined(vm, ta, i);
             let mapped = vm.call_value(cb, this_arg, &[elem, JsValue::from_f64(i as f64), this])?;
             write_element_value(vm, out, i, mapped)?;
@@ -2976,6 +2979,9 @@ fn typed_array_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     // Decoded elements need no GC root, unlike boxed `BigInt`s.
     let mut kept = Vec::new();
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let raw = read_elem(&mut vm.heap, ta, i);
         let elem = raw
             .and_then(|e| box_elem(&mut vm.heap, e))
@@ -3019,6 +3025,9 @@ fn typed_array_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         ));
     };
     for i in start..len {
+        if (i - start) & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let elem = element_or_undefined(vm, ta, i);
         acc = vm.call_value(
             cb,
@@ -3051,7 +3060,10 @@ fn typed_array_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             "Reduce of empty typed array with no initial value".into(),
         ));
     };
-    for i in (0..start_exclusive).rev() {
+    for (iters, i) in (0..start_exclusive).rev().enumerate() {
+        if iters & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let elem = element_or_undefined(vm, ta, i);
         acc = vm.call_value(
             cb,
@@ -3076,6 +3088,9 @@ fn typed_array_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let elem = element_or_undefined(vm, ta, i);
         let _ = vm.call_value(cb, this_arg, &[elem, JsValue::from_f64(i as f64), this])?;
     }
@@ -3096,6 +3111,9 @@ fn typed_array_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let elem = element_or_undefined(vm, ta, i);
         let ok = vm.call_value(cb, this_arg, &[elem, JsValue::from_f64(i as f64), this])?;
         if !vm.is_truthy(ok) {
@@ -3119,6 +3137,9 @@ fn typed_array_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let len = typed_array_current_length(&vm.heap, ta).unwrap_or(0);
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let elem = element_or_undefined(vm, ta, i);
         let ok = vm.call_value(cb, this_arg, &[elem, JsValue::from_f64(i as f64), this])?;
         if vm.is_truthy(ok) {
@@ -3275,6 +3296,9 @@ fn typed_array_find(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let val = element_or_undefined(vm, ta, i);
         let test = vm.with_temp_roots(&[val], |vm| {
             vm.call_value(
@@ -3301,6 +3325,9 @@ fn typed_array_find_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let val = element_or_undefined(vm, ta, i);
         let test = vm.call_value(
             predicate,
@@ -3324,7 +3351,10 @@ fn typed_array_find_last(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    for i in (0..len).rev() {
+    for (iters, i) in (0..len).rev().enumerate() {
+        if iters & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let val = element_or_undefined(vm, ta, i);
         let test = vm.with_temp_roots(&[val], |vm| {
             vm.call_value(
@@ -3354,7 +3384,10 @@ fn typed_array_find_last_index(
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    for i in (0..len).rev() {
+    for (iters, i) in (0..len).rev().enumerate() {
+        if iters & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let val = element_or_undefined(vm, ta, i);
         let test = vm.call_value(
             predicate,
@@ -3409,6 +3442,9 @@ fn typed_array_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     }
     let mut parts = Vec::with_capacity(len);
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let elem = element_at(&mut vm.heap, ta, i);
         match elem {
             Some(v) if !v.is_nullish() => parts.push(to_string_checked(vm, v)?),
@@ -3535,6 +3571,9 @@ fn typed_array_to_locale_string(
     let options = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let mut parts = Vec::with_capacity(len);
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         let elem = element_at(&mut vm.heap, ta, i);
         match elem {
             Some(v) if !v.is_nullish() => {
