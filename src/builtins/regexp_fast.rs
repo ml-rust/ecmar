@@ -1960,35 +1960,30 @@ mod tests {
                         if matches!(res, FastMatch::Fallback) {
                             continue;
                         }
-                        let ref_caps = captures_from_offset(&rx, input, start, y)
-                            .expect("regexr captures_from_offset")
-                            .filter(|(caps, base)| {
-                                !y || caps.get(0).is_some_and(|m| base + m.start() == start)
-                            });
-                        match (res, ref_caps) {
-                            (FastMatch::NoMatch, None) => {}
-                            (FastMatch::Matched, Some((caps, base))) => {
-                                let expected: Vec<Option<(usize, usize)>> = (0..caps.len())
-                                    .map(|g| {
-                                        caps.get(g)
-                                            .map(|mat| (base + mat.start(), base + mat.end()))
-                                    })
-                                    .collect();
-                                assert_eq!(
-                                    fast_spans, expected,
-                                    "span mismatch for /{src}/{flags} on {input:?} at {start}"
-                                );
-                            }
-                            (FastMatch::Matched, None) => panic!(
-                                "FastMatcher matched {fast_spans:?} but regexr returned None for /{src}/{flags} on {input:?} at {start}"
-                            ),
-                            (FastMatch::NoMatch, Some((caps, base))) => panic!(
-                                "FastMatcher returned NoMatch but regexr matched {:?} for /{src}/{flags} on {input:?} at {start}",
-                                caps.get(0)
-                                    .map(|mat| (base + mat.start(), base + mat.end()))
-                            ),
-                            (FastMatch::Fallback, _) => unreachable!(),
-                        }
+                        let actual: Option<&[Option<(usize, usize)>]> = match res {
+                            FastMatch::Matched => Some(fast_spans.as_slice()),
+                            FastMatch::NoMatch => None,
+                            FastMatch::Fallback => continue,
+                        };
+                        let expected: Option<Vec<Option<(usize, usize)>>> =
+                            captures_from_offset(&rx, input, start, y)
+                                .expect("regexr captures_from_offset")
+                                .filter(|(caps, base)| {
+                                    !y || caps.get(0).is_some_and(|m| base + m.start() == start)
+                                })
+                                .map(|(caps, base)| {
+                                    (0..caps.len())
+                                        .map(|g| {
+                                            caps.get(g)
+                                                .map(|mat| (base + mat.start(), base + mat.end()))
+                                        })
+                                        .collect()
+                                });
+                        assert_eq!(
+                            actual,
+                            expected.as_deref(),
+                            "mismatch for /{src}/{flags} on {input:?} at {start}"
+                        );
                     }
                 }
             }
