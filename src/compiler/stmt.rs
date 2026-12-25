@@ -924,6 +924,74 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
     Some(out)
 }
 
+/// Mirrors Annex B.3.3 function-declaration pointer entries from `orig_stmts`
+/// onto their cloned counterparts inside `cloned_stmts`.
+fn copy_annex_b_fn_ptrs(
+    orig_stmts: &[Stmt],
+    cloned_stmts: &[Stmt],
+    ptrs: &mut std::collections::HashSet<usize>,
+) {
+    for (orig, cloned) in orig_stmts.iter().zip(cloned_stmts.iter()) {
+        copy_annex_b_fn_ptrs_stmt(orig, cloned, ptrs);
+    }
+}
+
+fn copy_annex_b_fn_ptrs_stmt(
+    orig: &Stmt,
+    cloned: &Stmt,
+    ptrs: &mut std::collections::HashSet<usize>,
+) {
+    match (orig, cloned) {
+        (Stmt::Function(orig_f), Stmt::Function(cloned_f)) => {
+            let orig_ptr = std::ptr::from_ref::<FuncDecl>(orig_f) as usize;
+            if ptrs.contains(&orig_ptr) {
+                ptrs.insert(std::ptr::from_ref::<FuncDecl>(cloned_f) as usize);
+            }
+        }
+        (Stmt::Block(os), Stmt::Block(cs)) => copy_annex_b_fn_ptrs(os, cs, ptrs),
+        (
+            Stmt::If {
+                then_branch: ot,
+                else_branch: oe,
+                ..
+            },
+            Stmt::If {
+                then_branch: ct,
+                else_branch: ce,
+                ..
+            },
+        ) => {
+            copy_annex_b_fn_ptrs_stmt(ot, ct, ptrs);
+            if let (Some(oe), Some(ce)) = (oe.as_deref(), ce.as_deref()) {
+                copy_annex_b_fn_ptrs_stmt(oe, ce, ptrs);
+            }
+        }
+        (Stmt::While { body: ob, .. }, Stmt::While { body: cb, .. })
+        | (Stmt::DoWhile { body: ob, .. }, Stmt::DoWhile { body: cb, .. })
+        | (Stmt::For { body: ob, .. }, Stmt::For { body: cb, .. })
+        | (Stmt::ForIn { body: ob, .. }, Stmt::ForIn { body: cb, .. })
+        | (Stmt::ForOf { body: ob, .. }, Stmt::ForOf { body: cb, .. })
+        | (Stmt::With { body: ob, .. }, Stmt::With { body: cb, .. })
+        | (Stmt::Labeled { body: ob, .. }, Stmt::Labeled { body: cb, .. }) => {
+            copy_annex_b_fn_ptrs_stmt(ob, cb, ptrs);
+        }
+        (Stmt::Switch { cases: oc, .. }, Stmt::Switch { cases: cc, .. }) => {
+            for (o_case, c_case) in oc.iter().zip(cc.iter()) {
+                copy_annex_b_fn_ptrs(&o_case.body, &c_case.body, ptrs);
+            }
+        }
+        (Stmt::Try(ot), Stmt::Try(ct)) => {
+            copy_annex_b_fn_ptrs(&ot.block, &ct.block, ptrs);
+            if let (Some(oc), Some(cc)) = (ot.catch_body.as_deref(), ct.catch_body.as_deref()) {
+                copy_annex_b_fn_ptrs(oc, cc, ptrs);
+            }
+            if let (Some(of), Some(cf)) = (ot.finally_body.as_deref(), ct.finally_body.as_deref()) {
+                copy_annex_b_fn_ptrs(of, cf, ptrs);
+            }
+        }
+        _ => {}
+    }
+}
 impl Compiler {
     pub(super) fn compile_stmt(&mut self, stmt: &Stmt) -> EcmaResult<()> {
         match stmt {
@@ -4542,11 +4610,15 @@ impl Compiler {
             self.cur_mut()?.emit(OpCode::PopTry);
             let res = if let Some((iter_reg, done_reg, step_reg, ret_name)) = ctx.iter_close {
                 self.emit_iter_close_checked(iter_reg, done_reg, step_reg, ret_name)
-            } else if let Some(body) = &ctx.finally_body {
+            } else if let Some(body) = ctx.finally_body.as_ref().map(std::rc::Rc::clone) {
                 (|| -> EcmaResult<()> {
-                    for s in body {
+                    self.push_scope()?;
+                    self.predeclare_bindings(&body)?;
+                    self.preinit_block_functions(&body)?;
+                    for s in body.iter() {
                         self.compile_stmt(s)?;
                     }
+                    self.pop_scope()?;
                     Ok(())
                 })()
             } else {
@@ -4619,9 +4691,18 @@ impl Compiler {
             finally_target: u32::MAX,
         });
 
+        let finally_body_rc = try_stmt.finally_body.as_ref().map(|orig| {
+            let cloned = std::rc::Rc::new(orig.clone());
+            if let Ok(cur) = self.cur_mut()
+                && !cur.annex_b_fn_ptrs.is_empty()
+            {
+                copy_annex_b_fn_ptrs(orig, &cloned, &mut cur.annex_b_fn_ptrs);
+            }
+            cloned
+        });
         let loop_depth = self.cur()?.loops.len();
         self.cur_mut()?.try_stack.push(TryCtx {
-            finally_body: try_stmt.finally_body.clone(),
+            finally_body: finally_body_rc,
             iter_close: None,
             loop_depth,
             is_with: false,
@@ -4629,6 +4710,7 @@ impl Compiler {
 
         self.push_scope()?;
         self.predeclare_bindings(&try_stmt.block)?;
+        self.preinit_block_functions(&try_stmt.block)?;
         for s in &try_stmt.block {
             if let Some(r) = result_reg {
                 self.compile_script_stmt(s, r)?;
@@ -4661,6 +4743,7 @@ impl Compiler {
                 self.emit_sync_local(local_reg)?;
             }
             self.predeclare_bindings(catch_body)?;
+            self.preinit_block_functions(catch_body)?;
             for s in catch_body {
                 if let Some(r) = result_reg {
                     self.compile_script_stmt(s, r)?;
@@ -4686,6 +4769,7 @@ impl Compiler {
             finally_target = self.cur()?.code.len() as u32;
             self.push_scope()?;
             self.predeclare_bindings(finally_body)?;
+            self.preinit_block_functions(finally_body)?;
             let saved_res = if let Some(r) = result_reg {
                 let saved = self.alloc_temp()?;
                 self.cur_mut()?.emit(OpCode::Move { dst: saved, src: r });

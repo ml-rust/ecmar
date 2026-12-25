@@ -151,7 +151,7 @@ pub(super) struct LoopCtx {
 #[derive(Debug, Clone)]
 pub(super) struct TryCtx {
     /// Optional `finally` body to inline on abrupt exit.
-    pub(super) finally_body: Option<Vec<Stmt>>,
+    pub(super) finally_body: Option<std::rc::Rc<Vec<Stmt>>>,
     /// Optional `for-of` iterator to close on abrupt exit `(iter_reg, done_reg, step_reg, ret_name)`.
     pub(super) iter_close: Option<(u16, u16, u16, u16)>,
     /// Number of enclosing loops active when this `try` or `with` was entered.
