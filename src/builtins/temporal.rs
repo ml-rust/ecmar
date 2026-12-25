@@ -6052,24 +6052,18 @@ fn alloc_with_data<T: HostData>(vm: &mut Vm, type_name: &str, data: T) -> EcmaRe
     Ok(JsValue::from_handle(h))
 }
 
-fn ctor_target(vm: &mut Vm, this: JsValue, type_name: &str) -> EcmaResult<Handle> {
-    let proto = lookup_proto(vm, type_name)?;
-    if let Some(h) = this.as_handle() {
-        let mut cur = Some(h);
-        while let Some(ch) = cur {
-            if let Some(o) = vm.heap.obj(ch) {
-                if o.proto() == Some(proto) {
-                    return Ok(h);
-                }
-                cur = o.proto();
-            } else {
-                break;
-            }
-        }
-    }
-    Err(EcmaError::TypeError(format!(
-        "Temporal.{type_name} constructor requires 'new'"
-    )))
+/// Returns the fresh instance to initialize, or throws if the constructor was not called
+/// with `new`. The instance may inherit from the prototype of another realm.
+fn ctor_target<T: HostData>(vm: &Vm, this: JsValue, type_name: &str) -> EcmaResult<Handle> {
+    this.as_handle()
+        .filter(|&h| {
+            vm.active_new_target.is_some_and(|nt| !nt.is_undefined())
+                && vm.heap.obj(h).is_some()
+                && vm.host_data::<T>(h).is_none()
+        })
+        .ok_or_else(|| {
+            EcmaError::TypeError(format!("Temporal.{type_name} constructor requires 'new'"))
+        })
 }
 
 fn get_host<'a, T: HostData>(vm: &'a Vm, val: JsValue, expected: &str) -> EcmaResult<&'a T> {
@@ -7884,6 +7878,9 @@ fn register_temporal_ctor(
         ctor: ctor_fn,
         prototype: proto,
     });
+    vm.cur_realm
+        .named_protos
+        .insert(format!("Temporal.{name}"), proto);
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor_val = JsValue::from_handle(ctor_h);
     set_meta(vm, ctor_val, name, ctor_len)?;
@@ -8039,7 +8036,7 @@ fn instant_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             "Instant epochNanoseconds out of range".into(),
         ));
     }
-    let h = ctor_target(vm, this, "Instant")?;
+    let h = ctor_target::<TemporalInstantData>(vm, this, "Instant")?;
     vm.set_host_data(h, Box::new(TemporalInstantData { epoch_ns }))?;
     Ok(JsValue::from_handle(h))
 }
@@ -8260,7 +8257,7 @@ fn duration_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         nanoseconds: opt_num(vm, arg(args, 9))?.unwrap_or(0.0),
     };
     normalize_duration(&mut d)?;
-    let h = ctor_target(vm, this, "Duration")?;
+    let h = ctor_target::<TemporalDurationData>(vm, this, "Duration")?;
     vm.set_host_data(h, Box::new(d))?;
     Ok(JsValue::from_handle(h))
 }
@@ -9153,7 +9150,7 @@ fn plain_date_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let day = to_integer_with_truncation_i32(vm, arg(args, 2))? as u8;
     let calendar = to_calendar_id_arg(vm, arg(args, 3))?;
     validate_iso_date(year, month, day)?;
-    let h = ctor_target(vm, this, "PlainDate")?;
+    let h = ctor_target::<TemporalPlainDateData>(vm, this, "PlainDate")?;
     vm.set_host_data(
         h,
         Box::new(TemporalPlainDateData {
@@ -9690,7 +9687,7 @@ fn plain_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         nanosecond: opt_i32(vm, arg(args, 5), 0)? as u16,
     };
     validate_iso_time(&t)?;
-    let h = ctor_target(vm, this, "PlainTime")?;
+    let h = ctor_target::<TemporalPlainTimeData>(vm, this, "PlainTime")?;
     vm.set_host_data(h, Box::new(t))?;
     Ok(JsValue::from_handle(h))
 }
@@ -9949,7 +9946,7 @@ fn plain_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         calendar,
     };
     validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
-    let h = ctor_target(vm, this, "PlainDateTime")?;
+    let h = ctor_target::<TemporalPlainDateTimeData>(vm, this, "PlainDateTime")?;
     vm.set_host_data(h, Box::new(TemporalPlainDateTimeData { date, time }))?;
     Ok(JsValue::from_handle(h))
 }
@@ -10711,7 +10708,7 @@ fn plain_year_month_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     let calendar = to_calendar_id_arg(vm, arg(args, 2))?;
     let ref_day = opt_i32(vm, arg(args, 3), 1)? as u8;
     validate_iso_year_month(year, month, ref_day)?;
-    let h = ctor_target(vm, this, "PlainYearMonth")?;
+    let h = ctor_target::<TemporalPlainYearMonthData>(vm, this, "PlainYearMonth")?;
     vm.set_host_data(
         h,
         Box::new(TemporalPlainYearMonthData {
@@ -11440,7 +11437,7 @@ fn plain_month_day_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let calendar = to_calendar_id_arg(vm, arg(args, 2))?;
     let ref_year = opt_i32(vm, arg(args, 3), 1972)?;
     validate_iso_date(ref_year, month, day)?;
-    let h = ctor_target(vm, this, "PlainMonthDay")?;
+    let h = ctor_target::<TemporalPlainMonthDayData>(vm, this, "PlainMonthDay")?;
     vm.set_host_data(
         h,
         Box::new(TemporalPlainMonthDayData {
@@ -11807,7 +11804,7 @@ fn zoned_date_time_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let raw_tz = to_tz_id_arg(vm, tz_val)?;
     let (time_zone, _) = canonicalize_bare_tz_id(&raw_tz)?;
     let calendar = to_calendar_id_arg(vm, arg(args, 2))?;
-    let h = ctor_target(vm, this, "ZonedDateTime")?;
+    let h = ctor_target::<TemporalZonedDateTimeData>(vm, this, "ZonedDateTime")?;
     vm.set_host_data(
         h,
         Box::new(TemporalZonedDateTimeData {

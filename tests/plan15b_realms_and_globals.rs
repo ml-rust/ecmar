@@ -361,6 +361,34 @@ bad SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,Synt
     assert_matches_expected("large_radix_literals.js", &src, EXPECTED, &[])
 }
 
+/// `Temporal` constructors accept a `newTarget` of another realm and use its default
+/// prototype, but still need `new`.
+#[test]
+fn temporal_constructors_accept_new_target_of_another_realm() -> EcmaResult<()> {
+    const SRC: &str = r#"
+var A = __createRealm().global, B = __createRealm().global;
+var cases = { Instant: [0n], Duration: [0, 1], PlainDate: [2024, 1, 2], PlainTime: [1], PlainDateTime: [2024, 1, 2],
+  PlainYearMonth: [2024, 1], PlainMonthDay: [1, 2], ZonedDateTime: [0n, "UTC"] };
+for (var from of [globalThis, B]) {
+  var bad = [];
+  for (var n in cases) {
+    var C = from.Temporal[n], nt = new A.Function(); nt.prototype = null;
+    var o = Reflect.construct(C, cases[n], nt);
+    if (Object.getPrototypeOf(o) !== A.Temporal[n].prototype) bad.push(n + " default");
+    if (o.toString() !== new C(...cases[n]).toString()) bad.push(n + " value");
+    var own = nt.prototype = {};
+    if (Object.getPrototypeOf(Reflect.construct(C, cases[n], nt)) !== own) bad.push(n + " own");
+    class D extends C {}
+    if (!(new D(...cases[n]) instanceof D)) bad.push(n + " subclass");
+    for (var self of [undefined, {}, new C(...cases[n]), Object.create(C.prototype)])
+      try { C.apply(self, cases[n]); bad.push(n + " call"); } catch (e) { if (!(e instanceof from.TypeError)) bad.push(n + " error"); }
+  }
+  console.log(bad.join() || "ok");
+}
+"#;
+    assert_matches_expected("temporal_new_target_realm", SRC, "ok\nok", &[])
+}
+
 /// Without an object in `newTarget.prototype`, the default comes from the realm of
 /// `newTarget`, even for a built-in that realm has not used yet.
 #[test]
