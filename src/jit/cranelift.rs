@@ -4226,9 +4226,7 @@ fn build_ir<'a>(
         let stopped = builder.ins().icmp_imm_s(IntCC::NotEqual, stop_bit, 0);
         let stop_blk = builder.create_block();
         builder.set_cold_block(stop_blk);
-        builder
-            .ins()
-            .brif(stopped, stop_blk, &[], start_block, &[]);
+        builder.ins().brif(stopped, stop_blk, &[], start_block, &[]);
         builder.switch_to_block(stop_blk);
         builder.seal_block(stop_blk);
         let pc_v = builder.ins().iconst(types::I32, i64::from(entry_pc));
@@ -4461,10 +4459,9 @@ fn build_ir<'a>(
                     let ta_flags = builder
                         .ins()
                         .load(types::I8, MemFlagsData::trusted(), hdr, 7);
-                    let writable = builder.ins().band_imm_s(
-                        ta_flags,
-                        i64::from(crate::heap::TA_FLAG_WRITABLE.bits()),
-                    );
+                    let writable = builder
+                        .ins()
+                        .band_imm_s(ta_flags, i64::from(crate::heap::TA_FLAG_WRITABLE.bits()));
                     let is_writable = builder.ins().icmp_imm_s(IntCC::NotEqual, writable, 0);
                     ok = builder.ins().band(ok, is_writable);
                 }
@@ -14283,10 +14280,9 @@ fn emit_set_index(
             let ta_flags = builder
                 .ins()
                 .load(types::I8, MemFlagsData::trusted(), ta_hdr, 7);
-            let ta_writable = builder.ins().band_imm_s(
-                ta_flags,
-                i64::from(crate::heap::TA_FLAG_WRITABLE.bits()),
-            );
+            let ta_writable = builder
+                .ins()
+                .band_imm_s(ta_flags, i64::from(crate::heap::TA_FLAG_WRITABLE.bits()));
             let ta_len = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), ta_hdr, 12);

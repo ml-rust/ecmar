@@ -3150,7 +3150,10 @@ impl Vm {
             weak_set: idx(self.cur_realm.weak_set_proto),
             weak_ref: idx(self.cur_realm.weak_ref_proto),
             finalization_registry: idx(self.cur_realm.finalization_registry_proto),
-            data_view: idx(self.cur_realm.data_view_proto.or(self.cur_realm.object_proto)),
+            data_view: idx(self
+                .cur_realm
+                .data_view_proto
+                .or(self.cur_realm.object_proto)),
             array_buffer: idx(self
                 .cur_realm
                 .array_buffer_proto

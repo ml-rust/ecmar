@@ -2339,7 +2339,8 @@ impl Heap {
     /// Updates a cell's `Header::proto` field with the GC write barrier.
     #[inline]
     pub(crate) fn set_cell_proto(&mut self, handle: Handle, proto: Option<Handle>) {
-        self.gc.set_proto(handle.index(), proto.map_or(0, Handle::index));
+        self.gc
+            .set_proto(handle.index(), proto.map_or(0, Handle::index));
     }
 
     /// Restores an array cell's shape word from `FAST_META_SLOW` back to `FAST_META_ARRAY`

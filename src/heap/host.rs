@@ -510,7 +510,6 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
     let proto = word1_proto(word1);
     let storage = word1_storage(word1);
 
-
     match hk {
         HeapKind::Object => {
             visitor.edge(EdgeDesc::Internal("prototype"), proto);

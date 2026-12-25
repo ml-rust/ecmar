@@ -2289,7 +2289,10 @@ fn rewrite_surrogate_pair_classes(source: &str) -> Cow<'_, str> {
 }
 
 fn has_ascii_hex_digits(chars: &[char], start: usize, count: usize) -> bool {
-    start + count <= chars.len() && chars[start..start + count].iter().all(char::is_ascii_hexdigit)
+    start + count <= chars.len()
+        && chars[start..start + count]
+            .iter()
+            .all(char::is_ascii_hexdigit)
 }
 
 fn translate_js_pattern(
@@ -2412,10 +2415,12 @@ fn translate_js_pattern(
                         }
                         out.push_str("\\\\c");
                         after_shorthand = false;
-                    } else if !has_u_or_v && next == 'x' && !has_ascii_hex_digits(&chars, i + 2, 2) {
+                    } else if !has_u_or_v && next == 'x' && !has_ascii_hex_digits(&chars, i + 2, 2)
+                    {
                         out.push('x');
                         after_shorthand = false;
-                    } else if !has_u_or_v && next == 'u' && !has_ascii_hex_digits(&chars, i + 2, 4) {
+                    } else if !has_u_or_v && next == 'u' && !has_ascii_hex_digits(&chars, i + 2, 4)
+                    {
                         out.push('u');
                         after_shorthand = false;
                     } else if !has_u_or_v
@@ -2629,10 +2634,12 @@ fn translate_js_pattern(
                             out.push_str("\\\\c");
                             i += 2;
                         }
-                    } else if !has_u_or_v && next == 'x' && !has_ascii_hex_digits(&chars, i + 2, 2) {
+                    } else if !has_u_or_v && next == 'x' && !has_ascii_hex_digits(&chars, i + 2, 2)
+                    {
                         out.push('x');
                         i += 2;
-                    } else if !has_u_or_v && next == 'u' && !has_ascii_hex_digits(&chars, i + 2, 4) {
+                    } else if !has_u_or_v && next == 'u' && !has_ascii_hex_digits(&chars, i + 2, 4)
+                    {
                         out.push('u');
                         i += 2;
                     } else if !has_u_or_v && next == 'k' && chars.get(i + 2) != Some(&'<') {

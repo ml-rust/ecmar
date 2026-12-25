@@ -1452,7 +1452,8 @@ mod x86_64_impl {
 
                 // TypedArray writable flag (TA_FLAG_WRITABLE in header flags byte).
                 self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
-                self.a.mov_ri32(Reg::R11, u32::from(crate::heap::TA_FLAG_WRITABLE.bits()));
+                self.a
+                    .mov_ri32(Reg::R11, u32::from(crate::heap::TA_FLAG_WRITABLE.bits()));
                 self.a.test_rr32(Reg::R9, Reg::R11);
                 miss.push(self.a.jcc_rel32(Cond::E));
 

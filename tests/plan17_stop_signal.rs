@@ -1,5 +1,7 @@
 //! Integration tests for Plan 17 Item A: cooperative turn-scoped stop signal.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use ecmar::{EcmaError, Realm, StopHandle, VmConfig};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,9 +70,8 @@ fn make_realm(mode: Mode) -> Realm {
 
 fn run_with_stop(mode: Mode, name: &str, warmup: Option<&str>, hang_src: &str) {
     let mut realm = make_realm(mode);
-    let other_realm = matches!(mode, Mode::SecondRealm).then(|| {
-        realm.create_realm().expect("create second realm")
-    });
+    let other_realm = matches!(mode, Mode::SecondRealm)
+        .then(|| realm.create_realm().expect("create second realm"));
 
     if let Some(w) = warmup {
         let res = match other_realm {
@@ -178,7 +179,9 @@ fn pending_microtasks_stay_queued_after_stop() {
     assert_eq!(err, Err(EcmaError::Timeout));
 
     // Pending microtask must still be queued and run when host chooses to drain.
-    realm.drain_microtasks().expect("drain remaining microtasks");
+    realm
+        .drain_microtasks()
+        .expect("drain remaining microtasks");
     let ran = realm.eval("globalThis.ran").expect("read ran");
     assert_eq!(ran.as_number(), Some(1.0));
 }
@@ -193,22 +196,30 @@ fn endless_loops_stop_in_all_modes() {
         ),
         (
             "for_ever",
-            Some("function f(n){var i=0;for(;;){if(!n)break;i=(i+1)|0;}return i} for(var k=0;k<200;k++)f(0);"),
+            Some(
+                "function f(n){var i=0;for(;;){if(!n)break;i=(i+1)|0;}return i} for(var k=0;k<200;k++)f(0);",
+            ),
             "f(1)",
         ),
         (
             "do_while",
-            Some("function f(n){var i=0;do{i=(i+1)|0;}while(n);return i} for(var k=0;k<200;k++)f(0);"),
+            Some(
+                "function f(n){var i=0;do{i=(i+1)|0;}while(n);return i} for(var k=0;k<200;k++)f(0);",
+            ),
             "f(1)",
         ),
         (
             "nested",
-            Some("function f(n){var s=0;for(var i=0;i<n;i++){while(n>1){s=(s+1)|0;}}return s} for(var k=0;k<200;k++)f(1);"),
+            Some(
+                "function f(n){var s=0;for(var i=0;i<n;i++){while(n>1){s=(s+1)|0;}}return s} for(var k=0;k<200;k++)f(1);",
+            ),
             "f(2)",
         ),
         (
             "catch_loops_again",
-            Some("function f(n){try{if(n)throw 1;}catch(e){while(true){}}return 0} for(var k=0;k<200;k++)f(0);"),
+            Some(
+                "function f(n){try{if(n)throw 1;}catch(e){while(true){}}return 0} for(var k=0;k<200;k++)f(0);",
+            ),
             "f(1)",
         ),
         (
@@ -221,11 +232,7 @@ fn endless_loops_stop_in_all_modes() {
             Some("async function af(n){var i=0;while(n){i=(i+1)|0;}return i;}"),
             "af(1)",
         ),
-        (
-            "getter",
-            Some("var o={get x(){while(true){}}};"),
-            "o.x",
-        ),
+        ("getter", Some("var o={get x(){while(true){}}};"), "o.x"),
         (
             "sort_comparator",
             Some("var arr=[3,1,2,4];"),
@@ -254,9 +261,8 @@ fn endless_loops_stop_in_all_modes() {
 fn try_finally_does_not_run_on_stop() {
     for mode in Mode::ALL {
         let mut realm = make_realm(mode);
-        let other_realm = matches!(mode, Mode::SecondRealm).then(|| {
-            realm.create_realm().expect("create second realm")
-        });
+        let other_realm = matches!(mode, Mode::SecondRealm)
+            .then(|| realm.create_realm().expect("create second realm"));
         let init = "globalThis.finallyRan = false;";
         let _ = match other_realm {
             Some(id) => realm.eval_in_realm(id, init),
