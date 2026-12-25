@@ -1665,6 +1665,8 @@ pub struct Vm {
     pub(crate) ic_young_protos: Vec<u32>,
     /// Dedup bit-vec indexed by `proto_id` for [`Vm::ic_young_protos`].
     pub(crate) ic_young_seen: Vec<bool>,
+    /// Monotonic epoch bumped on every full GC for lazy sweeping of uncompiled proto ICs.
+    pub(crate) full_gc_ic_epoch: u32,
     /// Prototype IDs whose `proto_str_cache` row was written since the last GC.
     pub(crate) dirty_str_cache_protos: Vec<u32>,
     /// Dedup bit-vec indexed by `proto_id` for [`Vm::dirty_str_cache_protos`].
@@ -2138,6 +2140,7 @@ impl Vm {
             proto_external_bytes: Vec::new(),
             ic_young_protos: Vec::new(),
             ic_young_seen: Vec::new(),
+            full_gc_ic_epoch: 1,
             dirty_str_cache_protos: Vec::new(),
             dirty_str_cache_seen: Vec::new(),
             dirty_native_props: Vec::new(),
@@ -2593,6 +2596,9 @@ impl Vm {
     #[inline]
     pub(crate) fn mark_proto_ic_young(&mut self, proto_id: u32) {
         let idx = proto_id as usize;
+        if let Some(proto) = self.protos.get_mut(idx) {
+            proto.has_ic_handles = true;
+        }
         if idx >= self.ic_young_seen.len() {
             self.ic_young_seen.resize(idx + 1, false);
         }
@@ -2600,6 +2606,24 @@ impl Vm {
             self.ic_young_seen[idx] = true;
             self.ic_young_protos.push(proto_id);
         }
+    }
+
+    /// Ensures any weak heap handles in `proto_id`'s inline caches are fresh
+    /// with respect to the latest full GC cycle.
+    #[inline]
+    pub(crate) fn ensure_proto_ics_fresh(&mut self, proto_id: u32) {
+        let epoch = self.full_gc_ic_epoch;
+        let Some(proto) = self.protos.get_mut(proto_id as usize) else {
+            return;
+        };
+        if proto.ic_gc_epoch == epoch {
+            return;
+        }
+        if !proto.has_ic_handles {
+            proto.ic_gc_epoch = epoch;
+            return;
+        }
+        proto.clear_heap_handle_ics(epoch);
     }
 
     /// Marks `proto_id` as having a `proto_str_cache` row written since the last GC.
@@ -8402,11 +8426,35 @@ impl Vm {
                 *flag = false;
             }
         }
-        let scan_ids: &[u32] = if is_minor {
-            &ic_young
+        #[cfg(feature = "jit")]
+        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.last_bound_call = crate::ic::BoundCallIc::EMPTY;
+        }
+        let mut full_scan_ids: Vec<u32> = Vec::new();
+        let epoch = if is_minor {
+            self.full_gc_ic_epoch
         } else {
-            &self.live_protos
+            self.full_gc_ic_epoch = self.full_gc_ic_epoch.wrapping_add(1).max(1);
+            // Synchronously sweep only protos that can have baked handles in native code
+            // or are currently active on the call stack / async continuations.
+            // All other uncompiled protos clear stale weak IC handles lazily on next use.
+            #[cfg(feature = "jit")]
+            for (pid, slot) in self.jit_table.iter().enumerate() {
+                if slot.is_some() {
+                    full_scan_ids.push(pid as u32);
+                }
+            }
+            for idx in 0..self.frames.len() {
+                if let Some(frame) = self.frames.get(idx) {
+                    full_scan_ids.push(frame.proto_id);
+                }
+            }
+            for cont in self.async_continuations.values() {
+                full_scan_ids.push(cont.frame.frame.proto_id);
+            }
+            self.full_gc_ic_epoch
         };
+        let scan_ids: &[u32] = if is_minor { &ic_young } else { &full_scan_ids };
         for &pid_u32 in scan_ids {
             let pid = pid_u32 as usize;
             let Some(proto) = self.protos.get_mut(pid) else {
@@ -8414,6 +8462,15 @@ impl Vm {
             };
             if proto.is_dead() {
                 continue;
+            }
+            if !is_minor {
+                if proto.ic_gc_epoch == epoch {
+                    continue;
+                }
+                proto.ic_gc_epoch = epoch;
+                if !proto.has_ic_handles {
+                    continue;
+                }
             }
             for ic_idx in 0..proto.ic_count() {
                 let (clear_proto_or_setter, clear_tr) = {
@@ -8512,10 +8569,6 @@ impl Vm {
                     call_ic.target = crate::ic::CallTarget::Uninitialized;
                     cleared_call_ic = true;
                 }
-            }
-            #[cfg(feature = "jit")]
-            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
-                ctx.last_bound_call = crate::ic::BoundCallIc::EMPTY;
             }
             let mut cleared_instanceof_ic = false;
             for (_, ic) in &mut proto.instanceof_ics {

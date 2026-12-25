@@ -1336,13 +1336,18 @@ impl Vm {
                                     version,
                                     slot,
                                 };
-                                let added = self.protos.get_mut(proto_id as usize).map_or(0, |p| {
-                                    p.record_dict_read_ic(u32::from(ic_idx), entry).1
-                                });
+                                let (changed, added) = self
+                                    .protos
+                                    .get_mut(proto_id as usize)
+                                    .map_or((false, 0), |p| {
+                                        p.record_dict_read_ic(u32::from(ic_idx), entry)
+                                    });
                                 if added > 0 {
                                     self.add_proto_external_bytes(proto_id as usize, added);
                                 }
-                                self.mark_proto_ic_young(proto_id);
+                                if changed {
+                                    self.mark_proto_ic_young(proto_id);
+                                }
                             }
                             return Ok(val);
                         }

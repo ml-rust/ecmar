@@ -855,6 +855,7 @@ impl Vm {
             layout = refreshed.0;
             call_flags = refreshed.1;
         }
+        self.ensure_proto_ics_fresh(proto_id);
         let effective_new_target = bound_new_target.unwrap_or(new_target);
         let callee_realm = self.heap.fn_realm(handle);
         let prev_realm = if callee_realm != self.current_realm {
@@ -1255,6 +1256,7 @@ impl Vm {
             layout = refreshed.0;
             call_flags = refreshed.1;
         }
+        self.ensure_proto_ics_fresh(proto_id);
         let effective_new_target = bound_new_target.unwrap_or(new_target);
         let callee_realm = self.heap.fn_realm(handle);
         if (call_flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0

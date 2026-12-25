@@ -1210,6 +1210,10 @@ pub struct FunctionProto {
     pub hotness: u32,
     /// Monotonic counter bumped whenever an inline cache on this prototype changes.
     pub ic_epoch: u32,
+    /// Full-GC epoch at which this prototype's heap-handle inline caches were last swept/cleared.
+    pub ic_gc_epoch: u32,
+    /// Whether any inline cache on this prototype may contain weak heap handles.
+    pub has_ic_handles: bool,
     /// Per-PC `GetIndex`/`SetIndex` receiver-kind bitmask (`IDX_FB_*`), lazily allocated.
     pub index_feedback: Vec<u16>,
     /// Lazily populated per-PC `instanceof` inline caches `(pc, ic)`.
@@ -1272,6 +1276,8 @@ impl Default for FunctionProto {
             tier: Tier::Tier0,
             hotness: 0,
             ic_epoch: 0,
+            ic_gc_epoch: 0,
+            has_ic_handles: false,
             index_feedback: Vec::new(),
             instanceof_ics: Vec::new(),
             dict_read_ics: Vec::new(),
@@ -1540,6 +1546,8 @@ impl FunctionProto {
             tier: self.tier,
             hotness: self.hotness,
             ic_epoch: self.ic_epoch,
+            ic_gc_epoch: self.ic_gc_epoch,
+            has_ic_handles: self.has_ic_handles,
             index_feedback,
             instanceof_ics,
             dict_read_ics,
@@ -1834,5 +1842,88 @@ impl FunctionProto {
         self.eval_param_names = Vec::new();
         self.eval_lex_names = Vec::new();
         self.eval_class_env = None;
+        self.ic_gc_epoch = 0;
+        self.has_ic_handles = false;
+    }
+
+    /// Clears all weak heap-handle inline cache entries on this prototype and updates
+    /// `ic_gc_epoch` to `new_gc_epoch`. Own-property shape-to-slot caches and `JsProto`
+    /// call targets are preserved. Returns `true` if any entry was cleared.
+    pub fn clear_heap_handle_ics(&mut self, new_gc_epoch: u32) -> bool {
+        if !self.has_ic_handles {
+            self.ic_gc_epoch = new_gc_epoch;
+            return false;
+        }
+        let mut cleared = false;
+        for ic_idx in 0..self.ics.len() {
+            let cleared_proto = match self.ics.get_mut(ic_idx) {
+                Some(IcSlot::Full(ic)) => {
+                    let mut c = false;
+                    if ic.proto_count() > 0 || ic.setter_count() > 0 {
+                        ic.clear_proto();
+                        c = true;
+                    }
+                    if ic.transition_count() > 0 {
+                        ic.clear_transitions();
+                        c = true;
+                    }
+                    c
+                }
+                _ => false,
+            };
+            if cleared_proto {
+                if let Some(live) = self.live_proto_ics.get_mut(ic_idx) {
+                    *live = crate::ic::LiveProtoIc::empty();
+                }
+                cleared = true;
+            } else if let Some(live) = self.live_proto_ics.get_mut(ic_idx)
+                && live.getter_bits != 0
+            {
+                *live = crate::ic::LiveProtoIc::empty();
+                cleared = true;
+            }
+        }
+        for call_ic in &mut self.call_ics {
+            if matches!(
+                call_ic.target,
+                crate::ic::CallTarget::HostMethod { .. }
+                    | crate::ic::CallTarget::FastHost { .. }
+                    | crate::ic::CallTarget::BoundFn { .. }
+            ) {
+                call_ic.target = crate::ic::CallTarget::Uninitialized;
+                cleared = true;
+            }
+        }
+        if !self.bound_call_ics.is_empty() {
+            self.bound_call_ics.clear();
+            cleared = true;
+        }
+        for (_, ic) in &mut self.instanceof_ics {
+            if ic.count != 0 {
+                ic.clear();
+                cleared = true;
+            }
+        }
+        for (_, ic) in &mut self.dict_read_ics {
+            if ic.is_valid() {
+                ic.clear();
+                cleared = true;
+            }
+        }
+        for (_, ic) in &mut self.construct_ics {
+            if ic.callee_bits != 0 || ic.prototype_bits != 0 {
+                ic.clear_weak_handles();
+                if !ic.has_proto_target() || ic.is_derived {
+                    ic.clear();
+                }
+                cleared = true;
+            }
+        }
+        self.has_ic_handles = false;
+        self.ic_gc_epoch = new_gc_epoch;
+        if cleared {
+            self.ic_epoch = self.ic_epoch.wrapping_add(1);
+        }
+        cleared
     }
 }

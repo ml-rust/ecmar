@@ -1707,14 +1707,16 @@ impl Vm {
                     proto_cell,
                     ctor_cell,
                 };
-                let added = self
+                let (changed, added) = self
                     .protos
                     .get_mut(proto_id as usize)
-                    .map_or(0, |p| p.record_instanceof_ic(pc, entry).1);
+                    .map_or((false, 0), |p| p.record_instanceof_ic(pc, entry));
                 if added > 0 {
                     self.add_proto_external_bytes(proto_id as usize, added);
                 }
-                self.mark_proto_ic_young(proto_id);
+                if changed {
+                    self.mark_proto_ic_young(proto_id);
+                }
             }
         }
         Ok(result)
@@ -2129,8 +2131,9 @@ impl Vm {
             return Ok(result);
         };
         let mut added = 0usize;
+        let mut changed = false;
         if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
-            let (_changed, ext) = caller.record_construct_ic(
+            let (c, ext) = caller.record_construct_ic(
                 pc,
                 (callee_bits, prototype_bits),
                 target_proto_id,
@@ -2138,6 +2141,7 @@ impl Vm {
                 ctor_cell,
                 is_derived,
             );
+            changed = c;
             added = ext;
             if let Some(slots) = result_slots {
                 caller.observe_construct_slot_count(pc, callee_bits, slots);
@@ -2145,6 +2149,9 @@ impl Vm {
         }
         if added > 0 {
             self.add_proto_external_bytes(caller_proto_id as usize, added);
+        }
+        if changed {
+            self.mark_proto_ic_young(caller_proto_id);
         }
         Ok(result)
     }
@@ -2248,11 +2255,12 @@ impl Vm {
                 }
             });
         let mut added = 0usize;
+        let mut changed = false;
         let Some(ctor_cell) = self.validity_cell_guard_for(parent_ctor.as_handle()) else {
             return Ok(result);
         };
         if let Some(caller) = self.protos.get_mut(caller_proto_id as usize) {
-            let (_changed, ext) = caller.record_construct_ic(
+            let (c, ext) = caller.record_construct_ic(
                 pc,
                 (callee_bits, prototype_bits),
                 parent_proto_id,
@@ -2260,6 +2268,7 @@ impl Vm {
                 ctor_cell,
                 false,
             );
+            changed = c;
             added = ext;
             if let Some(slots) = result_slots {
                 caller.observe_construct_slot_count(pc, callee_bits, slots);
@@ -2267,6 +2276,9 @@ impl Vm {
         }
         if added > 0 {
             self.add_proto_external_bytes(caller_proto_id as usize, added);
+        }
+        if changed {
+            self.mark_proto_ic_young(caller_proto_id);
         }
         Ok(result)
     }
@@ -4866,6 +4878,7 @@ impl Vm {
             self.mark_bg_kind_no_room(&kind);
             return;
         }
+        self.ensure_proto_ics_fresh(main_pid);
         let Some(main_proto) = self.protos.get(main_pid as usize) else {
             return;
         };
@@ -4879,25 +4892,9 @@ impl Vm {
         for call_ic in &main.call_ics {
             match call_ic.target {
                 crate::ic::CallTarget::JsProto { proto_id } => {
-                    if !callees.contains_key(&proto_id)
-                        && let Some(cp) = self.protos.get(proto_id as usize)
-                    {
-                        callees.insert(
-                            proto_id,
-                            (
-                                cp.snapshot_for_bg_jit(),
-                                self.proto_gen(proto_id),
-                                Self::proto_live_ics_base(cp),
-                                cp.live_proto_ics.len(),
-                            ),
-                        );
-                    }
-                }
-                crate::ic::CallTarget::PolyJs { targets, len } => {
-                    for &proto_id in &targets[..usize::from(len)] {
-                        if !callees.contains_key(&proto_id)
-                            && let Some(cp) = self.protos.get(proto_id as usize)
-                        {
+                    if !callees.contains_key(&proto_id) {
+                        self.ensure_proto_ics_fresh(proto_id);
+                        if let Some(cp) = self.protos.get(proto_id as usize) {
                             callees.insert(
                                 proto_id,
                                 (
@@ -4910,6 +4907,24 @@ impl Vm {
                         }
                     }
                 }
+                crate::ic::CallTarget::PolyJs { targets, len } => {
+                    for &proto_id in &targets[..usize::from(len)] {
+                        if !callees.contains_key(&proto_id) {
+                            self.ensure_proto_ics_fresh(proto_id);
+                            if let Some(cp) = self.protos.get(proto_id as usize) {
+                                callees.insert(
+                                    proto_id,
+                                    (
+                                        cp.snapshot_for_bg_jit(),
+                                        self.proto_gen(proto_id),
+                                        Self::proto_live_ics_base(cp),
+                                        cp.live_proto_ics.len(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -4917,17 +4932,19 @@ impl Vm {
             if let Some(proto_entry) = prop_ic.proto_entry()
                 && let Some(g_pid) = proto_entry.getter_proto_id
                 && !callees.contains_key(&g_pid)
-                && let Some(gp) = self.protos.get(g_pid as usize)
             {
-                callees.insert(
-                    g_pid,
-                    (
-                        gp.snapshot_for_bg_jit(),
-                        self.proto_gen(g_pid),
-                        Self::proto_live_ics_base(gp),
-                        gp.live_proto_ics.len(),
-                    ),
-                );
+                self.ensure_proto_ics_fresh(g_pid);
+                if let Some(gp) = self.protos.get(g_pid as usize) {
+                    callees.insert(
+                        g_pid,
+                        (
+                            gp.snapshot_for_bg_jit(),
+                            self.proto_gen(g_pid),
+                            Self::proto_live_ics_base(gp),
+                            gp.live_proto_ics.len(),
+                        ),
+                    );
+                }
             }
         }
         let job_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6797,6 +6814,7 @@ impl Vm {
         if self.jit_compiler.is_none() {
             return;
         }
+        self.ensure_proto_ics_fresh(proto_id);
         let idx = proto_id as usize;
         if let Some(e) = self.jit_table.get(idx).and_then(Option::as_ref) {
             if e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch) {
@@ -6976,6 +6994,7 @@ impl Vm {
 
     #[cfg(feature = "jit")]
     pub(super) fn maybe_compile_native_jit(&mut self, proto_id: u32) {
+        self.ensure_proto_ics_fresh(proto_id);
         let idx = proto_id as usize;
         if self
             .protos
