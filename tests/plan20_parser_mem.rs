@@ -1,0 +1,161 @@
+//! Regression tests for Plan 20 Item A: on-demand byte-slice lexer and sliding-window parser.
+
+use std::borrow::Cow;
+
+use ecmar::lexer::{Lexer, TokenKind};
+use ecmar::parser::Parser;
+
+#[test]
+fn lexer_borrows_unescaped_tokens_and_owns_escaped() {
+    let src = r#"ident "plain" "esc\n" `tpl` `a\nb`; /foo[\/]bar/gi #priv"#;
+    let mut lex = Lexer::new(src);
+
+    let t = lex.next_token().unwrap();
+    assert!(matches!(t.kind, TokenKind::Ident(Cow::Borrowed("ident"))));
+    assert!(!t.has_escape());
+
+    let t = lex.next_token().unwrap();
+    assert!(matches!(t.kind, TokenKind::String(Cow::Borrowed("plain"))));
+    assert!(!t.has_escape());
+
+    let t = lex.next_token().unwrap();
+    assert!(matches!(&t.kind, TokenKind::String(Cow::Owned(s)) if s == "esc\n"));
+    assert!(t.has_escape());
+
+    let t = lex.next_token().unwrap();
+    assert!(matches!(
+        t.kind,
+        TokenKind::TemplateNoSub {
+            cooked: Cow::Borrowed("tpl"),
+            raw: Cow::Borrowed("tpl"),
+        }
+    ));
+
+    let t = lex.next_token().unwrap();
+    assert!(matches!(
+        &t.kind,
+        TokenKind::TemplateNoSub {
+            cooked: Cow::Owned(c),
+            raw: Cow::Owned(r),
+        } if c == "a\nb" && r == r"a\nb"
+    ));
+
+    let t = lex.next_token().unwrap();
+    assert!(matches!(t.kind, TokenKind::Semi));
+
+    let t = lex.next_token().unwrap();
+    assert!(matches!(
+        t.kind,
+        TokenKind::RegExp {
+            pattern: r"foo[\/]bar",
+            flags: "gi",
+        }
+    ));
+
+    let t = lex.next_token().unwrap();
+    assert!(matches!(
+        t.kind,
+        TokenKind::PrivateIdent(Cow::Borrowed("#priv"))
+    ));
+}
+
+#[test]
+fn nested_parens_and_async_calls_scale_linearly() {
+    let make = |open: &str, close: &str, depth: usize| {
+        let mut s = String::from("(function(){return ");
+        for _ in 0..depth {
+            s.push_str(open);
+        }
+        s.push('1');
+        for _ in 0..depth {
+            s.push_str(close);
+        }
+        s.push_str(";})");
+        s
+    };
+
+    for (open, close) in [("(", ")"), ("async(", ")"), ("(a=", ")")] {
+        let Ok((tok10, step10)) = Parser::parse_source_step_count_for_test(&make(open, close, 10))
+        else {
+            assert_eq!(open, "", "depth 10 failed for {open}...{close}");
+            return;
+        };
+        let Ok((tok50, step50)) = Parser::parse_source_step_count_for_test(&make(open, close, 50))
+        else {
+            assert_eq!(open, "", "depth 50 failed for {open}...{close}");
+            return;
+        };
+        let tok_ratio = tok50 as f64 / tok10.max(1) as f64;
+        let step_ratio = step50 as f64 / step10.max(1) as f64;
+        assert!(
+            step_ratio <= tok_ratio * 2.5,
+            "non-linear step ratio for {open}...{close}: tok_ratio={tok_ratio:.2}, step_ratio={step_ratio:.2}"
+        );
+        // Depth 200 must either parse linearly or hit the existing nesting limit without stalling.
+        let _ = Parser::parse_source_step_count_for_test(&make(open, close, 200));
+    }
+}
+
+#[test]
+fn arrow_vs_paren_and_async_forms() {
+    for valid in [
+        "(a) => a",
+        "((a) => (b) => a + b)",
+        "async (a, b = 1) => a + b",
+        "async x => x",
+        "async(a, b)",
+        "async(a = (b = 1))",
+        "() => ({ a: 1 })",
+        "((((1))))",
+    ] {
+        Parser::parse_source(valid).unwrap_or_else(|e| panic!("expected valid `{valid}`: {e:?}"));
+    }
+
+    for invalid in [
+        "(a)\n=> a",
+        "async (a)\n=> a",
+        "([a]) = 1",
+        "(a = 1) = 2",
+        "[...a,] = x",
+        "{...a,} = x",
+    ] {
+        assert!(
+            Parser::parse_source(invalid).is_err(),
+            "expected syntax error for `{invalid}`"
+        );
+    }
+}
+
+#[test]
+fn destructuring_defaults_and_cover_init() {
+    Parser::parse_source("({ a = 1 } = x);").unwrap();
+    Parser::parse_source("({ a = { b = 2 } } = x);").unwrap();
+    Parser::parse_source("for ({ a = 1 } of xs) {}").unwrap();
+    Parser::parse_source("for ({ a = 1 } in xs) {}").unwrap();
+    assert!(Parser::parse_source("({ a = 1 });").is_err());
+    assert!(Parser::parse_source("({ a = 1, b = 2 });").is_err());
+}
+
+#[test]
+fn strict_mode_legacy_octal_checks() {
+    Parser::parse_source("077;").unwrap();
+    Parser::parse_source("077; function f() { 'use strict'; return 1; }").unwrap();
+    assert!(Parser::parse_source("'use strict'; 077;").is_err());
+    assert!(Parser::parse_source("function f() { 'use strict'; return 077; }").is_err());
+    assert!(Parser::parse_source("function f() { 'use strict'; return '\\07'; }").is_err());
+    assert!(Parser::parse_module_source("077;").is_err());
+}
+
+#[test]
+fn regex_vs_division_and_templates_parse() {
+    for src in [
+        "const x = a / b / c;",
+        "function f() { return /abc/gi; }",
+        "if (x) /foo/.test(s);",
+        "const t = `head ${`inner ${1 + 2}`} tail`;",
+        "const crlf = `a\r\nb`;",
+        "tag`raw\\n${x}end`;",
+    ] {
+        Parser::parse_source(src).unwrap_or_else(|e| panic!("failed to parse `{src}`: {e:?}"));
+    }
+}

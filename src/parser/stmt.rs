@@ -1,6 +1,6 @@
 //! Statement parser and core cursor helpers for [`Parser`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::fxhash::FxHashSet;
 
@@ -34,10 +34,16 @@ pub(super) struct ParserCtx {
 }
 
 /// Recursive-descent and Pratt parser producing an AST [`Program`].
-pub struct Parser {
-    pub(super) tokens: Vec<Token>,
-    pub(super) matching_delim: Vec<u32>,
-    pub(super) next_legacy_octal: Vec<u32>,
+pub struct Parser<'a> {
+    pub(super) lexer: Lexer<'a>,
+    pub(super) window: VecDeque<Token<'a>>,
+    pub(super) last_tok: Token<'a>,
+    pub(super) eof_tok: Token<'a>,
+    pub(super) lex_eof: bool,
+    pub(super) pending_lex_error: Option<EcmaError>,
+    pub(super) last_legacy_octal_pos: Option<usize>,
+    pub(super) arrow_decisions: HashMap<usize, bool>,
+    pub(super) cover_init_decisions: HashMap<usize, bool>,
     pub(super) pos: usize,
     pub(super) step_count: usize,
     pub(super) depth: usize,
@@ -58,138 +64,19 @@ pub struct Parser {
     pub(super) active_labels: Vec<(String, bool)>,
 }
 
-impl Parser {
-    /// Creates a parser from a pre-tokenized stream.
-    pub fn new(tokens: Vec<Token>) -> Self {
-        let n = tokens.len();
-        let mut matching_delim = vec![u32::MAX; n];
-        let mut next_legacy_octal: Vec<u32> = Vec::new();
-        let mut inline_stack = [(0usize, 0u8); 32];
-        let mut inline_len = 0usize;
-        let mut overflow_stack: Vec<(usize, u8)> = Vec::new();
-        let mut next_octal_fill = 0usize;
-        let push_delim = |inline: &mut [(usize, u8); 32],
-                          len: &mut usize,
-                          overflow: &mut Vec<(usize, u8)>,
-                          item: (usize, u8)| {
-            if overflow.is_empty() && *len < inline.len() {
-                inline[*len] = item;
-                *len += 1;
-            } else {
-                overflow.push(item);
-            }
-        };
-        let peek_delim = |inline: &[(usize, u8); 32],
-                          len: usize,
-                          overflow: &[(usize, u8)]|
-         -> Option<(usize, u8)> {
-            if let Some(&top) = overflow.last() {
-                Some(top)
-            } else if len > 0 {
-                Some(inline[len - 1])
-            } else {
-                None
-            }
-        };
-        let pop_delim = |len: &mut usize, overflow: &mut Vec<(usize, u8)>| {
-            if overflow.pop().is_none() && *len > 0 {
-                *len -= 1;
-            }
-        };
-        for (i, tok) in tokens.iter().enumerate() {
-            if tok.has_legacy_octal {
-                if next_legacy_octal.is_empty() {
-                    next_legacy_octal.resize(n, u32::MAX);
-                }
-                next_legacy_octal[next_octal_fill..=i].fill(i as u32);
-                next_octal_fill = i + 1;
-            }
-            match &tok.kind {
-                TokenKind::LParen => {
-                    push_delim(
-                        &mut inline_stack,
-                        &mut inline_len,
-                        &mut overflow_stack,
-                        (i, 0),
-                    );
-                }
-                TokenKind::LBracket => {
-                    push_delim(
-                        &mut inline_stack,
-                        &mut inline_len,
-                        &mut overflow_stack,
-                        (i, 1),
-                    );
-                }
-                TokenKind::LBrace => {
-                    push_delim(
-                        &mut inline_stack,
-                        &mut inline_len,
-                        &mut overflow_stack,
-                        (i, 2),
-                    );
-                }
-                TokenKind::TemplateHead { .. } => {
-                    push_delim(
-                        &mut inline_stack,
-                        &mut inline_len,
-                        &mut overflow_stack,
-                        (i, 3),
-                    );
-                }
-                TokenKind::RParen => {
-                    if let Some((open, 0)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
-                    {
-                        pop_delim(&mut inline_len, &mut overflow_stack);
-                        matching_delim[open] = i as u32;
-                        matching_delim[i] = open as u32;
-                    }
-                }
-                TokenKind::RBracket => {
-                    if let Some((open, 1)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
-                    {
-                        pop_delim(&mut inline_len, &mut overflow_stack);
-                        matching_delim[open] = i as u32;
-                        matching_delim[i] = open as u32;
-                    }
-                }
-                TokenKind::RBrace => {
-                    if let Some((open, 2)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
-                    {
-                        pop_delim(&mut inline_len, &mut overflow_stack);
-                        matching_delim[open] = i as u32;
-                        matching_delim[i] = open as u32;
-                    }
-                }
-                TokenKind::TemplateMiddle { .. } => {
-                    if let Some((open, 3)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
-                    {
-                        pop_delim(&mut inline_len, &mut overflow_stack);
-                        matching_delim[open] = i as u32;
-                        matching_delim[i] = open as u32;
-                        push_delim(
-                            &mut inline_stack,
-                            &mut inline_len,
-                            &mut overflow_stack,
-                            (i, 3),
-                        );
-                    }
-                }
-                TokenKind::TemplateTail { .. } => {
-                    if let Some((open, 3)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
-                    {
-                        pop_delim(&mut inline_len, &mut overflow_stack);
-                        matching_delim[open] = i as u32;
-                        matching_delim[i] = open as u32;
-                    }
-                }
-                _ => {}
-            }
-        }
+impl<'a> Parser<'a> {
+    /// Creates a streaming parser backed by `lexer`.
+    pub fn from_lexer(lexer: Lexer<'a>) -> Self {
         Self {
-            tokens,
-            matching_delim,
-            next_legacy_octal,
+            lexer,
+            window: VecDeque::with_capacity(8),
+            last_tok: Token::eof(),
+            eof_tok: Token::eof(),
+            lex_eof: false,
+            pending_lex_error: None,
+            last_legacy_octal_pos: None,
+            arrow_decisions: HashMap::new(),
+            cover_init_decisions: HashMap::new(),
             pos: 0,
             step_count: 0,
             depth: 0,
@@ -208,6 +95,178 @@ impl Parser {
             loop_depth: 0,
             switch_depth: 0,
             active_labels: Vec::new(),
+        }
+    }
+
+    /// Creates a parser from a pre-tokenized stream.
+    pub fn new(tokens: Vec<Token<'a>>) -> Self {
+        let window: VecDeque<Token<'a>> = tokens.into();
+        let mut p = Self::from_lexer(Lexer::new(""));
+        p.window = window;
+        p.lex_eof = true;
+        p
+    }
+
+    fn ensure_window(&mut self, needed: usize) {
+        while self.window.len() < needed && !self.lex_eof {
+            match self.lexer.next_token() {
+                Ok(tok) => {
+                    let is_eof = matches!(tok.kind, TokenKind::Eof);
+                    self.window.push_back(tok);
+                    if is_eof {
+                        self.lex_eof = true;
+                    }
+                }
+                Err(e) => {
+                    if self.pending_lex_error.is_none() {
+                        self.pending_lex_error = Some(e);
+                    }
+                    self.lex_eof = true;
+                    self.window.push_back(Token::eof());
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_lex_error(&mut self) -> EcmaResult<()> {
+        if let Some(err) = self.pending_lex_error.take() {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    pub(super) fn current_byte_pos(&mut self) -> usize {
+        self.ensure_window(1);
+        self.window
+            .front()
+            .map_or(self.lexer.src().len(), |t| t.byte_pos)
+    }
+
+    #[inline]
+    pub(super) fn current_has_escape(&mut self) -> bool {
+        self.ensure_window(1);
+        self.window.front().is_some_and(|t| t.has_escape())
+    }
+
+    #[inline]
+    pub(super) fn current_has_lone_surrogate(&mut self) -> bool {
+        self.ensure_window(1);
+        self.window.front().is_some_and(|t| t.has_lone_surrogate())
+    }
+
+    #[inline]
+    pub(super) fn prev_has_escape(&self) -> bool {
+        self.last_tok.has_escape()
+    }
+
+    /// Determines whether the `(` at `offset` starts an arrow parameter list, using a
+    /// single-pass lexical scan that caches the result for every nested `(` it visits.
+    pub(super) fn is_paren_arrow(&mut self, offset: usize) -> bool {
+        self.ensure_window(offset + 1);
+        let Some(lparen) = self.window.get(offset) else {
+            return false;
+        };
+        if !matches!(lparen.kind, TokenKind::LParen) {
+            return false;
+        }
+        let lparen_byte = lparen.byte_pos;
+        if let Some(&cached) = self.arrow_decisions.get(&lparen_byte) {
+            if offset == 0 {
+                self.arrow_decisions.remove(&lparen_byte);
+            }
+            return cached;
+        }
+        // Quick 1-token reject: arrow parameter lists can only begin with `)`, `...`,
+        // `[`, `{`, or an identifier / contextual keyword. Anything else (e.g. `(function`,
+        // `((`, `(1`, `("`, `(!`, `(new`) can never be an arrow parameter list.
+        let can_start_param = matches!(
+            self.peek_at(offset + 1),
+            TokenKind::RParen
+                | TokenKind::Ellipsis
+                | TokenKind::LBracket
+                | TokenKind::LBrace
+                | TokenKind::Ident(_)
+                | TokenKind::Await
+                | TokenKind::Yield
+                | TokenKind::Async
+                | TokenKind::Let
+                | TokenKind::Static
+                | TokenKind::Of
+        );
+        if !can_start_param {
+            return false;
+        }
+
+        let mut stack = vec![lparen_byte];
+        let mut win_idx = offset + 1;
+        let win_len = self.window.len();
+        let mut scan_lex = self.lexer.clone();
+        let mut scan_eof = self.lex_eof;
+        let mut pending: Option<(TokenKind<'a>, usize, u32)> = None;
+
+        let mut next_item = |win_idx: &mut usize,
+                             pending: &mut Option<(TokenKind<'a>, usize, u32)>|
+         -> Option<(TokenKind<'a>, usize, u32)> {
+            if let Some(p) = pending.take() {
+                return Some(p);
+            }
+            if *win_idx < win_len {
+                let t = &self.window[*win_idx];
+                *win_idx += 1;
+                return Some((t.kind.clone(), t.byte_pos, t.span.line));
+            }
+            if scan_eof {
+                return None;
+            }
+            match scan_lex.next_token() {
+                Ok(t) => {
+                    if matches!(t.kind, TokenKind::Eof) {
+                        scan_eof = true;
+                        return None;
+                    }
+                    Some((t.kind, t.byte_pos, t.span.line))
+                }
+                Err(_) => {
+                    scan_eof = true;
+                    None
+                }
+            }
+        };
+
+        while let Some((kind, byte_pos, line)) = next_item(&mut win_idx, &mut pending) {
+            match kind {
+                TokenKind::LParen => stack.push(byte_pos),
+                TokenKind::RParen => {
+                    if let Some(open_byte) = stack.pop() {
+                        let after = next_item(&mut win_idx, &mut pending);
+                        let is_arrow = matches!(
+                            &after,
+                            Some((TokenKind::Arrow, _, after_line)) if *after_line == line
+                        );
+                        self.arrow_decisions.insert(open_byte, is_arrow);
+                        pending = after;
+                        if stack.is_empty() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+
+        if offset == 0 {
+            self.arrow_decisions.remove(&lparen_byte).unwrap_or(false)
+        } else {
+            self.arrow_decisions
+                .get(&lparen_byte)
+                .copied()
+                .unwrap_or(false)
         }
     }
 
@@ -291,17 +350,24 @@ impl Parser {
         Ok(())
     }
 
-    fn is_iteration_stmt_ahead(&self) -> bool {
+    fn is_iteration_stmt_ahead(&mut self) -> bool {
         let mut offset = 0;
         loop {
-            match self.peek_at(offset) {
-                TokenKind::While | TokenKind::Do | TokenKind::For => return true,
+            let is_iter = matches!(
+                self.peek_at(offset),
+                TokenKind::While | TokenKind::Do | TokenKind::For
+            );
+            if is_iter {
+                return true;
+            }
+            let is_label = matches!(
+                self.peek_at(offset),
                 TokenKind::Ident(_) | TokenKind::Await | TokenKind::Yield
-                    if matches!(self.peek_at(offset + 1), TokenKind::Colon) =>
-                {
-                    offset += 2;
-                }
-                _ => return false,
+            );
+            if is_label && matches!(self.peek_at(offset + 1), TokenKind::Colon) {
+                offset += 2;
+            } else {
+                return false;
             }
         }
     }
@@ -466,25 +532,22 @@ impl Parser {
     }
 
     /// Lexes and parses an ECMAScript source string into a [`Program`].
-    pub fn parse_source(source: &str) -> EcmaResult<Program> {
-        let tokens = Lexer::new(source).tokenize()?;
-        let mut parser = Self::new(tokens);
+    pub fn parse_source(source: &'a str) -> EcmaResult<Program> {
+        let mut parser = Self::from_lexer(Lexer::new(source));
         parser.parse_program(false)
     }
 
     #[doc(hidden)]
-    pub fn parse_source_step_count_for_test(source: &str) -> EcmaResult<(usize, usize)> {
-        let tokens = Lexer::new(source).tokenize()?;
-        let token_count = tokens.len();
-        let mut parser = Self::new(tokens);
+    pub fn parse_source_step_count_for_test(source: &'a str) -> EcmaResult<(usize, usize)> {
+        let mut parser = Self::from_lexer(Lexer::new(source));
         parser.parse_program(false)?;
-        Ok((token_count, parser.step_count))
+        Ok((parser.pos + 1, parser.step_count))
     }
 
     /// Lexes and parses direct `eval` source using the caller frame's static context.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn parse_direct_eval_source(
-        source: &str,
+        source: &'a str,
         strict: bool,
         allow_super_property: bool,
         allow_super_call: bool,
@@ -493,8 +556,7 @@ impl Parser {
         param_names: &[String],
         private_names: &[EvalPrivateName],
     ) -> EcmaResult<Program> {
-        let tokens = Lexer::new(source).tokenize()?;
-        let mut parser = Self::new(tokens);
+        let mut parser = Self::from_lexer(Lexer::new(source));
         parser.in_method = allow_super_property;
         parser.in_derived_ctor = allow_super_call;
         parser.in_new_target = allow_new_target;
@@ -533,15 +595,15 @@ impl Parser {
     }
 
     /// Lexes and parses an ES module source string into a [`Program`].
-    pub fn parse_module_source(source: &str) -> EcmaResult<Program> {
-        let tokens = Lexer::new_module(source).tokenize()?;
-        let mut parser = Self::new(tokens);
+    pub fn parse_module_source(source: &'a str) -> EcmaResult<Program> {
+        let mut parser = Self::from_lexer(Lexer::new_module(source));
         parser.parse_program(true)
     }
 
     fn process_directive_stmt(
         &mut self,
-        start_pos: usize,
+        is_string_tok: bool,
+        has_escape: bool,
         stmt: &mut Stmt,
         stmts: &mut [Stmt],
         in_directive_prologue: &mut bool,
@@ -552,10 +614,6 @@ impl Parser {
         }
         match stmt {
             Stmt::Expr(Expr::String(s)) if s == "use strict" => {
-                let start_tok = self.tokens.get(start_pos);
-                let is_string_tok =
-                    start_tok.is_some_and(|t| matches!(t.kind, TokenKind::String(_)));
-                let has_escape = start_tok.is_some_and(|t| t.has_escape);
                 if is_string_tok && !has_escape {
                     self.is_strict = true;
                     for idx in escaped_directive_indices.drain(..) {
@@ -581,9 +639,8 @@ impl Parser {
     fn check_legacy_octal_in_range(&self, start: usize, end: usize) -> EcmaResult<()> {
         if start < end
             && self
-                .next_legacy_octal
-                .get(start)
-                .is_some_and(|&idx| (idx as usize) < end)
+                .last_legacy_octal_pos
+                .is_some_and(|p| p >= start && p < end)
         {
             return Err(EcmaError::SyntaxError(
                 "Octal literals and octal/non-octal escape sequences are not allowed in strict mode"
@@ -611,16 +668,18 @@ impl Parser {
         let mut in_directive_prologue = true;
         let mut escaped_directive_indices = Vec::new();
         while !self.is_eof() {
-            let start_pos = self.pos;
+            self.take_lex_error()?;
+            let start_is_string = matches!(self.peek(), TokenKind::String(_));
+            let start_has_escape = self.current_has_escape();
             let mut stmt = if is_module {
-                match self.peek() {
-                    TokenKind::Import
-                        if !matches!(self.peek_at(1), TokenKind::Dot | TokenKind::LParen) =>
-                    {
-                        self.parse_import_decl()?
-                    }
-                    TokenKind::Export => self.parse_export_decl()?,
-                    _ => self.parse_stmt()?,
+                if matches!(self.peek(), TokenKind::Import)
+                    && !matches!(self.peek_at(1), TokenKind::Dot | TokenKind::LParen)
+                {
+                    self.parse_import_decl()?
+                } else if matches!(self.peek(), TokenKind::Export) {
+                    self.parse_export_decl()?
+                } else {
+                    self.parse_stmt()?
                 }
             } else {
                 let s = self.parse_stmt()?;
@@ -632,7 +691,8 @@ impl Parser {
                 s
             };
             self.process_directive_stmt(
-                start_pos,
+                start_is_string,
+                start_has_escape,
                 &mut stmt,
                 &mut body,
                 &mut in_directive_prologue,
@@ -640,6 +700,7 @@ impl Parser {
             );
             body.push(stmt);
         }
+        self.take_lex_error()?;
         if self.is_strict {
             self.check_legacy_octal_in_range(0, self.pos)?;
         }
@@ -661,34 +722,60 @@ impl Parser {
         Ok(Program { body, is_module })
     }
 
-    pub(super) fn peek(&self) -> &TokenKind {
-        self.tokens
-            .get(self.pos)
+    pub(super) fn peek(&mut self) -> &TokenKind<'a> {
+        self.ensure_window(1);
+        self.window
+            .front()
             .map(|t| &t.kind)
-            .unwrap_or(&TokenKind::Eof)
+            .unwrap_or(&self.eof_tok.kind)
     }
 
-    pub(super) fn peek_at(&self, offset: usize) -> &TokenKind {
-        self.tokens
-            .get(self.pos + offset)
+    pub(super) fn peek_at(&mut self, offset: usize) -> &TokenKind<'a> {
+        self.ensure_window(offset + 1);
+        self.window
+            .get(offset)
             .map(|t| &t.kind)
-            .unwrap_or(&TokenKind::Eof)
+            .unwrap_or(&self.eof_tok.kind)
     }
 
-    pub(super) fn is_eof(&self) -> bool {
+    pub(super) fn is_eof(&mut self) -> bool {
         matches!(self.peek(), TokenKind::Eof)
     }
 
-    pub(super) fn advance(&mut self) -> &TokenKind {
+    pub(super) fn advance(&mut self) -> &TokenKind<'a> {
         self.step_count += 1;
-        let idx = self.pos;
-        if self.pos < self.tokens.len() {
+        let tok = if let Some(t) = self.window.pop_front() {
+            t
+        } else if !self.lex_eof {
+            match self.lexer.next_token() {
+                Ok(t) => {
+                    if matches!(t.kind, TokenKind::Eof) {
+                        self.lex_eof = true;
+                    }
+                    t
+                }
+                Err(e) => {
+                    if self.pending_lex_error.is_none() {
+                        self.pending_lex_error = Some(e);
+                    }
+                    self.lex_eof = true;
+                    Token::eof()
+                }
+            }
+        } else {
+            Token::eof()
+        };
+        if !matches!(tok.kind, TokenKind::Eof) {
+            if tok.has_legacy_octal() {
+                self.last_legacy_octal_pos = Some(self.pos);
+            }
             self.pos += 1;
         }
-        self.tokens.get(idx).map_or(&TokenKind::Eof, |t| &t.kind)
+        self.last_tok = tok;
+        &self.last_tok.kind
     }
 
-    pub(super) fn eat(&mut self, expected: &TokenKind) -> bool {
+    pub(super) fn eat(&mut self, expected: &TokenKind<'_>) -> bool {
         if self.peek() == expected {
             self.advance();
             true
@@ -697,10 +784,11 @@ impl Parser {
         }
     }
 
-    pub(super) fn expect(&mut self, expected: &TokenKind) -> EcmaResult<()> {
+    pub(super) fn expect(&mut self, expected: &TokenKind<'_>) -> EcmaResult<()> {
         if self.eat(expected) {
             Ok(())
         } else {
+            self.take_lex_error()?;
             Err(EcmaError::SyntaxError(format!(
                 "Expected {expected:?}, got {:?}",
                 self.peek()
@@ -708,7 +796,7 @@ impl Parser {
         }
     }
 
-    pub(super) fn is_contextual_ident(tok: &TokenKind) -> bool {
+    pub(super) fn is_contextual_ident(tok: &TokenKind<'_>) -> bool {
         matches!(
             tok,
             TokenKind::Ident(_)
@@ -723,16 +811,18 @@ impl Parser {
 
     pub(super) fn expect_ident(&mut self) -> EcmaResult<String> {
         match self.advance() {
-            TokenKind::Ident(s) => Ok(s.clone()),
+            TokenKind::Ident(s) => Ok(s.as_ref().to_owned()),
             TokenKind::Of => Ok("of".into()),
             TokenKind::Async => Ok("async".into()),
             TokenKind::Static => Ok("static".into()),
             TokenKind::Await => Ok("await".into()),
             TokenKind::Yield => Ok("yield".into()),
             TokenKind::Let => Ok("let".into()),
-            other => Err(EcmaError::SyntaxError(format!(
-                "Expected identifier, got {other:?}"
-            ))),
+            other => {
+                let msg = format!("Expected identifier, got {other:?}");
+                self.take_lex_error()?;
+                Err(EcmaError::SyntaxError(msg))
+            }
         }
     }
 
@@ -741,8 +831,10 @@ impl Parser {
             || matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
             || self.current_line() != self.prev_line()
         {
+            self.take_lex_error()?;
             Ok(())
         } else {
+            self.take_lex_error()?;
             Err(EcmaError::SyntaxError(format!(
                 "Expected ';', got {:?}",
                 self.peek()
@@ -750,34 +842,32 @@ impl Parser {
         }
     }
 
-    pub(super) fn current_line(&self) -> u32 {
-        self.tokens.get(self.pos).map_or(0, |t| t.span.line)
+    pub(super) fn current_line(&mut self) -> u32 {
+        self.ensure_window(1);
+        self.window.front().map_or(0, |t| t.span.line)
     }
 
     pub(super) fn prev_line(&self) -> u32 {
-        if self.pos == 0 {
-            0
-        } else {
-            self.tokens.get(self.pos - 1).map_or(0, |t| t.span.line)
-        }
+        self.last_tok.span.line
     }
 
-    pub(super) fn peek_line_at(&self, offset: usize) -> u32 {
-        self.tokens
-            .get(self.pos + offset)
-            .map_or(0, |t| t.span.line)
+    pub(super) fn peek_line_at(&mut self, offset: usize) -> u32 {
+        self.ensure_window(offset + 1);
+        self.window.get(offset).map_or(0, |t| t.span.line)
     }
 
-    pub(super) fn is_unescaped_ident(&self, offset: usize, name: &str) -> bool {
-        match self.tokens.get(self.pos + offset) {
-            Some(t) => !t.has_escape && matches!(&t.kind, TokenKind::Ident(s) if s == name),
+    pub(super) fn is_unescaped_ident(&mut self, offset: usize, name: &str) -> bool {
+        self.ensure_window(offset + 1);
+        match self.window.get(offset) {
+            Some(t) => !t.has_escape() && matches!(&t.kind, TokenKind::Ident(s) if s == name),
             None => false,
         }
     }
 
-    fn is_using_binding_start(&self, offset: usize) -> bool {
+    fn is_using_binding_start(&mut self, offset: usize) -> bool {
+        self.ensure_window(offset + 1);
         matches!(
-            self.tokens.get(self.pos + offset).map(|t| &t.kind),
+            self.window.get(offset).map(|t| &t.kind),
             Some(
                 TokenKind::Ident(_)
                     | TokenKind::Let
@@ -790,23 +880,23 @@ impl Parser {
         )
     }
 
-    fn is_using_decl_ahead(&self) -> bool {
+    fn is_using_decl_ahead(&mut self) -> bool {
         self.is_unescaped_ident(0, "using")
             && self.peek_line_at(1) == self.current_line()
             && self.is_using_binding_start(1)
     }
 
-    fn is_await_using_decl_ahead(&self) -> bool {
+    fn is_await_using_decl_ahead(&mut self) -> bool {
         self.in_async
             && matches!(self.peek(), TokenKind::Await)
-            && self.tokens.get(self.pos).is_some_and(|t| !t.has_escape)
+            && !self.current_has_escape()
             && self.peek_line_at(1) == self.current_line()
             && self.is_unescaped_ident(1, "using")
             && self.peek_line_at(2) == self.current_line()
             && self.is_using_binding_start(2)
     }
 
-    fn is_let_binding_start(&self, offset: usize) -> bool {
+    fn is_let_binding_start(&mut self, offset: usize) -> bool {
         matches!(
             self.peek_at(offset),
             TokenKind::Ident(_)
@@ -821,7 +911,7 @@ impl Parser {
         )
     }
 
-    fn is_let_decl_ahead(&self) -> bool {
+    fn is_let_decl_ahead(&mut self) -> bool {
         matches!(self.peek(), TokenKind::Let) && (self.is_strict || self.is_let_binding_start(1))
     }
 
@@ -835,49 +925,44 @@ impl Parser {
                 "Lexical declaration cannot appear in a single-statement context".into(),
             ));
         }
-        match self.peek() {
-            TokenKind::Let => {
-                if self.is_strict
-                    || matches!(self.peek_at(1), TokenKind::LBracket)
-                    || (self.peek_line_at(1) == self.current_line() && self.is_let_binding_start(1))
-                {
-                    return Err(EcmaError::SyntaxError(
-                        "Lexical declaration cannot appear in a single-statement context".into(),
-                    ));
-                }
-                let expr = self.parse_expr()?;
-                self.eat_semi()?;
-                return Ok(Stmt::Expr(expr));
-            }
-            TokenKind::Const => {
+        if matches!(self.peek(), TokenKind::Let) {
+            if self.is_strict
+                || matches!(self.peek_at(1), TokenKind::LBracket)
+                || (self.peek_line_at(1) == self.current_line() && self.is_let_binding_start(1))
+            {
                 return Err(EcmaError::SyntaxError(
                     "Lexical declaration cannot appear in a single-statement context".into(),
                 ));
             }
-            TokenKind::Class => {
-                return Err(EcmaError::SyntaxError(
-                    "Class declaration cannot appear in a single-statement context".into(),
-                ));
-            }
-            TokenKind::Async
-                if matches!(self.peek_at(1), TokenKind::Function)
-                    && self.peek_line_at(1) == self.current_line() =>
-            {
-                return Err(EcmaError::SyntaxError(
-                    "Async function declaration cannot appear in a single-statement context".into(),
-                ));
-            }
-            TokenKind::Function if matches!(self.peek_at(1), TokenKind::Star) => {
+            let expr = self.parse_expr()?;
+            self.eat_semi()?;
+            return Ok(Stmt::Expr(expr));
+        } else if matches!(self.peek(), TokenKind::Const) {
+            return Err(EcmaError::SyntaxError(
+                "Lexical declaration cannot appear in a single-statement context".into(),
+            ));
+        } else if matches!(self.peek(), TokenKind::Class) {
+            return Err(EcmaError::SyntaxError(
+                "Class declaration cannot appear in a single-statement context".into(),
+            ));
+        } else if matches!(self.peek(), TokenKind::Async)
+            && matches!(self.peek_at(1), TokenKind::Function)
+            && self.peek_line_at(1) == self.current_line()
+        {
+            return Err(EcmaError::SyntaxError(
+                "Async function declaration cannot appear in a single-statement context".into(),
+            ));
+        } else if matches!(self.peek(), TokenKind::Function) {
+            if matches!(self.peek_at(1), TokenKind::Star) {
                 return Err(EcmaError::SyntaxError(
                     "Generator declaration cannot appear in a single-statement context".into(),
                 ));
             }
-            TokenKind::Function if !allow_sloppy_func || self.is_strict => {
+            if !allow_sloppy_func || self.is_strict {
                 return Err(EcmaError::SyntaxError(
                     "Function declaration cannot appear in a single-statement context".into(),
                 ));
             }
-            _ => {}
         }
         let stmt = self.parse_stmt()?;
         if !allow_sloppy_func && is_labelled_function(&stmt) {
@@ -889,6 +974,47 @@ impl Parser {
     }
 
     fn parse_stmt_inner(&mut self) -> EcmaResult<Stmt> {
+        if matches!(self.peek(), TokenKind::Let) && self.is_let_decl_ahead() {
+            return self.parse_var_stmt(VarKind::Let);
+        }
+        if matches!(self.peek(), TokenKind::Await) && self.is_await_using_decl_ahead() {
+            self.advance();
+            return self.parse_var_stmt(VarKind::AwaitUsing);
+        }
+        if matches!(self.peek(), TokenKind::Ident(_)) && self.is_using_decl_ahead() {
+            return self.parse_var_stmt(VarKind::Using);
+        }
+        if matches!(self.peek(), TokenKind::Async)
+            && matches!(self.peek_at(1), TokenKind::Function)
+            && self.peek_line_at(1) == self.current_line()
+        {
+            self.advance();
+            return Ok(Stmt::Function(self.parse_func_decl(true, true)?));
+        }
+        if matches!(
+            self.peek(),
+            TokenKind::Ident(_) | TokenKind::Await | TokenKind::Yield
+        ) && matches!(self.peek_at(1), TokenKind::Colon)
+        {
+            let label = match self.advance() {
+                TokenKind::Ident(s) => s.as_ref().to_owned(),
+                TokenKind::Await => "await".into(),
+                _ => "yield".into(),
+            };
+            self.validate_ident_ref(&label)?;
+            if self.active_labels.iter().any(|(l, _)| l == &label) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Label '{label}' has already been declared"
+                )));
+            }
+            self.expect(&TokenKind::Colon)?;
+            let is_iter = self.is_iteration_stmt_ahead();
+            self.active_labels.push((label.clone(), is_iter));
+            let body_res = self.parse_substatement(true);
+            self.active_labels.pop();
+            let body = Box::new(body_res?);
+            return Ok(Stmt::Labeled { label, body });
+        }
         match self.peek() {
             TokenKind::Semi => {
                 self.advance();
@@ -899,24 +1025,9 @@ impl Parser {
                 validate_block_redeclarations(&stmts, self.is_strict)?;
                 Ok(Stmt::Block(stmts))
             }
-            TokenKind::Let if self.is_let_decl_ahead() => self.parse_var_stmt(VarKind::Let),
             TokenKind::Const => self.parse_var_stmt(VarKind::Const),
             TokenKind::Var => self.parse_var_stmt(VarKind::Var),
-            TokenKind::Await if self.is_await_using_decl_ahead() => {
-                self.advance();
-                self.parse_var_stmt(VarKind::AwaitUsing)
-            }
-            TokenKind::Ident(_) if self.is_using_decl_ahead() => {
-                self.parse_var_stmt(VarKind::Using)
-            }
             TokenKind::Function => Ok(Stmt::Function(self.parse_func_decl(false, true)?)),
-            TokenKind::Async
-                if matches!(self.peek_at(1), TokenKind::Function)
-                    && self.peek_line_at(1) == self.current_line() =>
-            {
-                self.advance();
-                Ok(Stmt::Function(self.parse_func_decl(true, true)?))
-            }
             TokenKind::Class => Ok(Stmt::Class(self.parse_class_decl(true)?)),
             TokenKind::Return => self.parse_return(),
             TokenKind::Throw => self.parse_throw(),
@@ -995,28 +1106,6 @@ impl Parser {
                 self.eat_semi()?;
                 Ok(Stmt::Empty)
             }
-            TokenKind::Ident(_) | TokenKind::Await | TokenKind::Yield
-                if matches!(self.peek_at(1), TokenKind::Colon) =>
-            {
-                let label = match self.advance() {
-                    TokenKind::Ident(s) => s.clone(),
-                    TokenKind::Await => "await".into(),
-                    _ => "yield".into(),
-                };
-                self.validate_ident_ref(&label)?;
-                if self.active_labels.iter().any(|(l, _)| l == &label) {
-                    return Err(EcmaError::SyntaxError(format!(
-                        "Label '{label}' has already been declared"
-                    )));
-                }
-                self.expect(&TokenKind::Colon)?;
-                let is_iter = self.is_iteration_stmt_ahead();
-                self.active_labels.push((label.clone(), is_iter));
-                let body_res = self.parse_substatement(true);
-                self.active_labels.pop();
-                let body = Box::new(body_res?);
-                Ok(Stmt::Labeled { label, body })
-            }
             _ => {
                 let expr = self.parse_expr()?;
                 self.eat_semi()?;
@@ -1045,10 +1134,13 @@ impl Parser {
             let mut in_directive_prologue = true;
             let mut escaped_directive_indices = Vec::new();
             while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
-                let start_pos = p.pos;
+                p.take_lex_error()?;
+                let start_is_string = matches!(p.peek(), TokenKind::String(_));
+                let start_has_escape = p.current_has_escape();
                 let mut stmt = p.parse_stmt()?;
                 p.process_directive_stmt(
-                    start_pos,
+                    start_is_string,
+                    start_has_escape,
                     &mut stmt,
                     &mut stmts,
                     &mut in_directive_prologue,
@@ -1262,7 +1354,7 @@ impl Parser {
                 if self.eat(&TokenKind::Semi) {
                     continue;
                 }
-                let cur_has_escape = self.tokens.get(self.pos).is_some_and(|t| t.has_escape);
+                let cur_has_escape = self.current_has_escape();
                 let is_static = !cur_has_escape
                     && matches!(self.peek(), TokenKind::Static)
                     && !matches!(
@@ -1301,7 +1393,7 @@ impl Parser {
                     static_blocks.push(block_stmts);
                     continue;
                 }
-                let cur_has_escape = self.tokens.get(self.pos).is_some_and(|t| t.has_escape);
+                let cur_has_escape = self.current_has_escape();
                 let is_async = !cur_has_escape
                     && matches!(self.peek(), TokenKind::Async)
                     && !matches!(
@@ -1312,34 +1404,24 @@ impl Parser {
                     self.advance();
                 }
                 let is_generator = self.eat(&TokenKind::Star);
-                let cur_has_escape = self.tokens.get(self.pos).is_some_and(|t| t.has_escape);
-                let kind = if !is_async && !is_generator && !cur_has_escape {
+                let cur_has_escape = self.current_has_escape();
+                let kind = if !is_async
+                    && !is_generator
+                    && !cur_has_escape
+                    && !matches!(
+                        self.peek_at(1),
+                        TokenKind::LParen
+                            | TokenKind::Eq
+                            | TokenKind::Semi
+                            | TokenKind::RBrace
+                            | TokenKind::Star
+                    ) {
                     match self.peek() {
-                        TokenKind::Ident(s)
-                            if s == "get"
-                                && !matches!(
-                                    self.peek_at(1),
-                                    TokenKind::LParen
-                                        | TokenKind::Eq
-                                        | TokenKind::Semi
-                                        | TokenKind::RBrace
-                                        | TokenKind::Star
-                                ) =>
-                        {
+                        TokenKind::Ident(s) if s == "get" => {
                             self.advance();
                             MethodKind::Getter
                         }
-                        TokenKind::Ident(s)
-                            if s == "set"
-                                && !matches!(
-                                    self.peek_at(1),
-                                    TokenKind::LParen
-                                        | TokenKind::Eq
-                                        | TokenKind::Semi
-                                        | TokenKind::RBrace
-                                        | TokenKind::Star
-                                ) =>
-                        {
+                        TokenKind::Ident(s) if s == "set" => {
                             self.advance();
                             MethodKind::Setter
                         }
@@ -1355,7 +1437,7 @@ impl Parser {
                 } else {
                     match self.peek() {
                         TokenKind::PrivateIdent(s) => {
-                            let s = s.clone();
+                            let s = s.as_ref().to_owned();
                             self.advance();
                             (s, None, true)
                         }
@@ -1700,21 +1782,22 @@ impl Parser {
         if self.eat(&TokenKind::Semi) {
             return self.parse_for_tail(None);
         }
-        let kind = match self.peek() {
-            TokenKind::Let if self.is_let_decl_ahead() => Some(VarKind::Let),
-            TokenKind::Const => Some(VarKind::Const),
-            TokenKind::Var => Some(VarKind::Var),
-            _ if self.is_await_using_decl_ahead() => {
-                self.advance();
-                Some(VarKind::AwaitUsing)
-            }
-            _ if self.is_using_decl_ahead()
-                && !(matches!(self.peek_at(1), TokenKind::Of)
-                    && matches!(self.peek_at(2), TokenKind::Of | TokenKind::In)) =>
-            {
-                Some(VarKind::Using)
-            }
-            _ => None,
+        let kind = if matches!(self.peek(), TokenKind::Let) && self.is_let_decl_ahead() {
+            Some(VarKind::Let)
+        } else if matches!(self.peek(), TokenKind::Const) {
+            Some(VarKind::Const)
+        } else if matches!(self.peek(), TokenKind::Var) {
+            Some(VarKind::Var)
+        } else if self.is_await_using_decl_ahead() {
+            self.advance();
+            Some(VarKind::AwaitUsing)
+        } else if self.is_using_decl_ahead()
+            && !(matches!(self.peek_at(1), TokenKind::Of)
+                && matches!(self.peek_at(2), TokenKind::Of | TokenKind::In))
+        {
+            Some(VarKind::Using)
+        } else {
+            None
         };
         if let Some(var_kind) = kind {
             self.advance();
@@ -1861,34 +1944,32 @@ impl Parser {
                 body,
             });
         }
-        let lhs_start = self.pos;
+        let lhs_start_tok = self.pos;
+        let lhs_start_byte = self.current_byte_pos();
+        let lhs_start_is_async = matches!(self.peek(), TokenKind::Async);
+        let lhs_start_is_lparen = matches!(self.peek(), TokenKind::LParen);
         let init_expr = self.with_allow_in(false, |p| p.parse_expr())?;
-        let lhs_end = self.pos;
+        let lhs_end_tok = self.pos;
+        let lhs_end_byte = self.current_byte_pos();
         if self.eat(&TokenKind::Of) {
             if !is_await
                 && matches!(&init_expr, Expr::Ident(name) if name == "async")
-                && lhs_end == lhs_start + 1
-                && matches!(
-                    self.tokens.get(lhs_start).map(|t| &t.kind),
-                    Some(TokenKind::Async)
-                )
+                && lhs_end_tok == lhs_start_tok + 1
+                && lhs_start_is_async
             {
                 return Err(EcmaError::SyntaxError(
                     "The left-hand side of a for-of loop may not start with 'async'".into(),
                 ));
             }
-            if matches!(&init_expr, Expr::Object(_) | Expr::Array(_))
-                && matches!(
-                    self.tokens.get(lhs_start).map(|t| &t.kind),
-                    Some(TokenKind::LParen)
-                )
-            {
+            if matches!(&init_expr, Expr::Object(_) | Expr::Array(_)) && lhs_start_is_lparen {
                 return Err(EcmaError::SyntaxError(
                     "Invalid left-hand side in for-of loop".into(),
                 ));
             }
             self.validate_assign_target(&init_expr)?;
-            self.check_lhs_rest_trailing_comma(lhs_start, lhs_end)?;
+            if lhs_start_is_lparen || matches!(&init_expr, Expr::Object(_) | Expr::Array(_)) {
+                self.check_lhs_rest_trailing_comma(lhs_start_byte, lhs_end_byte)?;
+            }
             let iterable = self.parse_assign_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
@@ -1896,7 +1977,9 @@ impl Parser {
         }
         if self.eat(&TokenKind::In) {
             self.validate_assign_target(&init_expr)?;
-            self.check_lhs_rest_trailing_comma(lhs_start, lhs_end)?;
+            if lhs_start_is_lparen || matches!(&init_expr, Expr::Object(_) | Expr::Array(_)) {
+                self.check_lhs_rest_trailing_comma(lhs_start_byte, lhs_end_byte)?;
+            }
             let object = self.parse_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
@@ -2102,7 +2185,7 @@ impl Parser {
 
     fn expect_string_lit(&mut self) -> EcmaResult<String> {
         match self.advance() {
-            TokenKind::String(s) => Ok(s.clone()),
+            TokenKind::String(s) => Ok(s.as_ref().to_owned()),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected string literal, got {other:?}"
             ))),
@@ -2139,7 +2222,7 @@ impl Parser {
     fn parse_import_decl(&mut self) -> EcmaResult<Stmt> {
         self.advance();
         if let TokenKind::String(source) = self.peek() {
-            let source = source.clone();
+            let source = source.as_ref().to_owned();
             self.advance();
             let import_type = self.parse_import_attributes()?;
             self.eat_semi()?;
@@ -2202,12 +2285,7 @@ impl Parser {
     }
 
     fn expect_module_export_name(&mut self) -> EcmaResult<String> {
-        if matches!(self.peek(), TokenKind::String(_))
-            && self
-                .tokens
-                .get(self.pos)
-                .is_some_and(|t| t.has_lone_surrogate)
-        {
+        if matches!(self.peek(), TokenKind::String(_)) && self.current_has_lone_surrogate() {
             return Err(EcmaError::SyntaxError(
                 "Module export name must be well-formed Unicode".into(),
             ));
@@ -2248,23 +2326,20 @@ impl Parser {
     fn parse_export_decl(&mut self) -> EcmaResult<Stmt> {
         self.advance();
         if self.eat(&TokenKind::Default) {
-            let expr = match self.peek() {
-                TokenKind::Function => {
-                    crate::ast::Expr::Function(self.parse_func_decl(false, false)?)
-                }
-                TokenKind::Async
-                    if matches!(self.peek_at(1), TokenKind::Function)
-                        && self.peek_line_at(1) == self.current_line() =>
-                {
-                    self.advance();
-                    crate::ast::Expr::Function(self.parse_func_decl(true, false)?)
-                }
-                TokenKind::Class => crate::ast::Expr::Class(self.parse_class_decl(false)?),
-                _ => {
-                    let e = self.parse_assign_expr()?;
-                    self.eat_semi()?;
-                    e
-                }
+            let expr = if matches!(self.peek(), TokenKind::Function) {
+                crate::ast::Expr::Function(self.parse_func_decl(false, false)?)
+            } else if matches!(self.peek(), TokenKind::Async)
+                && matches!(self.peek_at(1), TokenKind::Function)
+                && self.peek_line_at(1) == self.current_line()
+            {
+                self.advance();
+                crate::ast::Expr::Function(self.parse_func_decl(true, false)?)
+            } else if matches!(self.peek(), TokenKind::Class) {
+                crate::ast::Expr::Class(self.parse_class_decl(false)?)
+            } else {
+                let e = self.parse_assign_expr()?;
+                self.eat_semi()?;
+                e
             };
             return Ok(Stmt::Export(ExportDecl::Default(Box::new(expr))));
         }

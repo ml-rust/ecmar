@@ -1,6 +1,15 @@
 //! ECMAScript lexer producing a token stream with template-literal support.
 
+use std::borrow::Cow;
+
 use crate::error::{EcmaError, EcmaResult};
+
+/// Token flag: literal or identifier contained an escape sequence or line continuation.
+pub const FLAG_HAS_ESCAPE: u8 = 1 << 0;
+/// Token flag: literal used a legacy octal or non-octal decimal form.
+pub const FLAG_HAS_LEGACY_OCTAL: u8 = 1 << 1;
+/// Token flag: string literal contained an unpaired UTF-16 surrogate escape.
+pub const FLAG_HAS_LONE_SURROGATE: u8 = 1 << 2;
 
 /// Source location metadata attached to each token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,53 +22,53 @@ pub struct Span {
 
 /// Token kind emitted by [`Lexer`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum TokenKind {
+pub enum TokenKind<'a> {
     // Literals
     /// Numeric literal (integer or floating-point).
     Number(f64),
     /// BigInt literal (e.g. `123n`, `0xffn`, `0b101n`, `0o77n`).
     BigInt(crate::bigint::JsBigInt),
     /// String literal content (unescaped).
-    String(String),
+    String(Cow<'a, str>),
     /// Template literal without interpolation: `` `hello` ``.
     TemplateNoSub {
         /// Unescaped string value.
-        cooked: String,
+        cooked: Cow<'a, str>,
         /// Raw source text with escape sequences preserved.
-        raw: String,
+        raw: Cow<'a, str>,
     },
     /// Opening chunk of an interpolated template literal: `` `hello ${ ``.
     TemplateHead {
         /// Unescaped string value.
-        cooked: String,
+        cooked: Cow<'a, str>,
         /// Raw source text with escape sequences preserved.
-        raw: String,
+        raw: Cow<'a, str>,
     },
     /// Middle chunk of an interpolated template literal: `` } mid ${ ``.
     TemplateMiddle {
         /// Unescaped string value.
-        cooked: String,
+        cooked: Cow<'a, str>,
         /// Raw source text with escape sequences preserved.
-        raw: String,
+        raw: Cow<'a, str>,
     },
     /// Closing chunk of an interpolated template literal: `` } tail` ``.
     TemplateTail {
         /// Unescaped string value.
-        cooked: String,
+        cooked: Cow<'a, str>,
         /// Raw source text with escape sequences preserved.
-        raw: String,
+        raw: Cow<'a, str>,
     },
     /// Regular expression literal `/pattern/flags`.
     RegExp {
         /// Pattern source without delimiting slashes.
-        pattern: String,
+        pattern: &'a str,
         /// Flag characters following the closing slash.
-        flags: String,
+        flags: &'a str,
     },
     /// Private identifier `#name`.
-    PrivateIdent(String),
+    PrivateIdent(Cow<'a, str>),
     /// Identifier name.
-    Ident(String),
+    Ident(Cow<'a, str>),
     /// Boolean literal `true`.
     True,
     /// Boolean literal `false`.
@@ -267,22 +276,53 @@ pub enum TokenKind {
 
 /// Token paired with its source [`Span`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct Token {
+pub struct Token<'a> {
     /// Kind and literal payload.
-    pub kind: TokenKind,
+    pub kind: TokenKind<'a>,
     /// Source line and column.
     pub span: Span,
-    /// Whether a string literal token contained an escape sequence or line continuation.
-    pub has_escape: bool,
-    /// Whether a string or numeric literal used a legacy octal or non-octal decimal form.
-    pub has_legacy_octal: bool,
-    /// Whether a string literal contained an unpaired UTF-16 surrogate escape.
-    pub has_lone_surrogate: bool,
+    /// Byte offset in the source string where this token starts.
+    pub byte_pos: usize,
+    /// Packed [`FLAG_HAS_ESCAPE`], [`FLAG_HAS_LEGACY_OCTAL`], [`FLAG_HAS_LONE_SURROGATE`] bits.
+    pub flags: u8,
 }
 
-/// Stateful UTF-8 ECMAScript lexer.
+impl<'a> Token<'a> {
+    /// Returns an EOF sentinel token at line 0, col 0.
+    #[inline]
+    pub const fn eof() -> Self {
+        Self {
+            kind: TokenKind::Eof,
+            span: Span { line: 0, col: 0 },
+            byte_pos: 0,
+            flags: 0,
+        }
+    }
+
+    /// Returns `true` if this token contained a backslash or Unicode escape sequence.
+    #[inline]
+    pub fn has_escape(&self) -> bool {
+        (self.flags & FLAG_HAS_ESCAPE) != 0
+    }
+
+    /// Returns `true` if this token contained a legacy octal or non-octal decimal escape.
+    #[inline]
+    pub fn has_legacy_octal(&self) -> bool {
+        (self.flags & FLAG_HAS_LEGACY_OCTAL) != 0
+    }
+
+    /// Returns `true` if this token contained an unpaired UTF-16 surrogate escape.
+    #[inline]
+    pub fn has_lone_surrogate(&self) -> bool {
+        (self.flags & FLAG_HAS_LONE_SURROGATE) != 0
+    }
+}
+
+/// Stateful UTF-8 ECMAScript lexer scanning a borrowed `&str` byte slice on demand.
+#[derive(Clone)]
 pub struct Lexer<'a> {
-    chars: Vec<char>,
+    src: &'a str,
+    bytes: &'a [u8],
     pos: usize,
     line: u32,
     col: u32,
@@ -313,7 +353,6 @@ pub struct Lexer<'a> {
     /// Whether the most recently parsed `\u` escape decoded to a lone surrogate.
     last_lone_surrogate: bool,
     last_lone_surrogate_unit: Option<u16>,
-    _src: &'a str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -334,7 +373,8 @@ impl<'a> Lexer<'a> {
     /// Creates a new lexer over `src`.
     pub fn new(src: &'a str) -> Self {
         Self {
-            chars: src.chars().collect(),
+            src,
+            bytes: src.as_bytes(),
             pos: 0,
             line: 1,
             col: 1,
@@ -352,7 +392,6 @@ impl<'a> Lexer<'a> {
             after_dot: false,
             last_lone_surrogate: false,
             last_lone_surrogate_unit: None,
-            _src: src,
         }
     }
 
@@ -363,8 +402,29 @@ impl<'a> Lexer<'a> {
         lexer
     }
 
+    /// Creates a lexer positioned at `byte_pos` in expression-start state (`regex_allowed = true`).
+    pub(crate) fn new_expr_at(src: &'a str, byte_pos: usize, is_module: bool) -> Self {
+        let mut lexer = Self::new(src);
+        lexer.pos = byte_pos;
+        lexer.is_module = is_module;
+        lexer.stmt_start = false;
+        lexer.regex_allowed = true;
+        lexer.line_start = false;
+        lexer
+    }
+
+    #[inline]
+    pub(crate) fn src(&self) -> &'a str {
+        self.src
+    }
+
+    #[inline]
+    pub(crate) fn is_module(&self) -> bool {
+        self.is_module
+    }
+
     /// Tokenizes the entire input stream up to [`TokenKind::Eof`].
-    pub fn tokenize(mut self) -> EcmaResult<Vec<Token>> {
+    pub fn tokenize(mut self) -> EcmaResult<Vec<Token<'a>>> {
         let mut tokens = Vec::new();
         loop {
             let tok = self.next_token()?;
@@ -377,31 +437,67 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 
+    #[inline]
+    fn peek_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn peek_byte_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    #[inline]
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<char> {
-        self.chars.get(self.pos + offset).copied()
-    }
-
-    fn advance(&mut self) -> Option<char> {
-        let ch = self.chars.get(self.pos).copied()?;
-        self.pos += 1;
-        if ch == '\n' {
-            if self.pos < 2 || self.chars[self.pos - 2] != '\r' {
-                self.line += 1;
-            }
-            self.col = 1;
-            self.line_start = true;
-        } else if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') {
-            self.line += 1;
-            self.col = 1;
-            self.line_start = true;
+        let &b = self.bytes.get(self.pos)?;
+        if b < 0x80 {
+            Some(b as char)
         } else {
-            self.col += 1;
+            self.src[self.pos..].chars().next()
         }
-        Some(ch)
+    }
+
+    #[inline]
+    fn peek_at(&self, byte_offset: usize) -> Option<char> {
+        let &b = self.bytes.get(self.pos + byte_offset)?;
+        if b < 0x80 {
+            Some(b as char)
+        } else {
+            self.src.get(self.pos + byte_offset..)?.chars().next()
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self) -> Option<char> {
+        let &b = self.bytes.get(self.pos)?;
+        if b < 0x80 {
+            self.pos += 1;
+            if b == b'\n' {
+                if self.pos < 2 || self.bytes[self.pos - 2] != b'\r' {
+                    self.line += 1;
+                }
+                self.col = 1;
+                self.line_start = true;
+            } else if b == b'\r' {
+                self.line += 1;
+                self.col = 1;
+                self.line_start = true;
+            } else {
+                self.col += 1;
+            }
+            Some(b as char)
+        } else {
+            let ch = self.src[self.pos..].chars().next()?;
+            self.pos += ch.len_utf8();
+            if ch == '\u{2028}' || ch == '\u{2029}' {
+                self.line += 1;
+                self.col = 1;
+                self.line_start = true;
+            } else {
+                self.col += 1;
+            }
+            Some(ch)
+        }
     }
 
     fn span(&self) -> Span {
@@ -481,27 +577,47 @@ impl<'a> Lexer<'a> {
 
     fn next_non_ws_char(&self) -> Option<char> {
         let mut i = self.pos;
-        while let Some(&c) = self.chars.get(i) {
+        while let Some(&b) = self.bytes.get(i) {
+            let c = if b < 0x80 {
+                b as char
+            } else {
+                self.src[i..].chars().next()?
+            };
+            let len = c.len_utf8();
             if is_js_whitespace(c) {
-                i += 1;
+                i += len;
                 continue;
             }
-            if c == '/' && self.chars.get(i + 1) == Some(&'/') {
-                while let Some(&lc) = self.chars.get(i) {
-                    i += 1;
-                    if matches!(lc, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                        break;
+            if b == b'/' && self.bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
+                while let Some(&lb) = self.bytes.get(i) {
+                    if lb < 0x80 {
+                        i += 1;
+                        if lb == b'\n' || lb == b'\r' {
+                            break;
+                        }
+                    } else {
+                        let lc = self.src[i..].chars().next()?;
+                        i += lc.len_utf8();
+                        if lc == '\u{2028}' || lc == '\u{2029}' {
+                            break;
+                        }
                     }
                 }
                 continue;
             }
-            if c == '/' && self.chars.get(i + 1) == Some(&'*') {
+            if b == b'/' && self.bytes.get(i + 1) == Some(&b'*') {
                 i += 2;
-                while let Some(&bc) = self.chars.get(i) {
-                    i += 1;
-                    if bc == '*' && self.chars.get(i) == Some(&'/') {
+                while let Some(&bb) = self.bytes.get(i) {
+                    if bb < 0x80 {
                         i += 1;
-                        break;
+                        if bb == b'*' && self.bytes.get(i) == Some(&b'/') {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        let bc = self.src[i..].chars().next()?;
+                        i += bc.len_utf8();
                     }
                 }
                 continue;
@@ -511,21 +627,22 @@ impl<'a> Lexer<'a> {
         None
     }
 
-    fn next_token(&mut self) -> EcmaResult<Token> {
+    /// Scans and returns the next token on demand without buffering the full stream.
+    pub fn next_token(&mut self) -> EcmaResult<Token<'a>> {
         self.skip_trivia()?;
         let span = self.span();
-        let Some(ch) = self.peek() else {
+        let byte_pos = self.pos;
+        let Some(b) = self.peek_byte() else {
             return Ok(Token {
                 kind: TokenKind::Eof,
                 span,
-                has_escape: false,
-                has_legacy_octal: false,
-                has_lone_surrogate: false,
+                byte_pos,
+                flags: 0,
             });
         };
         self.line_start = false;
 
-        if ch == '}'
+        if b == b'}'
             && let Some(depth) = self.template_braces.last_mut()
         {
             if *depth == 0 {
@@ -535,9 +652,8 @@ impl<'a> Lexer<'a> {
                 return Ok(Token {
                     kind,
                     span,
-                    has_escape: false,
-                    has_legacy_octal: false,
-                    has_lone_surrogate: false,
+                    byte_pos,
+                    flags: 0,
                 });
             }
             *depth -= 1;
@@ -547,13 +663,12 @@ impl<'a> Lexer<'a> {
             return Ok(Token {
                 kind,
                 span,
-                has_escape: false,
-                has_legacy_octal: false,
-                has_lone_surrogate: false,
+                byte_pos,
+                flags: 0,
             });
         }
 
-        if ch == '{' {
+        if b == b'{' {
             if let Some(depth) = self.template_braces.last_mut() {
                 *depth += 1;
             }
@@ -563,114 +678,95 @@ impl<'a> Lexer<'a> {
             return Ok(Token {
                 kind,
                 span,
-                has_escape: false,
-                has_legacy_octal: false,
-                has_lone_surrogate: false,
+                byte_pos,
+                flags: 0,
             });
         }
 
-        if ch == '`' {
+        if b == b'`' {
             self.advance();
             let kind = self.read_template_chunk(true)?;
             self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
-                has_escape: false,
-                has_legacy_octal: false,
-                has_lone_surrogate: false,
+                byte_pos,
+                flags: 0,
             });
         }
 
-        if ch == '\'' || ch == '"' {
-            let (s, has_escape, has_legacy_octal, has_lone_surrogate) = self.read_string(ch)?;
+        if b == b'\'' || b == b'"' {
+            let (s, flags) = self.read_string(b)?;
             let kind = TokenKind::String(s);
             self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
-                has_escape,
-                has_legacy_octal,
-                has_lone_surrogate,
+                byte_pos,
+                flags,
             });
         }
 
-        if ch == '/' && self.regex_allowed && !matches!(self.peek_at(1), Some('/' | '*')) {
+        if b == b'/' && self.regex_allowed && !matches!(self.peek_byte_at(1), Some(b'/' | b'*')) {
             let kind = self.read_regexp()?;
             self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
-                has_escape: false,
-                has_legacy_octal: false,
-                has_lone_surrogate: false,
+                byte_pos,
+                flags: 0,
             });
         }
 
-        if ch == '#'
+        if b == b'#'
             && (self.peek_at(1).is_some_and(is_ident_start)
-                || (self.peek_at(1) == Some('\\') && self.peek_at(2) == Some('u')))
+                || (self.peek_byte_at(1) == Some(b'\\') && self.peek_byte_at(2) == Some(b'u')))
         {
-            self.advance();
-            let mut s = String::from("#");
-            let mut first = true;
-            while let Some(c) = self.peek() {
-                if c == '\\' && self.peek_at(1) == Some('u') {
-                    self.advance();
-                    self.advance();
-                    let decoded = self.read_unicode_escape()?;
-                    let valid = if first {
-                        is_ident_start(decoded)
-                    } else {
-                        is_ident_part(decoded)
-                    };
-                    if !valid {
-                        return Err(EcmaError::SyntaxError(
-                            "Invalid Unicode escape sequence in private identifier".into(),
-                        ));
-                    }
-                    s.push(decoded);
-                } else if is_ident_part(c) {
-                    s.push(c);
-                    self.advance();
-                } else {
-                    break;
-                }
-                first = false;
-            }
-            let kind = TokenKind::PrivateIdent(s);
+            let kind = self.read_private_ident(byte_pos)?;
             self.update_token_state(&kind);
             return Ok(Token {
                 kind,
                 span,
-                has_escape: false,
-                has_legacy_octal: false,
-                has_lone_surrogate: false,
+                byte_pos,
+                flags: 0,
             });
         }
 
-        if ch.is_ascii_digit() || (ch == '.' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()))
+        if b.is_ascii_digit()
+            || (b == b'.' && self.peek_byte_at(1).is_some_and(|n| n.is_ascii_digit()))
         {
             let (kind, has_legacy_octal) = self.read_number_or_bigint()?;
             self.update_token_state(&kind);
+            let flags = if has_legacy_octal {
+                FLAG_HAS_LEGACY_OCTAL
+            } else {
+                0
+            };
             return Ok(Token {
                 kind,
                 span,
-                has_escape: false,
-                has_legacy_octal,
-                has_lone_surrogate: false,
+                byte_pos,
+                flags,
             });
         }
 
-        if is_ident_start(ch) || (ch == '\\' && self.peek_at(1) == Some('u')) {
+        let is_ident = if b < 0x80 {
+            b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+        } else {
+            self.src[self.pos..]
+                .chars()
+                .next()
+                .is_some_and(is_ident_start)
+        };
+        if is_ident || (b == b'\\' && self.peek_byte_at(1) == Some(b'u')) {
             let (kind, has_escape) = self.read_ident_or_keyword()?;
             self.update_token_state(&kind);
+            let flags = if has_escape { FLAG_HAS_ESCAPE } else { 0 };
             return Ok(Token {
                 kind,
                 span,
-                has_escape,
-                has_legacy_octal: false,
-                has_lone_surrogate: false,
+                byte_pos,
+                flags,
             });
         }
 
@@ -679,13 +775,63 @@ impl<'a> Lexer<'a> {
         Ok(Token {
             kind,
             span,
-            has_escape: false,
-            has_legacy_octal: false,
-            has_lone_surrogate: false,
+            byte_pos,
+            flags: 0,
         })
     }
 
-    fn update_token_state(&mut self, kind: &TokenKind) {
+    fn read_private_ident(&mut self, start: usize) -> EcmaResult<TokenKind<'a>> {
+        self.advance(); // '#'
+        let mut owned: Option<String> = None;
+        let mut first = true;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'\\' && self.peek_byte_at(1) == Some(b'u') {
+                let s = owned.get_or_insert_with(|| String::from(&self.src[start..self.pos]));
+                self.advance();
+                self.advance();
+                let decoded = self.read_unicode_escape()?;
+                let valid = if first {
+                    is_ident_start(decoded)
+                } else {
+                    is_ident_part(decoded)
+                };
+                if !valid {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid Unicode escape sequence in private identifier".into(),
+                    ));
+                }
+                s.push(decoded);
+            } else if b < 0x80 {
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                    self.pos += 1;
+                    self.col += 1;
+                    if let Some(s) = owned.as_mut() {
+                        s.push(b as char);
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                let c = self.src[self.pos..].chars().next().unwrap();
+                if is_ident_part(c) {
+                    self.pos += c.len_utf8();
+                    self.col += 1;
+                    if let Some(s) = owned.as_mut() {
+                        s.push(c);
+                    }
+                } else {
+                    break;
+                }
+            }
+            first = false;
+        }
+        Ok(TokenKind::PrivateIdent(match owned {
+            Some(s) => Cow::Owned(s),
+            None => Cow::Borrowed(&self.src[start..self.pos]),
+        }))
+    }
+
+    fn update_token_state(&mut self, kind: &TokenKind<'a>) {
         let was_after_dot = self.after_dot;
         self.after_dot = matches!(kind, TokenKind::Dot | TokenKind::QuestionDot);
         match kind {
@@ -821,9 +967,10 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn read_regexp(&mut self) -> EcmaResult<TokenKind> {
-        self.advance();
-        let mut pattern = String::new();
+    fn read_regexp(&mut self) -> EcmaResult<TokenKind<'a>> {
+        self.advance(); // opening '/'
+        let pat_start = self.pos;
+        let mut pat_end = pat_start;
         let mut in_class = false;
         let mut closed = false;
         while let Some(ch) = self.advance() {
@@ -833,7 +980,6 @@ impl<'a> Lexer<'a> {
                 ));
             }
             if ch == '\\' {
-                pattern.push('\\');
                 let Some(next) = self.advance() else {
                     return Err(EcmaError::SyntaxError(
                         "Unterminated escape in regular expression literal".into(),
@@ -844,20 +990,16 @@ impl<'a> Lexer<'a> {
                         "Unterminated regular expression literal".into(),
                     ));
                 }
-                pattern.push(next);
                 continue;
             }
             if ch == '[' {
                 in_class = true;
-                pattern.push(ch);
             } else if ch == ']' {
                 in_class = false;
-                pattern.push(ch);
             } else if ch == '/' && !in_class {
+                pat_end = self.pos - 1;
                 closed = true;
                 break;
-            } else {
-                pattern.push(ch);
             }
         }
         if !closed {
@@ -865,16 +1007,18 @@ impl<'a> Lexer<'a> {
                 "Unterminated regular expression literal".into(),
             ));
         }
-        let mut flags = String::new();
-        while let Some(c) = self.peek() {
-            if c.is_ascii_alphabetic() {
-                flags.push(c);
-                self.advance();
+        let flags_start = self.pos;
+        while let Some(b) = self.peek_byte() {
+            if b.is_ascii_alphabetic() {
+                self.pos += 1;
+                self.col += 1;
             } else {
                 break;
             }
         }
-        crate::builtins::validate_regexp_literal(&pattern, &flags)?;
+        let pattern = &self.src[pat_start..pat_end];
+        let flags = &self.src[flags_start..self.pos];
+        crate::builtins::validate_regexp_literal(pattern, flags)?;
         Ok(TokenKind::RegExp { pattern, flags })
     }
 
@@ -1030,43 +1174,48 @@ impl<'a> Lexer<'a> {
             .ok_or_else(|| EcmaError::SyntaxError(format!("Invalid code point: {code}")))
     }
 
-    fn read_string(&mut self, quote: char) -> EcmaResult<(String, bool, bool, bool)> {
-        self.advance();
-        let mut out = String::new();
+    fn read_string(&mut self, quote: u8) -> EcmaResult<(Cow<'a, str>, u8)> {
+        self.advance(); // opening quote
+        let start = self.pos;
+        let mut out: Option<String> = None;
         let mut u16_buf: Option<Vec<u16>> = None;
-        let mut has_escape = false;
-        let mut has_legacy_octal = false;
-        let mut has_lone_surrogate = false;
-        while let Some(ch) = self.advance() {
-            if ch == quote {
+        let mut flags: u8 = 0;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == quote {
+                let end = self.pos;
+                self.pos += 1;
+                self.col += 1;
                 if let Some(units) = u16_buf {
                     if crate::heap::has_lone_surrogate_u16(&units) {
                         return Ok((
-                            crate::heap::encode_utf16_key(&units),
-                            has_escape,
-                            has_legacy_octal,
-                            true,
+                            Cow::Owned(crate::heap::encode_utf16_key(&units)),
+                            flags | FLAG_HAS_LONE_SURROGATE,
                         ));
                     }
-                    return Ok((
-                        String::from_utf16_lossy(&units),
-                        has_escape,
-                        has_legacy_octal,
-                        has_lone_surrogate,
-                    ));
+                    return Ok((Cow::Owned(String::from_utf16_lossy(&units)), flags));
                 }
-                return Ok((out, has_escape, has_legacy_octal, has_lone_surrogate));
+                return Ok((
+                    match out {
+                        Some(s) => Cow::Owned(s),
+                        None => Cow::Borrowed(&self.src[start..end]),
+                    },
+                    flags,
+                ));
             }
-            if matches!(ch, '\n' | '\r') {
+            if b == b'\n' || b == b'\r' {
                 return Err(EcmaError::SyntaxError("Unterminated string literal".into()));
             }
-            if ch == '\\' {
-                has_escape = true;
+            if b == b'\\' {
+                flags |= FLAG_HAS_ESCAPE;
+                let before_bs = self.pos;
+                let out_buf = out.get_or_insert_with(|| String::from(&self.src[start..before_bs]));
+                self.pos += 1;
+                self.col += 1;
                 if let Some(next) = self.peek()
                     && matches!(next, '\n' | '\r' | '\u{2028}' | '\u{2029}')
                 {
                     self.advance();
-                    if next == '\r' && self.peek() == Some('\n') {
+                    if next == '\r' && self.peek_byte() == Some(b'\n') {
                         self.advance();
                     }
                     continue;
@@ -1074,132 +1223,190 @@ impl<'a> Lexer<'a> {
                 self.last_lone_surrogate = false;
                 self.last_lone_surrogate_unit = None;
                 let (decoded, is_legacy) = self.read_escape()?;
-                has_legacy_octal |= is_legacy;
+                if is_legacy {
+                    flags |= FLAG_HAS_LEGACY_OCTAL;
+                }
                 if let Some(unit) = self.last_lone_surrogate_unit {
-                    has_lone_surrogate = true;
-                    let buf = u16_buf.get_or_insert_with(|| out.encode_utf16().collect());
+                    flags |= FLAG_HAS_LONE_SURROGATE;
+                    let buf = u16_buf.get_or_insert_with(|| out_buf.encode_utf16().collect());
                     buf.push(unit);
                 } else {
-                    has_lone_surrogate |= self.last_lone_surrogate;
+                    if self.last_lone_surrogate {
+                        flags |= FLAG_HAS_LONE_SURROGATE;
+                    }
                     if let Some(buf) = u16_buf.as_mut() {
                         let mut tmp = [0u16; 2];
                         buf.extend_from_slice(decoded.encode_utf16(&mut tmp));
                     } else {
-                        out.push(decoded);
+                        out_buf.push(decoded);
                     }
                 }
-            } else if let Some(buf) = u16_buf.as_mut() {
-                let mut tmp = [0u16; 2];
-                buf.extend_from_slice(ch.encode_utf16(&mut tmp));
+            } else if b < 0x80 {
+                self.pos += 1;
+                self.col += 1;
+                if let Some(buf) = u16_buf.as_mut() {
+                    buf.push(u16::from(b));
+                } else if let Some(s) = out.as_mut() {
+                    s.push(b as char);
+                }
             } else {
-                out.push(ch);
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                self.pos += ch.len_utf8();
+                self.col += 1;
+                if let Some(buf) = u16_buf.as_mut() {
+                    let mut tmp = [0u16; 2];
+                    buf.extend_from_slice(ch.encode_utf16(&mut tmp));
+                } else if let Some(s) = out.as_mut() {
+                    s.push(ch);
+                }
             }
         }
         Err(EcmaError::SyntaxError("Unterminated string literal".into()))
     }
 
-    fn read_template_chunk(&mut self, is_head: bool) -> EcmaResult<TokenKind> {
-        let mut cooked = String::new();
+    fn read_template_chunk(&mut self, is_head: bool) -> EcmaResult<TokenKind<'a>> {
+        let start = self.pos;
+        let mut cooked_buf: Option<String> = None;
         let mut cooked_u16: Option<Vec<u16>> = None;
-        let mut raw = String::new();
-        while let Some(ch) = self.advance() {
-            if ch == '`' {
-                if let Some(units) = cooked_u16 {
-                    cooked = if crate::heap::has_lone_surrogate_u16(&units) {
+        let mut raw_buf: Option<String> = None;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'`' {
+                let end = self.pos;
+                self.pos += 1;
+                self.col += 1;
+                let cooked = if let Some(units) = cooked_u16 {
+                    Cow::Owned(if crate::heap::has_lone_surrogate_u16(&units) {
                         crate::heap::encode_utf16_key(&units)
                     } else {
                         String::from_utf16_lossy(&units)
-                    };
-                }
+                    })
+                } else {
+                    match cooked_buf {
+                        Some(s) => Cow::Owned(s),
+                        None => Cow::Borrowed(&self.src[start..end]),
+                    }
+                };
+                let raw = match raw_buf {
+                    Some(s) => Cow::Owned(s),
+                    None => Cow::Borrowed(&self.src[start..end]),
+                };
                 if !is_head {
                     self.template_braces.pop();
                     return Ok(TokenKind::TemplateTail { cooked, raw });
                 }
                 return Ok(TokenKind::TemplateNoSub { cooked, raw });
             }
-            if ch == '$' && self.peek() == Some('{') {
-                self.advance();
-                if let Some(units) = cooked_u16 {
-                    cooked = if crate::heap::has_lone_surrogate_u16(&units) {
+            if b == b'$' && self.peek_byte_at(1) == Some(b'{') {
+                let end = self.pos;
+                self.pos += 2;
+                self.col += 2;
+                let cooked = if let Some(units) = cooked_u16 {
+                    Cow::Owned(if crate::heap::has_lone_surrogate_u16(&units) {
                         crate::heap::encode_utf16_key(&units)
                     } else {
                         String::from_utf16_lossy(&units)
-                    };
-                }
+                    })
+                } else {
+                    match cooked_buf {
+                        Some(s) => Cow::Owned(s),
+                        None => Cow::Borrowed(&self.src[start..end]),
+                    }
+                };
+                let raw = match raw_buf {
+                    Some(s) => Cow::Owned(s),
+                    None => Cow::Borrowed(&self.src[start..end]),
+                };
                 if is_head {
                     self.template_braces.push(0);
                     return Ok(TokenKind::TemplateHead { cooked, raw });
                 }
                 return Ok(TokenKind::TemplateMiddle { cooked, raw });
             }
-            if ch == '\\' {
+            if b == b'\\' {
+                let before = self.pos;
+                let c_buf =
+                    cooked_buf.get_or_insert_with(|| String::from(&self.src[start..before]));
+                let r_buf = raw_buf.get_or_insert_with(|| String::from(&self.src[start..before]));
+                self.pos += 1;
+                self.col += 1;
                 if let Some(esc) = self.peek() {
                     if matches!(esc, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                         self.advance();
-                        raw.push('\\');
+                        r_buf.push('\\');
                         if esc == '\r' {
-                            if self.peek() == Some('\n') {
+                            if self.peek_byte() == Some(b'\n') {
                                 self.advance();
                             }
-                            raw.push('\n');
+                            r_buf.push('\n');
                         } else {
-                            raw.push(esc);
+                            r_buf.push(esc);
                         }
                         continue;
                     }
                     let is_invalid_decimal_esc = matches!(esc, '1'..='9')
-                        || (esc == '0' && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()));
+                        || (esc == '0' && self.peek_byte_at(1).is_some_and(|n| n.is_ascii_digit()));
                     if is_invalid_decimal_esc {
                         return Err(EcmaError::SyntaxError(
                             "Octal escape sequences are not allowed in template strings".into(),
                         ));
                     }
                 }
-                raw.push('\\');
+                r_buf.push('\\');
                 let esc_start = self.pos;
                 self.last_lone_surrogate = false;
                 self.last_lone_surrogate_unit = None;
                 let (decoded, _) = self.read_escape()?;
                 if let Some(unit) = self.last_lone_surrogate_unit {
-                    let buf = cooked_u16.get_or_insert_with(|| cooked.encode_utf16().collect());
+                    let buf = cooked_u16.get_or_insert_with(|| c_buf.encode_utf16().collect());
                     buf.push(unit);
                 } else if let Some(buf) = cooked_u16.as_mut() {
                     let mut tmp = [0u16; 2];
                     buf.extend_from_slice(decoded.encode_utf16(&mut tmp));
                 } else {
-                    cooked.push(decoded);
+                    c_buf.push(decoded);
                 }
-                let mut i = esc_start;
-                while i < self.pos {
-                    let rc = self.chars[i];
-                    if rc == '\r' {
-                        if i + 1 < self.pos && self.chars[i + 1] == '\n' {
-                            i += 1;
+                let esc_slice = &self.src[esc_start..self.pos];
+                if esc_slice.contains('\r') {
+                    let mut chars = esc_slice.chars().peekable();
+                    while let Some(rc) = chars.next() {
+                        if rc == '\r' {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            }
+                            r_buf.push('\n');
+                        } else {
+                            r_buf.push(rc);
                         }
-                        raw.push('\n');
-                    } else {
-                        raw.push(rc);
                     }
-                    i += 1;
+                } else {
+                    r_buf.push_str(esc_slice);
                 }
-            } else if ch == '\r' {
-                if self.peek() == Some('\n') {
+            } else if b == b'\r' {
+                let before = self.pos;
+                let c_buf =
+                    cooked_buf.get_or_insert_with(|| String::from(&self.src[start..before]));
+                let r_buf = raw_buf.get_or_insert_with(|| String::from(&self.src[start..before]));
+                self.advance();
+                if self.peek_byte() == Some(b'\n') {
                     self.advance();
                 }
                 if let Some(buf) = cooked_u16.as_mut() {
                     buf.push(b'\n' as u16);
                 } else {
-                    cooked.push('\n');
+                    c_buf.push('\n');
                 }
-                raw.push('\n');
+                r_buf.push('\n');
             } else {
+                let ch = self.advance().unwrap();
                 if let Some(buf) = cooked_u16.as_mut() {
                     let mut tmp = [0u16; 2];
                     buf.extend_from_slice(ch.encode_utf16(&mut tmp));
-                } else {
-                    cooked.push(ch);
+                } else if let Some(c_buf) = cooked_buf.as_mut() {
+                    c_buf.push(ch);
                 }
-                raw.push(ch);
+                if let Some(r_buf) = raw_buf.as_mut() {
+                    r_buf.push(ch);
+                }
             }
         }
         Err(EcmaError::SyntaxError(
@@ -1244,7 +1451,7 @@ impl<'a> Lexer<'a> {
         Ok((s, has_sep))
     }
 
-    fn read_number_or_bigint(&mut self) -> EcmaResult<(TokenKind, bool)> {
+    fn read_number_or_bigint(&mut self) -> EcmaResult<(TokenKind<'a>, bool)> {
         if self.peek() == Some('0') {
             if matches!(self.peek_at(1), Some('x' | 'X')) {
                 self.advance();
@@ -1322,7 +1529,7 @@ impl<'a> Lexer<'a> {
         Ok((TokenKind::Number(n), is_legacy_leading_zero))
     }
 
-    fn read_radix_number_or_bigint(&mut self, radix: u32) -> EcmaResult<TokenKind> {
+    fn read_radix_number_or_bigint(&mut self, radix: u32) -> EcmaResult<TokenKind<'a>> {
         let (s, _) = self.read_digits_with_separators(radix)?;
         if self.peek() == Some('n') {
             self.advance();
@@ -1353,13 +1560,15 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Number(val))
     }
 
-    fn read_ident_or_keyword(&mut self) -> EcmaResult<(TokenKind, bool)> {
-        let mut s = String::new();
+    fn read_ident_or_keyword(&mut self) -> EcmaResult<(TokenKind<'a>, bool)> {
+        let start = self.pos;
+        let mut owned: Option<String> = None;
         let mut has_escape = false;
         let mut first = true;
-        while let Some(c) = self.peek() {
-            if c == '\\' && self.peek_at(1) == Some('u') {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'\\' && self.peek_byte_at(1) == Some(b'u') {
                 has_escape = true;
+                let s = owned.get_or_insert_with(|| String::from(&self.src[start..self.pos]));
                 self.advance();
                 self.advance();
                 let decoded = self.read_unicode_escape()?;
@@ -1374,15 +1583,32 @@ impl<'a> Lexer<'a> {
                     ));
                 }
                 s.push(decoded);
-            } else if is_ident_part(c) {
-                s.push(c);
-                self.advance();
+            } else if b < 0x80 {
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                    self.pos += 1;
+                    self.col += 1;
+                    if let Some(s) = owned.as_mut() {
+                        s.push(b as char);
+                    }
+                } else {
+                    break;
+                }
             } else {
-                break;
+                let c = self.src[self.pos..].chars().next().unwrap();
+                if is_ident_part(c) {
+                    self.pos += c.len_utf8();
+                    self.col += 1;
+                    if let Some(s) = owned.as_mut() {
+                        s.push(c);
+                    }
+                } else {
+                    break;
+                }
             }
             first = false;
         }
         if has_escape {
+            let s = owned.unwrap_or_default();
             if is_reserved_word(s.as_str())
                 && !self.after_dot
                 && !matches!(self.next_non_ws_char(), Some(':' | '('))
@@ -1391,9 +1617,10 @@ impl<'a> Lexer<'a> {
                     "Keyword must not contain escaped characters: {s}"
                 )));
             }
-            return Ok((TokenKind::Ident(s), true));
+            return Ok((TokenKind::Ident(Cow::Owned(s)), true));
         }
-        let kind = match s.as_str() {
+        let slice = &self.src[start..self.pos];
+        let kind = match slice {
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "null" => TokenKind::Null,
@@ -1434,12 +1661,12 @@ impl<'a> Lexer<'a> {
             "delete" => TokenKind::Delete,
             "instanceof" => TokenKind::Instanceof,
             "with" => TokenKind::With,
-            _ => TokenKind::Ident(s),
+            _ => TokenKind::Ident(Cow::Borrowed(slice)),
         };
         Ok((kind, false))
     }
 
-    fn read_punct_or_op(&mut self) -> EcmaResult<TokenKind> {
+    fn read_punct_or_op(&mut self) -> EcmaResult<TokenKind<'a>> {
         let c = self
             .advance()
             .ok_or_else(|| EcmaError::SyntaxError("Unexpected EOF".into()))?;
@@ -2061,7 +2288,7 @@ fn is_ident_part(ch: char) -> bool {
         .is_ok()
 }
 
-fn token_allows_regex(kind: &TokenKind) -> bool {
+fn token_allows_regex(kind: &TokenKind<'_>) -> bool {
     matches!(
         kind,
         TokenKind::LParen

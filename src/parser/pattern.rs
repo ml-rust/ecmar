@@ -5,7 +5,7 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::TokenKind;
 use crate::parser::Parser;
 
-impl Parser {
+impl<'a> Parser<'a> {
     pub(super) fn parse_pattern(&mut self) -> EcmaResult<Pattern> {
         self.with_depth(|p| match p.peek() {
             TokenKind::LBracket => p.parse_array_pattern(),
