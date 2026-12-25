@@ -1533,7 +1533,7 @@ impl Vm {
     /// Returns `true` if `ctor` and its `[[Prototype]]` chain of functions do not
     /// define an own `[Symbol.hasInstance]`, so the non-writable, non-configurable
     /// `Function.prototype[Symbol.hasInstance]` applies.
-    fn inherits_default_has_instance(
+    pub(super) fn inherits_default_has_instance(
         &self,
         ctor: Handle,
         has_inst_key: crate::PropertyKey,
@@ -1648,7 +1648,18 @@ impl Vm {
         let _ = self.ensure_has_instance_key();
         let plain_res = self.try_instanceof_plain(inst, ctor);
         let result = match plain_res {
-            Some(found) => found,
+            Some(found) => {
+                #[cfg(feature = "ic-check")]
+                self.ic_check_verify_instanceof(
+                    inst,
+                    ctor,
+                    found,
+                    proto_id,
+                    pc,
+                    "interp_instanceof_plain",
+                );
+                found
+            }
             None => self.exec_instanceof(inst, ctor)?,
         };
         if let Some(ih) = inst.as_handle().filter(|h| h.kind() == HeapKind::Object)
@@ -2061,11 +2072,14 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let result = self.exec_new_with_target(ctor, args, None)?;
         let callee_bits = ctor.to_bits();
-        if let Some(cached_proto_bits) = self
+        if let Some((target_proto_id, cached_proto_bits)) = self
             .protos
             .get(caller_proto_id as usize)
             .and_then(|caller| caller.construct_ic(pc))
-            .and_then(|ic| ic.settled_prototype_bits(callee_bits))
+            .and_then(|ic| {
+                let pb = ic.settled_prototype_bits(callee_bits)?;
+                Some((ic.proto_id, pb))
+            })
         {
             let current_proto_bits = ctor
                 .as_handle()
@@ -2075,6 +2089,17 @@ impl Vm {
                 .filter(|h| h.kind() == HeapKind::Object)
                 .map(|h| JsValue::from_handle(h).to_bits());
             if current_proto_bits == Some(cached_proto_bits) {
+                #[cfg(feature = "ic-check")]
+                self.ic_check_verify_construct(
+                    callee_bits,
+                    target_proto_id,
+                    cached_proto_bits,
+                    caller_proto_id,
+                    pc,
+                    "interp_construct_ic",
+                );
+                #[cfg(not(feature = "ic-check"))]
+                let _ = target_proto_id;
                 return Ok(result);
             }
         }
@@ -2192,11 +2217,14 @@ impl Vm {
             self.mark_proto_chain_as_prototype(op);
         }
         let callee_bits = parent_ctor.to_bits();
-        if let Some(cached_proto_bits) = self
+        if let Some((target_proto_id, cached_proto_bits)) = self
             .protos
             .get(caller_proto_id as usize)
             .and_then(|caller| caller.construct_ic(pc))
-            .and_then(|ic| ic.settled_prototype_bits(callee_bits))
+            .and_then(|ic| {
+                let pb = ic.settled_prototype_bits(callee_bits)?;
+                Some((ic.proto_id, pb))
+            })
         {
             let current_nt_proto_bits = new_target
                 .as_handle()
@@ -2206,6 +2234,17 @@ impl Vm {
                 .filter(|h| h.kind() == HeapKind::Object)
                 .map(|h| JsValue::from_handle(h).to_bits());
             if current_nt_proto_bits == Some(cached_proto_bits) {
+                #[cfg(feature = "ic-check")]
+                self.ic_check_verify_construct(
+                    callee_bits,
+                    target_proto_id,
+                    0,
+                    caller_proto_id,
+                    pc,
+                    "interp_super_construct_ic",
+                );
+                #[cfg(not(feature = "ic-check"))]
+                let _ = target_proto_id;
                 return Ok(result);
             }
         }

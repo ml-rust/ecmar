@@ -561,6 +561,18 @@ pub struct JitHelpers {
     /// Verifies a JIT/Baseline global IC hit against the uncached lookup.
     #[cfg(feature = "ic-check")]
     pub ic_check_global_hit: extern "C" fn(*mut JitContext, u32, u32, u64, u32),
+    /// Verifies a JIT host-call IC hit against the callee function's native id.
+    #[cfg(feature = "ic-check")]
+    pub ic_check_host_call: extern "C" fn(*mut JitContext, u64, u32, u32, u32, u32),
+    /// Verifies a JIT bound-call IC hit against the bound function's target and `this`.
+    #[cfg(feature = "ic-check")]
+    pub ic_check_bound_call: extern "C" fn(*mut JitContext, u64, u64, u64, u32, u32, u32),
+    /// Verifies a JIT `instanceof` IC hit against the uncached `instanceof` result.
+    #[cfg(feature = "ic-check")]
+    pub ic_check_instanceof: extern "C" fn(*mut JitContext, u64, u64, u32, u32, u32, u32),
+    /// Verifies a JIT `new`/construct IC hit against the callee's target proto and prototype.
+    #[cfg(feature = "ic-check")]
+    pub ic_check_construct: extern "C" fn(*mut JitContext, u64, u32, u64, u32, u32, u32),
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -636,6 +648,14 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     ic_check_prop_hit: jit_ic_check_prop_hit,
     #[cfg(feature = "ic-check")]
     ic_check_global_hit: jit_ic_check_global_hit,
+    #[cfg(feature = "ic-check")]
+    ic_check_host_call: jit_ic_check_host_call,
+    #[cfg(feature = "ic-check")]
+    ic_check_bound_call: jit_ic_check_bound_call,
+    #[cfg(feature = "ic-check")]
+    ic_check_instanceof: jit_ic_check_instanceof,
+    #[cfg(feature = "ic-check")]
+    ic_check_construct: jit_ic_check_construct,
 };
 
 /// Verifies a JIT or Baseline inline-cache property hit against the uncached lookup.
@@ -669,6 +689,7 @@ pub(crate) extern "C" fn jit_ic_check_prop_hit(
         2 => "baseline_own_ic",
         3 => "baseline_proto_ic",
         4 => "jit_runtime_ic",
+        5 => "jit_dict_ic",
         _ => "jit_unknown_ic",
     };
     // SAFETY: `vm_ptr` is valid for the duration of the JIT frame.
@@ -719,6 +740,171 @@ pub(crate) extern "C" fn jit_ic_check_global_hit(
         name_idx,
         JsValue::from_bits(hit_bits),
         "GetGlobal",
+        kind,
+    );
+}
+
+/// Verifies a JIT host-call IC hit against the callee's native function identity.
+#[cfg(feature = "ic-check")]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_ic_check_host_call(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    expected_native_id: u32,
+    proto_id: u32,
+    call_ic_idx: u32,
+    kind_code: u32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` and `vm` remain valid and exclusively borrowed for this synchronous call.
+    let (vm_ptr, ctx_proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+    if vm_ptr.is_null() {
+        return;
+    }
+    let effective_proto_id = if proto_id == u32::MAX {
+        ctx_proto_id
+    } else {
+        proto_id
+    };
+    let kind = match kind_code {
+        0 => "jit_host_method_ic",
+        1 => "jit_fast_host_ic",
+        _ => "jit_unknown_host_ic",
+    };
+    // SAFETY: `vm_ptr` is valid for the duration of the JIT frame.
+    let vm = unsafe { &*vm_ptr };
+    vm.ic_check_verify_host_call(
+        callee_bits,
+        expected_native_id,
+        effective_proto_id,
+        call_ic_idx as u16,
+        kind,
+    );
+}
+
+/// Verifies a JIT bound-call IC hit against the bound function's target and `this`.
+#[cfg(feature = "ic-check")]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_ic_check_bound_call(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    expected_target_bits: u64,
+    expected_this_bits: u64,
+    proto_id: u32,
+    call_ic_idx: u32,
+    kind_code: u32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` and `vm` remain valid and exclusively borrowed for this synchronous call.
+    let (vm_ptr, ctx_proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+    if vm_ptr.is_null() {
+        return;
+    }
+    let effective_proto_id = if proto_id == u32::MAX {
+        ctx_proto_id
+    } else {
+        proto_id
+    };
+    let kind = match kind_code {
+        0 => "jit_bound_call_ic",
+        1 => "jit_dyn_bound_call_ic",
+        _ => "jit_unknown_bound_ic",
+    };
+    // SAFETY: `vm_ptr` is valid for the duration of the JIT frame.
+    let vm = unsafe { &*vm_ptr };
+    vm.ic_check_verify_bound_call(
+        callee_bits,
+        expected_target_bits,
+        expected_this_bits,
+        effective_proto_id,
+        call_ic_idx as u16,
+        kind,
+    );
+}
+
+/// Verifies a JIT `instanceof` IC hit against the uncached `instanceof` evaluation.
+#[cfg(feature = "ic-check")]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_ic_check_instanceof(
+    ctx: *mut JitContext,
+    lhs_bits: u64,
+    rhs_bits: u64,
+    cached_res: u32,
+    proto_id: u32,
+    pc: u32,
+    kind_code: u32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` and `vm` remain valid and exclusively borrowed for this synchronous call.
+    let (vm_ptr, ctx_proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+    if vm_ptr.is_null() {
+        return;
+    }
+    let effective_proto_id = if proto_id == u32::MAX {
+        ctx_proto_id
+    } else {
+        proto_id
+    };
+    let kind = match kind_code {
+        0 => "jit_instanceof_ic",
+        _ => "jit_unknown_instanceof_ic",
+    };
+    // SAFETY: `vm_ptr` is valid for the duration of the JIT frame.
+    let vm = unsafe { &*vm_ptr };
+    vm.ic_check_verify_instanceof(
+        JsValue::from_bits(lhs_bits),
+        JsValue::from_bits(rhs_bits),
+        cached_res != 0,
+        effective_proto_id,
+        pc,
+        kind,
+    );
+}
+
+/// Verifies a JIT construct IC hit against the callee's target proto and prototype property.
+#[cfg(feature = "ic-check")]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_ic_check_construct(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    expected_target_proto_id: u32,
+    expected_prototype_bits: u64,
+    proto_id: u32,
+    pc: u32,
+    kind_code: u32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` and `vm` remain valid and exclusively borrowed for this synchronous call.
+    let (vm_ptr, ctx_proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+    if vm_ptr.is_null() {
+        return;
+    }
+    let effective_proto_id = if proto_id == u32::MAX {
+        ctx_proto_id
+    } else {
+        proto_id
+    };
+    let kind = match kind_code {
+        0 => "jit_construct_ic",
+        1 => "jit_new_direct_ic",
+        _ => "jit_unknown_construct_ic",
+    };
+    // SAFETY: `vm_ptr` is valid for the duration of the JIT frame.
+    let vm = unsafe { &*vm_ptr };
+    vm.ic_check_verify_construct(
+        callee_bits,
+        expected_target_proto_id,
+        expected_prototype_bits,
+        effective_proto_id,
+        pc,
         kind,
     );
 }

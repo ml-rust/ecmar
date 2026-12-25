@@ -1166,6 +1166,7 @@ mod x86_64_impl {
 
         #[cfg(feature = "ic-check")]
         fn emit_ic_check_prop_hit(&mut self, obj: u16, name_idx: u16, ic_idx: u16, kind_code: u32) {
+            self.a.mov_mr(Reg::Rsp, 8, Reg::Rax);
             self.a.mov_rr(Reg::R9, Reg::Rax);
             self.a.mov_rr(Reg::Rdi, CTX);
             self.a.mov_rm(Reg::Rsi, REGS, reg_off(obj));
@@ -1177,6 +1178,7 @@ mod x86_64_impl {
             self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
             self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_IC_CHECK_PROP_HIT);
             self.a.call_r(Reg::Rax);
+            self.a.mov_rm(Reg::Rax, Reg::Rsp, 8);
         }
 
         fn emit_get_global(&mut self, proto: &FunctionProto, pc: u32, dst: u16, name_idx: u16) {
@@ -1288,9 +1290,9 @@ mod x86_64_impl {
 
                 let off = ARENA_OBJ_INLINE_SLOTS + (entry.slot as i32) * 8;
                 self.a.mov_rm(Reg::Rax, Reg::Rdx, off);
-                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 #[cfg(feature = "ic-check")]
                 self.emit_ic_check_prop_hit(obj, name_idx, ic_idx, 2);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
                 j_done = Some(self.a.jmp_rel32());
             }

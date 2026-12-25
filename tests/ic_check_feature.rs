@@ -71,3 +71,114 @@ fn ic_check_passes_across_tiers_and_gc() -> EcmaResult<()> {
     assert_eq!(tiered, interp);
     Ok(())
 }
+
+#[test]
+fn ic_check_false_report_repro() -> EcmaResult<()> {
+    let script = r#"
+        class C {
+            constructor() {
+                this._cd = { control: { untouched: true }, m() { return true; } };
+            }
+            get u() {
+                return !!this._cd?.control?.untouched;
+            }
+        }
+        var c = new C(), n = 0;
+        for (var i = 0; i < 4000; i++) {
+            if (c.u) n++;
+        }
+        n;
+    "#;
+
+    let mut default_realm = Realm::with_config(VmConfig::default())?;
+    let default_val = default_realm.eval(script)?;
+    assert_eq!(default_val.as_number(), Some(4000.0));
+
+    let mut sync_realm = Realm::with_config(VmConfig {
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    let sync_val = sync_realm.eval(script)?;
+    assert_eq!(sync_val.as_number(), Some(4000.0));
+    Ok(())
+}
+
+fn run_extended_ic_workload(hot_threshold: u32) -> EcmaResult<f64> {
+    let cfg = VmConfig {
+        hot_threshold,
+        ..VmConfig::default()
+    };
+    let mut realm = Realm::with_config(cfg)?;
+    let val = realm.eval(
+        r#"
+        function Base(v) {
+            this.v = v;
+        }
+        Base.prototype.getV = function() { return this.v; };
+
+        class Sub extends Base {
+            constructor(v, w) {
+                super(v);
+                this.w = w;
+            }
+        }
+
+        var dictObj = { dropMe: 1, a: 2, b: 3, c: 4 };
+        delete dictObj.dropMe;
+
+        function readDict(o) { return o.a + o.b + o.c; }
+        function callHost(arr, s, x) {
+            arr.push(x & 3);
+            if (arr.length > 8) arr.length = 0;
+            return Math.max(x & 7, s.charCodeAt(0) & 7);
+        }
+        function addWithThis(x, y) { return this.base + x + y; }
+        var boundCtx1 = { base: 10 };
+        var boundCtx2 = { base: 20 };
+        var boundFixed = addWithThis.bind(boundCtx1, 3);
+        function callBound(fn, x) { return fn(x); }
+        function checkInstance(o, ctor) { return o instanceof ctor ? 1 : 0; }
+        function makeBase(v) { return new Base(v); }
+        function makeSub(v, w) { return new Sub(v, w); }
+
+        var sampleBase = new Base(1);
+        var sampleSub = new Sub(2, 3);
+        var plain = {};
+        var arr = [];
+        var total = 0;
+
+        for (var i = 0; i < 400; i++) {
+            total += readDict(dictObj);
+            total += callHost(arr, "abc", i);
+            total += callBound(boundFixed, i & 7);
+            if ((i & 63) === 0) {
+                var dynamicBound = addWithThis.bind(i & 64 ? boundCtx1 : boundCtx2, 4);
+                total += callBound(dynamicBound, i & 3);
+            }
+            total += checkInstance(sampleBase, Base);
+            total += checkInstance(sampleSub, Base);
+            total += checkInstance(plain, Base);
+            var b = makeBase(i & 7);
+            var s = makeSub(i & 3, i & 1);
+            total += b.getV() + s.getV() + s.w;
+            if (i === 200) {
+                dictObj.a = 5;
+            }
+        }
+        total;
+        "#,
+    )?;
+    Ok(val.as_number().unwrap_or(f64::NAN))
+}
+
+#[test]
+fn ic_check_covers_dict_host_bound_instanceof_construct() -> EcmaResult<()> {
+    let interp = run_extended_ic_workload(u32::MAX)?;
+    let baseline = run_extended_ic_workload(50)?;
+    let tiered = run_extended_ic_workload(5)?;
+
+    assert!(interp.is_finite());
+    assert_eq!(baseline, interp);
+    assert_eq!(tiered, interp);
+    Ok(())
+}

@@ -1635,6 +1635,60 @@ fn emit_for_in_has_key(
     state.write_reg(builder, dst, out_v, pc + 1)?;
     Some(false)
 }
+#[cfg(feature = "ic-check")]
+#[allow(clippy::too_many_arguments)]
+fn emit_ic_check_instanceof(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    lhs_v: Value,
+    rhs_v: Value,
+    cached_res: u32,
+    pc: u32,
+    kind_code: u32,
+) {
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, ic_check_instanceof));
+    let res_v = imm32(builder, cached_res);
+    let proto_v = imm32(builder, state.caller_proto_id);
+    let pc_v = imm32(builder, pc);
+    let kind_v = imm32(builder, kind_code);
+    builder.ins().call_indirect(
+        state.sigs.ic_check_instanceof,
+        fn_ptr,
+        &[state.ctx_ptr, lhs_v, rhs_v, res_v, proto_v, pc_v, kind_v],
+    );
+}
+
+#[cfg(feature = "ic-check")]
+#[allow(clippy::too_many_arguments)]
+fn emit_ic_check_construct(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    callee_v: Value,
+    expected_target_proto_id: u32,
+    expected_prototype_bits: Value,
+    pc: u32,
+    kind_code: u32,
+) {
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, ic_check_construct));
+    let target_pid_v = imm32(builder, expected_target_proto_id);
+    let proto_v = imm32(builder, state.caller_proto_id);
+    let pc_v = imm32(builder, pc);
+    let kind_v = imm32(builder, kind_code);
+    builder.ins().call_indirect(
+        state.sigs.ic_check_construct,
+        fn_ptr,
+        &[
+            state.ctx_ptr,
+            callee_v,
+            target_pid_v,
+            expected_prototype_bits,
+            proto_v,
+            pc_v,
+            kind_v,
+        ],
+    );
+}
+
 /// Lowers `OpCode::Instanceof` with up to 4 inline `(shape, proto, ctor) -> bool` IC entries
 /// guarded by validity cells. Falls back to the cold `jit_instanceof` helper on miss.
 fn emit_instanceof(
@@ -1772,6 +1826,15 @@ fn emit_instanceof(
         } else {
             slow_blk
         };
+        #[cfg(feature = "ic-check")]
+        {
+            let hit_blk = builder.create_block();
+            builder.ins().brif(matched, hit_blk, &[], next_blk, &[]);
+            builder.switch_to_block(hit_blk);
+            emit_ic_check_instanceof(builder, state, va, vb, u32::from(entry.result), pc, 0);
+            builder.ins().jump(done_blk, &[BlockArg::Value(res_bits)]);
+        }
+        #[cfg(not(feature = "ic-check"))]
         builder.ins().brif(
             matched,
             done_blk,
@@ -2019,6 +2082,14 @@ fn emit_construct(
 
         builder.switch_to_block(ic_alloc_blk);
         let proto_word = builder.ins().uextend(types::I64, proto_idx);
+        #[cfg(feature = "ic-check")]
+        {
+            let tag = builder
+                .ins()
+                .iconst(types::I64, ((OBJECT_HANDLE_PREFIX as u64) << 32) as i64);
+            let proto_bits = builder.ins().bor(tag, proto_word);
+            emit_ic_check_construct(builder, state, callee_v, ic.proto_id, proto_bits, pc, 0);
+        }
         let inst_val = emit_inline_object_with_proto(
             builder,
             state,

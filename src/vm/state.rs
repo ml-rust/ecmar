@@ -11440,6 +11440,462 @@ impl Vm {
             self.ic_check_abort("MISMATCH", site, op, cache_kind, name, hit_val, expected);
         }
     }
+
+    /// Verifies a host-call inline-cache hit against the callee's live `NativeFnId`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ic_check_verify_host_call(
+        &self,
+        callee_bits: u64,
+        expected_native_id: u32,
+        proto_id: u32,
+        call_ic_idx: u16,
+        cache_kind: &str,
+    ) {
+        let site = (proto_id, call_ic_idx);
+        let callee = JsValue::from_bits(callee_bits);
+        let expected_id_val = JsValue::from_int(expected_native_id as i32);
+        if self.ic_check_is_dangling(callee) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                "CallHost",
+                cache_kind,
+                "<host_callee>",
+                callee,
+                expected_id_val,
+            );
+        }
+        let Some(h) = callee.as_handle() else {
+            self.ic_check_abort(
+                "MISMATCH_NOT_NATIVE_FN",
+                site,
+                "CallHost",
+                cache_kind,
+                "<host_callee>",
+                callee,
+                expected_id_val,
+            );
+        };
+        match self.heap.cell(h) {
+            Some(CellRef::NativeFn(id)) if id.0 == expected_native_id => {}
+            Some(CellRef::NativeFn(id)) => {
+                self.ic_check_abort(
+                    "MISMATCH_NATIVE_ID",
+                    site,
+                    "CallHost",
+                    cache_kind,
+                    "<host_callee>",
+                    JsValue::from_int(id.0 as i32),
+                    expected_id_val,
+                );
+            }
+            _ => {
+                self.ic_check_abort(
+                    "MISMATCH_NOT_NATIVE_FN",
+                    site,
+                    "CallHost",
+                    cache_kind,
+                    "<host_callee>",
+                    callee,
+                    expected_id_val,
+                );
+            }
+        }
+    }
+
+    /// Verifies a bound-call inline-cache hit against the live `NativeCallable::Bound` entry.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ic_check_verify_bound_call(
+        &self,
+        callee_bits: u64,
+        expected_target_bits: u64,
+        expected_this_bits: u64,
+        proto_id: u32,
+        call_ic_idx: u16,
+        cache_kind: &str,
+    ) {
+        let site = (proto_id, call_ic_idx);
+        let callee = JsValue::from_bits(callee_bits);
+        let exp_target = JsValue::from_bits(expected_target_bits);
+        let exp_this = JsValue::from_bits(expected_this_bits);
+        if self.ic_check_is_dangling(callee) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                "CallBound",
+                cache_kind,
+                "<bound_callee>",
+                callee,
+                exp_target,
+            );
+        }
+        if self.ic_check_is_dangling(exp_target) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                "CallBound",
+                cache_kind,
+                "<bound_target>",
+                callee,
+                exp_target,
+            );
+        }
+        if self.ic_check_is_dangling(exp_this) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                "CallBound",
+                cache_kind,
+                "<bound_this>",
+                callee,
+                exp_this,
+            );
+        }
+        let Some(h) = callee.as_handle() else {
+            self.ic_check_abort(
+                "MISMATCH_NOT_BOUND_FN",
+                site,
+                "CallBound",
+                cache_kind,
+                "<bound_callee>",
+                callee,
+                exp_target,
+            );
+        };
+        let Some(CellRef::NativeFn(id)) = self.heap.cell(h) else {
+            self.ic_check_abort(
+                "MISMATCH_NOT_BOUND_FN",
+                site,
+                "CallBound",
+                cache_kind,
+                "<bound_callee>",
+                callee,
+                exp_target,
+            );
+        };
+        match self.natives.get(id.0 as usize) {
+            Some(NativeCallable::Bound {
+                target, this_arg, ..
+            }) => {
+                if target.to_bits() != expected_target_bits {
+                    self.ic_check_abort(
+                        "MISMATCH_BOUND_TARGET",
+                        site,
+                        "CallBound",
+                        cache_kind,
+                        "<bound_target>",
+                        *target,
+                        exp_target,
+                    );
+                }
+                if this_arg.to_bits() != expected_this_bits {
+                    self.ic_check_abort(
+                        "MISMATCH_BOUND_THIS",
+                        site,
+                        "CallBound",
+                        cache_kind,
+                        "<bound_this>",
+                        *this_arg,
+                        exp_this,
+                    );
+                }
+            }
+            _ => {
+                self.ic_check_abort(
+                    "MISMATCH_NOT_BOUND_FN",
+                    site,
+                    "CallBound",
+                    cache_kind,
+                    "<bound_callee>",
+                    callee,
+                    exp_target,
+                );
+            }
+        }
+    }
+
+    /// Verifies an `instanceof` inline-cache hit against a read-only prototype walk.
+    pub(crate) fn ic_check_verify_instanceof(
+        &self,
+        lhs: JsValue,
+        rhs: JsValue,
+        cached_result: bool,
+        proto_id: u32,
+        pc: u32,
+        cache_kind: &str,
+    ) {
+        let site = (proto_id, pc.min(u32::from(u16::MAX)) as u16);
+        let cached_val = JsValue::from_bool(cached_result);
+        if self.ic_check_is_dangling(lhs) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                "Instanceof",
+                cache_kind,
+                "<lhs>",
+                cached_val,
+                lhs,
+            );
+        }
+        if self.ic_check_is_dangling(rhs) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                "Instanceof",
+                cache_kind,
+                "<rhs>",
+                cached_val,
+                rhs,
+            );
+        }
+        let Some(lhs_h) = lhs.as_handle().filter(|h| h.kind() == HeapKind::Object) else {
+            return;
+        };
+        let Some(rhs_h) = rhs.as_handle().filter(|h| h.kind() == HeapKind::Function) else {
+            return;
+        };
+        let Some(has_inst_key) = self.symbol_has_instance_key else {
+            return;
+        };
+        if !self.inherits_default_has_instance(rhs_h, has_inst_key) {
+            return;
+        }
+        let proto_obj = {
+            let Some(f) = self.heap.func(rhs_h) else {
+                return;
+            };
+            if let Some(bag) = f.props() {
+                let proto_val = match self.heap.obj(bag) {
+                    Some(obj) if !obj.is_dict() => {
+                        let shape = obj.shape();
+                        match self.shapes.lookup_key(shape, self.prototype_key) {
+                            Some(slot) => {
+                                if self.shapes.slot_attrs(shape, slot).is_accessor() {
+                                    return;
+                                }
+                                Some(obj.slot(slot).unwrap_or_else(JsValue::undefined))
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => match self.heap.get_property_descriptor_key(
+                        bag,
+                        self.prototype_key,
+                        &self.shapes,
+                    ) {
+                        Some((val, desc)) => {
+                            if matches!(desc.kind, crate::property::PropertyKind::Accessor { .. }) {
+                                return;
+                            }
+                            Some(val)
+                        }
+                        None => None,
+                    },
+                };
+                match proto_val {
+                    Some(val) => {
+                        let Some(h) = val.as_handle().filter(|h| {
+                            !matches!(
+                                h.kind(),
+                                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                            )
+                        }) else {
+                            return;
+                        };
+                        h
+                    }
+                    None => {
+                        let Some(h) = f.prototype() else {
+                            return;
+                        };
+                        h
+                    }
+                }
+            } else {
+                let Some(h) = f.prototype() else {
+                    return;
+                };
+                h
+            }
+        };
+        let mut cur = self.heap.obj(lhs_h).and_then(|o| o.proto());
+        for _ in 0..64 {
+            let Some(p) = cur else {
+                if cached_result {
+                    self.ic_check_abort(
+                        "MISMATCH_INSTANCEOF",
+                        site,
+                        "Instanceof",
+                        cache_kind,
+                        "<instanceof>",
+                        cached_val,
+                        JsValue::from_bool(false),
+                    );
+                }
+                return;
+            };
+            if !self.heap.is_cell_allocated(p.index())
+                || self.heap.arena().read(p.index(), 1) == Self::IC_CHECK_POISON_WORD
+            {
+                self.ic_check_abort(
+                    "DANGLING_HANDLE",
+                    site,
+                    "Instanceof",
+                    cache_kind,
+                    "<proto>",
+                    cached_val,
+                    JsValue::from_handle(p),
+                );
+            }
+            if p == proto_obj {
+                if !cached_result {
+                    self.ic_check_abort(
+                        "MISMATCH_INSTANCEOF",
+                        site,
+                        "Instanceof",
+                        cache_kind,
+                        "<instanceof>",
+                        cached_val,
+                        JsValue::from_bool(true),
+                    );
+                }
+                return;
+            }
+            cur = self.heap.obj(p).and_then(|o| o.proto());
+        }
+    }
+
+    /// Verifies a construct inline-cache hit against the callee's `proto_id` and `.prototype`.
+    pub(crate) fn ic_check_verify_construct(
+        &self,
+        callee_bits: u64,
+        expected_target_proto_id: u32,
+        expected_prototype_bits: u64,
+        proto_id: u32,
+        pc: u32,
+        cache_kind: &str,
+    ) {
+        let site = (proto_id, pc.min(u32::from(u16::MAX)) as u16);
+        let callee = JsValue::from_bits(callee_bits);
+        let exp_proto_id_val = JsValue::from_int(expected_target_proto_id as i32);
+        let exp_proto = JsValue::from_bits(expected_prototype_bits);
+        if self.ic_check_is_dangling(callee) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                "Construct",
+                cache_kind,
+                "<ctor>",
+                callee,
+                exp_proto_id_val,
+            );
+        }
+        if expected_prototype_bits != 0 && self.ic_check_is_dangling(exp_proto) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                "Construct",
+                cache_kind,
+                "<prototype>",
+                callee,
+                exp_proto,
+            );
+        }
+        let Some(h) = callee.as_handle() else {
+            self.ic_check_abort(
+                "MISMATCH_NOT_FUNCTION",
+                site,
+                "Construct",
+                cache_kind,
+                "<ctor>",
+                callee,
+                exp_proto_id_val,
+            );
+        };
+        let Some(CellRef::Function(f)) = self.heap.cell(h) else {
+            self.ic_check_abort(
+                "MISMATCH_NOT_FUNCTION",
+                site,
+                "Construct",
+                cache_kind,
+                "<ctor>",
+                callee,
+                exp_proto_id_val,
+            );
+        };
+        if f.proto_id() != expected_target_proto_id {
+            self.ic_check_abort(
+                "MISMATCH_CTOR_PROTO_ID",
+                site,
+                "Construct",
+                cache_kind,
+                "<ctor_proto_id>",
+                JsValue::from_int(f.proto_id() as i32),
+                exp_proto_id_val,
+            );
+        }
+        if expected_prototype_bits != 0 {
+            let actual_proto = if let Some(bag) = f.props() {
+                match self.heap.obj(bag) {
+                    Some(obj) if !obj.is_dict() => {
+                        let shape = obj.shape();
+                        match self.shapes.lookup_key(shape, self.prototype_key) {
+                            Some(slot) => {
+                                if self.shapes.slot_attrs(shape, slot).is_accessor() {
+                                    self.ic_check_abort(
+                                        "MISMATCH_ACCESSOR",
+                                        site,
+                                        "Construct",
+                                        cache_kind,
+                                        "prototype",
+                                        JsValue::undefined(),
+                                        exp_proto,
+                                    );
+                                }
+                                Some(obj.slot(slot).unwrap_or_else(JsValue::undefined))
+                            }
+                            None => f.prototype().map(JsValue::from_handle),
+                        }
+                    }
+                    _ => match self.heap.get_property_descriptor_key(
+                        bag,
+                        self.prototype_key,
+                        &self.shapes,
+                    ) {
+                        Some((val, desc)) => {
+                            if matches!(desc.kind, crate::property::PropertyKind::Accessor { .. }) {
+                                self.ic_check_abort(
+                                    "MISMATCH_ACCESSOR",
+                                    site,
+                                    "Construct",
+                                    cache_kind,
+                                    "prototype",
+                                    JsValue::undefined(),
+                                    exp_proto,
+                                );
+                            }
+                            Some(val)
+                        }
+                        None => f.prototype().map(JsValue::from_handle),
+                    },
+                }
+            } else {
+                f.prototype().map(JsValue::from_handle)
+            };
+            let actual_val = actual_proto.unwrap_or_else(JsValue::undefined);
+            if actual_val.to_bits() != expected_prototype_bits {
+                self.ic_check_abort(
+                    "MISMATCH_CTOR_PROTOTYPE",
+                    site,
+                    "Construct",
+                    cache_kind,
+                    "prototype",
+                    actual_val,
+                    exp_proto,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

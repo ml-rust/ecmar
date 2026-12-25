@@ -1299,6 +1299,14 @@ struct HelperSigs {
     ic_check_prop_hit: SigRef,
     #[cfg(feature = "ic-check")]
     ic_check_global_hit: SigRef,
+    #[cfg(feature = "ic-check")]
+    ic_check_host_call: SigRef,
+    #[cfg(feature = "ic-check")]
+    ic_check_bound_call: SigRef,
+    #[cfg(feature = "ic-check")]
+    ic_check_instanceof: SigRef,
+    #[cfg(feature = "ic-check")]
+    ic_check_construct: SigRef,
 }
 
 impl HelperSigs {
@@ -1544,6 +1552,45 @@ impl HelperSigs {
                 types::I32,
                 types::I32,
                 types::I64,
+                types::I32,
+            ])),
+            #[cfg(feature = "ic-check")]
+            ic_check_host_call: builder.import_signature(mk_void(&[
+                ptr_ty,
+                types::I64,
+                types::I32,
+                types::I32,
+                types::I32,
+                types::I32,
+            ])),
+            #[cfg(feature = "ic-check")]
+            ic_check_bound_call: builder.import_signature(mk_void(&[
+                ptr_ty,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I32,
+                types::I32,
+                types::I32,
+            ])),
+            #[cfg(feature = "ic-check")]
+            ic_check_instanceof: builder.import_signature(mk_void(&[
+                ptr_ty,
+                types::I64,
+                types::I64,
+                types::I32,
+                types::I32,
+                types::I32,
+                types::I32,
+            ])),
+            #[cfg(feature = "ic-check")]
+            ic_check_construct: builder.import_signature(mk_void(&[
+                ptr_ty,
+                types::I64,
+                types::I32,
+                types::I64,
+                types::I32,
+                types::I32,
                 types::I32,
             ])),
         }
@@ -6405,6 +6452,64 @@ fn emit_ic_check_prop_hit(
         state.sigs.ic_check_prop_hit,
         fn_ptr,
         &[state.ctx_ptr, obj_v, proto_v, name_v, ic_v, hit_val, kind_v],
+    );
+}
+
+#[cfg(feature = "ic-check")]
+#[allow(clippy::too_many_arguments)]
+fn emit_ic_check_host_call(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    callee_v: Value,
+    expected_native_id: u32,
+    call_ic_idx: u16,
+    kind_code: u32,
+) {
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, ic_check_host_call));
+    let id_v = builder
+        .ins()
+        .iconst(types::I32, i64::from(expected_native_id));
+    let proto_v = builder
+        .ins()
+        .iconst(types::I32, i64::from(state.caller_proto_id));
+    let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+    let kind_v = builder.ins().iconst(types::I32, i64::from(kind_code));
+    builder.ins().call_indirect(
+        state.sigs.ic_check_host_call,
+        fn_ptr,
+        &[state.ctx_ptr, callee_v, id_v, proto_v, ic_v, kind_v],
+    );
+}
+
+#[cfg(feature = "ic-check")]
+#[allow(clippy::too_many_arguments)]
+fn emit_ic_check_bound_call(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    callee_v: Value,
+    expected_target_v: Value,
+    expected_this_v: Value,
+    call_ic_idx: u16,
+    kind_code: u32,
+) {
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, ic_check_bound_call));
+    let proto_v = builder
+        .ins()
+        .iconst(types::I32, i64::from(state.caller_proto_id));
+    let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+    let kind_v = builder.ins().iconst(types::I32, i64::from(kind_code));
+    builder.ins().call_indirect(
+        state.sigs.ic_check_bound_call,
+        fn_ptr,
+        &[
+            state.ctx_ptr,
+            callee_v,
+            expected_target_v,
+            expected_this_v,
+            proto_v,
+            ic_v,
+            kind_v,
+        ],
     );
 }
 
@@ -11452,7 +11557,7 @@ fn emit_get_prop(
             .ins()
             .load(types::I64, MemFlagsData::trusted(), entries_ptr, byte_off);
         #[cfg(feature = "ic-check")]
-        emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 0);
+        emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 5);
         state.bump_ic_hit(builder);
         builder.ins().jump(done_block, &[BlockArg::Value(val)]);
 
@@ -17439,6 +17544,16 @@ fn emit_call(
         let bound_this_v = builder
             .ins()
             .iconst(types::I64, info.bound_this_bits as i64);
+        #[cfg(feature = "ic-check")]
+        emit_ic_check_bound_call(
+            builder,
+            state,
+            callee_v,
+            target_v,
+            bound_this_v,
+            call_ic_idx,
+            0,
+        );
         let mut combined_args = Vec::with_capacity(usize::from(info.bound_argc) + arg_vals.len());
         for &b in &info.bound_args[..usize::from(info.bound_argc)] {
             combined_args.push(builder.ins().iconst(types::I64, b as i64));
@@ -17506,6 +17621,16 @@ fn emit_call(
             MemFlagsData::trusted(),
             state.ctx_ptr,
             (lb_base + offset_of!(crate::ic::BoundCallIc, bound_this_bits)) as i32,
+        );
+        #[cfg(feature = "ic-check")]
+        emit_ic_check_bound_call(
+            builder,
+            state,
+            callee_v,
+            dyn_target_v,
+            dyn_bound_this_v,
+            call_ic_idx,
+            1,
         );
         let mut dyn_combined_args =
             Vec::with_capacity(usize::from(info.bound_argc) + arg_vals.len());
@@ -17791,6 +17916,8 @@ fn emit_call(
         builder.ins().brif(eq, fast_blk, &[], slow_blk, &[]);
 
         builder.switch_to_block(fast_blk);
+        #[cfg(feature = "ic-check")]
+        emit_ic_check_host_call(builder, state, callee_v, fast_id, call_ic_idx, 1);
         let args_ptr = if argc > 0 {
             let slot = state.args_slot?;
             let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
@@ -17877,6 +18004,8 @@ fn emit_call(
         builder.ins().brif(eq, fast_blk, &[], slow_blk, &[]);
 
         builder.switch_to_block(fast_blk);
+        #[cfg(feature = "ic-check")]
+        emit_ic_check_host_call(builder, state, callee_v, native_id, call_ic_idx, 0);
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
         let args_ptr = if argc > 0 {
