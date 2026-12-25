@@ -3589,6 +3589,14 @@ impl Compiler {
             && let Some(first) = links.first()
         {
             match first {
+                Expr::Call {
+                    args,
+                    optional: false,
+                    ..
+                } => {
+                    self.compile_call_inner(base, args, false, cur_reg)?;
+                    i = 1;
+                }
                 Expr::Member {
                     property,
                     optional: false,
@@ -3596,11 +3604,38 @@ impl Compiler {
                 } => {
                     if let Some(Expr::Call {
                         args,
-                        optional: false,
+                        optional: call_opt,
                         ..
                     }) = links.get(1)
                     {
-                        self.compile_call_inner(first, args, false, cur_reg)?;
+                        if *call_opt {
+                            if let Some(super_ctx) = self.cur()?.super_ctx.clone() {
+                                let link_regs = self.cur()?.next_reg;
+                                let this_reg = self.alloc_temp()?;
+                                let base_reg = self.alloc_temp()?;
+                                let fn_reg = self.alloc_temp()?;
+                                self.emit_super_base(&super_ctx, base_reg)?;
+                                self.emit_load_this(this_reg)?;
+                                let name_idx = self.cur_mut()?.add_string_const(property)?;
+                                let ic_idx = self.cur_mut()?.add_ic()?;
+                                self.cur_mut()?.emit(OpCode::GetPropIc {
+                                    dst: fn_reg,
+                                    obj: base_reg,
+                                    name_idx,
+                                    ic_idx,
+                                });
+                                exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                                    val: fn_reg,
+                                    target: 0,
+                                }));
+                                self.emit_call_method_with_args(cur_reg, this_reg, fn_reg, args)?;
+                                self.cur_mut()?.restore_regs(link_regs);
+                            } else {
+                                self.compile_call_inner(first, args, true, cur_reg)?;
+                            }
+                        } else {
+                            self.compile_call_inner(first, args, false, cur_reg)?;
+                        }
                         i = 2;
                     } else {
                         self.compile_member(base, property, false, cur_reg)?;
@@ -3614,11 +3649,37 @@ impl Compiler {
                 } => {
                     if let Some(Expr::Call {
                         args,
-                        optional: false,
+                        optional: call_opt,
                         ..
                     }) = links.get(1)
                     {
-                        self.compile_call_inner(first, args, false, cur_reg)?;
+                        if *call_opt {
+                            if let Some(super_ctx) = self.cur()?.super_ctx.clone() {
+                                let link_regs = self.cur()?.next_reg;
+                                let this_reg = self.alloc_temp()?;
+                                let base_reg = self.alloc_temp()?;
+                                let key_reg = self.alloc_temp()?;
+                                let fn_reg = self.alloc_temp()?;
+                                self.emit_super_base(&super_ctx, base_reg)?;
+                                self.emit_load_this(this_reg)?;
+                                self.compile_expr(index, key_reg)?;
+                                self.cur_mut()?.emit(OpCode::GetIndex {
+                                    dst: fn_reg,
+                                    obj: base_reg,
+                                    key: key_reg,
+                                });
+                                exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                                    val: fn_reg,
+                                    target: 0,
+                                }));
+                                self.emit_call_method_with_args(cur_reg, this_reg, fn_reg, args)?;
+                                self.cur_mut()?.restore_regs(link_regs);
+                            } else {
+                                self.compile_call_inner(first, args, true, cur_reg)?;
+                            }
+                        } else {
+                            self.compile_call_inner(first, args, false, cur_reg)?;
+                        }
                         i = 2;
                     } else {
                         self.compile_index(base, index, false, cur_reg)?;
@@ -3626,6 +3687,77 @@ impl Compiler {
                     }
                 }
                 _ => self.compile_expr(base, cur_reg)?,
+            }
+        } else if let Expr::OptionalChain(inner) = base
+            && matches!(inner.as_ref(), Expr::Member { .. } | Expr::Index { .. })
+            && let Some(Expr::Call {
+                args,
+                optional: true,
+                ..
+            }) = links.first()
+        {
+            let link_regs = self.cur()?.next_reg;
+            let (inner_base, inner_links) = flatten_optional_chain(inner);
+            if let Some((last, prefix)) = inner_links.split_last() {
+                let this_reg = self.alloc_temp()?;
+                let fn_reg = self.alloc_temp()?;
+                self.compile_optional_chain_links(inner_base, prefix, this_reg, exit_jumps)?;
+                match last {
+                    Expr::Member {
+                        property,
+                        optional: mem_opt,
+                        ..
+                    } => {
+                        if *mem_opt {
+                            exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                                val: this_reg,
+                                target: 0,
+                            }));
+                        }
+                        if property.starts_with('#') {
+                            self.emit_get_private(fn_reg, this_reg, property)?;
+                        } else {
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
+                            let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.emit(OpCode::GetPropIc {
+                                dst: fn_reg,
+                                obj: this_reg,
+                                name_idx,
+                                ic_idx,
+                            });
+                        }
+                    }
+                    Expr::Index {
+                        index,
+                        optional: idx_opt,
+                        ..
+                    } => {
+                        if *idx_opt {
+                            exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                                val: this_reg,
+                                target: 0,
+                            }));
+                        }
+                        let key_reg = self.alloc_temp()?;
+                        self.compile_expr(index, key_reg)?;
+                        self.cur_mut()?.emit(OpCode::GetIndex {
+                            dst: fn_reg,
+                            obj: this_reg,
+                            key: key_reg,
+                        });
+                    }
+                    _ => {}
+                }
+                exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                    val: fn_reg,
+                    target: 0,
+                }));
+                self.emit_call_method_with_args(cur_reg, this_reg, fn_reg, args)?;
+                self.cur_mut()?.restore_regs(link_regs);
+                i = 1;
+            } else {
+                self.cur_mut()?.restore_regs(link_regs);
+                self.compile_expr(base, cur_reg)?;
             }
         } else if let Expr::Ident(name) = base
             && self.should_check_with(name)
