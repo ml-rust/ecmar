@@ -1215,9 +1215,20 @@ impl Vm {
                 }
             }
             #[cfg(feature = "jit")]
+            let can_compile = self
+                .jit_table
+                .get(proto_id as usize)
+                .and_then(Option::as_ref)
+                .is_none_or(|e| {
+                    e.compiled.is_none()
+                        && !e.disabled
+                        && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
+                });
+            #[cfg(feature = "jit")]
             let baseline_crossed = self.baseline_threshold > 0
                 && self.baseline_threshold < u32::MAX
-                && proto.hotness == self.baseline_threshold;
+                && proto.hotness == self.baseline_threshold
+                && can_compile;
             #[cfg(not(feature = "jit"))]
             let baseline_crossed = false;
             #[cfg(feature = "jit")]
@@ -1231,12 +1242,7 @@ impl Vm {
                 )
             };
             #[cfg(feature = "jit")]
-            let jit_crossed = proto.hotness >= target_jit_threshold
-                && self
-                    .jit_table
-                    .get(proto_id as usize)
-                    .and_then(Option::as_ref)
-                    .is_none();
+            let jit_crossed = proto.hotness >= target_jit_threshold && can_compile;
             #[cfg(not(feature = "jit"))]
             let jit_crossed = false;
             (

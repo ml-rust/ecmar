@@ -1301,6 +1301,10 @@ pub struct Vm {
     /// Monotonic age epoch incremented at each `reclaim_code` clean-up and full GC.
     #[cfg(feature = "jit")]
     pub(crate) code_age_epoch: u64,
+    /// Monotonic cleanup epoch incremented at each `reclaim_code` pass (distinct from
+    /// `code_age_epoch`, which also increments on full GC).
+    #[cfg(feature = "jit")]
+    pub(crate) code_cleanup_epoch: u64,
     /// Monotonic millisecond clock hook used for timer-triggered code cache clean-up retries.
     #[cfg(feature = "jit")]
     pub(crate) jit_clock_fn: fn() -> u64,
@@ -1459,6 +1463,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) used: bool,
     /// `Vm::code_age_epoch` at which this entry was installed or last observed in use.
     pub(crate) last_used_epoch: u64,
+    /// `Vm::code_cleanup_epoch` at which this entry was evicted due to code pressure.
+    pub(crate) evicted_in_cleanup_epoch: Option<u64>,
 }
 
 /// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
@@ -1491,6 +1497,8 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) used: bool,
     /// `Vm::code_age_epoch` at which this entry was installed or last observed in use.
     pub(crate) last_used_epoch: u64,
+    /// `Vm::code_cleanup_epoch` at which this entry was evicted due to code pressure.
+    pub(crate) evicted_in_cleanup_epoch: Option<u64>,
 }
 
 impl std::fmt::Debug for Vm {
@@ -1651,6 +1659,8 @@ impl Vm {
             code_reclaim_ran_for_full_gc: None,
             #[cfg(feature = "jit")]
             code_age_epoch: 1,
+            #[cfg(feature = "jit")]
+            code_cleanup_epoch: 0,
             #[cfg(feature = "jit")]
             jit_clock_fn: default_jit_clock_ms,
             #[cfg(feature = "jit")]
@@ -8611,6 +8621,8 @@ impl Vm {
         let run_full_gc = first_full_trigger;
 
         self.reclaiming_code = true;
+        self.code_cleanup_epoch = self.code_cleanup_epoch.saturating_add(1);
+        let cleanup_epoch = self.code_cleanup_epoch;
         self.stats.jit_code_cleanups = self.stats.jit_code_cleanups.saturating_add(1);
         let slabs_before = self.code_arena.slab_count();
 
@@ -8693,10 +8705,11 @@ impl Vm {
                 for item in slab_entries {
                     match item {
                         EvictTarget::WholeFn(pid) => {
-                            let mut evicted = false;
+                            let mut evicted_tier: Option<(JitCodeTier, bool)> = None;
                             if let Some(Some(entry)) = self.jit_table.get_mut(pid)
                                 && entry.compiled.is_some()
                             {
+                                evicted_tier = Some((entry.tier, entry.optimized));
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
                                     None,
@@ -8706,21 +8719,42 @@ impl Vm {
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
                                 entry.used = false;
-                                evicted = true;
+                                entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
                             }
                             if let Some(target) = self.jit_direct_targets.get_mut(pid) {
                                 *target = crate::jit::runtime::DirectCallTarget::default();
                             }
-                            if evicted {
+                            if let Some((lost_tier, lost_optimized)) = evicted_tier {
                                 if let Some(proto) = self.protos.get_mut(pid) {
-                                    proto.hotness = 0;
+                                    let lost_threshold = if lost_optimized
+                                        || matches!(
+                                            lost_tier,
+                                            JitCodeTier::CraneliftFast
+                                                | JitCodeTier::CraneliftSpeed
+                                        ) {
+                                        if proto.has_loop {
+                                            self.jit_threshold
+                                        } else {
+                                            Self::compute_loop_free_work_call_threshold(
+                                                self.jit_loop_free_threshold,
+                                                self.sync_jit,
+                                                proto.code.len(),
+                                            )
+                                        }
+                                    } else {
+                                        self.baseline_threshold
+                                    };
+                                    proto.hotness = if lost_threshold == u32::MAX {
+                                        0
+                                    } else {
+                                        lost_threshold / 2
+                                    };
                                 }
                                 self.stats.jit_code_evicted_fns =
                                     self.stats.jit_code_evicted_fns.saturating_add(1);
                             }
                         }
                         EvictTarget::OsrUnboxed(key) => {
-                            let mut remove_empty = false;
                             let mut evicted = false;
                             if let Some(entry) = self.osr_unboxed_cache.get_mut(&key)
                                 && entry.compiled.is_some()
@@ -8734,14 +8768,8 @@ impl Vm {
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
                                 entry.used = false;
+                                entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
                                 evicted = true;
-                                remove_empty = !entry.disabled
-                                    && entry.deopt_count == 0
-                                    && entry.recompile_count == 0
-                                    && !entry.bg_pending;
-                            }
-                            if remove_empty {
-                                self.osr_unboxed_cache.remove(&key);
                             }
                             if evicted {
                                 self.stats.jit_code_evicted_fns =
@@ -8749,7 +8777,6 @@ impl Vm {
                             }
                         }
                         EvictTarget::OsrBoxed(key) => {
-                            let mut remove_empty = false;
                             let mut evicted = false;
                             if let Some(entry) = self.osr_boxed_cache.get_mut(&key)
                                 && entry.compiled.is_some()
@@ -8763,14 +8790,8 @@ impl Vm {
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
                                 entry.used = false;
+                                entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
                                 evicted = true;
-                                remove_empty = !entry.disabled
-                                    && entry.deopt_count == 0
-                                    && entry.recompile_count == 0
-                                    && !entry.bg_pending;
-                            }
-                            if remove_empty {
-                                self.osr_boxed_cache.remove(&key);
                             }
                             if evicted {
                                 self.stats.jit_code_evicted_fns =
@@ -8805,12 +8826,11 @@ impl Vm {
         if self.code_cache_full {
             for (pid, proto) in self.protos.iter_mut().enumerate() {
                 if !proto.is_dead() && proto.hotness > 0 {
-                    let has_code = self
-                        .jit_table
-                        .get(pid)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|e| e.compiled.is_some());
-                    if !has_code {
+                    let entry = self.jit_table.get(pid).and_then(Option::as_ref);
+                    let has_code = entry.is_some_and(|e| e.compiled.is_some());
+                    let evicted_this_cleanup =
+                        entry.is_some_and(|e| e.evicted_in_cleanup_epoch == Some(cleanup_epoch));
+                    if !has_code && !evicted_this_cleanup {
                         proto.hotness = 0;
                     }
                 }
