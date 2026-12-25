@@ -1290,6 +1290,11 @@ pub extern "C" fn jit_call_spread(
             for &arg in args {
                 vm.push_root(arg);
             }
+            let prev_reentry = vm.set_jit_reentry_caller(if kind == SPREAD_NEW {
+                "construct"
+            } else {
+                "call_value"
+            });
             let out = match kind {
                 SPREAD_NEW => vm.exec_new(callee, args),
                 SPREAD_DIRECT_EVAL => {
@@ -1304,6 +1309,7 @@ pub extern "C" fn jit_call_spread(
                     None => vm.call_value(callee, this_val, args),
                 },
             };
+            vm.restore_jit_reentry_caller(prev_reentry);
             vm.restore_roots(mark);
             Ok(out?.to_bits())
         },
@@ -2507,6 +2513,7 @@ pub(crate) extern "C" fn jit_call(
                     is_js_fn_proto = vm.heap.func(h).map(|f| f.proto_id());
                 }
             }
+            let prev_reentry = vm.set_jit_reentry_caller("call_value");
             let res = match call_compiled(vm, callee, this_val, args) {
                 Some(r) => {
                     if !is_native_classified {
@@ -2548,6 +2555,11 @@ pub(crate) extern "C" fn jit_call(
                                     vm.stats.jit_exit_call_has_rest += 1;
                                 } else {
                                     vm.stats.jit_exit_call_no_direct_target += 1;
+                                    if vm.jit_stats_enabled {
+                                        let reason =
+                                            classify_no_direct_target(vm, pid, callee, args.len());
+                                        vm.record_jit_no_direct_target_reason(reason);
+                                    }
                                 }
                             }
                         } else if callee
@@ -2583,10 +2595,18 @@ pub(crate) extern "C" fn jit_call(
                     {
                         vm.call_uncompiled_js_from_jit(fn_h, this_val, args)
                     } else {
-                        vm.call_value(callee, this_val, args)
+                        let prev_native = if is_native_classified {
+                            vm.set_jit_reentry_caller("builtin_callback")
+                        } else {
+                            vm.set_jit_reentry_caller("call_value")
+                        };
+                        let out = vm.call_value(callee, this_val, args);
+                        vm.restore_jit_reentry_caller(prev_native);
+                        out
                     }
                 }
             };
+            vm.restore_jit_reentry_caller(prev_reentry);
             vm.restore_roots(saved_roots);
             // SAFETY: `ctx` remains valid after call returns; update remaining fuel.
             unsafe {
@@ -4231,6 +4251,147 @@ pub const SINGLE_OP_ERROR: i32 = 2;
 /// Single-op trampoline status: instruction returned a value, written to `ctx.out_bits`.
 pub const SINGLE_OP_RETURN: i32 = 3;
 
+fn classify_no_direct_target(vm: &Vm, pid: u32, callee: JsValue, argc: usize) -> &'static str {
+    let entry = vm.jit_table.get(pid as usize).and_then(Option::as_ref);
+    if let Some(e) = entry {
+        if e.eviction_count > 0 && e.compiled.is_none() {
+            return "evicted";
+        }
+        if !e.disabled && e.compiled.is_some() && e.tier == crate::vm::JitCodeTier::Baseline {
+            return "baseline_only";
+        }
+        if e.compiled.is_none() && !e.disabled {
+            return "not_installed";
+        }
+    } else {
+        return "not_installed";
+    }
+    if let Some(proto) = vm.protos.get(pid as usize) {
+        if proto.code.len() > 512 || proto.reg_count > 64 {
+            return "too_large";
+        }
+        if argc != usize::from(proto.param_count) {
+            return "arg_count";
+        }
+        if proto.is_async || proto.is_generator || proto.is_strict {
+            return "other";
+        }
+    }
+    if callee
+        .as_handle()
+        .and_then(|h| vm.heap.func(h))
+        .and_then(|f| f.context())
+        .is_some()
+    {
+        return "closure_env";
+    }
+    "other"
+}
+
+#[inline]
+fn single_op_reg(vm: &Vm, frame_idx: usize, reg: u16) -> JsValue {
+    vm.frames
+        .get(frame_idx)
+        .and_then(|f| {
+            vm.reg_stack
+                .get(f.reg_base.saturating_add(usize::from(reg)))
+        })
+        .copied()
+        .unwrap_or_else(JsValue::undefined)
+}
+
+#[inline]
+fn js_value_type_name(val: JsValue) -> &'static str {
+    if val.as_int().is_some() {
+        "int"
+    } else if val.is_number() {
+        "f64"
+    } else if val.as_bool().is_some() {
+        "bool"
+    } else if val.is_undefined() {
+        "undef"
+    } else if val.is_null() {
+        "null"
+    } else if let Some(h) = val.as_handle() {
+        match h.kind() {
+            HeapKind::String => "str",
+            HeapKind::Object => "obj",
+            HeapKind::Array => "arr",
+            HeapKind::Function | HeapKind::NativeFn => "fn",
+            HeapKind::Symbol => "sym",
+            HeapKind::BigInt => "bigint",
+            _ => "other",
+        }
+    } else {
+        "other"
+    }
+}
+
+fn classify_single_op(
+    vm: &Vm,
+    frame_idx: usize,
+    op: crate::bytecode::OpCode,
+) -> (&'static str, Option<String>) {
+    use crate::bytecode::OpCode;
+    match op {
+        OpCode::EqEq { a, b, .. } => {
+            let ta = js_value_type_name(single_op_reg(vm, frame_idx, a));
+            let tb = js_value_type_name(single_op_reg(vm, frame_idx, b));
+            ("EqEq", Some(format!("EqEq({ta},{tb})")))
+        }
+        OpCode::BangEq { a, b, .. } => {
+            let ta = js_value_type_name(single_op_reg(vm, frame_idx, a));
+            let tb = js_value_type_name(single_op_reg(vm, frame_idx, b));
+            ("BangEq", Some(format!("BangEq({ta},{tb})")))
+        }
+        OpCode::AddInt { a, b, .. } => {
+            let ta = js_value_type_name(single_op_reg(vm, frame_idx, a));
+            let tb = js_value_type_name(single_op_reg(vm, frame_idx, b));
+            ("AddInt", Some(format!("AddInt({ta},{tb})")))
+        }
+        OpCode::Add { a, b, .. } => {
+            let ta = js_value_type_name(single_op_reg(vm, frame_idx, a));
+            let tb = js_value_type_name(single_op_reg(vm, frame_idx, b));
+            ("Add", Some(format!("Add({ta},{tb})")))
+        }
+        OpCode::In { a, b, .. } => {
+            let ta = js_value_type_name(single_op_reg(vm, frame_idx, a));
+            let tb = js_value_type_name(single_op_reg(vm, frame_idx, b));
+            ("In", Some(format!("In({ta},{tb})")))
+        }
+        OpCode::Pos { src, .. } => {
+            let t = js_value_type_name(single_op_reg(vm, frame_idx, src));
+            ("Pos", Some(format!("Pos({t})")))
+        }
+        OpCode::Not { src, .. } => {
+            let t = js_value_type_name(single_op_reg(vm, frame_idx, src));
+            ("Not", Some(format!("Not({t})")))
+        }
+        OpCode::Neg { src, .. } => {
+            let t = js_value_type_name(single_op_reg(vm, frame_idx, src));
+            ("Neg", Some(format!("Neg({t})")))
+        }
+        OpCode::JumpIfUndef { val, .. } => {
+            let t = js_value_type_name(single_op_reg(vm, frame_idx, val));
+            ("JumpIfUndef", Some(format!("JumpIfUndef({t})")))
+        }
+        OpCode::JumpIfNullish { val, .. } => {
+            let t = js_value_type_name(single_op_reg(vm, frame_idx, val));
+            ("JumpIfNullish", Some(format!("JumpIfNullish({t})")))
+        }
+        OpCode::MakeClosure { .. } => ("MakeClosure", None),
+        OpCode::PushContext { .. } => ("PushContext", None),
+        OpCode::PopContext => ("PopContext", None),
+        OpCode::ForInHasKey { .. } => ("ForInHasKey", None),
+        OpCode::PushTry { .. } => ("PushTry", None),
+        OpCode::PopTry => ("PopTry", None),
+        OpCode::EndFinally { .. } => ("EndFinally", None),
+        OpCode::New { .. } => ("New", None),
+        OpCode::GetPrivate { .. } => ("GetPrivate", None),
+        OpCode::GetSuperPropIc { .. } => ("GetSuperPropIc", None),
+        _ => ("other", None),
+    }
+}
 /// Executes a single bytecode instruction at `pc` via `Vm::exec_one`.
 ///
 /// `ctx.regs_ptr` aliases `vm.reg_stack[reg_base..reg_base+reg_count]`, so no register copying is needed.
@@ -4261,6 +4422,8 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         }
         if vm.jit_stats_enabled {
             vm.record_jit_unsupported_op(proto_id, op);
+            let (op_name, typed) = classify_single_op(vm, frame_idx, op);
+            vm.record_jit_single_op(op_name, typed);
         }
         if matches!(
             op,
@@ -4271,7 +4434,9 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
             vm.stats.jit_exit_construct_slow += 1;
         }
         vm.fuel = saved_fuel;
+        let prev_reentry = vm.set_jit_reentry_caller("exec_single_op");
         let exec_res = vm.exec_one(frame_idx, proto_id, op);
+        vm.restore_jit_reentry_caller(prev_reentry);
         let (updated_ctx_bits, updated_this_bits) = vm.frames.get(frame_idx).map_or_else(
             // SAFETY: `ctx` remains valid after `exec_one` returns.
             || (0, unsafe { (*ctx).this_bits }),

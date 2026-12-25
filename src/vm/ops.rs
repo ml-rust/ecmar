@@ -777,7 +777,12 @@ impl Vm {
             self.stats.jit_exit_getter_public += 1;
             self.jit_prop_exit_kind = 0;
         }
-        Some(self.call_value(getter, receiver, &[]))
+        #[cfg(feature = "jit")]
+        let prev_reentry = self.set_jit_reentry_caller("get_prop_getter");
+        let res = self.call_value(getter, receiver, &[]);
+        #[cfg(feature = "jit")]
+        self.restore_jit_reentry_caller(prev_reentry);
+        Some(res)
     }
 
     #[inline]
@@ -1228,6 +1233,50 @@ impl Vm {
         false
     }
 
+    #[cfg(feature = "jit")]
+    fn classify_ic_miss_reason(
+        &self,
+        proto_id: u32,
+        ic_idx: u16,
+        is_dict: bool,
+        is_accessor: bool,
+        is_not_found: bool,
+    ) -> &'static str {
+        if is_dict {
+            return "dict_mode";
+        }
+        if is_accessor {
+            return "accessor";
+        }
+        let Some(ic) = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.ic_slot(ic_idx as usize))
+        else {
+            return "uninitialized";
+        };
+        if ic.state() == crate::ic::IcState::Megamorphic {
+            return "megamorphic";
+        }
+        let has_entries =
+            !ic.entries().is_empty() || ic.proto_count() > 0 || ic.transition_entry().is_some();
+        if ic.state() == crate::ic::IcState::Uninitialized && !has_entries {
+            return "uninitialized";
+        }
+        let has_stale_cell = ic.proto_entry().is_some_and(|e| !e.is_cell_valid())
+            || ic.transition_entry().is_some_and(|e| !e.is_cell_valid());
+        if has_stale_cell {
+            return "proto_epoch";
+        }
+        if is_not_found {
+            return "not_found";
+        }
+        if has_entries {
+            return "shape_miss";
+        }
+        "other"
+    }
+
     /// Reads a named property using the inline cache at `(proto_id, ic_idx)`.
     pub(crate) fn get_prop_ic(
         &mut self,
@@ -1286,6 +1335,10 @@ impl Vm {
         }
 
         let Some(handle) = obj.as_handle() else {
+            #[cfg(feature = "jit")]
+            if self.jit_stats_enabled {
+                self.record_ic_miss_reason("non_object");
+            }
             if obj.is_number() {
                 return self.get_proto_property(self.cur_realm.number_proto, obj, name);
             }
@@ -1327,6 +1380,10 @@ impl Vm {
 
                 if is_dict {
                     self.stats.ic_misses += 1;
+                    #[cfg(feature = "jit")]
+                    if self.jit_stats_enabled {
+                        self.record_ic_miss_reason("dict_mode");
+                    }
                     if let Some((slot, val, is_data, dict_ptr, version)) = dict_hit {
                         if is_data {
                             if proto_id != u32::MAX && dict_ptr != 0 {
@@ -1377,6 +1434,13 @@ impl Vm {
 
                     // Slow path: shape-table lookup, then populate IC on own-property hit.
                     if let Some(slot) = key.and_then(|k| self.shapes.lookup_key(shape, k)) {
+                        #[cfg(feature = "jit")]
+                        if self.jit_stats_enabled {
+                            let is_acc = self.shapes.slot_attrs(shape, slot).is_accessor();
+                            let reason = self
+                                .classify_ic_miss_reason(proto_id, ic_idx, false, is_acc, false);
+                            self.record_ic_miss_reason(reason);
+                        }
                         self.record_own_prop_read_ic(shape, slot, proto_id, ic_idx);
                         return self.read_object_slot(handle, slot, obj);
                     }
@@ -1395,6 +1459,12 @@ impl Vm {
                     Some(o) => o.proto(),
                     _ => None,
                 };
+                #[cfg(feature = "jit")]
+                let pre_ic_reason = if self.jit_stats_enabled && !is_dict {
+                    Some(self.classify_ic_miss_reason(proto_id, ic_idx, false, false, false))
+                } else {
+                    None
+                };
                 if !is_dict {
                     self.record_proto_ic(
                         handle,
@@ -1405,7 +1475,19 @@ impl Vm {
                         (proto_id, ic_idx),
                     );
                 }
-                self.get_proto_property_keyed(proto, obj, name, key)
+                let res = self.get_proto_property_keyed(proto, obj, name, key);
+                #[cfg(feature = "jit")]
+                if let Some(reason) = pre_ic_reason {
+                    let final_reason = if matches!(&res, Ok(v) if v.is_undefined())
+                        && matches!(reason, "other" | "shape_miss")
+                    {
+                        "not_found"
+                    } else {
+                        reason
+                    };
+                    self.record_ic_miss_reason(final_reason);
+                }
+                res
             }
             HeapKind::Array => {
                 if name == "length" {
@@ -2416,7 +2498,12 @@ impl Vm {
                         self.stats.jit_exit_getter_public += 1;
                         self.jit_prop_exit_kind = 0;
                     }
-                    self.call_value(g, receiver, &[])
+                    #[cfg(feature = "jit")]
+                    let prev_reentry = self.set_jit_reentry_caller("get_prop_getter");
+                    let res = self.call_value(g, receiver, &[]);
+                    #[cfg(feature = "jit")]
+                    self.restore_jit_reentry_caller(prev_reentry);
+                    res
                 }
                 None => Ok(JsValue::undefined()),
             };
@@ -3344,6 +3431,10 @@ impl Vm {
         ic_idx: u16,
     ) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
+            #[cfg(feature = "jit")]
+            if self.jit_stats_enabled {
+                self.record_ic_miss_reason("non_object");
+            }
             return Err(EcmaError::TypeError(format!(
                 "Cannot define property '{name}' on primitive{}",
                 self.format_stack_suffix()
@@ -3413,6 +3504,12 @@ impl Vm {
                     return Ok(());
                 }
                 self.stats.ic_misses += 1;
+                #[cfg(feature = "jit")]
+                if self.jit_stats_enabled {
+                    let reason =
+                        self.classify_ic_miss_reason(proto_id, ic_idx, is_dict, false, false);
+                    self.record_ic_miss_reason(reason);
+                }
                 let desc = crate::property::PropertyDescriptor::data(
                     crate::property::PropertyAttributes::new(true, true, true),
                 );
@@ -3530,6 +3627,10 @@ impl Vm {
         ic_idx: u16,
     ) -> EcmaResult<()> {
         let Some(handle) = obj.as_handle() else {
+            #[cfg(feature = "jit")]
+            if self.jit_stats_enabled {
+                self.record_ic_miss_reason("non_object");
+            }
             if obj.is_null() || obj.is_undefined() || self.is_current_frame_strict() {
                 return Err(EcmaError::TypeError(format!(
                     "Cannot set property '{name}' on primitive{}",
@@ -3600,7 +3701,12 @@ impl Vm {
                         self.stats.jit_exit_setter_public += 1;
                         self.jit_prop_exit_kind = 0;
                     }
-                    let _ = self.call_value(setter, obj, &[val])?;
+                    #[cfg(feature = "jit")]
+                    let prev_reentry = self.set_jit_reentry_caller("set_prop_setter");
+                    let res = self.call_value(setter, obj, &[val]);
+                    #[cfg(feature = "jit")]
+                    self.restore_jit_reentry_caller(prev_reentry);
+                    let _ = res?;
                     return Ok(());
                 }
                 if pre_transition.is_some()
@@ -3619,6 +3725,12 @@ impl Vm {
                     return Ok(());
                 }
                 self.stats.ic_misses += 1;
+                #[cfg(feature = "jit")]
+                if self.jit_stats_enabled {
+                    let reason =
+                        self.classify_ic_miss_reason(proto_id, ic_idx, is_dict, false, false);
+                    self.record_ic_miss_reason(reason);
+                }
                 let prop_key = self.shapes.atoms.key(name);
                 if let Some(ok) = self.check_proto_typed_array_numeric_set_key(handle, prop_key) {
                     if !ok && self.is_current_frame_strict() {
@@ -3647,7 +3759,12 @@ impl Vm {
                                 self.stats.jit_exit_setter_public += 1;
                                 self.jit_prop_exit_kind = 0;
                             }
-                            let _ = self.call_value(setter, obj, &[val])?;
+                            #[cfg(feature = "jit")]
+                            let prev_reentry = self.set_jit_reentry_caller("set_prop_setter");
+                            let res = self.call_value(setter, obj, &[val]);
+                            #[cfg(feature = "jit")]
+                            self.restore_jit_reentry_caller(prev_reentry);
+                            let _ = res?;
                         } else if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
                                 "Cannot set property '{name}' which has only a getter{}",

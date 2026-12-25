@@ -569,6 +569,16 @@ pub struct JitDetailStatsSnapshot {
     pub compiled_under_10_runs_count: usize,
     /// Function names keyed by `proto_id` for readable reporting.
     pub proto_names: std::collections::BTreeMap<u32, String>,
+    /// Breakdown of `jit_exit_call_no_direct_target` exits by sub-reason.
+    pub no_direct_target_by_reason: std::collections::BTreeMap<String, u64>,
+    /// Breakdown of `jit_exit_reentry_from_jit` entries by runtime caller.
+    pub reentry_by_caller: std::collections::BTreeMap<String, u64>,
+    /// Counts of `jit_exec_single_op` calls keyed by opcode name.
+    pub single_op_counts: std::collections::BTreeMap<String, u64>,
+    /// Counts of `jit_exec_single_op` calls keyed by opcode and operand types.
+    pub single_op_typed_counts: std::collections::BTreeMap<String, u64>,
+    /// Breakdown of property IC misses by exact reason.
+    pub ic_miss_by_reason: std::collections::BTreeMap<String, u64>,
 }
 
 impl JitDetailStatsSnapshot {
@@ -688,6 +698,36 @@ impl JitDetailStatsSnapshot {
                 count,
             );
         }
+        let mut top_no_direct: Vec<(&String, &u64)> =
+            self.no_direct_target_by_reason.iter().collect();
+        top_no_direct.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for (reason, count) in top_no_direct.into_iter().take(10) {
+            let _ = writeln!(
+                out,
+                "jit_exit_no_direct_target reason={reason} count={count}"
+            );
+        }
+        let mut top_reentry: Vec<(&String, &u64)> = self.reentry_by_caller.iter().collect();
+        top_reentry.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for (caller, count) in top_reentry.into_iter().take(10) {
+            let _ = writeln!(out, "jit_exit_reentry caller={caller} count={count}");
+        }
+        let mut top_single_op: Vec<(&String, &u64)> = self.single_op_counts.iter().collect();
+        top_single_op.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for (op, count) in top_single_op.into_iter().take(10) {
+            let _ = writeln!(out, "jit_single_op op={op} count={count}");
+        }
+        let mut top_single_op_typed: Vec<(&String, &u64)> =
+            self.single_op_typed_counts.iter().collect();
+        top_single_op_typed.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for (sig, count) in top_single_op_typed.into_iter().take(10) {
+            let _ = writeln!(out, "jit_single_op_typed sig={sig} count={count}");
+        }
+        let mut top_ic_miss: Vec<(&String, &u64)> = self.ic_miss_by_reason.iter().collect();
+        top_ic_miss.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for (reason, count) in top_ic_miss.into_iter().take(10) {
+            let _ = writeln!(out, "jit_ic_miss reason={reason} count={count}");
+        }
         out
     }
 }
@@ -701,6 +741,11 @@ pub(crate) struct JitDetailStats {
     active_proto_compile: FxHashMap<u32, usize>,
     #[allow(clippy::type_complexity)]
     active_osr_compile: FxHashMap<(u32, u32, Option<Box<[u16]>>), usize>,
+    no_direct_target_by_reason: FxHashMap<&'static str, u64>,
+    reentry_by_caller: FxHashMap<&'static str, u64>,
+    single_op_counts: FxHashMap<&'static str, u64>,
+    single_op_typed_counts: FxHashMap<String, u64>,
+    ic_miss_by_reason: FxHashMap<&'static str, u64>,
 }
 
 #[cfg(feature = "jit")]
@@ -840,6 +885,31 @@ impl JitDetailStats {
         snap.total_compile_ns = total_ns;
         snap.compile_time_under_10_runs_ns = under_10_ns;
         snap.compiled_under_10_runs_count = under_10_count;
+        snap.no_direct_target_by_reason = self
+            .no_direct_target_by_reason
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect();
+        snap.reentry_by_caller = self
+            .reentry_by_caller
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect();
+        snap.single_op_counts = self
+            .single_op_counts
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect();
+        snap.single_op_typed_counts = self
+            .single_op_typed_counts
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        snap.ic_miss_by_reason = self
+            .ic_miss_by_reason
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect();
         snap
     }
 }
@@ -1927,6 +1997,9 @@ pub struct Vm {
     /// Active JIT property/private exit helper (`0`=none, `1`=get_prop, `2`=set_prop, `3`=get_private, `4`=set_private).
     #[cfg(feature = "jit")]
     pub(crate) jit_prop_exit_kind: u8,
+    /// Runtime caller name attributed to nested `begin_jit_entry` re-entries when `jit_stats_enabled`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_reentry_caller: &'static str,
     /// Cached `JITSTATS` env flag (zero overhead when false).
     pub(crate) jit_stats_enabled: bool,
     /// VM-wide direct-mapped megamorphic property cache (`(shape, atom) -> own data slot`).
@@ -2298,6 +2371,8 @@ impl Vm {
             jit_ctx_depth: 0,
             #[cfg(feature = "jit")]
             jit_prop_exit_kind: 0,
+            #[cfg(feature = "jit")]
+            jit_reentry_caller: "other",
             jit_stats_enabled: std::env::var_os("JITSTATS").is_some(),
             #[cfg(feature = "jit")]
             mega_prop_cache: vec![MegaPropEntry::default(); MEGA_PROP_CACHE_LEN].into_boxed_slice(),
@@ -9401,6 +9476,63 @@ impl Vm {
             .builtin_exits
             .entry((proto_id, builtin_name))
             .or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn set_jit_reentry_caller(&mut self, caller: &'static str) -> &'static str {
+        let prev = self.jit_reentry_caller;
+        if self.jit_stats_enabled {
+            self.jit_reentry_caller = caller;
+        }
+        prev
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn restore_jit_reentry_caller(&mut self, prev: &'static str) {
+        if self.jit_stats_enabled {
+            self.jit_reentry_caller = prev;
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_no_direct_target_reason(&mut self, reason: &'static str) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let detail = self.jit_detail_mut();
+        *detail.no_direct_target_by_reason.entry(reason).or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_reentry_caller(&mut self, caller: &'static str) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let detail = self.jit_detail_mut();
+        *detail.reentry_by_caller.entry(caller).or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_single_op(&mut self, op_name: &'static str, typed: Option<String>) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let detail = self.jit_detail_mut();
+        *detail.single_op_counts.entry(op_name).or_insert(0) += 1;
+        if let Some(sig) = typed {
+            *detail.single_op_typed_counts.entry(sig).or_insert(0) += 1;
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_ic_miss_reason(&mut self, reason: &'static str) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let detail = self.jit_detail_mut();
+        *detail.ic_miss_by_reason.entry(reason).or_insert(0) += 1;
     }
 
     #[cfg(feature = "jit")]

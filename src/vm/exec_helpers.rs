@@ -2884,6 +2884,7 @@ impl Vm {
                 self.ensure_jit_reg_headroom();
                 self.heap.enable_fast_meta();
                 let mut saved = None;
+                let prev_reentry = self.set_jit_reentry_caller("generator");
                 let ctx_ptr = self.begin_jit_entry(
                     &mut saved,
                     frame_idx,
@@ -2895,6 +2896,7 @@ impl Vm {
                     frame.ip as u32,
                     u64::MAX,
                 );
+                self.restore_jit_reentry_caller(prev_reentry);
                 let compiled_ptr = self
                     .jit_table
                     .get(proto_id as usize)
@@ -6503,6 +6505,7 @@ impl Vm {
         };
         self.add_proto_backedge_work(proto_id, self.hot_threshold.max(32));
         let mut saved = None;
+        let prev_reentry = self.set_jit_reentry_caller("osr");
         let ctx_ptr = self.begin_jit_entry(
             &mut saved,
             frame_idx,
@@ -6514,6 +6517,7 @@ impl Vm {
             target,
             baseline_osr_budget,
         );
+        self.restore_jit_reentry_caller(prev_reentry);
         let outcome = compiled.execute_raw(ctx_ptr);
         let (
             ctx_fuel,
@@ -7594,6 +7598,10 @@ impl Vm {
         let was_nested = self.jit_ctx_depth > 0;
         if was_nested {
             self.stats.jit_exit_reentry_from_jit += 1;
+            if self.jit_stats_enabled {
+                let caller = self.jit_reentry_caller;
+                self.record_jit_reentry_caller(caller);
+            }
         }
         self.jit_ctx_depth += 1;
 
