@@ -1137,6 +1137,7 @@ fn cached_match(
 ///   Every UTF-16 code unit maps 1:1 to a distinct Rust `char`.
 /// - In `u`/`v` mode: whenever `s_val` contains lone surrogates.
 ///   Valid surrogate pairs stay combined as astral code points; lone surrogates map to Plane 16.
+///
 /// Returns `None` for ASCII and BMP-only strings without lone surrogates (zero allocation).
 pub(crate) fn encode_subject_if_needed(vm: &Vm, s_val: JsValue, unicode: bool) -> Option<String> {
     let sh = s_val.as_handle()?;
@@ -2145,7 +2146,7 @@ pub(crate) fn split(
     }
     let empty_subject_matches = size == 0 && {
         spans.clear();
-        let matched = if let Some(enc) = encoded.as_deref() {
+        if let Some(enc) = encoded.as_deref() {
             let matched = match_into(&pat.shared, None, enc, 0, false, true, &mut spans)?;
             record_statics_encoded(vm, s_val, enc, pat.unicode, &spans);
             matched
@@ -2161,8 +2162,7 @@ pub(crate) fn split(
             )?;
             record_statics(vm, s_val, &spans);
             matched
-        };
-        matched
+        }
     };
     if !empty_subject_matches && parts.len() < limit {
         parts.push(Some((p, size)));

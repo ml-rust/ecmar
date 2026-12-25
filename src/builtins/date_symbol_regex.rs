@@ -7430,7 +7430,9 @@ fn build_effective_pattern(
 
 const TAIL_REGEX_CACHE_LIMIT: usize = 2048;
 
-static TAIL_REGEX_CACHE: LazyLock<Mutex<FxHashMap<(String, bool), Option<Arc<regexr::Regex>>>>> =
+type TailRegexCacheMap = FxHashMap<(String, bool), Option<Arc<regexr::Regex>>>;
+
+static TAIL_REGEX_CACHE: LazyLock<Mutex<TailRegexCacheMap>> =
     LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
 const ML_CARET_PATTERN: &str = r"(?:\A|(?<=[\r\n\u{2028}\u{2029}]))";
