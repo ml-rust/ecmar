@@ -79,12 +79,7 @@ fn for_await_requires_async_context() {
 
 #[test]
 fn internal_newlines_do_not_trigger_asi_before_next_token() {
-    for src in [
-        "f`a\nb`c",
-        "`a\nb`c",
-        "'a\\\nb'c",
-        "'x'\u{00e9}",
-    ] {
+    for src in ["f`a\nb`c", "`a\nb`c", "'a\\\nb'c", "'x'\u{00e9}"] {
         assert!(is_syntax_error(src), "expected SyntaxError for: {src}");
     }
     // Real line terminator after the template literal DOES allow ASI.

@@ -4599,13 +4599,13 @@ impl Vm {
         if raw_base == u32::MAX {
             return u32::MAX;
         }
-        let base = if self.sync_jit || self.baseline_threshold == u32::MAX {
+        let base = if self.sync_jit || self.baseline_threshold == u32::MAX || has_loop {
             raw_base
         } else {
             let est_bytes = self.estimate_cranelift_code_bytes(code_len);
             let cost_ns = (est_bytes as u64).saturating_mul(self.cranelift_ns_per_byte());
-            let size_calls = (est_bytes / 128) as u32;
-            let cost_calls = u32::try_from(cost_ns / 20_000).unwrap_or(u32::MAX);
+            let size_calls = ((est_bytes / 256) as u32).min(512);
+            let cost_calls = u32::try_from(cost_ns / 40_000).unwrap_or(512).min(512);
             raw_base.max(size_calls).max(cost_calls)
         };
         let shift = eviction_count.min(16);
