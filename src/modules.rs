@@ -9,7 +9,7 @@ use crate::ast::{ExportDecl, Program, Stmt};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::heap::{HeapObject, JsProxy, PromiseState};
+use crate::heap::{HeapObject, JsProxy};
 use crate::parser::Parser;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -272,6 +272,52 @@ fn expand_waiter_graph(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModuleEvalStatus {
+    Unlinked,
+    Linked,
+    Evaluating,
+    EvaluatingAsync,
+    Evaluated,
+}
+
+pub(crate) struct ModuleEvalRecord {
+    pub(crate) status: ModuleEvalStatus,
+    pub(crate) resolved: String,
+    pub(crate) entry_pid: u32,
+    pub(crate) mod_ctx: Option<Handle>,
+    pub(crate) has_template: bool,
+    pub(crate) has_tla: bool,
+    /// Direct evaluation dependencies (cache_keys in exact source order;
+    /// for `import defer`, includes transitive TLA dep cache_keys).
+    pub(crate) deps: Vec<String>,
+    /// Namespace handles of `export *` dependencies for post-eval re-export pass.
+    pub(crate) star_reexports: Vec<Handle>,
+    pub(crate) ns_handle: Handle,
+    pub(crate) dfs_index: u32,
+    pub(crate) dfs_ancestor_index: u32,
+    pub(crate) cycle_root: Option<String>,
+    pub(crate) pending_async_deps: usize,
+    pub(crate) async_eval_order: Option<u64>,
+    pub(crate) async_parent_modules: Vec<String>,
+    pub(crate) top_level_capability: Option<Handle>,
+}
+
+impl ModuleEvalRecord {
+    pub(crate) fn trace_roots(&self, f: &mut impl FnMut(&'static str, JsValue)) {
+        f("module_records", JsValue::from_handle(self.ns_handle));
+        if let Some(ctx) = self.mod_ctx {
+            f("module_records", JsValue::from_handle(ctx));
+        }
+        if let Some(cap) = self.top_level_capability {
+            f("module_records", JsValue::from_handle(cap));
+        }
+        for &h in &self.star_reexports {
+            f("module_records", JsValue::from_handle(h));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ModuleExportMeta {
     local_exports: HashMap<String, String>,
@@ -295,70 +341,83 @@ fn resolve_export(
     resolve_set: &mut Vec<(String, String)>,
     export_star_set: &mut HashSet<String>,
 ) -> ExportResolution {
-    if resolve_set
-        .iter()
-        .any(|(m, e)| m == module_url && e == export_name)
-    {
-        return ExportResolution::Null;
-    }
-    resolve_set.push((module_url.to_owned(), export_name.to_owned()));
-
-    let Some(meta) = export_meta.get(module_url) else {
-        return ExportResolution::Null;
-    };
-
-    if let Some(binding) = meta.local_exports.get(export_name) {
-        return ExportResolution::Resolved {
-            module: module_url.to_owned(),
-            binding: binding.clone(),
-        };
-    }
-    if let Some((target_url, import_name)) = meta.indirect_exports.get(export_name) {
-        if import_name == "*namespace*" {
-            return ExportResolution::Resolved {
-                module: target_url.clone(),
-                binding: "*namespace*".to_owned(),
-            };
-        }
-        return resolve_export(
-            export_meta,
-            target_url,
-            import_name,
-            resolve_set,
-            export_star_set,
-        );
-    }
-    if export_name == "default" {
-        return ExportResolution::Null;
-    }
-    if !export_star_set.insert(module_url.to_owned()) {
-        return ExportResolution::Null;
-    }
-
+    let mut stack: Vec<(String, String, bool)> =
+        vec![(module_url.to_owned(), export_name.to_owned(), false)];
     let mut star_res = ExportResolution::Null;
-    for target_url in &meta.star_exports {
-        let res = resolve_export(
-            export_meta,
-            target_url,
-            export_name,
-            resolve_set,
-            export_star_set,
-        );
-        match res {
-            ExportResolution::Ambiguous => return ExportResolution::Ambiguous,
-            ExportResolution::Resolved { module, binding } => match &star_res {
-                ExportResolution::Null => {
-                    star_res = ExportResolution::Resolved { module, binding };
-                }
+
+    while let Some((cur_url, cur_name, is_star)) = stack.pop() {
+        if resolve_set
+            .iter()
+            .any(|(m, e)| m == &cur_url && e == &cur_name)
+        {
+            continue;
+        }
+        resolve_set.push((cur_url.clone(), cur_name.clone()));
+
+        let Some(meta) = export_meta.get(&cur_url) else {
+            continue;
+        };
+
+        if let Some(binding) = meta.local_exports.get(&cur_name) {
+            let found = ExportResolution::Resolved {
+                module: cur_url,
+                binding: binding.clone(),
+            };
+            if !is_star {
+                return found;
+            }
+            match &star_res {
+                ExportResolution::Null => star_res = found,
                 ExportResolution::Resolved {
                     module: prev_mod,
                     binding: prev_bind,
-                } if prev_mod != &module || prev_bind != &binding => {
-                    return ExportResolution::Ambiguous;
+                } => {
+                    if let ExportResolution::Resolved { module, binding } = &found
+                        && (prev_mod != module || prev_bind != binding)
+                    {
+                        return ExportResolution::Ambiguous;
+                    }
                 }
-                _ => {}
-            },
-            ExportResolution::Null => {}
+                ExportResolution::Ambiguous => return ExportResolution::Ambiguous,
+            }
+            continue;
+        }
+        if let Some((target_url, import_name)) = meta.indirect_exports.get(&cur_name) {
+            if import_name == "*namespace*" {
+                let found = ExportResolution::Resolved {
+                    module: target_url.clone(),
+                    binding: "*namespace*".to_owned(),
+                };
+                if !is_star {
+                    return found;
+                }
+                match &star_res {
+                    ExportResolution::Null => star_res = found,
+                    ExportResolution::Resolved {
+                        module: prev_mod,
+                        binding: prev_bind,
+                    } => {
+                        if let ExportResolution::Resolved { module, binding } = &found
+                            && (prev_mod != module || prev_bind != binding)
+                        {
+                            return ExportResolution::Ambiguous;
+                        }
+                    }
+                    ExportResolution::Ambiguous => return ExportResolution::Ambiguous,
+                }
+            } else {
+                stack.push((target_url.clone(), import_name.clone(), is_star));
+            }
+            continue;
+        }
+        if cur_name == "default" {
+            continue;
+        }
+        if !export_star_set.insert(cur_url) {
+            continue;
+        }
+        for target_url in meta.star_exports.iter().rev() {
+            stack.push((target_url.clone(), cur_name.clone(), true));
         }
     }
     star_res
@@ -434,24 +493,27 @@ fn collect_export_names_inner(
     out: &mut HashSet<String>,
     from_star: bool,
 ) {
-    if !visited.insert(module_url.to_owned()) {
-        return;
-    }
-    let Some(meta) = export_meta.get(module_url) else {
-        return;
-    };
-    for k in meta.local_exports.keys() {
-        if !(from_star && k == "default") {
-            out.insert(k.clone());
+    let mut stack: Vec<(String, bool)> = vec![(module_url.to_owned(), from_star)];
+    while let Some((cur_url, cur_from_star)) = stack.pop() {
+        if !visited.insert(cur_url.clone()) {
+            continue;
         }
-    }
-    for k in meta.indirect_exports.keys() {
-        if !(from_star && k == "default") {
-            out.insert(k.clone());
+        let Some(meta) = export_meta.get(&cur_url) else {
+            continue;
+        };
+        for k in meta.local_exports.keys() {
+            if !(cur_from_star && k == "default") {
+                out.insert(k.clone());
+            }
         }
-    }
-    for star in &meta.star_exports {
-        collect_export_names_inner(export_meta, star, visited, out, true);
+        for k in meta.indirect_exports.keys() {
+            if !(cur_from_star && k == "default") {
+                out.insert(k.clone());
+            }
+        }
+        for star in meta.star_exports.iter().rev() {
+            stack.push((star.clone(), true));
+        }
     }
 }
 
@@ -496,6 +558,9 @@ impl Vm {
         self.cur_realm
             .module_eval_errors
             .retain(|k, _| !key_matches_url(k, url));
+        self.cur_realm
+            .module_records
+            .retain(|k, _| !key_matches_url(k, url));
         let before = self
             .cur_realm
             .modules
@@ -531,6 +596,9 @@ impl Vm {
         self.cur_realm
             .module_eval_errors
             .retain(|k, _| !key_matches_prefix(k, prefix));
+        self.cur_realm
+            .module_records
+            .retain(|k, _| !key_matches_prefix(k, prefix));
         let before = self
             .cur_realm
             .modules
@@ -556,6 +624,8 @@ impl Vm {
         self.cur_realm.module_export_meta.clear();
         self.cur_realm.module_evaluating.clear();
         self.cur_realm.module_eval_errors.clear();
+        self.cur_realm.module_records.clear();
+        self.cur_realm.next_async_eval_order = 0;
         let count = self
             .cur_realm
             .modules
@@ -594,7 +664,47 @@ impl Vm {
         source: &str,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
-        let ns = self.load_and_eval_module_inner(url, source, None, None)?;
+        let cache_key = module_cache_key(url, None);
+        if let Some((err, exc_val)) = self.get_module_eval_error(&cache_key) {
+            if let Some(v) = exc_val {
+                self.pending_exception = Some(v);
+            }
+            return Err((EvalPhase::Runtime, err));
+        }
+        if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
+            return Ok(JsValue::from_handle(existing));
+        }
+        self.link_module_graph(url, source, None)?;
+        let eval_cap = self.evaluate_module_graph(&cache_key)?;
+        if let Some(cap) = eval_cap {
+            let root_mark = self.save_roots();
+            self.push_root(JsValue::from_handle(cap));
+            let res = self
+                .drain_microtasks()
+                .and_then(|()| self.check_module_body(Some(cap)));
+            self.restore_roots(root_mark);
+            res.map_err(|e| (EvalPhase::Runtime, e))?;
+        } else {
+            self.drain_microtasks()
+                .map_err(|e| (EvalPhase::Runtime, e))?;
+        }
+        if let Some((err, exc_val)) = self.get_module_eval_error(&cache_key) {
+            if let Some(v) = exc_val {
+                self.pending_exception = Some(v);
+            }
+            return Err((EvalPhase::Runtime, err));
+        }
+        let ns = self
+            .cur_realm
+            .modules
+            .get(&cache_key)
+            .copied()
+            .ok_or_else(|| {
+                (
+                    EvalPhase::Runtime,
+                    EcmaError::TypeError(format!("Module '{url}' failed to initialize namespace")),
+                )
+            })?;
         Ok(JsValue::from_handle(ns))
     }
 
@@ -626,13 +736,8 @@ impl Vm {
         }
         if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
             let ns = self.get_or_alloc_module_namespace(&cache_key, existing)?;
-            if let Some(&tla_p) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
-                && self
-                    .heap
-                    .promise(tla_p)
-                    .is_some_and(|p| matches!(p.state, PromiseState::Pending))
-            {
-                self.attach_tla_waiter(promise, ns, vec![(cache_key, tla_p)])?;
+            if let Some(eval_cap) = self.get_or_alloc_cycle_capability(&cache_key)? {
+                self.attach_eval_capability_waiter(promise, ns, eval_cap)?;
             } else {
                 self.queue_settle_promise(promise, JsValue::from_handle(ns), true);
             }
@@ -792,13 +897,8 @@ impl Vm {
             }
             if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
                 let ns = self.get_or_alloc_module_namespace(&cache_key, existing)?;
-                if let Some(&tla_p) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
-                    && self
-                        .heap
-                        .promise(tla_p)
-                        .is_some_and(|p| matches!(p.state, PromiseState::Pending))
-                {
-                    self.attach_tla_waiter(promise, ns, vec![(cache_key, tla_p)])?;
+                if let Some(eval_cap) = self.get_or_alloc_cycle_capability(&cache_key)? {
+                    self.attach_eval_capability_waiter(promise, ns, eval_cap)?;
                 } else {
                     self.queue_settle_promise(promise, JsValue::from_handle(ns), true);
                 }
@@ -1345,18 +1445,31 @@ impl Vm {
                         &mut async_deps,
                         true,
                     )?;
-                    let mut tla_pending: Vec<(String, Handle)> = Vec::new();
+                    let mut eval_caps: Vec<Handle> = Vec::new();
                     for (dep_url, dep_src) in async_deps {
-                        self.load_and_eval_module_inner(
-                            &dep_url,
-                            &dep_src,
-                            None,
-                            Some(&mut tla_pending),
-                        )
-                        .map_err(|(_, e)| e)?;
+                        let dep_key = module_cache_key(&dep_url, None);
+                        if let Some((err, exc_val)) = self.get_module_eval_error(&dep_key) {
+                            if let Some(v) = exc_val {
+                                self.pending_exception = Some(v);
+                            }
+                            return Err(err);
+                        }
+                        if self.cur_realm.modules.contains_key(&dep_key) {
+                            if let Some(cap) = self.get_or_alloc_cycle_capability(&dep_key)? {
+                                eval_caps.push(cap);
+                            }
+                            continue;
+                        }
+                        self.link_module_graph(&dep_url, &dep_src, None)
+                            .map_err(|(_, e)| e)?;
+                        if let Some(cap) =
+                            self.evaluate_module_graph(&dep_key).map_err(|(_, e)| e)?
+                        {
+                            eval_caps.push(cap);
+                        }
                     }
-                    if !tla_pending.is_empty() {
-                        self.attach_tla_waiter(waiter.promise, proxy_h, tla_pending)?;
+                    if !eval_caps.is_empty() {
+                        self.attach_eval_capabilities_waiter(waiter.promise, proxy_h, eval_caps)?;
                         return Ok(());
                     }
                 }
@@ -1365,44 +1478,45 @@ impl Vm {
             }
 
             // Normal import (phase == 0) or source phase import (phase == 1).
-            let mut tla_pending: Vec<(String, Handle)> = Vec::new();
-            let raw_ns = if let Some((err, exc_val)) = self.get_module_eval_error(&cache_key) {
-                if let Some(v) = exc_val {
-                    self.pending_exception = Some(v);
-                }
-                return Err(err);
-            } else if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
-                if let Some(&body_h) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
-                    && self
-                        .heap
-                        .promise(body_h)
-                        .is_some_and(|p| matches!(p.state, PromiseState::Pending))
-                {
-                    tla_pending.push((cache_key.clone(), body_h));
-                }
-                existing
-            } else {
-                let source = match self.get_loaded_source(resolved, import_type) {
-                    Some(s) => s,
-                    None => self.request_module_source_sync(resolved, import_type)?,
-                };
-                self.load_and_eval_module_inner(
-                    resolved,
-                    &source,
-                    import_type,
-                    Some(&mut tla_pending),
-                )
-                .map_err(|(_, e)| e)?
-            };
-
             if waiter.phase == 1 {
                 return Err(EcmaError::SyntaxError(
                     "Source phase import is not available for Source Text Modules".into(),
                 ));
             }
+            if let Some((err, exc_val)) = self.get_module_eval_error(&cache_key) {
+                if let Some(v) = exc_val {
+                    self.pending_exception = Some(v);
+                }
+                return Err(err);
+            }
+            let (raw_ns, eval_cap) =
+                if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
+                    let cap = self.get_or_alloc_cycle_capability(&cache_key)?;
+                    (existing, cap)
+                } else {
+                    let source = match self.get_loaded_source(resolved, import_type) {
+                        Some(s) => s,
+                        None => self.request_module_source_sync(resolved, import_type)?,
+                    };
+                    self.link_module_graph(resolved, &source, import_type)
+                        .map_err(|(_, e)| e)?;
+                    let cap = self.evaluate_module_graph(&cache_key).map_err(|(_, e)| e)?;
+                    let ns = self
+                        .cur_realm
+                        .modules
+                        .get(&cache_key)
+                        .copied()
+                        .ok_or_else(|| {
+                            EcmaError::TypeError(format!(
+                                "Module '{resolved}' failed to initialize namespace"
+                            ))
+                        })?;
+                    (ns, cap)
+                };
+
             let ns_proxy = self.get_or_alloc_module_namespace(&cache_key, raw_ns)?;
-            if !tla_pending.is_empty() {
-                self.attach_tla_waiter(waiter.promise, ns_proxy, tla_pending)?;
+            if let Some(cap) = eval_cap {
+                self.attach_eval_capability_waiter(waiter.promise, ns_proxy, cap)?;
             } else {
                 self.queue_settle_promise(waiter.promise, JsValue::from_handle(ns_proxy), true);
             }
@@ -1413,75 +1527,6 @@ impl Vm {
         res
     }
 
-    /// Chains `waiter_promise` to fulfill with `ns_proxy` (or reject) after all pending
-    /// top-level `await` body promises in `tla_pending` settle.
-    fn attach_tla_waiter(
-        &mut self,
-        waiter_promise: Handle,
-        ns_proxy: Handle,
-        tla_pending: Vec<(String, Handle)>,
-    ) -> EcmaResult<()> {
-        let remaining = Rc::new(Cell::new(tla_pending.len()));
-        let rejected = Rc::new(Cell::new(false));
-        let roots = [
-            JsValue::from_handle(waiter_promise),
-            JsValue::from_handle(ns_proxy),
-        ];
-
-        for (dep_cache_key, body_promise) in tla_pending {
-            let rem = Rc::clone(&remaining);
-            let rej = Rc::clone(&rejected);
-            let key_ful = dep_cache_key.clone();
-            let on_fulfilled = self.alloc_host_method_rooted(
-                Box::new(move |vm, _this, _args| {
-                    vm.cur_realm.pending_modules.pending_tla.remove(&key_ful);
-                    if rej.get() {
-                        return Ok(JsValue::undefined());
-                    }
-                    let left = rem.get().saturating_sub(1);
-                    rem.set(left);
-                    if left == 0 {
-                        vm.fulfill_promise(waiter_promise, JsValue::from_handle(ns_proxy));
-                    }
-                    Ok(JsValue::undefined())
-                }),
-                &roots,
-            )?;
-
-            let rej_flag = Rc::clone(&rejected);
-            let on_rejected = self.alloc_host_method_rooted(
-                Box::new(move |vm, _this, args| {
-                    vm.cur_realm
-                        .pending_modules
-                        .pending_tla
-                        .remove(&dep_cache_key);
-                    let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-                    let err_msg = crate::builtins::format_error_object(vm, reason)
-                        .unwrap_or_else(|| vm.format_value(reason));
-                    let err = EcmaError::Thrown(err_msg);
-                    if let Some(h) = reason.as_handle() {
-                        vm.cur_realm
-                            .modules
-                            .insert(format!("{dep_cache_key}\0eval_err"), h);
-                    }
-                    vm.cur_realm
-                        .module_eval_errors
-                        .entry(dep_cache_key.clone())
-                        .or_insert((err, Some(reason)));
-                    if !rej_flag.get() {
-                        rej_flag.set(true);
-                        vm.reject_promise(waiter_promise, reason);
-                    }
-                    Ok(JsValue::undefined())
-                }),
-                &[JsValue::from_handle(waiter_promise)],
-            )?;
-
-            let _ = self.promise_then(body_promise, Some(on_fulfilled), Some(on_rejected))?;
-        }
-        Ok(())
-    }
-
     /// Resolves, loads, and evaluates a module `specifier` relative to `referrer`.
     #[allow(dead_code)]
     pub(crate) fn eval_module_specifier(
@@ -1490,10 +1535,35 @@ impl Vm {
         referrer: &str,
         import_type: Option<&str>,
     ) -> EcmaResult<Handle> {
-        let (resolved, raw_ns) = self
-            .resolve_and_eval_module(specifier, referrer, import_type, None)
-            .map_err(|(_, e)| e)?;
+        let resolved = {
+            let Some(loader) = self.module_loader.as_ref() else {
+                return Err(EcmaError::TypeError(format!(
+                    "No ModuleLoader registered to resolve '{specifier}'"
+                )));
+            };
+            loader.resolve(specifier, referrer)?
+        };
         let cache_key = module_cache_key(&resolved, import_type);
+        let raw_ns = if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
+            existing
+        } else {
+            let source = match self.get_loaded_source(&resolved, import_type) {
+                Some(s) => s,
+                None => self.request_module_source_sync(&resolved, import_type)?,
+            };
+            self.link_module_graph(&resolved, &source, import_type)
+                .map_err(|(_, e)| e)?;
+            let _ = self.evaluate_module_graph(&cache_key).map_err(|(_, e)| e)?;
+            self.cur_realm
+                .modules
+                .get(&cache_key)
+                .copied()
+                .ok_or_else(|| {
+                    EcmaError::TypeError(format!(
+                        "Module '{resolved}' failed to initialize namespace"
+                    ))
+                })?
+        };
         self.get_or_alloc_module_namespace(&cache_key, raw_ns)
     }
 
@@ -1517,8 +1587,13 @@ impl Vm {
             let mut async_deps = Vec::new();
             self.gather_async_transitive_deps_inner(&resolved, &mut seen, &mut async_deps, false)?;
             for (dep_url, dep_src) in async_deps {
-                self.load_and_eval_module_inner(&dep_url, &dep_src, None, None)
+                let dep_key = module_cache_key(&dep_url, None);
+                if self.cur_realm.modules.contains_key(&dep_key) {
+                    continue;
+                }
+                self.link_module_graph(&dep_url, &dep_src, None)
                     .map_err(|(_, e)| e)?;
+                let _ = self.evaluate_module_graph(&dep_key).map_err(|(_, e)| e)?;
             }
         }
         Ok(proxy_h)
@@ -1590,62 +1665,77 @@ impl Vm {
         out: &mut Vec<(String, String)>,
         prefer_pending: bool,
     ) -> EcmaResult<()> {
-        if !seen.insert(resolved.to_owned()) {
-            return Ok(());
-        }
-        if self.cur_realm.modules.contains_key(resolved)
-            || self.cur_realm.module_evaluating.contains(resolved)
-        {
-            return Ok(());
-        }
-        let source = if prefer_pending {
-            match self.get_loaded_source(resolved, None) {
-                Some(s) => s,
-                None => {
-                    if self.module_loader.is_none() {
-                        return Ok(());
-                    }
-                    self.request_module_source_sync(resolved, None)?
-                }
+        let mut stack: Vec<String> = vec![resolved.to_owned()];
+        while let Some(cur_resolved) = stack.pop() {
+            if !seen.insert(cur_resolved.clone()) {
+                continue;
             }
-        } else {
-            if self.module_loader.is_none() {
-                return Ok(());
+            if self.cur_realm.modules.contains_key(&cur_resolved)
+                || self.cur_realm.module_evaluating.contains(&cur_resolved)
+                || self
+                    .cur_realm
+                    .module_records
+                    .get(&cur_resolved)
+                    .is_some_and(|r| {
+                        matches!(
+                            r.status,
+                            ModuleEvalStatus::Evaluating
+                                | ModuleEvalStatus::EvaluatingAsync
+                                | ModuleEvalStatus::Evaluated
+                        )
+                    })
+            {
+                continue;
             }
-            self.request_module_source_sync(resolved, None)?
-        };
-        let meta = self
-            .get_or_cache_module_meta(&source, None)
-            .map_err(|(_, e)| e)?;
-        if meta.has_top_level_await {
-            out.push((resolved.to_owned(), source));
-            return Ok(());
-        }
-        let mut child_specs: Vec<String> = Vec::new();
-        for entry in &meta.dep_order {
-            match *entry {
-                ModuleDepOrder::Import(idx) => {
-                    let imp = &meta.imports[idx];
-                    if !imp.deferred && !imp.source_phase {
-                        child_specs.push(imp.source.clone());
+            let source = if prefer_pending {
+                match self.get_loaded_source(&cur_resolved, None) {
+                    Some(s) => s,
+                    None => {
+                        if self.module_loader.is_none() {
+                            continue;
+                        }
+                        self.request_module_source_sync(&cur_resolved, None)?
                     }
                 }
-                ModuleDepOrder::Reexport(idx) => match &meta.reexports[idx] {
-                    ModuleReexportMeta::Named { source, .. }
-                    | ModuleReexportMeta::All { source, .. } => {
-                        child_specs.push(source.clone());
-                    }
-                },
-            }
-        }
-        for spec in child_specs {
-            let child_url = {
-                let Some(loader) = self.module_loader.as_ref() else {
-                    return Ok(());
-                };
-                loader.resolve(&spec, resolved)?
+            } else {
+                if self.module_loader.is_none() {
+                    continue;
+                }
+                self.request_module_source_sync(&cur_resolved, None)?
             };
-            self.gather_async_transitive_deps_inner(&child_url, seen, out, prefer_pending)?;
+            let meta = self
+                .get_or_cache_module_meta(&source, None)
+                .map_err(|(_, e)| e)?;
+            if meta.has_top_level_await {
+                out.push((cur_resolved, source));
+                continue;
+            }
+            let mut child_specs: Vec<String> = Vec::new();
+            for entry in &meta.dep_order {
+                match *entry {
+                    ModuleDepOrder::Import(idx) => {
+                        let imp = &meta.imports[idx];
+                        if !imp.deferred && !imp.source_phase {
+                            child_specs.push(imp.source.clone());
+                        }
+                    }
+                    ModuleDepOrder::Reexport(idx) => match &meta.reexports[idx] {
+                        ModuleReexportMeta::Named { source, .. }
+                        | ModuleReexportMeta::All { source, .. } => {
+                            child_specs.push(source.clone());
+                        }
+                    },
+                }
+            }
+            for spec in child_specs.into_iter().rev() {
+                let child_url = {
+                    let Some(loader) = self.module_loader.as_ref() else {
+                        break;
+                    };
+                    loader.resolve(&spec, &cur_resolved)?
+                };
+                stack.push(child_url);
+            }
         }
         Ok(())
     }
@@ -1925,64 +2015,6 @@ impl Vm {
         }))
     }
 
-    fn resolve_and_eval_module(
-        &mut self,
-        specifier: &str,
-        referrer: &str,
-        import_type: Option<&str>,
-        tla_pending: Option<&mut Vec<(String, Handle)>>,
-    ) -> Result<(String, Handle), (EvalPhase, EcmaError)> {
-        let resolved = {
-            let Some(loader) = self.module_loader.as_ref() else {
-                return Err((
-                    EvalPhase::Resolution,
-                    EcmaError::TypeError(format!(
-                        "No ModuleLoader registered to resolve '{specifier}'"
-                    )),
-                ));
-            };
-            loader
-                .resolve(specifier, referrer)
-                .map_err(|e| (EvalPhase::Resolution, e))?
-        };
-        let cache_key = module_cache_key(&resolved, import_type);
-        if let Some((err, exc_val)) = self.get_module_eval_error(&cache_key) {
-            if let Some(v) = exc_val {
-                self.pending_exception = Some(v);
-            }
-            return Err((EvalPhase::Runtime, err));
-        }
-        if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
-            if let Some(out) = tla_pending
-                && let Some(&tla_p) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
-                && self
-                    .heap
-                    .promise(tla_p)
-                    .is_some_and(|p| matches!(p.state, PromiseState::Pending))
-            {
-                out.push((cache_key.clone(), tla_p));
-            }
-            return Ok((resolved, existing));
-        }
-        let source = if let Some(loaded) = self.get_loaded_source(&resolved, import_type) {
-            loaded
-        } else {
-            self.request_module_source_sync(&resolved, import_type)
-                .map_err(|e| (EvalPhase::Resolution, e))?
-        };
-        let handle = self
-            .load_and_eval_module_inner(&resolved, &source, import_type, tla_pending)
-            .map_err(|(phase, e)| {
-                let phase = if phase == EvalPhase::Parse {
-                    EvalPhase::Resolution
-                } else {
-                    phase
-                };
-                (phase, e)
-            })?;
-        Ok((resolved, handle))
-    }
-
     fn resolve_and_defer_module(
         &mut self,
         specifier: &str,
@@ -2066,59 +2098,63 @@ impl Vm {
         import_type: Option<&str>,
         seen: &mut HashSet<String>,
     ) -> bool {
-        let cache_key = module_cache_key(resolved, import_type);
-        if !seen.insert(cache_key.clone()) {
-            return true;
-        }
-        if self.cur_realm.module_evaluating.contains(&cache_key) {
-            return false;
-        }
-        if self.cur_realm.modules.contains_key(&cache_key) {
-            return true;
-        }
-        if import_type.is_some() {
-            return true;
-        }
-        let Some(loader) = self.module_loader.as_ref() else {
-            return true;
-        };
-        let source = if let Some(loaded) = self.get_loaded_source(resolved, None) {
-            loaded
-        } else if let Ok(ModuleSource::Ready(src)) = loader.request(resolved, None) {
-            src
-        } else {
-            return true;
-        };
-        let Ok(program) = Parser::parse_module_source(&source) else {
-            return true;
-        };
-        if has_top_level_await(&program.body) {
-            return false;
-        }
-        for stmt in &program.body {
-            match stmt {
-                Stmt::Import(imp) if !imp.deferred && !imp.source_phase => {
-                    if let Ok(child_url) = loader.resolve(&imp.source, resolved)
-                        && !self.ready_for_sync_execution(
-                            &child_url,
-                            imp.import_type.as_deref(),
-                            seen,
-                        )
-                    {
+        let mut stack: Vec<(String, Option<String>)> =
+            vec![(resolved.to_owned(), import_type.map(str::to_owned))];
+        while let Some((cur_resolved, cur_type)) = stack.pop() {
+            let cache_key = module_cache_key(&cur_resolved, cur_type.as_deref());
+            if !seen.insert(cache_key.clone()) {
+                continue;
+            }
+            if self.cur_realm.module_evaluating.contains(&cache_key) {
+                return false;
+            }
+            if let Some(rec) = self.cur_realm.module_records.get(&cache_key) {
+                match rec.status {
+                    ModuleEvalStatus::Evaluating | ModuleEvalStatus::EvaluatingAsync => {
                         return false;
                     }
+                    ModuleEvalStatus::Evaluated => continue,
+                    ModuleEvalStatus::Unlinked | ModuleEvalStatus::Linked => {}
                 }
-                Stmt::Export(ExportDecl::Named {
-                    source: Some(src), ..
-                })
-                | Stmt::Export(ExportDecl::All { source: src, .. }) => {
-                    if let Ok(child_url) = loader.resolve(src, resolved)
-                        && !self.ready_for_sync_execution(&child_url, None, seen)
-                    {
-                        return false;
+            } else if self.cur_realm.modules.contains_key(&cache_key) {
+                continue;
+            }
+            if cur_type.is_some() {
+                continue;
+            }
+            let Some(loader) = self.module_loader.as_ref() else {
+                continue;
+            };
+            let source = if let Some(loaded) = self.get_loaded_source(&cur_resolved, None) {
+                loaded
+            } else if let Ok(ModuleSource::Ready(src)) = loader.request(&cur_resolved, None) {
+                src
+            } else {
+                continue;
+            };
+            let Ok(program) = Parser::parse_module_source(&source) else {
+                continue;
+            };
+            if has_top_level_await(&program.body) {
+                return false;
+            }
+            for stmt in program.body.iter().rev() {
+                match stmt {
+                    Stmt::Import(imp) if !imp.deferred && !imp.source_phase => {
+                        if let Ok(child_url) = loader.resolve(&imp.source, &cur_resolved) {
+                            stack.push((child_url, imp.import_type.clone()));
+                        }
                     }
+                    Stmt::Export(ExportDecl::Named {
+                        source: Some(src), ..
+                    })
+                    | Stmt::Export(ExportDecl::All { source: src, .. }) => {
+                        if let Ok(child_url) = loader.resolve(src, &cur_resolved) {
+                            stack.push((child_url, None));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         true
@@ -2143,8 +2179,21 @@ impl Vm {
                 "Cannot access deferred module '{resolved}' while it is evaluating"
             )));
         }
-        self.load_and_eval_module_inner(resolved, source, import_type, None)
-            .map_err(|(_, e)| e)
+        if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
+            return Ok(existing);
+        }
+        self.link_module_graph(resolved, source, import_type)
+            .map_err(|(_, e)| e)?;
+        let _ = self.evaluate_module_graph(&cache_key).map_err(|(_, e)| e)?;
+        self.cur_realm
+            .modules
+            .get(&cache_key)
+            .copied()
+            .ok_or_else(|| {
+                EcmaError::TypeError(format!(
+                    "Module '{resolved}' failed to initialize namespace"
+                ))
+            })
     }
 
     fn alloc_deferred_namespace(
@@ -2405,459 +2454,1177 @@ impl Vm {
         ))
     }
 
-    fn load_and_eval_module_inner(
-        &mut self,
-        resolved: &str,
-        source: &str,
-        import_type: Option<&str>,
-        mut tla_pending: Option<&mut Vec<(String, Handle)>>,
-    ) -> Result<Handle, (EvalPhase, EcmaError)> {
-        let cache_key = module_cache_key(resolved, import_type);
-        if let Some((err, exc_val)) = self.get_module_eval_error(&cache_key) {
-            if let Some(v) = exc_val {
-                self.pending_exception = Some(v);
-            }
-            return Err((EvalPhase::Runtime, err));
+    /// Returns the cycle root's `top_level_capability` for an `EvaluatingAsync` module,
+    /// allocating one on the cycle root if it does not yet exist.
+    fn get_or_alloc_cycle_capability(&mut self, cache_key: &str) -> EcmaResult<Option<Handle>> {
+        let Some((status, cycle_root)) = self
+            .cur_realm
+            .module_records
+            .get(cache_key)
+            .map(|r| (r.status, r.cycle_root.clone()))
+        else {
+            return Ok(None);
+        };
+        if status != ModuleEvalStatus::EvaluatingAsync {
+            return Ok(None);
         }
-        if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
-            if let Some(out) = tla_pending
-                && let Some(&tla_p) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
-                && self
-                    .heap
-                    .promise(tla_p)
-                    .is_some_and(|p| matches!(p.state, PromiseState::Pending))
-            {
-                out.push((cache_key.clone(), tla_p));
-            }
-            return Ok(existing);
+        let root_key = cycle_root.unwrap_or_else(|| cache_key.to_owned());
+        if let Some(cap) = self
+            .cur_realm
+            .module_records
+            .get(&root_key)
+            .and_then(|r| r.top_level_capability)
+        {
+            return Ok(Some(cap));
         }
-        self.cur_realm.module_eval_errors.remove(&cache_key);
-
-        // Pre-allocate and register the namespace object before evaluating body
-        // so cyclic imports share the exact same live namespace object.
-        let ns_handle = self
-            .heap
-            .alloc_object(self.cur_realm.object_proto)
-            .map_err(|e| (EvalPhase::Runtime, e))?;
-        self.cur_realm.modules.insert(cache_key.clone(), ns_handle);
-
-        self.cur_realm.module_evaluating.insert(cache_key.clone());
-        let mut deferred_body = false;
-        let res = (|| {
-            if import_type == Some("json") {
-                let parsed = crate::builtins::parse_json_str(self, source)
-                    .map_err(|e| (EvalPhase::Parse, e))?;
-                let _ = self
-                    .heap
-                    .set_property(ns_handle, "default", parsed, &mut self.shapes)
-                    .map_err(|e| (EvalPhase::Runtime, e))?;
-                let mut meta = ModuleExportMeta::default();
-                meta.local_exports
-                    .insert("default".into(), "default".into());
-                self.cur_realm
-                    .module_export_meta
-                    .insert(cache_key.clone(), meta);
-                return Ok(ns_handle);
-            }
-            if import_type == Some("text") {
-                let text_val = self
-                    .heap
-                    .alloc_string(source)
-                    .map_err(|e| (EvalPhase::Runtime, e))?;
-                let _ = self
-                    .heap
-                    .set_property(ns_handle, "default", text_val, &mut self.shapes)
-                    .map_err(|e| (EvalPhase::Runtime, e))?;
-                let mut meta = ModuleExportMeta::default();
-                meta.local_exports
-                    .insert("default".into(), "default".into());
-                self.cur_realm
-                    .module_export_meta
-                    .insert(cache_key.clone(), meta);
-                return Ok(ns_handle);
-            }
-
-            let (entry_pid, meta) = self.get_or_compile_module_cached(source, import_type)?;
-            self.register_module_meta(resolved, &cache_key, &meta);
-
-            let tla_start = tla_pending.as_deref().map_or(0, Vec::len);
-            let (dep_handles, star_reexports) = self.link_module_deps(
-                resolved,
-                &cache_key,
-                ns_handle,
-                &meta,
-                tla_pending.as_deref_mut(),
-            )?;
-
-            let url_val = self
-                .heap
-                .alloc_string(resolved)
-                .map_err(|e| (EvalPhase::Runtime, e))?;
-            let mod_ctx = self
-                .heap
-                .alloc_context(None, 2 + dep_handles.len())
-                .map_err(|e| (EvalPhase::Runtime, e))?;
-            let _ = self
-                .heap
-                .set_context_slot(mod_ctx, 0, JsValue::from_handle(ns_handle));
-            let _ = self.heap.set_context_slot(mod_ctx, 1, url_val);
-            for (i, h) in dep_handles.into_iter().enumerate() {
-                let _ =
-                    self.heap
-                        .set_context_slot(mod_ctx, (2 + i) as u16, JsValue::from_handle(h));
-            }
-
-            let is_async = self
-                .protos
-                .get(entry_pid as usize)
-                .is_some_and(|p| p.is_async);
-            let has_template = source.as_bytes().contains(&b'`');
-
-            // In async mode (start_module / dynamic import()), if any dependency suspended
-            // on an unresolved top-level `await`, defer executing this module's body until
-            // those dependency TLA promises settle so imported live bindings are initialized.
-            if let Some(out) = tla_pending.as_deref_mut()
-                && out.len() > tla_start
-            {
-                let dep_tlas: Vec<(String, Handle)> = out.drain(tla_start..).collect();
-                let cont_p = self
-                    .schedule_deferred_module_body(
-                        resolved.to_owned(),
-                        cache_key.clone(),
-                        ns_handle,
-                        mod_ctx,
-                        entry_pid,
-                        has_template,
-                        is_async,
-                        star_reexports,
-                        dep_tlas,
-                    )
-                    .map_err(|e| (EvalPhase::Runtime, e))?;
-                self.cur_realm
-                    .pending_modules
-                    .pending_tla
-                    .insert(cache_key.clone(), cont_p);
-                out.push((cache_key.clone(), cont_p));
-                deferred_body = true;
-                return Ok(ns_handle);
-            }
-
-            let prev_url = self
-                .cur_realm
-                .current_module_url
-                .replace(resolved.to_owned());
-            let run_res = self.run_script_with_context(entry_pid, Some(mod_ctx), has_template);
-            let drain_res = match &run_res {
-                Ok(completion) => {
-                    // A top-level `await` leaves the body's promise as the completion.
-                    let body = completion
-                        .as_handle()
-                        .filter(|h| is_async && h.kind() == crate::value::HeapKind::Promise);
-                    let root_mark = self.save_roots();
-                    self.push_root(*completion);
-                    let drained = self
-                        .drain_microtasks()
-                        .and_then(|()| self.check_module_body(body));
-                    self.restore_roots(root_mark);
-                    if drained.is_ok()
-                        && let Some(body_h) = body
-                        && self
-                            .heap
-                            .promise(body_h)
-                            .is_some_and(|p| matches!(p.state, PromiseState::Pending))
-                    {
-                        self.cur_realm
-                            .pending_modules
-                            .pending_tla
-                            .insert(cache_key.clone(), body_h);
-                        if let Some(out) = tla_pending.as_deref_mut() {
-                            out.push((cache_key.clone(), body_h));
-                        }
-                    }
-                    drained
-                }
-                Err(_) => Ok(()),
-            };
-            self.cur_realm.current_module_url = prev_url;
-            run_res.map_err(|e| (EvalPhase::Runtime, e))?;
-            drain_res.map_err(|e| (EvalPhase::Runtime, e))?;
-            self.evict_script_cache_over_cap();
-
-            // Post-eval pass for cyclic `export *` re-exports whose dependencies
-            // populated additional keys after linking began.
-            for dep_ns in star_reexports {
-                let keys = self.own_keys(JsValue::from_handle(dep_ns));
-                for key in keys {
-                    if key != "default"
-                        && !is_export_ambiguous(
-                            &self.cur_realm.module_export_meta,
-                            &cache_key,
-                            &key,
-                        )
-                        && self
-                            .heap
-                            .get_own_property(ns_handle, &key, &self.shapes)
-                            .is_none()
-                    {
-                        self.define_reexport_getter(ns_handle, dep_ns, &key, &key)
-                            .map_err(|e| (EvalPhase::Runtime, e))?;
-                    }
-                }
-            }
-
-            Ok(ns_handle)
-        })();
-        if !deferred_body {
-            self.cur_realm.module_evaluating.remove(&cache_key);
+        let cap = self.heap.alloc_promise()?;
+        if let Some(root_rec) = self.cur_realm.module_records.get_mut(&root_key) {
+            root_rec.top_level_capability = Some(cap);
         }
-        self.cur_realm
-            .pending_modules
-            .deferred_sources
-            .remove(&(resolved.to_owned(), import_type.map(str::to_owned)));
-        if let Err((phase, ref err)) = res {
-            if phase == EvalPhase::Runtime && !matches!(err, EcmaError::Timeout) {
-                let exc_val = self.pending_exception;
-                if let Some(h) = exc_val.and_then(JsValue::as_handle) {
-                    self.cur_realm
-                        .modules
-                        .insert(format!("{cache_key}\0eval_err"), h);
-                }
-                self.cur_realm
-                    .module_eval_errors
-                    .insert(cache_key.clone(), (err.clone(), exc_val));
-            } else {
-                self.cur_realm.module_export_meta.remove(&cache_key);
-                self.cur_realm.modules.remove(&cache_key);
-            }
-        }
-        res
+        Ok(Some(cap))
     }
 
-    /// Schedules a module's body execution to run after all in-flight top-level `await`
-    /// dependency promises in `dep_tlas` settle, returning a continuation promise representing
-    /// completion of this module's body and post-eval `export *` pass.
-    #[allow(clippy::too_many_arguments)]
-    fn schedule_deferred_module_body(
+    /// Attaches a waiter promise to a single evaluation capability promise.
+    fn attach_eval_capability_waiter(
         &mut self,
-        resolved: String,
-        cache_key: String,
-        ns_handle: Handle,
-        mod_ctx: Handle,
-        entry_pid: u32,
-        has_template: bool,
-        is_async: bool,
-        star_reexports: Vec<Handle>,
-        dep_tlas: Vec<(String, Handle)>,
-    ) -> EcmaResult<Handle> {
-        let cont_p = self.heap.alloc_promise()?;
-        let remaining = Rc::new(Cell::new(dep_tlas.len()));
-        let rejected = Rc::new(Cell::new(false));
-        let mut roots = vec![
-            JsValue::from_handle(cont_p),
-            JsValue::from_handle(ns_handle),
-            JsValue::from_handle(mod_ctx),
+        waiter_promise: Handle,
+        ns_proxy: Handle,
+        eval_cap: Handle,
+    ) -> EcmaResult<()> {
+        let roots = [
+            JsValue::from_handle(waiter_promise),
+            JsValue::from_handle(ns_proxy),
         ];
-        for &h in &star_reexports {
-            roots.push(JsValue::from_handle(h));
-        }
+        let on_fulfilled = self.alloc_host_method_rooted(
+            Box::new(move |vm, _this, _args| {
+                vm.fulfill_promise(waiter_promise, JsValue::from_handle(ns_proxy));
+                Ok(JsValue::undefined())
+            }),
+            &roots,
+        )?;
+        let on_rejected = self.alloc_host_method_rooted(
+            Box::new(move |vm, _this, args| {
+                let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+                vm.reject_promise(waiter_promise, reason);
+                Ok(JsValue::undefined())
+            }),
+            &[JsValue::from_handle(waiter_promise)],
+        )?;
+        let _ = self.promise_then(eval_cap, Some(on_fulfilled), Some(on_rejected))?;
+        Ok(())
+    }
 
-        for (dep_cache_key, dep_promise) in dep_tlas {
+    /// Attaches a waiter promise to multiple evaluation capability promises (e.g. `import defer`).
+    fn attach_eval_capabilities_waiter(
+        &mut self,
+        waiter_promise: Handle,
+        ns_proxy: Handle,
+        eval_caps: Vec<Handle>,
+    ) -> EcmaResult<()> {
+        let remaining = Rc::new(Cell::new(eval_caps.len()));
+        let rejected = Rc::new(Cell::new(false));
+        let roots = [
+            JsValue::from_handle(waiter_promise),
+            JsValue::from_handle(ns_proxy),
+        ];
+        for eval_cap in eval_caps {
             let rem = Rc::clone(&remaining);
             let rej = Rc::clone(&rejected);
-            let key_ful = dep_cache_key.clone();
-            let r = resolved.clone();
-            let ck = cache_key.clone();
-            let stars = star_reexports.clone();
             let on_fulfilled = self.alloc_host_method_rooted(
                 Box::new(move |vm, _this, _args| {
-                    vm.cur_realm.pending_modules.pending_tla.remove(&key_ful);
                     if rej.get() {
                         return Ok(JsValue::undefined());
                     }
                     let left = rem.get().saturating_sub(1);
                     rem.set(left);
-                    if left > 0 {
-                        return Ok(JsValue::undefined());
+                    if left == 0 {
+                        vm.fulfill_promise(waiter_promise, JsValue::from_handle(ns_proxy));
                     }
-                    let prev_url = vm.cur_realm.current_module_url.replace(r.clone());
-                    let run_res =
-                        vm.run_script_with_context(entry_pid, Some(mod_ctx), has_template);
-                    vm.cur_realm.current_module_url = prev_url;
-                    let completion = match run_res {
-                        Ok(c) => c,
-                        Err(err) => {
-                            if matches!(err, EcmaError::Timeout) {
-                                vm.cur_realm.module_evaluating.remove(&ck);
-                                vm.cur_realm.pending_modules.pending_tla.remove(&ck);
-                                return Err(err);
-                            }
-                            let reason = vm
-                                .pending_exception
-                                .take()
-                                .or_else(|| vm.error_to_js_value(&err).ok())
-                                .unwrap_or_else(JsValue::undefined);
-                            if let Some(h) = reason.as_handle() {
-                                vm.cur_realm.modules.insert(format!("{ck}\0eval_err"), h);
-                            }
-                            vm.cur_realm
-                                .module_eval_errors
-                                .insert(ck.clone(), (err, Some(reason)));
-                            vm.cur_realm.module_evaluating.remove(&ck);
-                            vm.cur_realm.pending_modules.pending_tla.remove(&ck);
-                            vm.reject_promise(cont_p, reason);
-                            return Ok(JsValue::undefined());
-                        }
-                    };
-                    let body = completion
-                        .as_handle()
-                        .filter(|h| is_async && h.kind() == HeapKind::Promise);
-                    if let Some(body_h) = body {
-                        let body_state = vm.heap.promise(body_h).map(|p| p.state.clone());
-                        match body_state {
-                            Some(PromiseState::Pending) => {
-                                let ck_f = ck.clone();
-                                let stars_f = stars.clone();
-                                let mut inner_roots = vec![
-                                    JsValue::from_handle(cont_p),
-                                    JsValue::from_handle(ns_handle),
-                                ];
-                                for &h in &stars_f {
-                                    inner_roots.push(JsValue::from_handle(h));
-                                }
-                                let body_ok = vm.alloc_host_method_rooted(
-                                    Box::new(move |vm, _this, _args| {
-                                        for &dep_ns in &stars_f {
-                                            let keys = vm.own_keys(JsValue::from_handle(dep_ns));
-                                            for key in keys {
-                                                if key != "default"
-                                                    && !is_export_ambiguous(
-                                                        &vm.cur_realm.module_export_meta,
-                                                        &ck_f,
-                                                        &key,
-                                                    )
-                                                    && vm
-                                                        .heap
-                                                        .get_own_property(
-                                                            ns_handle, &key, &vm.shapes,
-                                                        )
-                                                        .is_none()
-                                                {
-                                                    let _ = vm.define_reexport_getter(
-                                                        ns_handle, dep_ns, &key, &key,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        vm.cur_realm.module_evaluating.remove(&ck_f);
-                                        vm.cur_realm.pending_modules.pending_tla.remove(&ck_f);
-                                        vm.fulfill_promise(cont_p, JsValue::from_handle(ns_handle));
-                                        Ok(JsValue::undefined())
-                                    }),
-                                    &inner_roots,
-                                )?;
-                                let ck_r = ck.clone();
-                                let body_err = vm.alloc_host_method_rooted(
-                                    Box::new(move |vm, _this, args| {
-                                        let reason = args
-                                            .first()
-                                            .copied()
-                                            .unwrap_or_else(JsValue::undefined);
-                                        let err_msg =
-                                            crate::builtins::format_error_object(vm, reason)
-                                                .unwrap_or_else(|| vm.format_value(reason));
-                                        if let Some(h) = reason.as_handle() {
-                                            vm.cur_realm
-                                                .modules
-                                                .insert(format!("{ck_r}\0eval_err"), h);
-                                        }
-                                        vm.cur_realm.module_eval_errors.insert(
-                                            ck_r.clone(),
-                                            (EcmaError::Thrown(err_msg), Some(reason)),
-                                        );
-                                        vm.cur_realm.module_evaluating.remove(&ck_r);
-                                        vm.cur_realm.pending_modules.pending_tla.remove(&ck_r);
-                                        vm.reject_promise(cont_p, reason);
-                                        Ok(JsValue::undefined())
-                                    }),
-                                    &[JsValue::from_handle(cont_p)],
-                                )?;
-                                let _ = vm.promise_then(body_h, Some(body_ok), Some(body_err))?;
-                                return Ok(JsValue::undefined());
-                            }
-                            Some(PromiseState::Rejected(reason)) => {
-                                vm.unhandled_rejections.retain(|(h, _)| *h != body_h);
-                                let err_msg = crate::builtins::format_error_object(vm, reason)
-                                    .unwrap_or_else(|| vm.format_value(reason));
-                                if let Some(h) = reason.as_handle() {
-                                    vm.cur_realm.modules.insert(format!("{ck}\0eval_err"), h);
-                                }
-                                vm.cur_realm
-                                    .module_eval_errors
-                                    .insert(ck.clone(), (EcmaError::Thrown(err_msg), Some(reason)));
-                                vm.cur_realm.module_evaluating.remove(&ck);
-                                vm.cur_realm.pending_modules.pending_tla.remove(&ck);
-                                vm.reject_promise(cont_p, reason);
-                                return Ok(JsValue::undefined());
-                            }
-                            _ => {}
-                        }
-                    }
-                    for &dep_ns in &stars {
-                        let keys = vm.own_keys(JsValue::from_handle(dep_ns));
-                        for key in keys {
-                            if key != "default"
-                                && !is_export_ambiguous(&vm.cur_realm.module_export_meta, &ck, &key)
-                                && vm
-                                    .heap
-                                    .get_own_property(ns_handle, &key, &vm.shapes)
-                                    .is_none()
-                            {
-                                let _ = vm.define_reexport_getter(ns_handle, dep_ns, &key, &key);
-                            }
-                        }
-                    }
-                    vm.cur_realm.module_evaluating.remove(&ck);
-                    vm.cur_realm.pending_modules.pending_tla.remove(&ck);
-                    vm.fulfill_promise(cont_p, JsValue::from_handle(ns_handle));
                     Ok(JsValue::undefined())
                 }),
                 &roots,
             )?;
-
             let rej_flag = Rc::clone(&rejected);
-            let ck_err = cache_key.clone();
             let on_rejected = self.alloc_host_method_rooted(
                 Box::new(move |vm, _this, args| {
-                    vm.cur_realm
-                        .pending_modules
-                        .pending_tla
-                        .remove(&dep_cache_key);
                     let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-                    let err_msg = crate::builtins::format_error_object(vm, reason)
-                        .unwrap_or_else(|| vm.format_value(reason));
-                    if let Some(h) = reason.as_handle() {
-                        vm.cur_realm
-                            .modules
-                            .insert(format!("{dep_cache_key}\0eval_err"), h);
-                    }
-                    vm.cur_realm
-                        .module_eval_errors
-                        .entry(dep_cache_key.clone())
-                        .or_insert((EcmaError::Thrown(err_msg), Some(reason)));
                     if !rej_flag.get() {
                         rej_flag.set(true);
-                        vm.cur_realm.module_evaluating.remove(&ck_err);
-                        vm.cur_realm.pending_modules.pending_tla.remove(&ck_err);
-                        vm.reject_promise(cont_p, reason);
+                        vm.reject_promise(waiter_promise, reason);
                     }
                     Ok(JsValue::undefined())
                 }),
-                &[JsValue::from_handle(cont_p)],
+                &[JsValue::from_handle(waiter_promise)],
             )?;
-
-            let _ = self.promise_then(dep_promise, Some(on_fulfilled), Some(on_rejected))?;
+            let _ = self.promise_then(eval_cap, Some(on_fulfilled), Some(on_rejected))?;
         }
-        Ok(cont_p)
+        Ok(())
+    }
+
+    /// Phase A (ECMA-262 §16.2.1.5.1 `Link`): iteratively discovers, compiles, registers
+    /// metadata for, validates bindings of, and allocates module contexts for all reachable
+    /// unlinked modules starting from `root_resolved`. Rolls back all newly added records on
+    /// any link/syntax/resolution error so no module body runs and the error is never cached.
+    fn link_module_graph(
+        &mut self,
+        root_resolved: &str,
+        root_source: &str,
+        root_import_type: Option<&str>,
+    ) -> Result<(), (EvalPhase, EcmaError)> {
+        struct LinkedJsNode {
+            cache_key: String,
+            resolved: String,
+            entry_pid: u32,
+            has_template: bool,
+            meta: Arc<ModuleStaticMeta>,
+            ns_handle: Handle,
+            dep_keys: Vec<Option<String>>,
+            eval_deps: Vec<String>,
+            deferred_proxies: Vec<(usize, Handle)>,
+        }
+
+        let root_cache_key = module_cache_key(root_resolved, root_import_type);
+        let mut newly_added: Vec<String> = Vec::new();
+        let mut newly_linked_js: Vec<LinkedJsNode> = Vec::new();
+        let mut discovered: FxHashSet<String> = FxHashSet::default();
+        let mut stack: Vec<(String, Option<String>, Option<String>)> = vec![(
+            root_resolved.to_owned(),
+            root_import_type.map(str::to_owned),
+            Some(root_source.to_owned()),
+        )];
+
+        let link_res: Result<(), (EvalPhase, EcmaError)> = (|| {
+            // Pass 1: Iterative DFS discovery, compilation, and ModuleExportMeta registration.
+            while let Some((resolved, import_type, known_source)) = stack.pop() {
+                let cache_key = module_cache_key(&resolved, import_type.as_deref());
+                if !discovered.insert(cache_key.clone()) {
+                    continue;
+                }
+                if self.cur_realm.module_eval_errors.contains_key(&cache_key)
+                    || self.cur_realm.modules.contains_key(&cache_key)
+                {
+                    continue;
+                }
+                let is_root = cache_key == root_cache_key;
+
+                let ns_handle = self
+                    .heap
+                    .alloc_object(self.cur_realm.object_proto)
+                    .map_err(|e| (EvalPhase::Runtime, e))?;
+                self.cur_realm.modules.insert(cache_key.clone(), ns_handle);
+                newly_added.push(cache_key.clone());
+
+                let source = if let Some(s) = known_source {
+                    s
+                } else if let Some(s) = self.get_loaded_source(&resolved, import_type.as_deref()) {
+                    s
+                } else {
+                    self.request_module_source_sync(&resolved, import_type.as_deref())
+                        .map_err(|e| (EvalPhase::Resolution, e))?
+                };
+
+                if import_type.as_deref() == Some("json") {
+                    let parsed = crate::builtins::parse_json_str(self, &source)
+                        .map_err(|e| (EvalPhase::Parse, e))?;
+                    let _ = self
+                        .heap
+                        .set_property(ns_handle, "default", parsed, &mut self.shapes)
+                        .map_err(|e| (EvalPhase::Runtime, e))?;
+                    let mut meta = ModuleExportMeta::default();
+                    meta.local_exports
+                        .insert("default".into(), "default".into());
+                    self.cur_realm
+                        .module_export_meta
+                        .insert(cache_key.clone(), meta);
+                    self.cur_realm.module_records.insert(
+                        cache_key,
+                        ModuleEvalRecord {
+                            status: ModuleEvalStatus::Evaluated,
+                            resolved,
+                            entry_pid: 0,
+                            mod_ctx: None,
+                            has_template: false,
+                            has_tla: false,
+                            deps: Vec::new(),
+                            star_reexports: Vec::new(),
+                            ns_handle,
+                            dfs_index: 0,
+                            dfs_ancestor_index: 0,
+                            cycle_root: None,
+                            pending_async_deps: 0,
+                            async_eval_order: None,
+                            async_parent_modules: Vec::new(),
+                            top_level_capability: None,
+                        },
+                    );
+                    continue;
+                }
+                if import_type.as_deref() == Some("text") {
+                    let text_val = self
+                        .heap
+                        .alloc_string(&source)
+                        .map_err(|e| (EvalPhase::Runtime, e))?;
+                    let _ = self
+                        .heap
+                        .set_property(ns_handle, "default", text_val, &mut self.shapes)
+                        .map_err(|e| (EvalPhase::Runtime, e))?;
+                    let mut meta = ModuleExportMeta::default();
+                    meta.local_exports
+                        .insert("default".into(), "default".into());
+                    self.cur_realm
+                        .module_export_meta
+                        .insert(cache_key.clone(), meta);
+                    self.cur_realm.module_records.insert(
+                        cache_key,
+                        ModuleEvalRecord {
+                            status: ModuleEvalStatus::Evaluated,
+                            resolved,
+                            entry_pid: 0,
+                            mod_ctx: None,
+                            has_template: false,
+                            has_tla: false,
+                            deps: Vec::new(),
+                            star_reexports: Vec::new(),
+                            ns_handle,
+                            dfs_index: 0,
+                            dfs_ancestor_index: 0,
+                            cycle_root: None,
+                            pending_async_deps: 0,
+                            async_eval_order: None,
+                            async_parent_modules: Vec::new(),
+                            top_level_capability: None,
+                        },
+                    );
+                    continue;
+                }
+
+                let (entry_pid, meta) = self
+                    .get_or_compile_module_cached(&source, import_type.as_deref())
+                    .map_err(|(phase, e)| {
+                        let phase = if !is_root && phase == EvalPhase::Parse {
+                            EvalPhase::Resolution
+                        } else {
+                            phase
+                        };
+                        (phase, e)
+                    })?;
+                self.register_module_meta(&resolved, &cache_key, &meta);
+                let has_template = source.as_bytes().contains(&b'`');
+                let has_tla = meta.has_top_level_await;
+
+                self.cur_realm.module_records.insert(
+                    cache_key.clone(),
+                    ModuleEvalRecord {
+                        status: ModuleEvalStatus::Unlinked,
+                        resolved: resolved.clone(),
+                        entry_pid,
+                        mod_ctx: None,
+                        has_template,
+                        has_tla,
+                        deps: Vec::new(),
+                        star_reexports: Vec::new(),
+                        ns_handle,
+                        dfs_index: 0,
+                        dfs_ancestor_index: 0,
+                        cycle_root: None,
+                        pending_async_deps: 0,
+                        async_eval_order: None,
+                        async_parent_modules: Vec::new(),
+                        top_level_capability: None,
+                    },
+                );
+
+                let mut dep_keys: Vec<Option<String>> = Vec::with_capacity(meta.dep_order.len());
+                let mut eval_deps: Vec<String> = Vec::new();
+                let mut deferred_proxies: Vec<(usize, Handle)> = Vec::new();
+                let mut child_to_push: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+
+                for entry in &meta.dep_order {
+                    match *entry {
+                        ModuleDepOrder::Import(idx) => {
+                            let imp = &meta.imports[idx];
+                            if imp.source_phase {
+                                return Err((
+                                    EvalPhase::Resolution,
+                                    EcmaError::SyntaxError(format!(
+                                        "Source phase import is not supported for module '{}'",
+                                        imp.source
+                                    )),
+                                ));
+                            }
+                            if imp.deferred {
+                                let (dep_resolved, dep_ns) = self.resolve_and_defer_module(
+                                    &imp.source,
+                                    &resolved,
+                                    imp.import_type.as_deref(),
+                                    true,
+                                )?;
+                                deferred_proxies.push((idx, dep_ns));
+                                dep_keys.push(None);
+                                if imp.import_type.is_none() {
+                                    let mut seen = HashSet::new();
+                                    let mut async_deps = Vec::new();
+                                    self.gather_async_transitive_deps_inner(
+                                        &dep_resolved,
+                                        &mut seen,
+                                        &mut async_deps,
+                                        true,
+                                    )
+                                    .map_err(|e| (EvalPhase::Resolution, e))?;
+                                    for (tla_url, tla_src) in async_deps {
+                                        let tla_key = module_cache_key(&tla_url, None);
+                                        eval_deps.push(tla_key);
+                                        child_to_push.push((tla_url, None, Some(tla_src)));
+                                    }
+                                }
+                                continue;
+                            }
+                            let child_url = {
+                                let Some(loader) = self.module_loader.as_ref() else {
+                                    return Err((
+                                        EvalPhase::Resolution,
+                                        EcmaError::TypeError(format!(
+                                            "No ModuleLoader registered to resolve '{}'",
+                                            imp.source
+                                        )),
+                                    ));
+                                };
+                                loader
+                                    .resolve(&imp.source, &resolved)
+                                    .map_err(|e| (EvalPhase::Resolution, e))?
+                            };
+                            let child_key =
+                                module_cache_key(&child_url, imp.import_type.as_deref());
+                            dep_keys.push(Some(child_key.clone()));
+                            eval_deps.push(child_key);
+                            child_to_push.push((child_url, imp.import_type.clone(), None));
+                        }
+                        ModuleDepOrder::Reexport(idx) => {
+                            let (src, imp_type): (&str, Option<&str>) = match &meta.reexports[idx] {
+                                ModuleReexportMeta::Named {
+                                    source,
+                                    import_type,
+                                    ..
+                                }
+                                | ModuleReexportMeta::All {
+                                    source,
+                                    import_type,
+                                    ..
+                                } => (source, import_type.as_deref()),
+                            };
+                            let child_url = {
+                                let Some(loader) = self.module_loader.as_ref() else {
+                                    return Err((
+                                        EvalPhase::Resolution,
+                                        EcmaError::TypeError(format!(
+                                            "No ModuleLoader registered to resolve '{src}'"
+                                        )),
+                                    ));
+                                };
+                                loader
+                                    .resolve(src, &resolved)
+                                    .map_err(|e| (EvalPhase::Resolution, e))?
+                            };
+                            let child_key = module_cache_key(&child_url, imp_type);
+                            dep_keys.push(Some(child_key.clone()));
+                            eval_deps.push(child_key);
+                            child_to_push.push((child_url, imp_type.map(str::to_owned), None));
+                        }
+                    }
+                }
+
+                for child in child_to_push.into_iter().rev() {
+                    stack.push(child);
+                }
+
+                newly_linked_js.push(LinkedJsNode {
+                    cache_key,
+                    resolved,
+                    entry_pid,
+                    has_template,
+                    meta,
+                    ns_handle,
+                    dep_keys,
+                    eval_deps,
+                    deferred_proxies,
+                });
+            }
+
+            // Pass 2: Validate all imported/re-exported bindings, create namespaces,
+            // define re-export getters, allocate mod_ctx, and transition to Linked.
+            for node in newly_linked_js {
+                let mut raw_deps: Vec<Option<Handle>> = vec![None; node.meta.imports.len()];
+                let mut proxy_deps: Vec<Option<Handle>> = vec![None; node.meta.imports.len()];
+                for (idx, dep_ns) in node.deferred_proxies {
+                    proxy_deps[idx] = Some(dep_ns);
+                }
+                let mut star_reexports: Vec<Handle> = Vec::new();
+
+                for (entry, dep_key_opt) in node.meta.dep_order.iter().zip(node.dep_keys.iter()) {
+                    let Some(dep_cache_key) = dep_key_opt.as_deref() else {
+                        continue;
+                    };
+                    let Some(dep_ns) = self.cur_realm.modules.get(dep_cache_key).copied() else {
+                        continue;
+                    };
+                    match *entry {
+                        ModuleDepOrder::Import(idx) => {
+                            let imp = &node.meta.imports[idx];
+                            raw_deps[idx] = Some(dep_ns);
+                            if imp.default_binding.is_some() {
+                                resolve_export_checked(
+                                    &self.cur_realm.module_export_meta,
+                                    dep_cache_key,
+                                    "default",
+                                    &imp.source,
+                                )?;
+                            }
+                            if imp.namespace_binding.is_some() {
+                                let dep_ns_obj = self
+                                    .get_or_alloc_module_namespace(dep_cache_key, dep_ns)
+                                    .map_err(|e| (EvalPhase::Resolution, e))?;
+                                proxy_deps[idx] = Some(dep_ns_obj);
+                            }
+                            for (_, imported) in &imp.named {
+                                resolve_export_checked(
+                                    &self.cur_realm.module_export_meta,
+                                    dep_cache_key,
+                                    imported,
+                                    &imp.source,
+                                )?;
+                            }
+                        }
+                        ModuleDepOrder::Reexport(idx) => match &node.meta.reexports[idx] {
+                            ModuleReexportMeta::Named { source, specs, .. } => {
+                                for (local, exported) in specs {
+                                    resolve_export_checked(
+                                        &self.cur_realm.module_export_meta,
+                                        &node.cache_key,
+                                        exported,
+                                        source,
+                                    )?;
+                                    self.define_reexport_getter(
+                                        node.ns_handle,
+                                        dep_ns,
+                                        exported,
+                                        local,
+                                    )
+                                    .map_err(|e| (EvalPhase::Resolution, e))?;
+                                }
+                            }
+                            ModuleReexportMeta::All { namespace, .. } => {
+                                if let Some(alias) = namespace {
+                                    let dep_ns_obj = self
+                                        .get_or_alloc_module_namespace(dep_cache_key, dep_ns)
+                                        .map_err(|e| (EvalPhase::Resolution, e))?;
+                                    let _ = self
+                                        .heap
+                                        .set_property(
+                                            node.ns_handle,
+                                            alias,
+                                            JsValue::from_handle(dep_ns_obj),
+                                            &mut self.shapes,
+                                        )
+                                        .map_err(|e| (EvalPhase::Resolution, e))?;
+                                } else {
+                                    star_reexports.push(dep_ns);
+                                    let keys = self.own_keys(JsValue::from_handle(dep_ns));
+                                    for key in keys {
+                                        if key != "default"
+                                            && !is_export_ambiguous(
+                                                &self.cur_realm.module_export_meta,
+                                                &node.cache_key,
+                                                &key,
+                                            )
+                                        {
+                                            self.define_reexport_getter(
+                                                node.ns_handle,
+                                                dep_ns,
+                                                &key,
+                                                &key,
+                                            )
+                                            .map_err(|e| (EvalPhase::Resolution, e))?;
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+
+                let mut dep_handles = Vec::with_capacity(node.meta.dep_slots.len());
+                for &(imp_idx, is_ns) in &node.meta.dep_slots {
+                    let h = if is_ns {
+                        proxy_deps[imp_idx].unwrap_or(node.ns_handle)
+                    } else {
+                        raw_deps[imp_idx].unwrap_or(node.ns_handle)
+                    };
+                    dep_handles.push(h);
+                }
+
+                let url_val = self
+                    .heap
+                    .alloc_string(&node.resolved)
+                    .map_err(|e| (EvalPhase::Runtime, e))?;
+                let mod_ctx = self
+                    .heap
+                    .alloc_context(None, 2 + dep_handles.len())
+                    .map_err(|e| (EvalPhase::Runtime, e))?;
+                let _ =
+                    self.heap
+                        .set_context_slot(mod_ctx, 0, JsValue::from_handle(node.ns_handle));
+                let _ = self.heap.set_context_slot(mod_ctx, 1, url_val);
+                for (i, h) in dep_handles.into_iter().enumerate() {
+                    let _ = self.heap.set_context_slot(
+                        mod_ctx,
+                        (2 + i) as u16,
+                        JsValue::from_handle(h),
+                    );
+                }
+
+                if let Some(rec) = self.cur_realm.module_records.get_mut(&node.cache_key) {
+                    rec.status = ModuleEvalStatus::Linked;
+                    rec.entry_pid = node.entry_pid;
+                    rec.mod_ctx = Some(mod_ctx);
+                    rec.has_template = node.has_template;
+                    rec.deps = node.eval_deps;
+                    rec.star_reexports = star_reexports;
+                }
+            }
+            Ok(())
+        })();
+
+        if link_res.is_err() {
+            for ck in newly_added {
+                self.cur_realm.module_records.remove(&ck);
+                self.cur_realm.module_export_meta.remove(&ck);
+                self.cur_realm.modules.remove(&ck);
+                self.cur_realm.modules.remove(&format!("{ck}\0ns"));
+            }
+        }
+        link_res
+    }
+
+    /// Phase B (ECMA-262 §16.2.1.5.2 `InnerModuleEvaluation`): completely iterative evaluation
+    /// using an explicit `Vec<EvalFrame>` stack and Tarjan SCC detection. Zero Rust recursion
+    /// and zero `drain_microtasks()` calls.
+    ///
+    /// Returns `Ok(Some(cap))` if the root SCC is evaluating asynchronously, or `Ok(None)` if
+    /// the entire graph evaluated synchronously.
+    fn evaluate_module_graph(
+        &mut self,
+        root_key: &str,
+    ) -> Result<Option<Handle>, (EvalPhase, EcmaError)> {
+        struct EvalFrame {
+            cache_key: String,
+            dep_idx: usize,
+            waiting_dep: Option<String>,
+        }
+
+        if let Some((err, exc_val)) = self.get_module_eval_error(root_key) {
+            if let Some(v) = exc_val {
+                self.pending_exception = Some(v);
+            }
+            return Err((EvalPhase::Runtime, err));
+        }
+
+        let Some(root_status) = self
+            .cur_realm
+            .module_records
+            .get(root_key)
+            .map(|r| r.status)
+        else {
+            return Ok(None);
+        };
+        match root_status {
+            ModuleEvalStatus::Evaluated => return Ok(None),
+            ModuleEvalStatus::EvaluatingAsync => {
+                return self
+                    .get_or_alloc_cycle_capability(root_key)
+                    .map_err(|e| (EvalPhase::Runtime, e));
+            }
+            ModuleEvalStatus::Evaluating | ModuleEvalStatus::Unlinked => return Ok(None),
+            ModuleEvalStatus::Linked => {}
+        }
+
+        let mut dfs_stack: Vec<String> = Vec::new();
+        let mut dfs_index: u32 = 0;
+
+        if let Some(rec) = self.cur_realm.module_records.get_mut(root_key) {
+            rec.status = ModuleEvalStatus::Evaluating;
+            rec.dfs_index = dfs_index;
+            rec.dfs_ancestor_index = dfs_index;
+            rec.pending_async_deps = 0;
+        }
+        dfs_index = dfs_index.wrapping_add(1);
+        dfs_stack.push(root_key.to_owned());
+
+        let mut frames: Vec<EvalFrame> = vec![EvalFrame {
+            cache_key: root_key.to_owned(),
+            dep_idx: 0,
+            waiting_dep: None,
+        }];
+
+        while let Some(frame) = frames.last_mut() {
+            // Handle return from a child dependency frame.
+            if let Some(dep_key) = frame.waiting_dep.take() {
+                let caller_key = frame.cache_key.clone();
+                let caller_status = self
+                    .cur_realm
+                    .module_records
+                    .get(&caller_key)
+                    .map(|r| r.status);
+                if caller_status == Some(ModuleEvalStatus::Evaluating) {
+                    let (dep_ancestor, dep_cycle_root, dep_status) = self
+                        .cur_realm
+                        .module_records
+                        .get(&dep_key)
+                        .map(|r| {
+                            (
+                                r.dfs_ancestor_index,
+                                r.cycle_root.clone().unwrap_or_else(|| dep_key.clone()),
+                                r.status,
+                            )
+                        })
+                        .unwrap_or((u32::MAX, dep_key.clone(), ModuleEvalStatus::Evaluated));
+
+                    if let Some(caller_rec) = self.cur_realm.module_records.get_mut(&caller_key) {
+                        caller_rec.dfs_ancestor_index =
+                            caller_rec.dfs_ancestor_index.min(dep_ancestor);
+                    }
+
+                    let eff_key = if dep_status == ModuleEvalStatus::EvaluatingAsync {
+                        dep_cycle_root
+                    } else {
+                        dep_key.clone()
+                    };
+                    let eff_is_pending_async = self
+                        .cur_realm
+                        .module_records
+                        .get(&eff_key)
+                        .is_some_and(|r| {
+                            r.status != ModuleEvalStatus::Evaluated && r.async_eval_order.is_some()
+                        });
+                    if eff_is_pending_async {
+                        let already_parent = self
+                            .cur_realm
+                            .module_records
+                            .get(&eff_key)
+                            .is_some_and(|r| r.async_parent_modules.contains(&caller_key));
+                        if !already_parent {
+                            if let Some(eff_rec) = self.cur_realm.module_records.get_mut(&eff_key) {
+                                eff_rec.async_parent_modules.push(caller_key.clone());
+                            }
+                            if let Some(caller_rec) =
+                                self.cur_realm.module_records.get_mut(&caller_key)
+                            {
+                                caller_rec.pending_async_deps += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let cur_key = frame.cache_key.clone();
+            let next_dep = self
+                .cur_realm
+                .module_records
+                .get(&cur_key)
+                .and_then(|r| r.deps.get(frame.dep_idx).cloned());
+
+            if let Some(dep_key) = next_dep {
+                frame.dep_idx += 1;
+                let dep_status = self
+                    .cur_realm
+                    .module_records
+                    .get(&dep_key)
+                    .map(|r| r.status);
+                match dep_status {
+                    None | Some(ModuleEvalStatus::Evaluated) => {
+                        if let Some((err, exc_val)) = self.get_module_eval_error(&dep_key) {
+                            if let Some(v) = exc_val {
+                                self.pending_exception = Some(v);
+                            }
+                            self.fail_dfs_stack(&mut dfs_stack, &err, exc_val);
+                            return Err((EvalPhase::Runtime, err));
+                        }
+                        continue;
+                    }
+                    Some(ModuleEvalStatus::EvaluatingAsync) => {
+                        let dep_cycle_root = self
+                            .cur_realm
+                            .module_records
+                            .get(&dep_key)
+                            .and_then(|r| r.cycle_root.clone())
+                            .unwrap_or_else(|| dep_key.clone());
+                        let eff_is_async = self
+                            .cur_realm
+                            .module_records
+                            .get(&dep_cycle_root)
+                            .is_some_and(|r| r.status == ModuleEvalStatus::EvaluatingAsync);
+                        if eff_is_async {
+                            let already_parent = self
+                                .cur_realm
+                                .module_records
+                                .get(&dep_cycle_root)
+                                .is_some_and(|r| r.async_parent_modules.contains(&cur_key));
+                            if !already_parent {
+                                if let Some(eff_rec) =
+                                    self.cur_realm.module_records.get_mut(&dep_cycle_root)
+                                {
+                                    eff_rec.async_parent_modules.push(cur_key.clone());
+                                }
+                                if let Some(caller_rec) =
+                                    self.cur_realm.module_records.get_mut(&cur_key)
+                                {
+                                    caller_rec.pending_async_deps += 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Some(ModuleEvalStatus::Evaluating) => {
+                        let (dep_dfs_idx, dep_is_async) = self
+                            .cur_realm
+                            .module_records
+                            .get(&dep_key)
+                            .map_or((u32::MAX, false), |r| {
+                                (r.dfs_index, r.async_eval_order.is_some())
+                            });
+                        if let Some(caller_rec) = self.cur_realm.module_records.get_mut(&cur_key) {
+                            caller_rec.dfs_ancestor_index =
+                                caller_rec.dfs_ancestor_index.min(dep_dfs_idx);
+                        }
+                        if dep_is_async {
+                            let already_parent = self
+                                .cur_realm
+                                .module_records
+                                .get(&dep_key)
+                                .is_some_and(|r| r.async_parent_modules.contains(&cur_key));
+                            if !already_parent {
+                                if let Some(dep_rec) =
+                                    self.cur_realm.module_records.get_mut(&dep_key)
+                                {
+                                    dep_rec.async_parent_modules.push(cur_key.clone());
+                                }
+                                if let Some(caller_rec) =
+                                    self.cur_realm.module_records.get_mut(&cur_key)
+                                {
+                                    caller_rec.pending_async_deps += 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Some(ModuleEvalStatus::Linked) => {
+                        if let Some(dep_rec) = self.cur_realm.module_records.get_mut(&dep_key) {
+                            dep_rec.status = ModuleEvalStatus::Evaluating;
+                            dep_rec.dfs_index = dfs_index;
+                            dep_rec.dfs_ancestor_index = dfs_index;
+                            dep_rec.pending_async_deps = 0;
+                        }
+                        dfs_index = dfs_index.wrapping_add(1);
+                        dfs_stack.push(dep_key.clone());
+                        frame.waiting_dep = Some(dep_key.clone());
+                        frames.push(EvalFrame {
+                            cache_key: dep_key,
+                            dep_idx: 0,
+                            waiting_dep: None,
+                        });
+                        continue;
+                    }
+                    Some(ModuleEvalStatus::Unlinked) => continue,
+                }
+            }
+
+            // All deps of cur_key visited: pop frame and execute module body.
+            frames.pop();
+            let Some((pending_async_deps, has_tla, cur_dfs_idx, cur_dfs_ancestor)) =
+                self.cur_realm.module_records.get(&cur_key).map(|r| {
+                    (
+                        r.pending_async_deps,
+                        r.has_tla,
+                        r.dfs_index,
+                        r.dfs_ancestor_index,
+                    )
+                })
+            else {
+                continue;
+            };
+
+            if pending_async_deps > 0 || has_tla {
+                let order = self.cur_realm.next_async_eval_order;
+                self.cur_realm.next_async_eval_order = order.wrapping_add(1);
+                if let Some(rec) = self.cur_realm.module_records.get_mut(&cur_key) {
+                    rec.async_eval_order = Some(order);
+                }
+                if pending_async_deps == 0 {
+                    self.execute_async_module(&cur_key)
+                        .map_err(|e| (EvalPhase::Runtime, e))?;
+                }
+            } else if let Err(err) = self.execute_sync_module(&cur_key) {
+                if matches!(err, EcmaError::Timeout) {
+                    return Err((EvalPhase::Runtime, err));
+                }
+                let exc_val = self.pending_exception;
+                self.fail_dfs_stack(&mut dfs_stack, &err, exc_val);
+                return Err((EvalPhase::Runtime, err));
+            }
+
+            // SCC root: pop all modules from dfs_stack down to and including cur_key.
+            if cur_dfs_ancestor == cur_dfs_idx {
+                let mut scc: Vec<String> = Vec::new();
+                while let Some(cm_key) = dfs_stack.pop() {
+                    let done = cm_key == cur_key;
+                    scc.push(cm_key);
+                    if done {
+                        break;
+                    }
+                }
+                let is_async_cycle = scc.iter().any(|k| {
+                    self.cur_realm
+                        .module_records
+                        .get(k)
+                        .is_some_and(|r| r.async_eval_order.is_some())
+                });
+                for cm_key in &scc {
+                    if let Some(cm_rec) = self.cur_realm.module_records.get_mut(cm_key) {
+                        cm_rec.cycle_root = Some(cur_key.clone());
+                        if cm_rec.status != ModuleEvalStatus::Evaluated {
+                            cm_rec.status = if is_async_cycle {
+                                ModuleEvalStatus::EvaluatingAsync
+                            } else {
+                                ModuleEvalStatus::Evaluated
+                            };
+                        }
+                    }
+                }
+                if is_async_cycle
+                    && self
+                        .cur_realm
+                        .module_records
+                        .get(&cur_key)
+                        .is_some_and(|r| {
+                            r.status == ModuleEvalStatus::EvaluatingAsync
+                                && r.top_level_capability.is_none()
+                        })
+                {
+                    let cap = self
+                        .heap
+                        .alloc_promise()
+                        .map_err(|e| (EvalPhase::Runtime, e))?;
+                    if let Some(root_rec) = self.cur_realm.module_records.get_mut(&cur_key) {
+                        root_rec.top_level_capability = Some(cap);
+                    }
+                }
+            }
+        }
+
+        let root_cycle = self
+            .cur_realm
+            .module_records
+            .get(root_key)
+            .and_then(|r| r.cycle_root.clone())
+            .unwrap_or_else(|| root_key.to_owned());
+
+        let cycle_status = self
+            .cur_realm
+            .module_records
+            .get(&root_cycle)
+            .map(|r| r.status);
+        if cycle_status == Some(ModuleEvalStatus::EvaluatingAsync) {
+            return self
+                .get_or_alloc_cycle_capability(&root_cycle)
+                .map_err(|e| (EvalPhase::Runtime, e));
+        }
+        if let Some((err, exc_val)) = self.get_module_eval_error(&root_cycle) {
+            if let Some(v) = exc_val {
+                self.pending_exception = Some(v);
+            }
+            return Err((EvalPhase::Runtime, err));
+        }
+        Ok(None)
+    }
+
+    fn fail_dfs_stack(
+        &mut self,
+        dfs_stack: &mut Vec<String>,
+        err: &EcmaError,
+        exc_val: Option<JsValue>,
+    ) {
+        while let Some(cm_key) = dfs_stack.pop() {
+            if let Some(rec) = self.cur_realm.module_records.get_mut(&cm_key) {
+                rec.status = ModuleEvalStatus::Evaluated;
+            }
+            if let Some(h) = exc_val.and_then(JsValue::as_handle) {
+                self.cur_realm
+                    .modules
+                    .insert(format!("{cm_key}\0eval_err"), h);
+            }
+            self.cur_realm
+                .module_eval_errors
+                .entry(cm_key)
+                .or_insert_with(|| (err.clone(), exc_val));
+        }
+    }
+
+    fn run_post_eval_star_reexports(&mut self, cache_key: &str) -> EcmaResult<()> {
+        let Some((ns_handle, star_reexports)) = self
+            .cur_realm
+            .module_records
+            .get(cache_key)
+            .map(|r| (r.ns_handle, r.star_reexports.clone()))
+        else {
+            return Ok(());
+        };
+        for dep_ns in star_reexports {
+            let keys = self.own_keys(JsValue::from_handle(dep_ns));
+            for key in keys {
+                if key != "default"
+                    && !is_export_ambiguous(&self.cur_realm.module_export_meta, cache_key, &key)
+                    && self
+                        .heap
+                        .get_own_property(ns_handle, &key, &self.shapes)
+                        .is_none()
+                {
+                    self.define_reexport_getter(ns_handle, dep_ns, &key, &key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a synchronous module's body and post-eval `export *` pass.
+    /// Never calls `drain_microtasks()`.
+    fn execute_sync_module(&mut self, module_key: &str) -> EcmaResult<()> {
+        let Some((resolved, entry_pid, mod_ctx, has_template)) = self
+            .cur_realm
+            .module_records
+            .get(module_key)
+            .map(|r| (r.resolved.clone(), r.entry_pid, r.mod_ctx, r.has_template))
+        else {
+            return Ok(());
+        };
+        let prev_url = self.cur_realm.current_module_url.replace(resolved);
+        let run_res = self.run_script_with_context(entry_pid, mod_ctx, has_template);
+        self.cur_realm.current_module_url = prev_url;
+        self.evict_script_cache_over_cap();
+        run_res?;
+        self.run_post_eval_star_reexports(module_key)
+    }
+
+    /// ECMA-262 §16.2.1.5.2.1 `ExecuteAsyncModule`: executes an async module's body
+    /// synchronously now and attaches fulfillment/rejection handlers without draining microtasks.
+    fn execute_async_module(&mut self, module_key: &str) -> EcmaResult<()> {
+        let Some((resolved, entry_pid, mod_ctx, has_template)) = self
+            .cur_realm
+            .module_records
+            .get(module_key)
+            .map(|r| (r.resolved.clone(), r.entry_pid, r.mod_ctx, r.has_template))
+        else {
+            return Ok(());
+        };
+        let prev_url = self.cur_realm.current_module_url.replace(resolved);
+        let run_res = self.run_script_with_context(entry_pid, mod_ctx, has_template);
+        self.cur_realm.current_module_url = prev_url;
+        self.evict_script_cache_over_cap();
+
+        let completion = match run_res {
+            Ok(c) => c,
+            Err(err) => {
+                if matches!(err, EcmaError::Timeout) {
+                    return Err(err);
+                }
+                let exc_val = self
+                    .pending_exception
+                    .take()
+                    .or_else(|| self.error_to_js_value(&err).ok())
+                    .unwrap_or_else(JsValue::undefined);
+                self.async_module_execution_rejected(module_key, err, exc_val);
+                return Ok(());
+            }
+        };
+
+        if let Some(body_h) = completion
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::Promise)
+        {
+            let ck_f = module_key.to_owned();
+            let on_fulfilled = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, _args| {
+                    vm.async_module_execution_fulfilled(&ck_f)?;
+                    Ok(JsValue::undefined())
+                }),
+                &[JsValue::from_handle(body_h)],
+            )?;
+            let ck_r = module_key.to_owned();
+            let on_rejected = self.alloc_host_method_rooted(
+                Box::new(move |vm, _this, args| {
+                    let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+                    let err_msg = crate::builtins::format_error_object(vm, reason)
+                        .unwrap_or_else(|| vm.format_value(reason));
+                    vm.async_module_execution_rejected(&ck_r, EcmaError::Thrown(err_msg), reason);
+                    Ok(JsValue::undefined())
+                }),
+                &[JsValue::from_handle(body_h)],
+            )?;
+            let _ = self.promise_then(body_h, Some(on_fulfilled), Some(on_rejected))?;
+        } else {
+            self.async_module_execution_fulfilled(module_key)?;
+        }
+        Ok(())
+    }
+
+    /// ECMA-262 §16.2.1.5.2.2 `GatherAvailableAncestors` (iterative).
+    fn gather_available_ancestors(&mut self, module_key: &str) -> Vec<String> {
+        let mut exec_list: Vec<String> = Vec::new();
+        let mut exec_set: FxHashSet<String> = FxHashSet::default();
+        let mut inspect_stack: Vec<String> = vec![module_key.to_owned()];
+
+        while let Some(cur_key) = inspect_stack.pop() {
+            let parents = self
+                .cur_realm
+                .module_records
+                .get(&cur_key)
+                .map(|r| r.async_parent_modules.clone())
+                .unwrap_or_default();
+            for p_key in parents {
+                if exec_set.contains(&p_key) {
+                    continue;
+                }
+                let cycle_root_has_err = self
+                    .cur_realm
+                    .module_records
+                    .get(&p_key)
+                    .and_then(|r| r.cycle_root.as_deref())
+                    .is_some_and(|cr| self.cur_realm.module_eval_errors.contains_key(cr));
+                if cycle_root_has_err {
+                    continue;
+                }
+                let Some(p_rec) = self.cur_realm.module_records.get_mut(&p_key) else {
+                    continue;
+                };
+                p_rec.pending_async_deps = p_rec.pending_async_deps.saturating_sub(1);
+                if p_rec.pending_async_deps == 0 {
+                    let p_has_tla = p_rec.has_tla;
+                    exec_set.insert(p_key.clone());
+                    exec_list.push(p_key.clone());
+                    if !p_has_tla {
+                        inspect_stack.push(p_key);
+                    }
+                }
+            }
+        }
+
+        exec_list.sort_by_key(|k| {
+            self.cur_realm
+                .module_records
+                .get(k)
+                .and_then(|r| r.async_eval_order)
+                .unwrap_or(u64::MAX)
+        });
+        exec_list
+    }
+
+    /// ECMA-262 §16.2.1.5.2.3 `AsyncModuleExecutionFulfilled`.
+    fn async_module_execution_fulfilled(&mut self, module_key: &str) -> EcmaResult<()> {
+        let Some((status, cap)) = self
+            .cur_realm
+            .module_records
+            .get(module_key)
+            .map(|r| (r.status, r.top_level_capability))
+        else {
+            return Ok(());
+        };
+        if status == ModuleEvalStatus::Evaluated {
+            return Ok(());
+        }
+        let _ = self.run_post_eval_star_reexports(module_key);
+        if let Some(rec) = self.cur_realm.module_records.get_mut(module_key) {
+            rec.status = ModuleEvalStatus::Evaluated;
+        }
+        if let Some(cap_h) = cap {
+            self.fulfill_promise(cap_h, JsValue::undefined());
+        }
+
+        let exec_list = self.gather_available_ancestors(module_key);
+        for m_key in exec_list {
+            let Some((m_status, m_has_tla, m_cap)) = self
+                .cur_realm
+                .module_records
+                .get(&m_key)
+                .map(|r| (r.status, r.has_tla, r.top_level_capability))
+            else {
+                continue;
+            };
+            if m_status == ModuleEvalStatus::Evaluated {
+                continue;
+            }
+            if m_has_tla {
+                self.execute_async_module(&m_key)?;
+            } else {
+                match self.execute_sync_module(&m_key) {
+                    Ok(()) => {
+                        if let Some(rec) = self.cur_realm.module_records.get_mut(&m_key) {
+                            rec.status = ModuleEvalStatus::Evaluated;
+                        }
+                        if let Some(cap_h) = m_cap {
+                            self.fulfill_promise(cap_h, JsValue::undefined());
+                        }
+                    }
+                    Err(err) => {
+                        if matches!(err, EcmaError::Timeout) {
+                            return Err(err);
+                        }
+                        let exc_val = self
+                            .pending_exception
+                            .take()
+                            .or_else(|| self.error_to_js_value(&err).ok())
+                            .unwrap_or_else(JsValue::undefined);
+                        self.async_module_execution_rejected(&m_key, err, exc_val);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// ECMA-262 §16.2.1.5.2.4 `AsyncModuleExecutionRejected` (iterative).
+    fn async_module_execution_rejected(
+        &mut self,
+        module_key: &str,
+        err: EcmaError,
+        exc_val: JsValue,
+    ) {
+        let mut stack: Vec<String> = vec![module_key.to_owned()];
+        while let Some(cur_key) = stack.pop() {
+            let Some(rec) = self.cur_realm.module_records.get_mut(&cur_key) else {
+                continue;
+            };
+            if rec.status == ModuleEvalStatus::Evaluated {
+                continue;
+            }
+            rec.status = ModuleEvalStatus::Evaluated;
+            let cap = rec.top_level_capability;
+            let parents = std::mem::take(&mut rec.async_parent_modules);
+            if let Some(h) = exc_val.as_handle() {
+                self.cur_realm
+                    .modules
+                    .insert(format!("{cur_key}\0eval_err"), h);
+            }
+            self.cur_realm
+                .module_eval_errors
+                .entry(cur_key.clone())
+                .or_insert_with(|| (err.clone(), Some(exc_val)));
+            self.cur_realm.module_evaluating.remove(&cur_key);
+            self.cur_realm.pending_modules.pending_tla.remove(&cur_key);
+            if let Some(cap_h) = cap {
+                self.reject_promise(cap_h, exc_val);
+            }
+            for p in parents {
+                stack.push(p);
+            }
+        }
     }
     fn register_module_meta(
         &mut self,
@@ -2952,174 +3719,6 @@ impl Vm {
         self.cur_realm
             .module_export_meta
             .insert(cache_key.to_owned(), meta);
-    }
-
-    fn link_module_deps(
-        &mut self,
-        referrer: &str,
-        referrer_cache_key: &str,
-        ns_handle: Handle,
-        static_meta: &ModuleStaticMeta,
-        mut tla_pending: Option<&mut Vec<(String, Handle)>>,
-    ) -> Result<(Vec<Handle>, Vec<Handle>), (EvalPhase, EcmaError)> {
-        let mut raw_deps: Vec<Option<Handle>> = vec![None; static_meta.imports.len()];
-        let mut proxy_deps: Vec<Option<Handle>> = vec![None; static_meta.imports.len()];
-        let mut star_reexports = Vec::new();
-        let prefer_pending = tla_pending.is_some();
-
-        for entry in &static_meta.dep_order {
-            match *entry {
-                ModuleDepOrder::Import(idx) => {
-                    let imp = &static_meta.imports[idx];
-                    if imp.source_phase {
-                        return Err((
-                            EvalPhase::Resolution,
-                            EcmaError::SyntaxError(format!(
-                                "Source phase import is not supported for module '{}'",
-                                imp.source
-                            )),
-                        ));
-                    }
-                    if imp.deferred {
-                        let (dep_resolved, dep_ns) = self.resolve_and_defer_module(
-                            &imp.source,
-                            referrer,
-                            imp.import_type.as_deref(),
-                            prefer_pending,
-                        )?;
-                        if imp.import_type.is_none() {
-                            let mut seen = HashSet::new();
-                            let mut async_deps = Vec::new();
-                            self.gather_async_transitive_deps_inner(
-                                &dep_resolved,
-                                &mut seen,
-                                &mut async_deps,
-                                prefer_pending,
-                            )
-                            .map_err(|e| (EvalPhase::Resolution, e))?;
-                            for (dep_url, dep_src) in async_deps {
-                                self.load_and_eval_module_inner(
-                                    &dep_url,
-                                    &dep_src,
-                                    None,
-                                    tla_pending.as_deref_mut(),
-                                )?;
-                            }
-                        }
-                        proxy_deps[idx] = Some(dep_ns);
-                        continue;
-                    }
-                    let (dep_resolved, dep_ns) = self.resolve_and_eval_module(
-                        &imp.source,
-                        referrer,
-                        imp.import_type.as_deref(),
-                        tla_pending.as_deref_mut(),
-                    )?;
-                    let dep_cache_key = module_cache_key(&dep_resolved, imp.import_type.as_deref());
-                    raw_deps[idx] = Some(dep_ns);
-
-                    if imp.default_binding.is_some() {
-                        resolve_export_checked(
-                            &self.cur_realm.module_export_meta,
-                            &dep_cache_key,
-                            "default",
-                            &imp.source,
-                        )?;
-                    }
-                    if imp.namespace_binding.is_some() {
-                        let dep_ns_obj = self
-                            .get_or_alloc_module_namespace(&dep_cache_key, dep_ns)
-                            .map_err(|e| (EvalPhase::Resolution, e))?;
-                        proxy_deps[idx] = Some(dep_ns_obj);
-                    }
-                    for (_, imported) in &imp.named {
-                        resolve_export_checked(
-                            &self.cur_realm.module_export_meta,
-                            &dep_cache_key,
-                            imported,
-                            &imp.source,
-                        )?;
-                    }
-                }
-                ModuleDepOrder::Reexport(idx) => match &static_meta.reexports[idx] {
-                    ModuleReexportMeta::Named {
-                        source,
-                        import_type,
-                        specs,
-                    } => {
-                        let (_, dep_ns) = self.resolve_and_eval_module(
-                            source,
-                            referrer,
-                            import_type.as_deref(),
-                            tla_pending.as_deref_mut(),
-                        )?;
-                        for (local, exported) in specs {
-                            resolve_export_checked(
-                                &self.cur_realm.module_export_meta,
-                                referrer_cache_key,
-                                exported,
-                                source,
-                            )?;
-                            self.define_reexport_getter(ns_handle, dep_ns, exported, local)
-                                .map_err(|e| (EvalPhase::Resolution, e))?;
-                        }
-                    }
-                    ModuleReexportMeta::All {
-                        namespace,
-                        source,
-                        import_type,
-                    } => {
-                        let (dep_resolved, dep_ns) = self.resolve_and_eval_module(
-                            source,
-                            referrer,
-                            import_type.as_deref(),
-                            tla_pending.as_deref_mut(),
-                        )?;
-                        let dep_cache_key = module_cache_key(&dep_resolved, import_type.as_deref());
-                        if let Some(alias) = namespace {
-                            let dep_ns_obj = self
-                                .get_or_alloc_module_namespace(&dep_cache_key, dep_ns)
-                                .map_err(|e| (EvalPhase::Resolution, e))?;
-                            let _ = self
-                                .heap
-                                .set_property(
-                                    ns_handle,
-                                    alias,
-                                    JsValue::from_handle(dep_ns_obj),
-                                    &mut self.shapes,
-                                )
-                                .map_err(|e| (EvalPhase::Resolution, e))?;
-                        } else {
-                            star_reexports.push(dep_ns);
-                            let keys = self.own_keys(JsValue::from_handle(dep_ns));
-                            for key in keys {
-                                if key != "default"
-                                    && !is_export_ambiguous(
-                                        &self.cur_realm.module_export_meta,
-                                        referrer_cache_key,
-                                        &key,
-                                    )
-                                {
-                                    self.define_reexport_getter(ns_handle, dep_ns, &key, &key)
-                                        .map_err(|e| (EvalPhase::Resolution, e))?;
-                                }
-                            }
-                        }
-                    }
-                },
-            }
-        }
-
-        let mut dep_handles = Vec::with_capacity(static_meta.dep_slots.len());
-        for &(imp_idx, is_ns) in &static_meta.dep_slots {
-            let h = if is_ns {
-                proxy_deps[imp_idx].unwrap_or(ns_handle)
-            } else {
-                raw_deps[imp_idx].unwrap_or(ns_handle)
-            };
-            dep_handles.push(h);
-        }
-        Ok((dep_handles, star_reexports))
     }
 
     fn define_reexport_getter(

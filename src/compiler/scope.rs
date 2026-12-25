@@ -802,7 +802,8 @@ impl Compiler {
             }
             if !program.is_module {
                 compiler.compile_script_stmt(stmt, result_reg)?;
-            } else if i + 1 == len
+            } else if !compiler.cur()?.is_async
+                && i + 1 == len
                 && let Stmt::Expr(expr) = stmt
             {
                 compiler.compile_expr(expr, result_reg)?;

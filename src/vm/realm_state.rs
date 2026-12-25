@@ -140,6 +140,10 @@ pub(crate) struct RealmState {
     pub(crate) module_evaluating: FxHashSet<String>,
     /// Cached runtime evaluation errors per resolved module URL in this realm.
     pub(crate) module_eval_errors: FxHashMap<String, (crate::EcmaError, Option<crate::JsValue>)>,
+    /// ECMA-262 module evaluation records keyed by `cache_key`.
+    pub(crate) module_records: FxHashMap<String, crate::modules::ModuleEvalRecord>,
+    /// Monotonic counter assigning `async_eval_order` to async modules.
+    pub(crate) next_async_eval_order: u64,
     /// Pending asynchronous module graph state owned by this realm.
     pub(crate) pending_modules: crate::modules::PendingModuleState,
 
@@ -233,6 +237,8 @@ impl RealmState {
             module_export_meta: FxHashMap::default(),
             module_evaluating: FxHashSet::default(),
             module_eval_errors: FxHashMap::default(),
+            module_records: FxHashMap::default(),
+            next_async_eval_order: 0,
             pending_modules: crate::modules::PendingModuleState::default(),
 
             iteration_intact: 0,
@@ -272,6 +278,9 @@ impl RealmState {
             {
                 f("module_eval_errors", *val);
             }
+        }
+        for rec in self.module_records.values() {
+            rec.trace_roots(f);
         }
         self.pending_modules.trace_roots(f);
         for proto in [
