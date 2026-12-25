@@ -4988,8 +4988,18 @@ impl Vm {
                 }
             }
         }
-        let has_ic_handles =
-            main.has_ic_handles || callees.values().any(|(cp, _, _, _)| cp.has_ic_handles);
+        let mut handles = Vec::new();
+        main.collect_ic_handles(&mut handles);
+        for (cp, _, _, _) in callees.values() {
+            cp.collect_ic_handles(&mut handles);
+        }
+        let job_id = if handles.is_empty() {
+            0
+        } else {
+            let id = self.next_bg_job_id;
+            self.next_bg_job_id = self.next_bg_job_id.wrapping_add(1).max(1);
+            id
+        };
         let job_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let job = crate::jit::bg::BgCompileJob {
             realm_id: self.realm_id,
@@ -5010,15 +5020,16 @@ impl Vm {
             string_proto_guard: self
                 .string_proto_cell()
                 .map(crate::vm::ValidityCellGuard::capture),
+            job_id,
             ic_epoch,
-            full_gc_ic_epoch: self.full_gc_ic_epoch,
-            gc_runs: self.heap.gc_runs(),
-            has_ic_handles,
             object_proto_clean: self.is_virtual_alloc_proto_clean(),
             has_fuel_limit: self.fuel != u64::MAX,
             requeued,
         };
         if crate::jit::bg::enqueue(job) {
+            if !handles.is_empty() {
+                self.bg_job_roots.insert(job_id, handles);
+            }
             self.set_bg_pending(&key.0, true);
             self.set_bg_cancel_token(&key.0, job_cancel);
             if let crate::jit::bg::BgJobKind::WholeFn { proto_id } = key.0 {
@@ -5044,6 +5055,9 @@ impl Vm {
             std::mem::take(&mut *g)
         };
         for res in results {
+            if res.job_id != 0 {
+                let _pinned = self.bg_job_roots.remove(&res.job_id);
+            }
             let key = (res.kind.clone(), res.optimize, res.proto_gen);
             self.pending_bg_jobs.remove(&key);
             if let Some(est) = self.bg_pending_estimates.remove(&key) {
@@ -5067,6 +5081,11 @@ impl Vm {
             if res.evicted {
                 self.stats.jit_bg_evicted += 1;
                 self.stats.jit_bg_discard_evicted += 1;
+                self.stats.jit_bg_discarded += 1;
+                continue;
+            }
+            if res.job_id != 0 && res.job_id < self.bg_job_full_gc_cutoff {
+                self.stats.jit_bg_discard_cell_changed += 1;
                 self.stats.jit_bg_discarded += 1;
                 continue;
             }
@@ -5129,7 +5148,7 @@ impl Vm {
                 }
                 continue;
             }
-            let Some((param_count, reg_count, live_base, current_ic_epoch)) = self
+            let Some((param_count, reg_count, live_base)) = self
                 .protos
                 .get(pid as usize)
                 .filter(|p| !p.is_dead())
@@ -5138,7 +5157,6 @@ impl Vm {
                         p.param_count as usize,
                         p.reg_count as usize,
                         Self::proto_live_ics_base(p),
-                        p.ic_epoch,
                     )
                 })
             else {
@@ -5146,15 +5164,6 @@ impl Vm {
                 self.stats.jit_bg_discarded += 1;
                 continue;
             };
-            if res.has_ic_handles
-                && (res.full_gc_ic_epoch != self.full_gc_ic_epoch
-                    || res.gc_runs != self.heap.gc_runs()
-                    || current_ic_epoch != res.ic_epoch)
-            {
-                self.stats.jit_bg_discard_cell_changed += 1;
-                self.stats.jit_bg_discarded += 1;
-                continue;
-            }
             if live_base != res.main_live_proto_ics_base {
                 self.stats.jit_bg_discard_ic_base_moved += 1;
                 self.stats.jit_bg_discarded += 1;
@@ -11907,9 +11916,7 @@ mod jit_deopt_tests {
             compile_ns: 0,
             evicted: true,
             requeued: false,
-            full_gc_ic_epoch: 1,
-            gc_runs: 0,
-            has_ic_handles: false,
+            job_id: 0,
         };
         realm
             .vm()
@@ -11944,9 +11951,7 @@ mod jit_deopt_tests {
                 object_proto_clean: true,
                 has_fuel_limit: false,
                 requeued: false,
-                full_gc_ic_epoch: 1,
-                gc_runs: 0,
-                has_ic_handles: false,
+                job_id: 0,
             };
         let cancelled = Arc::new(AtomicBool::new(true));
         assert!(!crate::jit::bg::enqueue(make_job(
@@ -12503,9 +12508,7 @@ mod code_cache_limit_tests {
             compile_ns: 0,
             evicted: false,
             requeued: false,
-            full_gc_ic_epoch: 1,
-            gc_runs: 0,
-            has_ic_handles: false,
+            job_id: 0,
         };
         realm
             .vm()
@@ -13206,9 +13209,7 @@ mod code_cache_limit_tests {
             compile_ns: 0,
             evicted: false,
             requeued: false,
-            full_gc_ic_epoch: 1,
-            gc_runs: 0,
-            has_ic_handles: false,
+            job_id: 0,
         };
         vm.bg_completed
             .lock()
@@ -13250,9 +13251,7 @@ mod code_cache_limit_tests {
             compile_ns: 0,
             evicted: false,
             requeued: true,
-            full_gc_ic_epoch: 1,
-            gc_runs: 0,
-            has_ic_handles: false,
+            job_id: 0,
         };
         vm.bg_completed
             .lock()

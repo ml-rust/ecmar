@@ -2068,6 +2068,16 @@ pub struct Vm {
     /// Per-job estimated code bytes reserved in `bg_pending_estimated_bytes`.
     #[cfg(feature = "jit")]
     pub(crate) bg_pending_estimates: FxHashMap<crate::jit::bg::BgJobKey, usize>,
+    /// Monotonic identifier assigned to each background JIT compile job.
+    #[cfg(feature = "jit")]
+    pub(crate) next_bg_job_id: u64,
+    /// Weak IC handles pinned as GC roots across minor GCs while their background JIT job is in flight.
+    #[cfg(feature = "jit")]
+    pub(crate) bg_job_roots: FxHashMap<u64, Vec<Handle>>,
+    /// Any in-flight background job with `0 < job_id < bg_job_full_gc_cutoff` captured weak IC
+    /// handles before a full GC and must be discarded on drain.
+    #[cfg(feature = "jit")]
+    pub(crate) bg_job_full_gc_cutoff: u64,
 }
 
 impl Drop for Vm {
@@ -2077,6 +2087,7 @@ impl Drop for Vm {
             self.bg_cancel
                 .store(true, std::sync::atomic::Ordering::Release);
             crate::jit::bg::cancel_realm(self.realm_id);
+            self.bg_job_roots.clear();
         }
         for spec in self.fast_hosts.drain(..) {
             if let Some(drop_fn) = spec.user_data_drop {
@@ -2449,6 +2460,12 @@ impl Vm {
             bg_pending_estimated_bytes: 0,
             #[cfg(feature = "jit")]
             bg_pending_estimates: FxHashMap::default(),
+            #[cfg(feature = "jit")]
+            next_bg_job_id: 1,
+            #[cfg(feature = "jit")]
+            bg_job_roots: FxHashMap::default(),
+            #[cfg(feature = "jit")]
+            bg_job_full_gc_cutoff: 0,
         }
     }
 
@@ -2479,6 +2496,7 @@ impl Vm {
                 self.bg_in_flight = 0;
                 self.bg_pending_estimated_bytes = 0;
                 self.bg_pending_estimates.clear();
+                self.bg_job_roots.clear();
                 self.bg_has_completed
                     .store(false, std::sync::atomic::Ordering::Release);
                 if let Ok(mut guard) = self.bg_completed.lock() {
@@ -7453,6 +7471,14 @@ impl Vm {
         for &v in &self.temp_roots {
             f("temp_roots", v);
         }
+        #[cfg(feature = "jit")]
+        if include_proto_caches {
+            for handles in self.bg_job_roots.values() {
+                for &h in handles {
+                    f("bg_job_roots", JsValue::from_handle(h));
+                }
+            }
+        }
         let active_top = self.reg_top.min(self.reg_stack.len());
         for &v in &self.reg_stack[..active_top] {
             f("reg_stack", v);
@@ -8582,6 +8608,11 @@ impl Vm {
         let epoch = if is_minor {
             self.full_gc_ic_epoch
         } else {
+            #[cfg(feature = "jit")]
+            {
+                self.bg_job_roots.clear();
+                self.bg_job_full_gc_cutoff = self.next_bg_job_id;
+            }
             self.full_gc_ic_epoch = self.full_gc_ic_epoch.wrapping_add(1).max(1);
             // Synchronously sweep only protos that can have baked handles in native code
             // or are currently active on the call stack / async continuations.
@@ -12866,6 +12897,53 @@ mod tests {
             _ => return Err(EcmaError::TypeError("expected function".to_owned())),
         };
         assert_eq!(vm.protos[fn_proto_id as usize].ic_gc_epoch, epoch_after_gc);
+        // Also verify the top-level `<module>` entry proto itself was refreshed by `push_frame`.
+        let module_entry_pid = vm
+            .protos
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, p)| p.name.as_deref() == Some("<module>"))
+            .map(|(i, _)| i)
+            .ok_or_else(|| EcmaError::TypeError("missing <module> proto".to_owned()))?;
+        assert_eq!(
+            vm.protos[module_entry_pid].ic_gc_epoch, epoch_after_gc,
+            "top-level <module> entry proto ic_gc_epoch must be refreshed on push_frame"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn record_bound_fn_same_target_marks_proto_ic_young() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let vm = realm.vm_mut();
+        vm.eval_source(
+            "function tgt(a) { return this.x + a; }
+             function caller(f) { return f(1); }
+             globalThis.b1 = tgt.bind({ x: 10 });
+             globalThis.b2 = tgt.bind({ x: 20 });
+             caller(globalThis.b1);",
+        )?;
+        let caller_val = vm.eval_source("caller")?;
+        let caller_pid = match caller_val.as_handle().and_then(|h| vm.heap.cell(h)) {
+            Some(crate::heap::CellRef::Function(c)) => c.proto_id(),
+            _ => return Err(EcmaError::TypeError("expected caller fn".to_owned())),
+        };
+        // Simulate minor GC clearing `ic_young_seen` while `b1` stays live in `call_ic`.
+        if let Some(seen) = vm.ic_young_seen.get_mut(caller_pid as usize) {
+            *seen = false;
+        }
+        vm.ic_young_protos.clear();
+        // Calling `caller(b2)` overwrites `call_ic` + `bound_call_ics` for the same target proto.
+        let r2 = vm.eval_source("caller(globalThis.b2);")?;
+        assert_eq!(r2.as_int(), Some(21));
+        assert!(
+            vm.ic_young_seen
+                .get(caller_pid as usize)
+                .copied()
+                .unwrap_or(false),
+            "overwriting BoundFn call IC with a new bound function must mark proto young"
+        );
         Ok(())
     }
 }

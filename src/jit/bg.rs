@@ -88,14 +88,10 @@ pub struct BgCompileJob {
     pub scalar_repl_guard: ValidityCellGuard,
     /// Owning VM's `String.prototype` validity cell snapshot for `charCodeAt` intrinsic.
     pub string_proto_guard: Option<ValidityCellGuard>,
+    /// Monotonic job identifier keying pinned IC handles in `Vm::bg_job_roots`.
+    pub job_id: u64,
     /// `main.ic_epoch` when the snapshot was captured.
     pub ic_epoch: u32,
-    /// Owning VM's `full_gc_ic_epoch` when the snapshot was captured.
-    pub full_gc_ic_epoch: u32,
-    /// Owning VM's `heap.gc_runs()` when the snapshot was captured.
-    pub gc_runs: u64,
-    /// `true` if `main` or any snapshotted callee held weak IC handles.
-    pub has_ic_handles: bool,
     /// Whether `Object.prototype` was clean when the snapshot was captured.
     pub object_proto_clean: bool,
     /// Whether the owning VM enforces a finite fuel limit.
@@ -120,14 +116,10 @@ pub struct BgCompileResult {
     pub optimize: bool,
     /// Generation counter for `kind.proto_id()` when the snapshot was captured.
     pub proto_gen: u32,
+    /// Monotonic job identifier keying pinned IC handles in `Vm::bg_job_roots`.
+    pub job_id: u64,
     /// `main.ic_epoch` at snapshot time.
     pub ic_epoch: u32,
-    /// Owning VM's `full_gc_ic_epoch` at snapshot time.
-    pub full_gc_ic_epoch: u32,
-    /// Owning VM's `heap.gc_runs()` at snapshot time.
-    pub gc_runs: u64,
-    /// `true` if `main` or any snapshotted callee held weak IC handles.
-    pub has_ic_handles: bool,
     /// Target VM's `main.live_proto_ics.as_ptr() as usize` at snapshot time.
     pub main_live_proto_ics_base: usize,
     /// Target VM's `(proto_id, proto_gen, live_proto_ics_base)` for every snapshotted callee.
@@ -229,10 +221,8 @@ impl BgCompilePool {
                 kind: evicted_job.kind,
                 optimize: evicted_job.optimize,
                 proto_gen: evicted_job.proto_gen,
+                job_id: evicted_job.job_id,
                 ic_epoch: evicted_job.ic_epoch,
-                full_gc_ic_epoch: evicted_job.full_gc_ic_epoch,
-                gc_runs: evicted_job.gc_runs,
-                has_ic_handles: evicted_job.has_ic_handles,
                 main_live_proto_ics_base: evicted_job.main_live_proto_ics_base,
                 callee_live_bases: Vec::new(),
                 compiled: None,
@@ -375,10 +365,8 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             kind: job.kind,
             optimize: job.optimize,
             proto_gen: job.proto_gen,
+            job_id: job.job_id,
             ic_epoch: job.ic_epoch,
-            full_gc_ic_epoch: job.full_gc_ic_epoch,
-            gc_runs: job.gc_runs,
-            has_ic_handles: job.has_ic_handles,
             main_live_proto_ics_base: job.main_live_proto_ics_base,
             callee_live_bases,
             compiled,

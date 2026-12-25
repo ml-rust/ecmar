@@ -1972,4 +1972,91 @@ impl FunctionProto {
         }
         cleared
     }
+
+    /// Appends every weak heap [`crate::value::Handle`] embedded in this prototype's
+    /// inline caches to `out` so background JIT jobs can pin them as GC roots.
+    pub fn collect_ic_handles(&self, out: &mut Vec<crate::value::Handle>) {
+        if !self.has_ic_handles {
+            return;
+        }
+        for slot in self.ics.iter() {
+            if let IcSlot::Full(ic) = slot {
+                for entry in ic.proto_entries().iter().flatten() {
+                    if let Some(h) = entry.expected_proto {
+                        out.push(h);
+                    }
+                    if entry.holder_handle.index() != 0 {
+                        out.push(entry.holder_handle);
+                    }
+                    if let Some(h) = entry.getter.and_then(|v| v.as_handle()) {
+                        out.push(h);
+                    }
+                }
+                for entry in ic.setter_entries().iter().flatten() {
+                    if let Some(h) = entry.expected_proto {
+                        out.push(h);
+                    }
+                    if let Some(h) = entry.setter.as_handle() {
+                        out.push(h);
+                    }
+                }
+                for entry in ic.transition_entries().iter().flatten() {
+                    if let Some(h) = entry.proto {
+                        out.push(h);
+                    }
+                }
+            }
+        }
+        for call_ic in &self.call_ics {
+            match call_ic.target {
+                crate::ic::CallTarget::HostMethod { callee_bits, .. }
+                | crate::ic::CallTarget::FastHost { callee_bits, .. }
+                | crate::ic::CallTarget::BoundFn { callee_bits, .. } => {
+                    if let Some(h) = crate::value::JsValue::from_bits(callee_bits).as_handle() {
+                        out.push(h);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, bic) in &self.bound_call_ics {
+            for bits in [bic.callee_bits, bic.target_bits, bic.bound_this_bits] {
+                if let Some(h) = crate::value::JsValue::from_bits(bits).as_handle() {
+                    out.push(h);
+                }
+            }
+            for &bits in &bic.bound_args[..bic.bound_argc.min(4) as usize] {
+                if let Some(h) = crate::value::JsValue::from_bits(bits).as_handle() {
+                    out.push(h);
+                }
+            }
+        }
+        for (_, ic) in &self.dict_read_ics {
+            if ic.is_valid()
+                && let Some(h) = crate::value::JsValue::from_bits(ic.obj_bits).as_handle()
+            {
+                out.push(h);
+            }
+        }
+        for (_, ic) in &self.construct_ics {
+            for bits in [ic.callee_bits, ic.prototype_bits] {
+                if let Some(h) = crate::value::JsValue::from_bits(bits).as_handle() {
+                    out.push(h);
+                }
+            }
+        }
+        for (_, ic) in &self.instanceof_ics {
+            for entry in ic.entries[..ic.count.min(crate::ic::MAX_POLY_ENTRIES as u8) as usize]
+                .iter()
+                .flatten()
+            {
+                if let Some(h) = entry.receiver_proto {
+                    out.push(h);
+                }
+                if let Some(h) = crate::value::JsValue::from_bits(entry.ctor_bits).as_handle() {
+                    out.push(h);
+                }
+            }
+        }
+    }
 }
