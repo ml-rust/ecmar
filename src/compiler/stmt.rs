@@ -340,7 +340,7 @@ fn node_has_super(expr: &Expr) -> bool {
             else_expr,
         } => expr_has_super(cond) || expr_has_super(then_expr) || expr_has_super(else_expr),
         Expr::Assign { target, value, .. } => expr_has_super(target) || expr_has_super(value),
-        Expr::Member { .. } => false,
+        Expr::OptionalChain(_) | Expr::Member { .. } => false,
         Expr::Index { index, .. } => expr_has_super(index),
         Expr::Call {
             callee,
@@ -532,7 +532,7 @@ fn node_has_direct_eval(expr: &Expr) -> bool {
         Expr::Assign { target, value, .. } => {
             expr_has_direct_eval(target) || expr_has_direct_eval(value)
         }
-        Expr::Member { .. } => false,
+        Expr::OptionalChain(_) | Expr::Member { .. } => false,
         Expr::Index { index, .. } => expr_has_direct_eval(index),
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_direct_eval),
         Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_direct_eval(e),
@@ -731,7 +731,7 @@ fn node_has_outer_new_target(expr: &Expr) -> bool {
         Expr::Assign { target, value, .. } => {
             expr_has_outer_new_target(target) || expr_has_outer_new_target(value)
         }
-        Expr::Member { .. } => false,
+        Expr::OptionalChain(_) | Expr::Member { .. } => false,
         Expr::Index { index, .. } => expr_has_outer_new_target(index),
         Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
             CallArg::Value(x) | CallArg::Spread(x) => expr_has_outer_new_target(x),

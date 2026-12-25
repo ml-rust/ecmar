@@ -2027,7 +2027,7 @@ fn node_has_await(expr: &crate::ast::Expr) -> bool {
             else_expr,
         } => expr_has_await(cond) || expr_has_await(then_expr) || expr_has_await(else_expr),
         Expr::Assign { target, value, .. } => expr_has_await(target) || expr_has_await(value),
-        Expr::Member { .. } => false,
+        Expr::OptionalChain(_) | Expr::Member { .. } => false,
         Expr::Index { index, .. } => expr_has_await(index),
         Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
             CallArg::Value(x) | CallArg::Spread(x) => expr_has_await(x),

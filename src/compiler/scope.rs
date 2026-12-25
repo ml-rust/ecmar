@@ -2172,7 +2172,7 @@ fn node_has_await(expr: &Expr) -> bool {
             else_expr,
         } => expr_has_await(cond) || expr_has_await(then_expr) || expr_has_await(else_expr),
         Expr::Assign { target, value, .. } => expr_has_await(target) || expr_has_await(value),
-        Expr::Member { .. } => false,
+        Expr::OptionalChain(_) | Expr::Member { .. } => false,
         Expr::Index { index, .. } => expr_has_await(index),
         Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
             crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => expr_has_await(x),
@@ -2381,7 +2381,7 @@ fn node_mentions_ident(expr: &Expr, name: &str) -> bool {
         Expr::Assign { target, value, .. } => {
             expr_mentions_ident(target, name) || expr_mentions_ident(value, name)
         }
-        Expr::Member { .. } => false,
+        Expr::OptionalChain(_) | Expr::Member { .. } => false,
         Expr::Index { index, .. } => expr_mentions_ident(index, name),
         Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
             crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
@@ -2905,7 +2905,7 @@ fn collect_node_free_idents<'a>(
             collect_expr_free_idents(target, bound, seen, out)
                 && collect_expr_free_idents(value, bound, seen, out)
         }
-        Expr::Member { .. } => true,
+        Expr::OptionalChain(_) | Expr::Member { .. } => true,
         Expr::Index { index, .. } => collect_expr_free_idents(index, bound, seen, out),
         Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().all(|a| match a {
             crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {

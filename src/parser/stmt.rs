@@ -3303,6 +3303,7 @@ fn validate_private_names_node<'a>(
             validate_private_names_expr(object, scopes)?;
             check_private_name_in_scope(name, scopes)
         }
+        Expr::OptionalChain(_) => Ok(()),
         Expr::Member { property, .. } => {
             if property.starts_with('#') {
                 check_private_name_in_scope(property, scopes)?;

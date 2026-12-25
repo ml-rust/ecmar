@@ -589,6 +589,7 @@ impl Expr {
     /// Returns the child that continues this node's chain.
     pub fn spine_child(&self) -> Option<&Self> {
         match self {
+            Self::OptionalChain(inner) => Some(inner),
             Self::Member { object, .. } | Self::Index { object, .. } => Some(object),
             Self::Call { callee, .. } | Self::New { callee, .. } => Some(callee),
             Self::Binary { left, .. } => Some(left),
@@ -642,7 +643,8 @@ impl Expr {
 
     fn take_spine_child(&mut self) -> Option<Self> {
         match self {
-            Self::Member { object: link, .. }
+            Self::OptionalChain(link)
+            | Self::Member { object: link, .. }
             | Self::Index { object: link, .. }
             | Self::Call { callee: link, .. }
             | Self::New { callee: link, .. }
@@ -660,6 +662,7 @@ impl Expr {
     /// Clones a chain node around an already cloned chain child.
     fn with_spine_child(&self, child: Link) -> Self {
         match self {
+            Self::OptionalChain(_) => Self::OptionalChain(child),
             Self::Member {
                 property, optional, ..
             } => Self::Member {
@@ -795,6 +798,10 @@ pub enum Expr {
         /// Value expression.
         value: Box<Expr>,
     },
+    /// Optional chain wrapper (`a?.b.c()`, `delete a?.b.c`).
+    ///
+    /// Boundaries such as parentheses end the chain and keep the rest outside this node.
+    OptionalChain(Link),
     /// Dot property access `obj.prop` (or `obj?.prop`).
     Member {
         /// Receiver object expression.

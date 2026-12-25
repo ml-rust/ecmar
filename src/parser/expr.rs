@@ -331,17 +331,8 @@ impl Parser {
         Ok(Expr::Assign { op, target, value })
     }
 
-    fn is_optional_chain(mut expr: &Expr) -> bool {
-        loop {
-            match expr {
-                Expr::Member { optional: true, .. }
-                | Expr::Index { optional: true, .. }
-                | Expr::Call { optional: true, .. } => return true,
-                Expr::Member { object, .. } | Expr::Index { object, .. } => expr = object,
-                Expr::Call { callee, .. } => expr = callee,
-                _ => return false,
-            }
-        }
+    fn is_optional_chain(expr: &Expr) -> bool {
+        matches!(expr, Expr::OptionalChain(_))
     }
 
     /// Reject trailing commas immediately after rest elements (`[...x,]`, `{...x,}`)
@@ -805,7 +796,14 @@ impl Parser {
                         "Delete of an unqualified identifier in strict mode".into(),
                     ));
                 }
-                if matches!(&arg, Expr::Member { property, .. } if property.starts_with('#')) {
+                let is_private_member = match &arg {
+                    Expr::Member { property, .. } => property.starts_with('#'),
+                    Expr::OptionalChain(inner) => {
+                        matches!(inner.as_ref(), Expr::Member { property, .. } if property.starts_with('#'))
+                    }
+                    _ => false,
+                };
+                if is_private_member {
                     return Err(EcmaError::SyntaxError(
                         "Private fields can not be deleted".into(),
                     ));
@@ -1030,7 +1028,11 @@ impl Parser {
                 _ => break,
             }
         }
-        Ok(expr)
+        if is_optional {
+            Ok(Expr::OptionalChain(Link::new(expr)))
+        } else {
+            Ok(expr)
+        }
     }
 
     fn parse_member_base(&mut self) -> EcmaResult<Expr> {

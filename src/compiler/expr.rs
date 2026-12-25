@@ -16,7 +16,11 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
                 Ok(())
             }
-            None if expr.spine_exceeds(2 * CHAIN_SEGMENT) => self.compile_long_chain(expr, dst),
+            None if !matches!(expr, Expr::OptionalChain(_))
+                && expr.spine_exceeds(2 * CHAIN_SEGMENT) =>
+            {
+                self.compile_long_chain(expr, dst)
+            }
             _ => self.compile_expr_scoped(expr, dst),
         }
     }
@@ -32,10 +36,16 @@ impl Compiler {
         let mut parent = expr;
         let mut length = 0usize;
         while let Some(child) = parent.spine_child() {
+            if matches!(parent, Expr::OptionalChain(_)) {
+                break;
+            }
             length += 1;
-            // A call reads a member callee itself, so that node is never compiled alone.
+            // A call reads a member or optional-chain callee itself, so that node is never compiled alone.
             let is_method = matches!(parent, Expr::Call { .. })
-                && matches!(child, Expr::Member { .. } | Expr::Index { .. });
+                && matches!(
+                    child,
+                    Expr::Member { .. } | Expr::Index { .. } | Expr::OptionalChain(_)
+                );
             if length >= CHAIN_SEGMENT && !is_method && child.spine_child().is_some() {
                 cuts.push(child);
                 length = 0;
@@ -195,6 +205,7 @@ impl Compiler {
                 Ok(())
             }
             Expr::Assign { op, target, value } => self.compile_assign(*op, target, value, dst),
+            Expr::OptionalChain(inner) => self.compile_optional_chain(inner, dst),
             Expr::Member {
                 object,
                 property,
@@ -1032,6 +1043,10 @@ impl Compiler {
                     } else {
                         self.emit_delete_global_ident(name, dst)?;
                     }
+                    return Ok(());
+                }
+                Expr::OptionalChain(inner) => {
+                    self.compile_delete_optional_chain(inner, dst)?;
                     return Ok(());
                 }
                 Expr::Member {
@@ -3251,81 +3266,579 @@ impl Compiler {
                 }
                 Ok(())
             }
-            _ => {
-                let fn_reg = self.alloc_temp()?;
-                self.compile_expr(callee, fn_reg)?;
-                let j_null = if optional {
-                    Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                        val: fn_reg,
-                        target: 0,
-                    }))
-                } else {
-                    None
+            Expr::OptionalChain(inner)
+                if !optional
+                    && matches!(inner.as_ref(), Expr::Member { .. } | Expr::Index { .. }) =>
+            {
+                let (base, links) = flatten_optional_chain(inner);
+                let Some((last, prefix)) = links.split_last() else {
+                    return self.compile_call_fallback(callee, args, optional, dst);
                 };
-                let is_direct_eval =
-                    !optional && matches!(callee, Expr::Ident(name) if name == "eval");
-                if is_direct_eval {
-                    self.record_eval_class_env()?;
-                }
-                if has_spread {
-                    let args_arr = self.alloc_temp()?;
-                    self.compile_call_args_array(args, args_arr)?;
-                    let op = if is_direct_eval {
-                        OpCode::DirectCallSpread {
-                            dst,
-                            callee: fn_reg,
-                            args_arr,
+                let this_reg = self.alloc_temp()?;
+                let fn_reg = self.alloc_temp()?;
+                let mut exit_jumps = Vec::new();
+                self.compile_optional_chain_links(base, prefix, this_reg, &mut exit_jumps)?;
+                match last {
+                    Expr::Member {
+                        property,
+                        optional: mem_opt,
+                        ..
+                    } => {
+                        if *mem_opt {
+                            exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                                val: this_reg,
+                                target: 0,
+                            }));
                         }
-                    } else {
-                        OpCode::CallSpread {
-                            dst,
-                            callee: fn_reg,
-                            args_arr,
-                        }
-                    };
-                    self.cur_mut()?.emit(op);
-                } else {
-                    let base = self.cur()?.next_reg;
-                    for arg in args {
-                        let r = self.alloc_temp()?;
-                        if let CallArg::Value(expr) = arg {
-                            self.compile_expr(expr, r)?;
+                        if property.starts_with('#') {
+                            self.emit_get_private(fn_reg, this_reg, property)?;
+                        } else {
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
+                            let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.emit(OpCode::GetPropIc {
+                                dst: fn_reg,
+                                obj: this_reg,
+                                name_idx,
+                                ic_idx,
+                            });
                         }
                     }
-                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-                    let op = if is_direct_eval {
-                        OpCode::DirectCall {
-                            dst,
-                            callee: fn_reg,
-                            base,
-                            argc: args.len() as u16,
-                            call_ic_idx,
+                    Expr::Index {
+                        index,
+                        optional: idx_opt,
+                        ..
+                    } => {
+                        if *idx_opt {
+                            exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                                val: this_reg,
+                                target: 0,
+                            }));
                         }
-                    } else {
-                        OpCode::Call {
-                            dst,
-                            callee: fn_reg,
-                            base,
-                            argc: args.len() as u16,
-                            call_ic_idx,
-                        }
-                    };
-                    self.cur_mut()?.emit(op);
-                    self.cur_mut()?.restore_regs(base);
+                        let key_reg = self.alloc_temp()?;
+                        self.compile_expr(index, key_reg)?;
+                        self.cur_mut()?.emit(OpCode::GetIndex {
+                            dst: fn_reg,
+                            obj: this_reg,
+                            key: key_reg,
+                        });
+                    }
+                    _ => return self.compile_call_fallback(callee, args, optional, dst),
                 }
-                if let Some(j) = j_null {
-                    let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
-                    let null_target = self.cur()?.code.len() as u32;
-                    self.cur_mut()?.patch_jump(j, null_target);
-                    self.cur_mut()?.emit(OpCode::LoadUndef { dst });
-                    let end = self.cur()?.code.len() as u32;
-                    self.cur_mut()?.patch_jump(j_end, end);
+                let j_call = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                let null_pc = self.cur()?.code.len() as u32;
+                for j in exit_jumps {
+                    self.cur_mut()?.patch_jump(j, null_pc);
                 }
+                self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
+                self.cur_mut()?.emit(OpCode::LoadUndef { dst: fn_reg });
+                let call_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_call, call_pc);
+                self.emit_call_method_with_args(dst, this_reg, fn_reg, args)?;
                 Ok(())
             }
+            _ => self.compile_call_fallback(callee, args, optional, dst),
         }
     }
 
+    fn compile_call_fallback(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        optional: bool,
+        dst: u16,
+    ) -> EcmaResult<()> {
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        let fn_reg = self.alloc_temp()?;
+        self.compile_expr(callee, fn_reg)?;
+        let j_null = if optional {
+            Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                val: fn_reg,
+                target: 0,
+            }))
+        } else {
+            None
+        };
+        let is_direct_eval = !optional && matches!(callee, Expr::Ident(name) if name == "eval");
+        if is_direct_eval {
+            self.record_eval_class_env()?;
+        }
+        if has_spread {
+            let args_arr = self.alloc_temp()?;
+            self.compile_call_args_array(args, args_arr)?;
+            let op = if is_direct_eval {
+                OpCode::DirectCallSpread {
+                    dst,
+                    callee: fn_reg,
+                    args_arr,
+                }
+            } else {
+                OpCode::CallSpread {
+                    dst,
+                    callee: fn_reg,
+                    args_arr,
+                }
+            };
+            self.cur_mut()?.emit(op);
+        } else {
+            let base = self.cur()?.next_reg;
+            for arg in args {
+                let r = self.alloc_temp()?;
+                if let CallArg::Value(expr) = arg {
+                    self.compile_expr(expr, r)?;
+                }
+            }
+            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+            let op = if is_direct_eval {
+                OpCode::DirectCall {
+                    dst,
+                    callee: fn_reg,
+                    base,
+                    argc: args.len() as u16,
+                    call_ic_idx,
+                }
+            } else {
+                OpCode::Call {
+                    dst,
+                    callee: fn_reg,
+                    base,
+                    argc: args.len() as u16,
+                    call_ic_idx,
+                }
+            };
+            self.cur_mut()?.emit(op);
+            self.cur_mut()?.restore_regs(base);
+        }
+        if let Some(j) = j_null {
+            let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+            let null_target = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j, null_target);
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst });
+            let end = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_end, end);
+        }
+        Ok(())
+    }
+
+    fn emit_call_method_with_args(
+        &mut self,
+        dst: u16,
+        this_reg: u16,
+        callee: u16,
+        args: &[CallArg],
+    ) -> EcmaResult<()> {
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        if has_spread {
+            let args_arr = self.alloc_temp()?;
+            self.compile_call_args_array(args, args_arr)?;
+            self.cur_mut()?.emit(OpCode::CallMethodSpread {
+                dst,
+                this_reg,
+                callee,
+                args_arr,
+            });
+        } else {
+            let base = self.cur()?.next_reg;
+            for arg in args {
+                let r = self.alloc_temp()?;
+                if let CallArg::Value(expr) = arg {
+                    self.compile_expr(expr, r)?;
+                }
+            }
+            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+            self.cur_mut()?.emit(OpCode::CallMethod {
+                dst,
+                this_reg,
+                callee,
+                base,
+                argc: args.len() as u16,
+                call_ic_idx,
+            });
+            self.cur_mut()?.restore_regs(base);
+        }
+        Ok(())
+    }
+
+    fn emit_call_plain_with_args(
+        &mut self,
+        dst: u16,
+        callee: u16,
+        args: &[CallArg],
+    ) -> EcmaResult<()> {
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        if has_spread {
+            let args_arr = self.alloc_temp()?;
+            self.compile_call_args_array(args, args_arr)?;
+            self.cur_mut()?.emit(OpCode::CallSpread {
+                dst,
+                callee,
+                args_arr,
+            });
+        } else {
+            let base = self.cur()?.next_reg;
+            for arg in args {
+                let r = self.alloc_temp()?;
+                if let CallArg::Value(expr) = arg {
+                    self.compile_expr(expr, r)?;
+                }
+            }
+            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+            self.cur_mut()?.emit(OpCode::Call {
+                dst,
+                callee,
+                base,
+                argc: args.len() as u16,
+                call_ic_idx,
+            });
+            self.cur_mut()?.restore_regs(base);
+        }
+        Ok(())
+    }
+
+    fn compile_optional_chain(&mut self, inner: &Expr, dst: u16) -> EcmaResult<()> {
+        let saved_regs = self.cur()?.next_reg;
+        let (base, links) = flatten_optional_chain(inner);
+        let mut exit_jumps = Vec::new();
+        self.compile_optional_chain_links(base, &links, dst, &mut exit_jumps)?;
+        if !exit_jumps.is_empty() {
+            let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+            let exit_pc = self.cur()?.code.len() as u32;
+            for j in exit_jumps {
+                self.cur_mut()?.patch_jump(j, exit_pc);
+            }
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst });
+            let end_pc = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_end, end_pc);
+        }
+        self.cur_mut()?.restore_regs(saved_regs);
+        Ok(())
+    }
+
+    fn compile_delete_optional_chain(&mut self, inner: &Expr, dst: u16) -> EcmaResult<()> {
+        let saved_regs = self.cur()?.next_reg;
+        let (base, links) = flatten_optional_chain(inner);
+        let mut exit_jumps = Vec::new();
+        if let Some((last, prefix)) = links.split_last() {
+            match last {
+                Expr::Member {
+                    property,
+                    optional: mem_opt,
+                    ..
+                } => {
+                    let obj_reg = self.alloc_temp()?;
+                    self.compile_optional_chain_links(base, prefix, obj_reg, &mut exit_jumps)?;
+                    if *mem_opt {
+                        exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                            val: obj_reg,
+                            target: 0,
+                        }));
+                    }
+                    let key_reg = self.alloc_temp()?;
+                    let key_idx = self.cur_mut()?.add_string_const(property)?;
+                    self.cur_mut()?.emit(OpCode::LoadConst {
+                        dst: key_reg,
+                        idx: key_idx,
+                    });
+                    self.cur_mut()?.emit(OpCode::DeleteProp {
+                        dst,
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
+                    if !exit_jumps.is_empty() {
+                        let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                        let exit_pc = self.cur()?.code.len() as u32;
+                        for j in exit_jumps {
+                            self.cur_mut()?.patch_jump(j, exit_pc);
+                        }
+                        self.cur_mut()?.emit(OpCode::LoadBool { dst, val: true });
+                        let end_pc = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.patch_jump(j_end, end_pc);
+                    }
+                }
+                Expr::Index {
+                    index,
+                    optional: idx_opt,
+                    ..
+                } => {
+                    let obj_reg = self.alloc_temp()?;
+                    self.compile_optional_chain_links(base, prefix, obj_reg, &mut exit_jumps)?;
+                    if *idx_opt {
+                        exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                            val: obj_reg,
+                            target: 0,
+                        }));
+                    }
+                    let key_reg = self.alloc_temp()?;
+                    self.compile_expr(index, key_reg)?;
+                    self.cur_mut()?.emit(OpCode::DeleteProp {
+                        dst,
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
+                    if !exit_jumps.is_empty() {
+                        let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                        let exit_pc = self.cur()?.code.len() as u32;
+                        for j in exit_jumps {
+                            self.cur_mut()?.patch_jump(j, exit_pc);
+                        }
+                        self.cur_mut()?.emit(OpCode::LoadBool { dst, val: true });
+                        let end_pc = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.patch_jump(j_end, end_pc);
+                    }
+                }
+                _ => {
+                    self.compile_optional_chain_links(base, &links, dst, &mut exit_jumps)?;
+                    let exit_pc = self.cur()?.code.len() as u32;
+                    for j in exit_jumps {
+                        self.cur_mut()?.patch_jump(j, exit_pc);
+                    }
+                    self.cur_mut()?.emit(OpCode::LoadBool { dst, val: true });
+                }
+            }
+        } else {
+            self.compile_expr(base, dst)?;
+            self.cur_mut()?.emit(OpCode::LoadBool { dst, val: true });
+        }
+        self.cur_mut()?.restore_regs(saved_regs);
+        Ok(())
+    }
+
+    fn compile_optional_chain_links(
+        &mut self,
+        base: &Expr,
+        links: &[&Expr],
+        cur_reg: u16,
+        exit_jumps: &mut Vec<usize>,
+    ) -> EcmaResult<()> {
+        let mut i = 0usize;
+        if matches!(base, Expr::Super)
+            && let Some(first) = links.first()
+        {
+            match first {
+                Expr::Member {
+                    property,
+                    optional: false,
+                    ..
+                } => {
+                    if let Some(Expr::Call {
+                        args,
+                        optional: false,
+                        ..
+                    }) = links.get(1)
+                    {
+                        self.compile_call_inner(first, args, false, cur_reg)?;
+                        i = 2;
+                    } else {
+                        self.compile_member(base, property, false, cur_reg)?;
+                        i = 1;
+                    }
+                }
+                Expr::Index {
+                    index,
+                    optional: false,
+                    ..
+                } => {
+                    if let Some(Expr::Call {
+                        args,
+                        optional: false,
+                        ..
+                    }) = links.get(1)
+                    {
+                        self.compile_call_inner(first, args, false, cur_reg)?;
+                        i = 2;
+                    } else {
+                        self.compile_index(base, index, false, cur_reg)?;
+                        i = 1;
+                    }
+                }
+                _ => self.compile_expr(base, cur_reg)?,
+            }
+        } else if let Expr::Ident(name) = base
+            && self.should_check_with(name)
+            && name != "undefined"
+            && let Some(Expr::Call { args, optional, .. }) = links.first()
+        {
+            let link_regs = self.cur()?.next_reg;
+            let hit_reg = self.alloc_temp()?;
+            let this_reg = self.alloc_temp()?;
+            let fn_reg = self.alloc_temp()?;
+            let name_idx = self.cur_mut()?.add_string_const(name)?;
+            self.cur_mut()?.emit(OpCode::HasWithProp {
+                dst: hit_reg,
+                name_idx,
+                out_obj: this_reg,
+            });
+            let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: hit_reg,
+                target: 0,
+            });
+            let ic_idx = self.cur_mut()?.add_ic()?;
+            self.cur_mut()?.emit(OpCode::GetPropIc {
+                dst: fn_reg,
+                obj: this_reg,
+                name_idx,
+                ic_idx,
+            });
+            if *optional {
+                exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                    val: fn_reg,
+                    target: 0,
+                }));
+            }
+            self.emit_call_method_with_args(cur_reg, this_reg, fn_reg, args)?;
+            let j_after = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+            let miss_pc = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_miss, miss_pc);
+            self.emit_read_ident_lexical(name, fn_reg)?;
+            if *optional {
+                exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                    val: fn_reg,
+                    target: 0,
+                }));
+            }
+            self.emit_call_plain_with_args(cur_reg, fn_reg, args)?;
+            let after_pc = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_after, after_pc);
+            self.cur_mut()?.restore_regs(link_regs);
+            i = 1;
+        } else {
+            self.compile_expr(base, cur_reg)?;
+        }
+
+        while i < links.len() {
+            let link_regs = self.cur()?.next_reg;
+            match links[i] {
+                Expr::Member {
+                    property, optional, ..
+                } => {
+                    if *optional {
+                        exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                            val: cur_reg,
+                            target: 0,
+                        }));
+                    }
+                    if let Some(Expr::Call {
+                        args,
+                        optional: call_opt,
+                        ..
+                    }) = links.get(i + 1)
+                    {
+                        let fn_reg = self.alloc_temp()?;
+                        if property.starts_with('#') {
+                            self.emit_get_private(fn_reg, cur_reg, property)?;
+                        } else {
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
+                            let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.emit(OpCode::GetPropIc {
+                                dst: fn_reg,
+                                obj: cur_reg,
+                                name_idx,
+                                ic_idx,
+                            });
+                        }
+                        if *call_opt {
+                            exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                                val: fn_reg,
+                                target: 0,
+                            }));
+                        }
+                        self.emit_call_method_with_args(cur_reg, cur_reg, fn_reg, args)?;
+                        i += 2;
+                    } else {
+                        if property.starts_with('#') {
+                            self.emit_get_private(cur_reg, cur_reg, property)?;
+                        } else {
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
+                            let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.emit(OpCode::GetPropIc {
+                                dst: cur_reg,
+                                obj: cur_reg,
+                                name_idx,
+                                ic_idx,
+                            });
+                        }
+                        i += 1;
+                    }
+                }
+                Expr::Index {
+                    index, optional, ..
+                } => {
+                    if *optional {
+                        exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                            val: cur_reg,
+                            target: 0,
+                        }));
+                    }
+                    let key_reg = self.alloc_temp()?;
+                    self.compile_expr(index, key_reg)?;
+                    if let Some(Expr::Call {
+                        args,
+                        optional: call_opt,
+                        ..
+                    }) = links.get(i + 1)
+                    {
+                        let fn_reg = self.alloc_temp()?;
+                        self.cur_mut()?.emit(OpCode::GetIndex {
+                            dst: fn_reg,
+                            obj: cur_reg,
+                            key: key_reg,
+                        });
+                        if *call_opt {
+                            exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                                val: fn_reg,
+                                target: 0,
+                            }));
+                        }
+                        self.emit_call_method_with_args(cur_reg, cur_reg, fn_reg, args)?;
+                        i += 2;
+                    } else {
+                        self.cur_mut()?.emit(OpCode::GetIndex {
+                            dst: cur_reg,
+                            obj: cur_reg,
+                            key: key_reg,
+                        });
+                        i += 1;
+                    }
+                }
+                Expr::Call { args, optional, .. } => {
+                    if *optional {
+                        exit_jumps.push(self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                            val: cur_reg,
+                            target: 0,
+                        }));
+                    }
+                    self.emit_call_plain_with_args(cur_reg, cur_reg, args)?;
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+            self.cur_mut()?.restore_regs(link_regs);
+        }
+        Ok(())
+    }
+}
+
+fn flatten_optional_chain(mut expr: &Expr) -> (&Expr, Vec<&Expr>) {
+    let mut links = Vec::new();
+    loop {
+        match expr {
+            Expr::Member { object, .. } | Expr::Index { object, .. } => {
+                links.push(expr);
+                expr = object;
+            }
+            Expr::Call { callee, .. } => {
+                links.push(expr);
+                expr = callee;
+            }
+            _ => break,
+        }
+    }
+    links.reverse();
+    (expr, links)
+}
+
+impl Compiler {
     fn compile_new(&mut self, callee: &Expr, args: &[CallArg], dst: u16) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
         let ctor_reg = self.alloc_temp()?;
