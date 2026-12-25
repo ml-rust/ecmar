@@ -15,7 +15,7 @@ use crate::builtins::date_symbol_regex::{
 };
 use crate::builtins::string::{alloc_substring, byte_to_utf16_offset, utf16_offset_to_byte_ceil};
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{NamedGroups, RegExpInfo};
+use crate::heap::{NamedGroups, RegExpInfo, SharedCompiledRegex};
 use crate::property::{AccessorPair, PropertyAttributes, PropertyDescriptor};
 use crate::shape::ShapeId;
 use crate::value::{Handle, HeapKind, JsValue};
@@ -559,16 +559,15 @@ fn text_and_ascii(vm: &Vm, s_val: JsValue) -> EcmaResult<(std::borrow::Cow<'_, s
 /// `false` without a match. This is the one matcher behind every `RegExp` method.
 #[allow(clippy::too_many_arguments)]
 fn match_into(
-    regex: &regexr::Regex,
+    shared: &SharedCompiledRegex,
     anchored: Option<&regexr::Regex>,
-    fast: Option<&FastMatcher>,
     input: &str,
     start: usize,
     sticky: bool,
     captures: bool,
     spans: &mut Vec<Span>,
 ) -> EcmaResult<bool> {
-    if let Some(fast) = fast {
+    if let Some(fast) = shared.fast.as_ref() {
         return match fast.find_from(input, start) {
             Some(m) => {
                 spans.push(Some(m));
@@ -577,6 +576,7 @@ fn match_into(
             None => Ok(false),
         };
     }
+    let regex = shared.get_or_compile()?;
     let limit = |_| EcmaError::RangeError("RegExp backtracking limit exceeded".into());
     let suffix = || input.get(start..).unwrap_or_default();
     let at_start = |from: usize| !sticky || from == start;
@@ -625,7 +625,7 @@ fn record_statics(vm: &mut Vm, s_val: JsValue, caps: &[Span]) {
 }
 
 struct Pattern {
-    regex: Arc<regexr::Regex>,
+    shared: Arc<SharedCompiledRegex>,
     info: Arc<RegExpInfo>,
     global: bool,
     sticky: bool,
@@ -639,7 +639,7 @@ fn pattern(vm: &Vm, rx: Handle) -> EcmaResult<Pattern> {
         .regexp(rx)
         .ok_or_else(|| EcmaError::TypeError("Expected RegExp receiver".into()))?;
     Ok(Pattern {
-        regex: Arc::clone(&re.regex),
+        shared: Arc::clone(&re.shared),
         info: Arc::clone(&re.info),
         global: re.global,
         sticky: re.sticky,
@@ -650,8 +650,8 @@ fn pattern(vm: &Vm, rx: Handle) -> EcmaResult<Pattern> {
 
 impl Pattern {
     fn anchored(&self) -> EcmaResult<Option<Arc<regexr::Regex>>> {
-        if self.sticky {
-            sticky_anchored(&self.regex, &self.info)
+        if self.sticky && self.shared.fast.is_none() {
+            sticky_anchored(&self.shared)
         } else {
             Ok(None)
         }
@@ -746,8 +746,10 @@ pub(crate) fn builtin_exec(
     };
     let cached = if stateful {
         None
+    } else if let Some(Ok(regex)) = pat.shared.compiled.get() {
+        cached_match(vm, regex, subject, captures, spans)
     } else {
-        cached_match(vm, &pat.regex, subject, captures, spans)
+        None
     };
     let matched = match cached {
         Some(matched) => matched,
@@ -755,9 +757,8 @@ pub(crate) fn builtin_exec(
             let anchored = pat.anchored()?;
             let s = text(vm, s_val)?;
             let found = match_into(
-                &pat.regex,
+                &pat.shared,
                 anchored.as_deref(),
-                pat.info.fast.as_ref(),
                 &s,
                 start,
                 pat.sticky,
@@ -773,10 +774,10 @@ pub(crate) fn builtin_exec(
                     return Err(error);
                 }
             };
-            if !stateful {
+            if !stateful && let Some(Ok(regex)) = pat.shared.compiled.get() {
                 let kept = (captures || !matched).then_some(spans.as_slice());
-                vm.store_last_regexp_hit(&pat.regex, subject, 0, matched, kept);
-                vm.store_regexp_results_cache(&pat.regex, subject, 0, matched, kept);
+                vm.store_last_regexp_hit(regex, subject, 0, matched, kept);
+                vm.store_regexp_results_cache(regex, subject, 0, matched, kept);
             }
             matched
         }
@@ -791,8 +792,10 @@ pub(crate) fn builtin_exec(
     if matched {
         if captures {
             record_statics(vm, s_val, spans);
+        } else if let Some(Ok(regex)) = pat.shared.compiled.get() {
+            vm.record_regexp_match_lazy(subject, Arc::clone(regex), start);
         } else {
-            vm.record_regexp_match_lazy(subject, pat.regex, start);
+            record_statics(vm, s_val, spans);
         }
     }
     Ok(matched)
@@ -828,8 +831,8 @@ fn collect(
     // A preceding `test` or `exec` on the same string leaves its spans here.
     let cached = if pat.global || pat.sticky {
         None
-    } else {
-        match vm.lookup_last_regexp_hit(&pat.regex, subject, 0) {
+    } else if let Some(Ok(regex)) = pat.shared.compiled.get() {
+        match vm.lookup_last_regexp_hit(regex, subject, 0) {
             Some((false, _)) => Some(false),
             Some((true, Some(hit))) if !hit.is_empty() => {
                 spans.extend_from_slice(hit);
@@ -837,6 +840,8 @@ fn collect(
             }
             _ => None,
         }
+    } else {
+        None
     };
     if cached.is_some() {
         stride = spans.len();
@@ -847,9 +852,8 @@ fn collect(
         let before = spans.len();
         let s = text(vm, s_val)?;
         if !match_into(
-            &pat.regex,
+            &pat.shared,
             anchored.as_deref(),
-            pat.info.fast.as_ref(),
             &s,
             pos,
             pat.sticky,
@@ -877,14 +881,12 @@ fn collect(
             ceil_char_boundary(&text(vm, s_val)?, end + 1)
         };
     }
-    if cached.is_none() && !pat.global && !pat.sticky {
-        vm.store_last_regexp_hit(
-            &pat.regex,
-            subject,
-            0,
-            !spans.is_empty(),
-            Some(spans.as_slice()),
-        );
+    if cached.is_none()
+        && !pat.global
+        && !pat.sticky
+        && let Some(Ok(regex)) = pat.shared.compiled.get()
+    {
+        vm.store_last_regexp_hit(regex, subject, 0, !spans.is_empty(), Some(spans.as_slice()));
     }
     if pat.global || pat.sticky {
         let next = if pat.global || spans.is_empty() {
@@ -1163,16 +1165,7 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let (s, ascii) = text_and_ascii(vm, s_val)?;
-    let index = if match_into(
-        &pat.regex,
-        None,
-        pat.info.fast.as_ref(),
-        &s,
-        0,
-        pat.sticky,
-        true,
-        &mut spans,
-    )? {
+    let index = if match_into(&pat.shared, None, &s, 0, pat.sticky, true, &mut spans)? {
         let at = spans.first().copied().flatten().map_or(0, |m| m.0);
         byte_to_utf16_offset(&s, ascii, at) as f64
     } else {
@@ -1196,8 +1189,6 @@ pub(crate) fn split(
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let regex = pat.regex;
-    let fast = pat.info.fast.as_ref();
     let limit = limit as usize;
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
@@ -1208,7 +1199,7 @@ pub(crate) fn split(
         vm.check_stop_signal()?;
         spans.clear();
         let s = text(vm, s_val)?;
-        if !match_into(&regex, None, fast, &s, q, false, true, &mut spans)? {
+        if !match_into(&pat.shared, None, &s, q, false, true, &mut spans)? {
             break;
         }
         let Some(&Some((start, end))) = spans.first() else {
@@ -1234,9 +1225,8 @@ pub(crate) fn split(
     let empty_subject_matches = size == 0 && {
         spans.clear();
         let matched = match_into(
-            &regex,
+            &pat.shared,
             None,
-            fast,
             &text(vm, s_val)?,
             0,
             false,

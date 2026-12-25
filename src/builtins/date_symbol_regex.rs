@@ -3,13 +3,17 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use regexr::RegexBuilder;
+use std::collections::HashMap as FxHashMap;
 
 use crate::error::{EcmaError, EcmaResult};
-use crate::heap::{DICT_MODE_THRESHOLD, HeapObject, JsRegExp, JsSymbol, NamedGroups, RegExpInfo};
+use crate::heap::{
+    DICT_MODE_THRESHOLD, HeapObject, JsRegExp, JsSymbol, NamedGroups, RegExpInfo,
+    SharedCompiledRegex,
+};
 use crate::shape::{ShapeId, SlotAttrs};
 use crate::value::{Handle, JsValue};
 use crate::vm::Vm;
@@ -34,6 +38,15 @@ const REGEX_BACKTRACK_LIMIT: u64 = 50_000;
 
 /// Maximum number of compiled `RegExp` entries retained in [`Vm::regex_cache`].
 const REGEX_CACHE_LIMIT: usize = 512;
+
+/// Maximum number of entries retained in the process-wide shared `RegExp` cache.
+const GLOBAL_REGEX_CACHE_LIMIT: usize = 2048;
+
+type GlobalRegexCache = Mutex<FxHashMap<(String, String), Arc<SharedCompiledRegex>>>;
+
+/// Process-wide cross-realm cache of lazily compiled `regexr` state keyed by `(source, flags)`.
+static GLOBAL_REGEX_CACHE: LazyLock<GlobalRegexCache> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
 /// Internal `[[SymbolData]]` slot attached to boxed `Symbol` wrapper objects.
 pub(crate) struct SymbolData(pub Handle);
@@ -607,26 +620,54 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
     let global = parsed.global;
     let sticky = parsed.sticky;
     let cache_key = (source.to_owned(), flags.clone());
-    let (regex, info) = if let Some((regex, info)) = vm.regex_cache.get(&cache_key) {
-        (Arc::clone(regex), Arc::clone(info))
+    let (shared, info) = if let Some((shared, info)) = vm.regex_cache.get(&cache_key) {
+        (Arc::clone(shared), Arc::clone(info))
     } else {
-        let regex = Arc::new(compile_regex_pattern(source, &parsed)?);
+        let existing = {
+            let map = GLOBAL_REGEX_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.get(&cache_key).map(Arc::clone)
+        };
+        let shared = match existing {
+            Some(shared) => shared,
+            None => {
+                let effective = prepare_and_validate_regex(source, &parsed)?;
+                let fast = crate::builtins::regexp_fast::FastMatcher::compile(
+                    source,
+                    ignore_case,
+                    multiline,
+                    sticky,
+                    parsed.unicode_sets,
+                );
+                let candidate = Arc::new(SharedCompiledRegex {
+                    effective,
+                    compiled: OnceLock::new(),
+                    anchored: OnceLock::new(),
+                    fast,
+                });
+                let mut map = GLOBAL_REGEX_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(shared) = map.get(&cache_key) {
+                    Arc::clone(shared)
+                } else {
+                    if map.len() >= GLOBAL_REGEX_CACHE_LIMIT {
+                        map.clear();
+                    }
+                    map.insert(cache_key.clone(), Arc::clone(&candidate));
+                    candidate
+                }
+            }
+        };
         let info = Arc::new(RegExpInfo {
             groups: named_groups(vm, source),
-            anchored: std::sync::OnceLock::new(),
-            fast: crate::builtins::regexp_fast::FastMatcher::compile(
-                source,
-                ignore_case,
-                multiline,
-                sticky,
-                parsed.unicode_sets,
-            ),
         });
         if vm.regex_cache.len() < REGEX_CACHE_LIMIT {
             vm.regex_cache
-                .insert(cache_key.clone(), (Arc::clone(&regex), Arc::clone(&info)));
+                .insert(cache_key.clone(), (Arc::clone(&shared), Arc::clone(&info)));
         }
-        (regex, info)
+        (shared, info)
     };
 
     Ok(JsRegExp {
@@ -638,8 +679,8 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
         global,
         sticky,
         last_index: 0,
+        shared,
         info,
-        regex,
     })
 }
 
@@ -696,7 +737,9 @@ fn compile_regex_with_limits(effective: &str) -> EcmaResult<regexr::Regex> {
         .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))
 }
 
-fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regexr::Regex> {
+/// Runs syntax validation and preprocessing, then parses and translates to HIR without
+/// building NFA/DFA/JIT state.
+fn prepare_and_validate_regex(source: &str, parsed: &ParsedFlags) -> EcmaResult<String> {
     let has_u_or_v = parsed.unicode || parsed.unicode_sets;
     validate_inline_modifiers(source)?;
     validate_duplicate_named_groups(source, has_u_or_v)?;
@@ -724,25 +767,33 @@ fn compile_regex_pattern(source: &str, parsed: &ParsedFlags) -> EcmaResult<regex
         parsed.dot_all,
         has_u_or_v,
     );
-    compile_regex_with_limits(&effective)
+    let ast = regexr::parser::parse_with_nest_limit(&effective, REGEX_NEST_LIMIT)
+        .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))?;
+    let _hir = regexr::hir::translate_with_limit(&ast, REGEX_SIZE_LIMIT)
+        .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))?;
+    Ok(effective)
+}
+
+/// Compiles an already-validated effective pattern into a `regexr::Regex`.
+pub(crate) fn compile_effective_regex(effective: &str) -> EcmaResult<regexr::Regex> {
+    compile_regex_with_limits(effective)
 }
 
 /// Returns the start-anchored matcher of a sticky regex, or `None` when the pattern needs
 /// the text before the match start.
 pub(super) fn sticky_anchored(
-    regex: &regexr::Regex,
-    info: &RegExpInfo,
+    shared: &SharedCompiledRegex,
 ) -> EcmaResult<Option<Arc<regexr::Regex>>> {
-    if let Some(anchored) = info.anchored.get() {
+    if let Some(anchored) = shared.anchored.get() {
         return Ok(anchored.clone());
     }
-    let anchored = if left_context_kind(regex.as_str()) == LeftContextKind::None {
-        let source = format!(r"\A(?:{})", regex.as_str());
+    let anchored = if left_context_kind(&shared.effective) == LeftContextKind::None {
+        let source = format!(r"\A(?:{})", shared.effective);
         Some(Arc::new(compile_regex_with_limits(&source)?))
     } else {
         None
     };
-    Ok(info.anchored.get_or_init(|| anchored).clone())
+    Ok(shared.anchored.get_or_init(|| anchored).clone())
 }
 
 /// Validates a RegExp literal pattern and flags at parse time.
@@ -753,7 +804,7 @@ pub(crate) fn validate_regexp_literal(source: &str, raw_flags: &str) -> EcmaResu
         ));
     }
     let parsed = parse_flags(raw_flags)?;
-    let _ = compile_regex_pattern(source, &parsed)?;
+    let _ = prepare_and_validate_regex(source, &parsed)?;
     Ok(())
 }
 
@@ -764,15 +815,17 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
     Ok(JsValue::from_handle(h))
 }
 
-/// Extracts `(regex, global, last_index, handle)` when `val` is a `RegExp`.
+/// Extracts `(regex, global, last_index, handle)` when `val` is a `RegExp`, compiling it lazily.
 pub(crate) fn extract_regexp(
     vm: &Vm,
     val: JsValue,
-) -> Option<(Arc<regexr::Regex>, bool, usize, Handle)> {
-    let h = val.as_handle()?;
+) -> EcmaResult<Option<(Arc<regexr::Regex>, bool, usize, Handle)>> {
+    let Some(h) = val.as_handle() else {
+        return Ok(None);
+    };
     match vm.heap.regexp(h) {
-        Some(re) => Some((Arc::clone(&re.regex), re.global, re.last_index, h)),
-        _ => None,
+        Some(re) => Ok(Some((Arc::clone(re.regex()?), re.global, re.last_index, h))),
+        _ => Ok(None),
     }
 }
 

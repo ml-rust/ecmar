@@ -32,8 +32,8 @@ pub(crate) use collections::{
 };
 pub(crate) use date::DateData;
 pub(crate) use date_symbol_regex::{
-    alloc_regexp, ceil_char_boundary, escape_regexp_pattern, extract_regexp, set_regexp_last_index,
-    validate_regexp_literal,
+    alloc_regexp, ceil_char_boundary, compile_effective_regex, escape_regexp_pattern,
+    extract_regexp, set_regexp_last_index, validate_regexp_literal,
 };
 #[cfg(feature = "jit")]
 pub(crate) use date_symbol_regex::{regexp_exec, regexp_test};

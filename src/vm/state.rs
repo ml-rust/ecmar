@@ -1797,11 +1797,11 @@ pub struct Vm {
     pub(crate) regexp_match_bag_shape: Option<ShapeId>,
     /// Cached hidden class for `{ value, done }` iterator result objects.
     pub(crate) iter_result_shape: Option<ShapeId>,
-    /// Cache of compiled `regexr::Regex` instances keyed by `(pattern, canonical_flags)`.
+    /// Cache of lazily compiled `RegExp` metadata keyed by `(pattern, canonical_flags)`.
     pub(crate) regex_cache: FxHashMap<
         (String, String),
         (
-            std::sync::Arc<regexr::Regex>,
+            std::sync::Arc<crate::heap::SharedCompiledRegex>,
             std::sync::Arc<crate::heap::RegExpInfo>,
         ),
     >,

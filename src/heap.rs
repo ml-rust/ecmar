@@ -1775,7 +1775,38 @@ pub struct JsIterator {
     pub source: IteratorSource,
 }
 
-/// ECMAScript `RegExp` object backed by a compiled `regexr::Regex`.
+/// Compiled `regexr` state shared across all realms and VMs for a given `(source, flags)`.
+#[derive(Debug)]
+pub struct SharedCompiledRegex {
+    /// Preprocessed effective pattern passed to `regexr`.
+    pub effective: String,
+    /// Lazily compiled `regexr::Regex` (or cached error string from compilation).
+    pub compiled: std::sync::OnceLock<Result<std::sync::Arc<regexr::Regex>, String>>,
+    /// Start-anchored matcher for sticky use, built on first use. Holds `None` when the
+    /// pattern reads text before the match start and so cannot run on a suffix.
+    pub anchored: std::sync::OnceLock<Option<std::sync::Arc<regexr::Regex>>>,
+    /// Specialized matcher for anchored char-class patterns (e.g. `/^\s+|\s+$/g`).
+    pub(crate) fast: Option<crate::builtins::regexp_fast::FastMatcher>,
+}
+
+impl SharedCompiledRegex {
+    /// Returns the compiled `regexr::Regex`, compiling it lazily on first use.
+    pub fn get_or_compile(&self) -> crate::error::EcmaResult<&std::sync::Arc<regexr::Regex>> {
+        self.compiled
+            .get_or_init(|| {
+                crate::builtins::compile_effective_regex(&self.effective)
+                    .map(std::sync::Arc::new)
+                    .map_err(|err| err.to_string())
+            })
+            .as_ref()
+            .map_err(|msg| {
+                let detail = msg.strip_prefix("SyntaxError: ").unwrap_or(msg.as_str());
+                crate::error::EcmaError::SyntaxError(detail.to_owned())
+            })
+    }
+}
+
+/// ECMAScript `RegExp` object backed by a lazily compiled `regexr::Regex`.
 #[derive(Debug, Clone)]
 pub struct JsRegExp {
     /// Original pattern source string.
@@ -1794,22 +1825,25 @@ pub struct JsRegExp {
     pub sticky: bool,
     /// Current `lastIndex` offset (byte index in UTF-8 input) for `g`/`y` mode.
     pub last_index: usize,
-    /// Compiled `regexr` matcher.
-    pub regex: std::sync::Arc<regexr::Regex>,
-    /// Data derived from the compiled pattern, shared by every object that compiled it.
+    /// Cross-realm shared lazy `regexr` state.
+    pub shared: std::sync::Arc<SharedCompiledRegex>,
+    /// Data derived from the pattern, shared by every object in this VM that compiled it.
     pub info: std::sync::Arc<RegExpInfo>,
 }
 
-/// Data derived once from a compiled `RegExp` pattern.
+impl JsRegExp {
+    /// Returns the compiled `regexr::Regex`, compiling it lazily on first use.
+    #[inline]
+    pub fn regex(&self) -> crate::error::EcmaResult<&std::sync::Arc<regexr::Regex>> {
+        self.shared.get_or_compile()
+    }
+}
+
+/// Data derived once per VM from a `RegExp` pattern.
 #[derive(Debug, Default)]
 pub struct RegExpInfo {
     /// Named capture groups, or `None` when the pattern declares none.
     pub groups: Option<NamedGroups>,
-    /// Start-anchored matcher for sticky use, built on first use. Holds `None` when the
-    /// pattern reads text before the match start and so cannot run on a suffix.
-    pub anchored: std::sync::OnceLock<Option<std::sync::Arc<regexr::Regex>>>,
-    /// Specialized matcher for anchored char-class patterns (e.g. `/^\s+|\s+$/g`).
-    pub(crate) fast: Option<crate::builtins::regexp_fast::FastMatcher>,
 }
 
 /// The named capture groups of a pattern.

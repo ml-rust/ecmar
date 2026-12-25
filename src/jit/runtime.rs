@@ -3610,14 +3610,15 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
         (vm.heap.regexp(re_h), vm.heap.js_string(arg_h))
         && !re.global
         && !re.sticky
+        && let Some(Ok(regex)) = re.shared.compiled.get()
         && let Some(s) = s_obj.as_flat_str()
         && let Some((matched, spans)) =
-            crate::vm::lookup_regexp_results_cache_slice(&vm.regexp_results_cache, &re.regex, s, 0)
+            crate::vm::lookup_regexp_results_cache_slice(&vm.regexp_results_cache, regex, s, 0)
     {
         if !matched {
             return JsValue::from_bool(false).to_bits();
         }
-        let regex_ptr = std::ptr::from_ref(re.regex.as_ref()) as usize;
+        let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
         let (has_spans, spans_len, raw_spans) = match spans {
             Some(sl) if sl.len() <= 8 => {
                 let mut arr: [Option<(usize, usize)>; 8] = [None; 8];
@@ -3634,7 +3635,7 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
             })
         });
         let re_arc = if need_arc {
-            Some(std::sync::Arc::clone(&re.regex))
+            Some(std::sync::Arc::clone(regex))
         } else {
             None
         };
@@ -3692,8 +3693,8 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
             && !re.sticky
             && !re.flags.contains('d')
             && re.info.groups.is_none()
+            && let Some(Ok(regex)) = re.shared.compiled.get()
         {
-            let regex = &re.regex;
             let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
             if let Some(hit) = vm.last_regexp_hit
                 && hit.regex_ptr == regex_ptr
@@ -3945,8 +3946,9 @@ pub extern "C" fn jit_string_replace(
             && let Some(re) = vm.heap.regexp(search_h)
             && !re.global
             && !re.sticky
+            && let Some(Ok(regex)) = re.shared.compiled.get()
         {
-            let regex_ptr = std::ptr::from_ref(re.regex.as_ref()) as usize;
+            let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
             if let Some(hit) = vm.last_regexp_hit.as_ref()
                 && hit.regex_ptr == regex_ptr
                 && hit.input == str_h

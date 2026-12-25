@@ -1922,7 +1922,7 @@ fn is_regexp_value(vm: &mut Vm, target: JsValue) -> EcmaResult<bool> {
             return Ok(vm.is_truthy(matcher));
         }
     }
-    Ok(extract_regexp(vm, target).is_some())
+    Ok(target.as_handle().is_some_and(|h| vm.heap.regexp(h).is_some()))
 }
 
 fn check_regexp_global_flags(vm: &mut Vm, target: JsValue, method_name: &str) -> EcmaResult<()> {
@@ -2135,7 +2135,7 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         return vm.call_value(matcher, arg, &[this]);
     }
     let this = require_string_this(vm, this)?;
-    let rx_val = if extract_regexp(vm, arg).is_some() {
+    let rx_val = if arg.as_handle().is_some_and(|h| vm.heap.regexp(h).is_some()) {
         arg
     } else {
         let pat = if arg.is_undefined() {
@@ -2148,7 +2148,7 @@ fn str_match(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     if let Some(matcher) = lookup_symbol_method(vm, rx_val, "match")? {
         return vm.call_value(matcher, rx_val, &[this]);
     }
-    if let Some((regex, global, _, handle)) = extract_regexp(vm, rx_val) {
+    if let Some((regex, global, _, handle)) = extract_regexp(vm, rx_val)? {
         if global {
             set_regexp_last_index(vm, handle, 0);
             let matched = {
@@ -2295,7 +2295,7 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return vm.call_value(searcher, arg, &[this]);
     }
     let this = require_string_this(vm, this)?;
-    let rx_val = if let Some((_, _, _, handle)) = extract_regexp(vm, arg) {
+    let rx_val = if let Some(handle) = arg.as_handle().filter(|&h| vm.heap.regexp(h).is_some()) {
         let (source, flags) = match vm.heap.regexp(handle) {
             Some(re) => (re.source.clone(), re.flags.clone()),
             _ => (String::new(), String::new()),
@@ -2313,7 +2313,7 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         return vm.call_value(searcher, rx_val, &[this]);
     }
     let (s, is_ascii) = receiver_str_info(vm, this)?;
-    if let Some((regex, _, _, _)) = extract_regexp(vm, rx_val) {
+    if let Some((regex, _, _, _)) = extract_regexp(vm, rx_val)? {
         return match regex.try_find(&s) {
             Ok(Some(m)) => {
                 let char_idx = if is_ascii {
