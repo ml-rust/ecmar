@@ -82,15 +82,13 @@ struct PendingNode {
 }
 
 struct PendingImport {
+    id: u64,
     root: ModuleKey,
     promise: Handle,
     phase: u8,
-}
-
-enum GraphStatus {
-    Pending,
-    Failed(EcmaError, Option<JsValue>),
-    Ready,
+    seen_nodes: FxHashSet<ModuleKey>,
+    missing_count: usize,
+    failed: Option<(EcmaError, Option<JsValue>)>,
 }
 
 /// Per-realm pending asynchronous module graph loader state.
@@ -98,6 +96,12 @@ enum GraphStatus {
 pub(crate) struct PendingModuleState {
     nodes: FxHashMap<ModuleKey, PendingNode>,
     waiters: Vec<PendingImport>,
+    /// Monotonically increasing ID assigned to each registered `PendingImport`.
+    next_waiter_id: u64,
+    /// Maps each waiter ID to its current index in `waiters` for O(1) lookup.
+    waiter_positions: FxHashMap<u64, usize>,
+    /// Maps each currently `Pending` node to the IDs of active waiters waiting on it.
+    node_waiters: FxHashMap<ModuleKey, Vec<u64>>,
     /// Pre-loaded sources preserved for deferred modules and their static dependencies
     /// so subsequent property access evaluates them without re-requesting from the loader.
     deferred_sources: FxHashMap<ModuleKey, String>,
@@ -114,21 +118,68 @@ impl PendingModuleState {
         )
     }
 
+    fn alloc_waiter_id(&mut self) -> u64 {
+        let id = self.next_waiter_id;
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
+        id
+    }
+
+    fn rebuild_waiter_positions(&mut self) {
+        self.waiter_positions.clear();
+        for (idx, w) in self.waiters.iter().enumerate() {
+            self.waiter_positions.insert(w.id, idx);
+        }
+    }
+
     /// Cancels all pending nodes and waiters whose base URL satisfies `pred`,
     /// returning the cancelled `(resolved, import_type)` request keys.
     pub(crate) fn cancel_matching(&mut self, mut pred: impl FnMut(&str) -> bool) -> Vec<ModuleKey> {
         let mut cancelled = Vec::new();
+        let mut decremented_ids: FxHashMap<u64, usize> = FxHashMap::default();
+        let mut removed_nodes = false;
         self.nodes.retain(|key, node| {
             if pred(&key.0) {
+                removed_nodes = true;
                 if matches!(node.state, PendingNodeState::Pending) {
                     cancelled.push(key.clone());
+                    if let Some(ids) = self.node_waiters.get(key) {
+                        for &id in ids {
+                            *decremented_ids.entry(id).or_insert(0) += 1;
+                        }
+                    }
                 }
                 false
             } else {
                 true
             }
         });
-        self.waiters.retain(|w| !pred(&w.root.0));
+        let mut cancelled_waiter_ids: FxHashSet<u64> = FxHashSet::default();
+        self.waiters.retain_mut(|w| {
+            if pred(&w.root.0) {
+                cancelled_waiter_ids.insert(w.id);
+                false
+            } else {
+                if let Some(&dec) = decremented_ids.get(&w.id) {
+                    w.missing_count = w.missing_count.saturating_sub(dec);
+                }
+                true
+            }
+        });
+        if !cancelled_waiter_ids.is_empty() {
+            self.rebuild_waiter_positions();
+        }
+        if removed_nodes || !cancelled_waiter_ids.is_empty() {
+            let nodes = &self.nodes;
+            self.node_waiters.retain(|key, ids| {
+                if !nodes.contains_key(key) {
+                    return false;
+                }
+                if !cancelled_waiter_ids.is_empty() {
+                    ids.retain(|id| !cancelled_waiter_ids.contains(id));
+                }
+                !ids.is_empty()
+            });
+        }
         self.deferred_sources.retain(|key, _| !pred(&key.0));
         self.pending_tla
             .retain(|k, _| !pred(k.split('\0').next().unwrap_or(k)));
@@ -145,6 +196,8 @@ impl PendingModuleState {
             }
         }
         self.waiters.clear();
+        self.waiter_positions.clear();
+        self.node_waiters.clear();
         self.deferred_sources.clear();
         self.pending_tla.clear();
         cancelled
@@ -163,9 +216,58 @@ impl PendingModuleState {
         }
         for waiter in &self.waiters {
             f("pending_modules", JsValue::from_handle(waiter.promise));
+            if let Some((_, Some(v))) = &waiter.failed
+                && v.as_handle().is_some()
+            {
+                f("pending_modules", *v);
+            }
         }
         for &body_h in self.pending_tla.values() {
             f("pending_modules", JsValue::from_handle(body_h));
+        }
+    }
+}
+
+/// Iteratively expands `waiter`'s `seen_nodes` starting from `start_keys`, attaching
+/// `waiter.id` to `node_waiters` and incrementing `waiter.missing_count` for each newly
+/// discovered `Pending` node, and recording the first `Failed` node encountered.
+fn expand_waiter_graph(
+    waiter: &mut PendingImport,
+    start_keys: impl IntoIterator<Item = ModuleKey>,
+    nodes: &FxHashMap<ModuleKey, PendingNode>,
+    node_waiters: &mut FxHashMap<ModuleKey, Vec<u64>>,
+    modules: &FxHashMap<String, Handle>,
+    module_eval_errors: &FxHashMap<String, (EcmaError, Option<JsValue>)>,
+) {
+    let mut stack: Vec<ModuleKey> = start_keys.into_iter().collect();
+    while let Some(cur) = stack.pop() {
+        if !waiter.seen_nodes.insert(cur.clone()) {
+            continue;
+        }
+        let cache_key = module_cache_key(&cur.0, cur.1.as_deref());
+        if modules.contains_key(&cache_key) || module_eval_errors.contains_key(&cache_key) {
+            continue;
+        }
+        let Some(node) = nodes.get(&cur) else {
+            continue;
+        };
+        match &node.state {
+            PendingNodeState::Pending => {
+                waiter.missing_count += 1;
+                node_waiters.entry(cur).or_default().push(waiter.id);
+            }
+            PendingNodeState::Failed { err, js_val } => {
+                if waiter.failed.is_none() {
+                    waiter.failed = Some((err.clone(), *js_val));
+                }
+            }
+            PendingNodeState::Loaded { .. } => {
+                for dep in &node.deps {
+                    if !waiter.seen_nodes.contains(dep) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
         }
     }
 }
@@ -538,11 +640,6 @@ impl Vm {
             return Ok(JsValue::from_handle(promise));
         }
 
-        self.cur_realm.pending_modules.waiters.push(PendingImport {
-            root: key.clone(),
-            promise,
-            phase: 0,
-        });
         self.cancelled_module_requests.remove(&key);
         let already_loaded = matches!(
             self.cur_realm
@@ -555,6 +652,7 @@ impl Vm {
         if !already_loaded {
             self.populate_loaded_node(&key, source.to_owned());
         }
+        self.register_pending_waiter(key, promise, 0);
         let advance_res = self.advance_pending_modules();
         self.restore_roots(root_mark);
         if let Err(err) = advance_res {
@@ -646,6 +744,7 @@ impl Vm {
                             deps: Vec::new(),
                         },
                     );
+                    self.notify_node_transitioned(&key);
                 }
             }
         }
@@ -713,12 +812,8 @@ impl Vm {
             }
         }
 
-        self.cur_realm.pending_modules.waiters.push(PendingImport {
-            root: key.clone(),
-            promise,
-            phase,
-        });
         self.ensure_node_requested(&key);
+        self.register_pending_waiter(key, promise, phase);
         self.advance_pending_modules()
     }
 
@@ -806,56 +901,172 @@ impl Vm {
         }
     }
 
-    /// Ensures `key` has been requested (deduplicated against `pending_modules.nodes` and
-    /// already-evaluated / cached-error realm entries).
-    fn ensure_node_requested(&mut self, key: &ModuleKey) {
-        if self.cur_realm.pending_modules.nodes.contains_key(key) {
-            return;
-        }
-        let cache_key = module_cache_key(&key.0, key.1.as_deref());
-        if self.cur_realm.modules.contains_key(&cache_key)
-            || self.cur_realm.module_eval_errors.contains_key(&cache_key)
-        {
-            return;
-        }
-        let req_res = match self.module_loader.as_ref() {
-            Some(loader) => loader.request(&key.0, key.1.as_deref()),
-            None => Err(EcmaError::TypeError(format!(
-                "No ModuleLoader registered to load '{}'",
-                key.0
-            ))),
+    /// Registers a new waiter at the tail of the FIFO waiter queue and iteratively scans its
+    /// currently reachable static dependency graph once.
+    fn register_pending_waiter(&mut self, root: ModuleKey, promise: Handle, phase: u8) {
+        let id = self.cur_realm.pending_modules.alloc_waiter_id();
+        let mut waiter = PendingImport {
+            id,
+            root: root.clone(),
+            promise,
+            phase,
+            seen_nodes: FxHashSet::default(),
+            missing_count: 0,
+            failed: None,
         };
-        match req_res {
-            Ok(ModuleSource::Ready(source)) => {
-                self.cancelled_module_requests.remove(key);
-                self.populate_loaded_node(key, source);
+        let pm = &mut self.cur_realm.pending_modules;
+        expand_waiter_graph(
+            &mut waiter,
+            std::iter::once(root),
+            &pm.nodes,
+            &mut pm.node_waiters,
+            &self.cur_realm.modules,
+            &self.cur_realm.module_eval_errors,
+        );
+        let pos = pm.waiters.len();
+        pm.waiter_positions.insert(id, pos);
+        pm.waiters.push(waiter);
+    }
+
+    /// Notifies all waiters that were waiting on `key` when it transitioned from `Pending` to
+    /// `Loaded` or `Failed`, decrementing `missing_count` and iteratively expanding any newly
+    /// loaded dependencies into each waiter's `seen_nodes`.
+    fn notify_node_transitioned(&mut self, key: &ModuleKey) {
+        let Some(waiter_ids) = self.cur_realm.pending_modules.node_waiters.remove(key) else {
+            return;
+        };
+        let pm = &mut self.cur_realm.pending_modules;
+        let Some(node) = pm.nodes.get(key) else {
+            for wid in waiter_ids {
+                if let Some(&pos) = pm.waiter_positions.get(&wid)
+                    && let Some(waiter) = pm.waiters.get_mut(pos)
+                {
+                    waiter.missing_count = waiter.missing_count.saturating_sub(1);
+                }
             }
-            Ok(ModuleSource::Pending) => {
-                self.cancelled_module_requests.remove(key);
-                self.cur_realm.pending_modules.nodes.insert(
-                    key.clone(),
-                    PendingNode {
-                        state: PendingNodeState::Pending,
-                        deps: Vec::new(),
-                    },
-                );
-            }
-            Err(err) => {
-                let js_val = self.error_to_js_value(&err).ok();
-                self.cur_realm.pending_modules.nodes.insert(
-                    key.clone(),
-                    PendingNode {
-                        state: PendingNodeState::Failed { err, js_val },
-                        deps: Vec::new(),
-                    },
-                );
+            return;
+        };
+        for wid in waiter_ids {
+            let Some(&pos) = pm.waiter_positions.get(&wid) else {
+                continue;
+            };
+            let Some(waiter) = pm.waiters.get_mut(pos) else {
+                continue;
+            };
+            waiter.missing_count = waiter.missing_count.saturating_sub(1);
+            match &node.state {
+                PendingNodeState::Failed { err, js_val } => {
+                    if waiter.failed.is_none() {
+                        waiter.failed = Some((err.clone(), *js_val));
+                    }
+                }
+                PendingNodeState::Loaded { .. } => {
+                    expand_waiter_graph(
+                        waiter,
+                        node.deps.iter().cloned(),
+                        &pm.nodes,
+                        &mut pm.node_waiters,
+                        &self.cur_realm.modules,
+                        &self.cur_realm.module_eval_errors,
+                    );
+                }
+                PendingNodeState::Pending => {}
             }
         }
     }
 
-    /// Parses `source` for `key`, records its static deps in source order, and recursively
-    /// requests any not-yet-requested static dependencies.
+    /// Iteratively ensures `root` and any transitively `Ready` dependencies have been requested,
+    /// preserving exact DFS source order using an explicit stack.
+    fn ensure_node_requested(&mut self, root: &ModuleKey) {
+        let mut stack: Vec<ModuleKey> = vec![root.clone()];
+        let mut transitioned: Vec<ModuleKey> = Vec::new();
+        self.drain_request_worklist(&mut stack, &mut transitioned);
+        for key in transitioned {
+            self.notify_node_transitioned(&key);
+        }
+    }
+
+    /// Parses `source` for `key`, records its static deps in source order, iteratively requests
+    /// any not-yet-requested static dependencies in exact DFS source order, and then notifies
+    /// waiters attached to any node that transitioned out of `Pending`.
     fn populate_loaded_node(&mut self, key: &ModuleKey, source: String) {
+        let was_pending = self.cur_realm.pending_modules.has_pending(key);
+        let mut stack: Vec<ModuleKey> = Vec::new();
+        let mut transitioned: Vec<ModuleKey> = Vec::new();
+        if let Some(deps) = self.insert_loaded_node(key, source) {
+            for dep in deps.into_iter().rev() {
+                stack.push(dep);
+            }
+        }
+        if was_pending {
+            transitioned.push(key.clone());
+        }
+        self.drain_request_worklist(&mut stack, &mut transitioned);
+        for tkey in transitioned {
+            self.notify_node_transitioned(&tkey);
+        }
+    }
+
+    /// Processes an explicit DFS stack of module keys to request via `ModuleLoader::request`,
+    /// keeping native stack usage O(1) for arbitrarily deep chains.
+    fn drain_request_worklist(
+        &mut self,
+        stack: &mut Vec<ModuleKey>,
+        _transitioned: &mut Vec<ModuleKey>,
+    ) {
+        while let Some(key) = stack.pop() {
+            if self.cur_realm.pending_modules.nodes.contains_key(&key) {
+                continue;
+            }
+            let cache_key = module_cache_key(&key.0, key.1.as_deref());
+            if self.cur_realm.modules.contains_key(&cache_key)
+                || self.cur_realm.module_eval_errors.contains_key(&cache_key)
+            {
+                continue;
+            }
+            let req_res = match self.module_loader.as_ref() {
+                Some(loader) => loader.request(&key.0, key.1.as_deref()),
+                None => Err(EcmaError::TypeError(format!(
+                    "No ModuleLoader registered to load '{}'",
+                    key.0
+                ))),
+            };
+            match req_res {
+                Ok(ModuleSource::Ready(source)) => {
+                    self.cancelled_module_requests.remove(&key);
+                    if let Some(deps) = self.insert_loaded_node(&key, source) {
+                        for dep in deps.into_iter().rev() {
+                            stack.push(dep);
+                        }
+                    }
+                }
+                Ok(ModuleSource::Pending) => {
+                    self.cancelled_module_requests.remove(&key);
+                    self.cur_realm.pending_modules.nodes.insert(
+                        key,
+                        PendingNode {
+                            state: PendingNodeState::Pending,
+                            deps: Vec::new(),
+                        },
+                    );
+                }
+                Err(err) => {
+                    let js_val = self.error_to_js_value(&err).ok();
+                    self.cur_realm.pending_modules.nodes.insert(
+                        key,
+                        PendingNode {
+                            state: PendingNodeState::Failed { err, js_val },
+                            deps: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Parses `source` for `key`, inserts it as `Loaded` (or `Failed` on parse/resolve error),
+    /// and returns its resolved static dependencies in source order when `Loaded`.
+    fn insert_loaded_node(&mut self, key: &ModuleKey, source: String) -> Option<Vec<ModuleKey>> {
         if key.1.as_deref() == Some("json") {
             if let Err(err) = crate::builtins::parse_json_str(self, &source) {
                 let js_val = self
@@ -869,7 +1080,7 @@ impl Vm {
                         deps: Vec::new(),
                     },
                 );
-                return;
+                return None;
             }
             self.cur_realm.pending_modules.nodes.insert(
                 key.clone(),
@@ -878,7 +1089,7 @@ impl Vm {
                     deps: Vec::new(),
                 },
             );
-            return;
+            return None;
         }
         if key.1.as_deref() == Some("text") {
             self.cur_realm.pending_modules.nodes.insert(
@@ -888,7 +1099,7 @@ impl Vm {
                     deps: Vec::new(),
                 },
             );
-            return;
+            return None;
         }
         let meta = match self.get_or_cache_module_meta(&source, key.1.as_deref()) {
             Ok(meta) => meta,
@@ -904,7 +1115,7 @@ impl Vm {
                         deps: Vec::new(),
                     },
                 );
-                return;
+                return None;
             }
         };
 
@@ -953,12 +1164,12 @@ impl Vm {
                             deps: Vec::new(),
                         },
                     );
-                    return;
+                    return None;
                 }
             }
         }
 
-        // Insert before recursing so cycles terminate immediately.
+        // Insert before requesting deps so cycles terminate immediately.
         let deps_to_request = deps.clone();
         self.cur_realm.pending_modules.nodes.insert(
             key.clone(),
@@ -970,94 +1181,63 @@ impl Vm {
                 deps,
             },
         );
-        for dep in deps_to_request {
-            self.ensure_node_requested(&dep);
-        }
+        Some(deps_to_request)
     }
 
-    /// Checks whether the reachable static dependency graph of `root` is Ready, Pending, or Failed.
-    fn graph_status(&self, root: &ModuleKey) -> GraphStatus {
-        let mut visited: FxHashSet<ModuleKey> = FxHashSet::default();
-        let mut stack: Vec<ModuleKey> = vec![root.clone()];
-        let mut saw_pending = false;
-
-        while let Some(key) = stack.pop() {
-            if !visited.insert(key.clone()) {
-                continue;
-            }
-            let cache_key = module_cache_key(&key.0, key.1.as_deref());
-            if self.cur_realm.modules.contains_key(&cache_key)
-                || self.cur_realm.module_eval_errors.contains_key(&cache_key)
-            {
-                continue;
-            }
-            let Some(node) = self.cur_realm.pending_modules.nodes.get(&key) else {
-                continue;
-            };
-            match &node.state {
-                PendingNodeState::Pending => {
-                    saw_pending = true;
-                }
-                PendingNodeState::Failed { err, js_val } => {
-                    return GraphStatus::Failed(err.clone(), *js_val);
-                }
-                PendingNodeState::Loaded { .. } => {
-                    for dep in &node.deps {
-                        if !visited.contains(dep) {
-                            stack.push(dep.clone());
-                        }
-                    }
-                }
-            }
-        }
-        if saw_pending {
-            GraphStatus::Pending
-        } else {
-            GraphStatus::Ready
-        }
-    }
-
-    /// Advances all waiters in FIFO call order, settling any whose graph is Ready or Failed,
-    /// then prunes nodes that are no longer reachable from remaining waiters.
+    /// Advances all waiters in FIFO call order, settling any whose `failed` is set or whose
+    /// `missing_count` has reached 0, then prunes nodes only if at least one waiter settled.
     fn advance_pending_modules(&mut self) -> EcmaResult<()> {
+        let has_settled_candidate = self
+            .cur_realm
+            .pending_modules
+            .waiters
+            .iter()
+            .any(|w| w.failed.is_some() || w.missing_count == 0);
+        if !has_settled_candidate {
+            return Ok(());
+        }
+
         let waiters = std::mem::take(&mut self.cur_realm.pending_modules.waiters);
         let mut remaining: Vec<PendingImport> = Vec::new();
         let mut timeout_err: Option<EcmaError> = None;
+        let mut settled_any = false;
 
         for waiter in waiters {
             if timeout_err.is_some() {
                 remaining.push(waiter);
                 continue;
             }
-            match self.graph_status(&waiter.root) {
-                GraphStatus::Pending => {
-                    remaining.push(waiter);
-                }
-                GraphStatus::Failed(err, js_val) => {
-                    let reason = js_val
-                        .or_else(|| self.error_to_js_value(&err).ok())
-                        .unwrap_or_else(JsValue::undefined);
-                    self.queue_settle_promise(waiter.promise, reason, false);
-                }
-                GraphStatus::Ready => {
-                    if let Err(err) = self.settle_ready_waiter(&waiter) {
-                        if matches!(err, EcmaError::Timeout) {
-                            timeout_err = Some(err);
-                        } else {
-                            let reason = self
-                                .pending_exception
-                                .take()
-                                .or_else(|| self.error_to_js_value(&err).ok())
-                                .unwrap_or_else(JsValue::undefined);
-                            self.queue_settle_promise(waiter.promise, reason, false);
-                        }
+            if let Some((err, js_val)) = &waiter.failed {
+                settled_any = true;
+                let reason = (*js_val)
+                    .or_else(|| self.error_to_js_value(err).ok())
+                    .unwrap_or_else(JsValue::undefined);
+                self.queue_settle_promise(waiter.promise, reason, false);
+            } else if waiter.missing_count == 0 {
+                settled_any = true;
+                if let Err(err) = self.settle_ready_waiter(&waiter) {
+                    if matches!(err, EcmaError::Timeout) {
+                        timeout_err = Some(err);
+                    } else {
+                        let reason = self
+                            .pending_exception
+                            .take()
+                            .or_else(|| self.error_to_js_value(&err).ok())
+                            .unwrap_or_else(JsValue::undefined);
+                        self.queue_settle_promise(waiter.promise, reason, false);
                     }
                 }
+            } else {
+                remaining.push(waiter);
             }
         }
 
+        remaining.append(&mut self.cur_realm.pending_modules.waiters);
         self.cur_realm.pending_modules.waiters = remaining;
-        self.prune_pending_nodes();
+        self.cur_realm.pending_modules.rebuild_waiter_positions();
+        if settled_any {
+            self.prune_pending_nodes();
+        }
         if let Some(err) = timeout_err {
             return Err(err);
         }
@@ -1068,6 +1248,17 @@ impl Vm {
     /// errors are never cached. Any orphaned `Pending` node is recorded in
     /// `cancelled_module_requests` so a late `finish_module_load` returns `Ok(())`.
     fn prune_pending_nodes(&mut self) {
+        if self.cur_realm.pending_modules.waiters.is_empty() {
+            let mut orphaned_pending = Vec::new();
+            for (key, node) in self.cur_realm.pending_modules.nodes.drain() {
+                if matches!(node.state, PendingNodeState::Pending) {
+                    orphaned_pending.push(key);
+                }
+            }
+            self.cur_realm.pending_modules.node_waiters.clear();
+            self.cancelled_module_requests.extend(orphaned_pending);
+            return;
+        }
         let mut reachable: FxHashSet<ModuleKey> = FxHashSet::default();
         let mut stack: Vec<ModuleKey> = self
             .cur_realm
@@ -1099,6 +1290,24 @@ impl Vm {
                 false
             }
         });
+        let active_ids: FxHashSet<u64> = self
+            .cur_realm
+            .pending_modules
+            .waiters
+            .iter()
+            .map(|w| w.id)
+            .collect();
+        let nodes = &self.cur_realm.pending_modules.nodes;
+        self.cur_realm
+            .pending_modules
+            .node_waiters
+            .retain(|key, ids| {
+                if !nodes.contains_key(key) {
+                    return false;
+                }
+                ids.retain(|id| active_ids.contains(id));
+                !ids.is_empty()
+            });
         self.cancelled_module_requests.extend(orphaned_pending);
     }
 
