@@ -1341,9 +1341,16 @@ impl<'a> Lexer<'a> {
                 "Identifier directly after numeric literal".into(),
             ));
         }
-        let val = u64::from_str_radix(&s, radix)
-            .map_err(|_| EcmaError::SyntaxError(format!("Invalid base-{radix} literal: {s}")))?;
-        Ok(TokenKind::Number(val as f64))
+        if s.is_empty() {
+            return Err(EcmaError::SyntaxError(format!(
+                "Invalid base-{radix} literal: {s}"
+            )));
+        }
+        let val = match u64::from_str_radix(&s, radix) {
+            Ok(v) => v as f64,
+            Err(_) => radix_digits_to_f64(&s, radix),
+        };
+        Ok(TokenKind::Number(val))
     }
 
     fn read_ident_or_keyword(&mut self) -> EcmaResult<(TokenKind, bool)> {
@@ -2123,4 +2130,76 @@ fn token_allows_regex(kind: &TokenKind) -> bool {
             | TokenKind::TemplateHead { .. }
             | TokenKind::TemplateMiddle { .. }
     )
+}
+
+/// Converts a non-empty string of valid base-`radix` ASCII digits (`radix` in `{2, 8, 16}`)
+/// to `f64` using IEEE-754 round-to-nearest ties-to-even.
+pub(crate) fn radix_digits_to_f64(digits: &str, radix: u32) -> f64 {
+    let trimmed = digits.trim_start_matches('0');
+    let Some((&first, rest)) = trimmed.as_bytes().split_first() else {
+        return 0.0;
+    };
+    let bits_per_digit = radix.trailing_zeros();
+    let decode = |b: u8| -> Option<u32> {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        let d = u32::from(d);
+        (d < radix).then_some(d)
+    };
+    let Some(d0) = decode(first) else {
+        return f64::NAN;
+    };
+    let d0_bits = 32 - d0.leading_zeros();
+    let bit_len = u64::from(d0_bits)
+        .saturating_add((rest.len() as u64).saturating_mul(u64::from(bits_per_digit)));
+    if bit_len > 1024 {
+        return f64::INFINITY;
+    }
+
+    let mut sig = 0u64;
+    let mut filled = 0u64;
+    let mut round_bit = false;
+    let mut sticky = false;
+    let mut push_bit = |bit: u64| {
+        if filled < 53 {
+            sig = (sig << 1) | bit;
+        } else if filled == 53 {
+            round_bit = bit != 0;
+        } else if bit != 0 {
+            sticky = true;
+        }
+        filled += 1;
+    };
+
+    for i in (0..d0_bits).rev() {
+        push_bit(u64::from((d0 >> i) & 1));
+    }
+    for &b in rest {
+        let Some(d) = decode(b) else {
+            return f64::NAN;
+        };
+        for i in (0..bits_per_digit).rev() {
+            push_bit(u64::from((d >> i) & 1));
+        }
+    }
+
+    if filled <= 53 {
+        return sig as f64;
+    }
+    let mut exp = (filled as i32) - 1;
+    if round_bit && (sticky || (sig & 1) != 0) {
+        sig += 1;
+        if sig == (1u64 << 53) {
+            sig >>= 1;
+            exp += 1;
+        }
+    }
+    if exp > 1023 {
+        return f64::INFINITY;
+    }
+    f64::from_bits((((exp + 1023) as u64) << 52) | (sig & ((1u64 << 52) - 1)))
 }

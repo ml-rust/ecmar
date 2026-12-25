@@ -313,3 +313,50 @@ function";
 
     assert_matches_expected("lazy3.js", SRC, EXPECTED, &[])
 }
+
+#[test]
+fn plan15b_large_radix_literals() -> EcmaResult<()> {
+    let mut src = String::from(
+        r#"console.log("hex_eq", 0x10000000000000000 === 18446744073709551616, 0X10000000000000000 === 18446744073709551616);
+console.log("oct_eq", 0o7777777777777777777777777 === Number("0o7777777777777777777777777"), 0O7777777777777777777777777 === 0o7777777777777777777777777);
+console.log("bin_eq", 0b10000000000000000000000000000000000000000000000000000000000000000 === 18446744073709551616, 0B10000000000000000000000000000000000000000000000000000000000000000 === 18446744073709551616);
+console.log("sep_eq", 0x1_0000_0000_0000_0000 === 18446744073709551616, 0o7_777_777_777_777_777_777_777_777 === 0o7777777777777777777777777, 0b1_00000000_00000000_00000000_00000000_00000000_00000000_00000000_00000000 === 18446744073709551616);
+console.log("tie_hex", 0x10000000000000800 === 18446744073709551616, 0x10000000000000801 === 18446744073709555712, String(0x10000000000000801), 0x10000000000001800 === 18446744073709559808, 0x100000000000017ff === 18446744073709555712);
+console.log("tie_oct", 0o2000000000000000004000 === 18446744073709551616, 0o2000000000000000004001 === 18446744073709555712, 0o2000000000000000014000 === 18446744073709559808, 0o2000000000000000013777 === 18446744073709555712);
+console.log("tie_bin", 0b10000000000000000000000000000000000000000000000000000100000000000 === 18446744073709551616, 0b10000000000000000000000000000000000000000000000000000100000000001 === 18446744073709555712, 0b10000000000000000000000000000000000000000000000000001100000000000 === 18446744073709559808, 0b10000000000000000000000000000000000000000000000000001011111111111 === 18446744073709555712);
+console.log("bigint", 0x10000000000000000n === 18446744073709551616n, 0x10000000000000801n === 18446744073709553665n);
+"#,
+    );
+    let zeros_242 = "0".repeat(242);
+    let zeros_256 = "0".repeat(256);
+    let zeros_341 = "0".repeat(341);
+    let zeros_1024 = "0".repeat(1024);
+    src.push_str(&format!(
+        "console.log(\"bounds\", 0xfffffffffffff8{zeros_242} === Number.MAX_VALUE, 0xfffffffffffffc{zeros_242} === Infinity, 0x1{zeros_256} === Infinity, 0o2{zeros_341} === Infinity, 0b1{zeros_1024} === Infinity);\n"
+    ));
+    src.push_str(&format!(
+        "console.log(\"num_fn\", Number(\"0x10000000000000801\") === 18446744073709555712, Number(\"0xfffffffffffffc{zeros_242}\") === Infinity, Number(\"0x1{zeros_256}\") === Infinity);\n"
+    ));
+    src.push_str(
+        r#"var bad = ["0x", "0x_1", "0x1_", "0x1__0", "0o", "0o8", "0b", "0b2"];
+var errs = bad.map(function (code) {
+    try { (0, eval)(code); return "NOERR"; } catch (e) { return e.name; }
+});
+console.log("bad", errs.join(","));"#,
+    );
+
+    const EXPECTED: &str = "\
+hex_eq true true
+oct_eq true true
+bin_eq true true
+sep_eq true true true
+tie_hex true true 18446744073709556000 true true
+tie_oct true true true true
+tie_bin true true true true
+bigint true true
+bounds true true true true true
+num_fn true true true
+bad SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError";
+
+    assert_matches_expected("large_radix_literals.js", &src, EXPECTED, &[])
+}

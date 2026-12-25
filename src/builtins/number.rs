@@ -242,14 +242,7 @@ fn parse_radix_prefix_number(s: &str) -> Option<f64> {
     if let Ok(v) = u128::from_str_radix(digits, radix) {
         return Some(v as f64);
     }
-    let r = f64::from(radix);
-    let mut acc = 0.0f64;
-    for c in digits.chars() {
-        if let Some(d) = c.to_digit(radix) {
-            acc = acc * r + f64::from(d);
-        }
-    }
-    Some(acc)
+    Some(crate::lexer::radix_digits_to_f64(digits, radix))
 }
 
 fn parse_special_string_number(s: &str) -> Option<f64> {
