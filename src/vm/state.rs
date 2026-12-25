@@ -3214,21 +3214,43 @@ impl Vm {
             .unwrap_or(RealmId::ROOT)
     }
 
-    /// Maps an intrinsic prototype handle from `self.cur_realm` to the matching
-    /// intrinsic prototype handle in `target_realm`.
-    pub(crate) fn intrinsic_proto_in_realm(&self, proto: Handle, target_realm: RealmId) -> Handle {
-        if target_realm == self.current_realm {
-            return proto;
+    /// `GetPrototypeFromConstructor` fallback: maps intrinsic prototype `proto` of realm
+    /// `from` to the matching one in the realm of `new_target`.
+    pub(crate) fn fallback_proto(
+        &mut self,
+        proto: Handle,
+        from: RealmId,
+        new_target: JsValue,
+    ) -> EcmaResult<Handle> {
+        let to = self.get_function_realm(new_target)?;
+        if to == from {
+            return Ok(proto);
         }
-        let Some(target) = self.realm_state(target_realm) else {
-            return proto;
-        };
-        let cur = &*self.cur_realm;
+        if let Some(p) = self.intrinsic_proto_in_realm(proto, from, to) {
+            return Ok(p);
+        }
+        // The built-in may belong to a group that realm has not needed yet.
+        self.ensure_all_lazy_globals(to)?;
+        Ok(self
+            .intrinsic_proto_in_realm(proto, from, to)
+            .unwrap_or(proto))
+    }
+
+    /// Maps intrinsic prototype `proto` of realm `from` to the matching one in realm `to`,
+    /// or returns `None` if `to` does not have it (yet).
+    fn intrinsic_proto_in_realm(
+        &self,
+        proto: Handle,
+        from: RealmId,
+        to: RealmId,
+    ) -> Option<Handle> {
+        let cur = self.realm_state(from)?;
+        let target = self.realm_state(to)?;
         macro_rules! check_proto {
             ($($field:ident),+ $(,)?) => {
                 $(
                     if cur.$field == Some(proto) {
-                        return target.$field.unwrap_or(proto);
+                        return target.$field;
                     }
                 )+
             };
@@ -3265,15 +3287,18 @@ impl Vm {
         );
         for (i, slot) in cur.typed_array_protos.iter().enumerate() {
             if *slot == Some(proto) {
-                return target.typed_array_protos[i].unwrap_or(proto);
+                return target.typed_array_protos[i];
             }
         }
-        for (name, h) in &cur.error_protos {
-            if *h == proto {
-                return target.error_protos.get(name).copied().unwrap_or(proto);
+        for (from, to) in [
+            (&cur.error_protos, &target.error_protos),
+            (&cur.named_protos, &target.named_protos),
+        ] {
+            if let Some((name, _)) = from.iter().find(|(_, h)| **h == proto) {
+                return to.get(name).copied();
             }
         }
-        proto
+        None
     }
 
     /// Creates a new isolated realm sharing this VM's heap, shapes, and caches.
