@@ -4571,7 +4571,11 @@ impl Vm {
         } else {
             let est_bytes = self.estimate_baseline_code_bytes(code_len);
             let cost_ns = (est_bytes as u64).saturating_mul(self.baseline_ns_per_byte());
-            let size_calls = (est_bytes / 64) as u32;
+            let size_calls = if code_len >= 16 {
+                ((est_bytes / 128) as u32).max(40)
+            } else {
+                (est_bytes / 64) as u32
+            };
             let cost_calls = u32::try_from(cost_ns / 1_000).unwrap_or(u32::MAX);
             self.baseline_threshold.max(size_calls).max(cost_calls)
         };

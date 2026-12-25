@@ -209,6 +209,7 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
 #[cfg(target_arch = "x86_64")]
 mod x86_64_impl {
     use std::mem::offset_of;
+    use std::sync::LazyLock;
 
     use crate::bytecode::{Constant, FunctionProto, OpCode};
     use crate::heap::{FAST_META_ARRAY, FAST_META_TA_F32, FAST_META_TA_I32, INLINE_PROP_SLOTS};
@@ -220,6 +221,7 @@ mod x86_64_impl {
         CompileOutcome, CompiledNativeFn, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR,
         JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT, collect_boxed_regs,
     };
+    use crate::jit::exec_mem::ExecMem;
     use crate::jit::runtime::{
         CONTEXT_OP_POP, CONTEXT_OP_PUSH, JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK,
         SINGLE_OP_RETURN,
@@ -345,6 +347,277 @@ mod x86_64_impl {
         a.mov_rm(FUEL, CTX, OFF_FUEL);
     }
 
+    /// Emits `inc qword ptr [CTX + disp32]` (7 bytes instead of 19).
+    #[inline]
+    fn emit_inc_ctx_u64(a: &mut X64Asm, disp: i32) {
+        // CTX == Reg::Rbx (idx 3): REX.W FF /0 with mod=10 (disp32), rm=3.
+        a.code.extend_from_slice(&[0x48, 0xFF, 0x83]);
+        a.code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    /// Emits `jmp r10` (3 bytes).
+    #[inline]
+    fn emit_jmp_r10(a: &mut X64Asm) {
+        a.code.extend_from_slice(&[0x41, 0xFF, 0xE2]);
+    }
+
+    /// Guards `(Rax >> 32) == prefix`. Clobbers `R9`, `R10`.
+    fn emit_guard_handle_prefix_into(a: &mut X64Asm, prefix: u64, miss: &mut Vec<usize>) {
+        a.mov_rr(Reg::R9, Reg::Rax);
+        a.shr_ri8(Reg::R9, 32);
+        a.mov_ri32(Reg::R10, prefix as u32);
+        a.cmp_rr(Reg::R9, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::Ne));
+    }
+
+    /// Given `Rax = handle_bits` (already checked for the expected handle prefix),
+    /// checks `arena_base != 0` and `(u32)Rax != 0`, then leaves zero-extended
+    /// `cell_off` in `Rcx` and `hdr_ptr = arena_base + ((cell_off & arena_mask) << 3)` in `Rdx`.
+    /// Clobbers `R9`, `R10`.
+    fn emit_arena_hdr_into(a: &mut X64Asm, miss: &mut Vec<usize>) {
+        a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
+        a.test_rr(Reg::Rdx, Reg::Rdx);
+        miss.push(a.jcc_rel32(Cond::E));
+
+        a.mov_rr(Reg::Rcx, Reg::Rax);
+        a.mov_ri32(Reg::R10, u32::MAX);
+        a.and_rr(Reg::Rcx, Reg::R10);
+        a.test_rr32(Reg::Rcx, Reg::Rcx);
+        miss.push(a.jcc_rel32(Cond::E));
+
+        a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
+        a.and_rr32(Reg::R9, Reg::Rcx);
+        a.shl_ri8(Reg::R9, 3);
+        a.add_rr(Reg::Rdx, Reg::R9);
+    }
+
+    /// Process-wide table of shared Baseline JIT helper stubs allocated once in a W^X page.
+    struct SharedBaselineStubs {
+        // Keeps the sealed RX mapping alive for the lifetime of the process.
+        _mem: ExecMem,
+        single_op: usize,
+        get_prop: usize,
+        set_prop: usize,
+        define_own_prop: usize,
+        get_index: usize,
+        set_index: usize,
+        call: usize,
+        new_obj: usize,
+        new_arr: usize,
+        add_slow: usize,
+        make_closure: usize,
+        push_context: usize,
+        pop_context: usize,
+        for_in_has_key: usize,
+        push_try: usize,
+        pop_try: usize,
+        write_barrier: usize,
+        is_truthy: usize,
+        guard_obj_hdr: usize,
+    }
+
+    impl SharedBaselineStubs {
+        fn get() -> Option<&'static Self> {
+            static STUBS: LazyLock<Option<SharedBaselineStubs>> =
+                LazyLock::new(SharedBaselineStubs::build);
+            STUBS.as_ref()
+        }
+
+        fn build() -> Option<Self> {
+            let mut a = X64Asm::with_capacity(2048);
+
+            let single_op = emit_shared_single_op(&mut a);
+            let get_prop = emit_shared_stub_with_error_check(&mut a, OFF_GET_PROP, false);
+            let set_prop = emit_shared_stub_with_error_check(&mut a, OFF_SET_PROP, true);
+            let define_own_prop =
+                emit_shared_stub_with_error_check(&mut a, OFF_DEFINE_OWN_PROP, true);
+            let get_index = emit_shared_stub_with_error_check(&mut a, OFF_GET_INDEX, false);
+            let set_index = emit_shared_stub_with_error_check(&mut a, OFF_SET_INDEX, true);
+            let call = emit_shared_stub_with_error_check(&mut a, OFF_CALL, false);
+            let new_obj = emit_shared_stub_with_error_check(&mut a, OFF_NEW_OBJECT, false);
+            let new_arr = emit_shared_stub_with_error_check(&mut a, OFF_NEW_ARRAY, false);
+            let add_slow = emit_shared_stub_with_error_check(&mut a, OFF_ADD_SLOW, false);
+            let make_closure = emit_shared_stub_with_error_check(&mut a, OFF_MAKE_CLOSURE, false);
+            let push_context = emit_shared_stub_with_error_check(&mut a, OFF_CONTEXT_OP, true);
+            let pop_context = emit_shared_stub_simple(&mut a, OFF_CONTEXT_OP);
+            let for_in_has_key = emit_shared_stub_simple(&mut a, OFF_RUNTIME_OP);
+            let push_try = emit_shared_stub_simple(&mut a, OFF_PUSH_TRY);
+            let pop_try = emit_shared_stub_simple(&mut a, OFF_POP_TRY);
+            let write_barrier = emit_shared_write_barrier(&mut a);
+            let is_truthy = emit_shared_is_truthy(&mut a);
+            let guard_obj_hdr = emit_shared_guard_obj_hdr(&mut a);
+
+            let mem = ExecMem::from_code_checked(&a.code, 0).ok()?;
+            let base = mem.as_ptr() as usize;
+            Some(Self {
+                _mem: mem,
+                single_op: base + single_op,
+                get_prop: base + get_prop,
+                set_prop: base + set_prop,
+                define_own_prop: base + define_own_prop,
+                get_index: base + get_index,
+                set_index: base + set_index,
+                call: base + call,
+                new_obj: base + new_obj,
+                new_arr: base + new_arr,
+                add_slow: base + add_slow,
+                make_closure: base + make_closure,
+                push_context: base + push_context,
+                pop_context: base + pop_context,
+                for_in_has_key: base + for_in_has_key,
+                push_try: base + push_try,
+                pop_try: base + pop_try,
+                write_barrier: base + write_barrier,
+                is_truthy: base + is_truthy,
+                guard_obj_hdr: base + guard_obj_hdr,
+            })
+        }
+    }
+
+    fn emit_shared_single_op(a: &mut X64Asm) -> usize {
+        let pos = a.pos();
+        a.sub_ri64(Reg::Rsp, 8);
+        a.mov_mr(CTX, OFF_FUEL, FUEL);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, OFF_EXEC_SINGLE_OP);
+        a.call_r(Reg::Rax);
+        reload_cached_ptrs(a);
+        a.add_ri64(Reg::Rsp, 8);
+        a.ret();
+        pos
+    }
+
+    /// Emits a shared stub that saves fuel, calls `helpers[helper_off]`, reloads cached
+    /// pointers, records `RESUME_PC = ebp` on error, and returns with `ZF=1` (OK) or
+    /// `ZF=0` (error). Uses `lea rsp, [rsp + 8]` so `RFLAGS` is preserved across `ret`.
+    fn emit_shared_stub_with_error_check(
+        a: &mut X64Asm,
+        helper_off: i32,
+        i32_error: bool,
+    ) -> usize {
+        let pos = a.pos();
+        a.sub_ri64(Reg::Rsp, 8);
+        a.mov_mr(CTX, OFF_FUEL, FUEL);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, helper_off);
+        a.call_r(Reg::Rax);
+        reload_cached_ptrs(a);
+        if i32_error {
+            a.test_rr32(Reg::Rax, Reg::Rax);
+        } else {
+            a.mov_rm32(Reg::Rcx, CTX, OFF_HAS_ERROR);
+            a.test_rr32(Reg::Rcx, Reg::Rcx);
+        }
+        let ok = a.jcc_rel32(Cond::E);
+        a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rbp);
+        let ok_pos = a.pos();
+        a.patch_rel32(ok, ok_pos);
+        // `lea` does not modify RFLAGS, preserving ZF for the caller's branch.
+        a.lea_rm(Reg::Rsp, Reg::Rsp, 8);
+        a.ret();
+        pos
+    }
+
+    fn emit_shared_stub_simple(a: &mut X64Asm, helper_off: i32) -> usize {
+        let pos = a.pos();
+        a.sub_ri64(Reg::Rsp, 8);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, helper_off);
+        a.call_r(Reg::Rax);
+        a.add_ri64(Reg::Rsp, 8);
+        a.ret();
+        pos
+    }
+
+    fn emit_shared_write_barrier(a: &mut X64Asm) -> usize {
+        let pos = a.pos();
+        a.sub_ri64(Reg::Rsp, 8);
+        a.mov_mr(CTX, OFF_FUEL, FUEL);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, OFF_BARRIER_CELL);
+        a.call_r(Reg::Rax);
+        reload_cached_ptrs(a);
+        a.add_ri64(Reg::Rsp, 8);
+        a.ret();
+        pos
+    }
+
+    /// Shared `is_truthy` stub: input `rax = val_bits`, output `eax = 0` (falsy) or `!= 0` (truthy).
+    fn emit_shared_is_truthy(a: &mut X64Asm) -> usize {
+        let pos = a.pos();
+        a.mov_ri64(Reg::R9, TAG_MASK);
+        a.mov_rr(Reg::Rcx, Reg::Rax);
+        a.and_rr(Reg::Rcx, Reg::R9);
+
+        a.mov_ri64(Reg::Rdx, TAG_INT);
+        a.cmp_rr(Reg::Rcx, Reg::Rdx);
+        let is_int = a.jcc_rel32(Cond::E);
+        a.mov_ri64(Reg::Rdx, TAG_BOOL);
+        a.cmp_rr(Reg::Rcx, Reg::Rdx);
+        let is_bool = a.jcc_rel32(Cond::E);
+
+        a.mov_ri64(Reg::Rdx, TAG_NULL);
+        a.cmp_rr(Reg::Rcx, Reg::Rdx);
+        let is_null = a.jcc_rel32(Cond::E);
+        a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
+        a.cmp_rr(Reg::Rcx, Reg::Rdx);
+        let is_undef = a.jcc_rel32(Cond::E);
+
+        a.sub_ri64(Reg::Rsp, 8);
+        a.mov_mr(CTX, OFF_FUEL, FUEL);
+        a.mov_rr(Reg::Rsi, Reg::Rax);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, OFF_IS_TRUTHY);
+        a.call_r(Reg::Rax);
+        reload_cached_ptrs(a);
+        a.add_ri64(Reg::Rsp, 8);
+        a.ret();
+
+        let int_bool_pos = a.pos();
+        a.patch_rel32(is_int, int_bool_pos);
+        a.patch_rel32(is_bool, int_bool_pos);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        let j_falsy = a.jcc_rel32(Cond::E);
+        a.mov_ri32(Reg::Rax, 1);
+        a.ret();
+
+        let falsy_pos = a.pos();
+        a.patch_rel32(is_null, falsy_pos);
+        a.patch_rel32(is_undef, falsy_pos);
+        a.patch_rel32(j_falsy, falsy_pos);
+        a.xor_rr32(Reg::Rax, Reg::Rax);
+        a.ret();
+        pos
+    }
+
+    /// Shared non-dict Object arena-header guard stub.
+    /// Input: `rax = obj_bits`. On hit: `rcx = cell_off`, `rdx = hdr_ptr` (non-zero).
+    /// On miss: `rdx = 0`. Clobbers `r9`, `r10`.
+    fn emit_shared_guard_obj_hdr(a: &mut X64Asm) -> usize {
+        let pos = a.pos();
+        let mut miss = Vec::new();
+        emit_guard_handle_prefix_into(a, OBJECT_HANDLE_PREFIX, &mut miss);
+        emit_arena_hdr_into(a, &mut miss);
+        a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+        a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+        a.and_rr32(Reg::R9, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::Ne));
+        a.ret();
+
+        let miss_pos = a.pos();
+        for p in miss {
+            a.patch_rel32(p, miss_pos);
+        }
+        a.xor_rr32(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        pos
+    }
+
     struct BaselineEmitter {
         a: X64Asm,
         exit_ok_patches: Vec<usize>,
@@ -439,7 +712,7 @@ mod x86_64_impl {
             self.a.ret();
         }
 
-        fn emit_exit_stubs(&mut self) {
+        fn emit_exit_stubs(&mut self, stubs: &SharedBaselineStubs) {
             let ok_pos = self.a.pos();
             for p in self.exit_ok_patches.drain(..) {
                 self.a.patch_rel32(p, ok_pos);
@@ -473,90 +746,106 @@ mod x86_64_impl {
             self.a.mov_ri32(Reg::Rax, JIT_STATUS_FUEL_EXHAUSTED as u32);
             self.emit_epilogue_restore_ret();
 
-            // Shared `slow_single_op` helper stub invoked with `esi = pc`.
-            // Entry RSP % 16 == 8 (call pushed return address); sub 8 aligns RSP % 16 == 0.
-            let stub_pos = self.a.pos();
-            for p in self.single_op_patches.drain(..) {
-                self.a.patch_rel32(p, stub_pos);
-            }
-            self.a.sub_ri64(Reg::Rsp, 8);
-            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_EXEC_SINGLE_OP);
-            self.a.call_r(Reg::Rax);
-            reload_cached_ptrs(&mut self.a);
-            self.a.cmp_ri32(Reg::Rax, SINGLE_OP_OK);
-            let ok_ret = self.a.jcc_rel32(Cond::E);
-            self.a.cmp_ri32(Reg::Rax, SINGLE_OP_BAILOUT);
-            let bail_exit = self.a.jcc_rel32(Cond::E);
-            self.a.cmp_ri32(Reg::Rax, SINGLE_OP_RETURN);
-            let ret_exit = self.a.jcc_rel32(Cond::E);
-            // Discard alignment slot (8) + return address (8) to restore frame RSP.
-            self.a.add_ri64(Reg::Rsp, 16);
-            let j_err = self.a.jmp_rel32();
-            self.a.patch_rel32(j_err, err_pos);
-            let bail_exit_pos = self.a.pos();
-            self.a.patch_rel32(bail_exit, bail_exit_pos);
-            self.a.add_ri64(Reg::Rsp, 16);
-            let j_bail = self.a.jmp_rel32();
-            self.a.patch_rel32(j_bail, bail_pos);
-            let ret_exit_pos = self.a.pos();
-            self.a.patch_rel32(ret_exit, ret_exit_pos);
-            self.a.add_ri64(Reg::Rsp, 16);
-            self.a.mov_rm(Reg::Rax, CTX, OFF_OUT_BITS);
-            let j_ret = self.a.jmp_rel32();
-            self.a.patch_rel32(j_ret, ok_pos);
-            let ok_ret_pos = self.a.pos();
-            self.a.patch_rel32(ok_ret, ok_ret_pos);
-            self.a.add_ri64(Reg::Rsp, 8);
-            self.a.ret();
+            // Shared error-unwind landing pad for all trampolines in this function.
+            let has_err_tramp = !self.get_prop_patches.is_empty()
+                || !self.set_prop_patches.is_empty()
+                || !self.define_own_prop_patches.is_empty()
+                || !self.get_index_patches.is_empty()
+                || !self.set_index_patches.is_empty()
+                || !self.call_patches.is_empty()
+                || !self.new_obj_patches.is_empty()
+                || !self.new_arr_patches.is_empty()
+                || !self.add_slow_patches.is_empty()
+                || !self.make_closure_patches.is_empty()
+                || !self.push_context_patches.is_empty();
+            let err_unwind_pos = if has_err_tramp {
+                let pos = self.a.pos();
+                self.a.add_ri64(Reg::Rsp, 16);
+                let j_err = self.a.jmp_rel32();
+                self.a.patch_rel32(j_err, err_pos);
+                pos
+            } else {
+                err_pos
+            };
 
-            // Shared helper stubs emitted only when referenced by at least one site.
+            // Tiny per-function `slow_single_op` trampoline calling `stubs.single_op`.
+            if !self.single_op_patches.is_empty() {
+                let stub_pos = self.a.pos();
+                for p in self.single_op_patches.drain(..) {
+                    self.a.patch_rel32(p, stub_pos);
+                }
+                self.a.sub_ri64(Reg::Rsp, 8);
+                self.a.mov_ri64(Reg::R10, stubs.single_op as u64);
+                self.a.call_r(Reg::R10);
+                self.a.cmp_ri32(Reg::Rax, SINGLE_OP_OK);
+                let ok_ret = self.a.jcc_rel32(Cond::E);
+                self.a.cmp_ri32(Reg::Rax, SINGLE_OP_BAILOUT);
+                let bail_exit = self.a.jcc_rel32(Cond::E);
+                self.a.cmp_ri32(Reg::Rax, SINGLE_OP_RETURN);
+                let ret_exit = self.a.jcc_rel32(Cond::E);
+                self.a.add_ri64(Reg::Rsp, 16);
+                let j_err = self.a.jmp_rel32();
+                self.a.patch_rel32(j_err, err_pos);
+                let bail_exit_pos = self.a.pos();
+                self.a.patch_rel32(bail_exit, bail_exit_pos);
+                self.a.add_ri64(Reg::Rsp, 16);
+                let j_bail = self.a.jmp_rel32();
+                self.a.patch_rel32(j_bail, bail_pos);
+                let ret_exit_pos = self.a.pos();
+                self.a.patch_rel32(ret_exit, ret_exit_pos);
+                self.a.add_ri64(Reg::Rsp, 16);
+                self.a.mov_rm(Reg::Rax, CTX, OFF_OUT_BITS);
+                let j_ret = self.a.jmp_rel32();
+                self.a.patch_rel32(j_ret, ok_pos);
+                let ok_ret_pos = self.a.pos();
+                self.a.patch_rel32(ok_ret, ok_ret_pos);
+                self.a.add_ri64(Reg::Rsp, 8);
+                self.a.ret();
+            }
+
             let p = std::mem::take(&mut self.get_prop_patches);
-            self.emit_stub_with_error_check(p, OFF_GET_PROP, false, false, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.get_prop, err_unwind_pos);
             let p = std::mem::take(&mut self.set_prop_patches);
-            self.emit_stub_with_error_check(p, OFF_SET_PROP, true, false, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.set_prop, err_unwind_pos);
             let p = std::mem::take(&mut self.define_own_prop_patches);
-            self.emit_stub_with_error_check(p, OFF_DEFINE_OWN_PROP, true, false, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.define_own_prop, err_unwind_pos);
             let p = std::mem::take(&mut self.get_index_patches);
-            self.emit_stub_with_error_check(p, OFF_GET_INDEX, false, false, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.get_index, err_unwind_pos);
             let p = std::mem::take(&mut self.set_index_patches);
-            self.emit_stub_with_error_check(p, OFF_SET_INDEX, true, false, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.set_index, err_unwind_pos);
             let p = std::mem::take(&mut self.call_patches);
-            self.emit_stub_with_error_check(p, OFF_CALL, false, true, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.call, err_unwind_pos);
             let p = std::mem::take(&mut self.new_obj_patches);
-            self.emit_stub_with_error_check(p, OFF_NEW_OBJECT, false, false, err_pos);
-            self.emit_stub_new_arr(err_pos);
+            self.emit_stub_trampoline_err(p, stubs.new_obj, err_unwind_pos);
+            let p = std::mem::take(&mut self.new_arr_patches);
+            self.emit_stub_trampoline_err(p, stubs.new_arr, err_unwind_pos);
             let p = std::mem::take(&mut self.add_slow_patches);
-            self.emit_stub_with_error_check(p, OFF_ADD_SLOW, false, false, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.add_slow, err_unwind_pos);
             let p = std::mem::take(&mut self.make_closure_patches);
-            self.emit_stub_with_error_check(p, OFF_MAKE_CLOSURE, false, false, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.make_closure, err_unwind_pos);
             let p = std::mem::take(&mut self.push_context_patches);
-            self.emit_stub_with_error_check(p, OFF_CONTEXT_OP, true, false, err_pos);
+            self.emit_stub_trampoline_err(p, stubs.push_context, err_unwind_pos);
             let p = std::mem::take(&mut self.pop_context_patches);
-            self.emit_stub_simple(p, OFF_CONTEXT_OP);
+            self.emit_stub_trampoline_simple(p, stubs.pop_context);
             let p = std::mem::take(&mut self.for_in_has_key_patches);
-            self.emit_stub_simple(p, OFF_RUNTIME_OP);
+            self.emit_stub_trampoline_simple(p, stubs.for_in_has_key);
             let p = std::mem::take(&mut self.push_try_patches);
-            self.emit_stub_simple(p, OFF_PUSH_TRY);
+            self.emit_stub_trampoline_simple(p, stubs.push_try);
             let p = std::mem::take(&mut self.pop_try_patches);
-            self.emit_stub_simple(p, OFF_POP_TRY);
-            self.emit_stub_write_barrier();
-            self.emit_stub_is_truthy();
-            self.emit_stub_guard_obj_hdr();
+            self.emit_stub_trampoline_simple(p, stubs.pop_try);
+            let p = std::mem::take(&mut self.write_barrier_patches);
+            self.emit_stub_trampoline_simple(p, stubs.write_barrier);
+            let p = std::mem::take(&mut self.is_truthy_patches);
+            self.emit_stub_trampoline_simple(p, stubs.is_truthy);
+            let p = std::mem::take(&mut self.guard_obj_hdr_patches);
+            self.emit_stub_trampoline_simple(p, stubs.guard_obj_hdr);
         }
 
-        /// Emits a shared stub that saves fuel, calls `helpers[helper_off]`, reloads cached
-        /// pointers, checks error using `ebp = pc`, and returns (or unwinds to `err_pos`).
-        /// When `args_in_rcx` is true, sets `rcx = [rsp + 16]` (caller's inline args buffer).
-        fn emit_stub_with_error_check(
+        fn emit_stub_trampoline_err(
             &mut self,
             patches: Vec<usize>,
-            helper_off: i32,
-            i32_error: bool,
-            args_in_rcx: bool,
-            err_pos: usize,
+            stub_addr: usize,
+            err_unwind_pos: usize,
         ) {
             if patches.is_empty() {
                 return;
@@ -566,35 +855,15 @@ mod x86_64_impl {
                 self.a.patch_rel32(p, pos);
             }
             self.a.sub_ri64(Reg::Rsp, 8);
-            if args_in_rcx {
-                self.a.lea_rm(Reg::Rcx, Reg::Rsp, 16);
-            }
-            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, helper_off);
-            self.a.call_r(Reg::Rax);
-            reload_cached_ptrs(&mut self.a);
-            if i32_error {
-                self.a.test_rr32(Reg::Rax, Reg::Rax);
-            } else {
-                self.a.mov_rm32(Reg::Rcx, CTX, OFF_HAS_ERROR);
-                self.a.test_rr32(Reg::Rcx, Reg::Rcx);
-            }
-            let ok = self.a.jcc_rel32(Cond::E);
-            self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rbp);
-            self.a.add_ri64(Reg::Rsp, 16);
-            let j_err = self.a.jmp_rel32();
-            self.a.patch_rel32(j_err, err_pos);
-            let ok_pos = self.a.pos();
-            self.a.patch_rel32(ok, ok_pos);
+            self.a.mov_ri64(Reg::R10, stub_addr as u64);
+            self.a.call_r(Reg::R10);
+            let j_err = self.a.jcc_rel32(Cond::Ne);
+            self.a.patch_rel32(j_err, err_unwind_pos);
             self.a.add_ri64(Reg::Rsp, 8);
             self.a.ret();
         }
 
-        /// Emits a minimal shared stub for infallible helpers that cannot allocate, throw,
-        /// run user code, or trigger GC (skips fuel flush and cached pointer reloads).
-        fn emit_stub_simple(&mut self, patches: Vec<usize>, helper_off: i32) {
+        fn emit_stub_trampoline_simple(&mut self, patches: Vec<usize>, stub_addr: usize) {
             if patches.is_empty() {
                 return;
             }
@@ -602,150 +871,8 @@ mod x86_64_impl {
             for p in patches {
                 self.a.patch_rel32(p, pos);
             }
-            self.a.sub_ri64(Reg::Rsp, 8);
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, helper_off);
-            self.a.call_r(Reg::Rax);
-            self.a.add_ri64(Reg::Rsp, 8);
-            self.a.ret();
-        }
-
-        fn emit_stub_new_arr(&mut self, err_pos: usize) {
-            let patches = std::mem::take(&mut self.new_arr_patches);
-            if patches.is_empty() {
-                return;
-            }
-            let pos = self.a.pos();
-            for p in patches {
-                self.a.patch_rel32(p, pos);
-            }
-            self.a.sub_ri64(Reg::Rsp, 8);
-            self.a.lea_rm(Reg::Rsi, Reg::Rsp, 16);
-            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_NEW_ARRAY);
-            self.a.call_r(Reg::Rax);
-            reload_cached_ptrs(&mut self.a);
-            self.a.mov_rm32(Reg::Rcx, CTX, OFF_HAS_ERROR);
-            self.a.test_rr32(Reg::Rcx, Reg::Rcx);
-            let ok = self.a.jcc_rel32(Cond::E);
-            self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rbp);
-            self.a.add_ri64(Reg::Rsp, 16);
-            let j_err = self.a.jmp_rel32();
-            self.a.patch_rel32(j_err, err_pos);
-            let ok_pos = self.a.pos();
-            self.a.patch_rel32(ok, ok_pos);
-            self.a.add_ri64(Reg::Rsp, 8);
-            self.a.ret();
-        }
-
-        fn emit_stub_write_barrier(&mut self) {
-            let patches = std::mem::take(&mut self.write_barrier_patches);
-            if patches.is_empty() {
-                return;
-            }
-            let pos = self.a.pos();
-            for p in patches {
-                self.a.patch_rel32(p, pos);
-            }
-            self.a.sub_ri64(Reg::Rsp, 8);
-            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_BARRIER_CELL);
-            self.a.call_r(Reg::Rax);
-            reload_cached_ptrs(&mut self.a);
-            self.a.add_ri64(Reg::Rsp, 8);
-            self.a.ret();
-        }
-
-        /// Shared `is_truthy` stub: input `rax = val_bits`, output `eax = 0` (falsy) or `!= 0` (truthy).
-        fn emit_stub_is_truthy(&mut self) {
-            let patches = std::mem::take(&mut self.is_truthy_patches);
-            if patches.is_empty() {
-                return;
-            }
-            let pos = self.a.pos();
-            for p in patches {
-                self.a.patch_rel32(p, pos);
-            }
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
-            self.a.mov_rr(Reg::Rcx, Reg::Rax);
-            self.a.and_rr(Reg::Rcx, Reg::R9);
-
-            // TAG_INT / TAG_BOOL: non-zero low 32 bits is truthy.
-            self.a.mov_ri64(Reg::Rdx, TAG_INT);
-            self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
-            let is_int = self.a.jcc_rel32(Cond::E);
-            self.a.mov_ri64(Reg::Rdx, TAG_BOOL);
-            self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
-            let is_bool = self.a.jcc_rel32(Cond::E);
-
-            // TAG_NULL / TAG_UNDEFINED: always falsy.
-            self.a.mov_ri64(Reg::Rdx, TAG_NULL);
-            self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
-            let is_null = self.a.jcc_rel32(Cond::E);
-            self.a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
-            self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
-            let is_undef = self.a.jcc_rel32(Cond::E);
-
-            // Slow path: call helpers.is_truthy(ctx, val).
-            self.a.sub_ri64(Reg::Rsp, 8);
-            self.a.mov_mr(CTX, OFF_FUEL, FUEL);
-            self.a.mov_rr(Reg::Rsi, Reg::Rax);
-            self.a.mov_rr(Reg::Rdi, CTX);
-            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
-            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_IS_TRUTHY);
-            self.a.call_r(Reg::Rax);
-            reload_cached_ptrs(&mut self.a);
-            self.a.add_ri64(Reg::Rsp, 8);
-            self.a.ret();
-
-            let int_bool_pos = self.a.pos();
-            self.a.patch_rel32(is_int, int_bool_pos);
-            self.a.patch_rel32(is_bool, int_bool_pos);
-            self.a.test_rr32(Reg::Rax, Reg::Rax);
-            let j_falsy = self.a.jcc_rel32(Cond::E);
-            self.a.mov_ri32(Reg::Rax, 1);
-            self.a.ret();
-
-            let falsy_pos = self.a.pos();
-            self.a.patch_rel32(is_null, falsy_pos);
-            self.a.patch_rel32(is_undef, falsy_pos);
-            self.a.patch_rel32(j_falsy, falsy_pos);
-            self.a.xor_rr32(Reg::Rax, Reg::Rax);
-            self.a.ret();
-        }
-
-        /// Shared non-dict Object arena-header guard stub.
-        /// Input: `rax = obj_bits`. On hit: `rcx = cell_off`, `rdx = hdr_ptr` (non-zero).
-        /// On miss: `rdx = 0`. Clobbers `r9`, `r10`.
-        fn emit_stub_guard_obj_hdr(&mut self) {
-            let patches = std::mem::take(&mut self.guard_obj_hdr_patches);
-            if patches.is_empty() {
-                return;
-            }
-            let pos = self.a.pos();
-            for p in patches {
-                self.a.patch_rel32(p, pos);
-            }
-            let mut miss = Vec::new();
-            self.emit_guard_handle_prefix(OBJECT_HANDLE_PREFIX, &mut miss);
-            self.emit_arena_hdr(&mut miss);
-            self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
-            self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
-            self.a.and_rr32(Reg::R9, Reg::R10);
-            miss.push(self.a.jcc_rel32(Cond::Ne));
-            self.a.ret();
-
-            let miss_pos = self.a.pos();
-            for p in miss {
-                self.a.patch_rel32(p, miss_pos);
-            }
-            self.a.xor_rr32(Reg::Rdx, Reg::Rdx);
-            self.a.ret();
+            self.a.mov_ri64(Reg::R10, stub_addr as u64);
+            emit_jmp_r10(&mut self.a);
         }
 
         fn emit_call_get_prop_stub(
@@ -973,11 +1100,7 @@ mod x86_64_impl {
 
         /// Guards `(Rax >> 32) == prefix`. Clobbers `R9`, `R10`.
         fn emit_guard_handle_prefix(&mut self, prefix: u64, miss: &mut Vec<usize>) {
-            self.a.mov_rr(Reg::R9, Reg::Rax);
-            self.a.shr_ri8(Reg::R9, 32);
-            self.a.mov_ri32(Reg::R10, prefix as u32);
-            self.a.cmp_rr(Reg::R9, Reg::R10);
-            miss.push(self.a.jcc_rel32(Cond::Ne));
+            emit_guard_handle_prefix_into(&mut self.a, prefix, miss);
         }
 
         /// Given `Rax = handle_bits` (already checked for the expected handle prefix),
@@ -985,20 +1108,7 @@ mod x86_64_impl {
         /// `cell_off` in `Rcx` and `hdr_ptr = arena_base + ((cell_off & arena_mask) << 3)` in `Rdx`.
         /// Clobbers `R9`, `R10`.
         fn emit_arena_hdr(&mut self, miss: &mut Vec<usize>) {
-            self.a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
-            self.a.test_rr(Reg::Rdx, Reg::Rdx);
-            miss.push(self.a.jcc_rel32(Cond::E));
-
-            self.a.mov_rr(Reg::Rcx, Reg::Rax);
-            self.a.mov_ri32(Reg::R10, u32::MAX);
-            self.a.and_rr(Reg::Rcx, Reg::R10);
-            self.a.test_rr32(Reg::Rcx, Reg::Rcx);
-            miss.push(self.a.jcc_rel32(Cond::E));
-
-            self.a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
-            self.a.and_rr32(Reg::R9, Reg::Rcx);
-            self.a.shl_ri8(Reg::R9, 3);
-            self.a.add_rr(Reg::Rdx, Reg::R9);
+            emit_arena_hdr_into(&mut self.a, miss);
         }
 
         /// Emits a sticky-mark arena write barrier after storing `val_reg` into cell
@@ -1144,9 +1254,7 @@ mod x86_64_impl {
                 let off = ARENA_OBJ_INLINE_SLOTS + (entry.slot as i32) * 8;
                 self.a.mov_rm(Reg::Rax, Reg::Rdx, off);
                 self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
-                self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
-                self.a.add_ri64(Reg::R9, 1);
-                self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
+                emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
                 j_done = Some(self.a.jmp_rel32());
             }
 
@@ -1208,9 +1316,7 @@ mod x86_64_impl {
                 self.a.mov_mr(Reg::Rdx, off, Reg::Rcx);
                 self.emit_arena_write_barrier(Reg::R8, Reg::Rdx, Reg::Rcx);
 
-                self.a.mov_rm(Reg::R9, CTX, OFF_IC_HITS);
-                self.a.add_ri64(Reg::R9, 1);
-                self.a.mov_mr(CTX, OFF_IC_HITS, Reg::R9);
+                emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
                 j_done = Some(self.a.jmp_rel32());
             }
 
@@ -1735,6 +1841,7 @@ mod x86_64_impl {
             } else {
                 self.a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
             }
+            self.a.lea_rm(Reg::Rcx, Reg::Rsp, 0);
             self.a.mov_rm(Reg::Rsi, REGS, reg_off(callee));
             self.a.mov_ri32(Reg::R8, u32::from(argc));
             self.a.mov_ri32(Reg::R9, u32::from(call_ic_idx));
@@ -1765,14 +1872,11 @@ mod x86_64_impl {
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
-        /// Checks `(reg & TAG_MASK) == TAG_INT`; jumps to returned patch offset if not.
-        fn emit_guard_smi(&mut self, val: Reg, scratch: Reg, mask_reg: Reg) -> usize {
-            // R10 holds the expected tag, so a clash would make the guard always pass.
-            debug_assert!(![val, scratch, mask_reg].contains(&Reg::R10));
+        /// Checks `(val >> 48) == 0xfff9` (`TAG_INT`); jumps to returned patch offset if not.
+        fn emit_guard_smi(&mut self, val: Reg, scratch: Reg, _mask_reg: Reg) -> usize {
             self.a.mov_rr(scratch, val);
-            self.a.and_rr(scratch, mask_reg);
-            self.a.mov_ri64(Reg::R10, TAG_INT);
-            self.a.cmp_rr(scratch, Reg::R10);
+            self.a.shr_ri8(scratch, 48);
+            self.a.cmp_ri32(scratch, (TAG_INT >> 48) as i32);
             self.a.jcc_rel32(Cond::Ne)
         }
 
@@ -1850,39 +1954,21 @@ mod x86_64_impl {
             b_reg: u16,
             use_add_slow: bool,
             emit_smi: impl FnOnce(&mut X64Asm) -> Option<usize>,
-            emit_f64: impl FnOnce(&mut X64Asm),
+            _emit_f64: impl FnOnce(&mut X64Asm),
         ) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
             let ovf = emit_smi(&mut self.a);
             self.emit_store_smi_rax(dst);
             let j_done = self.a.jmp_rel32();
 
-            let f64_pos = self.a.pos();
-            self.a.patch_rel32(s1, f64_pos);
-            self.a.patch_rel32(s2, f64_pos);
-            if let Some(o) = ovf {
-                let j_have_regs = self.a.jmp_rel32();
-                let ovf_pos = self.a.pos();
-                self.a.patch_rel32(o, ovf_pos);
-                self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
-                self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-                let have_pos = self.a.pos();
-                self.a.patch_rel32(j_have_regs, have_pos);
-            }
-            let mut f64_miss = Vec::new();
-            self.emit_unbox_reg_xmm(Reg::Rax, Xmm::Xmm0, &mut f64_miss);
-            self.emit_unbox_reg_xmm(Reg::Rcx, Xmm::Xmm1, &mut f64_miss);
-            emit_f64(&mut self.a);
-            self.emit_store_xmm_f64(dst, Xmm::Xmm0);
-            let j_f64_done = self.a.jmp_rel32();
-
             let slow_pos = self.a.pos();
-            for p in f64_miss {
-                self.a.patch_rel32(p, slow_pos);
+            self.a.patch_rel32(s1, slow_pos);
+            self.a.patch_rel32(s2, slow_pos);
+            if let Some(o) = ovf {
+                self.a.patch_rel32(o, slow_pos);
             }
             if use_add_slow {
                 self.a.mov_ri32(Reg::Rbp, pc);
@@ -1897,7 +1983,6 @@ mod x86_64_impl {
 
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
-            self.a.patch_rel32(j_f64_done, done_pos);
         }
 
         fn emit_smi_binary_bit_f64(
@@ -2238,43 +2323,23 @@ mod x86_64_impl {
             a_reg: u16,
             b_reg: u16,
             smi_cond: Cond,
-            f64_cond: Cond,
+            _f64_cond: Cond,
         ) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
             self.a.cmp_rr32(Reg::Rax, Reg::Rcx);
             self.emit_store_bool(dst, smi_cond);
             let j_done = self.a.jmp_rel32();
 
-            let f64_pos = self.a.pos();
-            self.a.patch_rel32(s1, f64_pos);
-            self.a.patch_rel32(s2, f64_pos);
-            let mut f64_miss = Vec::new();
-            self.emit_load_number_xmm(a_reg, Xmm::Xmm0, &mut f64_miss);
-            self.emit_load_number_xmm(b_reg, Xmm::Xmm1, &mut f64_miss);
-            self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
-            let j_nan = self.a.jcc_rel32(Cond::P);
-            self.emit_store_bool(dst, f64_cond);
-            let j_f64_done = self.a.jmp_rel32();
-
-            let nan_pos = self.a.pos();
-            self.a.patch_rel32(j_nan, nan_pos);
-            self.emit_load_bits(dst, TAG_BOOL);
-            let j_nan_done = self.a.jmp_rel32();
-
             let slow_pos = self.a.pos();
-            for p in f64_miss {
-                self.a.patch_rel32(p, slow_pos);
-            }
+            self.a.patch_rel32(s1, slow_pos);
+            self.a.patch_rel32(s2, slow_pos);
             self.emit_single_op(pc);
 
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
-            self.a.patch_rel32(j_f64_done, done_pos);
-            self.a.patch_rel32(j_nan_done, done_pos);
         }
 
         fn emit_branch_truthy(&mut self, cond_reg: u16, target: u32, jump_if_true: bool) {
@@ -2504,6 +2569,7 @@ mod x86_64_impl {
                     .mov_rm(Reg::Rax, REGS, reg_off(start.saturating_add(i)));
                 self.a.mov_mr(Reg::Rsp, i32::from(i) * 8, Reg::Rax);
             }
+            self.a.lea_rm(Reg::Rsi, Reg::Rsp, 0);
             self.a.mov_ri32(Reg::Rdx, u32::from(count));
             self.a.mov_ri32(Reg::Rbp, pc);
             let call_off = self.a.call_rel32();
@@ -2936,6 +3002,9 @@ mod x86_64_impl {
             return CompileOutcome::Unsupported;
         }
 
+        let Some(stubs) = SharedBaselineStubs::get() else {
+            return CompileOutcome::Unsupported;
+        };
         let boxed_regs = collect_boxed_regs(proto, extra_boxed);
         let mut e = BaselineEmitter::new(proto.code.len());
         e.emit_prologue(proto_id, proto.reg_count);
@@ -3268,7 +3337,7 @@ mod x86_64_impl {
             e.a.patch_rel32(patch_off, target_off);
         }
 
-        e.emit_exit_stubs();
+        e.emit_exit_stubs(stubs);
         CompiledNativeFn::from_bytes_checked(
             &e.a.code,
             usize::from(proto.param_count),
