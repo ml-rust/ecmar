@@ -1056,6 +1056,161 @@ impl Vm {
         }
     }
 
+    /// Short call path used by `jit_call` for uncompiled bytecode functions.
+    ///
+    /// Reads function metadata once, delegates complex call shapes to
+    /// [`Self::call_js_function`], and otherwise pushes a single frame without
+    /// redundantly zero-filling slots overwritten by copied arguments.
+    #[cfg(feature = "jit")]
+    pub(crate) fn call_uncompiled_js_from_jit(
+        &mut self,
+        handle: Handle,
+        this_val: JsValue,
+        args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        let (
+            proto_id,
+            context,
+            is_generator,
+            is_async,
+            bound_this,
+            bound_new_target,
+            is_derived_ctor,
+            has_with,
+        ) = match self.heap.func(handle) {
+            Some(f) => (
+                f.proto_id(),
+                f.context(),
+                f.is_generator(),
+                f.is_async(),
+                f.bound_this(),
+                f.bound_new_target(),
+                f.super_ctor().is_some(),
+                f.captured_with_stack().is_some_and(|ws| !ws.is_empty()),
+            ),
+            _ => return Err(EcmaError::TypeError("Invalid function".into())),
+        };
+        if is_generator || is_async || has_with || bound_new_target.is_some() || is_derived_ctor {
+            return self.call_js_function(handle, this_val, args, JsValue::undefined());
+        }
+        let Some((layout, call_flags)) = self.call_layout(proto_id) else {
+            return Err(EcmaError::TypeError("Missing function prototype".into()));
+        };
+        if (call_flags
+            & (crate::bytecode::CALL_FLAG_LAZY | crate::bytecode::CALL_FLAG_CLASS_CTOR))
+            != 0
+        {
+            return self.call_js_function(handle, this_val, args, JsValue::undefined());
+        }
+        self.consume_fuel()?;
+        if self.frames.len() >= self.max_call_depth {
+            return Err(EcmaError::RangeError(format!(
+                "maximum call stack size exceeded{}",
+                self.format_stack_suffix()
+            )));
+        }
+        let callee_realm = self.heap.fn_realm(handle);
+        let prev_realm = if callee_realm != self.current_realm {
+            Some(self.switch_realm(callee_realm))
+        } else {
+            None
+        };
+        let effective_this =
+            self.call_this_value(bound_this.unwrap_or(this_val), false, call_flags);
+        self.poll_bg_compilations();
+        self.maybe_promote_tier1(proto_id);
+        if let Some(res) = self.try_exec_native_jit(
+            JsValue::from_handle(handle),
+            proto_id,
+            args,
+            effective_this,
+            JsValue::undefined(),
+            false,
+            context,
+        ) {
+            if let Some(prev) = prev_realm {
+                if let Err(err) = &res {
+                    self.materialize_pending_error_in_current_realm(err);
+                }
+                self.switch_realm(prev);
+            }
+            return res;
+        }
+        let arg_objects = if layout.has_rest || layout.arguments_reg.is_some() {
+            match self.build_call_arg_objects(handle, args, layout) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(prev) = prev_realm {
+                        self.switch_realm(prev);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            (None, None)
+        };
+        let base = self.reg_top;
+        let Some(new_top) = base.checked_add(layout.reg_count) else {
+            if let Some(prev) = prev_realm {
+                self.switch_realm(prev);
+            }
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        };
+        if new_top > crate::vm::state::MAX_REG_STACK {
+            if let Some(prev) = prev_realm {
+                self.switch_realm(prev);
+            }
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        }
+        if new_top > self.reg_stack.len() {
+            self.reg_stack.resize(new_top, JsValue::undefined());
+        }
+        let copied = layout.param_count.min(args.len()).min(layout.reg_count);
+        if let Some(dst) = self.reg_stack.get_mut(base..new_top) {
+            dst[..copied].copy_from_slice(&args[..copied]);
+            dst[copied..].fill(JsValue::undefined());
+            let (rest_val, args_val) = arg_objects;
+            if let Some(rv) = rest_val
+                && let Some(slot) = dst.get_mut(layout.param_count)
+            {
+                *slot = rv;
+            }
+            if let Some(reg) = layout.arguments_reg
+                && let Some(av) = args_val
+                && let Some(slot) = dst.get_mut(reg as usize)
+            {
+                *slot = av;
+            }
+        }
+        self.reg_top = new_top;
+        let mut frame = Frame::new(proto_id, base, layout.reg_count, effective_this);
+        frame.callee = JsValue::from_handle(handle);
+        frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
+        frame.set_context(context);
+        let frame_idx = self.frames.push(frame);
+        if let Some(prev) = prev_realm
+            && let Some(e) = self.frames.extras_or_alloc(frame_idx)
+        {
+            e.caller_realm = Some(prev);
+        }
+        let res = self.run_frame_loop(frame_idx);
+        if let Err(err) = &res
+            && prev_realm.is_some()
+        {
+            self.materialize_pending_error_in_current_realm(err);
+        }
+        let _ = self.pop_frame();
+        match res? {
+            FrameExit::Return(val) => Ok(val),
+            FrameExit::SuspendedAsync(p) => Ok(JsValue::from_handle(p)),
+            FrameExit::SuspendedYield { value, .. } => Ok(value),
+        }
+    }
+
     /// Calls a generator function: runs its prologue and returns the generator object.
     fn call_generator_function(
         &mut self,

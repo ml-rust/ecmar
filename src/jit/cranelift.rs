@@ -1234,6 +1234,7 @@ struct HelperSigs {
     is_truthy: SigRef,
     to_int32: SigRef,
     resume_child_in_place: SigRef,
+    release_frame_extras: SigRef,
     direct_fn: SigRef,
     array_push_one: SigRef,
     array_pop: SigRef,
@@ -1366,6 +1367,7 @@ impl HelperSigs {
                 ],
                 types::I64,
             )),
+            release_frame_extras: builder.import_signature(mk_void(&[ptr_ty, ptr_ty])),
             direct_fn: builder.import_signature(mk(&[ptr_ty], types::I32)),
             array_push_one: builder
                 .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
@@ -9926,6 +9928,12 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_len) as i32,
     );
+    let caller_osr_budget = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, baseline_osr_budget) as i32,
+    );
 
     // Flush shared live registers into the shared `JitContext`.
     state.flush_exit_state(builder);
@@ -9987,6 +9995,13 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_len) as i32,
     );
+    let no_osr_budget = builder.ins().iconst(types::I64, -1i64);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        no_osr_budget,
+        state.ctx_ptr,
+        offset_of!(JitContext, baseline_osr_budget) as i32,
+    );
 
     let call_inst =
         builder
@@ -10011,6 +10026,41 @@ fn emit_direct_call_sequence_ext(
 
     // Fast path: normal return. Shared pointers were updated in place by the callee.
     builder.switch_to_block(ok_blk);
+    let ok_jf_ptr_chk = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        frame_stack,
+        offset_of!(FrameStackRaw, ptr) as i32,
+    );
+    let ok_jf_entry_chk = builder.ins().iadd(ok_jf_ptr_chk, jf_off);
+    let ok_extras = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ok_jf_entry_chk,
+        offset_of!(JitFrame, extras) as i32,
+    );
+    let no_extras = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, ok_extras, i64::from(u32::MAX as i32));
+    let release_extras_blk = builder.create_block();
+    builder.set_cold_block(release_extras_blk);
+    let after_release_blk = builder.create_block();
+    builder.ins().brif(
+        no_extras,
+        after_release_blk,
+        &[],
+        release_extras_blk,
+        &[],
+    );
+    builder.switch_to_block(release_extras_blk);
+    let rel_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, release_frame_extras));
+    builder.ins().call_indirect(
+        state.sigs.release_frame_extras,
+        rel_fn,
+        &[state.ctx_ptr, old_jf_len],
+    );
+    builder.ins().jump(after_release_blk, &[]);
+    builder.switch_to_block(after_release_blk);
     builder
         .ins()
         .store(MemFlagsData::trusted(), old_jf_len, jf_len_ptr, 0);
@@ -10064,6 +10114,12 @@ fn emit_direct_call_sequence_ext(
         caller_gics_len,
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_len) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        caller_osr_budget,
+        state.ctx_ptr,
+        offset_of!(JitContext, baseline_osr_budget) as i32,
     );
     // Recompute `regs_ptr` from the live `reg_stack_base_ptr` in case the callee grew `reg_stack`.
     let new_rs_base = builder.ins().load(
@@ -10184,6 +10240,12 @@ fn emit_direct_call_sequence_ext(
         caller_gics_len,
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_len) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        caller_osr_budget,
+        state.ctx_ptr,
+        offset_of!(JitContext, baseline_osr_budget) as i32,
     );
     // Keep `frames.len` and `reg_top` elevated while `jit_resume_child_in_place` runs
     // so `resume_direct_child_bailout` sees the child's `FRAME_JIT` record on top.

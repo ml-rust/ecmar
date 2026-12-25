@@ -6,5 +6,6 @@ pub mod compiler;
 pub mod x64;
 
 pub use compiler::{
-    compile_baseline, compile_baseline_checked, compile_baseline_osr, compile_baseline_osr_checked,
+    compile_baseline, compile_baseline_checked, compile_baseline_for_proto_checked,
+    compile_baseline_osr, compile_baseline_osr_checked,
 };

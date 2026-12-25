@@ -454,6 +454,8 @@ pub struct JitHelpers {
     pub to_int32: extern "C" fn(f64) -> i32,
     /// Resumes or propagates status when an in-place direct native-to-native child returns non-OK.
     pub resume_child_in_place: extern "C" fn(*mut JitContext, i32, u32, usize, u32, u64) -> u64,
+    /// Releases any pooled `FrameExtras` attached to a direct-called frame on return.
+    pub release_frame_extras: extern "C" fn(*mut JitContext, usize),
     /// Pushes one value onto a plain dense array without pushing a frame.
     pub array_push_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Pops one value from a plain dense array without pushing a frame.
@@ -558,6 +560,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     is_truthy: jit_is_truthy,
     to_int32: jit_to_int32,
     resume_child_in_place: jit_resume_child_in_place,
+    release_frame_extras: jit_release_frame_extras,
     array_push_one: jit_array_push_one,
     array_pop: jit_array_pop,
     object_assign_one: jit_object_assign_one,
@@ -2510,7 +2513,14 @@ pub(crate) extern "C" fn jit_call(
                             vm.stats.jit_exit_call_non_callable += 1;
                         }
                     }
-                    vm.call_value(callee, this_val, args)
+                    if let Some(fn_h) = callee
+                        .as_handle()
+                        .filter(|h| h.kind() == HeapKind::Function)
+                    {
+                        vm.call_uncompiled_js_from_jit(fn_h, this_val, args)
+                    } else {
+                        vm.call_value(callee, this_val, args)
+                    }
                 }
             };
             vm.restore_roots(saved_roots);
@@ -3179,6 +3189,13 @@ pub extern "C" fn jit_resume_child_in_place(
 
     match status {
         crate::jit::JIT_STATUS_ERROR => {
+            if let Some(top) = vm.frames.len().checked_sub(1).filter(|&i| {
+                vm.frames.get(i).is_some_and(|f| {
+                    f.is_jit() && f.proto_id == child_proto_id && f.reg_base == child_reg_base
+                })
+            }) {
+                vm.frames.release_extras_at(top);
+            }
             // SAFETY: `ctx` is valid and exclusively accessed.
             unsafe {
                 if (*ctx).pending_error.is_none() {
@@ -3189,6 +3206,13 @@ pub extern "C" fn jit_resume_child_in_place(
             JsValue::undefined().to_bits()
         }
         crate::jit::JIT_STATUS_FUEL_EXHAUSTED => {
+            if let Some(top) = vm.frames.len().checked_sub(1).filter(|&i| {
+                vm.frames.get(i).is_some_and(|f| {
+                    f.is_jit() && f.proto_id == child_proto_id && f.reg_base == child_reg_base
+                })
+            }) {
+                vm.frames.release_extras_at(top);
+            }
             let err = if vm.is_stop_requested() {
                 EcmaError::Timeout
             } else {
@@ -3243,6 +3267,22 @@ pub extern "C" fn jit_resume_child_in_place(
         }
     }
 }
+/// Releases any pooled `FrameExtras` attached to `frame_idx` on direct-call return.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_release_frame_extras(ctx: *mut JitContext, frame_idx: usize) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is valid and exclusively accessed for this synchronous trampoline call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous call.
+    let vm = unsafe { &mut *vm_ptr };
+    vm.frames.release_extras_at(frame_idx);
+}
+
 /// Fast path for `Array.prototype.push(value)` on a plain mutable array.
 ///
 /// Returns the new array length as a NaN-boxed Smi, or `TAG_EMPTY` on any guard miss

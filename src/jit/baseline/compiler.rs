@@ -20,13 +20,26 @@ pub fn compile_baseline_checked(
     extra_boxed: &[u16],
     arena: Option<&mut CodeArena>,
 ) -> CompileOutcome<CompiledNativeFn> {
+    compile_baseline_for_proto_checked(proto, u32::MAX, extra_boxed, arena)
+}
+
+/// Compiles `proto` with the baseline emitter, recording `proto_id` in its prologue
+/// so direct calls can rely on the callee to populate `ctx.proto_id`.
+pub fn compile_baseline_for_proto_checked(
+    proto: &FunctionProto,
+    proto_id: u32,
+    extra_boxed: &[u16],
+    arena: Option<&mut CodeArena>,
+) -> CompileOutcome<CompiledNativeFn> {
     #[cfg(target_arch = "x86_64")]
     {
-        x86_64_impl::compile_baseline_x64(proto, extra_boxed, arena, None)
+        x86_64_impl::compile_baseline_x64(proto, proto_id, extra_boxed, arena, None)
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let Some(bytes) = super::arm64::compile_baseline_arm64_bytes(proto, extra_boxed) else {
+        let Some(bytes) =
+            super::arm64::compile_baseline_arm64_bytes(proto, proto_id, extra_boxed)
+        else {
             return CompileOutcome::Unsupported;
         };
         let boxed_regs = crate::jit::cranelift::collect_boxed_regs(proto, extra_boxed);
@@ -39,7 +52,7 @@ pub fn compile_baseline_checked(
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = (proto, extra_boxed, arena);
+        let _ = (proto, proto_id, extra_boxed, arena);
         CompileOutcome::Unsupported
     }
 }
@@ -64,7 +77,7 @@ pub fn compile_baseline_osr_checked(
 ) -> CompileOutcome<CompiledNativeFn> {
     #[cfg(target_arch = "x86_64")]
     {
-        x86_64_impl::compile_baseline_x64(proto, extra_boxed, arena, Some(entry_pc))
+        x86_64_impl::compile_baseline_x64(proto, u32::MAX, extra_boxed, arena, Some(entry_pc))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -305,6 +318,7 @@ mod x86_64_impl {
     const OFF_JF_THIS_VAL: i32 = offset_of!(JitFrame, this_val) as i32;
     const OFF_JF_CALLEE: i32 = offset_of!(JitFrame, callee) as i32;
     // One 64-bit store at this offset writes `extras` (low half) and `context` (high half).
+    const OFF_JF_EXTRAS: i32 = offset_of!(JitFrame, extras) as i32;
     const OFF_JF_EXTRAS_CONTEXT: i32 = offset_of!(JitFrame, extras) as i32;
     const SIZE_JIT_FRAME: usize = std::mem::size_of::<JitFrame>();
 
@@ -329,6 +343,7 @@ mod x86_64_impl {
     const OFF_CALL_FAST_HOST: i32 = offset_of!(JitHelpers, call_fast_host) as i32;
     const OFF_CALL_FAST_GETTER: i32 = offset_of!(JitHelpers, call_fast_getter) as i32;
     const OFF_RESUME_CHILD_IN_PLACE: i32 = offset_of!(JitHelpers, resume_child_in_place) as i32;
+    const OFF_RELEASE_FRAME_EXTRAS: i32 = offset_of!(JitHelpers, release_frame_extras) as i32;
     const OFF_TYPEOF_VAL: i32 = offset_of!(JitHelpers, typeof_val) as i32;
     const OFF_NEW_OBJECT: i32 = offset_of!(JitHelpers, new_object) as i32;
     const OFF_NEW_ARRAY: i32 = offset_of!(JitHelpers, new_array) as i32;
@@ -395,7 +410,7 @@ mod x86_64_impl {
             }
         }
 
-        fn emit_prologue(&mut self) {
+        fn emit_prologue(&mut self, proto_id: u32, reg_count: u16) {
             self.a.push(Reg::Rbp);
             self.a.push(Reg::Rbx);
             self.a.push(Reg::R12);
@@ -406,6 +421,12 @@ mod x86_64_impl {
             // and reserves `[rsp + 0..64]` as an inline `args: [u64; 8]` call buffer.
             self.a.sub_ri64(Reg::Rsp, 88);
             self.a.mov_rr(CTX, Reg::Rdi);
+            if proto_id != u32::MAX {
+                self.a.mov_ri32(Reg::Rax, proto_id);
+                self.a.mov_mr32(CTX, OFF_PROTO_ID, Reg::Rax);
+            }
+            self.a.mov_ri64(Reg::Rax, u64::from(reg_count));
+            self.a.mov_mr(CTX, OFF_REG_COUNT, Reg::Rax);
             reload_cached_ptrs(&mut self.a);
         }
 
@@ -2047,9 +2068,27 @@ mod x86_64_impl {
                 self.a.cmp_ri32(Reg::Rax, JIT_STATUS_OK_UNDEF);
                 let j_non_ok = self.a.jcc_rel32(Cond::A);
 
-                // Fast path: restore frames.len, reg_top, and caller JitContext fields.
+                // Fast path: release any pooled FrameExtras attached by a `try` callee,
+                // then restore frames.len, reg_top, and caller JitContext fields.
                 self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
                 self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
+                self.a.mov_rm(Reg::R11, Reg::R8, OFF_FS_PTR - OFF_FS_LEN);
+                self.a.mov_rr(Reg::R10, Reg::R9);
+                self.a.mov_ri32(Reg::Rax, SIZE_JIT_FRAME as u32);
+                self.a.imul_rr32(Reg::R10, Reg::Rax);
+                self.a.add_rr(Reg::R11, Reg::R10);
+                self.a.mov_rm32(Reg::R10, Reg::R11, OFF_JF_EXTRAS);
+                self.a.cmp_ri32(Reg::R10, -1);
+                let j_no_extras = self.a.jcc_rel32(Cond::E);
+                self.a.mov_rr(Reg::Rdi, CTX);
+                self.a.mov_rr(Reg::Rsi, Reg::R9);
+                self.a.mov_rm(Reg::R10, CTX, OFF_HELPERS);
+                self.a.mov_rm(Reg::R10, Reg::R10, OFF_RELEASE_FRAME_EXTRAS);
+                self.a.call_r(Reg::R10);
+                self.a.mov_rm(Reg::R8, Reg::Rsp, 72);
+                self.a.mov_rm(Reg::R9, Reg::Rsp, 80);
+                let no_extras_pos = self.a.pos();
+                self.a.patch_rel32(j_no_extras, no_extras_pos);
                 self.a.mov_mr(Reg::R8, 0, Reg::R9);
                 self.a.mov_rm(Reg::R8, Reg::Rsp, 88);
                 self.a.mov_rm(Reg::R9, Reg::Rsp, 96);
@@ -3267,6 +3306,7 @@ mod x86_64_impl {
 
     pub(super) fn compile_baseline_x64(
         proto: &FunctionProto,
+        proto_id: u32,
         extra_boxed: &[u16],
         arena: Option<&mut CodeArena>,
         osr_entry: Option<usize>,
@@ -3297,7 +3337,7 @@ mod x86_64_impl {
 
         let boxed_regs = collect_boxed_regs(proto, extra_boxed);
         let mut e = BaselineEmitter::new(proto.code.len());
-        e.emit_prologue();
+        e.emit_prologue(proto_id, proto.reg_count);
         e.emit_stop_check(osr_entry.unwrap_or(0) as u32);
         if let Some(epc) = osr_entry {
             let j_osr = e.a.jmp_rel32();

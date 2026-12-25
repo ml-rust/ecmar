@@ -6615,8 +6615,9 @@ impl Vm {
             return;
         };
         let t0 = std::time::Instant::now();
-        let outcome = crate::jit::baseline::compile_baseline_checked(
+        let outcome = crate::jit::baseline::compile_baseline_for_proto_checked(
             proto,
+            proto_id,
             &extra_boxed,
             Some(&mut self.code_arena),
         )

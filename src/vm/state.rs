@@ -6797,37 +6797,45 @@ impl Vm {
             return;
         };
         // A direct call pushes a plain `FRAME_JIT` record: no `arguments` object,
-        // no suspension, and no `FrameExtras` (`try`/`with` state), which the native
-        // return path would leak. Class constructors leave `fn_ptr` null so calling
-        // without `new` still throws, while non-derived constructors populate
+        // no suspension, and no `with` scope state. `try`-only callees are allowed
+        // because the direct-call return path releases pooled `FrameExtras` when
+        // attached. Class constructors leave `fn_ptr` null so calling without `new`
+        // still throws, while non-derived non-baseline constructors populate
         // `construct_fn_ptr`. Arrows that capture `this` never carry `FN_FLAG_DIRECT`,
         // so the caller guard rejects them.
         let has_try_or_with = (proto.call_flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0;
+        let has_with = has_try_or_with
+            && proto.code.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::bytecode::OpCode::PushWith { .. } | crate::bytecode::OpCode::PopWith
+                )
+            });
         let has_new_target = (proto.call_flags & crate::bytecode::CALL_FLAG_USES_NEW_TARGET) != 0;
         let has_super_call = (proto.call_flags & crate::bytecode::CALL_FLAG_USES_SUPER_CALL) != 0;
-        let base_eligible = !proto.is_generator
-            && !proto.is_async
-            && proto.arguments_reg.is_none()
-            && !has_try_or_with;
+        let base_eligible =
+            !proto.is_generator && !proto.is_async && proto.arguments_reg.is_none() && !has_with;
         let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
-        let entry_ptr = if base_eligible {
+        let jit_entry = if base_eligible {
             self.jit_table
                 .get(idx)
                 .and_then(Option::as_ref)
                 .filter(|e| {
-                    !e.disabled && e.tier != JitCodeTier::Baseline && (e.optimized || !is_large_fn)
+                    !e.disabled && (e.tier == JitCodeTier::Baseline || e.optimized || !is_large_fn)
                 })
-                .and_then(|e| e.compiled.as_ref())
-                .map_or(std::ptr::null(), |c| c.entry_ptr())
         } else {
-            std::ptr::null()
+            None
         };
+        let is_baseline = jit_entry.is_some_and(|e| e.tier == JitCodeTier::Baseline);
+        let entry_ptr = jit_entry
+            .and_then(|e| e.compiled.as_ref())
+            .map_or(std::ptr::null(), |c| c.entry_ptr());
         let fn_ptr = if !proto.is_class_ctor {
             entry_ptr
         } else {
             std::ptr::null()
         };
-        let construct_fn_ptr = if !proto.is_arrow && !has_new_target {
+        let construct_fn_ptr = if !proto.is_arrow && !has_new_target && !is_baseline {
             entry_ptr
         } else {
             std::ptr::null()

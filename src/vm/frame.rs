@@ -492,6 +492,21 @@ impl FrameStack {
         self.extras.len()
     }
 
+    /// Releases and detaches the pooled extras of frame `idx`, if any.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn release_extras_at(&mut self, idx: usize) {
+        let Some(f) = self.get_mut(idx) else {
+            return;
+        };
+        let e = f.extras;
+        if e == NO_EXTRAS {
+            return;
+        }
+        f.extras = NO_EXTRAS;
+        self.release_extras(e);
+    }
+
     fn release_extras(&mut self, e: u32) {
         if e == NO_EXTRAS {
             return;

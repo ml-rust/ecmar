@@ -557,6 +557,8 @@ const OFF_SLOT_GEN_PTR: usize = offset_of!(JitContext, slot_gen_ptr);
 const OFF_GLOBAL_EPOCH_PTR: usize = offset_of!(JitContext, global_epoch_ptr);
 const OFF_ARRAY_PROPS_LEN_PTR: usize = offset_of!(JitContext, array_props_len_ptr);
 const OFF_STRING_PROTO_IDX: usize = offset_of!(JitContext, string_proto_idx);
+const OFF_PROTO_ID: usize = offset_of!(JitContext, proto_id);
+const OFF_REG_COUNT: usize = offset_of!(JitContext, reg_count);
 const OFF_TYPEOF_BITS: usize = offset_of!(JitContext, typeof_bits);
 const OFF_GLOBAL_ICS_PTR: usize = offset_of!(JitContext, global_ics_ptr);
 const OFF_GLOBAL_ICS_LEN: usize = offset_of!(JitContext, global_ics_len);
@@ -681,7 +683,7 @@ impl Arm64BaselineEmitter {
         }
     }
 
-    fn emit_prologue(&mut self) {
+    fn emit_prologue(&mut self, proto_id: u32, reg_count: u16) {
         // Save callee-saved pairs (64 bytes, 16-byte aligned).
         self.a.stp_pre(Reg::X29, Reg::X30, Reg::Sp, -16);
         self.a.mov_rr(Reg::X29, Reg::Sp);
@@ -691,6 +693,12 @@ impl Arm64BaselineEmitter {
         // Reserve 64-byte inline call argument buffer `[sp + 0..64]`.
         self.a.sub_sp_imm12(64);
         self.a.mov_rr(CTX, Reg::X0);
+        if proto_id != u32::MAX {
+            self.a.mov_imm64(Reg::X9, u64::from(proto_id));
+            self.a.str_u32(Reg::X9, CTX, OFF_PROTO_ID);
+        }
+        self.a.mov_imm64(Reg::X9, u64::from(reg_count));
+        self.a.str_u64(Reg::X9, CTX, OFF_REG_COUNT);
         reload_cached_ptrs(&mut self.a);
     }
 
@@ -2328,6 +2336,7 @@ impl Arm64BaselineEmitter {
 /// requires a branch displacement outside encoding range.
 pub(crate) fn compile_baseline_arm64_bytes(
     proto: &FunctionProto,
+    proto_id: u32,
     extra_boxed: &[u16],
 ) -> Option<Vec<u8>> {
     if proto.is_async
@@ -2343,7 +2352,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
 
     let boxed_regs = collect_boxed_regs(proto, extra_boxed);
     let mut e = Arm64BaselineEmitter::new(proto.code.len());
-    e.emit_prologue();
+    e.emit_prologue(proto_id, proto.reg_count);
     e.emit_stop_check(0);
 
     let mut pc_offsets = Vec::with_capacity(proto.code.len() + 1);
@@ -2678,7 +2687,7 @@ mod tests {
             OpCode::Return { src: 1 },
         ]);
 
-        let compiled = compile_baseline_arm64_bytes(&proto, &[1]);
+        let compiled = compile_baseline_arm64_bytes(&proto, u32::MAX, &[1]);
         assert!(compiled.is_some());
         if let Some(bytes) = compiled {
             assert!(!bytes.is_empty());
