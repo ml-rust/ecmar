@@ -40,6 +40,22 @@ pub(crate) enum OwnPropLookup {
     Absent,
 }
 
+/// Result of a single prototype-chain lookup for `[[Set]]`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SetPropLookup {
+    /// Own writable data property on the receiver.
+    OwnDataWritable,
+    /// Blocked by an own or inherited non-writable data property, or a virtual
+    /// read-only global (`NaN`, `Infinity`, `undefined`).
+    ReadOnly,
+    /// Own or inherited accessor property (`None` = getter-only accessor).
+    Setter(Option<JsValue>),
+    /// Receiver lacks the own property and a `Proxy` was found on its prototype chain.
+    ProtoProxy(Handle),
+    /// Receiver lacks the own property and no prototype entry blocks creation.
+    Absent,
+}
+
 /// Formats a `usize` into a stack buffer without heap allocation.
 fn fmt_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
     let mut i = buf.len();
@@ -289,11 +305,18 @@ impl Vm {
     /// - `Some(false)` if the `TypedArray`'s buffer is immutable (returns `false`,
     ///   throwing `TypeError` in strict mode).
     /// - `None` if no `TypedArray` intercepts (proceed with ordinary set on receiver).
-    fn check_proto_typed_array_numeric_set(&self, start: Handle, name: &str) -> Option<bool> {
-        let n = canonical_numeric_index_string(name)?;
-        let key = self.shapes.atoms.lookup_key(name);
+    fn check_proto_typed_array_numeric_set_key(
+        &self,
+        start: Handle,
+        key: PropertyKey,
+    ) -> Option<bool> {
+        let n = match key {
+            PropertyKey::Index(i) => i as f64,
+            PropertyKey::String(a) => canonical_numeric_index_string(self.shapes.atoms.str(a))?,
+            PropertyKey::Symbol(_) | PropertyKey::Private(_) => return None,
+        };
         if !matches!(
-            self.own_property_of_handle(start, name, key),
+            self.own_property_of_handle_key(start, key),
             OwnPropLookup::Absent
         ) {
             return None;
@@ -315,40 +338,12 @@ impl Vm {
                 return None;
             }
             if !matches!(
-                self.own_property_of_handle(h, name, key),
+                self.own_property_of_handle_key(h, key),
                 OwnPropLookup::Absent
             ) {
                 return None;
             }
             cur = self.direct_proto_of_handle(h);
-        }
-        None
-    }
-
-    /// Walks the prototype chain of `start` looking for a `Proxy` before any own property `name`.
-    fn find_proto_proxy_for_set(&self, start: Handle, name: &str) -> Option<Handle> {
-        let key = self.shapes.atoms.lookup_key(name);
-        if !matches!(
-            self.own_property_of_handle(start, name, key),
-            OwnPropLookup::Absent
-        ) {
-            return None;
-        }
-        let mut cur = self.direct_proto_of_handle(start);
-        let mut guard = 0usize;
-        while let Some(h) = cur {
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
-            match self.own_property_of_handle(h, name, key) {
-                OwnPropLookup::Proxy(ph) => return Some(ph),
-                OwnPropLookup::Absent => cur = self.direct_proto_of_handle(h),
-                OwnPropLookup::Data { .. }
-                | OwnPropLookup::Accessor { .. }
-                | OwnPropLookup::VirtualName
-                | OwnPropLookup::StopAbsent => return None,
-            }
         }
         None
     }
@@ -2850,34 +2845,303 @@ impl Vm {
         None
     }
 
-    /// Finds an accessor setter on `handle` or its prototype chain.
-    ///
-    /// Returns `Some(setter_opt)` if an accessor descriptor exists (where `None`
-    /// means a getter-only property that ignores writes).
-    pub(crate) fn find_accessor_setter(
+    /// Looks up a single own property on ANY `HeapKind` by [`PropertyKey`] without
+    /// walking its prototype chain or converting keys to `&str`.
+    pub(crate) fn own_property_of_handle_key(
         &self,
-        mut handle: Option<Handle>,
-        name: &str,
-    ) -> Option<Option<JsValue>> {
-        let key = self.shapes.atoms.lookup_key(name);
+        h: Handle,
+        key: PropertyKey,
+    ) -> OwnPropLookup {
+        let str_name = match key {
+            PropertyKey::String(a) | PropertyKey::Symbol(a) | PropertyKey::Private(a) => {
+                Some(self.shapes.atoms.str(a))
+            }
+            PropertyKey::Index(_) => None,
+        };
+        match h.kind() {
+            HeapKind::Object => {
+                let res = self.lookup_object_own_prop(h, Some(key));
+                if !matches!(res, OwnPropLookup::Absent) {
+                    return res;
+                }
+                if let Some(gt_realm) = self.realm_of_global_this(h) {
+                    let mut buf = [0u8; 64];
+                    let gname = match str_name {
+                        Some(s) => s,
+                        None => match key {
+                            PropertyKey::Index(i) => format_u64_stack(i as u64, &mut buf),
+                            _ => return OwnPropLookup::Absent,
+                        },
+                    };
+                    if let Some(&val) = self
+                        .realm_state(gt_realm)
+                        .and_then(|s| s.globals.get(gname))
+                    {
+                        let writable = !matches!(gname, "NaN" | "Infinity" | "undefined");
+                        return OwnPropLookup::Data {
+                            value: val,
+                            writable,
+                        };
+                    }
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::Array => {
+                if str_name == Some("length") {
+                    let bag_res = self.lookup_builtin_bag_own_prop(h, Some(key));
+                    if !matches!(bag_res, OwnPropLookup::Absent) {
+                        return bag_res;
+                    }
+                    let len = self.array_logical_len(h);
+                    return OwnPropLookup::Data {
+                        value: Self::number_to_value(len as f64),
+                        writable: true,
+                    };
+                }
+                if let Some(name) = str_name
+                    && let Some(m) = self.get_regexp_match(h)
+                    && let Some(val) = ArrayPropBag::regexp_prop(m.index, m.input, m.groups, name)
+                {
+                    let bag_res = self.lookup_builtin_bag_own_prop(h, Some(key));
+                    if !matches!(bag_res, OwnPropLookup::Absent) {
+                        return bag_res;
+                    }
+                    return OwnPropLookup::Data {
+                        value: val,
+                        writable: true,
+                    };
+                }
+                let bag_res = self.lookup_builtin_bag_own_prop(h, Some(key));
+                if !matches!(bag_res, OwnPropLookup::Absent) {
+                    return bag_res;
+                }
+                if let PropertyKey::Index(idx) = key
+                    && let Some(a) = self.heap.array(h)
+                    && let Some(v) = a.get(idx as usize).copied().filter(|v| !v.is_empty())
+                {
+                    return OwnPropLookup::Data {
+                        value: v,
+                        writable: true,
+                    };
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::TypedArray => {
+                let num_idx = match key {
+                    PropertyKey::Index(idx) => Some(idx as f64),
+                    PropertyKey::String(a) => {
+                        canonical_numeric_index_string(self.shapes.atoms.str(a))
+                    }
+                    PropertyKey::Symbol(_) | PropertyKey::Private(_) => None,
+                };
+                if let Some(n) = num_idx {
+                    if let Some(idx) = typed_array_valid_index(&self.heap, h, n) {
+                        let val = crate::builtins::typed_array_get(&self.heap, h, idx)
+                            .unwrap_or_else(JsValue::undefined);
+                        return OwnPropLookup::Data {
+                            value: val,
+                            writable: !typed_array_is_immutable(&self.heap, h),
+                        };
+                    }
+                    return OwnPropLookup::StopAbsent;
+                }
+                self.lookup_builtin_bag_own_prop(h, Some(key))
+            }
+            HeapKind::Function => {
+                let Some(f) = self.heap.func(h) else {
+                    return OwnPropLookup::Absent;
+                };
+                if let Some(props) = f.props() {
+                    let res = self.lookup_object_own_prop(props, Some(key));
+                    if !matches!(res, OwnPropLookup::Absent) {
+                        return res;
+                    }
+                }
+                if str_name == Some("name") {
+                    let deleted = f.props().is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                            .is_some()
+                    });
+                    if !deleted {
+                        return OwnPropLookup::VirtualName;
+                    }
+                }
+                if str_name == Some("length") {
+                    let deleted = f.props().is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                            .is_some()
+                    });
+                    if !deleted {
+                        let param_count = self
+                            .protos
+                            .get(f.proto_id() as usize)
+                            .map_or(0, |p| p.param_count as i32);
+                        return OwnPropLookup::Data {
+                            value: JsValue::from_int(param_count),
+                            writable: false,
+                        };
+                    }
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::NativeFn => {
+                let Some(id) = self.heap.native_fn(h) else {
+                    return OwnPropLookup::Absent;
+                };
+                let nid = id.0;
+                if let Some(bag) = self.native_props.get(&nid).copied() {
+                    let res = self.lookup_object_own_prop(bag, Some(key));
+                    if !matches!(res, OwnPropLookup::Absent) {
+                        return res;
+                    }
+                }
+                if str_name == Some("name") {
+                    let deleted = self.native_props.get(&nid).copied().is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_name", &self.shapes)
+                            .is_some()
+                    });
+                    if !deleted
+                        && matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::PromiseResolve { .. }
+                                    | NativeCallable::PromiseReject { .. }
+                                    | NativeCallable::PromiseAllFulfill { .. }
+                                    | NativeCallable::PromiseAllReject { .. }
+                            )
+                        )
+                    {
+                        return OwnPropLookup::VirtualName;
+                    }
+                }
+                if str_name == Some("length") {
+                    let deleted = self.native_props.get(&nid).copied().is_some_and(|p| {
+                        self.heap
+                            .get_own_property(p, "__ecmar_del_length", &self.shapes)
+                            .is_some()
+                    });
+                    if !deleted {
+                        let len = if matches!(
+                            self.natives.get(nid as usize),
+                            Some(
+                                NativeCallable::PromiseResolve { .. }
+                                    | NativeCallable::PromiseReject { .. }
+                                    | NativeCallable::PromiseAllFulfill { .. }
+                                    | NativeCallable::PromiseAllReject { .. }
+                            )
+                        ) {
+                            1
+                        } else {
+                            0
+                        };
+                        return OwnPropLookup::Data {
+                            value: JsValue::from_int(len),
+                            writable: false,
+                        };
+                    }
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::RegExp => {
+                let bag_res = self.lookup_builtin_bag_own_prop(h, Some(key));
+                if !matches!(bag_res, OwnPropLookup::Absent) {
+                    return bag_res;
+                }
+                if str_name == Some("lastIndex")
+                    && let Some(re) = self.heap.regexp(h)
+                {
+                    return OwnPropLookup::Data {
+                        value: Self::number_to_value(re.last_index as f64),
+                        writable: true,
+                    };
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::String => {
+                if str_name == Some("length") {
+                    let len = self.heap.str_utf16_len(h).unwrap_or(0);
+                    return OwnPropLookup::Data {
+                        value: Self::number_to_value(len as f64),
+                        writable: false,
+                    };
+                }
+                OwnPropLookup::Absent
+            }
+            HeapKind::Promise
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::ArrayBuffer
+            | HeapKind::SharedArrayBuffer
+            | HeapKind::DataView
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+            | HeapKind::WeakRef
+            | HeapKind::FinalizationRegistry
+            | HeapKind::Generator
+            | HeapKind::Iterator => self.lookup_builtin_bag_own_prop(h, Some(key)),
+            HeapKind::Proxy => OwnPropLookup::Proxy(h),
+            HeapKind::Symbol | HeapKind::BigInt | HeapKind::Context => OwnPropLookup::Absent,
+        }
+    }
+
+    /// Single prototype-chain walk for `[[Set]]`.
+    ///
+    /// Replaces the separate `find_accessor_setter`, `find_proto_proxy_for_set`,
+    /// and `is_non_writable_for_set` walks with one pass over the prototype chain.
+    pub(crate) fn lookup_for_set(&self, start: Handle, key: PropertyKey) -> SetPropLookup {
+        let is_virtual_ro_global = matches!(
+            key,
+            PropertyKey::String(a) if matches!(self.shapes.atoms.str(a), "NaN" | "Infinity" | "undefined")
+        ) && self.realm_of_global_this(start).is_some();
+
+        match self.own_property_of_handle_key(start, key) {
+            OwnPropLookup::Accessor { setter, .. } => return SetPropLookup::Setter(setter),
+            OwnPropLookup::Data { writable: true, .. } => {
+                if is_virtual_ro_global
+                    && self
+                        .heap
+                        .get_own_property_key(start, key, &self.shapes)
+                        .is_none()
+                {
+                    return SetPropLookup::ReadOnly;
+                }
+                return SetPropLookup::OwnDataWritable;
+            }
+            OwnPropLookup::Data {
+                writable: false, ..
+            } => return SetPropLookup::ReadOnly,
+            OwnPropLookup::VirtualName => return SetPropLookup::ReadOnly,
+            OwnPropLookup::StopAbsent | OwnPropLookup::Proxy(_) => return SetPropLookup::Absent,
+            OwnPropLookup::Absent => {}
+        }
+
+        if is_virtual_ro_global {
+            return SetPropLookup::ReadOnly;
+        }
+
+        let mut cur = self.direct_proto_of_handle(start);
         let mut guard = 0usize;
-        while let Some(h) = handle {
+        while let Some(h) = cur {
             if guard > 64 {
                 break;
             }
             guard += 1;
-            match self.own_property_of_handle(h, name, key) {
-                OwnPropLookup::Accessor { setter, .. } => return Some(setter),
-                OwnPropLookup::Data { .. }
+            match self.own_property_of_handle_key(h, key) {
+                OwnPropLookup::Accessor { setter, .. } => return SetPropLookup::Setter(setter),
+                OwnPropLookup::Proxy(ph) => return SetPropLookup::ProtoProxy(ph),
+                OwnPropLookup::Data {
+                    writable: false, ..
+                } => return SetPropLookup::ReadOnly,
+                OwnPropLookup::Data { writable: true, .. }
                 | OwnPropLookup::VirtualName
-                | OwnPropLookup::StopAbsent
-                | OwnPropLookup::Proxy(_) => return None,
-                OwnPropLookup::Absent => {
-                    handle = self.direct_proto_of_handle(h);
-                }
+                | OwnPropLookup::StopAbsent => return SetPropLookup::Absent,
+                OwnPropLookup::Absent => cur = self.direct_proto_of_handle(h),
             }
         }
-        None
+        SetPropLookup::Absent
     }
 
     pub(super) fn is_current_frame_strict(&self) -> bool {
@@ -2922,39 +3186,6 @@ impl Vm {
         }
     }
 
-    /// Returns `true` if `handle.[[Set]](name, ...)` is blocked by a non-writable
-    /// own or inherited data property (or a virtual read-only global).
-    pub(crate) fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
-        if self.realm_of_global_this(handle).is_some()
-            && matches!(name, "NaN" | "Infinity" | "undefined")
-            && self
-                .heap
-                .get_own_property(handle, name, &self.shapes)
-                .is_none()
-        {
-            return true;
-        }
-        let key = self.shapes.atoms.lookup_key(name);
-        let mut cur = Some(handle);
-        let mut guard = 0usize;
-        while let Some(h) = cur {
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
-            match self.own_property_of_handle(h, name, key) {
-                OwnPropLookup::Data { writable, .. } => return !writable,
-                OwnPropLookup::Accessor { .. }
-                | OwnPropLookup::StopAbsent
-                | OwnPropLookup::Proxy(_) => return false,
-                OwnPropLookup::VirtualName => return false,
-                OwnPropLookup::Absent => {
-                    cur = self.direct_proto_of_handle(h);
-                }
-            }
-        }
-        false
-    }
 
     fn create_data_property_on_proxy(
         &mut self,
@@ -3388,7 +3619,8 @@ impl Vm {
                     return Ok(());
                 }
                 self.stats.ic_misses += 1;
-                if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, name) {
+                let prop_key = self.shapes.atoms.key(name);
+                if let Some(ok) = self.check_proto_typed_array_numeric_set_key(handle, prop_key) {
                     if !ok && self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
                             "Cannot write to immutable ArrayBuffer{}",
@@ -3397,53 +3629,58 @@ impl Vm {
                     }
                     return Ok(());
                 }
-                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
-                    if let Some(setter) = setter_opt {
-                        if !is_dict
-                            && self
-                                .heap
-                                .get_own_property(handle, name, &self.shapes)
-                                .is_none()
-                        {
-                            self.record_proto_setter_ic(shape, obj_proto, setter, proto_id, ic_idx);
+                match self.lookup_for_set(handle, prop_key) {
+                    SetPropLookup::Setter(setter_opt) => {
+                        if let Some(setter) = setter_opt {
+                            if !is_dict
+                                && self
+                                    .heap
+                                    .get_own_property_key(handle, prop_key, &self.shapes)
+                                    .is_none()
+                            {
+                                self.record_proto_setter_ic(
+                                    shape, obj_proto, setter, proto_id, ic_idx,
+                                );
+                            }
+                            #[cfg(feature = "jit")]
+                            if self.jit_prop_exit_kind == 2 {
+                                self.stats.jit_exit_setter_public += 1;
+                                self.jit_prop_exit_kind = 0;
+                            }
+                            let _ = self.call_value(setter, obj, &[val])?;
+                        } else if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot set property '{name}' which has only a getter{}",
+                                self.format_stack_suffix()
+                            )));
                         }
-                        #[cfg(feature = "jit")]
-                        if self.jit_prop_exit_kind == 2 {
-                            self.stats.jit_exit_setter_public += 1;
-                            self.jit_prop_exit_kind = 0;
+                        return Ok(());
+                    }
+                    SetPropLookup::ProtoProxy(proxy_h) => {
+                        let key = self.heap.alloc_string(name)?;
+                        let ok = if let Some(kh) = key.as_handle() {
+                            crate::builtins::proxy_set_with_handle(self, proxy_h, kh, val, obj)?
+                        } else {
+                            crate::builtins::proxy_set(self, proxy_h, key, val, obj)?
+                        };
+                        if !ok && self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "'set' on proxy: trap returned falsish for property '{name}'{}",
+                                self.format_stack_suffix()
+                            )));
                         }
-                        let _ = self.call_value(setter, obj, &[val])?;
-                    } else if self.is_current_frame_strict() {
-                        return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter{}",
-                            self.format_stack_suffix()
-                        )));
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, name) {
-                    let key = self.heap.alloc_string(name)?;
-                    let ok = if let Some(kh) = key.as_handle() {
-                        crate::builtins::proxy_set_with_handle(self, proxy_h, kh, val, obj)?
-                    } else {
-                        crate::builtins::proxy_set(self, proxy_h, key, val, obj)?
-                    };
-                    if !ok && self.is_current_frame_strict() {
-                        return Err(EcmaError::TypeError(format!(
-                            "'set' on proxy: trap returned falsish for property '{name}'{}",
-                            self.format_stack_suffix()
-                        )));
+                    SetPropLookup::ReadOnly => {
+                        if self.is_current_frame_strict() {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot assign to read only property '{name}'{}",
+                                self.format_stack_suffix()
+                            )));
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                if self.is_non_writable_for_set(handle, name) {
-                    if self.is_current_frame_strict() {
-                        return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}'{}",
-                            self.format_stack_suffix()
-                        )));
-                    }
-                    return Ok(());
+                    SetPropLookup::OwnDataWritable | SetPropLookup::Absent => {}
                 }
                 if self.is_current_frame_strict()
                     && self.heap.obj(handle).is_some_and(|o| !o.extensible())
@@ -3571,7 +3808,9 @@ impl Vm {
                 let is_regexp_match_own = self.get_regexp_match(handle).is_some()
                     && matches!(name, "index" | "input" | "groups");
                 if !is_regexp_match_own
-                    && let Some(setter_opt) = self.find_accessor_setter(Some(handle), name)
+                    && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
+                    && let SetPropLookup::Setter(setter_opt) =
+                        self.lookup_for_set(handle, prop_key)
                 {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -3616,31 +3855,38 @@ impl Vm {
                     }
                     return Ok(());
                 }
-                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
-                    if let Some(setter) = setter_opt {
-                        let _ = self.call_value(setter, obj, &[val])?;
-                    } else if self.is_current_frame_strict() {
-                        return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter{}",
-                            self.format_stack_suffix()
-                        )));
+                if let Some(prop_key) = self.shapes.atoms.lookup_key(name) {
+                    match self.lookup_for_set(handle, prop_key) {
+                        SetPropLookup::Setter(setter_opt) => {
+                            if let Some(setter) = setter_opt {
+                                let _ = self.call_value(setter, obj, &[val])?;
+                            } else if self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot set property '{name}' which has only a getter{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        SetPropLookup::ProtoProxy(proxy_h) => {
+                            let key = self.heap.alloc_string(name)?;
+                            let ok = if let Some(kh) = key.as_handle() {
+                                crate::builtins::proxy_set_with_handle(self, proxy_h, kh, val, obj)?
+                            } else {
+                                crate::builtins::proxy_set(self, proxy_h, key, val, obj)?
+                            };
+                            if !ok && self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "'set' on proxy: trap returned falsish for property '{name}'{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        SetPropLookup::OwnDataWritable
+                        | SetPropLookup::ReadOnly
+                        | SetPropLookup::Absent => {}
                     }
-                    return Ok(());
-                }
-                if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, name) {
-                    let key = self.heap.alloc_string(name)?;
-                    let ok = if let Some(kh) = key.as_handle() {
-                        crate::builtins::proxy_set_with_handle(self, proxy_h, kh, val, obj)?
-                    } else {
-                        crate::builtins::proxy_set(self, proxy_h, key, val, obj)?
-                    };
-                    if !ok && self.is_current_frame_strict() {
-                        return Err(EcmaError::TypeError(format!(
-                            "'set' on proxy: trap returned falsish for property '{name}'{}",
-                            self.format_stack_suffix()
-                        )));
-                    }
-                    return Ok(());
                 }
                 let bag = self.ensure_promise_prop_bag(handle)?;
                 let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
@@ -3679,10 +3925,10 @@ impl Vm {
                 }
                 if own_data_bag.is_none()
                     && name != "lastIndex"
-                    && let Some(setter_opt) = self.find_accessor_setter(
-                        self.effective_builtin_proto(handle, self.cur_realm.regexp_proto),
-                        name,
-                    )
+                    && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
+                    && let Some(proto_h) =
+                        self.effective_builtin_proto(handle, self.cur_realm.regexp_proto)
+                    && let SetPropLookup::Setter(setter_opt) = self.lookup_for_set(proto_h, prop_key)
                 {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -3813,16 +4059,21 @@ impl Vm {
                     };
                 let setter_opt = match props.and_then(|p| self.find_own_accessor_setter(p, name)) {
                     Some(found) => found,
-                    None => self.find_accessor_setter(
-                        if fn_has_null_proto {
+                    None => {
+                        let proto = if fn_has_null_proto {
                             None
                         } else {
                             fn_proto
                                 .or_else(|| self.fn_default_proto(is_async, is_generator))
                                 .or(self.cur_realm.object_proto)
-                        },
-                        name,
-                    ),
+                        };
+                        proto
+                            .zip(self.shapes.atoms.lookup_key(name))
+                            .and_then(|(p, k)| match self.lookup_for_set(p, k) {
+                                SetPropLookup::Setter(s) => Some(s),
+                                _ => None,
+                            })
+                    }
                 };
                 if let Some(setter_opt) = setter_opt {
                     if let Some(setter) = setter_opt {
@@ -3935,7 +4186,12 @@ impl Vm {
                     let setter_opt =
                         match bag_opt.and_then(|b| self.find_own_accessor_setter(b, name)) {
                             Some(found) => found,
-                            None => self.find_accessor_setter(native_proto, name),
+                            None => native_proto
+                                .zip(self.shapes.atoms.lookup_key(name))
+                                .and_then(|(p, k)| match self.lookup_for_set(p, k) {
+                                    SetPropLookup::Setter(s) => Some(s),
+                                    _ => None,
+                                }),
                         };
                     if let Some(setter_opt) = setter_opt {
                         if let Some(setter) = setter_opt {
@@ -4053,7 +4309,11 @@ impl Vm {
                     }
                     _ => None,
                 };
-                if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
+                if let Some(proto_h) = proto
+                    && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
+                    && let SetPropLookup::Setter(setter_opt) =
+                        self.lookup_for_set(proto_h, prop_key)
+                {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
@@ -4265,8 +4525,14 @@ impl Vm {
             }
             HeapKind::Object => {
                 let mut buf = [0u8; 64];
-                let name = self.primitive_property_key_cow(key, &mut buf);
-                let prop_key = self.shapes.atoms.lookup_key(&name);
+                let prop_key = if let Some(kh) = key.as_handle()
+                    && kh.kind() == HeapKind::String
+                {
+                    self.lookup_string_handle_key(kh)
+                } else {
+                    let name = self.primitive_property_key_cow(key, &mut buf);
+                    self.shapes.atoms.lookup_key(&name)
+                };
                 let (own_slot, proto) = match self.heap.obj(handle) {
                     Some(o) => {
                         let slot = if let Some(dict) = o.dict() {
@@ -4281,6 +4547,10 @@ impl Vm {
                 if let Some(slot) = own_slot {
                     return self.read_object_slot(handle, slot, obj);
                 }
+                let name = match prop_key {
+                    Some(k) => self.shapes.key_name(k),
+                    None => self.primitive_property_key_cow(key, &mut buf),
+                };
                 if let Some(gt_realm) = self.realm_of_global_this(handle) {
                     if let Some(&gval) = self
                         .realm_state(gt_realm)
@@ -4347,50 +4617,19 @@ impl Vm {
         if let Some(handle) = obj.as_handle()
             && handle.kind() == HeapKind::Object
         {
-            let mut key_buf = [0u8; 64];
-            let mut call_buf = [0u8; 64];
-            let owned_name;
-            let name: &str = {
-                let cow = self.primitive_property_key_cow(key, &mut key_buf);
-                if cow.len() <= call_buf.len() {
-                    let len = cow.len();
-                    call_buf[..len].copy_from_slice(cow.as_bytes());
-                    match std::str::from_utf8(&call_buf[..len]) {
-                        Ok(st) => st,
-                        Err(_) => {
-                            owned_name = cow.into_owned();
-                            &owned_name
-                        }
-                    }
-                } else {
-                    owned_name = cow.into_owned();
-                    &owned_name
-                }
+            let prop_key = if let Some(kh) = key.as_handle()
+                && kh.kind() == HeapKind::String
+            {
+                self.intern_string_handle_key(kh)
+            } else {
+                let mut key_buf = [0u8; 64];
+                let owned = self.primitive_property_key_cow(key, &mut key_buf).into_owned();
+                self.shapes.atoms.key(&owned)
             };
-            if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, name) {
+            if let Some(ok) = self.check_proto_typed_array_numeric_set_key(handle, prop_key) {
                 if !ok {
                     return Err(EcmaError::TypeError(format!(
                         "Cannot write to immutable ArrayBuffer{}",
-                        self.format_stack_suffix()
-                    )));
-                }
-                return Ok(());
-            }
-            if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
-                if let Some(setter) = setter_opt {
-                    let _ = self.call_value(setter, obj, &[val])?;
-                    return Ok(());
-                }
-                return Err(EcmaError::TypeError(format!(
-                    "Cannot set property '{name}' which has only a getter{}",
-                    self.format_stack_suffix()
-                )));
-            }
-            if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, name) {
-                let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
-                if !ok {
-                    return Err(EcmaError::TypeError(format!(
-                        "'set' on proxy: trap returned falsish for property '{name}'{}",
                         self.format_stack_suffix()
                     )));
                 }
@@ -4400,23 +4639,62 @@ impl Vm {
                 Some(o) => (o.frozen(), o.extensible()),
                 _ => (false, true),
             };
-            let own_desc = self
-                .heap
-                .get_property_descriptor(handle, name, &self.shapes);
-            let can_write = match own_desc {
-                Some((_, desc)) => !frozen && desc.attrs.writable,
-                None => !frozen && extensible && !self.is_non_writable_for_set(handle, name),
-            };
-            if !can_write {
-                return Err(EcmaError::TypeError(format!(
-                    "Cannot assign to read only property '{name}'{}",
-                    self.format_stack_suffix()
-                )));
+            match self.lookup_for_set(handle, prop_key) {
+                SetPropLookup::Setter(setter_opt) => {
+                    if let Some(setter) = setter_opt {
+                        let _ = self.call_value(setter, obj, &[val])?;
+                        return Ok(());
+                    }
+                    let name = self.shapes.key_name(prop_key);
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot set property '{name}' which has only a getter{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+                SetPropLookup::ProtoProxy(proxy_h) => {
+                    let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
+                    if !ok {
+                        let name = self.shapes.key_name(prop_key);
+                        return Err(EcmaError::TypeError(format!(
+                            "'set' on proxy: trap returned falsish for property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    return Ok(());
+                }
+                SetPropLookup::ReadOnly => {
+                    let name = self.shapes.key_name(prop_key);
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot assign to read only property '{name}'{}",
+                        self.format_stack_suffix()
+                    )));
+                }
+                SetPropLookup::OwnDataWritable => {
+                    if frozen {
+                        let name = self.shapes.key_name(prop_key);
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                }
+                SetPropLookup::Absent => {
+                    if frozen || !extensible {
+                        let name = self.shapes.key_name(prop_key);
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}'{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                }
             }
             let _ = self
                 .heap
-                .set_property(handle, name, val, &mut self.shapes)?;
-            self.sync_global_this_write(handle, name, val);
+                .set_property_key(handle, prop_key, val, &mut self.shapes)?;
+            if self.realm_of_global_this(handle).is_some() {
+                let name = self.shapes.key_name(prop_key).into_owned();
+                self.sync_global_this_write(handle, &name, val);
+            }
             if self.heap.obj(handle).is_some_and(|o| o.is_prototype()) {
                 self.on_proto_mutated(handle);
             }
@@ -4455,7 +4733,9 @@ impl Vm {
                     PropertyKind::Data => {}
                 }
             }
-            if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
+            if let Some(prop_key) = self.shapes.atoms.lookup_key(&name)
+                && let SetPropLookup::Setter(setter_opt) = self.lookup_for_set(handle, prop_key)
+            {
                 if let Some(setter) = setter_opt {
                     let _ = self.call_value(setter, obj, &[val])?;
                     return Ok(());
@@ -4482,7 +4762,11 @@ impl Vm {
                 let mut buf = [0u8; 64];
                 let name = format_u64_stack(idx as u64, &mut buf);
                 let proto = self.effective_builtin_proto(handle, self.cur_realm.array_proto);
-                if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
+                if let Some(proto_h) = proto
+                    && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
+                    && let SetPropLookup::Setter(setter_opt) =
+                        self.lookup_for_set(proto_h, prop_key)
+                {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
                         return Ok(());
@@ -4578,10 +4862,11 @@ impl Vm {
                     let idx = i as usize;
                     if self.effective_builtin_proto(handle, self.cur_realm.array_proto)
                         != self.cur_realm.array_proto
+                        && let Some(ok) = self.check_proto_typed_array_numeric_set_key(
+                            handle,
+                            PropertyKey::Index(idx as u32),
+                        )
                     {
-                        let mut buf = [0u8; 64];
-                        let idx_str = format_u64_stack(idx as u64, &mut buf);
-                        if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, idx_str)
                         {
                             if !ok && self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
@@ -4613,10 +4898,11 @@ impl Vm {
                     let idx = num as usize;
                     if self.effective_builtin_proto(handle, self.cur_realm.array_proto)
                         != self.cur_realm.array_proto
+                        && let Some(ok) = self.check_proto_typed_array_numeric_set_key(
+                            handle,
+                            PropertyKey::Index(idx as u32),
+                        )
                     {
-                        let mut buf = [0u8; 64];
-                        let idx_str = format_u64_stack(idx as u64, &mut buf);
-                        if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, idx_str)
                         {
                             if !ok && self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
@@ -4636,7 +4922,10 @@ impl Vm {
                 if let Some(idx) = parse_array_index(&name) {
                     if self.effective_builtin_proto(handle, self.cur_realm.array_proto)
                         != self.cur_realm.array_proto
-                        && let Some(ok) = self.check_proto_typed_array_numeric_set(handle, &name)
+                        && let Some(ok) = self.check_proto_typed_array_numeric_set_key(
+                            handle,
+                            PropertyKey::Index(idx as u32),
+                        )
                     {
                         if !ok && self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
@@ -4651,7 +4940,9 @@ impl Vm {
                 let is_regexp_match_own = self.get_regexp_match(handle).is_some()
                     && matches!(name.as_ref(), "index" | "input" | "groups");
                 if !is_regexp_match_own
-                    && let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name)
+                    && let Some(prop_key) = self.shapes.atoms.lookup_key(&name)
+                    && let SetPropLookup::Setter(setter_opt) =
+                        self.lookup_for_set(handle, prop_key)
                 {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -4715,26 +5006,33 @@ impl Vm {
                     }
                     return Ok(());
                 }
-                if let Some(setter_opt) = self.find_accessor_setter(Some(handle), &name) {
-                    if let Some(setter) = setter_opt {
-                        let _ = self.call_value(setter, obj, &[val])?;
-                    } else if self.is_current_frame_strict() {
-                        return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter{}",
-                            self.format_stack_suffix()
-                        )));
+                if let Some(prop_key) = self.shapes.atoms.lookup_key(&name) {
+                    match self.lookup_for_set(handle, prop_key) {
+                        SetPropLookup::Setter(setter_opt) => {
+                            if let Some(setter) = setter_opt {
+                                let _ = self.call_value(setter, obj, &[val])?;
+                            } else if self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot set property '{name}' which has only a getter{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        SetPropLookup::ProtoProxy(proxy_h) => {
+                            let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
+                            if !ok && self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "'set' on proxy: trap returned falsish for property '{name}'{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        SetPropLookup::OwnDataWritable
+                        | SetPropLookup::ReadOnly
+                        | SetPropLookup::Absent => {}
                     }
-                    return Ok(());
-                }
-                if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, &name) {
-                    let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
-                    if !ok && self.is_current_frame_strict() {
-                        return Err(EcmaError::TypeError(format!(
-                            "'set' on proxy: trap returned falsish for property '{name}'{}",
-                            self.format_stack_suffix()
-                        )));
-                    }
-                    return Ok(());
                 }
                 let bag = self.ensure_promise_prop_bag(handle)?;
                 let _ = self.heap.set_property(bag, &name, val, &mut self.shapes)?;
@@ -4771,8 +5069,11 @@ impl Vm {
                                 && o.shape().is_plain()
                                 && !o.is_dict()
                     );
-                if !skip_setter {
-                    if let Some(ok) = self.check_proto_typed_array_numeric_set(handle, name) {
+                if !skip_setter
+                    && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
+                {
+                    if let Some(ok) = self.check_proto_typed_array_numeric_set_key(handle, prop_key)
+                    {
                         if !ok && self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
                                 "Cannot write to immutable ArrayBuffer{}",
@@ -4781,36 +5082,39 @@ impl Vm {
                         }
                         return Ok(());
                     }
-                    if let Some(setter_opt) = self.find_accessor_setter(Some(handle), name) {
-                        if let Some(setter) = setter_opt {
-                            let _ = self.call_value(setter, obj, &[val])?;
-                        } else if self.is_current_frame_strict() {
-                            return Err(EcmaError::TypeError(format!(
-                                "Cannot set property '{name}' which has only a getter{}",
-                                self.format_stack_suffix()
-                            )));
+                    match self.lookup_for_set(handle, prop_key) {
+                        SetPropLookup::Setter(setter_opt) => {
+                            if let Some(setter) = setter_opt {
+                                let _ = self.call_value(setter, obj, &[val])?;
+                            } else if self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot set property '{name}' which has only a getter{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    if let Some(proxy_h) = self.find_proto_proxy_for_set(handle, name) {
-                        let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
-                        if !ok && self.is_current_frame_strict() {
-                            return Err(EcmaError::TypeError(format!(
-                                "'set' on proxy: trap returned falsish for property '{name}'{}",
-                                self.format_stack_suffix()
-                            )));
+                        SetPropLookup::ProtoProxy(proxy_h) => {
+                            let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
+                            if !ok && self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "'set' on proxy: trap returned falsish for property '{name}'{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                        SetPropLookup::ReadOnly => {
+                            if self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot assign to read only property '{name}'{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        SetPropLookup::OwnDataWritable | SetPropLookup::Absent => {}
                     }
-                }
-                if !skip_setter && self.is_non_writable_for_set(handle, name) {
-                    if self.is_current_frame_strict() {
-                        return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}'{}",
-                            self.format_stack_suffix()
-                        )));
-                    }
-                    return Ok(());
                 }
                 if self.is_current_frame_strict()
                     && self.heap.obj(handle).is_some_and(|o| !o.extensible())
@@ -6050,10 +6354,26 @@ impl Vm {
         } else {
             raw_key
         };
+        let raw_key_is_str_handle = raw_key
+            .as_handle()
+            .filter(|kh| kh.kind() == HeapKind::String);
+        let cached_key = raw_key_is_str_handle.map(|kh| self.lookup_string_handle_key(kh));
         let proxy_hit = {
             let mut buf = [0u8; 64];
-            let key_str = self.primitive_property_key_cow(raw_key, &mut buf);
-            let key = self.shapes.atoms.lookup_key(&key_str);
+            let (key, key_str) = match cached_key {
+                Some(k) => {
+                    let s = match k {
+                        Some(pk) => self.shapes.key_name(pk),
+                        None => self.primitive_property_key_cow(raw_key, &mut buf),
+                    };
+                    (k, s)
+                }
+                None => {
+                    let s = self.primitive_property_key_cow(raw_key, &mut buf);
+                    let k = self.shapes.atoms.lookup_key(&s);
+                    (k, s)
+                }
+            };
             let mut cur = Some(handle);
             let mut guard = 0usize;
             let mut hit = None;

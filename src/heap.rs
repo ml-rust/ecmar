@@ -3340,6 +3340,31 @@ impl Heap {
         self.alloc_inline_ascii(&buf[pos..])
     }
 
+    /// Returns the cached property-key [`crate::atom::Atom`] stored in a
+    /// `HeapKind::String` cell's `word1.proto` slot, if present.
+    #[inline]
+    pub(crate) fn string_cached_atom(&self, handle: Handle) -> Option<crate::atom::Atom> {
+        debug_assert_eq!(handle.kind(), HeapKind::String);
+        let raw = self.gc.proto(handle.index());
+        (raw != 0).then(|| crate::atom::Atom(raw - 1))
+    }
+
+    /// Caches a property-key [`crate::atom::Atom`] in a `HeapKind::String` cell's
+    /// `word1.proto` slot.
+    ///
+    /// Only `PropertyKey::String(atom)` values may be cached, and `atom.0 == u32::MAX`
+    /// is skipped so `0` remains reserved for uncached cells.
+    #[inline]
+    pub(crate) fn set_string_cached_atom(&mut self, handle: Handle, atom: crate::atom::Atom) {
+        debug_assert_eq!(handle.kind(), HeapKind::String);
+        if atom.0 < u32::MAX {
+            let cell = handle.index();
+            let len = self.gc.storage(cell);
+            self.gc
+                .write_raw(cell, 1, crate::gc::header::encode_word1(atom.0 + 1, len));
+        }
+    }
+
     /// Allocates a JS string from a [`crate::atom::PropertyKey`] without allocating a Rust
     /// `String` for canonical array indices, inline strings, or shared interned atoms.
     #[inline]
@@ -3355,23 +3380,27 @@ impl Heap {
                 if s.starts_with(UTF16_KEY_PREFIX) {
                     return self.alloc_str_from_key(s);
                 }
-                if let Some(inline) = InlineStr::new(s) {
-                    return self.alloc_js_string(JsString::Inline(inline));
-                }
-                if let Some(arc) = atoms.arc_str(atom) {
+                let h = if let Some(inline) = InlineStr::new(s) {
+                    self.alloc_js_string(JsString::Inline(inline))?
+                } else if let Some(arc) = atoms.arc_str(atom) {
                     let is_ascii = arc.is_ascii();
                     let utf16_len = if is_ascii {
                         arc.len()
                     } else {
                         arc.encode_utf16().count()
                     } as u32;
-                    return self.alloc_js_string(JsString::Shared {
+                    self.alloc_js_string(JsString::Shared {
                         text: arc,
                         utf16_len,
                         is_ascii,
-                    });
+                    })?
+                } else {
+                    self.alloc_str(s)?
+                };
+                if !s.starts_with(crate::vm::SYMBOL_KEY_PREFIX) {
+                    self.set_string_cached_atom(h, atom);
                 }
-                self.alloc_str(s)
+                Ok(h)
             }
             crate::atom::PropertyKey::Symbol(atom) | crate::atom::PropertyKey::Private(atom) => {
                 self.alloc_str_from_key(atoms.str(atom))

@@ -5528,29 +5528,37 @@ impl Vm {
             return Ok(());
         }
 
-        if let Some(gt) = gt_opt {
-            let proto = self.heap.obj(gt).and_then(|o| o.proto());
-            if let Some(setter_opt) = self.find_accessor_setter(proto, name) {
-                if let Some(setter) = setter_opt {
-                    let this_val = self.cur_realm.global_this;
-                    self.with_temp_roots(&[val], |vm| vm.call_value(setter, this_val, &[val]))?;
-                    self.bump_global_epoch();
+        if let Some(gt) = gt_opt
+            && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
+        {
+            match self.lookup_for_set(gt, prop_key) {
+                super::ops::SetPropLookup::Setter(setter_opt) => {
+                    if let Some(setter) = setter_opt {
+                        let this_val = self.cur_realm.global_this;
+                        self.with_temp_roots(&[val], |vm| {
+                            vm.call_value(setter, this_val, &[val])
+                        })?;
+                        self.bump_global_epoch();
+                        return Ok(());
+                    }
+                    if strict {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot set property '{name}' which has only a getter"
+                        )));
+                    }
                     return Ok(());
                 }
-                if strict {
-                    return Err(EcmaError::TypeError(format!(
-                        "Cannot set property '{name}' which has only a getter"
-                    )));
+                super::ops::SetPropLookup::ReadOnly => {
+                    if strict {
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot assign to read only property '{name}' of object"
+                        )));
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            if self.is_non_writable_for_set(gt, name) {
-                if strict {
-                    return Err(EcmaError::TypeError(format!(
-                        "Cannot assign to read only property '{name}' of object"
-                    )));
-                }
-                return Ok(());
+                super::ops::SetPropLookup::OwnDataWritable
+                | super::ops::SetPropLookup::ProtoProxy(_)
+                | super::ops::SetPropLookup::Absent => {}
             }
         }
 
@@ -10057,6 +10065,46 @@ impl Vm {
             return Cow::Borrowed(format_symbol_key_stack(sym.id, buf));
         }
         Cow::Owned(self.format_value(key))
+    }
+
+    /// Looks up the [`PropertyKey`] of a `HeapKind::String` handle without interning,
+    /// consulting the string cell's cached `Atom` first.
+    #[inline]
+    pub(crate) fn lookup_string_handle_key(
+        &mut self,
+        handle: Handle,
+    ) -> Option<crate::atom::PropertyKey> {
+        if let Some(atom) = self.heap.string_cached_atom(handle) {
+            return Some(crate::atom::PropertyKey::String(atom));
+        }
+        let key = {
+            let s = self.heap.as_str_key(JsValue::from_handle(handle))?;
+            self.shapes.atoms.lookup_key(&s)
+        };
+        if let Some(crate::atom::PropertyKey::String(atom)) = key {
+            self.heap.set_string_cached_atom(handle, atom);
+        }
+        key
+    }
+
+    /// Interns and returns the [`PropertyKey`] of a `HeapKind::String` handle,
+    /// consulting the string cell's cached `Atom` first.
+    #[inline]
+    pub(crate) fn intern_string_handle_key(
+        &mut self,
+        handle: Handle,
+    ) -> crate::atom::PropertyKey {
+        if let Some(atom) = self.heap.string_cached_atom(handle) {
+            return crate::atom::PropertyKey::String(atom);
+        }
+        let key = match self.heap.as_str_key(JsValue::from_handle(handle)) {
+            Some(s) => self.shapes.atoms.key(&s),
+            None => self.shapes.atoms.key(""),
+        };
+        if let crate::atom::PropertyKey::String(atom) = key {
+            self.heap.set_string_cached_atom(handle, atom);
+        }
+        key
     }
 
     /// Returns `true` if `key` is an internal encoded `Symbol` property key.

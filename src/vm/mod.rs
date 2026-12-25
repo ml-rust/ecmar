@@ -22,7 +22,7 @@ pub(crate) use frame::{FRAME_DERIVED_CTOR, FRAME_NEW_TARGET_IS_CALLEE, NO_CONTEX
 pub use frame::{FRAME_JIT, Frame, FrameStackRaw};
 #[cfg(feature = "jit")]
 pub(crate) use ops::fmt_i32_to_stack;
-pub(crate) use ops::{MAX_DENSE_ARRAY_LEN, SPARSE_LEN_KEY};
+pub(crate) use ops::{MAX_DENSE_ARRAY_LEN, SPARSE_LEN_KEY, SetPropLookup};
 #[cfg(feature = "jit")]
 pub(crate) use runtime_ops::RuntimeOp;
 pub(crate) use runtime_ops::js_pow;

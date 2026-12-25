@@ -1108,7 +1108,7 @@ pub fn cache_is_current(gc: &Gc, tables: &SideTables, cell: u32) -> bool {
         Some(HeapKind::String) => tables.strings.get(payload_idx).is_none_or(|s| {
             let len = s.utf16_len().min(u32::MAX as usize) as u32;
             gc.flags(cell).contains(STR_FLAG_ASCII) == s.is_ascii()
-                && gc.read(cell, 1) == encode_word1(0, len)
+                && gc.storage(cell) == len
                 && gc.read(cell, STR_DATA_PTR_OFFSET) == str_flat_ascii_ptr(s)
         }),
         Some(HeapKind::TypedArray) => tables.typed_arrays.get(payload_idx).is_none_or(|ta| {
@@ -1203,6 +1203,6 @@ pub fn sync_string_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
     };
     set_cell_flag(gc, cell, STR_FLAG_ASCII, s.is_ascii());
     let len = s.utf16_len().min(u32::MAX as usize) as u32;
-    gc.write_raw(cell, 1, encode_word1(0, len));
+    gc.write_raw(cell, 1, encode_word1(gc.proto(cell), len));
     gc.write_raw(cell, STR_DATA_PTR_OFFSET, str_flat_ascii_ptr(s));
 }

@@ -1974,11 +1974,10 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     let ch = String::from_utf16_lossy(&[unit]);
                     let v = vm.heap.alloc_string(ch)?;
                     if target_h.kind() == HeapKind::Object {
-                        if let Some((_, desc)) =
-                            vm.heap.get_property_descriptor(target_h, &k, &vm.shapes)
-                        {
-                            if let PropertyKind::Accessor { setter, .. } = desc.kind {
-                                if let Some(setter_fn) = setter {
+                        let prop_key = vm.shapes.atoms.key(&k);
+                        match vm.lookup_for_set(target_h, prop_key) {
+                            crate::vm::SetPropLookup::Setter(setter_opt) => {
+                                if let Some(setter_fn) = setter_opt {
                                     vm.call_value(setter_fn, target, &[v])?;
                                     continue;
                                 }
@@ -1986,30 +1985,22 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                                     "Cannot set property {k} of #<Object> which has only a getter"
                                 )));
                             }
-                            if !desc.attrs.writable {
+                            crate::vm::SetPropLookup::ReadOnly => {
                                 return Err(EcmaError::TypeError(format!(
                                     "Cannot assign to read only property '{k}' of object"
                                 )));
                             }
-                        } else if let Some(setter_opt) = vm.find_accessor_setter(Some(target_h), &k)
-                        {
-                            if let Some(setter_fn) = setter_opt {
-                                vm.call_value(setter_fn, target, &[v])?;
-                                continue;
+                            crate::vm::SetPropLookup::Absent => {
+                                if let Some(tobj) = vm.heap.obj(target_h)
+                                    && (!tobj.extensible() || tobj.frozen())
+                                {
+                                    return Err(EcmaError::TypeError(format!(
+                                        "Cannot add property {k}, object is not extensible"
+                                    )));
+                                }
                             }
-                            return Err(EcmaError::TypeError(format!(
-                                "Cannot set property {k} of #<Object> which has only a getter"
-                            )));
-                        } else if vm.is_non_writable_for_set(target_h, &k) {
-                            return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{k}' of object"
-                            )));
-                        } else if let Some(tobj) = vm.heap.obj(target_h)
-                            && (!tobj.extensible() || tobj.frozen())
-                        {
-                            return Err(EcmaError::TypeError(format!(
-                                "Cannot add property {k}, object is not extensible"
-                            )));
+                            crate::vm::SetPropLookup::OwnDataWritable
+                            | crate::vm::SetPropLookup::ProtoProxy(_) => {}
                         }
                     }
                     vm.set_property(target, &k, v)?;
@@ -2056,11 +2047,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             for slot_idx in 0..src_len {
                 let Some((key, val)) = (match vm.heap.obj(src_h) {
                     Some(sobj) => {
-                        let k = vm
-                            .shapes
-                            .keys(sobj.shape())
-                            .get(slot_idx)
-                            .map(|k| vm.shapes.key_name(*k).into_owned());
+                        let k = vm.shapes.keys(sobj.shape()).get(slot_idx).copied();
                         let v = vm.heap.get_object_slot(src_h, slot_idx as u32);
                         k.zip(v)
                     }
@@ -2068,7 +2055,9 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 }) else {
                     break;
                 };
-                let _ = vm.heap.set_property(target_h, &key, val, &mut vm.shapes)?;
+                let _ = vm
+                    .heap
+                    .set_property_key(target_h, key, val, &mut vm.shapes)?;
             }
             vm.heap.refresh_fast_meta(target_h);
             continue;
@@ -2093,9 +2082,10 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         for k in keys {
             let v = vm.get_property(*src, &k)?;
             if target_h.kind() == HeapKind::Object {
-                if let Some((_, desc)) = vm.heap.get_property_descriptor(target_h, &k, &vm.shapes) {
-                    if let PropertyKind::Accessor { setter, .. } = desc.kind {
-                        if let Some(setter_fn) = setter {
+                let prop_key = vm.shapes.atoms.key(&k);
+                match vm.lookup_for_set(target_h, prop_key) {
+                    crate::vm::SetPropLookup::Setter(setter_opt) => {
+                        if let Some(setter_fn) = setter_opt {
                             vm.call_value(setter_fn, target, &[v])?;
                             continue;
                         }
@@ -2103,29 +2093,22 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                             "Cannot set property {k} of #<Object> which has only a getter"
                         )));
                     }
-                    if !desc.attrs.writable {
+                    crate::vm::SetPropLookup::ReadOnly => {
                         return Err(EcmaError::TypeError(format!(
                             "Cannot assign to read only property '{k}' of object"
                         )));
                     }
-                } else if let Some(setter_opt) = vm.find_accessor_setter(Some(target_h), &k) {
-                    if let Some(setter_fn) = setter_opt {
-                        vm.call_value(setter_fn, target, &[v])?;
-                        continue;
+                    crate::vm::SetPropLookup::Absent => {
+                        if let Some(tobj) = vm.heap.obj(target_h)
+                            && (!tobj.extensible() || tobj.frozen())
+                        {
+                            return Err(EcmaError::TypeError(format!(
+                                "Cannot add property {k}, object is not extensible"
+                            )));
+                        }
                     }
-                    return Err(EcmaError::TypeError(format!(
-                        "Cannot set property {k} of #<Object> which has only a getter"
-                    )));
-                } else if vm.is_non_writable_for_set(target_h, &k) {
-                    return Err(EcmaError::TypeError(format!(
-                        "Cannot assign to read only property '{k}' of object"
-                    )));
-                } else if let Some(tobj) = vm.heap.obj(target_h)
-                    && (!tobj.extensible() || tobj.frozen())
-                {
-                    return Err(EcmaError::TypeError(format!(
-                        "Cannot add property {k}, object is not extensible"
-                    )));
+                    crate::vm::SetPropLookup::OwnDataWritable
+                    | crate::vm::SetPropLookup::ProtoProxy(_) => {}
                 }
             }
             vm.set_property(target, &k, v)?;
@@ -5141,9 +5124,33 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
         let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
         return Ok(JsValue::from_bool(!desc.is_undefined()));
     }
+    let prim_str_handle = prim_key
+        .as_handle()
+        .filter(|kh| kh.kind() == HeapKind::String);
+    let cached_prop_key = prim_str_handle.map(|kh| vm.lookup_string_handle_key(kh));
+    if h.kind() == HeapKind::Object
+        && let Some(prop_key) = cached_prop_key
+        && Some(h) != vm.cur_realm.global_this.as_handle()
+    {
+        return Ok(JsValue::from_bool(
+            prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some()),
+        ));
+    }
     let mut buf = [0u8; 64];
-    let key = vm.primitive_property_key_cow(prim_key, &mut buf);
-    let prop_key = vm.shapes.atoms.lookup_key(&key);
+    let (prop_key, key) = match cached_prop_key {
+        Some(pk) => {
+            let s = match pk {
+                Some(k) => vm.shapes.key_name(k),
+                None => vm.primitive_property_key_cow(prim_key, &mut buf),
+            };
+            (pk, s)
+        }
+        None => {
+            let s = vm.primitive_property_key_cow(prim_key, &mut buf);
+            let pk = vm.shapes.atoms.lookup_key(&s);
+            (pk, s)
+        }
+    };
     let has = match h.kind() {
         HeapKind::Object => {
             prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
