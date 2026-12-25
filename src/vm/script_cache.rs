@@ -365,6 +365,32 @@ impl ScriptCache {
         proto_ids: Vec<u32>,
         decls: ScriptDeclMeta,
     ) {
+        if self.find_entry_id(kind, strict, None, source).is_some() {
+            return;
+        }
+        self.insert_inner(
+            kind,
+            strict,
+            None,
+            Arc::from(source),
+            entry_id,
+            proto_ids,
+            decls,
+            None,
+        );
+    }
+
+    /// Inserts a newly compiled script into the cache, retaining the caller's `Arc<str>`
+    /// allocation without copying the source text.
+    pub(crate) fn insert_shared(
+        &mut self,
+        kind: ScriptCacheKind,
+        strict: bool,
+        source: Arc<str>,
+        entry_id: u32,
+        proto_ids: Vec<u32>,
+        decls: ScriptDeclMeta,
+    ) {
         self.insert_inner(kind, strict, None, source, entry_id, proto_ids, decls, None);
     }
 
@@ -372,6 +398,39 @@ impl ScriptCache {
     pub(crate) fn insert_module(
         &mut self,
         source: &str,
+        import_type: Option<&str>,
+        entry_id: u32,
+        proto_ids: Vec<u32>,
+        module_meta: Arc<ModuleStaticMeta>,
+    ) {
+        if self
+            .find_entry_id(ScriptCacheKind::Module, true, import_type, source)
+            .is_some()
+        {
+            return;
+        }
+        let decls = ScriptDeclMeta {
+            is_module: true,
+            is_strict: true,
+            ..ScriptDeclMeta::default()
+        };
+        self.insert_inner(
+            ScriptCacheKind::Module,
+            true,
+            import_type,
+            Arc::from(source),
+            entry_id,
+            proto_ids,
+            decls,
+            Some(module_meta),
+        );
+    }
+
+    /// Inserts a newly compiled ES module into the cache, retaining the caller's `Arc<str>`
+    /// allocation without copying the source text.
+    pub(crate) fn insert_module_shared(
+        &mut self,
+        source: Arc<str>,
         import_type: Option<&str>,
         entry_id: u32,
         proto_ids: Vec<u32>,
@@ -400,27 +459,26 @@ impl ScriptCache {
         kind: ScriptCacheKind,
         strict: bool,
         import_type: Option<&str>,
-        source: &str,
+        source: Arc<str>,
         entry_id: u32,
         proto_ids: Vec<u32>,
         decls: ScriptDeclMeta,
         module_meta: Option<Arc<ModuleStaticMeta>>,
     ) {
         if self
-            .find_entry_id(kind, strict, import_type, source)
+            .find_entry_id(kind, strict, import_type, &source)
             .is_some()
         {
             return;
         }
-        let hash = Self::hash_key(kind, strict, import_type, source);
+        let hash = Self::hash_key(kind, strict, import_type, &source);
         let len = source.len();
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.clock = self.clock.wrapping_add(1);
-        let source_arc: Arc<str> = Arc::from(source);
         let import_type_arc: Option<Arc<str>> = import_type.map(Arc::from);
         let metadata_bytes = CachedScript::compute_metadata_bytes(
-            &source_arc,
+            &source,
             &import_type_arc,
             &proto_ids,
             &decls,
@@ -434,7 +492,7 @@ impl ScriptCache {
             strict,
             import_type: import_type_arc,
             hash,
-            source: source_arc,
+            source,
             entry_id,
             proto_ids,
             decls,

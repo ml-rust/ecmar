@@ -1,5 +1,7 @@
 //! Run JavaScript, expose Rust functions and manage queued callbacks with [`Realm`].
 
+use std::sync::Arc;
+
 use crate::builtins::install_builtins;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::modules::ModuleLoader;
@@ -59,6 +61,12 @@ impl Realm {
         self.vm.eval_source(source)
     }
 
+    /// Runs a shared script source, retaining its `Arc<str>` allocation in the script cache
+    /// without copying.
+    pub fn eval_shared(&mut self, source: Arc<str>) -> EcmaResult<JsValue> {
+        self.vm.eval_source_shared(source)
+    }
+
     /// Turns GC stress mode on or off for in-crate tests.
     #[cfg(all(test, feature = "jit"))]
     pub(crate) fn set_gc_stress(&mut self, on: bool) {
@@ -75,6 +83,15 @@ impl Realm {
     /// [`EcmaError`] if parsing, compilation, or evaluation fails.
     pub fn eval_with_phase(&mut self, source: &str) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.vm.eval_source_with_phase(source)
+    }
+
+    /// Runs a shared script source, retaining its `Arc<str>` allocation in the script cache
+    /// without copying, and reporting the [`EvalPhase`] on failure.
+    pub fn eval_shared_with_phase(
+        &mut self,
+        source: Arc<str>,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.vm.eval_source_shared_with_phase(source)
     }
 
     /// Returns the identifier of the currently active realm.
@@ -107,6 +124,11 @@ impl Realm {
         self.vm.eval_in_realm(id, source)
     }
 
+    /// Evaluates a shared `source` inside realm `id` without copying it into the script cache.
+    pub fn eval_in_realm_shared(&mut self, id: RealmId, source: Arc<str>) -> EcmaResult<JsValue> {
+        self.vm.eval_in_realm_shared(id, source)
+    }
+
     /// Evaluates `source` inside realm `id`, reporting the [`EvalPhase`] on failure.
     pub fn eval_in_realm_with_phase(
         &mut self,
@@ -114,6 +136,16 @@ impl Realm {
         source: &str,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.vm.eval_in_realm_with_phase(id, source)
+    }
+
+    /// Evaluates a shared `source` inside realm `id` without copying it into the script cache,
+    /// reporting the [`EvalPhase`] on failure.
+    pub fn eval_in_realm_shared_with_phase(
+        &mut self,
+        id: RealmId,
+        source: Arc<str>,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.vm.eval_in_realm_shared_with_phase(id, source)
     }
 
     /// Stores opaque host data typed as `T` on realm `id`. Returns `false` if unavailable.
@@ -175,6 +207,12 @@ impl Realm {
         self.vm.eval_module(url, source)
     }
 
+    /// Parses, links, and evaluates a shared ES module source at `url`, retaining its
+    /// `Arc<str>` allocation in the script cache without copying.
+    pub fn eval_module_shared(&mut self, url: &str, source: Arc<str>) -> EcmaResult<JsValue> {
+        self.vm.eval_module_shared(url, source)
+    }
+
     /// Parses, links, and evaluates an ES module source string at `url`,
     /// reporting the [`EvalPhase`] if an error occurs.
     ///
@@ -187,6 +225,17 @@ impl Realm {
         self.vm.eval_module_with_phase(url, source)
     }
 
+    /// Parses, links, and evaluates a shared ES module source at `url`, retaining its
+    /// `Arc<str>` allocation in the script cache without copying, and reporting the
+    /// [`EvalPhase`] if an error occurs.
+    pub fn eval_module_shared_with_phase(
+        &mut self,
+        url: &str,
+        source: Arc<str>,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.vm.eval_module_shared_with_phase(url, source)
+    }
+
     /// Starts loading and evaluating an ES module whose entry source is already available.
     ///
     /// Static dependencies are requested through [`ModuleLoader::request`], allowing any
@@ -194,6 +243,12 @@ impl Realm {
     /// the reachable static graph finishes loading and evaluating.
     pub fn start_module(&mut self, url: &str, source: &str) -> EcmaResult<JsValue> {
         self.vm.start_module(url, source)
+    }
+
+    /// Starts loading and evaluating an ES module whose shared entry source is already available,
+    /// retaining its `Arc<str>` allocation without copying.
+    pub fn start_module_shared(&mut self, url: &str, source: Arc<str>) -> EcmaResult<JsValue> {
+        self.vm.start_module_shared(url, source)
     }
 
     /// Completes a previously pending [`ModuleLoader::request`] for `(resolved, import_type)`.
@@ -215,6 +270,19 @@ impl Realm {
         result: EcmaResult<String>,
     ) -> EcmaResult<()> {
         self.vm.finish_module_load(resolved, import_type, result)
+    }
+
+    /// Completes a previously pending [`ModuleLoader::request`] for `(resolved, import_type)`
+    /// with a shared `Arc<str>` source, sharing the same allocation across all waiting realms
+    /// and the script cache without copying.
+    pub fn finish_module_load_shared(
+        &mut self,
+        resolved: &str,
+        import_type: Option<&str>,
+        result: EcmaResult<Arc<str>>,
+    ) -> EcmaResult<()> {
+        self.vm
+            .finish_module_load_shared(resolved, import_type, result)
     }
 
     /// Detaches an `ArrayBuffer`, clearing its backing store and marking it dirty.

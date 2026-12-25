@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use super::{ScriptCache, ScriptCacheKind, ScriptDeclMeta};
 use crate::bytecode::{Constant, FunctionProto, OpCode};
@@ -3006,6 +3007,13 @@ impl Vm {
         self.eval_source_with_phase(source).map_err(|(_, e)| e)
     }
 
+    /// Parses, compiles, and evaluates a shared ECMAScript script source,
+    /// retaining `source`'s `Arc<str>` allocation in the script cache without copying.
+    pub fn eval_source_shared(&mut self, source: Arc<str>) -> EcmaResult<JsValue> {
+        self.eval_source_shared_with_phase(source)
+            .map_err(|(_, e)| e)
+    }
+
     /// Returns `true` when an `eval` script has top-level `let`/`const`/`class`
     /// declarations (and no top-level `function` declarations) so wrapping the
     /// body in a block isolates them in a fresh lexical environment without
@@ -3580,6 +3588,15 @@ impl Vm {
         source: &str,
         kind: ScriptCacheKind,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.eval_source_with_kind_and_phase_inner(source, None, kind)
+    }
+
+    fn eval_source_with_kind_and_phase_inner(
+        &mut self,
+        source: &str,
+        shared_source: Option<&Arc<str>>,
+        kind: ScriptCacheKind,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
         if let Err(err) = self.check_stop_signal() {
             self.acknowledge_stop();
@@ -3611,8 +3628,19 @@ impl Vm {
         let proto_ids = remap.into_proto_ids(count);
         let decls = Self::extract_script_decl_meta(&program, false);
         if self.script_cache_cap() > 0 {
-            self.script_cache
-                .insert(kind, false, source, entry_pid, proto_ids, decls.clone());
+            if let Some(shared) = shared_source {
+                self.script_cache.insert_shared(
+                    kind,
+                    false,
+                    Arc::clone(shared),
+                    entry_pid,
+                    proto_ids,
+                    decls.clone(),
+                );
+            } else {
+                self.script_cache
+                    .insert(kind, false, source, entry_pid, proto_ids, decls.clone());
+            }
             self.sync_script_cache_bytes();
             self.evict_script_cache_over_cap();
         }
@@ -3637,6 +3665,16 @@ impl Vm {
         source: &str,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.eval_source_with_kind_and_phase(source, ScriptCacheKind::Script)
+    }
+
+    /// Parses, compiles, and evaluates a shared ECMAScript script source,
+    /// retaining `source`'s `Arc<str>` allocation in the script cache without copying,
+    /// and reporting the [`EvalPhase`] if an error occurs.
+    pub fn eval_source_shared_with_phase(
+        &mut self,
+        source: Arc<str>,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.eval_source_with_kind_and_phase_inner(&source, Some(&source), ScriptCacheKind::Script)
     }
 
     /// Returns the identifier of the currently active realm.
@@ -4020,6 +4058,11 @@ impl Vm {
         self.with_realm(id, |vm| vm.eval_source(source))
     }
 
+    /// Evaluates a shared `source` inside realm `id` without copying it into the script cache.
+    pub fn eval_in_realm_shared(&mut self, id: RealmId, source: Arc<str>) -> EcmaResult<JsValue> {
+        self.with_realm(id, |vm| vm.eval_source_shared(source))
+    }
+
     /// Evaluates `source` inside realm `id`, reporting the [`EvalPhase`] on failure.
     pub fn eval_in_realm_with_phase(
         &mut self,
@@ -4034,6 +4077,25 @@ impl Vm {
         }
         let prev = self.switch_realm(id);
         let res = self.eval_source_with_phase(source);
+        self.switch_realm(prev);
+        res
+    }
+
+    /// Evaluates a shared `source` inside realm `id` without copying it into the script cache,
+    /// reporting the [`EvalPhase`] on failure.
+    pub fn eval_in_realm_shared_with_phase(
+        &mut self,
+        id: RealmId,
+        source: Arc<str>,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        if !self.is_realm_live(id) {
+            return Err((
+                EvalPhase::Runtime,
+                EcmaError::TypeError("unknown realm".into()),
+            ));
+        }
+        let prev = self.switch_realm(id);
+        let res = self.eval_source_shared_with_phase(source);
         self.switch_realm(prev);
         res
     }

@@ -54,6 +54,9 @@ fn is_module_entry_key(key: &str) -> bool {
 pub enum ModuleSource {
     /// Module source text is immediately available.
     Ready(String),
+    /// Module source text is immediately available as a shared `Arc<str>`,
+    /// avoiding a second copy inside the module loader and script cache.
+    ReadyShared(Arc<str>),
     /// Module source is being fetched asynchronously; the host will later call
     /// `Vm::finish_module_load` (or `Realm::finish_module_load`).
     Pending,
@@ -64,7 +67,7 @@ enum PendingNodeState {
     Pending,
     /// Source arrived and parsed; static dependencies are stored in `PendingNode::deps`.
     Loaded {
-        source: String,
+        source: Arc<str>,
         #[allow(dead_code)]
         meta: Option<Arc<ModuleStaticMeta>>,
     },
@@ -104,7 +107,7 @@ pub(crate) struct PendingModuleState {
     node_waiters: FxHashMap<ModuleKey, Vec<u64>>,
     /// Pre-loaded sources preserved for deferred modules and their static dependencies
     /// so subsequent property access evaluates them without re-requesting from the loader.
-    deferred_sources: FxHashMap<ModuleKey, String>,
+    deferred_sources: FxHashMap<ModuleKey, Arc<str>>,
     /// Active top-level `await` body promises keyed by `cache_key` while still pending.
     pending_tla: FxHashMap<String, Handle>,
 }
@@ -651,6 +654,13 @@ impl Vm {
         self.eval_module_with_phase(url, source).map_err(|(_, e)| e)
     }
 
+    /// Parses, links, and evaluates a shared ES module source at `url`, retaining its
+    /// `Arc<str>` allocation in the script cache without copying.
+    pub fn eval_module_shared(&mut self, url: &str, source: Arc<str>) -> EcmaResult<JsValue> {
+        self.eval_module_shared_with_phase(url, source)
+            .map_err(|(_, e)| e)
+    }
+
     /// Parses, links, and evaluates an ES module source string at `url`,
     /// reporting the [`EvalPhase`] if an error occurs.
     ///
@@ -663,6 +673,26 @@ impl Vm {
         url: &str,
         source: &str,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.eval_module_with_phase_inner(url, source, None)
+    }
+
+    /// Parses, links, and evaluates a shared ES module source at `url`, retaining its
+    /// `Arc<str>` allocation in the script cache without copying, and reporting the
+    /// [`EvalPhase`] if an error occurs.
+    pub fn eval_module_shared_with_phase(
+        &mut self,
+        url: &str,
+        source: Arc<str>,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.eval_module_with_phase_inner(url, &source, Some(&source))
+    }
+
+    fn eval_module_with_phase_inner(
+        &mut self,
+        url: &str,
+        source: &str,
+        shared_source: Option<&Arc<str>>,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
         let cache_key = module_cache_key(url, None);
         if let Some((err, exc_val)) = self.get_module_eval_error(&cache_key) {
@@ -674,7 +704,7 @@ impl Vm {
         if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
             return Ok(JsValue::from_handle(existing));
         }
-        self.link_module_graph(url, source, None)?;
+        self.link_module_graph_inner(url, source, shared_source, None)?;
         let eval_cap = self.evaluate_module_graph(&cache_key)?;
         if let Some(cap) = eval_cap {
             let root_mark = self.save_roots();
@@ -715,6 +745,21 @@ impl Vm {
     /// the module's namespace object once the reachable static graph finishes loading and
     /// evaluating, or rejects on any load, parse, resolution, or evaluation error.
     pub fn start_module(&mut self, url: &str, source: &str) -> EcmaResult<JsValue> {
+        self.start_module_inner(url, source, None)
+    }
+
+    /// Starts loading and evaluating an ES module whose shared entry source is already available,
+    /// retaining its `Arc<str>` allocation without copying.
+    pub fn start_module_shared(&mut self, url: &str, source: Arc<str>) -> EcmaResult<JsValue> {
+        self.start_module_inner(url, &source, Some(&source))
+    }
+
+    fn start_module_inner(
+        &mut self,
+        url: &str,
+        source: &str,
+        shared_source: Option<&Arc<str>>,
+    ) -> EcmaResult<JsValue> {
         self.pending_exception = None;
         if let Err(err) = self.check_stop_signal() {
             self.acknowledge_stop();
@@ -755,7 +800,11 @@ impl Vm {
             Some(PendingNodeState::Loaded { .. })
         );
         if !already_loaded {
-            self.populate_loaded_node(&key, source.to_owned());
+            let source_arc = match shared_source {
+                Some(arc) => Arc::clone(arc),
+                None => Arc::from(source),
+            };
+            self.populate_loaded_node(&key, source_arc);
         }
         self.register_pending_waiter(key, promise, 0);
         let advance_res = self.advance_pending_modules();
@@ -788,6 +837,18 @@ impl Vm {
         resolved: &str,
         import_type: Option<&str>,
         result: EcmaResult<String>,
+    ) -> EcmaResult<()> {
+        self.finish_module_load_shared(resolved, import_type, result.map(Arc::from))
+    }
+
+    /// Completes a previously pending [`ModuleLoader::request`] for `(resolved, import_type)`
+    /// with a shared `Arc<str>` source, sharing the same allocation across all waiting realms
+    /// and the script cache without copying.
+    pub fn finish_module_load_shared(
+        &mut self,
+        resolved: &str,
+        import_type: Option<&str>,
+        result: EcmaResult<Arc<str>>,
     ) -> EcmaResult<()> {
         if let Err(err) = self.check_stop_signal() {
             self.acknowledge_stop();
@@ -835,7 +896,7 @@ impl Vm {
             }
             match &result {
                 Ok(source) => {
-                    self.populate_loaded_node(&key, source.clone());
+                    self.populate_loaded_node(&key, Arc::clone(source));
                 }
                 Err(err) => {
                     let js_val = self.error_to_js_value(err).ok();
@@ -939,14 +1000,15 @@ impl Vm {
         &self,
         resolved: &str,
         import_type: Option<&str>,
-    ) -> EcmaResult<String> {
+    ) -> EcmaResult<Arc<str>> {
         let Some(loader) = self.module_loader.as_ref() else {
             return Err(EcmaError::TypeError(format!(
                 "No ModuleLoader registered to load '{resolved}'"
             )));
         };
         match loader.request(resolved, import_type)? {
-            ModuleSource::Ready(source) => Ok(source),
+            ModuleSource::Ready(source) => Ok(Arc::from(source)),
+            ModuleSource::ReadyShared(source) => Ok(source),
             ModuleSource::Pending => Err(EcmaError::TypeError(format!(
                 "Module '{resolved}' returned Pending during synchronous eval_module; use start_module() or dynamic import()"
             ))),
@@ -954,7 +1016,7 @@ impl Vm {
     }
 
     /// Looks up a loaded source from `pending_modules.nodes` or preserved `deferred_sources`.
-    fn get_loaded_source(&self, resolved: &str, import_type: Option<&str>) -> Option<String> {
+    fn get_loaded_source(&self, resolved: &str, import_type: Option<&str>) -> Option<Arc<str>> {
         let key: ModuleKey = (resolved.to_owned(), import_type.map(str::to_owned));
         if let Some(PendingNodeState::Loaded { source, .. }) = self
             .cur_realm
@@ -963,7 +1025,7 @@ impl Vm {
             .get(&key)
             .map(|n| &n.state)
         {
-            return Some(source.clone());
+            return Some(Arc::clone(source));
         }
         self.cur_realm
             .pending_modules
@@ -977,14 +1039,14 @@ impl Vm {
     fn save_deferred_sources(&mut self, root: &ModuleKey) {
         let mut visited: FxHashSet<ModuleKey> = FxHashSet::default();
         let mut stack: Vec<ModuleKey> = vec![root.clone()];
-        let mut to_save: Vec<(ModuleKey, String)> = Vec::new();
+        let mut to_save: Vec<(ModuleKey, Arc<str>)> = Vec::new();
         while let Some(key) = stack.pop() {
             if !visited.insert(key.clone()) {
                 continue;
             }
             if let Some(node) = self.cur_realm.pending_modules.nodes.get(&key) {
                 if let PendingNodeState::Loaded { source, .. } = &node.state {
-                    to_save.push((key.clone(), source.clone()));
+                    to_save.push((key.clone(), Arc::clone(source)));
                 }
                 for dep in &node.deps {
                     if !visited.contains(dep) {
@@ -1089,7 +1151,7 @@ impl Vm {
     /// Parses `source` for `key`, records its static deps in source order, iteratively requests
     /// any not-yet-requested static dependencies in exact DFS source order, and then notifies
     /// waiters attached to any node that transitioned out of `Pending`.
-    fn populate_loaded_node(&mut self, key: &ModuleKey, source: String) {
+    fn populate_loaded_node(&mut self, key: &ModuleKey, source: Arc<str>) {
         let was_pending = self.cur_realm.pending_modules.has_pending(key);
         let mut stack: Vec<ModuleKey> = Vec::new();
         let mut transitioned: Vec<ModuleKey> = Vec::new();
@@ -1134,6 +1196,14 @@ impl Vm {
             match req_res {
                 Ok(ModuleSource::Ready(source)) => {
                     self.cancelled_module_requests.remove(&key);
+                    if let Some(deps) = self.insert_loaded_node(&key, Arc::from(source)) {
+                        for dep in deps.into_iter().rev() {
+                            stack.push(dep);
+                        }
+                    }
+                }
+                Ok(ModuleSource::ReadyShared(source)) => {
+                    self.cancelled_module_requests.remove(&key);
                     if let Some(deps) = self.insert_loaded_node(&key, source) {
                         for dep in deps.into_iter().rev() {
                             stack.push(dep);
@@ -1166,7 +1236,7 @@ impl Vm {
 
     /// Parses `source` for `key`, inserts it as `Loaded` (or `Failed` on parse/resolve error),
     /// and returns its resolved static dependencies in source order when `Loaded`.
-    fn insert_loaded_node(&mut self, key: &ModuleKey, source: String) -> Option<Vec<ModuleKey>> {
+    fn insert_loaded_node(&mut self, key: &ModuleKey, source: Arc<str>) -> Option<Vec<ModuleKey>> {
         if key.1.as_deref() == Some("json") {
             if let Err(err) = crate::builtins::parse_json_str(self, &source) {
                 let js_val = self
@@ -1201,7 +1271,7 @@ impl Vm {
             );
             return None;
         }
-        let meta = match self.get_or_cache_module_meta(&source, key.1.as_deref()) {
+        let meta = match self.get_or_cache_module_meta_shared(&source, key.1.as_deref()) {
             Ok(meta) => meta,
             Err((_, err)) => {
                 let js_val = self
@@ -1460,7 +1530,7 @@ impl Vm {
                             }
                             continue;
                         }
-                        self.link_module_graph(&dep_url, &dep_src, None)
+                        self.link_module_graph_inner(&dep_url, &dep_src, Some(&dep_src), None)
                             .map_err(|(_, e)| e)?;
                         if let Some(cap) =
                             self.evaluate_module_graph(&dep_key).map_err(|(_, e)| e)?
@@ -1498,7 +1568,7 @@ impl Vm {
                         Some(s) => s,
                         None => self.request_module_source_sync(resolved, import_type)?,
                     };
-                    self.link_module_graph(resolved, &source, import_type)
+                    self.link_module_graph_inner(resolved, &source, Some(&source), import_type)
                         .map_err(|(_, e)| e)?;
                     let cap = self.evaluate_module_graph(&cache_key).map_err(|(_, e)| e)?;
                     let ns = self
@@ -1551,7 +1621,7 @@ impl Vm {
                 Some(s) => s,
                 None => self.request_module_source_sync(&resolved, import_type)?,
             };
-            self.link_module_graph(&resolved, &source, import_type)
+            self.link_module_graph_inner(&resolved, &source, Some(&source), import_type)
                 .map_err(|(_, e)| e)?;
             let _ = self.evaluate_module_graph(&cache_key).map_err(|(_, e)| e)?;
             self.cur_realm
@@ -1591,7 +1661,7 @@ impl Vm {
                 if self.cur_realm.modules.contains_key(&dep_key) {
                     continue;
                 }
-                self.link_module_graph(&dep_url, &dep_src, None)
+                self.link_module_graph_inner(&dep_url, &dep_src, Some(&dep_src), None)
                     .map_err(|(_, e)| e)?;
                 let _ = self.evaluate_module_graph(&dep_key).map_err(|(_, e)| e)?;
             }
@@ -1599,21 +1669,22 @@ impl Vm {
         Ok(proxy_h)
     }
 
-    fn get_or_cache_module_meta(
+    fn get_or_cache_module_meta_shared(
         &mut self,
-        source: &str,
+        source: &Arc<str>,
         import_type: Option<&str>,
     ) -> Result<Arc<ModuleStaticMeta>, (EvalPhase, EcmaError)> {
         if let Some(meta) = self.script_cache.get_module_meta(source, import_type) {
             return Ok(meta);
         }
-        let (_, meta, _) = self.compile_and_cache_module(source, import_type)?;
+        let (_, meta, _) = self.compile_and_cache_module(source, Some(source), import_type)?;
         Ok(meta)
     }
 
     fn compile_and_cache_module(
         &mut self,
         source: &str,
+        shared_source: Option<&Arc<str>>,
         import_type: Option<&str>,
     ) -> CompiledModuleResult {
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
@@ -1630,22 +1701,33 @@ impl Vm {
         let entry_pid = remap.map(entry_id);
         let proto_ids = remap.into_proto_ids(count);
         if self.script_cache_cap() > 0 {
-            self.script_cache.insert_module(
-                source,
-                import_type,
-                entry_pid,
-                proto_ids.clone(),
-                Arc::clone(&meta),
-            );
+            if let Some(shared) = shared_source {
+                self.script_cache.insert_module_shared(
+                    Arc::clone(shared),
+                    import_type,
+                    entry_pid,
+                    proto_ids.clone(),
+                    Arc::clone(&meta),
+                );
+            } else {
+                self.script_cache.insert_module(
+                    source,
+                    import_type,
+                    entry_pid,
+                    proto_ids.clone(),
+                    Arc::clone(&meta),
+                );
+            }
             self.sync_script_cache_bytes();
             self.evict_script_cache_over_cap();
         }
         Ok((entry_pid, meta, proto_ids))
     }
 
-    fn get_or_compile_module_cached(
+    fn get_or_compile_module_cached_inner(
         &mut self,
         source: &str,
+        shared_source: Option<&Arc<str>>,
         import_type: Option<&str>,
     ) -> Result<(u32, Arc<ModuleStaticMeta>), (EvalPhase, EcmaError)> {
         if let Some((entry_pid, meta, _proto_ids)) =
@@ -1654,7 +1736,8 @@ impl Vm {
             self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
             return Ok((entry_pid, meta));
         }
-        let (entry_pid, meta, _) = self.compile_and_cache_module(source, import_type)?;
+        let (entry_pid, meta, _) =
+            self.compile_and_cache_module(source, shared_source, import_type)?;
         Ok((entry_pid, meta))
     }
 
@@ -1662,7 +1745,7 @@ impl Vm {
         &mut self,
         resolved: &str,
         seen: &mut HashSet<String>,
-        out: &mut Vec<(String, String)>,
+        out: &mut Vec<(String, Arc<str>)>,
         prefer_pending: bool,
     ) -> EcmaResult<()> {
         let mut stack: Vec<String> = vec![resolved.to_owned()];
@@ -1704,7 +1787,7 @@ impl Vm {
                 self.request_module_source_sync(&cur_resolved, None)?
             };
             let meta = self
-                .get_or_cache_module_meta(&source, None)
+                .get_or_cache_module_meta_shared(&source, None)
                 .map_err(|(_, e)| e)?;
             if meta.has_top_level_await {
                 out.push((cur_resolved, source));
@@ -2053,7 +2136,7 @@ impl Vm {
     fn register_and_alloc_deferred_module(
         &mut self,
         resolved: &str,
-        source: &str,
+        source: &Arc<str>,
         import_type: Option<&str>,
     ) -> Result<Handle, (EvalPhase, EcmaError)> {
         let cache_key = module_cache_key(resolved, import_type);
@@ -2076,14 +2159,14 @@ impl Vm {
                 .insert(cache_key.clone(), meta);
         } else {
             let meta = self
-                .get_or_cache_module_meta(source, import_type)
+                .get_or_cache_module_meta_shared(source, import_type)
                 .map_err(|(_, e)| (EvalPhase::Resolution, e))?;
             self.register_module_meta(resolved, &cache_key, &meta);
         }
         let proxy_h = self
             .alloc_deferred_namespace(
                 resolved.to_owned(),
-                source.to_owned(),
+                source.as_ref().to_owned(),
                 import_type.map(str::to_owned),
             )
             .map_err(|e| (EvalPhase::Runtime, e))?;
@@ -2127,10 +2210,12 @@ impl Vm {
             };
             let source = if let Some(loaded) = self.get_loaded_source(&cur_resolved, None) {
                 loaded
-            } else if let Ok(ModuleSource::Ready(src)) = loader.request(&cur_resolved, None) {
-                src
             } else {
-                continue;
+                match loader.request(&cur_resolved, None) {
+                    Ok(ModuleSource::Ready(src)) => Arc::from(src),
+                    Ok(ModuleSource::ReadyShared(src)) => src,
+                    _ => continue,
+                }
             };
             let Ok(program) = Parser::parse_module_source(&source) else {
                 continue;
@@ -2565,10 +2650,21 @@ impl Vm {
     /// metadata for, validates bindings of, and allocates module contexts for all reachable
     /// unlinked modules starting from `root_resolved`. Rolls back all newly added records on
     /// any link/syntax/resolution error so no module body runs and the error is never cached.
+    #[allow(dead_code)]
     fn link_module_graph(
         &mut self,
         root_resolved: &str,
         root_source: &str,
+        root_import_type: Option<&str>,
+    ) -> Result<(), (EvalPhase, EcmaError)> {
+        self.link_module_graph_inner(root_resolved, root_source, None, root_import_type)
+    }
+
+    fn link_module_graph_inner(
+        &mut self,
+        root_resolved: &str,
+        root_source: &str,
+        root_shared_source: Option<&Arc<str>>,
         root_import_type: Option<&str>,
     ) -> Result<(), (EvalPhase, EcmaError)> {
         struct LinkedJsNode {
@@ -2587,10 +2683,10 @@ impl Vm {
         let mut newly_added: Vec<String> = Vec::new();
         let mut newly_linked_js: Vec<LinkedJsNode> = Vec::new();
         let mut discovered: FxHashSet<String> = FxHashSet::default();
-        let mut stack: Vec<(String, Option<String>, Option<String>)> = vec![(
+        let mut stack: Vec<(String, Option<String>, Option<Arc<str>>)> = vec![(
             root_resolved.to_owned(),
             root_import_type.map(str::to_owned),
-            Some(root_source.to_owned()),
+            root_shared_source.map(Arc::clone),
         )];
 
         let link_res: Result<(), (EvalPhase, EcmaError)> = (|| {
@@ -2614,14 +2710,20 @@ impl Vm {
                 self.cur_realm.modules.insert(cache_key.clone(), ns_handle);
                 newly_added.push(cache_key.clone());
 
-                let source = if let Some(s) = known_source {
-                    s
+                let root_borrowed = is_root && known_source.is_none();
+                let owned_source: Option<Arc<str>> = if root_borrowed {
+                    None
+                } else if let Some(s) = known_source {
+                    Some(s)
                 } else if let Some(s) = self.get_loaded_source(&resolved, import_type.as_deref()) {
-                    s
+                    Some(s)
                 } else {
-                    self.request_module_source_sync(&resolved, import_type.as_deref())
-                        .map_err(|e| (EvalPhase::Resolution, e))?
+                    Some(
+                        self.request_module_source_sync(&resolved, import_type.as_deref())
+                            .map_err(|e| (EvalPhase::Resolution, e))?,
+                    )
                 };
+                let source: &str = owned_source.as_deref().unwrap_or(root_source);
 
                 if import_type.as_deref() == Some("json") {
                     let parsed = crate::builtins::parse_json_str(self, &source).map_err(|e| {
@@ -2668,7 +2770,7 @@ impl Vm {
                 if import_type.as_deref() == Some("text") {
                     let text_val = self
                         .heap
-                        .alloc_string(&source)
+                        .alloc_string(source)
                         .map_err(|e| (EvalPhase::Runtime, e))?;
                     let _ = self
                         .heap
@@ -2705,7 +2807,11 @@ impl Vm {
                 }
 
                 let (entry_pid, meta) = self
-                    .get_or_compile_module_cached(&source, import_type.as_deref())
+                    .get_or_compile_module_cached_inner(
+                        source,
+                        owned_source.as_ref(),
+                        import_type.as_deref(),
+                    )
                     .map_err(|(phase, e)| {
                         let phase = if !is_root && phase == EvalPhase::Parse {
                             EvalPhase::Resolution
@@ -2743,7 +2849,7 @@ impl Vm {
                 let mut dep_keys: Vec<Option<String>> = Vec::with_capacity(meta.dep_order.len());
                 let mut eval_deps: Vec<String> = Vec::new();
                 let mut deferred_proxies: Vec<(usize, Handle)> = Vec::new();
-                let mut child_to_push: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+                let mut child_to_push: Vec<(String, Option<String>, Option<Arc<str>>)> = Vec::new();
 
                 for entry in &meta.dep_order {
                     match *entry {
