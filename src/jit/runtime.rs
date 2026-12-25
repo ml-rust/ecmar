@@ -2057,19 +2057,19 @@ fn compiled_closure(vm: &Vm, callee: JsValue, this_val: JsValue) -> Option<Compi
     if proto.arguments_reg.is_some() || proto.is_class_ctor {
         return None;
     }
-    let mut effective_this = f.bound_this().unwrap_or(this_val);
-    if !proto.is_arrow && !proto.is_strict && !vm.cur_realm.global_this.is_undefined() {
-        if effective_this.is_nullish() {
-            effective_this = vm.cur_realm.global_this;
-        } else if effective_this.as_handle().is_none_or(|h| {
+    let effective_this = f.bound_this().unwrap_or(this_val);
+    if !proto.is_arrow
+        && !proto.is_strict
+        && !effective_this.is_nullish()
+        && effective_this.as_handle().is_none_or(|h| {
             matches!(
                 h.kind(),
                 HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
             )
-        }) {
-            // A sloppy callee boxes a primitive receiver on the generic path.
-            return None;
-        }
+        })
+    {
+        // A sloppy callee boxes a primitive receiver on the generic path.
+        return None;
     }
     Some(CompiledClosure {
         proto_id,
@@ -2205,16 +2205,12 @@ fn call_compiled(
     } else {
         None
     };
-    let effective_this = if prev_realm.is_some()
+    let effective_this = if closure.this_val.is_nullish()
         && !vm
             .protos
             .get(closure.proto_id as usize)
-            .is_some_and(|p| (p.call_flags & crate::bytecode::CALL_FLAG_STRICT) != 0)
-        && target
-            .as_handle()
-            .and_then(|h| vm.heap.func(h))
-            .is_none_or(|f| f.bound_this().is_none())
-        && (this_val.is_undefined() || this_val.is_null())
+            .is_some_and(|p| p.is_arrow || p.is_strict)
+        && !vm.cur_realm.global_this.is_undefined()
     {
         vm.cur_realm.global_this
     } else {
