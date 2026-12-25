@@ -108,10 +108,15 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
         | OpCode::DecLocal { dst }
         | OpCode::Return { src: dst }
         | OpCode::JumpIfFalse { cond: dst, .. }
-        | OpCode::JumpIfTrue { cond: dst, .. } => has(dst),
+        | OpCode::JumpIfTrue { cond: dst, .. }
+        | OpCode::JumpIfUndef { val: dst, .. }
+        | OpCode::JumpIfNullish { val: dst, .. }
+        | OpCode::MakeClosure { dst, .. }
+        | OpCode::PushTry { catch_reg: dst, .. } => has(dst),
         OpCode::Move { dst, src }
         | OpCode::ToNumeric { dst, src }
         | OpCode::Not { dst, src }
+        | OpCode::Pos { dst, src }
         | OpCode::Neg { dst, src }
         | OpCode::Typeof { dst, src }
         | OpCode::GetPropIc { dst, obj: src, .. }
@@ -137,6 +142,14 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
         | OpCode::GtEq { dst, a, b }
         | OpCode::StrictEq { dst, a, b }
         | OpCode::StrictNe { dst, a, b }
+        | OpCode::EqEq { dst, a, b }
+        | OpCode::BangEq { dst, a, b }
+        | OpCode::ForInHasKey {
+            dst,
+            obj: a,
+            key: b,
+            ..
+        }
         | OpCode::GetIndex {
             dst,
             obj: a,
@@ -208,10 +221,11 @@ mod x86_64_impl {
         JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT, collect_boxed_regs,
     };
     use crate::jit::runtime::{
-        JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
+        CONTEXT_OP_POP, CONTEXT_OP_PUSH, JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK,
+        SINGLE_OP_RETURN,
     };
     use crate::value::JsValue;
-    use crate::vm::GlobalIcEntry;
+    use crate::vm::{GlobalIcEntry, RuntimeOp};
 
     const MAX_BASELINE_CODE_LEN: usize = 8192;
 
@@ -280,6 +294,12 @@ mod x86_64_impl {
     const OFF_MATH_SIN: i32 = offset_of!(JitHelpers, math_sin) as i32;
     const OFF_MATH_COS: i32 = offset_of!(JitHelpers, math_cos) as i32;
     const OFF_EXEC_SINGLE_OP: i32 = offset_of!(JitHelpers, exec_single_op) as i32;
+    const OFF_ADD_SLOW: i32 = offset_of!(JitHelpers, add_slow) as i32;
+    const OFF_CONTEXT_OP: i32 = offset_of!(JitHelpers, context_op) as i32;
+    const OFF_MAKE_CLOSURE: i32 = offset_of!(JitHelpers, make_closure) as i32;
+    const OFF_RUNTIME_OP: i32 = offset_of!(JitHelpers, runtime_op) as i32;
+    const OFF_PUSH_TRY: i32 = offset_of!(JitHelpers, push_try) as i32;
+    const OFF_POP_TRY: i32 = offset_of!(JitHelpers, pop_try) as i32;
     const OFF_IS_TRUTHY: i32 = offset_of!(JitHelpers, is_truthy) as i32;
     const OFF_LOAD_CTX: i32 = offset_of!(JitHelpers, load_ctx) as i32;
     const OFF_STORE_CTX: i32 = offset_of!(JitHelpers, store_ctx) as i32;
@@ -342,6 +362,13 @@ mod x86_64_impl {
         new_arr_patches: Vec<usize>,
         write_barrier_patches: Vec<usize>,
         is_truthy_patches: Vec<usize>,
+        add_slow_patches: Vec<usize>,
+        make_closure_patches: Vec<usize>,
+        push_context_patches: Vec<usize>,
+        pop_context_patches: Vec<usize>,
+        for_in_has_key_patches: Vec<usize>,
+        push_try_patches: Vec<usize>,
+        pop_try_patches: Vec<usize>,
         guard_obj_hdr_patches: Vec<usize>,
         pc_patches: Vec<(usize, u32)>,
         embedded_proto_ids: Vec<u32>,
@@ -367,6 +394,13 @@ mod x86_64_impl {
                 new_arr_patches: Vec::new(),
                 write_barrier_patches: Vec::new(),
                 is_truthy_patches: Vec::new(),
+                add_slow_patches: Vec::new(),
+                make_closure_patches: Vec::new(),
+                push_context_patches: Vec::new(),
+                pop_context_patches: Vec::new(),
+                for_in_has_key_patches: Vec::new(),
+                push_try_patches: Vec::new(),
+                pop_try_patches: Vec::new(),
                 guard_obj_hdr_patches: Vec::new(),
                 pc_patches: Vec::new(),
                 embedded_proto_ids: Vec::new(),
@@ -494,6 +528,20 @@ mod x86_64_impl {
             let p = std::mem::take(&mut self.new_obj_patches);
             self.emit_stub_with_error_check(p, OFF_NEW_OBJECT, false, false, err_pos);
             self.emit_stub_new_arr(err_pos);
+            let p = std::mem::take(&mut self.add_slow_patches);
+            self.emit_stub_with_error_check(p, OFF_ADD_SLOW, false, false, err_pos);
+            let p = std::mem::take(&mut self.make_closure_patches);
+            self.emit_stub_with_error_check(p, OFF_MAKE_CLOSURE, false, false, err_pos);
+            let p = std::mem::take(&mut self.push_context_patches);
+            self.emit_stub_with_error_check(p, OFF_CONTEXT_OP, true, false, err_pos);
+            let p = std::mem::take(&mut self.pop_context_patches);
+            self.emit_stub_simple(p, OFF_CONTEXT_OP);
+            let p = std::mem::take(&mut self.for_in_has_key_patches);
+            self.emit_stub_simple(p, OFF_RUNTIME_OP);
+            let p = std::mem::take(&mut self.push_try_patches);
+            self.emit_stub_simple(p, OFF_PUSH_TRY);
+            let p = std::mem::take(&mut self.pop_try_patches);
+            self.emit_stub_simple(p, OFF_POP_TRY);
             self.emit_stub_write_barrier();
             self.emit_stub_is_truthy();
             self.emit_stub_guard_obj_hdr();
@@ -540,6 +588,25 @@ mod x86_64_impl {
             self.a.patch_rel32(j_err, err_pos);
             let ok_pos = self.a.pos();
             self.a.patch_rel32(ok, ok_pos);
+            self.a.add_ri64(Reg::Rsp, 8);
+            self.a.ret();
+        }
+
+        /// Emits a minimal shared stub for infallible helpers that cannot allocate, throw,
+        /// run user code, or trigger GC (skips fuel flush and cached pointer reloads).
+        fn emit_stub_simple(&mut self, patches: Vec<usize>, helper_off: i32) {
+            if patches.is_empty() {
+                return;
+            }
+            let pos = self.a.pos();
+            for p in patches {
+                self.a.patch_rel32(p, pos);
+            }
+            self.a.sub_ri64(Reg::Rsp, 8);
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, helper_off);
+            self.a.call_r(Reg::Rax);
             self.a.add_ri64(Reg::Rsp, 8);
             self.a.ret();
         }
@@ -1781,6 +1848,7 @@ mod x86_64_impl {
             dst: u16,
             a_reg: u16,
             b_reg: u16,
+            use_add_slow: bool,
             emit_smi: impl FnOnce(&mut X64Asm) -> Option<usize>,
             emit_f64: impl FnOnce(&mut X64Asm),
         ) {
@@ -1816,7 +1884,16 @@ mod x86_64_impl {
             for p in f64_miss {
                 self.a.patch_rel32(p, slow_pos);
             }
-            self.emit_single_op(pc);
+            if use_add_slow {
+                self.a.mov_ri32(Reg::Rbp, pc);
+                self.a.mov_rm(Reg::Rsi, REGS, reg_off(a_reg));
+                self.a.mov_rm(Reg::Rdx, REGS, reg_off(b_reg));
+                let call_off = self.a.call_rel32();
+                self.add_slow_patches.push(call_off);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            } else {
+                self.emit_single_op(pc);
+            }
 
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
@@ -2211,6 +2288,97 @@ mod x86_64_impl {
             self.pc_patches.push((j, target));
         }
 
+        fn emit_branch_nullish(&mut self, val_reg: u16, target: u32, include_null: bool) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(val_reg));
+            self.a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
+            self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+            let j_undef = self.a.jcc_rel32(Cond::E);
+            self.pc_patches.push((j_undef, target));
+            if include_null {
+                self.a.mov_ri64(Reg::Rdx, TAG_NULL);
+                self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                let j_null = self.a.jcc_rel32(Cond::E);
+                self.pc_patches.push((j_null, target));
+                self.a.mov_ri64(Reg::Rdx, TAG_EMPTY);
+                self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                let j_empty = self.a.jcc_rel32(Cond::E);
+                self.pc_patches.push((j_empty, target));
+            }
+        }
+
+        fn emit_loose_eq(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16, invert: bool) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
+            self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
+
+            // Equal raw bits: non-f64 values are always equal (covers int/bool/null/undef/handle).
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            let not_eq = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_ri64(Reg::R9, TAG_BASE_MASK);
+            self.a.cmp_rr(Reg::Rax, Reg::R9);
+            let eq_non_f64 = self.a.jcc_rel32(Cond::Ae);
+            let eq_f64_slow = self.a.jmp_rel32();
+
+            // Unequal raw bits (`rax != rcx`).
+            let not_eq_pos = self.a.pos();
+            self.a.patch_rel32(not_eq, not_eq_pos);
+
+            // `(a == null || a == undefined) && (b == null || b == undefined)` -> true.
+            // If only `a` is nullish, fall back for `[[IsHTMLDDA]]`.
+            self.a.mov_ri64(Reg::Rdx, TAG_NULL);
+            self.a.mov_ri64(Reg::R8, TAG_UNDEFINED);
+            self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+            let a_is_null = self.a.jcc_rel32(Cond::E);
+            self.a.cmp_rr(Reg::Rax, Reg::R8);
+            let a_not_nullish = self.a.jcc_rel32(Cond::Ne);
+            let a_nullish_pos = self.a.pos();
+            self.a.patch_rel32(a_is_null, a_nullish_pos);
+            self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
+            let b_is_null = self.a.jcc_rel32(Cond::E);
+            self.a.cmp_rr(Reg::Rcx, Reg::R8);
+            let b_is_undef = self.a.jcc_rel32(Cond::E);
+            let nullish_slow = self.a.jmp_rel32();
+
+            // Both `TAG_INT` or both `TAG_BOOL` (already `rax != rcx`) -> false.
+            let a_not_nullish_pos = self.a.pos();
+            self.a.patch_rel32(a_not_nullish, a_not_nullish_pos);
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            self.a.mov_rr(Reg::Rdx, Reg::Rax);
+            self.a.and_rr(Reg::Rdx, Reg::R9);
+            self.a.mov_rr(Reg::R8, Reg::Rcx);
+            self.a.and_rr(Reg::R8, Reg::R9);
+            self.a.cmp_rr(Reg::Rdx, Reg::R8);
+            let diff_tag = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_ri64(Reg::R10, TAG_INT);
+            self.a.cmp_rr(Reg::Rdx, Reg::R10);
+            let both_int = self.a.jcc_rel32(Cond::E);
+            self.a.mov_ri64(Reg::R10, TAG_BOOL);
+            self.a.cmp_rr(Reg::Rdx, Reg::R10);
+            let not_bool = self.a.jcc_rel32(Cond::Ne);
+
+            let false_pos = self.a.pos();
+            self.a.patch_rel32(both_int, false_pos);
+            self.emit_load_bits(dst, JsValue::from_bool(invert).to_bits());
+            let j_false_done = self.a.jmp_rel32();
+
+            let true_pos = self.a.pos();
+            self.a.patch_rel32(eq_non_f64, true_pos);
+            self.a.patch_rel32(b_is_null, true_pos);
+            self.a.patch_rel32(b_is_undef, true_pos);
+            self.emit_load_bits(dst, JsValue::from_bool(!invert).to_bits());
+            let j_true_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            self.a.patch_rel32(eq_f64_slow, slow_pos);
+            self.a.patch_rel32(nullish_slow, slow_pos);
+            self.a.patch_rel32(diff_tag, slow_pos);
+            self.a.patch_rel32(not_bool, slow_pos);
+            self.emit_single_op(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_false_done, done_pos);
+            self.a.patch_rel32(j_true_done, done_pos);
+        }
+
         fn emit_strict_eq(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16, invert: bool) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
@@ -2426,7 +2594,7 @@ mod x86_64_impl {
             self.a.patch_rel32(done_num, done_pos);
         }
 
-        fn emit_not(&mut self, pc: u32, dst: u16, src: u16) {
+        fn emit_not(&mut self, dst: u16, src: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(src));
             self.a.mov_ri64(Reg::R9, TAG_MASK);
             self.a.mov_rr(Reg::Rcx, Reg::Rax);
@@ -2463,7 +2631,10 @@ mod x86_64_impl {
             self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
             let is_undef = self.a.jcc_rel32(Cond::E);
 
-            self.emit_single_op(pc);
+            let call_off = self.a.call_rel32();
+            self.is_truthy_patches.push(call_off);
+            self.a.test_rr32(Reg::Rax, Reg::Rax);
+            self.emit_store_bool(dst, Cond::E);
             let done_slow = self.a.jmp_rel32();
 
             let nullish_pos = self.a.pos();
@@ -2475,6 +2646,29 @@ mod x86_64_impl {
             self.a.patch_rel32(done_bool, done_pos);
             self.a.patch_rel32(done_int, done_pos);
             self.a.patch_rel32(done_slow, done_pos);
+        }
+
+        fn emit_pos(&mut self, pc: u32, dst: u16, src: u16) {
+            self.a.mov_rm(Reg::Rax, REGS, reg_off(src));
+            self.a.mov_ri64(Reg::R9, TAG_MASK);
+            self.a.mov_rr(Reg::Rdx, Reg::Rax);
+            self.a.and_rr(Reg::Rdx, Reg::R9);
+            self.a.mov_ri64(Reg::R9, TAG_INT);
+            self.a.cmp_rr(Reg::Rdx, Reg::R9);
+            let is_int = self.a.jcc_rel32(Cond::E);
+            self.a.mov_ri64(Reg::R9, TAG_BASE_MASK);
+            self.a.cmp_rr(Reg::Rax, Reg::R9);
+            let is_f64 = self.a.jcc_rel32(Cond::B);
+            self.emit_single_op(pc);
+            let j_slow_done = self.a.jmp_rel32();
+
+            let fast_pos = self.a.pos();
+            self.a.patch_rel32(is_int, fast_pos);
+            self.a.patch_rel32(is_f64, fast_pos);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_slow_done, done_pos);
         }
 
         fn emit_neg(&mut self, pc: u32, dst: u16, src: u16) {
@@ -2900,6 +3094,12 @@ mod x86_64_impl {
                 OpCode::JumpIfTrue { cond, target } => {
                     e.emit_branch_truthy(cond, target, true);
                 }
+                OpCode::JumpIfUndef { val, target } => {
+                    e.emit_branch_nullish(val, target, false);
+                }
+                OpCode::JumpIfNullish { val, target } => {
+                    e.emit_branch_nullish(val, target, true);
+                }
                 OpCode::LoopBack { target } => {
                     e.emit_loop_back(target);
                 }
@@ -2917,6 +3117,7 @@ mod x86_64_impl {
                         dst,
                         a,
                         b,
+                        true,
                         |asm| {
                             asm.add_rr32(Reg::Rax, Reg::Rcx);
                             Some(asm.jcc_rel32(Cond::O))
@@ -2930,6 +3131,7 @@ mod x86_64_impl {
                         dst,
                         a,
                         b,
+                        false,
                         |asm| {
                             asm.sub_rr32(Reg::Rax, Reg::Rcx);
                             Some(asm.jcc_rel32(Cond::O))
@@ -2982,13 +3184,61 @@ mod x86_64_impl {
                 OpCode::GtEq { dst, a, b } => {
                     e.emit_smi_cmp_f64(pc, dst, a, b, Cond::Ge, Cond::Ae);
                 }
+                OpCode::EqEq { dst, a, b } => e.emit_loose_eq(pc, dst, a, b, false),
+                OpCode::BangEq { dst, a, b } => e.emit_loose_eq(pc, dst, a, b, true),
                 OpCode::StrictEq { dst, a, b } => e.emit_strict_eq(pc, dst, a, b, false),
                 OpCode::StrictNe { dst, a, b } => e.emit_strict_eq(pc, dst, a, b, true),
-                OpCode::Not { dst, src } => e.emit_not(pc, dst, src),
+                OpCode::Not { dst, src } => e.emit_not(dst, src),
+                OpCode::Pos { dst, src } => e.emit_pos(pc, dst, src),
                 OpCode::Neg { dst, src } => e.emit_neg(pc, dst, src),
                 OpCode::NewObject { dst } => e.emit_new_object(pc, dst),
                 OpCode::NewArray { dst, start, count } => e.emit_new_array(pc, dst, start, count),
                 OpCode::Typeof { dst, src } => e.emit_typeof(pc, dst, src),
+                OpCode::MakeClosure { dst, proto_id } => {
+                    e.a.mov_ri32(Reg::Rbp, pc);
+                    e.a.mov_ri32(Reg::Rsi, proto_id);
+                    let call_off = e.a.call_rel32();
+                    e.make_closure_patches.push(call_off);
+                    e.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                }
+                OpCode::PushContext { slots } => {
+                    e.a.mov_ri32(Reg::Rbp, pc);
+                    e.a.mov_ri32(Reg::Rsi, CONTEXT_OP_PUSH);
+                    e.a.mov_ri32(Reg::Rdx, u32::from(slots));
+                    let call_off = e.a.call_rel32();
+                    e.push_context_patches.push(call_off);
+                }
+                OpCode::PopContext => {
+                    e.a.mov_ri32(Reg::Rsi, CONTEXT_OP_POP);
+                    e.a.xor_rr32(Reg::Rdx, Reg::Rdx);
+                    let call_off = e.a.call_rel32();
+                    e.pop_context_patches.push(call_off);
+                }
+                OpCode::ForInHasKey { dst, obj, key, .. } => {
+                    e.a.mov_ri32(Reg::Rsi, RuntimeOp::ForInHasKey as u32);
+                    e.a.xor_rr32(Reg::Rdx, Reg::Rdx);
+                    e.a.mov_rm(Reg::Rcx, REGS, reg_off(obj));
+                    e.a.mov_rm(Reg::R8, REGS, reg_off(key));
+                    e.a.xor_rr32(Reg::R9, Reg::R9);
+                    let call_off = e.a.call_rel32();
+                    e.for_in_has_key_patches.push(call_off);
+                    e.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                }
+                OpCode::PushTry {
+                    catch_target,
+                    catch_reg,
+                    finally_target,
+                } => {
+                    e.a.mov_ri32(Reg::Rsi, catch_target);
+                    e.a.mov_ri32(Reg::Rdx, u32::from(catch_reg));
+                    e.a.mov_ri32(Reg::Rcx, finally_target);
+                    let call_off = e.a.call_rel32();
+                    e.push_try_patches.push(call_off);
+                }
+                OpCode::PopTry => {
+                    let call_off = e.a.call_rel32();
+                    e.pop_try_patches.push(call_off);
+                }
                 _ => {
                     slow_ops += 1;
                     e.emit_single_op(pc);

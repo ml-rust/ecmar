@@ -18789,16 +18789,47 @@ fn emit_pos(
         return Some(false);
     }
     let is_num = state.is_number(builder, a);
-    let ok_blk = builder.create_block();
+    let num_blk = builder.create_block();
+    let non_num_blk = builder.create_block();
+    let bool_blk = builder.create_block();
+    let non_bool_blk = builder.create_block();
+    let null_blk = builder.create_block();
     let deopt_here = builder.create_block();
     builder.set_cold_block(deopt_here);
-    builder.ins().brif(is_num, ok_blk, &[], deopt_here, &[]);
+    let ok_blk = builder.create_block();
+    builder.ins().brif(is_num, num_blk, &[], non_num_blk, &[]);
+
+    builder.switch_to_block(num_blk);
+    builder.def_var(state.tmp_i64, a);
+    builder.ins().jump(ok_blk, &[]);
+
+    builder.switch_to_block(non_num_blk);
+    let is_b = state.is_bool(builder, a);
+    builder.ins().brif(is_b, bool_blk, &[], non_bool_blk, &[]);
+
+    builder.switch_to_block(bool_blk);
+    let one = builder.ins().iconst(types::I64, 1);
+    let bit = builder.ins().band(a, one);
+    let tag_int = builder.ins().iconst(types::I64, TAG_INT);
+    let bool_int = builder.ins().bor(tag_int, bit);
+    builder.def_var(state.tmp_i64, bool_int);
+    builder.ins().jump(ok_blk, &[]);
+
+    builder.switch_to_block(non_bool_blk);
+    let is_null = builder.ins().icmp_imm_s(IntCC::Equal, a, TAG_NULL);
+    builder.ins().brif(is_null, null_blk, &[], deopt_here, &[]);
+
+    builder.switch_to_block(null_blk);
+    let zero_int = builder.ins().iconst(types::I64, TAG_INT);
+    builder.def_var(state.tmp_i64, zero_int);
+    builder.ins().jump(ok_blk, &[]);
 
     builder.switch_to_block(deopt_here);
     state.jump_deopt(builder, pc);
 
     builder.switch_to_block(ok_blk);
-    state.write_reg(builder, dst, a, pc + 1)?;
+    let out = builder.use_var(state.tmp_i64);
+    state.write_reg(builder, dst, out, pc + 1)?;
     Some(false)
 }
 
@@ -18867,7 +18898,35 @@ fn emit_neg(
         return Some(false);
     }
     let done_blk = builder.create_block();
+    let int_blk = builder.create_block();
+    let int_ok_blk = builder.create_block();
+    let non_int_blk = builder.create_block();
+    let float_blk = builder.create_block();
+    let is_i = state.is_int(builder, a);
+    builder.ins().brif(is_i, int_blk, &[], non_int_blk, &[]);
+
+    builder.switch_to_block(int_blk);
+    let ai = builder.ins().ireduce(types::I32, a);
+    let not_zero = builder.ins().icmp_imm_s(IntCC::NotEqual, ai, 0);
+    let not_min = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, ai, i64::from(i32::MIN));
+    let safe_int = builder.ins().band(not_zero, not_min);
+    builder
+        .ins()
+        .brif(safe_int, int_ok_blk, &[], float_blk, &[]);
+
+    builder.switch_to_block(int_ok_blk);
+    let neg_i = builder.ins().ineg(ai);
+    let boxed_i = state.box_i32(builder, neg_i);
+    builder.def_var(state.tmp_i64, boxed_i);
+    builder.ins().jump(done_blk, &[]);
+
+    builder.switch_to_block(non_int_blk);
     emit_bigint_unary_guard(builder, state, pc, 15, a, done_blk)?;
+    builder.ins().jump(float_blk, &[]);
+
+    builder.switch_to_block(float_blk);
     state.unbox_number_to_var(builder, a, state.tmp_f64_a, pc);
     let fa = builder.use_var(state.tmp_f64_a);
     let neg_f = builder.ins().fneg(fa);
@@ -19135,8 +19194,6 @@ fn emit_eq(
     let num_blk = builder.create_block();
     let other_blk = builder.create_block();
     let simple_blk = builder.create_block();
-    let deopt_here = builder.create_block();
-    builder.set_cold_block(deopt_here);
     let done_blk = builder.create_block();
 
     builder.ins().brif(both_num, num_blk, &[], other_blk, &[]);
@@ -19292,38 +19349,124 @@ fn emit_eq(
         builder.def_var(state.tmp_bool, res_ne);
         builder.ins().jump(done_blk, &[]);
     } else {
-        let a_prim = {
-            let ab = state.is_bool(builder, a);
-            let an = state.is_nullish(builder, a);
-            builder.ins().bor(ab, an)
-        };
-        let b_prim = {
-            let bb = state.is_bool(builder, b);
-            let bn = state.is_nullish(builder, b);
-            builder.ins().bor(bb, bn)
-        };
-        let both_prim = builder.ins().band(a_prim, b_prim);
-        builder
-            .ins()
-            .brif(both_prim, simple_blk, &[], deopt_here, &[]);
+        let slow_blk = builder.create_block();
+        builder.set_cold_block(slow_blk);
+        let after_blk = builder.create_block();
+        let non_null_blk = builder.create_block();
+        let one_null_blk = builder.create_block();
+        let handle_blk = builder.create_block();
+        let handle_diff_blk = builder.create_block();
+        let non_handle_blk = builder.create_block();
+        let ret_true_blk = builder.create_block();
+        let ret_false_blk = builder.create_block();
 
-        builder.switch_to_block(simple_blk);
-        let same = builder.ins().icmp(IntCC::Equal, a, b);
         let an = state.is_nullish(builder, a);
         let bn = state.is_nullish(builder, b);
-        let both_n = builder.ins().band(an, bn);
-        let eq = builder.ins().bor(same, both_n);
-        let cmp = if negate {
-            builder.ins().bxor_imm_u(eq, 1)
-        } else {
-            eq
-        };
-        builder.def_var(state.tmp_bool, cmp);
-        builder.ins().jump(done_blk, &[]);
-    }
+        let any_n = builder.ins().bor(an, bn);
+        builder
+            .ins()
+            .brif(any_n, simple_blk, &[], non_null_blk, &[]);
 
-    builder.switch_to_block(deopt_here);
-    state.jump_deopt(builder, pc);
+        builder.switch_to_block(simple_blk);
+        let both_n = builder.ins().band(an, bn);
+        builder
+            .ins()
+            .brif(both_n, ret_true_blk, &[], one_null_blk, &[]);
+
+        // Exactly one operand is nullish: equal only if the other is [[IsHTMLDDA]] (NativeFn).
+        builder.switch_to_block(one_null_blk);
+        let non_n = builder.ins().select(an, b, a);
+        let non_n_h = state.is_handle(builder, non_n);
+        let non_n_k = state.handle_kind(builder, non_n);
+        let is_native_k = builder.ins().icmp_imm_s(
+            IntCC::Equal,
+            non_n_k,
+            i64::from(crate::value::HeapKind::NativeFn as u8),
+        );
+        let maybe_dda = builder.ins().band(non_n_h, is_native_k);
+        builder
+            .ins()
+            .brif(maybe_dda, slow_blk, &[], ret_false_blk, &[]);
+
+        builder.switch_to_block(non_null_blk);
+        let ah = state.is_handle(builder, a);
+        let bh = state.is_handle(builder, b);
+        let both_h = builder.ins().band(ah, bh);
+        builder
+            .ins()
+            .brif(both_h, handle_blk, &[], non_handle_blk, &[]);
+
+        builder.switch_to_block(handle_blk);
+        let same_h = builder.ins().icmp(IntCC::Equal, a, b);
+        builder
+            .ins()
+            .brif(same_h, ret_true_blk, &[], handle_diff_blk, &[]);
+
+        builder.switch_to_block(handle_diff_blk);
+        let ak = state.handle_kind(builder, a);
+        let bk = state.handle_kind(builder, b);
+        let obj_k = i64::from(crate::value::HeapKind::Object as u8);
+        let arr_k = i64::from(crate::value::HeapKind::Array as u8);
+        let fn_k = i64::from(crate::value::HeapKind::Function as u8);
+        let a_is_obj = {
+            let o = builder.ins().icmp_imm_s(IntCC::Equal, ak, obj_k);
+            let ar = builder.ins().icmp_imm_s(IntCC::Equal, ak, arr_k);
+            let f = builder.ins().icmp_imm_s(IntCC::Equal, ak, fn_k);
+            let oar = builder.ins().bor(o, ar);
+            builder.ins().bor(oar, f)
+        };
+        let b_is_obj = {
+            let o = builder.ins().icmp_imm_s(IntCC::Equal, bk, obj_k);
+            let ar = builder.ins().icmp_imm_s(IntCC::Equal, bk, arr_k);
+            let f = builder.ins().icmp_imm_s(IntCC::Equal, bk, fn_k);
+            let oar = builder.ins().bor(o, ar);
+            builder.ins().bor(oar, f)
+        };
+        let both_obj = builder.ins().band(a_is_obj, b_is_obj);
+        builder
+            .ins()
+            .brif(both_obj, ret_false_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(non_handle_blk);
+        let ab = state.is_bool(builder, a);
+        let bb = state.is_bool(builder, b);
+        let both_b = builder.ins().band(ab, bb);
+        let bool_blk = builder.create_block();
+        builder.ins().brif(both_b, bool_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(bool_blk);
+        let same_b = builder.ins().icmp(IntCC::Equal, a, b);
+        let b_cmp = if negate {
+            builder.ins().bxor_imm_u(same_b, 1)
+        } else {
+            same_b
+        };
+        builder.def_var(state.tmp_bool, b_cmp);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(ret_true_blk);
+        let res_t = builder.ins().iconst(types::I8, i64::from(!negate));
+        builder.def_var(state.tmp_bool, res_t);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(ret_false_blk);
+        let res_f = builder.ins().iconst(types::I8, i64::from(negate));
+        builder.def_var(state.tmp_bool, res_f);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(slow_blk);
+        emit_single_op_fallback(builder, state, pc, Some(dst))?;
+        builder.ins().jump(after_blk, &[]);
+
+        builder.switch_to_block(done_blk);
+        let flag = builder.use_var(state.tmp_bool);
+        let boxed = state.box_bool(builder, flag);
+        state.write_reg(builder, dst, boxed, pc + 1)?;
+        builder.ins().jump(after_blk, &[]);
+
+        builder.switch_to_block(after_blk);
+        return Some(false);
+    }
 
     builder.switch_to_block(done_blk);
     let flag = builder.use_var(state.tmp_bool);

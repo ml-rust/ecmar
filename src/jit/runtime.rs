@@ -1114,6 +1114,19 @@ pub extern "C" fn jit_runtime_op(
 ) -> u64 {
     let a = JsValue::from_bits(a_bits);
     let b = JsValue::from_bits(b_bits);
+    // `ForInHasKey` cannot allocate, throw, run user code, or collect; skip GC safepoint,
+    // temp rooting, fuel sync, and context pointer refreshes.
+    if op == RuntimeOp::ForInHasKey as u32 {
+        return with_ctx_vm(
+            ctx,
+            JsValue::from_bool(false).to_bits(),
+            |vm, _frame_idx, proto_id| {
+                Ok(vm
+                    .runtime_op(proto_id, RuntimeOp::ForInHasKey, imm, a, b)?
+                    .to_bits())
+            },
+        );
+    }
     with_ctx_vm_op(
         ctx,
         JsValue::undefined().to_bits(),
@@ -2668,11 +2681,27 @@ pub const CONTEXT_OP_COPY: u32 = 2;
 /// Pushes, pops or copies the active frame's context and keeps `context_bits` in sync.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_context_op(ctx: *mut JitContext, op: u32, slots: u32) -> i32 {
+    // Popping a context never allocates, throws, or triggers GC.
+    if op == CONTEXT_OP_POP {
+        return with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
+            let frame_idx = active_frame(vm, frame_idx);
+            vm.exec_pop_context(frame_idx);
+            let bits = vm
+                .frames
+                .get(frame_idx)
+                .and_then(|f| f.context())
+                .map_or(0, |h| JsValue::from_handle(h).to_bits());
+            // SAFETY: `ctx` is non-null here and exclusively accessed for this call.
+            unsafe {
+                (*ctx).context_bits = bits;
+            }
+            Ok(0)
+        });
+    }
     with_ctx_vm_gc_retry(ctx, 1, &[], |vm, frame_idx, _proto_id| {
         let frame_idx = active_frame(vm, frame_idx);
         match op {
             CONTEXT_OP_PUSH => vm.exec_push_context(frame_idx, slots as u16)?,
-            CONTEXT_OP_POP => vm.exec_pop_context(frame_idx),
             _ => vm.exec_copy_context(frame_idx)?,
         }
         let bits = vm
