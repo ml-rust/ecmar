@@ -175,6 +175,87 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
 /// Marker host data for ordinary `arguments` objects (ES §10.4.4).
 pub(crate) struct ArgumentsData;
 
+/// A parameter mapped to an index of an `arguments` object (ES §10.4.4).
+///
+/// The index is stored as an accessor over the parameter's context slot, but scripts must
+/// see an ordinary writable data property.
+pub(crate) struct ArgumentsLink {
+    context: Handle,
+    slot: u16,
+    value: JsValue,
+    accessor: PropertyDescriptor,
+}
+
+impl ArgumentsLink {
+    /// Returns the value and descriptor that scripts see.
+    pub(crate) fn own_property(&self) -> (JsValue, PropertyDescriptor) {
+        let attrs = self.accessor.attrs;
+        (
+            self.value,
+            PropertyDescriptor::data(PropertyAttributes::new(
+                true,
+                attrs.enumerable,
+                attrs.configurable,
+            )),
+        )
+    }
+}
+
+/// Returns the parameter mapped to `key` when `h` is an `arguments` object.
+pub(crate) fn arguments_link(vm: &Vm, h: Handle, key: &str) -> Option<ArgumentsLink> {
+    vm.heap.host_data::<ArgumentsData>(h)?;
+    let (_, accessor) = vm.heap.get_property_descriptor(h, key, &vm.shapes)?;
+    let PropertyKind::Accessor {
+        getter: Some(getter),
+        ..
+    } = accessor.kind
+    else {
+        return None;
+    };
+    let func = vm.heap.func(getter.as_handle()?)?;
+    let proto = vm.protos.get(func.proto_id() as usize)?;
+    if proto.call_flags & crate::bytecode::CALL_FLAG_ARGUMENTS_LINK == 0 {
+        return None;
+    }
+    let Some(&crate::bytecode::OpCode::LoadCtx { slot, .. }) = proto.code.first() else {
+        return None;
+    };
+    let context = func.context()?;
+    Some(ArgumentsLink {
+        context,
+        slot,
+        value: vm.heap.context_slot(context, slot)?,
+        accessor,
+    })
+}
+
+/// Turns a mapped index into the plain data property that scripts see.
+///
+/// This bypasses the usual guards, because a sealed object can still change the mapping.
+fn unlink_argument(vm: &mut Vm, h: Handle, key: &str, link: &ArgumentsLink) -> EcmaResult<()> {
+    let key = vm.shapes.atoms.key(key);
+    let (value, desc) = link.own_property();
+    vm.heap
+        .force_define_property_key(h, key, value, desc, &mut vm.shapes)?;
+    Ok(())
+}
+
+/// Returns every mapped index of `h`, which is empty unless `h` is an `arguments` object.
+fn arguments_links(vm: &Vm, h: Handle) -> Vec<(String, ArgumentsLink)> {
+    if vm.heap.host_data::<ArgumentsData>(h).is_none() {
+        return Vec::new();
+    }
+    vm.heap
+        .collect_own_properties(h, &vm.shapes)
+        .into_iter()
+        .filter_map(|(key, _, _)| {
+            let key = vm.shapes.key_name(key).into_owned();
+            let link = arguments_link(vm, h, &key)?;
+            Some((key, link))
+        })
+        .collect()
+}
+
 impl crate::HostData for ArgumentsData {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -2459,6 +2540,9 @@ fn apply_define_property_with_array(
         (target, existing)
     };
 
+    let link = arguments_link(vm, target, key);
+    let existing = link.as_ref().map(ArgumentsLink::own_property).or(existing);
+
     let existing_accessor = matches!(
         existing,
         Some((
@@ -2538,6 +2622,9 @@ fn apply_define_property_with_array(
         )));
     }
 
+    if let Some(link) = &link {
+        unlink_argument(vm, target, key, link)?;
+    }
     let base_attrs = existing
         .map(|(_, d)| d.attrs)
         .unwrap_or(PropertyAttributes::DEFAULT_DEFINE);
@@ -2614,6 +2701,30 @@ fn apply_define_property_with_array(
             };
             if wrote {
                 vm.heap.write_barrier(arr_h.index() as usize);
+            }
+        }
+        if let Some(link) = link {
+            if own_value.is_some() {
+                vm.heap.set_context_slot(link.context, link.slot, value);
+            }
+            // The index stays mapped until it becomes an accessor or read-only.
+            if writable {
+                let desc = PropertyDescriptor {
+                    attrs: PropertyAttributes {
+                        enumerable,
+                        configurable,
+                        ..link.accessor.attrs
+                    },
+                    ..link.accessor
+                };
+                let key = vm.shapes.atoms.key(key);
+                vm.heap.force_define_property_key(
+                    target,
+                    key,
+                    JsValue::undefined(),
+                    desc,
+                    &mut vm.shapes,
+                )?;
             }
         }
     }
@@ -3545,6 +3656,9 @@ fn get_own_descriptor_for(
         HeapKind::Object => {
             if vm.heap.is_host_collection(target_h) {
                 return vm.host_collection_own_descriptor_checked(target_h, key);
+            }
+            if let Some(link) = arguments_link(vm, target_h, key) {
+                return Ok(Some(link.own_property()));
             }
             if let Some(found) = vm.heap.get_property_descriptor(target_h, key, &vm.shapes) {
                 return Ok(Some(found));
@@ -4817,6 +4931,9 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             vm, th, true,
         )?));
     }
+    if !arguments_links(vm, th).is_empty() {
+        return Ok(JsValue::from_bool(false));
+    }
     let frozen = match existing_prop_bag(vm, th).and_then(|bag| vm.heap.obj(bag)) {
         Some(o) => {
             if o.frozen() {
@@ -5217,6 +5334,9 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
                         &mut vm.shapes,
                     )?;
+                }
+                for (key, link) in arguments_links(vm, bag) {
+                    unlink_argument(vm, bag, &key, &link)?;
                 }
                 vm.heap.freeze_object(bag, &mut vm.shapes)?;
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {

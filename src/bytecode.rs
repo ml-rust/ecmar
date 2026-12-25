@@ -1187,13 +1187,16 @@ pub const CALL_FLAG_BENEFITS_TIER2: u32 = 1 << 16;
 /// `FunctionProto::call_flags`: retained bit matching `CALL_FLAG_HAS_LOOP` (all loops
 /// including `for..in` participate uniformly in work-based compilation and OSR).
 pub const CALL_FLAG_HAS_TIGHT_LOOP: u32 = 1 << 17;
+/// `FunctionProto::call_flags`: hidden accessor that links `arguments[i]` to a parameter.
+pub const CALL_FLAG_ARGUMENTS_LINK: u32 = 1 << 18;
 /// Mask of `CALL_FLAG_*` bits computed from bytecode that `sync_call_flags` preserves.
 const CALL_FLAG_CODE_MASK: u32 = CALL_FLAG_USES_NEW_TARGET
     | CALL_FLAG_USES_SUPER_CALL
     | CALL_FLAG_HAS_TRY_OR_WITH
     | CALL_FLAG_MODULE
     | CALL_FLAG_NON_CONSTRUCTOR
-    | CALL_FLAG_UNESCAPED_ARGS;
+    | CALL_FLAG_UNESCAPED_ARGS
+    | CALL_FLAG_ARGUMENTS_LINK;
 
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]

@@ -599,6 +599,10 @@ fn target_own_descriptor(
     key: &str,
 ) -> Option<(JsValue, Option<crate::property::PropertyDescriptor>)> {
     let h = target.as_handle()?;
+    if let Some(link) = crate::builtins::arguments_link(vm, h, key) {
+        let (val, desc) = link.own_property();
+        return Some((val, Some(desc)));
+    }
     match vm.heap.cell(h)? {
         CellRef::Object(o) => {
             if let Some(dict) = o.dict() {

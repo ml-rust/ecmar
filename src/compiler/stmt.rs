@@ -2682,6 +2682,7 @@ impl Compiler {
                 },
                 OpCode::Return { src: 0 },
             ]);
+            getter.call_flags = crate::bytecode::CALL_FLAG_ARGUMENTS_LINK;
             getter.sync_call_flags();
             let getter_pid = self.finished.len() as u32;
             self.finished.push(getter);
