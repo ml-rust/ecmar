@@ -360,3 +360,45 @@ bad SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,Synt
 
     assert_matches_expected("large_radix_literals.js", &src, EXPECTED, &[])
 }
+
+/// Without an object in `newTarget.prototype`, the default comes from the realm of
+/// `newTarget`, even for a built-in that realm has not used yet.
+#[test]
+fn default_prototype_comes_from_new_target_realm() -> EcmaResult<()> {
+    const SRC: &str = r#"
+var A = __createRealm().global, B = __createRealm().global;
+var proto = Object.getPrototypeOf, get = (g, n) => n.split(".").reduce((o, k) => o[k], g);
+var cases = { Object: [], Array: [], Date: [0], Map: [], WeakMap: [], WeakRef: [{}], Error: [], RangeError: [], RegExp: ["x"],
+  Function: [], Promise: [() => {}], ArrayBuffer: [1], Uint8Array: [1], DataView: [new ArrayBuffer(1)], DisposableStack: [],
+  AsyncDisposableStack: [], "Intl.Collator": [], "Intl.NumberFormat": [] };
+for (var from of [globalThis, B]) {
+  var bad = [];
+  for (var n in cases) {
+    var nt = new A.Function(); nt.prototype = null;
+    var o = Reflect.construct(get(from, n), cases[n], nt);
+    if (proto(o) !== get(A, n).prototype) bad.push(n);
+  }
+  console.log("builtins", bad.join() || "ok");
+}
+var nt = new A.Function(); nt.prototype = 1;
+console.log(proto(Reflect.construct(function () {}, [], nt)) === A.Object.prototype, proto(new nt()) === A.Object.prototype);
+var arr = []; nt.prototype = arr;
+console.log(proto(Reflect.construct(function () {}, [], nt)) === arr);
+var f = function () {}; f.prototype = null;
+console.log(proto(Reflect.construct(f, [], Object)) === Object.prototype, proto(Reflect.construct(f, [], f)) === Object.prototype);
+console.log(proto(A.eval("(function* () {})").prototype) === proto(A.eval("(function* () {})").prototype), proto(A.eval("(function () {})").prototype) === A.Object.prototype);
+var g = A.eval("(0, function* () {})"), gp = proto(g.prototype); g.prototype = null;
+console.log(proto(g()) === gp, gp !== proto((function* () {}).prototype));
+var p = Proxy.revocable(function () {}, {}), revoked = new Proxy(p.proxy, { get: (t, k) => { if (k === "prototype") p.revoke(); } });
+try { Reflect.construct(Map, [], revoked); console.log("no error"); } catch (e) { console.log(e instanceof TypeError); }
+"#;
+    const EXPECTED: &str = "builtins ok
+builtins ok
+true true
+true
+true true
+true true
+true true
+true";
+    assert_matches_expected("default_proto_realm", SRC, EXPECTED, &[])
+}

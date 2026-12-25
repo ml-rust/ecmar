@@ -114,6 +114,8 @@ pub(crate) struct RealmState {
     pub(crate) date_proto: Option<Handle>,
     /// Cached prototype handles for `Error` subclasses keyed by constructor name.
     pub(crate) error_protos: FxHashMap<String, Handle>,
+    /// Prototypes of built-in constructors without a field of their own, keyed by name.
+    pub(crate) named_protos: FxHashMap<String, Handle>,
 
     // ── Intrinsic function identities ──────────────────────────────────────────
     /// Raw NaN-boxed `JsValue` bits of tagged native builtins, indexed by `BuiltinId::index()`.
@@ -209,6 +211,7 @@ impl RealmState {
             iterator_proto: None,
             date_proto: None,
             error_protos: FxHashMap::default(),
+            named_protos: FxHashMap::default(),
 
             builtin_fn_bits: [0; BUILTIN_ID_COUNT],
             #[cfg(feature = "jit")]
@@ -290,7 +293,7 @@ impl RealmState {
         for proto in self.typed_array_protos.iter().copied().flatten() {
             f("protos", JsValue::from_handle(proto));
         }
-        for proto in self.error_protos.values() {
+        for proto in self.error_protos.values().chain(self.named_protos.values()) {
             f("protos", JsValue::from_handle(*proto));
         }
         if let Some(m) = &self.last_regexp_match {

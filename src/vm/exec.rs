@@ -1180,8 +1180,11 @@ impl Vm {
                 realm: callee_realm,
             },
         };
-        let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)))?;
-        Ok(JsValue::from_handle(gh))
+        // The default prototype comes from the realm of the generator function.
+        let prev_realm = self.switch_realm(callee_realm);
+        let gh = self.heap.alloc(HeapObject::Generator(Box::new(gen_obj)));
+        self.switch_realm(prev_realm);
+        Ok(JsValue::from_handle(gh?))
     }
 
     fn maybe_promote_tier1(&mut self, proto_id: u32) -> bool {

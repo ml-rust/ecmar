@@ -296,6 +296,9 @@ where
         ctor: Box::new(ctor),
         prototype: proto,
     });
+    vm.cur_realm
+        .named_protos
+        .insert(format!("Intl.{name}"), proto);
     let ctor_h = vm.heap.alloc(HeapObject::NativeFn(id))?;
     let ctor_val = JsValue::from_handle(ctor_h);
     let ctor_len = match name {
