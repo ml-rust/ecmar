@@ -780,10 +780,14 @@ impl JitDetailStats {
     }
 
     fn record_fn_run(&mut self, proto_id: u32) {
+        self.record_fn_runs(proto_id, 1);
+    }
+
+    fn record_fn_runs(&mut self, proto_id: u32, delta: u64) {
         if let Some(&idx) = self.active_proto_compile.get(&proto_id)
             && let Some(entry) = self.snapshot.compiled_fns.get_mut(idx)
         {
-            entry.run_count = entry.run_count.saturating_add(1);
+            entry.run_count = entry.run_count.saturating_add(delta);
         }
     }
 
@@ -1892,6 +1896,12 @@ pub struct Vm {
     /// Cumulative `(ops, bytes)` observed for Cranelift compiles (for room estimation).
     #[cfg(feature = "jit")]
     pub(crate) cranelift_code_size_acc: (u64, u64),
+    /// Cumulative `(code_bytes, compile_ns)` observed for baseline compiles.
+    #[cfg(feature = "jit")]
+    pub(crate) baseline_compile_cost_acc: (u64, u64),
+    /// Cumulative `(code_bytes, compile_ns)` observed for Cranelift compiles.
+    #[cfg(feature = "jit")]
+    pub(crate) cranelift_compile_cost_acc: (u64, u64),
     /// Flat O(1) table mapping `proto_id` to compiled native code and deopt state.
     #[cfg(feature = "jit")]
     pub(crate) jit_table: Vec<Option<JitTableEntry>>,
@@ -2032,6 +2042,10 @@ pub(crate) struct JitTableEntry {
     pub(crate) fast_execs: u32,
     /// `true` while a background compilation job for this function is in flight.
     pub(crate) bg_pending: bool,
+    /// Per-job cancellation flag for the in-flight background compile, if any.
+    pub(crate) bg_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Number of times this entry was evicted under code pressure (doubles recompile threshold).
+    pub(crate) eviction_count: u8,
     /// `true` if entered since the last `reclaim_code` clean-up.
     pub(crate) used: bool,
     /// `Vm::code_age_epoch` at which this entry was installed or last observed in use.
@@ -2070,6 +2084,10 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) fast_execs: u32,
     /// `true` while a background compilation job for this OSR entry is in flight.
     pub(crate) bg_pending: bool,
+    /// Per-job cancellation flag for the in-flight background compile, if any.
+    pub(crate) bg_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Number of times this entry was evicted under code pressure (doubles recompile threshold).
+    pub(crate) eviction_count: u8,
     /// `true` if entered since the last `reclaim_code` clean-up.
     pub(crate) used: bool,
     /// `Vm::code_age_epoch` at which this entry was installed or last observed in use.
@@ -2257,6 +2275,10 @@ impl Vm {
             baseline_code_size_acc: (0, 0),
             #[cfg(feature = "jit")]
             cranelift_code_size_acc: (0, 0),
+            #[cfg(feature = "jit")]
+            baseline_compile_cost_acc: (0, 0),
+            #[cfg(feature = "jit")]
+            cranelift_compile_cost_acc: (0, 0),
             #[cfg(feature = "jit")]
             jit_table: Vec::new(),
             #[cfg(feature = "jit")]
@@ -7007,6 +7029,7 @@ impl Vm {
             .proto_global_ic
             .get(idx)
             .map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len()));
+        let prev_runs = slot.runs;
         *slot = DirectCallTarget {
             fn_ptr,
             construct_fn_ptr,
@@ -7015,9 +7038,42 @@ impl Vm {
             is_strict: u32::from(proto.is_strict || proto.is_arrow),
             has_rest: u32::from(proto.has_rest),
             uses_new_target: u32::from(has_new_target || has_super_call),
+            runs: prev_runs,
             global_ics_ptr,
             global_ics_len,
         };
+    }
+
+    /// Signals and clears a per-job background compile cancel token, if present.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn cancel_entry_bg_job(
+        cancel_slot: &mut Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        if let Some(flag) = cancel_slot.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Folds accumulated `DirectCallTarget::runs` into `JitTableEntry::fast_execs`
+    /// and detailed `JITSTATS` telemetry.
+    #[cfg(feature = "jit")]
+    pub(crate) fn flush_direct_call_runs(&mut self) {
+        let len = self.jit_direct_targets.len().min(self.jit_table.len());
+        for pid in 0..len {
+            let direct_runs = std::mem::take(&mut self.jit_direct_targets[pid].runs);
+            if direct_runs == 0 {
+                continue;
+            }
+            if let Some(Some(entry)) = self.jit_table.get_mut(pid) {
+                entry.fast_execs = entry.fast_execs.saturating_add(direct_runs);
+            }
+            if self.jit_stats_enabled
+                && let Some(d) = self.jit_detail_stats.as_deref_mut()
+            {
+                d.record_fn_runs(pid as u32, u64::from(direct_runs));
+            }
+        }
     }
 
     /// Clears the native entry pointer in `jit_direct_targets[proto_id]`.
@@ -8637,6 +8693,7 @@ impl Vm {
                     if let Some(slot) = self.jit_table.get_mut(pid)
                         && let Some(mut entry) = slot.take()
                     {
+                        Self::cancel_entry_bg_job(&mut entry.bg_cancel);
                         Self::replace_jit_compiled(
                             &mut entry.compiled,
                             None,
@@ -8676,6 +8733,7 @@ impl Vm {
                 if let Some(slot) = self.jit_table.get_mut(pid)
                     && let Some(mut entry) = slot.take()
                 {
+                    Self::cancel_entry_bg_job(&mut entry.bg_cancel);
                     if self.jit_stats_enabled {
                         Self::mark_jit_fn_replaced(
                             self.jit_detail_stats.as_deref_mut(),
@@ -8987,11 +9045,39 @@ impl Vm {
             if !self.jit_stats_enabled {
                 return None;
             }
-            Some(
-                self.jit_detail_stats
-                    .as_deref()
-                    .map_or_else(JitDetailStatsSnapshot::default, JitDetailStats::snapshot),
-            )
+            let Some(detail) = self.jit_detail_stats.as_deref() else {
+                return Some(JitDetailStatsSnapshot::default());
+            };
+            let mut snap = detail.snapshot();
+            let mut changed = false;
+            for (&pid, &idx) in &detail.active_proto_compile {
+                let extra = self
+                    .jit_direct_targets
+                    .get(pid as usize)
+                    .map_or(0, |t| u64::from(t.runs));
+                if extra > 0
+                    && let Some(entry) = snap.compiled_fns.get_mut(idx)
+                {
+                    entry.run_count = entry.run_count.saturating_add(extra);
+                    changed = true;
+                }
+            }
+            if changed {
+                let mut total_ns: u64 = 0;
+                let mut under_10_ns: u64 = 0;
+                let mut under_10_count: usize = 0;
+                for c in &snap.compiled_fns {
+                    total_ns = total_ns.saturating_add(c.compile_ns);
+                    if c.run_count < 10 {
+                        under_10_ns = under_10_ns.saturating_add(c.compile_ns);
+                        under_10_count += 1;
+                    }
+                }
+                snap.total_compile_ns = total_ns;
+                snap.compile_time_under_10_runs_ns = under_10_ns;
+                snap.compiled_under_10_runs_count = under_10_count;
+            }
+            Some(snap)
         }
         #[cfg(not(feature = "jit"))]
         {
@@ -9758,6 +9844,8 @@ impl Vm {
 
         // Record the current age epoch for every entry seen in use before clearing `used`.
         self.record_jit_code_usage_epoch();
+        // Fold direct-call run counts into `fast_execs` and `JITSTATS` before scoring slabs.
+        self.flush_direct_call_runs();
 
         let jit_active = self.jit_code_active();
         let on_stack_protos: crate::fxhash::FxHashSet<u32> = if jit_active {
@@ -9774,8 +9862,10 @@ impl Vm {
         };
 
         // Step 3: if still above 1/2 of the limit, evict slabs ordered by
-        // (newest entry age, live bytes) ascending until projected use is at or below 1/2.
-        // Never evict script cache entries, source text, or bytecode on native code pressure.
+        // (max_runs, newest entry age, live bytes) ascending until projected use is at or below 1/2.
+        // Slabs holding frequently-run functions are kept while slabs with few-run functions
+        // are evicted first. Never evict script cache entries, source text, or bytecode on
+        // native code pressure.
         if max_bytes > 0 && self.code_arena.allocated_bytes().saturating_mul(2) > max_bytes {
             enum EvictTarget {
                 WholeFn(usize),
@@ -9783,49 +9873,57 @@ impl Vm {
                 OsrBoxed((u32, u32, Box<[u16]>)),
             }
 
-            let mut slabs: FxHashMap<usize, (u64, usize, Vec<EvictTarget>)> = FxHashMap::default();
+            let mut slabs: FxHashMap<usize, (u64, u32, usize, Vec<EvictTarget>)> =
+                FxHashMap::default();
             for (pid, slot) in self.jit_table.iter().enumerate() {
                 if let Some(entry) = slot.as_ref()
                     && let Some(compiled) = entry.compiled.as_ref()
                 {
                     let slot_entry = slabs
                         .entry(compiled.slab_id())
-                        .or_insert_with(|| (0, 0, Vec::new()));
+                        .or_insert_with(|| (0, 0, 0, Vec::new()));
                     slot_entry.0 = slot_entry.0.max(entry.last_used_epoch);
-                    slot_entry.1 = slot_entry.1.saturating_add(compiled.mapped_size());
-                    slot_entry.2.push(EvictTarget::WholeFn(pid));
+                    slot_entry.1 = slot_entry.1.max(entry.fast_execs);
+                    slot_entry.2 = slot_entry.2.saturating_add(compiled.mapped_size());
+                    slot_entry.3.push(EvictTarget::WholeFn(pid));
                 }
             }
             for (key, entry) in &self.osr_unboxed_cache {
                 if let Some(compiled) = entry.compiled.as_ref() {
                     let slot_entry = slabs
                         .entry(compiled.slab_id())
-                        .or_insert_with(|| (0, 0, Vec::new()));
+                        .or_insert_with(|| (0, 0, 0, Vec::new()));
                     slot_entry.0 = slot_entry.0.max(entry.last_used_epoch);
-                    slot_entry.1 = slot_entry.1.saturating_add(compiled.mapped_size());
-                    slot_entry.2.push(EvictTarget::OsrUnboxed(*key));
+                    slot_entry.1 = slot_entry.1.max(entry.fast_execs);
+                    slot_entry.2 = slot_entry.2.saturating_add(compiled.mapped_size());
+                    slot_entry.3.push(EvictTarget::OsrUnboxed(*key));
                 }
             }
             for (key, entry) in &self.osr_boxed_cache {
                 if let Some(compiled) = entry.compiled.as_ref() {
                     let slot_entry = slabs
                         .entry(compiled.slab_id())
-                        .or_insert_with(|| (0, 0, Vec::new()));
+                        .or_insert_with(|| (0, 0, 0, Vec::new()));
                     slot_entry.0 = slot_entry.0.max(entry.last_used_epoch);
-                    slot_entry.1 = slot_entry.1.saturating_add(compiled.mapped_size());
-                    slot_entry.2.push(EvictTarget::OsrBoxed(key.clone()));
+                    slot_entry.1 = slot_entry.1.max(entry.fast_execs);
+                    slot_entry.2 = slot_entry.2.saturating_add(compiled.mapped_size());
+                    slot_entry.3.push(EvictTarget::OsrBoxed(key.clone()));
                 }
             }
 
             let current_age = self.code_age_epoch;
-            let mut ordered: Vec<(u64, usize, Vec<EvictTarget>)> = slabs
+            let mut ordered: Vec<(u64, u32, usize, Vec<EvictTarget>)> = slabs
                 .into_values()
-                .filter(|(newest_age, _, entries)| !entries.is_empty() && *newest_age < current_age)
+                .filter(|(newest_age, _, _, entries)| {
+                    !entries.is_empty() && *newest_age < current_age
+                })
                 .collect();
-            ordered.sort_by_key(|(newest_age, live_bytes, _)| (*newest_age, *live_bytes));
+            ordered.sort_by_key(|(newest_age, max_runs, live_bytes, _)| {
+                (*max_runs, *newest_age, *live_bytes)
+            });
 
             let mut retired_evicted_bytes: usize = 0;
-            for (_, _, slab_entries) in ordered {
+            for (_, _, _, slab_entries) in ordered {
                 let projected_bytes = self
                     .code_arena
                     .allocated_bytes()
@@ -9836,7 +9934,7 @@ impl Vm {
                 for item in slab_entries {
                     match item {
                         EvictTarget::WholeFn(pid) => {
-                            let mut evicted_tier: Option<(JitCodeTier, bool)> = None;
+                            let mut evicted = false;
                             if let Some(Some(entry)) = self.jit_table.get_mut(pid)
                                 && let Some(compiled_ref) = entry.compiled.as_ref()
                             {
@@ -9845,7 +9943,7 @@ impl Vm {
                                     retired_evicted_bytes = retired_evicted_bytes
                                         .saturating_add(compiled_ref.mapped_size());
                                 }
-                                evicted_tier = Some((entry.tier, entry.optimized));
+                                Self::cancel_entry_bg_job(&mut entry.bg_cancel);
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
                                     None,
@@ -9854,38 +9952,18 @@ impl Vm {
                                 );
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
+                                entry.eviction_count = entry.eviction_count.saturating_add(1);
                                 entry.used = false;
                                 entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
                                 entry.no_room_cleanup_epoch = None;
+                                evicted = true;
                             }
                             if let Some(target) = self.jit_direct_targets.get_mut(pid) {
                                 *target = crate::jit::runtime::DirectCallTarget::default();
                             }
-                            if let Some((lost_tier, lost_optimized)) = evicted_tier {
+                            if evicted {
                                 if let Some(proto) = self.protos.get_mut(pid) {
-                                    let lost_threshold = if lost_optimized
-                                        || matches!(
-                                            lost_tier,
-                                            JitCodeTier::CraneliftFast
-                                                | JitCodeTier::CraneliftSpeed
-                                        ) {
-                                        if proto.has_loop {
-                                            self.jit_threshold
-                                        } else {
-                                            Self::compute_loop_free_work_call_threshold(
-                                                self.jit_loop_free_threshold,
-                                                self.sync_jit,
-                                                proto.code.len(),
-                                            )
-                                        }
-                                    } else {
-                                        self.baseline_threshold
-                                    };
-                                    proto.hotness = if lost_threshold == u32::MAX {
-                                        0
-                                    } else {
-                                        lost_threshold / 2
-                                    };
+                                    proto.hotness = 0;
                                 }
                                 if self.jit_stats_enabled {
                                     Self::mark_jit_fn_replaced(
@@ -9908,6 +9986,7 @@ impl Vm {
                                     retired_evicted_bytes = retired_evicted_bytes
                                         .saturating_add(compiled_ref.mapped_size());
                                 }
+                                Self::cancel_entry_bg_job(&mut entry.bg_cancel);
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
                                     None,
@@ -9916,6 +9995,7 @@ impl Vm {
                                 );
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
+                                entry.eviction_count = entry.eviction_count.saturating_add(1);
                                 entry.used = false;
                                 entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
                                 entry.no_room_cleanup_epoch = None;
@@ -9945,6 +10025,7 @@ impl Vm {
                                     retired_evicted_bytes = retired_evicted_bytes
                                         .saturating_add(compiled_ref.mapped_size());
                                 }
+                                Self::cancel_entry_bg_job(&mut entry.bg_cancel);
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
                                     None,
@@ -9953,6 +10034,7 @@ impl Vm {
                                 );
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
+                                entry.eviction_count = entry.eviction_count.saturating_add(1);
                                 entry.used = false;
                                 entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
                                 entry.no_room_cleanup_epoch = None;

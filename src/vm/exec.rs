@@ -1371,19 +1371,25 @@ impl Vm {
             Vec::new()
         };
         #[cfg(feature = "jit")]
-        let (can_compile, can_baseline, hit_no_room) = self
+        let (can_compile, can_baseline, hit_no_room, eviction_count) = self
             .jit_table
             .get(proto_id as usize)
             .and_then(Option::as_ref)
-            .map_or((true, true, false), |e| {
+            .map_or((true, true, false, 0), |e| {
                 let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
                 let evicted = self.is_eviction_blocked(e.evicted_in_cleanup_epoch);
                 let can = e.compiled.is_none() && !e.disabled && !evicted && !no_room;
-                (can, can && !e.baseline_unsupported, no_room)
+                (
+                    can,
+                    can && !e.baseline_unsupported,
+                    no_room,
+                    e.eviction_count,
+                )
             });
         #[cfg(not(feature = "jit"))]
         let hit_no_room = false;
-        let (baseline_crossed, jit_crossed, is_hot) = {
+        #[cfg(feature = "jit")]
+        let (proto_hotness, proto_code_len, proto_has_loop, tier2_worthwhile) = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
                 return false;
             };
@@ -1403,33 +1409,52 @@ impl Vm {
                     proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_LOOP;
                 }
             }
-            #[cfg(feature = "jit")]
-            let baseline_crossed = self.baseline_threshold > 0
-                && self.baseline_threshold < u32::MAX
-                && proto.hotness >= self.baseline_threshold
-                && can_baseline;
-            #[cfg(not(feature = "jit"))]
-            let baseline_crossed = false;
-            #[cfg(feature = "jit")]
-            let target_jit_threshold = if proto.has_loop {
-                self.jit_threshold
-            } else {
-                Self::compute_loop_free_work_call_threshold(
-                    self.jit_loop_free_threshold,
-                    self.sync_jit,
-                    proto.code.len(),
-                )
-            };
-            #[cfg(feature = "jit")]
-            let jit_crossed = proto.hotness >= target_jit_threshold && can_compile;
-            #[cfg(not(feature = "jit"))]
-            let jit_crossed = false;
-            (
-                baseline_crossed,
-                jit_crossed,
-                proto.hotness >= self.hot_threshold,
-            )
+            let worth = self.sync_jit
+                || self.baseline_threshold == u32::MAX
+                || Self::proto_benefits_from_tier2(proto);
+            (proto.hotness, proto.code.len(), proto.has_loop, worth)
         };
+        #[cfg(not(feature = "jit"))]
+        let (proto_hotness, _proto_code_len, _proto_has_loop, _tier2_worthwhile) = {
+            let Some(proto) = self.protos.get_mut(proto_id as usize) else {
+                return false;
+            };
+            proto.hotness = proto.hotness.saturating_add(1);
+            let crossed = proto.hotness == self.hot_threshold;
+            if crossed {
+                if optimize_proto(proto, &captured_locals) {
+                    self.stats.tier1_compilations += 1;
+                }
+                proto.has_loop = proto
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
+                if proto.has_loop {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_LOOP;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_LOOP;
+                }
+            }
+            (proto.hotness, proto.code.len(), proto.has_loop, false)
+        };
+        #[cfg(feature = "jit")]
+        let target_baseline_threshold =
+            self.effective_baseline_threshold(proto_code_len, eviction_count);
+        #[cfg(feature = "jit")]
+        let baseline_crossed = target_baseline_threshold > 0
+            && target_baseline_threshold < u32::MAX
+            && proto_hotness >= target_baseline_threshold
+            && can_baseline;
+        #[cfg(not(feature = "jit"))]
+        let baseline_crossed = false;
+        #[cfg(feature = "jit")]
+        let target_jit_threshold =
+            self.effective_jit_threshold(proto_code_len, proto_has_loop, eviction_count);
+        #[cfg(feature = "jit")]
+        let jit_crossed = tier2_worthwhile && proto_hotness >= target_jit_threshold && can_compile;
+        #[cfg(not(feature = "jit"))]
+        let jit_crossed = false;
+        let is_hot = proto_hotness >= self.hot_threshold;
         #[cfg(feature = "jit")]
         if hit_no_room {
             self.poll_code_reclaim_timer();
@@ -1491,6 +1516,100 @@ impl Vm {
             self.sync_jit,
             code_len,
         )
+    }
+
+    /// Returns `true` if `proto` contains enough natively-compiled operations to
+    /// benefit from Tier-2 (Cranelift) compilation rather than staying in Baseline.
+    #[cfg(feature = "jit")]
+    pub(crate) fn proto_benefits_from_tier2(proto: &crate::bytecode::FunctionProto) -> bool {
+        use crate::bytecode::OpCode;
+        let total = proto.code.len();
+        if total == 0 {
+            return false;
+        }
+        let mut has_loop = false;
+        let mut has_for_in = false;
+        let mut native_ops = 0usize;
+        let mut runtime_ops = 0usize;
+        for op in proto.code.iter() {
+            match op {
+                OpCode::LoopBack { .. } => has_loop = true,
+                OpCode::ObjectKeys { .. } | OpCode::ForInHasKey { .. } => {
+                    has_for_in = true;
+                    runtime_ops += 1;
+                }
+                OpCode::MakeClosure { .. }
+                | OpCode::ArrayPush { .. }
+                | OpCode::ObjectSpread { .. }
+                | OpCode::ArraySpread { .. }
+                | OpCode::New { .. }
+                | OpCode::NewObject { .. }
+                | OpCode::NewArray { .. }
+                | OpCode::GetIterator { .. }
+                | OpCode::IteratorNext { .. }
+                | OpCode::CallSpread { .. }
+                | OpCode::PushTry { .. }
+                | OpCode::Throw { .. }
+                | OpCode::DeleteProp { .. }
+                | OpCode::In { .. }
+                | OpCode::ToString { .. }
+                | OpCode::ConcatN { .. } => {
+                    runtime_ops += 1;
+                }
+                OpCode::Add { .. }
+                | OpCode::AddInt { .. }
+                | OpCode::IncLocal { .. }
+                | OpCode::DecLocal { .. }
+                | OpCode::Sub { .. }
+                | OpCode::Mul { .. }
+                | OpCode::Div { .. }
+                | OpCode::Mod { .. }
+                | OpCode::Pow { .. }
+                | OpCode::BitAnd { .. }
+                | OpCode::BitOr { .. }
+                | OpCode::BitXor { .. }
+                | OpCode::Shl { .. }
+                | OpCode::Shr { .. }
+                | OpCode::UShr { .. }
+                | OpCode::EqEq { .. }
+                | OpCode::BangEq { .. }
+                | OpCode::StrictEq { .. }
+                | OpCode::StrictNe { .. }
+                | OpCode::Lt { .. }
+                | OpCode::LessInt { .. }
+                | OpCode::LtEq { .. }
+                | OpCode::Gt { .. }
+                | OpCode::GtEq { .. }
+                | OpCode::GetPropIc { .. }
+                | OpCode::SetPropIc { .. }
+                | OpCode::GetIndex { .. }
+                | OpCode::SetIndex { .. }
+                | OpCode::Call { .. }
+                | OpCode::CallMethod { .. } => {
+                    native_ops += 1;
+                }
+                _ => {}
+            }
+        }
+        if runtime_ops == 0 {
+            return true;
+        }
+        if has_loop && !has_for_in && native_ops > runtime_ops {
+            return true;
+        }
+        if runtime_ops.saturating_mul(3) >= total {
+            return false;
+        }
+        if !has_loop
+            && runtime_ops.saturating_mul(4) >= total
+            && native_ops <= runtime_ops.saturating_mul(2)
+        {
+            return false;
+        }
+        if has_for_in && runtime_ops.saturating_mul(5) >= total {
+            return false;
+        }
+        true
     }
 
     /// Returns the realm property key for name constant `idx` of `proto_id`.

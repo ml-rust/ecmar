@@ -2823,25 +2823,30 @@ impl Vm {
         #[cfg(feature = "jit")]
         {
             if self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX {
-                let (can_count, hit_no_room) = self
+                let (can_count, hit_no_room, eviction_count) = self
                     .jit_table
                     .get(proto_id as usize)
                     .and_then(Option::as_ref)
-                    .map_or((true, false), |e| {
+                    .map_or((true, false, 0), |e| {
                         let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
                         let can = e.compiled.is_none()
                             && !e.disabled
                             && !e.baseline_unsupported
                             && !self.is_eviction_blocked(e.evicted_in_cleanup_epoch)
                             && !no_room;
-                        (can, no_room)
+                        (can, no_room, e.eviction_count)
                     });
                 if hit_no_room {
                     self.poll_code_reclaim_timer();
                 } else if can_count {
+                    let code_len = self
+                        .protos
+                        .get(proto_id as usize)
+                        .map_or(0, |p| p.code.len());
+                    let eff_threshold = self.effective_baseline_threshold(code_len, eviction_count);
                     let crossed = self.protos.get_mut(proto_id as usize).is_some_and(|p| {
                         p.hotness = p.hotness.saturating_add(1);
-                        p.hotness >= self.baseline_threshold
+                        p.hotness >= eff_threshold
                     });
                     if crossed {
                         self.maybe_compile_baseline_jit(proto_id);
@@ -4350,6 +4355,9 @@ impl Vm {
             crate::jit::bg::BgJobKind::WholeFn { proto_id } => {
                 if let Some(Some(entry)) = self.jit_table.get_mut(*proto_id as usize) {
                     entry.bg_pending = pending;
+                    if !pending {
+                        entry.bg_cancel = None;
+                    }
                 }
             }
             crate::jit::bg::BgJobKind::Osr {
@@ -4366,6 +4374,69 @@ impl Vm {
                 };
                 if let Some(entry) = entry {
                     entry.bg_pending = pending;
+                    if !pending {
+                        entry.bg_cancel = None;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn set_bg_cancel_token(
+        &mut self,
+        kind: &crate::jit::bg::BgJobKind,
+        token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        match kind {
+            crate::jit::bg::BgJobKind::WholeFn { proto_id } => {
+                if let Some(Some(entry)) = self.jit_table.get_mut(*proto_id as usize) {
+                    Self::cancel_entry_bg_job(&mut entry.bg_cancel);
+                    entry.bg_cancel = Some(token);
+                }
+            }
+            crate::jit::bg::BgJobKind::Osr {
+                proto_id,
+                entry_pc,
+                boxed_key,
+            } => {
+                let entry = match boxed_key {
+                    Some(boxed) => {
+                        self.osr_boxed_cache
+                            .get_mut(&(*proto_id, *entry_pc, boxed.clone()))
+                    }
+                    None => self.osr_unboxed_cache.get_mut(&(*proto_id, *entry_pc)),
+                };
+                if let Some(entry) = entry {
+                    Self::cancel_entry_bg_job(&mut entry.bg_cancel);
+                    entry.bg_cancel = Some(token);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn cancel_bg_job_for_kind(&mut self, kind: &crate::jit::bg::BgJobKind) {
+        match kind {
+            crate::jit::bg::BgJobKind::WholeFn { proto_id } => {
+                if let Some(Some(entry)) = self.jit_table.get_mut(*proto_id as usize) {
+                    Self::cancel_entry_bg_job(&mut entry.bg_cancel);
+                }
+            }
+            crate::jit::bg::BgJobKind::Osr {
+                proto_id,
+                entry_pc,
+                boxed_key,
+            } => {
+                let entry = match boxed_key {
+                    Some(boxed) => {
+                        self.osr_boxed_cache
+                            .get_mut(&(*proto_id, *entry_pc, boxed.clone()))
+                    }
+                    None => self.osr_unboxed_cache.get_mut(&(*proto_id, *entry_pc)),
+                };
+                if let Some(entry) = entry {
+                    Self::cancel_entry_bg_job(&mut entry.bg_cancel);
                 }
             }
         }
@@ -4416,6 +4487,11 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    const INITIAL_BASELINE_NS_PER_BYTE: u64 = 10;
+    #[cfg(feature = "jit")]
+    const INITIAL_CRANELIFT_NS_PER_BYTE: u64 = 300;
+
+    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn record_cranelift_code_size(&mut self, op_count: usize, code_bytes: usize) {
         self.cranelift_code_size_acc.0 = self
@@ -4426,6 +4502,102 @@ impl Vm {
             .cranelift_code_size_acc
             .1
             .saturating_add(code_bytes as u64);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_baseline_compile_cost(&mut self, code_bytes: usize, compile_ns: u64) {
+        self.baseline_compile_cost_acc.0 = self
+            .baseline_compile_cost_acc
+            .0
+            .saturating_add(code_bytes as u64);
+        self.baseline_compile_cost_acc.1 =
+            self.baseline_compile_cost_acc.1.saturating_add(compile_ns);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_cranelift_compile_cost(&mut self, code_bytes: usize, compile_ns: u64) {
+        self.cranelift_compile_cost_acc.0 = self
+            .cranelift_compile_cost_acc
+            .0
+            .saturating_add(code_bytes as u64);
+        self.cranelift_compile_cost_acc.1 =
+            self.cranelift_compile_cost_acc.1.saturating_add(compile_ns);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn baseline_ns_per_byte(&self) -> u64 {
+        let (bytes, ns) = self.baseline_compile_cost_acc;
+        ns.checked_div(bytes)
+            .filter(|&v| v > 0)
+            .unwrap_or(Self::INITIAL_BASELINE_NS_PER_BYTE)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn cranelift_ns_per_byte(&self) -> u64 {
+        let (bytes, ns) = self.cranelift_compile_cost_acc;
+        ns.checked_div(bytes)
+            .filter(|&v| v > 0)
+            .unwrap_or(Self::INITIAL_CRANELIFT_NS_PER_BYTE)
+    }
+
+    /// Computes the effective Baseline compile threshold for a function with `code_len` ops
+    /// and `eviction_count` previous evictions.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn effective_baseline_threshold(&self, code_len: usize, eviction_count: u8) -> u32 {
+        if self.baseline_threshold == 0 || self.baseline_threshold == u32::MAX {
+            return self.baseline_threshold;
+        }
+        let base = if self.sync_jit || self.baseline_threshold < 8 {
+            self.baseline_threshold
+        } else {
+            let est_bytes = self.estimate_baseline_code_bytes(code_len);
+            let cost_ns = (est_bytes as u64).saturating_mul(self.baseline_ns_per_byte());
+            let size_calls = (est_bytes / 64) as u32;
+            let cost_calls = u32::try_from(cost_ns / 1_000).unwrap_or(u32::MAX);
+            self.baseline_threshold.max(size_calls).max(cost_calls)
+        };
+        let shift = eviction_count.min(16);
+        base.saturating_mul(1u32 << shift)
+    }
+
+    /// Computes the effective Tier-2 (Cranelift) compile threshold for a function with
+    /// `code_len` ops, loop presence `has_loop`, and `eviction_count` previous evictions.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn effective_jit_threshold(
+        &self,
+        code_len: usize,
+        has_loop: bool,
+        eviction_count: u8,
+    ) -> u32 {
+        let raw_base = if has_loop {
+            self.jit_threshold
+        } else {
+            Self::compute_loop_free_work_call_threshold(
+                self.jit_loop_free_threshold,
+                self.sync_jit,
+                code_len,
+            )
+        };
+        if raw_base == u32::MAX {
+            return u32::MAX;
+        }
+        let base = if self.sync_jit || self.baseline_threshold == u32::MAX {
+            raw_base
+        } else {
+            let est_bytes = self.estimate_cranelift_code_bytes(code_len);
+            let cost_ns = (est_bytes as u64).saturating_mul(self.cranelift_ns_per_byte());
+            let size_calls = (est_bytes / 128) as u32;
+            let cost_calls = u32::try_from(cost_ns / 20_000).unwrap_or(u32::MAX);
+            raw_base.max(size_calls).max(cost_calls)
+        };
+        let shift = eviction_count.min(16);
+        base.saturating_mul(1u32 << shift)
     }
 
     #[cfg(feature = "jit")]
@@ -4481,6 +4653,8 @@ impl Vm {
             optimized: false,
             fast_execs: 0,
             bg_pending: false,
+            bg_cancel: None,
+            eviction_count: 0,
             used: false,
             last_used_epoch: 0,
             evicted_in_cleanup_epoch: None,
@@ -4519,6 +4693,8 @@ impl Vm {
                     optimized: false,
                     fast_execs: 0,
                     bg_pending: false,
+                    bg_cancel: None,
+                    eviction_count: 0,
                     used: false,
                     last_used_epoch: 0,
                     evicted_in_cleanup_epoch: None,
@@ -4553,6 +4729,8 @@ impl Vm {
                     optimized: false,
                     fast_execs: 0,
                     bg_pending: false,
+                    bg_cancel: None,
+                    eviction_count: 0,
                     used: false,
                     last_used_epoch: 0,
                     evicted_in_cleanup_epoch: None,
@@ -4678,11 +4856,13 @@ impl Vm {
         };
         // Avoid burning compile-thread CPU on a job installed code already beats.
         if self.should_skip_bg_compile(&kind, optimize, ic_epoch) {
+            self.cancel_bg_job_for_kind(&kind);
             return;
         }
         let estimate = self.estimate_cranelift_code_bytes(main_op_count);
         let reserved = self.bg_pending_estimated_bytes.saturating_add(estimate);
         if !self.check_jit_code_room(reserved) {
+            self.cancel_bg_job_for_kind(&kind);
             self.mark_bg_kind_no_room(&kind);
             return;
         }
@@ -4750,9 +4930,11 @@ impl Vm {
                 );
             }
         }
+        let job_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let job = crate::jit::bg::BgCompileJob {
             realm_id: self.realm_id,
             cancel: std::sync::Arc::clone(&self.bg_cancel),
+            job_cancel: std::sync::Arc::clone(&job_cancel),
             has_completed: std::sync::Arc::clone(&self.bg_has_completed),
             completed_tx: std::sync::Arc::clone(&self.bg_completed),
             kind,
@@ -4775,6 +4957,7 @@ impl Vm {
         };
         if crate::jit::bg::enqueue(job) {
             self.set_bg_pending(&key.0, true);
+            self.set_bg_cancel_token(&key.0, job_cancel);
             if let crate::jit::bg::BgJobKind::WholeFn { proto_id } = key.0 {
                 self.update_direct_call_target(proto_id);
             }
@@ -4922,6 +5105,7 @@ impl Vm {
             }
             // Reject stale/disabled/downgrading results before allocating into code_arena.
             if self.should_skip_bg_compile(&res.kind, res.optimize, res.ic_epoch) {
+                self.cancel_bg_job_for_kind(&res.kind);
                 self.stats.jit_bg_discard_superseded += 1;
                 self.stats.jit_bg_discarded += 1;
                 continue;
@@ -4958,6 +5142,7 @@ impl Vm {
             let installed = match install_outcome {
                 crate::jit::CompileOutcome::Compiled(f) => Some(f),
                 crate::jit::CompileOutcome::NoRoom => {
+                    self.cancel_bg_job_for_kind(&res.kind);
                     self.note_jit_no_room();
                     self.mark_bg_kind_no_room(&res.kind);
                     self.stats.jit_bg_discard_no_room += 1;
@@ -4968,7 +5153,9 @@ impl Vm {
             };
             if let Some(f) = &installed {
                 let op_count = self.protos.get(pid as usize).map_or(0, |p| p.code.len());
-                self.record_cranelift_code_size(op_count, f.code_size());
+                let code_size = f.code_size();
+                self.record_cranelift_code_size(op_count, code_size);
+                self.record_cranelift_compile_cost(code_size, res.compile_ns);
                 let is_osr = matches!(res.kind, crate::jit::bg::BgJobKind::Osr { .. });
                 let tier = match (is_osr, res.optimize) {
                     (false, false) => "cl-fast",
@@ -5067,6 +5254,8 @@ impl Vm {
                                 optimized: res.optimize,
                                 fast_execs: 0,
                                 bg_pending: false,
+                                bg_cancel: None,
+                                eviction_count: 0,
                                 used: true,
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
@@ -5149,6 +5338,8 @@ impl Vm {
                                     optimized: res.optimize,
                                     fast_execs: 0,
                                     bg_pending: false,
+                                    bg_cancel: None,
+                                    eviction_count: 0,
                                     used: true,
                                     last_used_epoch,
                                     evicted_in_cleanup_epoch: None,
@@ -5203,6 +5394,8 @@ impl Vm {
                                     optimized: res.optimize,
                                     fast_execs: 0,
                                     bg_pending: false,
+                                    bg_cancel: None,
+                                    eviction_count: 0,
                                     used: true,
                                     last_used_epoch,
                                     evicted_in_cleanup_epoch: None,
@@ -5417,10 +5610,10 @@ impl Vm {
                         self.stats.native_jit_compilations += 1;
                         self.stats.jit_baseline_compiles += 1;
                         self.heap.enable_fast_meta();
-                        let (prev_deopt, prev_recompile) = self
-                            .osr_boxed_cache
-                            .get(&key)
-                            .map_or((0, 0), |e| (e.deopt_count, e.recompile_count));
+                        let (prev_deopt, prev_recompile, prev_evict) =
+                            self.osr_boxed_cache.get(&key).map_or((0, 0, 0), |e| {
+                                (e.deopt_count, e.recompile_count, e.eviction_count)
+                            });
                         self.osr_boxed_cache.insert(
                             key.clone(),
                             OsrCacheEntry {
@@ -5432,6 +5625,8 @@ impl Vm {
                                 optimized: false,
                                 fast_execs: 0,
                                 bg_pending: false,
+                                bg_cancel: None,
+                                eviction_count: prev_evict,
                                 used: true,
                                 last_used_epoch: self.code_age_epoch,
                                 evicted_in_cleanup_epoch: None,
@@ -5524,10 +5719,10 @@ impl Vm {
                         };
                         let disabled = compiled.is_none();
                         let last_used_epoch = if !disabled { self.code_age_epoch } else { 0 };
-                        let (prev_deopt, prev_recompile) = self
-                            .osr_boxed_cache
-                            .get(&key)
-                            .map_or((0, 0), |e| (e.deopt_count, e.recompile_count));
+                        let (prev_deopt, prev_recompile, prev_evict) =
+                            self.osr_boxed_cache.get(&key).map_or((0, 0, 0), |e| {
+                                (e.deopt_count, e.recompile_count, e.eviction_count)
+                            });
                         self.osr_boxed_cache.insert(
                             key.clone(),
                             OsrCacheEntry {
@@ -5539,6 +5734,8 @@ impl Vm {
                                 optimized: false,
                                 fast_execs: 0,
                                 bg_pending: false,
+                                bg_cancel: None,
+                                eviction_count: prev_evict,
                                 used: true,
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
@@ -5921,10 +6118,10 @@ impl Vm {
                         self.stats.native_jit_compilations += 1;
                         self.stats.jit_baseline_compiles += 1;
                         self.heap.enable_fast_meta();
-                        let (prev_deopt, prev_recompile) = self
-                            .osr_unboxed_cache
-                            .get(&key)
-                            .map_or((0, 0), |e| (e.deopt_count, e.recompile_count));
+                        let (prev_deopt, prev_recompile, prev_evict) =
+                            self.osr_unboxed_cache.get(&key).map_or((0, 0, 0), |e| {
+                                (e.deopt_count, e.recompile_count, e.eviction_count)
+                            });
                         self.osr_unboxed_cache.insert(
                             key,
                             OsrCacheEntry {
@@ -5936,6 +6133,8 @@ impl Vm {
                                 optimized: false,
                                 fast_execs: 0,
                                 bg_pending: false,
+                                bg_cancel: None,
+                                eviction_count: prev_evict,
                                 used: true,
                                 last_used_epoch: self.code_age_epoch,
                                 evicted_in_cleanup_epoch: None,
@@ -6028,10 +6227,10 @@ impl Vm {
                         };
                         let disabled = compiled.is_none();
                         let last_used_epoch = if !disabled { self.code_age_epoch } else { 0 };
-                        let (prev_deopt, prev_recompile) = self
-                            .osr_unboxed_cache
-                            .get(&key)
-                            .map_or((0, 0), |e| (e.deopt_count, e.recompile_count));
+                        let (prev_deopt, prev_recompile, prev_evict) =
+                            self.osr_unboxed_cache.get(&key).map_or((0, 0, 0), |e| {
+                                (e.deopt_count, e.recompile_count, e.eviction_count)
+                            });
                         self.osr_unboxed_cache.insert(
                             key,
                             OsrCacheEntry {
@@ -6043,6 +6242,8 @@ impl Vm {
                                 optimized: false,
                                 fast_execs: 0,
                                 bg_pending: false,
+                                bg_cancel: None,
+                                eviction_count: prev_evict,
                                 used: true,
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
@@ -6712,6 +6913,8 @@ impl Vm {
                         optimized: false,
                         fast_execs: 0,
                         bg_pending: false,
+                        bg_cancel: None,
+                        eviction_count: 0,
                         used: false,
                         last_used_epoch: 0,
                         evicted_in_cleanup_epoch: None,
@@ -6726,6 +6929,7 @@ impl Vm {
         compiled.note_perf_map(proto.name.as_deref(), proto_id, "baseline");
         let code_size = compiled.code_size();
         self.record_baseline_code_size(op_count, code_size);
+        self.record_baseline_compile_cost(code_size, baseline_ns);
         self.heap.enable_fast_meta();
         self.stats.native_jit_compilations += 1;
         self.stats.jit_baseline_compiles += 1;
@@ -6742,9 +6946,12 @@ impl Vm {
             self.jit_table.resize_with(idx + 1, || None);
         }
         if let Some(slot) = self.jit_table.get_mut(idx) {
-            let (prev_deopt, prev_recompile) = slot
-                .as_ref()
-                .map_or((0, 0), |e| (e.deopt_count, e.recompile_count));
+            let (prev_deopt, prev_recompile, prev_evict) = slot.as_ref().map_or((0, 0, 0), |e| {
+                (e.deopt_count, e.recompile_count, e.eviction_count)
+            });
+            if let Some(old) = slot.as_mut() {
+                Self::cancel_entry_bg_job(&mut old.bg_cancel);
+            }
             *slot = Some(JitTableEntry {
                 compiled: Some(compiled),
                 tier: JitCodeTier::Baseline,
@@ -6755,6 +6962,8 @@ impl Vm {
                 optimized: false,
                 fast_execs: 0,
                 bg_pending: false,
+                bg_cancel: None,
+                eviction_count: prev_evict,
                 used: true,
                 last_used_epoch: self.code_age_epoch,
                 evicted_in_cleanup_epoch: None,
@@ -6802,6 +7011,15 @@ impl Vm {
         else {
             return;
         };
+        if !self.sync_jit
+            && self.baseline_threshold != u32::MAX
+            && self
+                .protos
+                .get(idx)
+                .is_some_and(|p| !Self::proto_benefits_from_tier2(p))
+        {
+            return;
+        }
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let scalar_repl_guard = self.scalar_repl_guard();
         let string_proto_guard = self
@@ -7063,6 +7281,7 @@ impl Vm {
             crate::jit::CompileOutcome::Compiled(c) => {
                 let code_size = c.code_size();
                 self.record_cranelift_code_size(op_count, code_size);
+                self.record_cranelift_compile_cost(code_size, fg_ns);
                 self.heap.enable_fast_meta();
                 self.stats.native_jit_compilations += 1;
                 self.stats.jit_tier1_compiles += 1;
@@ -7093,10 +7312,18 @@ impl Vm {
         }
         let last_used_epoch = if compiled_ok { self.code_age_epoch } else { 0 };
         if let Some(slot) = self.jit_table.get_mut(idx) {
-            let (prev_deopt, prev_recompile, prev_baseline_unsupported) =
-                slot.as_ref().map_or((0, 0, false), |e| {
-                    (e.deopt_count, e.recompile_count, e.baseline_unsupported)
+            let (prev_deopt, prev_recompile, prev_baseline_unsupported, prev_evict) =
+                slot.as_ref().map_or((0, 0, false, 0), |e| {
+                    (
+                        e.deopt_count,
+                        e.recompile_count,
+                        e.baseline_unsupported,
+                        e.eviction_count,
+                    )
                 });
+            if let Some(old) = slot.as_mut() {
+                Self::cancel_entry_bg_job(&mut old.bg_cancel);
+            }
             *slot = Some(JitTableEntry {
                 compiled,
                 tier: if optimize {
@@ -7111,6 +7338,8 @@ impl Vm {
                 optimized: false,
                 fast_execs: 0,
                 bg_pending: false,
+                bg_cancel: None,
+                eviction_count: prev_evict,
                 used: true,
                 last_used_epoch,
                 evicted_in_cleanup_epoch: None,
@@ -11488,6 +11717,7 @@ mod jit_deopt_tests {
             |realm_id: u64, cancel: Arc<AtomicBool>, priority: u8| crate::jit::bg::BgCompileJob {
                 realm_id,
                 cancel,
+                job_cancel: Arc::new(AtomicBool::new(false)),
                 has_completed: Arc::new(AtomicBool::new(false)),
                 completed_tx: Arc::new(Mutex::new(Vec::new())),
                 kind: crate::jit::bg::BgJobKind::WholeFn { proto_id: 0 },
@@ -11521,6 +11751,20 @@ mod jit_deopt_tests {
         let popped = crate::jit::bg::pop_highest_priority(&mut queue);
         assert!(popped.is_some_and(|j| j.realm_id == 2));
         assert!(queue.is_empty());
+
+        // Per-job cancellation (`job_cancel`) is also pruned before worker compilation starts.
+        let job_cancelled = make_job(3, Arc::clone(&live), 2);
+        job_cancelled.job_cancel.store(true, Ordering::Release);
+        let job_live = make_job(4, Arc::clone(&live), 0);
+        assert!(!crate::jit::bg::enqueue(make_job(
+            998,
+            Arc::clone(&cancelled),
+            1
+        )));
+        let mut queue2 = vec![job_cancelled, job_live];
+        let popped2 = crate::jit::bg::pop_highest_priority(&mut queue2);
+        assert!(popped2.is_some_and(|j| j.realm_id == 4));
+        assert!(queue2.is_empty());
 
         // Dropping the realm flips its `bg_cancel` flag so workers drop its jobs immediately.
         drop(realm);
@@ -12020,6 +12264,8 @@ mod code_cache_limit_tests {
             optimized: false,
             fast_execs: 0,
             bg_pending: false,
+            bg_cancel: None,
+            eviction_count: 0,
             used: false,
             last_used_epoch: 0,
             evicted_in_cleanup_epoch: None,
@@ -12650,6 +12896,8 @@ mod code_cache_limit_tests {
                 optimized: false,
                 fast_execs: 1_000_000,
                 bg_pending: false,
+                bg_cancel: None,
+                eviction_count: 0,
                 used: true,
                 last_used_epoch: vm.code_age_epoch,
                 evicted_in_cleanup_epoch: None,
@@ -12710,6 +12958,8 @@ mod code_cache_limit_tests {
             optimized: false,
             fast_execs: 0,
             bg_pending: true,
+            bg_cancel: None,
+            eviction_count: 0,
             used: true,
             last_used_epoch: 0,
             evicted_in_cleanup_epoch: None,

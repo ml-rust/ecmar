@@ -31,6 +31,9 @@ pub struct DirectCallTarget {
     pub has_rest: u32,
     /// `1` if the callee references `new.target` (`CALL_FLAG_USES_NEW_TARGET`).
     pub uses_new_target: u32,
+    /// Number of direct native-to-native calls entered through this target since last flush.
+    /// Fills existing 4-byte padding on 64-bit targets (zero size increase).
+    pub runs: u32,
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
     pub global_ics_ptr: *const GlobalIcSlot,
     /// Number of entries in `global_ics_ptr`.
@@ -48,6 +51,7 @@ impl Default for DirectCallTarget {
             is_strict: 0,
             has_rest: 0,
             uses_new_target: 0,
+            runs: 0,
             global_ics_ptr: std::ptr::null(),
             global_ics_len: 0,
         }

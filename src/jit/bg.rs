@@ -59,6 +59,8 @@ pub struct BgCompileJob {
     pub realm_id: u64,
     /// Cooperative cancellation flag set when the owning VM is dropped.
     pub cancel: Arc<AtomicBool>,
+    /// Per-job cancellation flag set when the entry is evicted, reclaimed, or superseded.
+    pub job_cancel: Arc<AtomicBool>,
     /// Flag set by the worker after appending a result to `completed_tx`.
     pub has_completed: Arc<AtomicBool>,
     /// Shared completion queue drained by the owning VM on its main thread.
@@ -94,6 +96,14 @@ pub struct BgCompileJob {
     pub has_fuel_limit: bool,
     /// `true` if this job is the single automatic requeue after a validity-cell change.
     pub requeued: bool,
+}
+
+impl BgCompileJob {
+    /// Returns `true` if either the owning realm or this individual job has been cancelled.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) || self.job_cancel.load(Ordering::Acquire)
+    }
 }
 
 /// Completed compilation result returned to the owning VM's main thread.
@@ -169,15 +179,15 @@ impl BgCompilePool {
         if self.active_workers.load(Ordering::Acquire) == 0 {
             return false;
         }
-        if job.cancel.load(Ordering::Acquire) {
+        if job.is_cancelled() {
             return false;
         }
         let evicted = {
             let (lock, cvar) = &*self.state;
             let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
             if queue.len() >= MAX_BG_QUEUE_LEN {
-                // Drop jobs for destroyed/cancelled realms before evicting live work.
-                queue.retain(|j| !j.cancel.load(Ordering::Acquire));
+                // Drop jobs for destroyed/cancelled realms or evicted entries before evicting live work.
+                queue.retain(|j| !j.is_cancelled());
             }
             let evicted = if queue.len() >= MAX_BG_QUEUE_LEN {
                 // Find the lowest-priority non-OSR job (priority < 2) to evict.
@@ -243,7 +253,7 @@ pub fn cancel_realm(realm_id: u64) {
 }
 
 pub(crate) fn pop_highest_priority(queue: &mut Vec<BgCompileJob>) -> Option<BgCompileJob> {
-    queue.retain(|j| !j.cancel.load(Ordering::Acquire));
+    queue.retain(|j| !j.is_cancelled());
     let best_idx = queue
         .iter()
         .enumerate()
@@ -289,7 +299,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             }
         };
 
-        if job.cancel.load(Ordering::Acquire) {
+        if job.is_cancelled() {
             continue;
         }
 
@@ -337,7 +347,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         let compile_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         dirty = true;
 
-        if job.cancel.load(Ordering::Acquire) {
+        if job.is_cancelled() {
             continue;
         }
 

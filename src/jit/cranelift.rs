@@ -10233,6 +10233,21 @@ fn emit_direct_call_sequence_ext(
         offset_of!(JitContext, baseline_osr_budget) as i32,
     );
 
+    // Count direct calls on the already-hot `DirectCallTarget` cache line.
+    let prev_runs = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        target_ptr,
+        offset_of!(DirectCallTarget, runs) as i32,
+    );
+    let next_runs = builder.ins().iadd_imm_s(prev_runs, 1);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        next_runs,
+        target_ptr,
+        offset_of!(DirectCallTarget, runs) as i32,
+    );
+
     let call_inst =
         builder
             .ins()
