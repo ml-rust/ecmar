@@ -1354,6 +1354,7 @@ impl<'a> Parser<'a> {
                 is_async,
                 is_generator,
                 is_arrow: false,
+                is_method: false,
             })
         })();
         self.restore_ctx(saved);
@@ -1385,6 +1386,7 @@ impl<'a> Parser<'a> {
             let mut methods = Vec::new();
             let mut fields = Vec::new();
             let mut static_blocks = Vec::new();
+            let mut static_order = Vec::new();
             let mut has_constructor = false;
             let mut private_decls: HashMap<String, (u8, bool)> = HashMap::new();
             while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
@@ -1428,6 +1430,7 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     static_blocks.push(block_stmts);
+                    static_order.push(false);
                     continue;
                 }
                 let cur_has_escape = self.current_has_escape();
@@ -1600,6 +1603,7 @@ impl<'a> Parser<'a> {
                             is_async,
                             is_generator,
                             is_arrow: false,
+                            is_method: false,
                         },
                         is_static,
                         is_private,
@@ -1658,6 +1662,9 @@ impl<'a> Parser<'a> {
                             self.peek()
                         )));
                     }
+                    if is_static {
+                        static_order.push(true);
+                    }
                     fields.push(ClassField {
                         name: member_name,
                         computed_key,
@@ -1674,6 +1681,7 @@ impl<'a> Parser<'a> {
                 methods,
                 fields,
                 static_blocks,
+                static_order,
             })
         })();
         self.restore_ctx(class_saved);
@@ -3104,6 +3112,7 @@ fn node_contains(expr: &Expr, check: InitCheck) -> bool {
                 key,
                 value,
                 computed,
+                ..
             } => (*computed && expr_contains(key, check)) || expr_contains(value, check),
             ObjectProp::Accessor { key, computed, .. } => *computed && expr_contains(key, check),
             ObjectProp::Spread(e) => expr_contains(e, check),
@@ -3503,6 +3512,7 @@ fn validate_private_names_node<'a>(
                         key,
                         value,
                         computed,
+                        ..
                     } => {
                         if *computed {
                             validate_private_names_expr(key, scopes)?;

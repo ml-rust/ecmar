@@ -1604,6 +1604,8 @@ pub struct JsProxy {
     pub revoked: bool,
     /// Whether the target was callable at proxy creation time (preserved after revocation).
     pub callable: bool,
+    /// Internal bag object storing private elements installed directly on this proxy.
+    pub private_bag: Option<Handle>,
 }
 
 /// ECMAScript `WeakMap` holding weak object keys.

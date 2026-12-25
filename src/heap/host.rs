@@ -656,6 +656,9 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             if let Some(px) = tables.proxies.get(payload_idx) {
                 visit_js_value(visitor, EdgeDesc::Internal("proxy_target"), px.target);
                 visit_js_value(visitor, EdgeDesc::Internal("proxy_handler"), px.handler);
+                if let Some(bag) = px.private_bag {
+                    visit_handle(visitor, EdgeDesc::Internal("proxy_private_bag"), bag);
+                }
             }
         }
         HeapKind::Iterator => {

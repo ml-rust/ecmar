@@ -450,6 +450,21 @@ impl Vm {
                     Ok(None)
                 }
             }
+            HeapKind::Proxy => {
+                if let Some(bag) = self.heap.proxy(h).and_then(|p| p.private_bag) {
+                    return Ok(Some(bag));
+                }
+                if create {
+                    let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
+                    if let Some(px) = self.heap.proxy_mut(h) {
+                        px.private_bag = Some(bag);
+                    }
+                    self.heap.write_barrier(h.index() as usize);
+                    Ok(Some(bag))
+                } else {
+                    Ok(None)
+                }
+            }
             _ => Ok(None),
         }
     }
@@ -489,7 +504,8 @@ impl Vm {
             )));
         };
         let key = self.shapes.atoms.private_key(display);
-        if !self.heap.is_extensible(bag) {
+        let is_proxy = obj.as_handle().is_some_and(|h| h.kind() == HeapKind::Proxy);
+        if !is_proxy && !self.heap.is_extensible(bag) {
             let is_existing_accessor = (kind == 1 || kind == 2)
                 && matches!(
                     self.heap.get_private(bag, key, &self.shapes),
@@ -949,6 +965,42 @@ impl Vm {
         Ok(())
     }
 
+    /// ECMA-262 §9.1.1.2.1 `ObjectEnvironment.HasBinding(N)` for `with` environments.
+    pub(super) fn with_object_has_binding(&mut self, obj: JsValue, name: &str) -> EcmaResult<bool> {
+        let has = if let Some(h) = obj.as_handle()
+            && h.kind() == HeapKind::Proxy
+        {
+            let key = self.heap.alloc_string(name)?;
+            crate::builtins::proxy_has(self, h, key)?
+        } else {
+            self.has_property_str(obj, name)
+        };
+        if !has {
+            return Ok(false);
+        }
+        if let Some(sym_ctor) = self.cur_realm.globals.get("Symbol").copied()
+            && let Ok(unscop_sym) = self.get_property(sym_ctor, "unscopables")
+            && unscop_sym
+                .as_handle()
+                .is_some_and(|sh| self.heap.symbol(sh).is_some())
+        {
+            let unscop_key = self.to_property_key(unscop_sym).into_owned();
+            let unscopables = self.get_property(obj, &unscop_key)?;
+            if let Some(uh) = unscopables.as_handle()
+                && !matches!(
+                    uh.kind(),
+                    HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                )
+            {
+                let blocked_val = self.get_property(unscopables, name)?;
+                if self.is_truthy(blocked_val) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Executes `OpCode::HasWithProp`, searching `frame.with_stack` from top to bottom.
     pub(super) fn exec_has_with_prop(
         &mut self,
@@ -970,15 +1022,7 @@ impl Vm {
         let name_arc = self.read_const_str_arc(proto_id, name_idx);
         let name = name_arc.as_deref().unwrap_or("");
         for obj in stack.into_iter().rev() {
-            let has = if let Some(h) = obj.as_handle()
-                && h.kind() == HeapKind::Proxy
-            {
-                let key = self.heap.alloc_string(name)?;
-                crate::builtins::proxy_has(self, h, key)?
-            } else {
-                self.has_property_str(obj, name)
-            };
-            if has {
+            if self.with_object_has_binding(obj, name)? {
                 self.write_reg(frame_idx, out_obj, obj);
                 self.write_reg(frame_idx, dst, JsValue::from_bool(true));
                 return Ok(());
@@ -1910,12 +1954,13 @@ impl Vm {
     /// An arrow binds `this` and `new.target` only when its body can observe them, so
     /// other arrows keep `FN_FLAG_DIRECT` and take the native call path.
     pub(crate) fn make_closure(&mut self, frame_idx: usize, child_id: u32) -> EcmaResult<JsValue> {
-        let (is_async, is_generator, is_arrow, binds_lexical) =
+        let (is_async, is_generator, is_arrow, is_non_ctor, binds_lexical) =
             match self.protos.get(child_id as usize) {
                 Some(p) => (
                     p.is_async,
                     p.is_generator,
                     p.is_arrow,
+                    (p.call_flags & crate::bytecode::CALL_FLAG_NON_CONSTRUCTOR) != 0,
                     p.is_arrow && p.observes_lexical_this,
                 ),
                 None => return Err(EcmaError::TypeError("Missing child prototype".into())),
@@ -1947,7 +1992,9 @@ impl Vm {
             context,
             is_async,
             is_generator,
-            has_lazy_proto: !is_arrow && !(is_async && !is_generator),
+            has_lazy_proto: !is_arrow
+                && !(is_async && !is_generator)
+                && (!is_non_ctor || is_generator),
             prototype: None,
             props: None,
             super_ctor: None,
@@ -2381,10 +2428,12 @@ impl Vm {
             }
         };
         if is_non_ctor
-            || self
-                .protos
-                .get(proto_id as usize)
-                .is_some_and(|p| p.is_arrow || p.is_async || p.is_generator)
+            || self.protos.get(proto_id as usize).is_some_and(|p| {
+                p.is_arrow
+                    || p.is_async
+                    || p.is_generator
+                    || (p.call_flags & crate::bytecode::CALL_FLAG_NON_CONSTRUCTOR) != 0
+            })
         {
             return Err(EcmaError::TypeError(format!(
                 "{} is not a constructor",
@@ -3603,7 +3652,7 @@ impl Vm {
             let capability = self.heap.alloc_promise()?;
             self.push_root(JsValue::from_handle(capability));
             let step = if next.is_undefined() {
-                self.iterator_step(sync, input.unwrap_or_else(JsValue::undefined), true)
+                self.iterator_step(sync, input, true)
             } else if Self::is_callable_value(next) {
                 match input {
                     Some(v) => self.call_value(next, sync, &[v]),
@@ -4028,18 +4077,19 @@ impl Vm {
     ) -> EcmaResult<()> {
         let iter_v = self.read_reg(frame_idx, iter);
         let input = self.read_reg(frame_idx, val);
-        let ys_site = {
+        let ys_raw = {
             let frame = &self.frames[frame_idx];
             if frame.ip > 0 {
                 self.protos
                     .get(frame.proto_id as usize)
                     .filter(|p| p.is_generator)
                     .and_then(|p| Self::match_yield_star_at_loop_start(&p.code, frame.ip - 1))
-                    .filter(|s| !s.is_async)
             } else {
                 None
             }
         };
+        let iter_input = ys_raw.is_some().then_some(input);
+        let ys_site = ys_raw.filter(|s| !s.is_async);
         let for_of_site = {
             let frame = &self.frames[frame_idx];
             if ys_site.is_none() && frame.ip > 0 {
@@ -4050,7 +4100,7 @@ impl Vm {
                 None
             }
         };
-        match self.iterator_step(iter_v, input, for_of_site.is_some())? {
+        match self.iterator_step(iter_v, iter_input, for_of_site.is_some())? {
             IterStep::Object(step) => self.finish_iterator_next(frame_idx, dst, step, ys_site),
             IterStep::Pair(value, done) => {
                 if let Some(site) = for_of_site {
@@ -4076,7 +4126,7 @@ impl Vm {
     pub(crate) fn iterator_step(
         &mut self,
         iter_v: JsValue,
-        input: JsValue,
+        input: Option<JsValue>,
         unboxed: bool,
     ) -> EcmaResult<IterStep> {
         let Some(ih) = iter_v.as_handle() else {
@@ -4084,8 +4134,9 @@ impl Vm {
         };
         if ih.kind() == HeapKind::Generator {
             let is_sync_intrinsic = self.is_sync_generator_intrinsic_next(ih);
+            let send = input.unwrap_or_else(JsValue::undefined);
             if is_sync_intrinsic && unboxed {
-                let (value, done) = self.resume_generator_raw(ih, input, None)?;
+                let (value, done) = self.resume_generator_raw(ih, send, None)?;
                 return Ok(IterStep::Pair(value, done));
             }
             // An async generator goes through its `next` method, which queues requests.
@@ -4096,11 +4147,13 @@ impl Vm {
                         "Iterator next is not a function".into(),
                     ));
                 }
-                return self
-                    .call_value(next_fn, iter_v, &[input])
-                    .map(IterStep::Object);
+                return match input {
+                    Some(v) => self.call_value(next_fn, iter_v, &[v]),
+                    None => self.call_value(next_fn, iter_v, &[]),
+                }
+                .map(IterStep::Object);
             }
-            return self.resume_generator(ih, input, None).map(IterStep::Object);
+            return self.resume_generator(ih, send, None).map(IterStep::Object);
         }
         if ih.kind() == HeapKind::Iterator {
             self.sync_fast_array_iter(ih);
@@ -4113,13 +4166,15 @@ impl Vm {
                         "Iterator next is not a function".into(),
                     ));
                 }
-                return self
-                    .call_value(next_fn, iter, &[input])
-                    .map(IterStep::Object);
+                return match input {
+                    Some(v) => self.call_value(next_fn, iter, &[v]),
+                    None => self.call_value(next_fn, iter, &[]),
+                }
+                .map(IterStep::Object);
             }
             if let Some((sync, next)) = crate::builtins::async_from_sync_parts(self, ih) {
                 return self
-                    .async_from_sync_next_opt(sync, next, (!input.is_undefined()).then_some(input))
+                    .async_from_sync_next_opt(sync, next, input)
                     .map(IterStep::Object);
             }
             if crate::builtins::is_builtin_source_iterator(self, ih) {
@@ -4130,9 +4185,11 @@ impl Vm {
                 if !is_array_iter
                     && let Some(next_fn) = crate::builtins::builtin_next_override(self, ih)?
                 {
-                    return self
-                        .call_value(next_fn, iter_v, &[input])
-                        .map(IterStep::Object);
+                    return match input {
+                        Some(v) => self.call_value(next_fn, iter_v, &[v]),
+                        None => self.call_value(next_fn, iter_v, &[]),
+                    }
+                    .map(IterStep::Object);
                 }
                 let (value, done) = crate::builtins::builtin_iter_step(self, ih)?;
                 if unboxed {
@@ -4142,9 +4199,11 @@ impl Vm {
             }
             let proto = crate::builtins::iterator_instance_proto(self, ih);
             let next_fn = self.get_proto_property(proto, iter_v, "next")?;
-            return self
-                .call_value(next_fn, iter_v, &[input])
-                .map(IterStep::Object);
+            return match input {
+                Some(v) => self.call_value(next_fn, iter_v, &[v]),
+                None => self.call_value(next_fn, iter_v, &[]),
+            }
+            .map(IterStep::Object);
         }
         if let Some(inner) = self
             .heap
@@ -4159,9 +4218,11 @@ impl Vm {
                     "Iterator next is not a function".into(),
                 ));
             }
-            return self
-                .call_value(next_fn, inner, &[input])
-                .map(IterStep::Object);
+            return match input {
+                Some(v) => self.call_value(next_fn, inner, &[v]),
+                None => self.call_value(next_fn, inner, &[]),
+            }
+            .map(IterStep::Object);
         }
         let next_fn = match self.own_data_fast(ih, self.wk.next) {
             Some(f) => f,
@@ -4172,8 +4233,11 @@ impl Vm {
                 "Iterator missing next() method".into(),
             ));
         }
-        self.call_value(next_fn, iter_v, &[input])
-            .map(IterStep::Object)
+        match input {
+            Some(v) => self.call_value(next_fn, iter_v, &[v]),
+            None => self.call_value(next_fn, iter_v, &[]),
+        }
+        .map(IterStep::Object)
     }
 
     fn finish_iterator_next(

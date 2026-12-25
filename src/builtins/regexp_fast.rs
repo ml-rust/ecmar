@@ -1145,36 +1145,40 @@ pub(crate) fn encode_subject_if_needed(vm: &Vm, s_val: JsValue, unicode: bool) -
     if js_str.is_ascii() {
         return None;
     }
-    if let Some(units) = js_str.as_utf16_slice() {
+    if unicode {
+        let units = js_str.as_utf16_slice()?;
         let mut out = String::with_capacity(units.len() * 3);
-        if unicode {
-            let mut i = 0;
-            while i < units.len() {
-                let u = units[i];
-                if (0xD800..=0xDBFF).contains(&u)
-                    && i + 1 < units.len()
-                    && (0xDC00..=0xDFFF).contains(&units[i + 1])
-                {
-                    let cp =
-                        0x1_0000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
-                    if let Some(ch) = char::from_u32(cp) {
-                        out.push(ch);
-                    }
-                    i += 2;
+        let mut i = 0;
+        while i < units.len() {
+            let u = units[i];
+            if (0xD800..=0xDBFF).contains(&u)
+                && let Some(&lo) = units.get(i + 1)
+                && (0xDC00..=0xDFFF).contains(&lo)
+            {
+                let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
                 } else {
-                    out.push(utf16_unit_to_pua_char(u));
-                    i += 1;
+                    out.push('\u{FDD0}');
                 }
+                i += 2;
+                continue;
             }
-        } else {
-            for &u in units {
-                out.push(utf16_unit_to_pua_char(u));
+            if let Some(ch) = char::from_u32(u as u32) {
+                out.push(ch);
+            } else {
+                out.push('\u{FDD0}');
             }
+            i += 1;
         }
         return Some(out);
     }
-    if unicode {
-        return None;
+    if let Some(units) = js_str.as_utf16_slice() {
+        let mut out = String::with_capacity(units.len() * 3);
+        for &u in units {
+            out.push(utf16_unit_to_pua_char(u));
+        }
+        return Some(out);
     }
     let s = js_str.as_flat_str()?;
     encode_str_to_pua_if_astral(s)

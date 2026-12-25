@@ -226,6 +226,8 @@ pub(super) struct FuncState {
     pub(super) is_static_init: bool,
     /// Non-simple parameter names declared by this function for direct-eval conflict checks.
     pub(super) eval_param_names: Vec<String>,
+    /// Top-level body lexical binding names (`let`/`const`/`class`) for non-strict direct-eval conflict checks.
+    pub(super) eval_lex_names: Vec<String>,
     /// Class environment recorded when this function contains a direct `eval` call.
     pub(super) eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
     /// Pending instance field and private method initializers for derived constructors,
@@ -306,6 +308,7 @@ impl FuncState {
             eval_in_class_field_init: false,
             is_static_init: false,
             eval_param_names: Vec::new(),
+            eval_lex_names: Vec::new(),
             eval_class_env: None,
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
@@ -541,6 +544,7 @@ impl FuncState {
         self.call_ics.shrink_to_fit();
         self.template_sites.shrink_to_fit();
         self.eval_param_names.shrink_to_fit();
+        self.eval_lex_names.shrink_to_fit();
         let mut proto = FunctionProto::default();
         proto.observes_lexical_this = observes_lexical_this;
         proto.name = self.name;
@@ -562,6 +566,7 @@ impl FuncState {
         proto.eval_allow_new_target = self.eval_allow_new_target;
         proto.eval_in_class_field_init = self.eval_in_class_field_init;
         proto.eval_param_names = self.eval_param_names;
+        proto.eval_lex_names = self.eval_lex_names;
         proto.eval_class_env = self.eval_class_env;
         proto.call_flags = code_flags;
         proto.set_ics(self.ics);
@@ -601,6 +606,8 @@ pub struct Compiler {
     pub(super) exported_bindings: HashMap<String, String>,
     /// Stack of lexical private-name environments for enclosing classes.
     pub(super) private_scopes: Vec<PrivateScope>,
+    /// Stack of inner class name bindings for enclosing classes.
+    pub(super) class_inner_names: Vec<String>,
     /// Final capture plans of compiled functions, keyed by [`capture_hint_key`].
     pub(super) capture_hints: HashMap<(usize, usize, usize, usize), CapturePlan>,
     /// Address of a chain node already compiled into a register, and that register.
@@ -626,15 +633,20 @@ impl Compiler {
     ///
     /// The returned `entry_id` indexes the top-level script prototype.
     pub fn compile(program: &Program) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None)
+        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None, false)
     }
 
     /// Compiles JavaScript source and returns the deterministic compiler work-step count.
     #[doc(hidden)]
     pub fn compile_source_step_count_for_test(source: &str) -> EcmaResult<usize> {
         let program = crate::parser::Parser::parse_source(source)?;
-        let (_, _, steps) =
-            Self::compile_with_module_env_counted(&program, HashMap::new(), HashMap::new(), None)?;
+        let (_, _, steps) = Self::compile_with_module_env_counted(
+            &program,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            false,
+        )?;
         Ok(steps)
     }
 
@@ -645,7 +657,7 @@ impl Compiler {
         program: &Program,
         env: Option<&EvalClassEnv>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), env)
+        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), env, true)
     }
 
     /// Compiles an ES module [`Program`] using URL-free `mod_ctx` slot indices.
@@ -657,7 +669,7 @@ impl Compiler {
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None)
+        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None, false)
     }
 
     /// Returns the context depth from the current instruction's active context
@@ -673,12 +685,14 @@ impl Compiler {
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
         eval_env: Option<&EvalClassEnv>,
+        is_eval: bool,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
         let (protos, entry_id, _) = Self::compile_with_module_env_counted(
             program,
             imported_bindings,
             exported_bindings,
             eval_env,
+            is_eval,
         )?;
         Ok((protos, entry_id))
     }
@@ -688,6 +702,7 @@ impl Compiler {
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
         eval_env: Option<&EvalClassEnv>,
+        is_eval: bool,
     ) -> EcmaResult<(Vec<FunctionProto>, u32, usize)> {
         let is_async = program.is_module && has_top_level_await(&program.body);
         let is_strict = program.is_module || has_use_strict_directive(&program.body);
@@ -698,6 +713,7 @@ impl Compiler {
             imported_bindings,
             exported_bindings,
             private_scopes: Vec::new(),
+            class_inner_names: Vec::new(),
             capture_hints: HashMap::new(),
             precompiled: None,
             work_steps: Cell::new(0),
@@ -707,6 +723,7 @@ impl Compiler {
             compiler.funcs.clear();
             compiler.finished.clear();
             compiler.private_scopes.clear();
+            compiler.class_inner_names.clear();
             let mut state = FuncState::new(
                 Some(if program.is_module {
                     "<module>".into()
@@ -725,7 +742,7 @@ impl Compiler {
             if let Some(env) = eval_env {
                 compiler.enter_eval_class_env(env)?;
             }
-            let entry_state = compiler.compile_program_pass(program, is_strict)?;
+            let entry_state = compiler.compile_program_pass(program, is_strict, is_eval)?;
             if let Some(next) = entry_state.next_capture_plan() {
                 plan = next;
                 continue;
@@ -758,6 +775,7 @@ impl Compiler {
         &mut self,
         program: &Program,
         is_strict: bool,
+        is_eval: bool,
     ) -> EcmaResult<FuncState> {
         let compiler = self;
         let result_reg = compiler.cur_mut()?.alloc_reg()?;
@@ -774,6 +792,7 @@ impl Compiler {
         if program.is_module {
             compiler.predeclare_hoisted_vars(prog_body)?;
             compiler.predeclare_bindings(prog_body)?;
+            compiler.sync_exported_hoisted_vars(prog_body)?;
         } else {
             compiler.predeclare_script_tdz(prog_body);
             compiler.predeclare_script_non_deletable(prog_body);
@@ -782,6 +801,9 @@ impl Compiler {
                 let empty_params = HashSet::new();
                 let (ptrs, names) = collect_annex_b_hoisted_fns(prog_body, &empty_params);
                 if let Some(state) = compiler.funcs.last_mut() {
+                    if !is_eval {
+                        state.script_non_deletable.extend(names.iter().cloned());
+                    }
                     state.annex_b_fn_ptrs = ptrs;
                     state.annex_b_hoisted_names = names;
                 }
@@ -838,13 +860,7 @@ impl Compiler {
                         name_idx,
                         src: undef_reg,
                     });
-                    let ic_idx = c.cur_mut()?.add_ic()?;
-                    c.cur_mut()?.emit(OpCode::SetPropIc {
-                        obj: gt_reg,
-                        name_idx,
-                        val: undef_reg,
-                        ic_idx,
-                    });
+                    c.emit_define_data_prop(gt_reg, &name, undef_reg, true, true, is_eval)?;
                     let after = c.cur()?.code.len() as u32;
                     c.cur_mut()?.patch_jump(j_skip, after);
                     Ok(())
@@ -1256,7 +1272,9 @@ impl Compiler {
     pub(super) fn record_eval_class_env(&mut self) -> EcmaResult<()> {
         let state = self.cur()?;
         if state.eval_class_env.is_some()
-            || (state.super_ctx.is_none() && self.private_scopes.is_empty())
+            || (state.super_ctx.is_none()
+                && self.private_scopes.is_empty()
+                && self.class_inner_names.is_empty())
         {
             return Ok(());
         }
@@ -1279,11 +1297,16 @@ impl Compiler {
         let frame_idx = self.funcs.len() - 1;
         let mut captures: Vec<LazyCapture> = Vec::new();
         let mut seen_captures: FxHashSet<&str> = FxHashSet::default();
-        let bindings = super_ctx.iter().map(|(name, _)| name).chain(
-            private_names
-                .iter()
-                .filter_map(|p| p.brand_binding.as_ref()),
-        );
+        let inner_names = self.class_inner_names.clone();
+        let bindings = super_ctx
+            .iter()
+            .map(|(name, _)| name)
+            .chain(
+                private_names
+                    .iter()
+                    .filter_map(|p| p.brand_binding.as_ref()),
+            )
+            .chain(inner_names.iter().rev());
         for name in bindings {
             self.bump_steps(1);
             if !seen_captures.insert(name.as_str()) {
@@ -3099,7 +3122,11 @@ pub(super) fn collect_pattern_bound_names_ref<'a>(
     }
 }
 
-fn collect_stmt_lex_names<'a>(stmt: &'a Stmt, include_funcs: bool, out: &mut HashSet<&'a str>) {
+pub(super) fn collect_stmt_lex_names<'a>(
+    stmt: &'a Stmt,
+    include_funcs: bool,
+    out: &mut HashSet<&'a str>,
+) {
     match stmt {
         Stmt::VarDecl { kind, pattern, .. } if is_lexical_var_kind(*kind) => {
             collect_pattern_bound_names_ref(pattern, out);

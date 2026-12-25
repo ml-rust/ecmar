@@ -220,13 +220,17 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         return vm.eval_source_with_strict(&source, None);
     };
     let class_env = proto.eval_class_env.clone();
+    let mut param_names = proto.eval_param_names.clone();
+    if !proto.is_strict && !proto.eval_lex_names.is_empty() && !body_has_use_strict(&source) {
+        param_names.extend(proto.eval_lex_names.iter().cloned());
+    }
     let ctx = DirectEvalCtx {
         strict: proto.is_strict,
         allow_super_property: proto.eval_allow_super_property,
         allow_super_call: proto.eval_allow_super_call,
         allow_new_target: proto.eval_allow_new_target,
         in_class_field_init: proto.eval_in_class_field_init,
-        param_names: proto.eval_param_names.clone(),
+        param_names,
         class_env,
         this_val: frame.this_val,
         new_target: vm.frames.new_target(vm.frames.len() - 1),

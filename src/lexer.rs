@@ -1394,8 +1394,8 @@ impl<'a> Lexer<'a> {
                     Ok((decoded, _)) => {
                         if !cooked_invalid {
                             if let Some(unit) = self.last_lone_surrogate_unit {
-                                let buf =
-                                    cooked_u16.get_or_insert_with(|| c_buf.encode_utf16().collect());
+                                let buf = cooked_u16
+                                    .get_or_insert_with(|| c_buf.encode_utf16().collect());
                                 buf.push(unit);
                             } else if let Some(buf) = cooked_u16.as_mut() {
                                 let mut tmp = [0u16; 2];

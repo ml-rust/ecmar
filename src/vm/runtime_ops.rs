@@ -302,7 +302,10 @@ impl Vm {
     /// Executes object rest, excluding the keys listed in `excl`.
     pub(super) fn op_object_rest(&mut self, s: JsValue, excl: JsValue) -> EcmaResult<JsValue> {
         let excluded: Vec<String> = match excl.as_handle().and_then(|h| self.heap.array(h)) {
-            Some(vec) => vec.iter().map(|v| self.format_value(*v)).collect(),
+            Some(vec) => vec
+                .iter()
+                .map(|v| self.to_property_key(*v).into_owned())
+                .collect(),
             _ => Vec::new(),
         };
         let out_h: Handle = self.heap.alloc_object(self.cur_realm.object_proto)?;

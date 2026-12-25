@@ -423,6 +423,24 @@ impl Compiler {
                     slot: mod_slot,
                 });
                 let name_idx = self.cur_mut()?.add_string_const(&exported)?;
+                let name_reg = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::LoadConst {
+                    dst: name_reg,
+                    idx: name_idx,
+                });
+                let has_reg = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::In {
+                    dst: has_reg,
+                    a: name_reg,
+                    b: ns_reg,
+                });
+                let j_ok = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: has_reg,
+                    target: 0,
+                });
+                self.emit_throw_tdz(name)?;
+                let ok_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_ok, ok_pc);
                 let ic_idx = self.cur_mut()?.add_ic()?;
                 self.cur_mut()?.emit(OpCode::GetPropIc {
                     dst,
@@ -587,6 +605,26 @@ impl Compiler {
         if self.is_script_tdz(name) {
             return self.emit_throw_tdz(name);
         }
+        if self.is_enclosing_script_tdz(name)
+            && let Some(flag) = self.resolve_script_tdz_flag(name)
+        {
+            self.with_saved_regs(|c| {
+                let flag_reg = c.alloc_temp()?;
+                c.cur_mut()?.emit(OpCode::LoadCtx {
+                    dst: flag_reg,
+                    depth: flag.depth,
+                    slot: flag.slot,
+                });
+                let j_ok = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: flag_reg,
+                    target: 0,
+                });
+                c.emit_throw_tdz(name)?;
+                let ok_pc = c.cur()?.code.len() as u32;
+                c.cur_mut()?.patch_jump(j_ok, ok_pc);
+                Ok(())
+            })?;
+        }
         if self.cur()?.is_static_init && self.is_upvalue_tdz(frame_idx, name) {
             return self.emit_throw_tdz(name);
         }
@@ -603,6 +641,13 @@ impl Compiler {
             }
             self.emit_store_ctx_ref(b, src, name)?;
             self.sync_module_export_if_needed(name, src)?;
+            return Ok(());
+        }
+        if self.imported_bindings.contains_key(name) {
+            let msg_idx = self
+                .cur_mut()?
+                .add_string_const(&format!("Assignment to constant variable '{name}'"))?;
+            self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
             return Ok(());
         }
         let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -768,6 +813,7 @@ impl Compiler {
                     key,
                     value,
                     computed,
+                    is_shorthand,
                 } => {
                     if !computed && let Expr::String(name) = key {
                         let val_reg = self.alloc_temp()?;
@@ -796,7 +842,7 @@ impl Compiler {
                         } else {
                             self.compile_expr(value, val_reg)?;
                         }
-                        if name == "__proto__" {
+                        if name == "__proto__" && !is_shorthand {
                             self.cur_mut()?.emit(OpCode::DefineObjectProto {
                                 obj: dst,
                                 proto: val_reg,
@@ -1967,6 +2013,7 @@ impl Compiler {
                     key,
                     value,
                     computed,
+                    ..
                 } => {
                     let val_reg = self.alloc_temp()?;
                     if !computed && let Expr::String(name) = key {

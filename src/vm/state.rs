@@ -4189,6 +4189,7 @@ impl Vm {
             handler: JsValue::from_handle(handler_h),
             revoked: false,
             callable: false,
+            private_bag: None,
         }));
         self.restore_roots(root_mark);
         let proxy_h = proxy_res?;

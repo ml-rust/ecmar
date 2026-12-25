@@ -86,7 +86,7 @@ fn async_from_sync_next_method(
         let capability = vm.heap.alloc_promise()?;
         vm.push_root(JsValue::from_handle(capability));
         let step = if next.is_undefined() {
-            vm.iterator_step(sync, JsValue::undefined(), true)
+            vm.iterator_step(sync, None, true)
         } else if Vm::is_callable_value(next) {
             vm.call_value(next, sync, &[])
                 .map(crate::vm::IterStep::Object)

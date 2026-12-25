@@ -1150,11 +1150,14 @@ pub const CALL_FLAG_HAS_TRY_OR_WITH: u32 = 1 << 12;
 /// Set on every prototype compiled as part of an ES module so `import.meta` and
 /// dynamic `import()` read the module URL from the closure's root `mod_ctx`.
 pub const CALL_FLAG_MODULE: u32 = 1 << 13;
+/// `FunctionProto::call_flags`: function is a non-constructor concise method or accessor.
+pub const CALL_FLAG_NON_CONSTRUCTOR: u32 = 1 << 14;
 /// Mask of `CALL_FLAG_*` bits computed from bytecode that `sync_call_flags` preserves.
 const CALL_FLAG_CODE_MASK: u32 = CALL_FLAG_USES_NEW_TARGET
     | CALL_FLAG_USES_SUPER_CALL
     | CALL_FLAG_HAS_TRY_OR_WITH
-    | CALL_FLAG_MODULE;
+    | CALL_FLAG_MODULE
+    | CALL_FLAG_NON_CONSTRUCTOR;
 
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]
@@ -1231,6 +1234,8 @@ pub struct FunctionProto {
     pub eval_in_class_field_init: bool,
     /// Non-simple parameter names declared by this function for direct-eval conflict checks.
     pub eval_param_names: Vec<String>,
+    /// Top-level body lexical binding names (`let`/`const`/`class`) for non-strict direct-eval conflict checks.
+    pub eval_lex_names: Vec<String>,
     /// Class or object-literal environment visible to direct `eval` inside this function.
     pub eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
     /// Exact source text for dynamic functions (`CreateDynamicFunction` `toString`).
@@ -1279,6 +1284,7 @@ impl Default for FunctionProto {
             eval_allow_new_target: false,
             eval_in_class_field_init: false,
             eval_param_names: Vec::new(),
+            eval_lex_names: Vec::new(),
             eval_class_env: None,
             source_text: None,
         }
@@ -1547,6 +1553,7 @@ impl FunctionProto {
             eval_allow_new_target: self.eval_allow_new_target,
             eval_in_class_field_init: self.eval_in_class_field_init,
             eval_param_names: Vec::new(),
+            eval_lex_names: Vec::new(),
             eval_class_env: None,
             source_text: self.source_text.clone(),
         }
@@ -1825,6 +1832,7 @@ impl FunctionProto {
         self.lazy_body = None;
         self.call_flags &= !CALL_FLAG_LAZY;
         self.eval_param_names = Vec::new();
+        self.eval_lex_names = Vec::new();
         self.eval_class_env = None;
     }
 }

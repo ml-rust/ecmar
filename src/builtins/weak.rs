@@ -379,10 +379,7 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             .define_property(proto, name, val, non_enum, &mut vm.shapes)?;
     }
     let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
-        ctor: |vm, _, _args| {
-            let h = vm.heap.alloc(HeapObject::WeakSet(JsWeakSet::default()))?;
-            Ok(JsValue::from_handle(h))
-        },
+        ctor: ws_ctor,
         prototype: proto,
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
@@ -390,6 +387,115 @@ fn install_weak_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     crate::builtins::intl::set_to_string_tag(vm, proto, "WeakSet")?;
     vm.cur_realm.globals.insert("WeakSet".into(), ctor);
     Ok(())
+}
+
+fn ws_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if this
+        .as_handle()
+        .is_none_or(|h| h.kind() != HeapKind::Object)
+        || this.as_handle() == vm.cur_realm.global_this.as_handle()
+    {
+        return Err(EcmaError::TypeError(
+            "Constructor WeakSet requires 'new'".into(),
+        ));
+    }
+    let h = vm.heap.alloc(HeapObject::WeakSet(JsWeakSet::default()))?;
+    let ws_val = JsValue::from_handle(h);
+    if let Some(iter) = args.first().copied().filter(|v| !v.is_nullish()) {
+        let root_mark = vm.save_roots();
+        vm.push_root(ws_val);
+        let res = populate_weak_set_from_iterable(vm, ws_val, iter);
+        vm.restore_roots(root_mark);
+        res?;
+    }
+    Ok(ws_val)
+}
+
+fn populate_weak_set_from_iterable(vm: &mut Vm, ws_val: JsValue, iter: JsValue) -> EcmaResult<()> {
+    let root_mark = vm.save_roots();
+    vm.push_root(ws_val);
+    let res = (|| -> EcmaResult<()> {
+        let adder = vm.get_property(ws_val, "add")?;
+        if !Vm::is_callable_value(adder) {
+            return Err(EcmaError::TypeError("WeakSet add is not a function".into()));
+        }
+        vm.push_root(adder);
+        let sym_ctor = vm
+            .cur_realm
+            .globals
+            .get("Symbol")
+            .copied()
+            .ok_or_else(|| EcmaError::TypeError("Object is not iterable".into()))?;
+        let iter_sym = vm.get_property(sym_ctor, "iterator")?;
+        let iter_key = vm.to_property_key(iter_sym).into_owned();
+        let iter_method = vm.get_property(iter, &iter_key)?;
+        if !Vm::is_callable_value(iter_method) {
+            return Err(EcmaError::TypeError("Object is not iterable".into()));
+        }
+        let iter_val = vm.call_value(iter_method, iter, &[])?;
+        if !is_js_object(iter_val) {
+            return Err(EcmaError::TypeError(
+                "Iterator result is not an object".into(),
+            ));
+        }
+        vm.push_root(iter_val);
+        let next_method = vm.get_property(iter_val, "next")?;
+        if !Vm::is_callable_value(next_method) {
+            return Err(EcmaError::TypeError(
+                "Iterator next is not a function".into(),
+            ));
+        }
+        vm.push_root(next_method);
+        loop {
+            if let Err(err) = vm.check_stop_signal() {
+                vm.restore_roots(root_mark);
+                return Err(err);
+            }
+            let iter_mark = vm.save_roots();
+            let step = match vm.call_value(next_method, iter_val, &[]) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            if !is_js_object(step) {
+                vm.restore_roots(iter_mark);
+                return Err(EcmaError::TypeError(
+                    "Iterator result is not an object".into(),
+                ));
+            }
+            vm.push_root(step);
+            let done = match vm.get_prop_ic(step, "done", u32::MAX, 0) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            if vm.is_truthy(done) {
+                vm.restore_roots(iter_mark);
+                break;
+            }
+            let item = match vm.get_prop_ic(step, "value", u32::MAX, 0) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            vm.push_root(item);
+            if let Err(e) = vm.call_value(adder, ws_val, &[item]) {
+                close_iterator_silent(vm, iter_val);
+                vm.restore_roots(iter_mark);
+                return Err(e);
+            }
+            vm.restore_roots(iter_mark);
+        }
+        Ok(())
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn ws_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -502,8 +608,14 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let _ = vm
         .heap
         .define_property(proto, "unregister", unregister, non_enum, &mut vm.shapes)?;
+    crate::builtins::intl::set_to_string_tag(vm, proto, "FinalizationRegistry")?;
     let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: |vm, _, args| {
+            if vm.active_new_target.is_none_or(|nt| nt.is_undefined()) {
+                return Err(EcmaError::TypeError(
+                    "Constructor FinalizationRegistry requires 'new'".into(),
+                ));
+            }
             let callback = args.first().copied().unwrap_or_else(JsValue::undefined);
             let is_fn = callback
                 .as_handle()
@@ -524,7 +636,23 @@ fn install_finalization_registry(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         prototype: proto,
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
-    attach_proto_and_ctor(vm, ctor, proto)?;
+    crate::builtins::intl::set_fn_meta(vm, ctor, "FinalizationRegistry", 1)?;
+    if let Some(ctor_h) = ctor.as_handle() {
+        let ctor_bag = vm.resolve_prop_target(ctor_h)?;
+        let proto_desc = crate::property::PropertyDescriptor::data(
+            crate::property::PropertyAttributes::new(false, false, false),
+        );
+        let _ = vm.heap.define_property(
+            ctor_bag,
+            "prototype",
+            JsValue::from_handle(proto),
+            proto_desc,
+            &mut vm.shapes,
+        )?;
+    }
+    let _ = vm
+        .heap
+        .define_property(proto, "constructor", ctor, non_enum, &mut vm.shapes)?;
     vm.cur_realm
         .globals
         .insert("FinalizationRegistry".into(), ctor);
@@ -564,6 +692,11 @@ fn fr_register(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         "FinalizationRegistry target must be an object",
     )?;
     let held_value = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    if held_value.as_handle() == Some(target) {
+        return Err(EcmaError::TypeError(
+            "FinalizationRegistry target and heldValue must not be the same".into(),
+        ));
+    }
     let token = args.get(2).copied().filter(|v| !v.is_undefined());
     let token_h = match token {
         Some(t) => Some(require_weak_target(

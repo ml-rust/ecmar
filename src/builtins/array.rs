@@ -461,17 +461,17 @@ fn array_from_iterable(
 
 fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let src = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if src.is_null() || src.is_undefined() {
-        return Err(EcmaError::TypeError(
-            "Cannot convert undefined or null to object".into(),
-        ));
-    }
     let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
     if let Some(mf) = map_fn
         && !Vm::is_callable_value(mf)
     {
         return Err(EcmaError::TypeError(
             "Array.from mapping function must be callable".into(),
+        ));
+    }
+    if src.is_null() || src.is_undefined() {
+        return Err(EcmaError::TypeError(
+            "Cannot convert undefined or null to object".into(),
         ));
     }
     let this_arg = args.get(2).copied().unwrap_or_else(JsValue::undefined);
@@ -1326,7 +1326,10 @@ fn array_from_async(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             is_async_iter,
             use_define: custom_ctor,
         };
-        from_async_step(vm, ctx, 0)?;
+        if let Err(err) = from_async_step(vm, ctx, 0) {
+            let reason = take_error_value(vm, &err);
+            vm.reject_promise(promise, reason);
+        }
     } else {
         let len = match to_length(vm, src) {
             Ok(l) => l,
@@ -1354,7 +1357,12 @@ fn array_from_async(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         } else {
             JsValue::from_handle(vm.heap.alloc_array(Vec::new())?)
         };
-        from_async_array_like_step(vm, promise, out, custom_ctor, src, map_fn, this_arg, 0, len)?;
+        if let Err(err) =
+            from_async_array_like_step(vm, promise, out, custom_ctor, src, map_fn, this_arg, 0, len)
+        {
+            let reason = take_error_value(vm, &err);
+            vm.reject_promise(promise, reason);
+        }
     }
     Ok(JsValue::from_handle(promise))
 }

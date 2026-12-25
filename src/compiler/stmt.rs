@@ -142,6 +142,7 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
                         key,
                         value,
                         computed,
+                        ..
                     } => {
                         if let Expr::Assign {
                             op: AssignOp::Assign,
@@ -308,6 +309,7 @@ fn node_has_super(expr: &Expr) -> bool {
                 key,
                 computed,
                 value,
+                ..
             } => (*computed && expr_has_super(key)) || expr_has_super(value),
             crate::ast::ObjectProp::Accessor { key, computed, .. } => {
                 *computed && expr_has_super(key)
@@ -482,6 +484,7 @@ fn node_has_direct_eval(expr: &Expr) -> bool {
                 key,
                 computed,
                 value,
+                ..
             } => (*computed && expr_has_direct_eval(key)) || expr_has_direct_eval(value),
             crate::ast::ObjectProp::Accessor { key, computed, .. } => {
                 *computed && expr_has_direct_eval(key)
@@ -669,6 +672,7 @@ fn node_has_outer_new_target(expr: &Expr) -> bool {
                 key,
                 computed,
                 value,
+                ..
             } => (*computed && expr_has_outer_new_target(key)) || expr_has_outer_new_target(value),
             crate::ast::ObjectProp::Accessor { key, computed, .. } => {
                 *computed && expr_has_outer_new_target(key)
@@ -1023,25 +1027,20 @@ impl Compiler {
                     c.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
                 c.emit_finally_unwind(0)?;
-                if c.cur()?.is_derived_ctor {
+                if c.cur()?.is_derived_ctor && c.cur()?.uses_derived_this_box {
                     if expr.is_some() {
-                        c.emit_derived_return_check(reg)?;
-                    }
-                    if c.cur()?.uses_derived_this_box {
-                        if expr.is_some() {
-                            let j_undef = c.cur_mut()?.emit(OpCode::JumpIfUndef {
-                                val: reg,
-                                target: 0,
-                            });
-                            let j_ret = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
-                            let undef_pc = c.cur()?.code.len() as u32;
-                            c.cur_mut()?.patch_jump(j_undef, undef_pc);
-                            c.emit_load_this(reg)?;
-                            let ret_pc = c.cur()?.code.len() as u32;
-                            c.cur_mut()?.patch_jump(j_ret, ret_pc);
-                        } else {
-                            c.emit_load_this(reg)?;
-                        }
+                        let j_undef = c.cur_mut()?.emit(OpCode::JumpIfUndef {
+                            val: reg,
+                            target: 0,
+                        });
+                        let j_ret = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                        let undef_pc = c.cur()?.code.len() as u32;
+                        c.cur_mut()?.patch_jump(j_undef, undef_pc);
+                        c.emit_load_this(reg)?;
+                        let ret_pc = c.cur()?.code.len() as u32;
+                        c.cur_mut()?.patch_jump(j_ret, ret_pc);
+                    } else {
+                        c.emit_load_this(reg)?;
                     }
                 }
                 c.cur_mut()?.emit(OpCode::Return { src: reg });
@@ -1465,6 +1464,117 @@ impl Compiler {
         }
     }
 
+    /// Initializes exported module `var` bindings to `undefined` on `mod_ctx[0]`
+    /// before module body statements run so cyclic imports read `undefined`
+    /// while uninitialized `let`/`const`/`class`/`default` bindings throw TDZ `ReferenceError`.
+    pub(super) fn sync_exported_hoisted_vars(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
+        if self.exported_bindings.is_empty() {
+            return Ok(());
+        }
+        let mut names = std::collections::HashSet::new();
+        Self::collect_module_hoisted_var_names(stmts, &mut names);
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut exported: Vec<String> = names
+            .into_iter()
+            .filter_map(|n| self.exported_bindings.get(n).cloned())
+            .collect();
+        if exported.is_empty() {
+            return Ok(());
+        }
+        exported.sort();
+        self.with_saved_regs(|c| {
+            let undef_reg = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::LoadUndef { dst: undef_reg });
+            for exp in exported {
+                c.emit_set_module_export(&exp, undef_reg)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn collect_module_hoisted_var_names<'a>(
+        stmts: &'a [Stmt],
+        names: &mut std::collections::HashSet<&'a str>,
+    ) {
+        for stmt in stmts {
+            Self::collect_module_hoisted_var_names_stmt(stmt, names);
+        }
+    }
+
+    fn collect_module_hoisted_var_names_stmt<'a>(
+        stmt: &'a Stmt,
+        names: &mut std::collections::HashSet<&'a str>,
+    ) {
+        match stmt {
+            Stmt::VarDecl {
+                kind: VarKind::Var,
+                pattern,
+                ..
+            } => super::scope::collect_pattern_bound_names_ref(pattern, names),
+            Stmt::VarDeclList(decls) | Stmt::Block(decls) => {
+                Self::collect_module_hoisted_var_names(decls, names);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_module_hoisted_var_names_stmt(then_branch, names);
+                if let Some(els) = else_branch {
+                    Self::collect_module_hoisted_var_names_stmt(els, names);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Labeled { body, .. }
+            | Stmt::With { body, .. } => {
+                Self::collect_module_hoisted_var_names_stmt(body, names);
+            }
+            Stmt::For(f) => {
+                if let Some(ForInit::Vars(VarKind::Var, decls)) = &f.init {
+                    for (pattern, _) in decls {
+                        super::scope::collect_pattern_bound_names_ref(pattern, names);
+                    }
+                }
+                Self::collect_module_hoisted_var_names_stmt(&f.body, names);
+            }
+            Stmt::ForIn(fi) => {
+                if fi.kind == Some(VarKind::Var) {
+                    super::scope::collect_pattern_bound_names_ref(&fi.pattern, names);
+                }
+                Self::collect_module_hoisted_var_names_stmt(&fi.body, names);
+            }
+            Stmt::ForOf(fo) => {
+                if fo.kind == Some(VarKind::Var) {
+                    super::scope::collect_pattern_bound_names_ref(&fo.pattern, names);
+                }
+                Self::collect_module_hoisted_var_names_stmt(&fo.body, names);
+            }
+            Stmt::Switch(sw) => {
+                for case in &sw.cases {
+                    Self::collect_module_hoisted_var_names(&case.body, names);
+                }
+            }
+            Stmt::Try(try_stmt) => {
+                Self::collect_module_hoisted_var_names(&try_stmt.block, names);
+                if let Some(catch_body) = &try_stmt.catch_body {
+                    Self::collect_module_hoisted_var_names(catch_body, names);
+                }
+                if let Some(finally_body) = &try_stmt.finally_body {
+                    Self::collect_module_hoisted_var_names(finally_body, names);
+                }
+            }
+            Stmt::Export(exp) => {
+                if let crate::ast::ExportDecl::Decl(inner) = exp.as_ref() {
+                    Self::collect_module_hoisted_var_names_stmt(inner, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn predeclare_bindings(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
         if self.cur()?.is_script {
             if self.cur()?.scope_depth > 0 && !self.is_module {
@@ -1634,12 +1744,12 @@ impl Compiler {
         inferred_name: &str,
     ) -> EcmaResult<()> {
         match expr {
-            Expr::Function(func) if func.name.as_deref().is_none_or(str::is_empty) => {
+            Expr::Function(func) if func.name.is_none() => {
                 let mut named = func.clone();
                 named.name = Some(inferred_name.to_owned());
                 self.compile_func_value(&named, dst)
             }
-            Expr::Class(class) if class.name.as_deref().is_none_or(str::is_empty) => {
+            Expr::Class(class) if class.name.is_none() => {
                 let has_static_name = class.methods.iter().any(|m| {
                     m.is_static && !m.is_private && m.computed_key.is_none() && m.name == "name"
                 }) || class.fields.iter().any(|f| {
@@ -1705,6 +1815,32 @@ impl Compiler {
                             c.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
                         }
                         let name_idx = c.cur_mut()?.add_string_const(name)?;
+                        if kind == VarKind::Var && c.cur()?.is_strict {
+                            let name_str_reg = c.alloc_temp()?;
+                            c.cur_mut()?.emit(OpCode::LoadConst {
+                                dst: name_str_reg,
+                                idx: name_idx,
+                            });
+                            let gt_reg = c.alloc_temp()?;
+                            let gt_idx = c.cur_mut()?.add_string_const("globalThis")?;
+                            c.cur_mut()?.emit(OpCode::GetGlobal {
+                                dst: gt_reg,
+                                name_idx: gt_idx,
+                            });
+                            let has_reg = c.alloc_temp()?;
+                            c.cur_mut()?.emit(OpCode::In {
+                                dst: has_reg,
+                                a: name_str_reg,
+                                b: gt_reg,
+                            });
+                            let j_skip = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                                cond: has_reg,
+                                target: 0,
+                            });
+                            c.emit_define_data_prop(gt_reg, name, tmp, true, true, true)?;
+                            let after = c.cur()?.code.len() as u32;
+                            c.cur_mut()?.patch_jump(j_skip, after);
+                        }
                         c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
                     }
                     if c.is_module
@@ -1923,7 +2059,7 @@ impl Compiler {
     }
 
     pub(super) fn compile_func_value(&mut self, func: &FuncDecl, dst: u16) -> EcmaResult<()> {
-        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, None, false)
+        self.compile_func_value_with_inits(func, dst, &[], &[], &[], &[], None, None, false)
     }
 
     pub(super) fn compile_func_value_with_super(
@@ -1932,71 +2068,7 @@ impl Compiler {
         dst: u16,
         super_ctx: Option<(String, bool)>,
     ) -> EcmaResult<()> {
-        self.compile_func_value_with_inits(func, dst, &[], &[], &[], None, super_ctx, false)
-    }
-
-    /// Throws `TypeError` when a derived constructor explicitly returns a non-undefined primitive.
-    fn emit_derived_return_check(&mut self, val_reg: u16) -> EcmaResult<()> {
-        let j_undef = self.cur_mut()?.emit(OpCode::JumpIfUndef {
-            val: val_reg,
-            target: 0,
-        });
-        let typeof_reg = self.alloc_temp()?;
-        let lit_reg = self.alloc_temp()?;
-        let cmp_reg = self.alloc_temp()?;
-        self.cur_mut()?.emit(OpCode::Typeof {
-            dst: typeof_reg,
-            src: val_reg,
-        });
-        let fn_idx = self.cur_mut()?.add_string_const("function")?;
-        self.cur_mut()?.emit(OpCode::LoadConst {
-            dst: lit_reg,
-            idx: fn_idx,
-        });
-        self.cur_mut()?.emit(OpCode::StrictEq {
-            dst: cmp_reg,
-            a: typeof_reg,
-            b: lit_reg,
-        });
-        let j_fn = self.cur_mut()?.emit(OpCode::JumpIfTrue {
-            cond: cmp_reg,
-            target: 0,
-        });
-        let obj_idx = self.cur_mut()?.add_string_const("object")?;
-        self.cur_mut()?.emit(OpCode::LoadConst {
-            dst: lit_reg,
-            idx: obj_idx,
-        });
-        self.cur_mut()?.emit(OpCode::StrictEq {
-            dst: cmp_reg,
-            a: typeof_reg,
-            b: lit_reg,
-        });
-        let j_not_obj = self.cur_mut()?.emit(OpCode::JumpIfFalse {
-            cond: cmp_reg,
-            target: 0,
-        });
-        self.cur_mut()?.emit(OpCode::LoadNull { dst: lit_reg });
-        self.cur_mut()?.emit(OpCode::StrictEq {
-            dst: cmp_reg,
-            a: val_reg,
-            b: lit_reg,
-        });
-        let j_not_null = self.cur_mut()?.emit(OpCode::JumpIfFalse {
-            cond: cmp_reg,
-            target: 0,
-        });
-        let throw_pc = self.cur()?.code.len() as u32;
-        let msg_idx = self
-            .cur_mut()?
-            .add_string_const("Derived constructors may only return object or undefined")?;
-        self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
-        let ok_pc = self.cur()?.code.len() as u32;
-        self.cur_mut()?.patch_jump(j_not_obj, throw_pc);
-        self.cur_mut()?.patch_jump(j_undef, ok_pc);
-        self.cur_mut()?.patch_jump(j_fn, ok_pc);
-        self.cur_mut()?.patch_jump(j_not_null, ok_pc);
-        Ok(())
+        self.compile_func_value_with_inits(func, dst, &[], &[], &[], &[], None, super_ctx, false)
     }
 
     /// Throws `TypeError` when a static computed class field key resolves to `"prototype"`
@@ -2142,6 +2214,7 @@ impl Compiler {
                             is_async: false,
                             is_generator: false,
                             is_arrow: false,
+                            is_method: false,
                         };
                         let fn_reg = c.alloc_temp()?;
                         c.compile_func_value_with_super(&field_fn, fn_reg, super_ctx.clone())?;
@@ -2204,6 +2277,7 @@ impl Compiler {
         fields: &[ClassField],
         private_methods: &[&ClassMethod],
         extra_stmts: &[Vec<Stmt>],
+        static_order: &[bool],
         bind_this_as: Option<&str>,
         super_ctx: Option<(String, bool)>,
         is_derived_ctor_return: bool,
@@ -2267,6 +2341,15 @@ impl Compiler {
         } else {
             Vec::new()
         };
+        let eval_lex_names: Vec<String> = if !is_strict {
+            let mut lex = std::collections::HashSet::new();
+            for stmt in func.body.iter() {
+                super::scope::collect_stmt_lex_names(stmt, false, &mut lex);
+            }
+            lex.into_iter().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        };
 
         let can_defer = !func.is_async
             && !func.is_generator
@@ -2325,8 +2408,12 @@ impl Compiler {
             proto.eval_allow_new_target = eval_allow_new_target;
             proto.eval_in_class_field_init = eval_in_class_field_init;
             proto.eval_param_names = eval_param_names;
+            proto.eval_lex_names = eval_lex_names;
             if func.is_arrow && eval_allow_new_target {
                 proto.call_flags |= crate::bytecode::CALL_FLAG_USES_NEW_TARGET;
+            }
+            if func.is_method {
+                proto.call_flags |= crate::bytecode::CALL_FLAG_NON_CONSTRUCTOR;
             }
             proto.sync_call_flags();
             let expected_arg_count = func
@@ -2373,6 +2460,7 @@ impl Compiler {
             state.eval_in_class_field_init = eval_in_class_field_init;
             state.is_static_init = func.name.as_deref() == Some("<static_init>");
             state.eval_param_names = eval_param_names.clone();
+            state.eval_lex_names = eval_lex_names.clone();
             state.with_depth = outer_with;
             state.outer_with_depth = outer_with;
             state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
@@ -2385,6 +2473,7 @@ impl Compiler {
                 fields,
                 private_methods,
                 extra_stmts,
+                static_order,
                 bind_this_as,
                 is_derived_ctor,
                 is_derived_ctor_return,
@@ -2412,7 +2501,11 @@ impl Compiler {
         self.capture_hints
             .insert(hint_key, finished_state.final_capture_plan());
         let proto_id = self.finished.len() as u32;
-        self.finished.push(finished_state.finish(&self.finished));
+        let mut proto = finished_state.finish(&self.finished);
+        if func.is_method {
+            proto.call_flags |= crate::bytecode::CALL_FLAG_NON_CONSTRUCTOR;
+        }
+        self.finished.push(proto);
 
         let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
         let expected_arg_count = func
@@ -2435,6 +2528,7 @@ impl Compiler {
         fields: &[ClassField],
         private_methods: &[&ClassMethod],
         extra_stmts: &[Vec<Stmt>],
+        static_order: &[bool],
         bind_this_as: Option<&str>,
         is_derived_ctor: bool,
         is_derived_ctor_return: bool,
@@ -2518,22 +2612,50 @@ impl Compiler {
             self.emit_sync_local(self_reg)?;
         }
 
-        if !fields.is_empty() || !private_methods.is_empty() {
-            let fields_vec = fields.to_vec();
-            let pm_vec: Vec<ClassMethod> = private_methods.iter().map(|&pm| pm.clone()).collect();
-            if is_derived_ctor {
-                self.cur_mut()?.pending_instance_inits = Some((fields_vec, pm_vec));
-            } else {
-                self.emit_instance_inits(&fields_vec, &pm_vec)?;
+        if !static_order.is_empty() {
+            if !private_methods.is_empty() {
+                let pm_vec: Vec<ClassMethod> =
+                    private_methods.iter().map(|&pm| pm.clone()).collect();
+                self.emit_instance_inits(&[], &pm_vec)?;
             }
-        }
+            let mut field_idx = 0usize;
+            let mut block_idx = 0usize;
+            for &is_field in static_order {
+                if is_field {
+                    if let Some(field) = fields.get(field_idx) {
+                        self.emit_instance_inits(std::slice::from_ref(field), &[])?;
+                    }
+                    field_idx += 1;
+                } else {
+                    if let Some(block) = extra_stmts.get(block_idx) {
+                        self.push_scope()?;
+                        for s in block {
+                            self.compile_stmt(s)?;
+                        }
+                        self.pop_scope()?;
+                    }
+                    block_idx += 1;
+                }
+            }
+        } else {
+            if !fields.is_empty() || !private_methods.is_empty() {
+                let fields_vec = fields.to_vec();
+                let pm_vec: Vec<ClassMethod> =
+                    private_methods.iter().map(|&pm| pm.clone()).collect();
+                if is_derived_ctor {
+                    self.cur_mut()?.pending_instance_inits = Some((fields_vec, pm_vec));
+                } else {
+                    self.emit_instance_inits(&fields_vec, &pm_vec)?;
+                }
+            }
 
-        for block in extra_stmts {
-            self.push_scope()?;
-            for s in block {
-                self.compile_stmt(s)?;
+            for block in extra_stmts {
+                self.push_scope()?;
+                for s in block {
+                    self.compile_stmt(s)?;
+                }
+                self.pop_scope()?;
             }
-            self.pop_scope()?;
         }
 
         let desugared_body = desugar_using_stmts(&func.body);
@@ -2891,6 +3013,7 @@ impl Compiler {
             imported_bindings: std::collections::HashMap::new(),
             exported_bindings: std::collections::HashMap::new(),
             private_scopes: Vec::new(),
+            class_inner_names: Vec::new(),
             capture_hints: std::collections::HashMap::new(),
             precompiled: None,
             work_steps: std::cell::Cell::new(0),
@@ -2900,6 +3023,7 @@ impl Compiler {
             compiler.funcs.clear();
             compiler.finished.clear();
             compiler.private_scopes.clear();
+            compiler.class_inner_names.clear();
             let mut state = FuncState::new(
                 lazy.name.clone(),
                 false,
@@ -3109,6 +3233,7 @@ impl Compiler {
                 let inner_reg = self.declare_local(inner_name, true)?;
                 self.set_local_tdz(inner_reg, true);
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: inner_reg });
+                self.class_inner_names.push(inner_name.to_owned());
                 Some(inner_reg)
             } else {
                 None
@@ -3223,6 +3348,7 @@ impl Compiler {
                         is_async: false,
                         is_generator: false,
                         is_arrow: false,
+                        is_method: false,
                     }
                 } else {
                     FuncDecl {
@@ -3232,6 +3358,7 @@ impl Compiler {
                         is_async: false,
                         is_generator: false,
                         is_arrow: false,
+                        is_method: false,
                     }
                 }
             });
@@ -3393,6 +3520,7 @@ impl Compiler {
             dst,
             &inst_fields,
             &inst_private_methods,
+            &[],
             &[],
             None,
             inst_super_ctx.clone(),
@@ -3624,6 +3752,7 @@ impl Compiler {
                     is_async: false,
                     is_generator: false,
                     is_arrow: false,
+                    is_method: false,
                 };
                 let init_fn_reg = c.alloc_temp()?;
                 c.compile_func_value_with_inits(
@@ -3632,6 +3761,7 @@ impl Compiler {
                     &static_fields,
                     &static_private_methods,
                     &class.static_blocks,
+                    &class.static_order,
                     None,
                     static_super_ctx.clone(),
                     false,
@@ -3663,6 +3793,7 @@ impl Compiler {
             self.pop_scope()?;
         }
         if inner_binding_reg.is_some() {
+            self.class_inner_names.pop();
             self.pop_scope()?;
         }
         Ok(())

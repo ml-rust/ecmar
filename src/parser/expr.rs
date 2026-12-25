@@ -311,8 +311,19 @@ impl<'a> Parser<'a> {
             self.check_lhs_rest_trailing_comma(lhs_start_byte, lhs_end_byte)?;
         }
         self.advance();
+        let mut value = Box::new(self.parse_assign_expr()?);
+        if lhs_start_is_lparen && matches!(&left, Expr::Ident(_)) {
+            match value.as_mut() {
+                Expr::Function(func) if func.name.is_none() => {
+                    func.name = Some(String::new());
+                }
+                Expr::Class(class) if class.name.is_none() => {
+                    class.name = Some(String::new());
+                }
+                _ => {}
+            }
+        }
         let target = Box::new(left);
-        let value = Box::new(self.parse_assign_expr()?);
         Ok(Expr::Assign { op, target, value })
     }
 
@@ -550,6 +561,7 @@ impl<'a> Parser<'a> {
                 is_async,
                 is_generator: false,
                 is_arrow: true,
+                is_method: false,
             })))
         })();
         self.restore_ctx(saved);
@@ -1414,7 +1426,8 @@ impl<'a> Parser<'a> {
                 self.parse_func_decl(false, false)?,
             ))),
             TokenKind::Async => {
-                if matches!(self.peek_at(1), TokenKind::Function) && !self.has_newline_before_at(1) {
+                if matches!(self.peek_at(1), TokenKind::Function) && !self.has_newline_before_at(1)
+                {
                     self.advance();
                     Ok(Expr::Function(Box::new(self.parse_func_decl(true, false)?)))
                 } else {
@@ -1429,6 +1442,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn parse_template_parts(
         &mut self,
         head_cooked: Option<String>,
@@ -1640,6 +1654,7 @@ impl<'a> Parser<'a> {
                     is_async: false,
                     is_generator: false,
                     is_arrow: false,
+                    is_method: true,
                 },
                 is_setter,
             });
@@ -1681,8 +1696,10 @@ impl<'a> Parser<'a> {
                     is_async,
                     is_generator,
                     is_arrow: false,
+                    is_method: true,
                 })),
                 computed,
+                is_shorthand: false,
             });
         }
 
@@ -1693,6 +1710,7 @@ impl<'a> Parser<'a> {
                 key,
                 value,
                 computed: true,
+                is_shorthand: false,
             });
         }
 
@@ -1705,6 +1723,7 @@ impl<'a> Parser<'a> {
                 key,
                 value,
                 computed: false,
+                is_shorthand: false,
             })
         } else if self.eat(&TokenKind::Eq) {
             if !is_ident_key || !self.cover_init_is_assign_target(lbrace_pos) {
@@ -1723,6 +1742,7 @@ impl<'a> Parser<'a> {
                     value: Box::new(default),
                 },
                 computed: false,
+                is_shorthand: true,
             })
         } else {
             if !is_ident_key {
@@ -1736,6 +1756,7 @@ impl<'a> Parser<'a> {
                 key,
                 value: Expr::Ident(name),
                 computed: false,
+                is_shorthand: true,
             })
         }
     }

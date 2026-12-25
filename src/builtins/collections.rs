@@ -437,6 +437,11 @@ fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaResult<JsVal
 }
 
 fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if vm.active_new_target.is_none_or(|nt| nt.is_undefined()) {
+        return Err(EcmaError::TypeError(
+            "Constructor Promise requires 'new'".into(),
+        ));
+    }
     let executor = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !Vm::is_callable_value(executor) {
         return Err(EcmaError::TypeError(
@@ -454,12 +459,14 @@ fn promise_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     })?;
     let resolve_fn = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(resolve_id))?);
     vm.push_root(resolve_fn);
+    set_fn_meta(vm, resolve_fn, "", 1)?;
     let reject_id = vm.alloc_native(crate::vm::NativeCallable::PromiseReject {
         promise,
         resolved: std::rc::Rc::clone(&already_resolved),
     })?;
     let reject_fn = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(reject_id))?);
     vm.push_root(reject_fn);
+    set_fn_meta(vm, reject_fn, "", 1)?;
     let call_res = vm.call_value(executor, JsValue::undefined(), &[resolve_fn, reject_fn]);
     vm.restore_roots(root_mark);
     if let Err(err) = call_res

@@ -1893,6 +1893,15 @@ impl Vm {
                     if !es.contains(&key_str) {
                         return Ok(JsValue::undefined());
                     }
+                    if vm
+                        .heap
+                        .get_own_property(raw_ns, &key_str, &vm.shapes)
+                        .is_none()
+                    {
+                        return Err(EcmaError::ReferenceError(format!(
+                            "Cannot access '{key_str}' before initialization"
+                        )));
+                    }
                     vm.get_property(JsValue::from_handle(raw_ns), &key_str)
                 }),
                 &roots_ns,
@@ -2095,6 +2104,7 @@ impl Vm {
             handler: JsValue::from_handle(handler_h),
             revoked: false,
             callable: false,
+            private_bag: None,
         }))
     }
 
@@ -2521,6 +2531,7 @@ impl Vm {
             handler: JsValue::from_handle(handler_h),
             revoked: false,
             callable: false,
+            private_bag: None,
         }))
     }
 
@@ -2708,7 +2719,7 @@ impl Vm {
 
                 let ns_handle = self
                     .heap
-                    .alloc_object(self.cur_realm.object_proto)
+                    .alloc_object(None)
                     .map_err(|e| (EvalPhase::Runtime, e))?;
                 self.cur_realm.modules.insert(cache_key.clone(), ns_handle);
                 newly_added.push(cache_key.clone());
@@ -3855,7 +3866,9 @@ impl Vm {
                 {
                     return vm.get_property(JsValue::from_handle(source_ns), &key_owned);
                 }
-                Ok(JsValue::undefined())
+                Err(EcmaError::ReferenceError(format!(
+                    "Cannot access '{key_owned}' before initialization"
+                )))
             }),
             &[JsValue::from_handle(source_ns)],
         )?;

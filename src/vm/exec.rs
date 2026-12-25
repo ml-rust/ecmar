@@ -325,7 +325,9 @@ impl Vm {
                     } else {
                         None
                     };
+                    let prev_nt = self.active_new_target.take();
                     let r = f(self, this_val, args);
+                    self.active_new_target = prev_nt;
                     self.direct_eval_call = false;
                     if let Some(prev) = prev_realm {
                         if let Err(err) = &r {
@@ -344,10 +346,12 @@ impl Vm {
                     } else {
                         None
                     };
+                    let prev_nt = self.active_new_target.take();
                     let root_mark = self.save_roots();
                     self.push_root(JsValue::from_handle(proto));
                     let r = ctor(self, this_val, args);
                     self.restore_roots(root_mark);
+                    self.active_new_target = prev_nt;
                     if let Some(prev) = prev_realm {
                         if let Err(err) = &r {
                             self.materialize_pending_error_in_current_realm(err);
@@ -846,19 +850,23 @@ impl Vm {
             call_flags = refreshed.1;
         }
         let effective_new_target = bound_new_target.unwrap_or(new_target);
-        if (call_flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0
-            && effective_new_target.is_undefined()
-        {
-            return Err(EcmaError::TypeError(
-                "Class constructor cannot be invoked without 'new'".into(),
-            ));
-        }
         let callee_realm = self.heap.fn_realm(handle);
         let prev_realm = if callee_realm != self.current_realm {
             Some(self.switch_realm(callee_realm))
         } else {
             None
         };
+        if (call_flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0
+            && effective_new_target.is_undefined()
+        {
+            let err =
+                EcmaError::TypeError("Class constructor cannot be invoked without 'new'".into());
+            if let Some(prev) = prev_realm {
+                self.materialize_pending_error_in_current_realm(&err);
+                self.switch_realm(prev);
+            }
+            return Err(err);
+        }
         let effective_this =
             self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, call_flags);
         #[cfg(feature = "jit")]
@@ -1242,16 +1250,21 @@ impl Vm {
             call_flags = refreshed.1;
         }
         let effective_new_target = bound_new_target.unwrap_or(new_target);
+        let callee_realm = self.heap.fn_realm(handle);
         if (call_flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0
             && effective_new_target.is_undefined()
         {
-            return Err(EcmaError::TypeError(
-                "Class constructor cannot be invoked without 'new'".into(),
-            ));
+            let err =
+                EcmaError::TypeError("Class constructor cannot be invoked without 'new'".into());
+            if callee_realm != self.current_realm {
+                let prev = self.switch_realm(callee_realm);
+                self.materialize_pending_error_in_current_realm(&err);
+                self.switch_realm(prev);
+            }
+            return Err(err);
         }
         let effective_this =
             self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, call_flags);
-        let callee_realm = self.heap.fn_realm(handle);
         let arg_objects = self.build_call_arg_objects(handle, args, layout)?;
         let frame_idx = self.push_call_frame(
             handle,
@@ -2620,9 +2633,17 @@ impl Vm {
                         .unwrap_or_else(JsValue::undefined);
                     if val.is_undefined() {
                         if self.frames[frame_idx].this_val.is_empty() {
-                            Err(EcmaError::ReferenceError(
+                            let err = EcmaError::ReferenceError(
                                 "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
-                            ))
+                            );
+                            if let Some(caller_realm) =
+                                self.frames.extras(frame_idx).and_then(|e| e.caller_realm)
+                            {
+                                let prev = self.switch_realm(caller_realm);
+                                self.materialize_pending_error_in_current_realm(&err);
+                                self.switch_realm(prev);
+                            }
+                            Err(err)
                         } else if self.frames[frame_idx].is_derived_ctor() {
                             Ok(Some(FrameExit::Return(self.frames[frame_idx].this_val)))
                         } else {
@@ -2853,7 +2874,8 @@ impl Vm {
                 };
                 cooked_elems.push(v);
             }
-            let cooked_h = self.heap.alloc_array(cooked_elems)?;
+            let cooked_len = cooked_elems.len();
+            let cooked_h = self.heap.alloc_array(cooked_elems.clone())?;
             self.push_root(JsValue::from_handle(cooked_h));
 
             let mut raw_elems = Vec::with_capacity(site.raw.len());
@@ -2862,14 +2884,58 @@ impl Vm {
                 self.push_root(v);
                 raw_elems.push(v);
             }
-            let raw_h = self.heap.alloc_array(raw_elems)?;
+            let raw_len = raw_elems.len();
+            let raw_h = self.heap.alloc_array(raw_elems.clone())?;
             self.push_root(JsValue::from_handle(raw_h));
 
+            let ro_elem = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(false, true, false),
+            );
+            let ro_hidden = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(false, false, false),
+            );
+
+            let raw_bag = self.resolve_prop_target(raw_h)?;
+            for (i, val) in raw_elems.into_iter().enumerate() {
+                let _ = self.heap.define_property(
+                    raw_bag,
+                    &i.to_string(),
+                    val,
+                    ro_elem,
+                    &mut self.shapes,
+                )?;
+            }
+            let _ = self.heap.define_property(
+                raw_bag,
+                "length",
+                Self::number_to_value(raw_len as f64),
+                ro_hidden,
+                &mut self.shapes,
+            )?;
+            self.heap.freeze_object(raw_bag, &mut self.shapes)?;
+
             let bag = self.resolve_prop_target(cooked_h)?;
-            let _ = self.heap.set_property(
+            for (i, val) in cooked_elems.into_iter().enumerate() {
+                let _ = self.heap.define_property(
+                    bag,
+                    &i.to_string(),
+                    val,
+                    ro_elem,
+                    &mut self.shapes,
+                )?;
+            }
+            let _ = self.heap.define_property(
+                bag,
+                "length",
+                Self::number_to_value(cooked_len as f64),
+                ro_hidden,
+                &mut self.shapes,
+            )?;
+            let _ = self.heap.define_property(
                 bag,
                 "raw",
                 JsValue::from_handle(raw_h),
+                ro_hidden,
                 &mut self.shapes,
             )?;
             self.heap.freeze_object(bag, &mut self.shapes)?;
@@ -3764,15 +3830,7 @@ impl Vm {
                     if let Some(stack) = stack {
                         let mut found = None;
                         for obj in stack.into_iter().rev() {
-                            let has = if let Some(h) = obj.as_handle()
-                                && h.kind() == HeapKind::Proxy
-                            {
-                                let key = self.heap.alloc_string(&name)?;
-                                crate::builtins::proxy_has(self, h, key)?
-                            } else {
-                                self.has_property_str(obj, &name)
-                            };
-                            if has {
+                            if self.with_object_has_binding(obj, &name)? {
                                 found = Some(obj);
                                 break;
                             }
@@ -3783,6 +3841,21 @@ impl Vm {
                     }
                 };
                 if let Some(target_obj) = with_target {
+                    if is_strict {
+                        let still_has = if let Some(h) = target_obj.as_handle()
+                            && h.kind() == HeapKind::Proxy
+                        {
+                            let key = self.heap.alloc_string(&name)?;
+                            crate::builtins::proxy_has(self, h, key)?
+                        } else {
+                            self.has_property_str(target_obj, &name)
+                        };
+                        if !still_has {
+                            return Err(EcmaError::ReferenceError(format!(
+                                "{name} is not defined"
+                            )));
+                        }
+                    }
                     self.set_property(target_obj, &name, val)?;
                 } else {
                     self.set_global_value(&name, val, is_strict, frame_idx == 0)?;

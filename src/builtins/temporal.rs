@@ -1476,8 +1476,7 @@ fn parse_tz_offset_ns_simple(t: &str) -> EcmaResult<i128> {
             return Err(EcmaError::RangeError(format!("Invalid time zone: {t}")));
         }
     }
-    // Accept syntactically valid IANA-like identifiers as UTC in Phase 1.
-    if is_valid_iana_tz_name(t) {
+    if is_valid_iana_tz_name(t) && canonicalize_iana_case(t).is_some() {
         return Ok(0);
     }
     Err(EcmaError::RangeError(format!("Invalid time zone: {t}")))
@@ -3292,11 +3291,28 @@ fn parse_iso_time_core(s: &str) -> EcmaResult<TemporalPlainTimeData> {
     Ok(t)
 }
 
+/// Validates the syntactic grammar of a bracketed time zone annotation
+/// without requiring the IANA identifier to exist in the local tz database.
+/// Rejects malformed names (e.g. `[?]`, `[Bad/IANA/00]`) and sub-minute offsets.
+fn validate_tz_annotation_syntax(ann: &str) -> EcmaResult<()> {
+    if ann.starts_with(['+', '-']) {
+        let _ = parse_numeric_utc_offset_ns(ann, false)?;
+        return Ok(());
+    }
+    if is_valid_iana_tz_name(ann) {
+        return Ok(());
+    }
+    Err(EcmaError::RangeError(format!(
+        "Invalid time zone annotation: {ann}"
+    )))
+}
+
 /// Parses a full ISO date-time string with optional offset, time zone, and calendar annotations.
 fn parse_iso_datetime_full_opts(
     raw: &str,
     check_date_bounds: bool,
     validate_calendar: bool,
+    validate_tz_annotation: bool,
 ) -> EcmaResult<(
     TemporalPlainDateData,
     TemporalPlainTimeData,
@@ -3305,7 +3321,11 @@ fn parse_iso_datetime_full_opts(
 )> {
     let (core, tz_ann, cal_ann) = strip_annotations(raw.trim())?;
     if let Some(ann) = &tz_ann {
-        let _ = parse_tz_id_offset_ns(ann)?;
+        if validate_tz_annotation {
+            let _ = parse_tz_id_offset_ns(ann)?;
+        } else {
+            validate_tz_annotation_syntax(ann)?;
+        }
     }
     let calendar = if validate_calendar {
         normalize_calendar(cal_ann.as_deref())?
@@ -3349,7 +3369,7 @@ fn parse_iso_datetime_full_inner(
     Option<i128>,
     Option<String>,
 )> {
-    parse_iso_datetime_full_opts(raw, check_date_bounds, true)
+    parse_iso_datetime_full_opts(raw, check_date_bounds, true, true)
 }
 
 /// Parses a full ISO date-time string with standard PlainDate bounds checking.
@@ -3361,7 +3381,7 @@ fn parse_iso_datetime_full(
     Option<i128>,
     Option<String>,
 )> {
-    parse_iso_datetime_full_opts(raw, true, true)
+    parse_iso_datetime_full_opts(raw, true, true, true)
 }
 
 /// Parses an ISO 8601 duration string `±PnYnMnWnDTnHnMnSn`.
@@ -6399,7 +6419,7 @@ fn to_instant_data(vm: &mut Vm, val: JsValue) -> EcmaResult<TemporalInstantData>
             "Instant argument must be an Instant, ZonedDateTime, string, or object".into(),
         ));
     };
-    let (date, time, offset_ns, _) = parse_iso_datetime_full_opts(&raw, false, false)?;
+    let (date, time, offset_ns, _) = parse_iso_datetime_full_opts(&raw, false, false, false)?;
     let off = offset_ns
         .ok_or_else(|| EcmaError::RangeError("Instant string must include UTC offset".into()))?;
     let epoch_ns = ymd_time_to_epoch_ns(&date, &time, off)?;
@@ -6550,7 +6570,7 @@ fn to_plain_date_data_with_overflow(
                 "UTC designator Z is invalid for PlainDate: {s}"
             )));
         }
-        let (d, _, _, _) = parse_iso_datetime_full(&s)?;
+        let (d, _, _, _) = parse_iso_datetime_full_opts(&s, true, true, false)?;
         return Ok(d);
     }
     if !is_js_object(val) {
@@ -6868,7 +6888,10 @@ fn to_plain_time_data_with_overflow(
     }
     if let Some(s) = vm.heap.as_str(val) {
         let s = s.trim();
-        let (core, _, _) = strip_annotations(s)?;
+        let (core, tz_ann, _) = strip_annotations(s)?;
+        if let Some(ann) = &tz_ann {
+            validate_tz_annotation_syntax(ann)?;
+        }
         let time_part = if let Some(rest) = core.strip_prefix(['T', 't']) {
             rest
         } else if let Some(idx) = core.find(['T', 't', ' ']) {
@@ -7029,7 +7052,7 @@ fn to_plain_date_time_data_with_overflow(
                 "UTC designator Z is invalid for PlainDateTime: {s}"
             )));
         }
-        let (date, time, _, _) = parse_iso_datetime_full(&s)?;
+        let (date, time, _, _) = parse_iso_datetime_full_opts(&s, true, true, false)?;
         validate_iso_datetime_ns(ymd_time_to_ns_unchecked(&date, &time)?)?;
         return Ok(TemporalPlainDateTimeData { date, time });
     }
@@ -7065,7 +7088,7 @@ fn to_plain_year_month_data_with_overflow(
         }
         let calendar = normalize_calendar(cal_ann.as_deref())?;
         if let Some(ann) = &tz_ann {
-            let _ = parse_tz_id_offset_ns(ann)?;
+            validate_tz_annotation_syntax(ann)?;
         }
         let mut has_day = false;
         let mut parsed_day = 1u8;
@@ -7383,7 +7406,7 @@ fn to_plain_month_day_data_with_overflow(
         let parts: Vec<&str> = trimmed.split('-').collect();
         let (month, day, parsed_year) = if is_extended_or_dt || parts.len() >= 3 {
             let check_bounds = calendar != ISO_CALENDAR;
-            let (date, _, _, _) = parse_iso_datetime_full_inner(raw, check_bounds)?;
+            let (date, _, _, _) = parse_iso_datetime_full_opts(raw, check_bounds, true, false)?;
             (date.month, date.day, Some(date.year))
         } else if parts.len() == 2 {
             if calendar != ISO_CALENDAR {
@@ -8030,10 +8053,19 @@ fn install_now(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaResul
 
 fn instant_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = arg(args, 0);
-    let epoch_ns = vm
-        .heap
-        .as_bigint(val)
-        .ok_or_else(|| EcmaError::TypeError("Temporal.Instant expects a BigInt".into()))?;
+    let epoch_ns = match vm.heap.as_bigint(val) {
+        Some(n) => n,
+        None if vm.heap.as_js_bigint(val).is_some() => {
+            return Err(EcmaError::RangeError(
+                "Instant epochNanoseconds out of range".into(),
+            ));
+        }
+        None => {
+            return Err(EcmaError::TypeError(
+                "Temporal.Instant expects a BigInt".into(),
+            ));
+        }
+    };
     if epoch_ns.abs() > MAX_INSTANT_NS {
         return Err(EcmaError::RangeError(
             "Instant epochNanoseconds out of range".into(),
@@ -8080,10 +8112,14 @@ fn install_instant(vm: &mut Vm, temporal: Handle, object_proto: Handle) -> EcmaR
         alloc_with_data(vm, "Instant", TemporalInstantData { epoch_ns })
     })?;
     define_static(vm, cid, "fromEpochNanoseconds", 1, |vm, _, args| {
-        let epoch_ns = vm
-            .heap
-            .as_bigint(arg(args, 0))
-            .ok_or_else(|| EcmaError::TypeError("Expected BigInt".into()))?;
+        let val = arg(args, 0);
+        let epoch_ns = match vm.heap.as_bigint(val) {
+            Some(n) => n,
+            None if vm.heap.as_js_bigint(val).is_some() => {
+                return Err(EcmaError::RangeError("Instant out of range".into()));
+            }
+            None => return Err(EcmaError::TypeError("Expected BigInt".into())),
+        };
         if epoch_ns.abs() > MAX_INSTANT_NS {
             return Err(EcmaError::RangeError("Instant out of range".into()));
         }

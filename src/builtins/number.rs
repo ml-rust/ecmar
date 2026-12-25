@@ -143,12 +143,12 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 
 fn global_is_nan(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    Ok(JsValue::from_bool(vm.to_number(val).is_nan()))
+    Ok(JsValue::from_bool(vm.to_number_checked(val)?.is_nan()))
 }
 
 fn global_is_finite(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    Ok(JsValue::from_bool(vm.to_number(val).is_finite()))
+    Ok(JsValue::from_bool(vm.to_number_checked(val)?.is_finite()))
 }
 
 /// Internal `[[NumberData]]` slot attached to boxed `Number` wrapper objects.

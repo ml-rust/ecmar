@@ -100,7 +100,11 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let getter_attrs = crate::property::PropertyAttributes::new(false, false, true);
     vm.define_accessor(proto, "description", Some(desc_getter), None, getter_attrs)?;
 
-    let ctor = vm.alloc_builtin(symbol_ctor)?;
+    let sym_ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
+        ctor: symbol_ctor,
+        prototype: proto,
+    });
+    let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(sym_ctor_id))?);
     if let Some(nid) = ctor
         .as_handle()
         .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
@@ -140,10 +144,28 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             if prop == "replace" && vm.symbol_replace_key.is_none() {
                 vm.symbol_replace_key = Some(vm.to_property_key(val).into_owned());
             }
-            vm.set_native_prop(nid, prop, val)?;
+            if prop == "dispose" || prop == "asyncDispose" {
+                if let Some(ctor_h) = ctor.as_handle() {
+                    let ctor_bag = vm.resolve_prop_target(ctor_h)?;
+                    let frozen_desc = crate::property::PropertyDescriptor::data(
+                        crate::property::PropertyAttributes::new(false, false, false),
+                    );
+                    let _ = vm.heap.define_property(
+                        ctor_bag,
+                        prop,
+                        val,
+                        frozen_desc,
+                        &mut vm.shapes,
+                    )?;
+                }
+            } else {
+                vm.set_native_prop(nid, prop, val)?;
+            }
         }
         let for_fn = vm.alloc_builtin(symbol_for)?;
         let key_for_fn = vm.alloc_builtin(symbol_key_for)?;
+        set_fn_meta(vm, for_fn, "for", 1)?;
+        set_fn_meta(vm, key_for_fn, "keyFor", 1)?;
         vm.set_native_prop(nid, "for", for_fn)?;
         vm.set_native_prop(nid, "keyFor", key_for_fn)?;
         vm.set_native_prop(nid, "prototype", JsValue::from_handle(proto))?;
@@ -209,11 +231,13 @@ fn symbol_key_for(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn symbol_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let description = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map(|v| vm.format_value(v));
+    if vm.active_new_target.is_some_and(|nt| !nt.is_undefined()) {
+        return Err(EcmaError::TypeError("Symbol is not a constructor".into()));
+    }
+    let description = match args.first().copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
+        _ => None,
+    };
     let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
     vm.symbol_descriptions.insert(id, description.clone());
     let h = vm
@@ -1807,8 +1831,15 @@ pub(super) fn regexp_string_iterator_next(
             "Method %RegExpStringIteratorPrototype%.next called on incompatible receiver".into(),
         ));
     }
-    let done_val = vm.get_property(this, REGEXP_ITER_DONE)?;
-    let Some(done) = done_val.as_bool() else {
+    let Some(this_h) = this.as_handle() else {
+        return Err(EcmaError::TypeError(
+            "Method %RegExpStringIteratorPrototype%.next called on incompatible receiver".into(),
+        ));
+    };
+    let done_val = vm
+        .heap
+        .get_own_property(this_h, REGEXP_ITER_DONE, &vm.shapes);
+    let Some(done) = done_val.and_then(|v| v.as_bool()) else {
         return Err(EcmaError::TypeError(
             "Method %RegExpStringIteratorPrototype%.next called on incompatible receiver".into(),
         ));
@@ -7516,11 +7547,13 @@ fn replace_start_anchors_for_tail(pattern: &str, replace_ml_caret: bool) -> Opti
     let bytes = pattern.as_bytes();
     let mut out = String::with_capacity(pattern.len() + 32);
     let mut in_class = false;
+    let mut lb_depth = 0_usize;
+    let mut paren_lb_stack: Vec<bool> = Vec::new();
     let mut i = 0;
     let mut replaced = false;
     while i < bytes.len() {
         if !in_class && pattern[i..].starts_with(ML_CARET_PATTERN) {
-            if replace_ml_caret {
+            if replace_ml_caret && lb_depth == 0 {
                 out.push_str(ML_CARET_TAIL);
                 replaced = true;
             } else {
@@ -7529,10 +7562,17 @@ fn replace_start_anchors_for_tail(pattern: &str, replace_ml_caret: bool) -> Opti
             i += ML_CARET_PATTERN.len();
             continue;
         }
+        if !in_class && (pattern[i..].starts_with("(?<=") || pattern[i..].starts_with("(?<!")) {
+            out.push_str(&pattern[i..i + 4]);
+            paren_lb_stack.push(true);
+            lb_depth += 1;
+            i += 4;
+            continue;
+        }
         let b = bytes[i];
         if b == b'\\' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
-            if !in_class && next == b'A' {
+            if !in_class && next == b'A' && lb_depth == 0 {
                 out.push_str(r"[^\u{0000}-\u{10FFFF}]");
                 replaced = true;
                 i += 2;
@@ -7544,13 +7584,19 @@ fn replace_start_anchors_for_tail(pattern: &str, replace_ml_caret: bool) -> Opti
             i += 1 + ch.len_utf8();
             continue;
         }
-        if !in_class && replace_ml_caret && b == b'^' {
+        if !in_class && replace_ml_caret && lb_depth == 0 && b == b'^' {
             out.push_str(ML_CARET_TAIL);
             replaced = true;
             i += 1;
             continue;
         }
-        if b == b'[' && !in_class {
+        if !in_class && b == b'(' {
+            paren_lb_stack.push(false);
+        } else if !in_class && b == b')' {
+            if paren_lb_stack.pop() == Some(true) {
+                lb_depth = lb_depth.saturating_sub(1);
+            }
+        } else if b == b'[' && !in_class {
             in_class = true;
         } else if b == b']' && in_class {
             in_class = false;

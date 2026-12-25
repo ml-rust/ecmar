@@ -133,6 +133,7 @@ fn alloc_proxy(vm: &mut Vm, target: JsValue, handler: JsValue) -> EcmaResult<Han
         handler,
         revoked: false,
         callable,
+        private_bag: None,
     }))
 }
 
@@ -397,7 +398,13 @@ fn to_proxy_key(vm: &mut Vm, key: JsValue) -> EcmaResult<JsValue> {
             return Ok(key);
         }
     }
-    let s = vm.to_js_string(key)?;
+    let prim = vm.to_primitive_hint(key, "string")?;
+    if let Some(h) = prim.as_handle()
+        && h.kind() == HeapKind::Symbol
+    {
+        return Ok(prim);
+    }
+    let s = vm.to_js_string(prim)?;
     prop_key_to_js_value(vm, &s)
 }
 

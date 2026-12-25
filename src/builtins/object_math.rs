@@ -134,6 +134,8 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
     let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
     let to_string_fn = vm.alloc_builtin(bool_to_string)?;
     let value_of_fn = vm.alloc_builtin(bool_value_of)?;
+    crate::builtins::intl::set_fn_meta(vm, to_string_fn, "toString", 0)?;
+    crate::builtins::intl::set_fn_meta(vm, value_of_fn, "valueOf", 0)?;
     let _ = vm.heap.define_property(
         bool_proto,
         "toString",
@@ -721,7 +723,11 @@ fn obj_proto_property_is_enumerable(
                 vm.is_truthy(en)
             }
         }
-        _ => false,
+        _ => existing_prop_bag(vm, h).is_some_and(|bag| {
+            vm.heap
+                .get_property_descriptor(bag, &key, &vm.shapes)
+                .is_some_and(|(_, desc)| desc.attrs.enumerable)
+        }),
     };
     Ok(JsValue::from_bool(enumerable))
 }
@@ -3355,15 +3361,16 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             let del_name = keys.iter().any(|k| k == "__ecmar_del_name");
             let del_length = keys.iter().any(|k| k == "__ecmar_del_length");
             keys.retain(|k| k != "__ecmar_del_name" && k != "__ecmar_del_length");
+            let mut ordered = Vec::with_capacity(keys.len() + 3);
             for intrinsic in ["length", "name", "prototype"] {
                 if (intrinsic == "name" && del_name) || (intrinsic == "length" && del_length) {
                     continue;
                 }
-                if !keys.iter().any(|k| k == intrinsic) {
-                    keys.push(intrinsic.into());
-                }
+                keys.retain(|k| k != intrinsic);
+                ordered.push(intrinsic.into());
             }
-            keys
+            ordered.extend(keys);
+            ordered
         }
         Some(CellRef::NativeFn(id)) => {
             let mut keys = vm
@@ -3632,10 +3639,19 @@ fn get_own_descriptor_for(
                 }
                 "prototype" => {
                     let prototype = vm.ensure_fn_prototype(target_h)?;
+                    let is_class_ctor = vm
+                        .heap
+                        .func(target_h)
+                        .and_then(|f| vm.protos.get(f.proto_id() as usize))
+                        .is_some_and(|p| p.is_class_ctor);
                     Ok(prototype.map(|p| {
                         (
                             JsValue::from_handle(p),
-                            PropertyDescriptor::data(PropertyAttributes::new(true, false, false)),
+                            PropertyDescriptor::data(PropertyAttributes::new(
+                                !is_class_ctor,
+                                false,
+                                false,
+                            )),
                         )
                     }))
                 }
@@ -4064,57 +4080,77 @@ fn collect_define_properties(
 
 fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let target_h = resolve_define_target(vm, target, "Object.defineProperties")?;
-    let array_h = unwrap_proxy_target(vm, target).filter(|h| h.kind() == HeapKind::Array);
+    if !target.as_handle().is_some_and(is_object_like_handle) {
+        return Err(EcmaError::TypeError(
+            "Object.defineProperties called on non-object".into(),
+        ));
+    }
     let props = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     if props.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    if let Some(target_h) = target_h {
-        if let Some(props_h) = props.as_handle()
-            && props_h.kind() == HeapKind::String
-            && vm.heap.get_string(props_h).is_some_and(|s| !s.is_empty())
-        {
-            return Err(EcmaError::TypeError(
-                "Property description must be an object".into(),
-            ));
-        }
+    if let Some(props_h) = props.as_handle()
+        && props_h.kind() == HeapKind::String
+        && vm.heap.get_string(props_h).is_some_and(|s| !s.is_empty())
+    {
+        return Err(EcmaError::TypeError(
+            "Property description must be an object".into(),
+        ));
+    }
+    if let Some(target_proxy_h) = target.as_handle().filter(|h| h.kind() == HeapKind::Proxy) {
         if let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h)) {
             let keys_and_descs = collect_define_properties(vm, props, props_h)?;
             for (key, desc_val) in keys_and_descs {
-                if let Some(ah) = array_h
-                    && key == "length"
-                {
-                    apply_array_set_length(vm, ah, desc_val)?;
-                } else if let Some(ah) = array_h
-                    && let Some(idx) = parse_array_index_str(&key)
-                {
-                    let (old_len, writable) = get_array_length_and_writable(vm, ah);
-                    if idx >= old_len && !writable {
-                        return Err(EcmaError::TypeError(
-                            "Cannot define property on array with non-writable length".into(),
-                        ));
-                    }
-                    apply_define_property_with_array(
-                        vm,
-                        target_h,
-                        &key,
-                        desc_val,
-                        Some((ah, idx)),
-                    )?;
-                    if idx >= old_len {
-                        set_array_backing_length(vm, ah, idx as usize + 1)?;
-                    }
-                } else {
-                    apply_define_property(vm, target_h, &key, desc_val)?;
+                let normalized_desc = normalize_property_descriptor(vm, desc_val)?;
+                let key_arg = key_string_to_js_value(vm, &key)?;
+                let ok = crate::builtins::proxy::proxy_define_property(
+                    vm,
+                    target_proxy_h,
+                    key_arg,
+                    normalized_desc,
+                )?;
+                if !ok {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot define property: {key}"
+                    )));
                 }
-                if let Some(orig_h) = target.as_handle()
-                    && orig_h != target_h
-                {
-                    vm.on_proto_mutated(orig_h);
+            }
+        }
+        return Ok(target);
+    }
+    let target_h = resolve_define_target(vm, target, "Object.defineProperties")?;
+    let array_h = unwrap_proxy_target(vm, target).filter(|h| h.kind() == HeapKind::Array);
+    if let Some(target_h) = target_h
+        && let Some(props_h) = props.as_handle().filter(|h| is_object_like_handle(*h))
+    {
+        let keys_and_descs = collect_define_properties(vm, props, props_h)?;
+        for (key, desc_val) in keys_and_descs {
+            if let Some(ah) = array_h
+                && key == "length"
+            {
+                apply_array_set_length(vm, ah, desc_val)?;
+            } else if let Some(ah) = array_h
+                && let Some(idx) = parse_array_index_str(&key)
+            {
+                let (old_len, writable) = get_array_length_and_writable(vm, ah);
+                if idx >= old_len && !writable {
+                    return Err(EcmaError::TypeError(
+                        "Cannot define property on array with non-writable length".into(),
+                    ));
                 }
+                apply_define_property_with_array(vm, target_h, &key, desc_val, Some((ah, idx)))?;
+                if idx >= old_len {
+                    set_array_backing_length(vm, ah, idx as usize + 1)?;
+                }
+            } else {
+                apply_define_property(vm, target_h, &key, desc_val)?;
+            }
+            if let Some(orig_h) = target.as_handle()
+                && orig_h != target_h
+            {
+                vm.on_proto_mutated(orig_h);
             }
         }
     }

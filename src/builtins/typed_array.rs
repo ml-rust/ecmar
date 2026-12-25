@@ -3791,7 +3791,7 @@ fn data_view_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "Start offset is outside bounds".into(),
         ));
     }
-    let (byte_length, auto_length) = if let Some(len_v) = args.get(2).copied()
+    let (mut byte_length, auto_length) = if let Some(len_v) = args.get(2).copied()
         && !len_v.is_undefined()
     {
         let req = parse_byte_length(vm, Some(len_v))?;
@@ -3809,12 +3809,47 @@ fn data_view_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     } else {
         (buf_len - byte_offset, true)
     };
+    // OrdinaryCreateFromConstructor: access newTarget.prototype and re-check detachment.
+    let mut custom_proto = None;
+    if let Some(nt) = vm.active_new_target
+        && !nt.is_nullish()
+    {
+        let p = vm.get_property(nt, "prototype")?;
+        if let Some(ph) = p.as_handle()
+            && crate::builtins::object_math::is_object_like_handle(ph)
+        {
+            custom_proto = Some(ph);
+        }
+        if is_detached_buffer(vm, buf_h) {
+            return Err(EcmaError::TypeError("ArrayBuffer is detached".into()));
+        }
+        let buf_len_after = vm.heap.buffer_bytes(buf_h).map_or(0, <[u8]>::len);
+        if byte_offset > buf_len_after {
+            return Err(EcmaError::RangeError(
+                "Start offset is outside bounds".into(),
+            ));
+        }
+        if auto_length {
+            byte_length = buf_len_after - byte_offset;
+        } else if byte_offset
+            .checked_add(byte_length)
+            .is_none_or(|end| end > buf_len_after)
+        {
+            return Err(EcmaError::RangeError("Invalid DataView length".into()));
+        }
+    }
     let h = vm.heap.alloc(HeapObject::DataView(JsDataView {
         buffer: buf_h,
         byte_offset,
         byte_length,
         auto_length,
     }))?;
+    if let Some(ph) = custom_proto
+        && let Ok(bag) = vm.resolve_prop_target(h)
+        && let Some(mut o) = vm.heap.obj_mut(bag)
+    {
+        o.set_proto(Some(ph));
+    }
     Ok(JsValue::from_handle(h))
 }
 

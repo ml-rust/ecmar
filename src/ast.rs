@@ -91,6 +91,8 @@ pub struct FuncDecl {
     pub is_generator: bool,
     /// Whether the function is an arrow function (lexical `this`).
     pub is_arrow: bool,
+    /// Whether the function is a concise method or accessor (non-constructor, no `.prototype`).
+    pub is_method: bool,
 }
 
 /// Kind of method declared inside a `class` body.
@@ -149,6 +151,9 @@ pub struct ClassDecl {
     pub fields: Vec<ClassField>,
     /// Declared `static { ... }` initializer blocks.
     pub static_blocks: Vec<Vec<Stmt>>,
+    /// Source declaration order of static elements: `true` for the next static
+    /// field in `fields`, `false` for the next block in `static_blocks`.
+    pub static_order: Vec<bool>,
 }
 
 /// `case` or `default` clause inside a `switch` statement.
@@ -503,6 +508,8 @@ pub enum ObjectProp {
         value: Expr,
         /// Whether the key was computed (`[k]`).
         computed: bool,
+        /// Whether this entry used shorthand syntax (`{ x }`).
+        is_shorthand: bool,
     },
     /// Getter or setter accessor entry (`get prop() {}`, `set prop(v) {}`, `get [k]() {}`).
     Accessor {

@@ -1404,7 +1404,7 @@ pub extern "C" fn jit_iterator_next(
         &[iter, input],
         |vm, _proto_id| {
             vm.stats.jit_slow_iter_step += 1;
-            match vm.iterator_step(iter, input, unboxed != 0)? {
+            match vm.iterator_step(iter, None, unboxed != 0)? {
                 IterStep::Pair(_, true) => Ok((ITER_STEP_DONE, JsValue::undefined())),
                 IterStep::Pair(value, false) => Ok((ITER_STEP_VALUE, value)),
                 IterStep::Object(step) if Vm::is_js_object(step) => Ok((ITER_STEP_OBJECT, step)),

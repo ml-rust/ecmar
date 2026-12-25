@@ -2605,6 +2605,34 @@ const MONTHS_LONG: [&str; 12] = [
 const MONTHS_SHORT: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
+const ISLAMIC_MONTHS_LONG: [&str; 12] = [
+    "Muharram",
+    "Safar",
+    "Rabi\u{2bb} I",
+    "Rabi\u{2bb} II",
+    "Jumada I",
+    "Jumada II",
+    "Rajab",
+    "Sha\u{2bb}ban",
+    "Ramadan",
+    "Shawwal",
+    "Dhu\u{2bb}l-Qi\u{2bb}dah",
+    "Dhu\u{2bb}l-Hijjah",
+];
+const ISLAMIC_MONTHS_SHORT: [&str; 12] = [
+    "Muh.",
+    "Saf.",
+    "Rab. I",
+    "Rab. II",
+    "Jum. I",
+    "Jum. II",
+    "Raj.",
+    "Sha.",
+    "Ram.",
+    "Shaw.",
+    "Dhu\u{2bb}l-Q.",
+    "Dhu\u{2bb}l-H.",
+];
 const WEEKDAYS_LONG: [&str; 7] = [
     "Sunday",
     "Monday",
@@ -3264,10 +3292,14 @@ fn format_datetime_parts(
             let long_month = matches!(m_style, Some("long" | "short" | "narrow"));
             if long_month {
                 if let Some(ms_style) = m_style {
-                    let mname = match ms_style {
-                        "long" => MONTHS_LONG[disp_m0 as usize % 12],
-                        "narrow" => &MONTHS_SHORT[disp_m0 as usize % 12][..1],
-                        _ => MONTHS_SHORT[disp_m0 as usize % 12],
+                    let is_islamic = cfg.calendar.starts_with("islamic");
+                    let mname = match (is_islamic, ms_style) {
+                        (true, "long") => ISLAMIC_MONTHS_LONG[disp_m0 as usize % 12],
+                        (true, "narrow") => &ISLAMIC_MONTHS_SHORT[disp_m0 as usize % 12][..1],
+                        (true, _) => ISLAMIC_MONTHS_SHORT[disp_m0 as usize % 12],
+                        (false, "long") => MONTHS_LONG[disp_m0 as usize % 12],
+                        (false, "narrow") => &MONTHS_SHORT[disp_m0 as usize % 12][..1],
+                        (false, _) => MONTHS_SHORT[disp_m0 as usize % 12],
                     };
                     parts.push(("month", mname.to_owned()));
                 }
@@ -3353,7 +3385,9 @@ fn format_datetime_parts(
         };
         let mut emitted_time_num = false;
         if let Some(hs) = eff_hour {
-            let hv = if hs == "2-digit" {
+            let pad_hour =
+                hs == "2-digit" || matches!(cfg.hour_cycle.as_deref(), Some("h23" | "h24"));
+            let hv = if pad_hour {
                 format!("{display_h:02}")
             } else {
                 display_h.to_string()
@@ -3783,13 +3817,48 @@ fn build_date_time_format_data(
         }
     };
     let has_hour_component = time_style.is_some() || hour.is_some();
+    let default_h24 = matches!(
+        loc.language.as_str(),
+        "de" | "fr"
+            | "es"
+            | "it"
+            | "nl"
+            | "pt"
+            | "ru"
+            | "pl"
+            | "sv"
+            | "da"
+            | "fi"
+            | "nb"
+            | "nn"
+            | "no"
+            | "cs"
+            | "hu"
+            | "ro"
+            | "tr"
+            | "uk"
+            | "el"
+            | "bg"
+            | "hr"
+            | "sk"
+            | "sl"
+            | "et"
+            | "lv"
+            | "lt"
+            | "ca"
+            | "id"
+            | "vi"
+            | "th"
+            | "he"
+    );
+    let default_h12 = if loc.language == "ja" { "h11" } else { "h12" };
+    let default_hc = if default_h24 { "h23" } else { default_h12 };
     let (hour_cycle, hour12) = if has_hour_component {
         let loc_hc_valid = loc
             .hour_cycle
             .as_deref()
             .filter(|v| matches!(*v, "h11" | "h12" | "h23" | "h24"))
             .map(str::to_owned);
-        let default_h12 = if loc.language == "ja" { "h11" } else { "h12" };
         let hc = match opt_hour12 {
             Some(true) => {
                 loc.hour_cycle = None;
@@ -3808,24 +3877,42 @@ fn build_date_time_format_data(
                 (None, Some(lhc)) => lhc,
                 (None, None) => {
                     loc.hour_cycle = None;
-                    default_h12.to_owned()
+                    default_hc.to_owned()
                 }
             },
         };
         let h12 = matches!(hc.as_str(), "h11" | "h12");
         (Some(hc), h12)
+    } else if date_style.is_some() {
+        loc.hour_cycle = None;
+        (None, false)
     } else {
         let loc_hc_valid = loc
             .hour_cycle
             .as_deref()
-            .filter(|v| matches!(*v, "h11" | "h12" | "h23" | "h24"));
+            .filter(|v| matches!(*v, "h11" | "h12" | "h23" | "h24"))
+            .map(str::to_owned);
         let clear_hc = loc_hc_valid.is_none()
             || opt_hour12.is_some()
-            || (opt_hc.is_some() && opt_hc.as_deref() != loc_hc_valid);
+            || (opt_hc.is_some() && opt_hc.as_deref() != loc_hc_valid.as_deref());
         if clear_hc {
             loc.hour_cycle = None;
         }
-        (None, opt_hour12.unwrap_or(true))
+        match opt_hour12 {
+            Some(true) => (Some(default_h12.to_owned()), true),
+            Some(false) => (Some("h23".to_owned()), false),
+            None => {
+                if let Some(ohc) = opt_hc {
+                    let h12 = matches!(ohc.as_str(), "h11" | "h12");
+                    (Some(ohc), h12)
+                } else if let Some(lhc) = loc_hc_valid {
+                    let h12 = matches!(lhc.as_str(), "h11" | "h12");
+                    (Some(lhc), h12)
+                } else {
+                    (None, !default_h24)
+                }
+            }
+        }
     };
     let has_date_time_components = weekday.is_some()
         || year.is_some()
@@ -4253,7 +4340,9 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     let _ = vm
         .heap
         .set_property(obj, "timeZone", tz_s, &mut vm.shapes)?;
-    if let Some(hc) = hour_cycle {
+    if (hour.is_some() || time_style.is_some())
+        && let Some(hc) = hour_cycle
+    {
         let s = vm.heap.alloc_string(hc)?;
         let _ = vm.heap.set_property(obj, "hourCycle", s, &mut vm.shapes)?;
         let _ = vm
