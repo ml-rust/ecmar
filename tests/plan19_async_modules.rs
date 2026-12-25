@@ -1042,3 +1042,534 @@ fn ready_loader_same_request_order_and_results() -> EcmaResult<()> {
     assert_eq!(eval_string(&mut realm_a, "resA")?, "23:realmA");
     Ok(())
 }
+
+const G137_FILES: &[(&str, &str)] = &[
+    (
+        "./m0.mjs",
+        "import \"./m3.mjs\";\n\
+log(\"s0\");\n\
+export var v=0;\n\
+globalThis.tail=async()=>{try{log(\"ns \"+Object.keys(await import(\"./m3.mjs\")))}catch(e){log(\"e \"+e.message)}\n\
+try{await import(\"./missing.mjs\")}catch(e){log(\"missing\")}\n\
+try{await import(\"./bad.mjs\")}catch(e){log(e.name)}\n\
+try{const q=await Promise.all([import(\"./late.mjs\"),import(\"./late.mjs\")]);log(q[0]===q[1],q[0].x)}catch(e){log(\"late \"+e.message)}\n\
+log('tail end')}\n",
+    ),
+    (
+        "./m1.mjs",
+        "import \"./m4.mjs\";\nimport \"./m3.mjs\";\nlog(\"s1\");\nexport var v=1;\n",
+    ),
+    (
+        "./m2.mjs",
+        "import \"./m3.mjs\";\nimport \"./m4.mjs\";\nlog(\"s2\");\nexport var v=2;\n",
+    ),
+    (
+        "./m3.mjs",
+        "import * as n5 from \"./m5.mjs\";\nimport * as n4 from \"./m4.mjs\";\nlog(\"s3\");\nexport var v=3;\n",
+    ),
+    (
+        "./m4.mjs",
+        "import * as n6 from \"./m6.mjs\";\nlog(\"s4\");\nexport var v=4;\n",
+    ),
+    (
+        "./m5.mjs",
+        "import * as n6 from \"./m6.mjs\";\nimport * as n3 from \"./m3.mjs\";\nlog(\"s5\");\nawait Promise.resolve(1);log(\"a5.0\");\nexport var v=5;\n",
+    ),
+    ("./m6.mjs", "log(\"s6\");\nexport var v=6;\n"),
+    ("./bad.mjs", "let a;let a;\n"),
+    (
+        "./late.mjs",
+        "import {y} from \"./late2.mjs\";log(\"late\");export const x=y;\n",
+    ),
+    ("./late2.mjs", "export const y=7;log(\"late2\");\n"),
+];
+
+const G137_WANT: &str = "\
+s6
+s5
+s4
+a5.0
+s3
+s0
+main ok
+ns v
+missing
+SyntaxError
+late2
+late
+true
+tail end";
+
+const G115_FILES: &[(&str, &str)] = &[
+    (
+        "./m0.mjs",
+        "import {v as v3} from \"./m3.mjs\";\n\
+import {v as v1} from \"./m1.mjs\";\n\
+import \"./m2.mjs\";\n\
+log(\"s0\");\n\
+export var v=0;\n\
+globalThis.tail=async()=>{try{log(\"ns \"+Object.keys(await import(\"./m3.mjs\")))}catch(e){log(\"e \"+e.message)}\n\
+try{log(\"ns \"+Object.keys(await import(\"./m1.mjs\")))}catch(e){log(\"e \"+e.message)}\n\
+try{log(\"ns \"+Object.keys(await import(\"./m2.mjs\")))}catch(e){log(\"e \"+e.message)}\n\
+try{await import(\"./missing.mjs\")}catch(e){log(\"missing\")}\n\
+try{await import(\"./bad.mjs\")}catch(e){log(e.name)}\n\
+try{const q=await Promise.all([import(\"./late.mjs\"),import(\"./late.mjs\")]);log(q[0]===q[1],q[0].x)}catch(e){log(\"late \"+e.message)}\n\
+log('tail end')}\n",
+    ),
+    (
+        "./m1.mjs",
+        "import * as n4 from \"./m4.mjs\";\nlog(\"s1\");\nawait null;log(\"a1.0\");\nawait 0;log(\"a1.1\");\nawait 0;log(\"a1.2\");\nexport var v=1;\n",
+    ),
+    (
+        "./m2.mjs",
+        "import * as n5 from \"./m5.mjs\";\nlog(\"s2\");\nexport var v=2;\n",
+    ),
+    (
+        "./m3.mjs",
+        "import \"./m4.mjs\";\nimport \"./m1.mjs\";\nlog(\"s3\");\nexport var v=3;\n",
+    ),
+    (
+        "./m4.mjs",
+        "import * as n6 from \"./m6.mjs\";\nlog(\"s4\");\nawait null;log(\"a4.0\");\nawait null;log(\"a4.1\");\nexport var v=4;\n",
+    ),
+    (
+        "./m5.mjs",
+        "import {v as v0} from \"./m0.mjs\";\nimport {v as v6} from \"./m6.mjs\";\nlog(\"s5\");\nawait Promise.resolve(1);log(\"a5.0\");\nawait 0;log(\"a5.1\");\nexport var v=5;\n",
+    ),
+    (
+        "./m6.mjs",
+        "log(\"s6\");\nawait null;log(\"a6.0\");\nawait null;log(\"a6.1\");\nawait null;log(\"a6.2\");\nexport var v=6;\n",
+    ),
+    ("./bad.mjs", "let a;let a;\n"),
+    (
+        "./late.mjs",
+        "import {y} from \"./late2.mjs\";log(\"late\");export const x=y;\n",
+    ),
+    ("./late2.mjs", "export const y=7;log(\"late2\");\n"),
+];
+
+const G115_WANT: &str = "\
+s6
+a6.0
+a6.1
+a6.2
+s4
+s5
+a4.0
+a5.0
+a4.1
+a5.1
+s1
+s2
+a1.0
+a1.1
+a1.2
+s3
+s0
+main ok
+ns v
+ns v
+ns v
+missing
+SyntaxError
+late2
+late
+true
+tail end";
+
+const G195_FILES: &[(&str, &str)] = &[
+    (
+        "./m0.mjs",
+        "export {v as r6} from \"./m6.mjs\";\n\
+export {v as r1} from \"./m1.mjs\";\n\
+export {v as r2} from \"./m2.mjs\";\n\
+log(\"s0\");\n\
+export var v=0;\n\
+globalThis.tail=async()=>{try{log(\"ns \"+Object.keys(await import(\"./m6.mjs\")))}catch(e){log(\"e \"+e.message)}\n\
+try{log(\"ns \"+Object.keys(await import(\"./m1.mjs\")))}catch(e){log(\"e \"+e.message)}\n\
+try{log(\"ns \"+Object.keys(await import(\"./m2.mjs\")))}catch(e){log(\"e \"+e.message)}\n\
+try{await import(\"./missing.mjs\")}catch(e){log(\"missing\")}\n\
+try{await import(\"./bad.mjs\")}catch(e){log(e.name)}\n\
+try{const q=await Promise.all([import(\"./late.mjs\"),import(\"./late.mjs\")]);log(q[0]===q[1],q[0].x)}catch(e){log(\"late \"+e.message)}\n\
+log('tail end')}\n",
+    ),
+    (
+        "./m1.mjs",
+        "import \"./m2.mjs\";\nimport * as n3 from \"./m3.mjs\";\nlog(\"s1\");\nexport var v=1;\n",
+    ),
+    (
+        "./m2.mjs",
+        "import \"./m5.mjs\";\nlog(\"s2\");\nawait 0;log(\"a2.0\");\nexport var v=2;\n",
+    ),
+    (
+        "./m3.mjs",
+        "export {v as r5} from \"./m5.mjs\";\nlog(\"s3\");\nexport var v=3;\n",
+    ),
+    (
+        "./m4.mjs",
+        "import \"./m3.mjs\";\nimport \"./m6.mjs\";\nlog(\"s4\");\nexport var v=4;\n",
+    ),
+    (
+        "./m5.mjs",
+        "import {v as v6} from \"./m6.mjs\";\nlog(\"s5\");\nawait Promise.resolve(1);log(\"a5.0\");\nawait Promise.resolve(1);log(\"a5.1\");\nexport var v=5;\n",
+    ),
+    (
+        "./m6.mjs",
+        "export {v as r1} from \"./m1.mjs\";\nimport * as n4 from \"./m4.mjs\";\nlog(\"s6\");\nexport var v=6;\n",
+    ),
+    ("./bad.mjs", "let a;let a;\n"),
+    (
+        "./late.mjs",
+        "import {y} from \"./late2.mjs\";log(\"late\");export const x=y;\n",
+    ),
+    ("./late2.mjs", "export const y=7;log(\"late2\");\n"),
+];
+
+const G195_WANT: &str = "\
+s5
+a5.0
+a5.1
+s2
+s3
+s4
+a2.0
+s1
+s6
+s0
+main ok
+ns r1,v
+ns v
+ns v
+missing
+SyntaxError
+late2
+late
+true
+tail end";
+
+const G100_FILES: &[(&str, &str)] = &[
+    (
+        "./m0.mjs",
+        "export {v as r3} from \"./m3.mjs\";\n\
+log(\"s0\");\n\
+export var v=0;\n\
+Promise.resolve().then(()=>log(\"p0\"));\n\
+globalThis.tail=async()=>{try{log(\"ns \"+Object.keys(await import(\"./m3.mjs\")))}catch(e){log(\"e \"+e.message)}\n\
+try{await import(\"./missing.mjs\")}catch(e){log(\"missing\")}\n\
+try{await import(\"./bad.mjs\")}catch(e){log(e.name)}\n\
+try{const q=await Promise.all([import(\"./late.mjs\"),import(\"./late.mjs\")]);log(q[0]===q[1],q[0].x)}catch(e){log(\"late \"+e.message)}\n\
+log('tail end')}\n",
+    ),
+    (
+        "./m1.mjs",
+        "import {v as v3} from \"./m3.mjs\";\nlog(\"s1\");\nexport var v=1;\nPromise.resolve().then(()=>log(\"p1\"));\n",
+    ),
+    (
+        "./m2.mjs",
+        "import {v as v3} from \"./m3.mjs\";\nlog(\"s2\");\nexport var v=2;\nPromise.resolve().then(()=>log(\"p2\"));\n",
+    ),
+    (
+        "./m3.mjs",
+        "import \"./m1.mjs\";\nlog(\"s3\");\nexport var v=3;\nPromise.resolve().then(()=>log(\"p3\"));\n",
+    ),
+    ("./bad.mjs", "let a;let a;\n"),
+    (
+        "./late.mjs",
+        "import {y} from \"./late2.mjs\";log(\"late\");export const x=y;\n",
+    ),
+    ("./late2.mjs", "export const y=7;log(\"late2\");\n"),
+];
+
+const G100_WANT: &str = "\
+s1
+s3
+s0
+p1
+p3
+p0
+main ok
+ns v
+missing
+SyntaxError
+late2
+late
+true
+tail end";
+
+#[derive(Clone, Copy, Debug)]
+enum AnswerOrder {
+    Forward,
+    Reverse,
+    MixedReadyPendingGc,
+}
+
+fn run_repro_graph(name: &str, files: &[(&str, &str)], want: &str) -> EcmaResult<()> {
+    let sources: HashMap<String, String> = files
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let Some(entry_src) = sources.get("./m0.mjs").cloned() else {
+        return Err(EcmaError::TypeError(format!("{name}: missing ./m0.mjs")));
+    };
+
+    for order in [
+        AnswerOrder::Forward,
+        AnswerOrder::Reverse,
+        AnswerOrder::MixedReadyPendingGc,
+    ] {
+        let (mut realm, state) = new_realm_with_loader()?;
+        {
+            let mut st = state.borrow_mut();
+            for (idx, (url, src)) in files.iter().enumerate() {
+                if *url == "./m0.mjs" {
+                    continue;
+                }
+                if matches!(order, AnswerOrder::MixedReadyPendingGc) && idx % 2 == 0 {
+                    st.set_ready(url, None, *src);
+                } else {
+                    st.set_pending(url, None);
+                }
+            }
+        }
+
+        realm.eval(
+            r#"
+            globalThis.LOG = [];
+            globalThis.log = (x) => { globalThis.LOG.push(String(x)); };
+            "#,
+        )?;
+
+        let p = realm.start_module("./m0.mjs", &entry_src)?;
+        if matches!(order, AnswerOrder::MixedReadyPendingGc) {
+            realm.collect_garbage();
+        }
+        set_global(&mut realm, "__reproP", p)?;
+        realm.eval(
+            r#"
+            __reproP.then(
+                () => { log("main ok"); return globalThis.tail(); },
+                (e) => { log("main err " + e.message); }
+            );
+            "#,
+        )?;
+        if matches!(order, AnswerOrder::MixedReadyPendingGc) {
+            realm.collect_garbage();
+        }
+
+        let mut completed: HashSet<String> = HashSet::new();
+        loop {
+            let mut progressed = false;
+            loop {
+                let pending: Vec<String> = state
+                    .borrow()
+                    .requests
+                    .iter()
+                    .map(|(u, _)| u.clone())
+                    .filter(|u| !completed.contains(u) && sources.contains_key(u))
+                    .collect();
+                let next_url = match order {
+                    AnswerOrder::Forward | AnswerOrder::MixedReadyPendingGc => {
+                        pending.first().cloned()
+                    }
+                    AnswerOrder::Reverse => pending.last().cloned(),
+                };
+                let Some(url) = next_url else {
+                    break;
+                };
+                let is_pending = state.borrow().pending_keys.contains(&(url.clone(), None));
+                completed.insert(url.clone());
+                if !is_pending {
+                    continue;
+                }
+                progressed = true;
+                let Some(src) = sources.get(&url).cloned() else {
+                    return Err(EcmaError::TypeError(format!(
+                        "{name}: missing source for '{url}'"
+                    )));
+                };
+                realm.finish_module_load(&url, None, Ok(src))?;
+                if matches!(order, AnswerOrder::MixedReadyPendingGc) {
+                    realm.collect_garbage();
+                }
+            }
+            realm.drain_microtasks()?;
+            if matches!(order, AnswerOrder::MixedReadyPendingGc) {
+                realm.collect_garbage();
+            }
+            if !progressed {
+                let has_new_pending = state
+                    .borrow()
+                    .requests
+                    .iter()
+                    .any(|(u, _)| !completed.contains(u) && sources.contains_key(u));
+                if !has_new_pending {
+                    break;
+                }
+            }
+        }
+
+        let got = eval_string(&mut realm, "globalThis.LOG.join('\\n')")?;
+        assert_eq!(
+            got, want,
+            "{name} ({order:?}) diverged from Node expected output"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn graphs_order_and_microtasks_match_node_expected() -> EcmaResult<()> {
+    run_repro_graph("g137", G137_FILES, G137_WANT)?;
+    run_repro_graph("g115", G115_FILES, G115_WANT)?;
+    run_repro_graph("g195", G195_FILES, G195_WANT)?;
+    run_repro_graph("g100", G100_FILES, G100_WANT)?;
+    Ok(())
+}
+
+#[test]
+fn sync_graph_runs_no_microtasks_in_start_or_finish_module_load() -> EcmaResult<()> {
+    let (mut realm, state) = new_realm_with_loader()?;
+    {
+        let mut st = state.borrow_mut();
+        st.set_pending("./m1.mjs", None);
+        st.set_pending("./m3.mjs", None);
+    }
+
+    realm.eval(
+        r#"
+        globalThis.LOG = [];
+        globalThis.log = (x) => { globalThis.LOG.push(String(x)); };
+        "#,
+    )?;
+
+    let m0_src = "export {v as r3} from \"./m3.mjs\";\n\
+log(\"s0\");\n\
+export var v=0;\n\
+Promise.resolve().then(()=>log(\"p0\"));\n";
+    let m1_src = "import {v as v3} from \"./m3.mjs\";\n\
+log(\"s1\");\n\
+export var v=1;\n\
+Promise.resolve().then(()=>log(\"p1\"));\n";
+    let m3_src = "import \"./m1.mjs\";\n\
+log(\"s3\");\n\
+export var v=3;\n\
+Promise.resolve().then(()=>log(\"p3\"));\n";
+
+    let _p = realm.start_module("./m0.mjs", m0_src)?;
+    realm.finish_module_load("./m3.mjs", None, Ok(m3_src.to_owned()))?;
+    realm.finish_module_load("./m1.mjs", None, Ok(m1_src.to_owned()))?;
+
+    assert_eq!(
+        eval_string(&mut realm, "globalThis.LOG.join(',')")?,
+        "s1,s3,s0",
+        "no microtasks may run inside start_module or finish_module_load"
+    );
+
+    realm.drain_microtasks()?;
+    assert_eq!(
+        eval_string(&mut realm, "globalThis.LOG.join(',')")?,
+        "s1,s3,s0,p1,p3,p0"
+    );
+    Ok(())
+}
+
+#[test]
+fn chain_8000_modules_on_2mib_stack_no_overflow() -> EcmaResult<()> {
+    let builder = thread::Builder::new().stack_size(2 * 1024 * 1024);
+    let handle = builder
+        .spawn(|| -> EcmaResult<()> {
+            const N: usize = 8000;
+            let (mut realm, state) = new_realm_with_loader()?;
+            state.borrow_mut().default_pending = true;
+
+            realm.eval("globalThis.c = 0;")?;
+            let _p = realm.start_module("m0.js", "import 'm1.js'; globalThis.c += 1;")?;
+
+            let mut next_idx = 0usize;
+            loop {
+                let pending: Vec<String> = {
+                    let st = state.borrow();
+                    if next_idx >= st.requests.len() {
+                        break;
+                    }
+                    let slice = st.requests[next_idx..]
+                        .iter()
+                        .map(|(u, _)| u.clone())
+                        .collect();
+                    next_idx = st.requests.len();
+                    slice
+                };
+                for url in pending {
+                    let num_str = url.strip_prefix('m').and_then(|s| s.strip_suffix(".js"));
+                    let Some(idx) = num_str.and_then(|s| s.parse::<usize>().ok()) else {
+                        return Err(EcmaError::TypeError(format!("unexpected url '{url}'")));
+                    };
+                    let src = if idx + 1 < N {
+                        format!("import 'm{}.js'; globalThis.c += 1;", idx + 1)
+                    } else {
+                        "globalThis.c += 1;".to_owned()
+                    };
+                    realm.finish_module_load(&url, None, Ok(src))?;
+                }
+            }
+
+            realm.drain_microtasks()?;
+            assert_eq!(eval_string(&mut realm, "globalThis.c")?, "8000");
+            Ok(())
+        })
+        .map_err(|e| EcmaError::TypeError(format!("spawn failed: {e}")))?;
+
+    let Ok(res) = handle.join() else {
+        return Err(EcmaError::TypeError("worker thread panicked".to_owned()));
+    };
+    res
+}
+
+#[test]
+fn multi_realm_finish_module_load_timeout_still_delivers_to_other_realms() -> EcmaResult<()> {
+    let (mut realm, state) = new_realm_with_loader()?;
+    state.borrow_mut().set_pending("shared.js", None);
+
+    let r2 = realm.create_realm()?;
+    realm.eval(
+        r#"
+        globalThis.shouldHang = true;
+        globalThis.res = 0;
+        import("shared.js").then(m => { globalThis.res = m.val; });
+        "#,
+    )?;
+    realm.eval_in_realm(
+        r2,
+        r#"
+        globalThis.shouldHang = false;
+        globalThis.res = 0;
+        import("shared.js").then(m => { globalThis.res = m.val; });
+        "#,
+    )?;
+
+    let stop = realm.stop_handle();
+    let turn = realm.begin_turn();
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        stop.request_stop(turn);
+    });
+
+    let res = realm.finish_module_load(
+        "shared.js",
+        None,
+        Ok("if (globalThis.shouldHang) { while (true) {} } export const val = 77;".to_owned()),
+    );
+    realm.end_turn();
+    let _ = handle.join();
+
+    assert!(
+        matches!(res, Err(EcmaError::Timeout)),
+        "expected Timeout when r1 hangs inside shared.js, got: {res:?}"
+    );
+
+    realm.drain_microtasks()?;
+    let r2_res = realm.eval_in_realm(r2, "globalThis.res")?;
+    assert_eq!(realm.format_value(r2_res), "77");
+    assert_eq!(eval_string(&mut realm, "2 + 3")?, "5");
+    Ok(())
+}
