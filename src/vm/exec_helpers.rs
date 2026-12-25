@@ -7204,6 +7204,8 @@ impl Vm {
         ctx.string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
         ctx.symbol_proto_idx = self.cur_realm.symbol_proto.map_or(0, Handle::index);
         ctx.function_proto_idx = self.cur_realm.function_proto.map_or(0, Handle::index);
+        ctx.obj_has_own_prop_bits = self.current_obj_has_own_prop_bits();
+        ctx.object_proto_clean = u32::from(self.is_virtual_alloc_proto_clean());
         self.jit_ctx = Some(ctx);
         Some(())
     }
@@ -7239,6 +7241,8 @@ impl Vm {
         let string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
         let symbol_proto_idx = self.cur_realm.symbol_proto.map_or(0, Handle::index);
         let function_proto_idx = self.cur_realm.function_proto.map_or(0, Handle::index);
+        let obj_has_own_prop_bits = self.current_obj_has_own_prop_bits();
+        let object_proto_clean = u32::from(self.is_virtual_alloc_proto_clean());
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
             ctx.realm_index = realm_index;
             ctx.global_epoch_ptr = global_epoch_ptr;
@@ -7256,6 +7260,8 @@ impl Vm {
             ctx.global_this_bits = global_this_bits;
             ctx.alloc.object_proto = object_proto;
             ctx.alloc.array_proto = array_proto;
+            ctx.obj_has_own_prop_bits = obj_has_own_prop_bits;
+            ctx.object_proto_clean = object_proto_clean;
         }
     }
 
@@ -7326,6 +7332,8 @@ impl Vm {
                 self.cur_realm.string_proto.map_or(0, Handle::index),
                 self.cur_realm.symbol_proto.map_or(0, Handle::index),
                 self.cur_realm.function_proto.map_or(0, Handle::index),
+                self.current_obj_has_own_prop_bits(),
+                u32::from(self.is_virtual_alloc_proto_clean()),
             ))
         } else {
             None
@@ -7358,6 +7366,8 @@ impl Vm {
             string_proto_idx,
             symbol_proto_idx,
             function_proto_idx,
+            obj_has_own_prop_bits,
+            object_proto_clean,
         )) = outer_ptrs
         {
             ctx.vm = vm_ptr;
@@ -7377,6 +7387,8 @@ impl Vm {
             ctx.fn_call_bits = fn_call_bits;
             ctx.fn_apply_bits = fn_apply_bits;
             ctx.alloc.object_proto = object_proto;
+            ctx.obj_has_own_prop_bits = obj_has_own_prop_bits;
+            ctx.object_proto_clean = object_proto_clean;
         }
         ctx.frame_idx = frame_idx;
         ctx.proto_id = proto_id;
@@ -8077,6 +8089,8 @@ impl Vm {
             alloc,
             stop_word_ptr,
             mega_prop_cache_ptr: self.mega_prop_cache.as_ptr(),
+            obj_has_own_prop_bits: self.current_obj_has_own_prop_bits(),
+            object_proto_clean: u32::from(self.is_virtual_alloc_proto_clean()),
         };
         let last_gc_runs = self.heap.gc_runs();
         let last_reg_stack_cap = self.reg_stack.capacity();

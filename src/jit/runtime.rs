@@ -174,6 +174,10 @@ pub struct JitContext {
     pub stop_word_ptr: *const u64,
     /// Pointer to `Vm::mega_prop_cache` (`[MegaPropEntry; MEGA_PROP_CACHE_LEN]`).
     pub(crate) mega_prop_cache_ptr: *const crate::vm::MegaPropEntry,
+    /// Raw NaN-boxed bits of `Object.prototype.hasOwnProperty` (`0` when mutated/missing).
+    pub(crate) obj_has_own_prop_bits: u64,
+    /// `1` when current realm's `Object.prototype` has only writable data props, else `0`.
+    pub(crate) object_proto_clean: u32,
 }
 
 /// Addresses that inline allocation reads and updates, shared with Rust so no
@@ -337,6 +341,8 @@ impl JitContext {
             alloc,
             stop_word_ptr,
             mega_prop_cache_ptr,
+            obj_has_own_prop_bits: 0,
+            object_proto_clean: 0,
         }
     }
 
@@ -1857,31 +1863,13 @@ pub extern "C" fn jit_set_index(
         vm.with_temp_roots(&[obj, key, val], |vm| {
             vm.gc_safepoint()?;
             vm.set_index(obj, key, val)?;
-            if let Some(h) = obj.as_handle() {
-                if h.kind() == HeapKind::Object
-                    && let Some(kh) = key.as_handle()
-                    && kh.kind() == HeapKind::String
-                    && vm.realm_of_global_this(h).is_none()
-                {
-                    let prop_key = vm.intern_string_handle_key(kh);
-                    if let crate::atom::PropertyKey::String(atom) = prop_key
-                        && let Some(o) = vm.heap.obj(h)
-                        && !o.is_dict()
-                        && !o.frozen()
-                        && !o.is_prototype()
-                    {
-                        let shape = o.shape();
-                        if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
-                            vm.record_mega_prop_own(shape, atom, slot_idx, true);
-                        }
-                    }
-                }
-                if matches!(
+            if let Some(h) = obj.as_handle()
+                && matches!(
                     h.kind(),
                     HeapKind::Object | HeapKind::Array | HeapKind::TypedArray
-                ) {
-                    vm.heap.refresh_fast_meta(h);
-                }
+                )
+            {
+                vm.heap.refresh_fast_meta(h);
             }
             Ok(0)
         })

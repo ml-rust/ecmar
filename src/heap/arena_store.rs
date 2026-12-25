@@ -957,6 +957,11 @@ pub fn read_obj_slot(gc: &Gc, cell: u32, slot: u32) -> Option<JsValue> {
     ))
 }
 
+#[inline]
+const fn encode_slots_len_cap(len: u32, cap: u32) -> u64 {
+    ((cap as u64) << 32) | (len as u64)
+}
+
 /// Allocates a `KIND_SLOTS` cell with room for at least `cap` values and copies `values` into it.
 pub fn alloc_slots_cell(
     gc: &mut Gc,
@@ -966,7 +971,15 @@ pub fn alloc_slots_cell(
 ) -> Result<u32, GcError> {
     let mut host = SweepHost(tables);
     let cell = gc.alloc_without_gc(&mut host, slots_cell_words(cap), CellInit::new(KIND_SLOTS))?;
-    gc.write_raw(cell, SLOTS_LEN_OFFSET, values.len() as u64);
+    let actual_cap = gc
+        .cell_words(cell)
+        .unwrap_or(0)
+        .saturating_sub(SLOTS_DATA_OFFSET);
+    gc.write_raw(
+        cell,
+        SLOTS_LEN_OFFSET,
+        encode_slots_len_cap(values.len() as u32, actual_cap),
+    );
     for (i, &v) in values.iter().enumerate() {
         gc.write_value(cell, SLOTS_DATA_OFFSET + i as u32, v.to_bits());
     }
@@ -1037,7 +1050,11 @@ pub fn write_obj_slot(
             }
             gc.write_value(storage, SLOTS_DATA_OFFSET + ov_idx, val.to_bits());
             if ov_idx >= ov_len {
-                gc.write_raw(storage, SLOTS_LEN_OFFSET, (ov_idx + 1) as u64);
+                gc.write_raw(
+                    storage,
+                    SLOTS_LEN_OFFSET,
+                    encode_slots_len_cap(ov_idx + 1, ov_cap),
+                );
             }
             if slot >= slot_len {
                 gc.write_raw(cell, OBJ_SLOT_LEN_OFFSET, (slot + 1) as u64);
@@ -1062,7 +1079,15 @@ pub fn write_obj_slot(
             gc.write_raw(new_cell, SLOTS_DATA_OFFSET + i, undef);
         }
         gc.write_value(new_cell, SLOTS_DATA_OFFSET + ov_idx, val.to_bits());
-        gc.write_raw(new_cell, SLOTS_LEN_OFFSET, new_len as u64);
+        let actual_cap = gc
+            .cell_words(new_cell)
+            .unwrap_or(0)
+            .saturating_sub(SLOTS_DATA_OFFSET);
+        gc.write_raw(
+            new_cell,
+            SLOTS_LEN_OFFSET,
+            encode_slots_len_cap(new_len, actual_cap),
+        );
         gc.set_storage(cell, new_cell);
     } else {
         let new_len = ov_idx + 1;
@@ -1077,7 +1102,15 @@ pub fn write_obj_slot(
             gc.write_raw(new_cell, SLOTS_DATA_OFFSET + i, undef);
         }
         gc.write_value(new_cell, SLOTS_DATA_OFFSET + ov_idx, val.to_bits());
-        gc.write_raw(new_cell, SLOTS_LEN_OFFSET, new_len as u64);
+        let actual_cap = gc
+            .cell_words(new_cell)
+            .unwrap_or(0)
+            .saturating_sub(SLOTS_DATA_OFFSET);
+        gc.write_raw(
+            new_cell,
+            SLOTS_LEN_OFFSET,
+            encode_slots_len_cap(new_len, actual_cap),
+        );
         gc.set_storage(cell, new_cell);
     }
     if slot >= slot_len {

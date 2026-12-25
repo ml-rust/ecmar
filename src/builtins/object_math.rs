@@ -302,7 +302,11 @@ fn lookup_to_string_tag(vm: &mut Vm, target: JsValue) -> EcmaResult<Option<Strin
     Ok(vm.heap.as_str(tag_val).map(std::borrow::Cow::into_owned))
 }
 
-fn obj_proto_has_own_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn obj_proto_has_own_property(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let key_val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let prim_key = to_property_key_primitive_throwing(vm, key_val)?;
     if this.is_nullish() {
@@ -5129,12 +5133,35 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
         .filter(|kh| kh.kind() == HeapKind::String);
     let cached_prop_key = prim_str_handle.map(|kh| vm.lookup_string_handle_key(kh));
     if h.kind() == HeapKind::Object
-        && let Some(prop_key) = cached_prop_key
+        && let Some(kh) = prim_str_handle
         && Some(h) != vm.cur_realm.global_this.as_handle()
     {
-        return Ok(JsValue::from_bool(prop_key.is_some_and(|k| {
-            vm.heap.get_own_property_key(h, k, &vm.shapes).is_some()
-        })));
+        let prop_key = match cached_prop_key {
+            Some(Some(k)) => k,
+            _ => vm.intern_string_handle_key(kh),
+        };
+        let is_non_dict = vm.heap.obj(h).is_some_and(|o| !o.is_dict());
+        if is_non_dict
+            && let crate::atom::PropertyKey::String(_atom) = prop_key
+            && let Some(o) = vm.heap.obj(h)
+        {
+            let shape = o.shape();
+            #[cfg(feature = "jit")]
+            let allow_writable = !o.frozen() && !o.is_prototype();
+            if let Some(_slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
+                #[cfg(feature = "jit")]
+                vm.record_mega_prop_own(shape, _atom, _slot_idx, allow_writable);
+                return Ok(JsValue::from_bool(true));
+            }
+            #[cfg(feature = "jit")]
+            vm.record_mega_prop_absent(shape, _atom);
+            return Ok(JsValue::from_bool(false));
+        }
+        return Ok(JsValue::from_bool(
+            vm.heap
+                .get_own_property_key(h, prop_key, &vm.shapes)
+                .is_some(),
+        ));
     }
     let mut buf = [0u8; 64];
     let (prop_key, key) = match cached_prop_key {

@@ -864,19 +864,30 @@ pub(crate) const MEGA_FLAG_OWN_DATA: u32 = 1;
 #[cfg(feature = "jit")]
 pub(crate) const MEGA_FLAG_WRITABLE: u32 = 2;
 
-/// Direct-mapped VM-wide cache entry mapping `(ShapeId, Atom)` to an own data slot.
+/// Direct-mapped VM-wide cache entry mapping `(ShapeId, Atom)` to an own data slot,
+/// shape transition target, or absent-own-property proof.
 #[cfg(feature = "jit")]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MegaPropEntry {
-    /// Exact full `ShapeId.0` (`0` = empty/invalid; `ShapeId::ROOT` has no properties).
+    /// Exact full `ShapeId.0` (`ShapeId::ROOT == 0` is valid when `atom_plus_one != 0`).
     pub(crate) shape_id: u32,
     /// `atom.0 + 1` (`0` = empty).
     pub(crate) atom_plus_one: u32,
-    /// Own slot index (inline if `< INLINE_PROP_SLOTS`, else overflow `slot_idx - INLINE_PROP_SLOTS`).
-    pub(crate) slot_idx: u32,
-    /// Bitmask of `MEGA_FLAG_*` flags.
-    pub(crate) flags: u32,
+    /// Low 24 bits = `slot_idx`, high 8 bits = `MEGA_FLAG_*`.
+    pub(crate) slot_and_flags: u32,
+    /// Target `ShapeId.0` when `FLAG_TRANSITION` is set (`0` otherwise).
+    pub(crate) new_shape_id: u32,
+}
+
+#[cfg(feature = "jit")]
+impl MegaPropEntry {
+    pub(crate) const FLAG_OWN_DATA: u32 = MEGA_FLAG_OWN_DATA;
+    pub(crate) const FLAG_WRITABLE: u32 = MEGA_FLAG_WRITABLE;
+    pub(crate) const FLAG_TRANSITION: u32 = 4;
+    pub(crate) const FLAG_OWN_ABSENT: u32 = 8;
+    pub(crate) const SLOT_MASK: u32 = 0x00ff_ffff;
+    pub(crate) const FLAGS_SHIFT: u32 = 24;
 }
 
 #[cfg(feature = "jit")]
@@ -4967,6 +4978,46 @@ impl Vm {
             ctx.fn_call_bits = call_bits;
             ctx.fn_apply_bits = apply_bits;
         }
+        self.sync_obj_has_own_prop_bits();
+    }
+
+    /// Computes and syncs `JitContext::obj_has_own_prop_bits` and `object_proto_clean`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn sync_obj_has_own_prop_bits(&mut self) {
+        let bits = self.current_obj_has_own_prop_bits();
+        let clean = u32::from(self.is_virtual_alloc_proto_clean());
+        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.obj_has_own_prop_bits = bits;
+            ctx.object_proto_clean = clean;
+        }
+    }
+
+    /// Returns the raw bits of `Object.prototype.hasOwnProperty` if intact, else `0`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn current_obj_has_own_prop_bits(&self) -> u64 {
+        let Some(op) = self.cur_realm.object_proto else {
+            return 0;
+        };
+        let key = self.shapes.atoms.lookup_key("hasOwnProperty");
+        match self.own_property_of_handle(op, "hasOwnProperty", key) {
+            super::ops::OwnPropLookup::Data { value, .. } => {
+                if let Some(h) = value.as_handle()
+                    && let Some(id) = self.heap.native_fn(h)
+                    && matches!(
+                        self.natives.get(id.0 as usize),
+                        Some(NativeCallable::Builtin(f, _))
+                            if std::ptr::fn_addr_eq(
+                                *f,
+                                crate::builtins::object_math::obj_proto_has_own_property as BuiltinFn,
+                            )
+                    )
+                {
+                    return value.to_bits();
+                }
+                0
+            }
+            _ => 0,
+        }
     }
 
     /// Records the observed callee for a call-site inline cache on `proto_id`.
@@ -5923,6 +5974,8 @@ impl Vm {
         if !self.proto_cells.contains_key(&obj) {
             if is_scalar_owner {
                 self.cur_realm.scalar_repl_cell.bump();
+                #[cfg(feature = "jit")]
+                self.clear_mega_prop_cache();
             }
             if self.heap.is_prototype_cell(obj) {
                 self.bump_for_in_proto_ver();
@@ -6007,17 +6060,24 @@ impl Vm {
             self.recompute_iteration_intact();
         }
         #[cfg(feature = "jit")]
-        if let Some(fp) = self.cur_realm.function_proto {
-            let is_fp = handle == fp
-                || self
-                    .heap
-                    .native_fn(fp)
-                    .and_then(|id| self.native_props.get(&id.0).copied())
-                    == Some(handle);
-            if is_fp {
-                self.sync_fn_call_apply_bits();
-                if is_fp && handle != fp {
-                    self.invalidate_proto(fp);
+        {
+            if Some(handle) == self.cur_realm.object_proto
+                || Some(handle) == self.cur_realm.array_proto
+            {
+                self.sync_obj_has_own_prop_bits();
+            }
+            if let Some(fp) = self.cur_realm.function_proto {
+                let is_fp = handle == fp
+                    || self
+                        .heap
+                        .native_fn(fp)
+                        .and_then(|id| self.native_props.get(&id.0).copied())
+                        == Some(handle);
+                if is_fp {
+                    self.sync_fn_call_apply_bits();
+                    if is_fp && handle != fp {
+                        self.invalidate_proto(fp);
+                    }
                 }
             }
         }
@@ -10133,7 +10193,7 @@ impl Vm {
         slot_idx: u32,
         allow_writable: bool,
     ) {
-        if shape.0 == 0 || atom.0 == u32::MAX {
+        if shape.0 == 0 || atom.0 == u32::MAX || slot_idx > MegaPropEntry::SLOT_MASK {
             return;
         }
         let attrs = self.shapes.slot_attrs(shape, slot_idx);
@@ -10152,8 +10212,67 @@ impl Vm {
             *entry = MegaPropEntry {
                 shape_id: shape.0,
                 atom_plus_one,
-                slot_idx,
-                flags,
+                slot_and_flags: slot_idx | (flags << MegaPropEntry::FLAGS_SHIFT),
+                new_shape_id: 0,
+            };
+        }
+    }
+
+    /// Records a shape transition `old_shape + atom -> (new_shape, slot_idx)` for writable
+    /// own data creation on extensible ordinary objects with clean `Object.prototype`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_mega_prop_transition(
+        &mut self,
+        old_shape: ShapeId,
+        atom: crate::atom::Atom,
+        new_shape: ShapeId,
+        slot_idx: u32,
+    ) {
+        if atom.0 == u32::MAX || new_shape.0 == 0 || slot_idx > MegaPropEntry::SLOT_MASK {
+            return;
+        }
+        let attrs = self.shapes.slot_attrs(new_shape, slot_idx);
+        if attrs.is_accessor() || !attrs.writable() || !self.is_virtual_alloc_proto_clean() {
+            return;
+        }
+        let atom_plus_one = atom.0 + 1;
+        let idx = mega_prop_hash(old_shape.0, atom_plus_one);
+        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+            *entry = MegaPropEntry {
+                shape_id: old_shape.0,
+                atom_plus_one,
+                slot_and_flags: slot_idx
+                    | (MegaPropEntry::FLAG_TRANSITION << MegaPropEntry::FLAGS_SHIFT),
+                new_shape_id: new_shape.0,
+            };
+        }
+    }
+
+    /// Records a confirmed absent own property on a non-dict ordinary `HeapKind::Object` shape.
+    /// Preserves an existing transition or own-data entry for the same `(shape, atom)`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_mega_prop_absent(&mut self, shape: ShapeId, atom: crate::atom::Atom) {
+        if atom.0 == u32::MAX {
+            return;
+        }
+        let atom_plus_one = atom.0 + 1;
+        let idx = mega_prop_hash(shape.0, atom_plus_one);
+        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+            if entry.shape_id == shape.0 && entry.atom_plus_one == atom_plus_one {
+                let existing_flags = entry.slot_and_flags >> MegaPropEntry::FLAGS_SHIFT;
+                if existing_flags & (MegaPropEntry::FLAG_TRANSITION | MegaPropEntry::FLAG_OWN_DATA)
+                    != 0
+                {
+                    return;
+                }
+            }
+            *entry = MegaPropEntry {
+                shape_id: shape.0,
+                atom_plus_one,
+                slot_and_flags: MegaPropEntry::FLAG_OWN_ABSENT << MegaPropEntry::FLAGS_SHIFT,
+                new_shape_id: 0,
             };
         }
     }

@@ -5035,6 +5035,144 @@ impl Vm {
                 Ok(())
             }
             HeapKind::Object => {
+                if let Some(kh) = key.as_handle()
+                    && kh.kind() == HeapKind::String
+                {
+                    let prop_key = self.intern_string_handle_key(kh);
+                    let is_global = Some(handle) == self.cur_realm.global_this.as_handle();
+                    let (
+                        old_shape,
+                        old_proto,
+                        old_is_dict,
+                        _old_frozen,
+                        old_extensible,
+                        old_is_proto,
+                    ) = match self.heap.obj(handle) {
+                        Some(o) => (
+                            o.shape(),
+                            o.proto(),
+                            o.is_dict(),
+                            o.frozen(),
+                            o.extensible(),
+                            o.is_prototype(),
+                        ),
+                        None => (crate::shape::ShapeId::ROOT, None, false, false, true, false),
+                    };
+                    let is_proto_key = self.shapes.key_name(prop_key) == "__proto__";
+                    let skip_setter = !is_proto_key
+                        && !is_global
+                        && self.is_virtual_alloc_proto_clean()
+                        && old_proto == self.cur_realm.object_proto
+                        && old_shape.is_plain()
+                        && !old_is_dict;
+                    if !skip_setter {
+                        if let Some(ok) =
+                            self.check_proto_typed_array_numeric_set_key(handle, prop_key)
+                        {
+                            if !ok && self.is_current_frame_strict() {
+                                return Err(EcmaError::TypeError(format!(
+                                    "Cannot write to immutable ArrayBuffer{}",
+                                    self.format_stack_suffix()
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        match self.lookup_for_set(handle, prop_key) {
+                            SetPropLookup::Setter(setter_opt) => {
+                                if let Some(setter) = setter_opt {
+                                    let _ = self.call_value(setter, obj, &[val])?;
+                                } else if self.is_current_frame_strict() {
+                                    let name = self.shapes.key_name(prop_key);
+                                    return Err(EcmaError::TypeError(format!(
+                                        "Cannot set property '{name}' which has only a getter{}",
+                                        self.format_stack_suffix()
+                                    )));
+                                }
+                                return Ok(());
+                            }
+                            SetPropLookup::ProtoProxy(proxy_h) => {
+                                let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
+                                if !ok && self.is_current_frame_strict() {
+                                    let name = self.shapes.key_name(prop_key);
+                                    return Err(EcmaError::TypeError(format!(
+                                        "'set' on proxy: trap returned falsish for property '{name}'{}",
+                                        self.format_stack_suffix()
+                                    )));
+                                }
+                                return Ok(());
+                            }
+                            SetPropLookup::ReadOnly => {
+                                if self.is_current_frame_strict() {
+                                    let name = self.shapes.key_name(prop_key);
+                                    return Err(EcmaError::TypeError(format!(
+                                        "Cannot assign to read only property '{name}'{}",
+                                        self.format_stack_suffix()
+                                    )));
+                                }
+                                return Ok(());
+                            }
+                            SetPropLookup::OwnDataWritable | SetPropLookup::Absent => {}
+                        }
+                    }
+                    if self.is_current_frame_strict()
+                        && !old_extensible
+                        && self
+                            .heap
+                            .get_own_property_key(handle, prop_key, &self.shapes)
+                            .is_none()
+                    {
+                        let name = self.shapes.key_name(prop_key);
+                        return Err(EcmaError::TypeError(format!(
+                            "Cannot add property {name}, object is not extensible{}",
+                            self.format_stack_suffix()
+                        )));
+                    }
+                    let _ = self
+                        .heap
+                        .set_property_key(handle, prop_key, val, &mut self.shapes)?;
+                    if is_global
+                        || (self.realms.len() > 1 && self.realm_of_global_this(handle).is_some())
+                    {
+                        let name = self.shapes.key_name(prop_key).into_owned();
+                        self.sync_global_this_write(handle, &name, val);
+                    }
+                    let (_new_shape, _new_is_dict, new_is_proto) = match self.heap.obj(handle) {
+                        Some(o) => (o.shape(), o.is_dict(), o.is_prototype()),
+                        None => (crate::shape::ShapeId::ROOT, true, old_is_proto),
+                    };
+                    if new_is_proto {
+                        self.on_proto_mutated(handle);
+                    }
+                    #[cfg(feature = "jit")]
+                    if !is_global
+                        && !is_proto_key
+                        && !_new_is_dict
+                        && !_old_frozen
+                        && !new_is_proto
+                        && let crate::atom::PropertyKey::String(atom) = prop_key
+                    {
+                        if _new_shape == old_shape {
+                            if let Some(slot_idx) = self.shapes.lookup_key(_new_shape, prop_key) {
+                                self.record_mega_prop_own(_new_shape, atom, slot_idx, true);
+                            }
+                        } else if old_extensible
+                            && !old_is_dict
+                            && old_proto == self.cur_realm.object_proto
+                        {
+                            let new_cnt = self.shapes.get(_new_shape).map_or(0, |s| s.slot_count());
+                            let old_cnt = self.shapes.get(old_shape).map_or(0, |s| s.slot_count());
+                            if new_cnt == old_cnt + 1 {
+                                self.record_mega_prop_transition(
+                                    old_shape,
+                                    atom,
+                                    _new_shape,
+                                    (new_cnt - 1) as u32,
+                                );
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 let mut key_buf = [0u8; 64];
                 let mut stack_buf = [0u8; 64];
                 let owned_name;

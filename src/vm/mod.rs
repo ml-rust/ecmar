@@ -47,10 +47,7 @@ pub use state::{
     PropMissStat, RealmId, ReplaceReason, StopHandle, UncompiledCallStat, Vm, VmConfig, VmStats,
 };
 #[cfg(feature = "jit")]
-pub(crate) use state::{
-    GcReason, MEGA_FLAG_OWN_DATA, MEGA_FLAG_WRITABLE, MEGA_PROP_CACHE_MASK, MEGA_PROP_HASH_MUL,
-    MegaPropEntry,
-};
+pub(crate) use state::{GcReason, MEGA_PROP_CACHE_MASK, MEGA_PROP_HASH_MUL, MegaPropEntry};
 pub use validity::{
     VALIDITY_CELL_BYTES, ValidityCell, ValidityCellGuard, invalid_cell_version_ptr,
 };
