@@ -2456,7 +2456,23 @@ fn push_escaped_class_char(out: &mut String, ch: char) {
     }
 }
 
+#[inline]
+fn push_non_u_pua_char(out: &mut String, ch: char) {
+    if (ch as u32) <= 0xFFFF {
+        out.push(ch);
+    } else {
+        let mut buf = [0u16; 2];
+        for &mut u in ch.encode_utf16(&mut buf) {
+            out.push(utf16_unit_to_pua_char(u));
+        }
+    }
+}
+
 fn push_non_u_folded_char(out: &mut String, ch: char, in_class: bool) {
+    if (ch as u32) > 0xFFFF {
+        push_non_u_pua_char(out, ch);
+        return;
+    }
     if ch.is_ascii_alphabetic() {
         let lo = ch.to_ascii_lowercase();
         let hi = ch.to_ascii_uppercase();
@@ -2804,7 +2820,7 @@ fn translate_js_pattern(
                         if ignore_case && !expecting_range_end && chars.get(i + 2) != Some(&'-') {
                             push_non_u_folded_char(&mut out, next, true);
                         } else {
-                            out.push(next);
+                            push_non_u_pua_char(&mut out, next);
                         }
                         after_shorthand = false;
                     } else {
@@ -2902,6 +2918,9 @@ fn translate_js_pattern(
                             push_non_u_folded_char(&mut out, ch, true);
                             last_class_char = Some(ch);
                         }
+                    } else if !has_u_or_v && (ch as u32) > 0xFFFF {
+                        push_non_u_pua_char(&mut out, ch);
+                        last_class_char = None;
                     } else {
                         out.push(ch);
                         last_class_char = (!expecting_range_end).then_some(ch);
@@ -3117,7 +3136,7 @@ fn translate_js_pattern(
                         if ignore_case {
                             push_non_u_folded_char(&mut out, next, false);
                         } else {
-                            out.push(next);
+                            push_non_u_pua_char(&mut out, next);
                         }
                         i += 2;
                     } else {
@@ -3300,7 +3319,7 @@ fn translate_js_pattern(
                     i += 1;
                 }
                 '[' => {
-                    if starts_with_surrogate_pair_class(&chars, i) {
+                    if has_u_or_v && starts_with_surrogate_pair_class(&chars, i) {
                         out.push_str("[\\u{10000}-\\u{10FFFF}]");
                         i += 30;
                         can_quantify = true;
@@ -3358,6 +3377,8 @@ fn translate_js_pattern(
                 _ => {
                     if !has_u_or_v && ignore_case {
                         push_non_u_folded_char(&mut out, ch, false);
+                    } else if !has_u_or_v && (ch as u32) > 0xFFFF {
+                        push_non_u_pua_char(&mut out, ch);
                     } else {
                         out.push(ch);
                     }
