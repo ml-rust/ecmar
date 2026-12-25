@@ -1672,6 +1672,7 @@ fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) ->
     Ok(())
 }
 
+#[inline(never)]
 fn array_species_create(
     vm: &mut Vm,
     original_array: JsValue,
@@ -2179,120 +2180,219 @@ fn call_arr_cb(
     vm: &mut Vm,
     cb: JsValue,
     this_arg: JsValue,
-    #[cfg(feature = "jit")] fast_cb: &mut Option<crate::vm::FastJsComparator>,
+    #[cfg(feature = "jit")] fast_cb: &mut Option<Box<crate::vm::FastJsComparator>>,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     #[cfg(feature = "jit")]
-    if let Some(fast) = fast_cb.as_mut() {
+    if let Some(fast) = fast_cb.as_deref_mut() {
         return vm.call_fast_callback(fast, cb, args);
     }
     vm.call_value(cb, this_arg, args)
 }
 
 fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.check_native_stack()?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
-    if let Some(h) = dense_array_handle(vm, this) {
-        let len = dense_array_len(vm, h).unwrap_or(0);
-        let cb = args
-            .first()
-            .copied()
-            .ok_or_else(|| EcmaError::TypeError("Array.map requires a callback".into()))?;
-        if !Vm::is_callable_value(cb) {
-            return Err(EcmaError::TypeError(
-                "Array.map callback is not a function".into(),
-            ));
-        }
-        let species = array_species_create(vm, this, len)?;
-        if let Some(target) = species {
-            return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
-                #[cfg(feature = "jit")]
-                let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
-                let res = (|| -> EcmaResult<JsValue> {
-                    for i in 0..len {
-                        if i & 0x3FF == 0 {
-                            vm.check_stop_signal()?;
-                        }
-                        let elem = match dense_array_slot(vm, h, i) {
-                            None => break,
-                            Some(raw) if raw.is_empty() => {
-                                let Some(v) = read_array_hole(vm, this, i)? else {
-                                    continue;
-                                };
-                                v
-                            }
-                            Some(raw) => raw,
-                        };
-                        let mapped = call_arr_cb(
-                            vm,
-                            cb,
-                            this_arg,
-                            #[cfg(feature = "jit")]
-                            &mut fast_cb,
-                            &[elem, JsValue::from_int(i as i32), this],
-                        )?;
-                        vm.push_root(mapped);
-                        create_data_property_or_throw(vm, target, i, mapped)?;
-                    }
-                    Ok(target)
-                })();
-                #[cfg(feature = "jit")]
-                if let Some(fast) = fast_cb {
-                    vm.finish_fast_callback(fast);
-                }
-                res
-            });
-        }
-        return vm.with_temp_roots(&[this, cb, this_arg], |vm| {
-            let mut out = vec![JsValue::empty(); len];
-            #[cfg(feature = "jit")]
-            let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
-            let res = (|| -> EcmaResult<JsValue> {
-                for (i, slot) in out.iter_mut().enumerate().take(len) {
-                    if i & 0x3FF == 0 {
-                        vm.check_stop_signal()?;
-                    }
-                    let elem = match dense_array_slot(vm, h, i) {
-                        None => break,
-                        Some(raw) if raw.is_empty() => {
-                            let Some(v) = read_array_hole(vm, this, i)? else {
-                                continue;
-                            };
-                            v
-                        }
-                        Some(raw) => raw,
-                    };
-                    let mapped = call_arr_cb(
-                        vm,
-                        cb,
-                        this_arg,
-                        #[cfg(feature = "jit")]
-                        &mut fast_cb,
-                        &[elem, JsValue::from_int(i as i32), this],
-                    )?;
-                    vm.push_root(mapped);
-                    *slot = mapped;
-                }
-                let ah = vm.heap.alloc_array(out)?;
-                Ok(JsValue::from_handle(ah))
-            })();
-            #[cfg(feature = "jit")]
-            if let Some(fast) = fast_cb {
-                vm.finish_fast_callback(fast);
-            }
-            res
-        });
+    let Some(h) = dense_array_handle(vm, this) else {
+        return arr_map_slow(vm, this, args, this_arg);
+    };
+    let len = dense_array_len(vm, h).unwrap_or(0);
+    let cb = match args.first().copied() {
+        Some(v) if Vm::is_callable_value(v) => v,
+        _ => return arr_map_bad_cb(!args.is_empty()),
+    };
+    if let Some(target) = array_species_create(vm, this, len)? {
+        return arr_map_species(vm, this, cb, this_arg, h, len, target);
     }
+    if len == 1
+        && let Some(raw) = dense_array_slot(vm, h, 0)
+        && !raw.is_empty()
+    {
+        let mapped = vm.call_value(cb, this_arg, &[raw, JsValue::from_int(0), this])?;
+        return arr_map_alloc_one(vm, mapped);
+    }
+    #[cfg(feature = "jit")]
+    if len >= 8 {
+        return arr_map_dense_jit(vm, this, cb, this_arg, h, len);
+    }
+    arr_map_dense_multi(vm, this, cb, this_arg, h, len)
+}
+
+#[inline(never)]
+fn arr_map_alloc_one(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
+    vm.heap.alloc_array(vec![val]).map(JsValue::from_handle)
+}
+
+#[inline(never)]
+fn arr_map_dense_multi(
+    vm: &mut Vm,
+    this: JsValue,
+    cb: JsValue,
+    this_arg: JsValue,
+    h: Handle,
+    len: usize,
+) -> EcmaResult<JsValue> {
+    let mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(cb);
+    vm.push_root(this_arg);
+    let mut out = vec![JsValue::empty(); len];
+    let mut i = 0usize;
+    let res = loop {
+        if i >= len {
+            break vm.heap.alloc_array(out).map(JsValue::from_handle);
+        }
+        if i & 0x3FF == 0
+            && let Err(e) = vm.check_stop_signal()
+        {
+            break Err(e);
+        }
+        let elem = match dense_array_slot(vm, h, i) {
+            None => break vm.heap.alloc_array(out).map(JsValue::from_handle),
+            Some(raw) if raw.is_empty() => match read_array_hole(vm, this, i) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    i += 1;
+                    continue;
+                }
+                Err(e) => break Err(e),
+            },
+            Some(raw) => raw,
+        };
+        let mapped = match vm.call_value(cb, this_arg, &[elem, JsValue::from_int(i as i32), this]) {
+            Ok(v) => v,
+            Err(e) => break Err(e),
+        };
+        vm.push_root(mapped);
+        out[i] = mapped;
+        i += 1;
+    };
+    vm.restore_roots(mark);
+    res
+}
+
+#[cold]
+#[inline(never)]
+fn arr_map_bad_cb(has_arg: bool) -> EcmaResult<JsValue> {
+    if has_arg {
+        Err(EcmaError::TypeError(
+            "Array.map callback is not a function".into(),
+        ))
+    } else {
+        Err(EcmaError::TypeError("Array.map requires a callback".into()))
+    }
+}
+
+#[cfg(feature = "jit")]
+#[inline(never)]
+fn arr_map_dense_jit(
+    vm: &mut Vm,
+    this: JsValue,
+    cb: JsValue,
+    this_arg: JsValue,
+    h: crate::value::Handle,
+    len: usize,
+) -> EcmaResult<JsValue> {
+    vm.with_temp_roots(&[this, cb, this_arg], |vm| {
+        let mut out = vec![JsValue::empty(); len];
+        let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
+        let res = (|| -> EcmaResult<JsValue> {
+            for (i, slot) in out.iter_mut().enumerate().take(len) {
+                if i & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => break,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                let mapped = call_arr_cb(
+                    vm,
+                    cb,
+                    this_arg,
+                    &mut fast_cb,
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+                vm.push_root(mapped);
+                *slot = mapped;
+            }
+            let ah = vm.heap.alloc_array(out)?;
+            Ok(JsValue::from_handle(ah))
+        })();
+        if let Some(fast) = fast_cb {
+            vm.finish_fast_callback(fast);
+        }
+        res
+    })
+}
+
+#[inline(never)]
+fn arr_map_species(
+    vm: &mut Vm,
+    this: JsValue,
+    cb: JsValue,
+    this_arg: JsValue,
+    h: crate::value::Handle,
+    len: usize,
+    target: JsValue,
+) -> EcmaResult<JsValue> {
+    vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
+        #[cfg(feature = "jit")]
+        let mut fast_cb = vm.prepare_fast_callback(cb, this_arg, 3, len);
+        let res = (|| -> EcmaResult<JsValue> {
+            for i in 0..len {
+                if i & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
+                let elem = match dense_array_slot(vm, h, i) {
+                    None => break,
+                    Some(raw) if raw.is_empty() => {
+                        let Some(v) = read_array_hole(vm, this, i)? else {
+                            continue;
+                        };
+                        v
+                    }
+                    Some(raw) => raw,
+                };
+                let mapped = call_arr_cb(
+                    vm,
+                    cb,
+                    this_arg,
+                    #[cfg(feature = "jit")]
+                    &mut fast_cb,
+                    &[elem, JsValue::from_int(i as i32), this],
+                )?;
+                vm.push_root(mapped);
+                create_data_property_or_throw(vm, target, i, mapped)?;
+            }
+            Ok(target)
+        })();
+        #[cfg(feature = "jit")]
+        if let Some(fast) = fast_cb {
+            vm.finish_fast_callback(fast);
+        }
+        res
+    })
+}
+
+#[inline(never)]
+fn arr_map_slow(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+    this_arg: JsValue,
+) -> EcmaResult<JsValue> {
     let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;
-    let cb = args
-        .first()
-        .copied()
-        .ok_or_else(|| EcmaError::TypeError("Array.map requires a callback".into()))?;
-    if !Vm::is_callable_value(cb) {
-        return Err(EcmaError::TypeError(
-            "Array.map callback is not a function".into(),
-        ));
-    }
+    let cb = match args.first().copied() {
+        Some(v) if Vm::is_callable_value(v) => v,
+        _ => return arr_map_bad_cb(!args.is_empty()),
+    };
     let species = array_species_create(vm, this, len)?;
     if let Some(target) = species {
         return vm.with_temp_roots(&[this, cb, this_arg, target], |vm| {
@@ -2337,6 +2437,7 @@ fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
 }
 
 fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.check_native_stack()?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
         let len = dense_array_len(vm, h).unwrap_or(0);
@@ -2492,6 +2593,7 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.check_native_stack()?;
     if let Some(h) = dense_array_handle(vm, this) {
         let cb = args
             .first()
@@ -2731,6 +2833,7 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.check_native_stack()?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::undefined());
     if let Some(h) = dense_array_handle(vm, this) {
         let cb = args
@@ -3937,12 +4040,12 @@ fn sort_cmp_is_gt(vm: &Vm, res: JsValue) -> bool {
 fn call_sort_cmp(
     vm: &mut Vm,
     cmp_fn: JsValue,
-    #[cfg(feature = "jit")] fast_cmp: &mut Option<crate::vm::FastJsComparator>,
+    #[cfg(feature = "jit")] fast_cmp: &mut Option<Box<crate::vm::FastJsComparator>>,
     a: JsValue,
     b: JsValue,
 ) -> EcmaResult<JsValue> {
     #[cfg(feature = "jit")]
-    if let Some(fast) = fast_cmp.as_mut() {
+    if let Some(fast) = fast_cmp.as_deref_mut() {
         return vm.call_fast_cmp(fast, cmp_fn, a, b);
     }
     vm.call_value(cmp_fn, JsValue::undefined(), &[a, b])
@@ -3953,7 +4056,7 @@ fn merge_sort_with_cmp(
     slice: &mut [JsValue],
     scratch: &mut [JsValue],
     cmp_fn: JsValue,
-    #[cfg(feature = "jit")] fast_cmp: &mut Option<crate::vm::FastJsComparator>,
+    #[cfg(feature = "jit")] fast_cmp: &mut Option<Box<crate::vm::FastJsComparator>>,
 ) -> EcmaResult<()> {
     let len = slice.len();
     if len <= 16 {
@@ -4105,6 +4208,7 @@ fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> Ec
 }
 
 fn arr_sort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.check_native_stack()?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
     if let Some(cmp_fn) = cmp
         && !Vm::is_callable_value(cmp_fn)
@@ -4587,6 +4691,7 @@ fn arr_flat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 }
 
 fn arr_flat_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.check_native_stack()?;
     let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;
     let cb = args

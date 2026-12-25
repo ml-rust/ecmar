@@ -2226,6 +2226,7 @@ impl Compiler {
                             is_generator: false,
                             is_arrow: false,
                             is_method: false,
+                            source_span: (0, 0),
                         };
                         let fn_reg = c.alloc_temp()?;
                         c.compile_func_value_with_super(&field_fn, fn_reg, super_ctx.clone())?;
@@ -2406,6 +2407,8 @@ impl Compiler {
             proto.is_arrow = func.is_arrow;
             proto.observes_lexical_this = true;
             proto.is_strict = is_strict;
+            proto.source_start = func.source_span.0;
+            proto.source_end = func.source_span.1;
             proto.lazy_body = Some(Box::new(crate::bytecode::LazyFunctionBody {
                 name: func.name.clone(),
                 params: std::sync::Arc::clone(&func.params),
@@ -2513,6 +2516,8 @@ impl Compiler {
             .insert(hint_key, finished_state.final_capture_plan());
         let proto_id = self.finished.len() as u32;
         let mut proto = finished_state.finish(&self.finished);
+        proto.source_start = func.source_span.0;
+        proto.source_end = func.source_span.1;
         if func.is_method {
             proto.call_flags |= crate::bytecode::CALL_FLAG_NON_CONSTRUCTOR;
         }
@@ -3566,6 +3571,7 @@ impl Compiler {
                         is_generator: false,
                         is_arrow: false,
                         is_method: false,
+                        source_span: class.source_span,
                     }
                 } else {
                     FuncDecl {
@@ -3576,9 +3582,11 @@ impl Compiler {
                         is_generator: false,
                         is_arrow: false,
                         is_method: false,
+                        source_span: class.source_span,
                     }
                 }
             });
+        ctor_decl.source_span = class.source_span;
         if let Some(cname) = class.name.as_deref().filter(|n| !n.is_empty()) {
             ctor_decl.name = Some(cname.to_owned());
         } else if let Some(name) = inferred_name {
@@ -3970,6 +3978,7 @@ impl Compiler {
                     is_generator: false,
                     is_arrow: false,
                     is_method: false,
+                    source_span: (0, 0),
                 };
                 let init_fn_reg = c.alloc_temp()?;
                 c.compile_func_value_with_inits(

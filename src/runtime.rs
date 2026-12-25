@@ -535,6 +535,12 @@ impl Realm {
         self.vm.set_fuel(fuel);
     }
 
+    /// Sets the native OS thread stack size budget in bytes for the stack guard (`0` = default 8 MiB).
+    #[inline]
+    pub fn set_native_stack_size(&mut self, bytes: usize) {
+        self.vm.set_native_stack_size(bytes);
+    }
+
     /// Requests native JavaScript compilation or switches back to bytecode.
     /// Enabling compilation requires the `jit` feature and permission to
     /// allocate executable memory. See [`Vm::set_jit_enabled`].

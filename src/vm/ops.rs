@@ -370,6 +370,12 @@ impl Vm {
         }
     }
 
+    /// Checks ECMAScript `SameValue(x, y)` equality (like `===`, except `NaN` equals `NaN`
+    /// and `+0` does not equal `-0`).
+    pub(crate) fn same_value(&self, a: JsValue, b: JsValue) -> bool {
+        self.heap.same_value(a, b)
+    }
+
     /// Checks ECMAScript `SameValueZero` equality (like `===`, except `NaN` equals `NaN`).
     pub(crate) fn same_value_zero(&self, a: JsValue, b: JsValue) -> bool {
         if let (Some(na), Some(nb)) = (a.as_number(), b.as_number()) {
@@ -7303,16 +7309,7 @@ impl Vm {
                             out.extend(s.bytes().map(u16::from));
                         }
                         ConcatPart::Str(h) => {
-                            if let Some(js_str) = self.heap.js_string(h) {
-                                match js_str {
-                                    JsString::Utf16 { units } => out.extend_from_slice(units),
-                                    other => {
-                                        if let Some(text) = other.as_flat_str() {
-                                            out.extend(text.encode_utf16());
-                                        }
-                                    }
-                                }
-                            }
+                            self.heap.append_utf16_to(h, &mut out);
                         }
                     }
                 }

@@ -352,16 +352,19 @@ fn recursion_depth_and_json_guards() -> EcmaResult<()> {
     let parse_err = realm.eval(&deep_expr);
     assert!(matches!(parse_err, Err(EcmaError::SyntaxError(_))));
 
-    // Deep JSON.parse nesting returns SyntaxError.
-    let deep_json = format!("{}0{}", "[".repeat(300), "]".repeat(300));
+    // Deep JSON.parse nesting returns SyntaxError or RangeError (native stack / 10,000 limit).
+    let deep_json = format!("{}0{}", "[".repeat(10_100), "]".repeat(10_100));
     let json_parse_err = realm.eval(&format!("JSON.parse('{deep_json}');"));
-    assert!(matches!(json_parse_err, Err(EcmaError::SyntaxError(_))));
+    assert!(matches!(
+        json_parse_err,
+        Err(EcmaError::SyntaxError(_) | EcmaError::RangeError(_))
+    ));
 
-    // Deep JSON.stringify nesting returns RangeError.
+    // Deep JSON.stringify nesting returns RangeError (native stack / 10,000 limit).
     let stringify_depth_err = realm.eval(
         r#"
             let a = [];
-            for (let i = 0; i < 270; i++) {
+            for (let i = 0; i < 10100; i++) {
                 a = [a];
             }
             JSON.stringify(a);

@@ -17,6 +17,12 @@ use crate::heap::{
 use crate::value::{Handle, HeapKind, JsValue};
 #[cfg(feature = "jit")]
 use crate::vm::state::FRAME_DERIVED_CTOR;
+
+#[cfg(feature = "jit")]
+thread_local! {
+    static SAVED_JIT_ENTRIES: std::cell::RefCell<Vec<crate::jit::SavedJitEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 use crate::vm::state::{
     AsyncContinuation, FRAME_ASYNC, FRAME_GENERATOR, Frame, FrameExit, Microtask, NativeCallable,
     TryHandler, Vm,
@@ -2922,10 +2928,10 @@ impl Vm {
                     .map_or(0, |h| JsValue::from_handle(h).to_bits());
                 self.ensure_jit_reg_headroom();
                 self.heap.enable_fast_meta();
-                let mut saved = None;
+                let mut has_saved = false;
                 let prev_reentry = self.set_jit_reentry_caller("generator");
                 let ctx_ptr = self.begin_jit_entry(
-                    &mut saved,
+                    &mut has_saved,
                     frame_idx,
                     proto_id,
                     frame.reg_base,
@@ -2952,7 +2958,7 @@ impl Vm {
                         _ctx_deopt_site_id,
                         _ctx_baseline_osr_budget,
                         mut ctx_pending_error,
-                    ) = self.end_jit_entry(saved);
+                    ) = self.end_jit_entry(has_saved);
                     return match outcome {
                         crate::jit::JitOutcome::Value(bits) => {
                             Ok(FrameExit::Return(JsValue::from_bits(bits)))
@@ -2999,7 +3005,7 @@ impl Vm {
                         }
                     };
                 }
-                let _ = self.end_jit_entry(saved);
+                let _ = self.end_jit_entry(has_saved);
             }
         }
         let _ = proto_id;
@@ -6571,10 +6577,10 @@ impl Vm {
             u64::MAX
         };
         self.add_proto_backedge_work(proto_id, self.hot_threshold.max(32));
-        let mut saved = None;
+        let mut has_saved = false;
         let prev_reentry = self.set_jit_reentry_caller("osr");
         let ctx_ptr = self.begin_jit_entry(
-            &mut saved,
+            &mut has_saved,
             frame_idx,
             proto_id,
             reg_base,
@@ -6592,7 +6598,7 @@ impl Vm {
             _ctx_deopt_site_id,
             ctx_baseline_osr_budget,
             mut ctx_pending_error,
-        ) = self.end_jit_entry(saved);
+        ) = self.end_jit_entry(has_saved);
 
         let restore_frame = |vm: &mut Vm, resume_pc: u32| {
             if let Some(frame) = vm.frames.get_mut(frame_idx) {
@@ -7654,7 +7660,7 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     fn begin_jit_entry(
         &mut self,
-        saved_out: &mut Option<crate::jit::SavedJitEntry>,
+        saved_out: &mut bool,
         frame_idx: usize,
         proto_id: u32,
         reg_base: usize,
@@ -7758,14 +7764,16 @@ impl Vm {
         let vm_ptr = std::ptr::from_mut(self);
 
         let Some(ctx) = self.jit_ctx.as_deref_mut() else {
-            *saved_out = None;
+            *saved_out = false;
             return std::ptr::null_mut();
         };
-        *saved_out = if was_nested {
-            Some(ctx.save_entry())
+        if was_nested {
+            let entry = ctx.save_entry();
+            SAVED_JIT_ENTRIES.with(|s| s.borrow_mut().push(entry));
+            *saved_out = true;
         } else {
-            None
-        };
+            *saved_out = false;
+        }
         if let Some((
             global_epoch_ptr,
             scalar_repl_ver_ptr,
@@ -7870,10 +7878,7 @@ impl Vm {
     /// Reads exit state from the persistent `JitContext`, updates `Vm` stats/fuel,
     /// and restores the outer frame's dynamic fields and live buffer pointers when nested.
     #[cfg(feature = "jit")]
-    fn end_jit_entry(
-        &mut self,
-        saved: Option<crate::jit::SavedJitEntry>,
-    ) -> (u64, u64, u32, u64, Option<EcmaError>) {
+    fn end_jit_entry(&mut self, has_saved: bool) -> (u64, u64, u32, u64, Option<EcmaError>) {
         self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
         let at_outermost = self.jit_ctx_depth == 0;
         if at_outermost {
@@ -7898,6 +7903,11 @@ impl Vm {
             self.sync_and_clear_fast_array_iters();
         }
 
+        let saved = if has_saved {
+            SAVED_JIT_ENTRIES.with(|s| s.borrow_mut().pop())
+        } else {
+            None
+        };
         if let Some(saved) = saved {
             let saved_proto_id = saved.proto_id;
             let saved_reg_base = saved.reg_base;
@@ -8014,8 +8024,9 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_exec_native_jit(
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[inline(never)]
+    fn prepare_jit_frame(
         &mut self,
         callee: JsValue,
         proto_id: u32,
@@ -8024,14 +8035,26 @@ impl Vm {
         new_target: JsValue,
         is_derived_ctor: bool,
         context: Option<Handle>,
-    ) -> Option<EcmaResult<JsValue>> {
+    ) -> Result<
+        Option<(
+            usize,
+            usize,
+            usize,
+            JitCodeTier,
+            *const crate::jit::CompiledNativeFn,
+        )>,
+        EcmaError,
+    > {
+        self.check_native_stack()?;
         if !self.sync_jit {
             self.poll_bg_compilations();
         }
-        let proto = self.protos.get(proto_id as usize)?;
+        let Some(proto) = self.protos.get(proto_id as usize) else {
+            return Ok(None);
+        };
         let call_flags = proto.call_flags;
         if (call_flags & crate::bytecode::CALL_FLAG_HAS_ARGUMENTS) != 0 {
-            return None;
+            return Ok(None);
         }
         let proto_ic_epoch = proto.ic_epoch;
         let (reg_count, param_count, has_rest) = (
@@ -8075,7 +8098,7 @@ impl Vm {
             self.maybe_compile_native_jit(proto_id);
         }
         let mut was_used = true;
-        let entry_tier = self
+        let Some((entry_tier, compiled_ptr)) = self
             .jit_table
             .get_mut(proto_id as usize)
             .and_then(Option::as_mut)
@@ -8086,8 +8109,18 @@ impl Vm {
                 }
                 was_used = entry.used;
                 entry.used = true;
-                entry.tier
-            })?;
+                let ptr = entry
+                    .compiled
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
+                (entry.tier, ptr)
+            })
+        else {
+            return Ok(None);
+        };
+        if compiled_ptr.is_null() {
+            return Ok(None);
+        }
         if !was_used {
             self.update_direct_call_target(proto_id);
         }
@@ -8096,10 +8129,9 @@ impl Vm {
         }
         let rest_val = if has_rest {
             let rest_slice = args.get(param_count..).unwrap_or(&[]);
-            match self.heap.alloc_array(rest_slice.to_vec()) {
-                Ok(h) => Some(JsValue::from_handle(h)),
-                Err(err) => return Some(Err(err)),
-            }
+            Some(JsValue::from_handle(
+                self.heap.alloc_array(rest_slice.to_vec())?,
+            ))
         } else {
             None
         };
@@ -8111,11 +8143,10 @@ impl Vm {
         frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
         frame.set_context(context);
 
-        self.ensure_jit_ctx_initialized()?;
-        let frame_idx = match self.push_frame(frame) {
-            Ok(idx) => idx,
-            Err(err) => return Some(Err(err)),
-        };
+        if self.ensure_jit_ctx_initialized().is_none() {
+            return Ok(None);
+        }
+        let frame_idx = self.push_frame(frame)?;
         if !new_target.is_undefined()
             && (is_derived_ctor || self.proto_needs_new_target(proto_id))
             && let Some(e) = self.frames.extras_or_alloc(frame_idx)
@@ -8140,15 +8171,15 @@ impl Vm {
             let args_base = self.reg_top;
             let Some(new_top) = args_base.checked_add(argc) else {
                 let _ = self.pop_frame();
-                return Some(Err(EcmaError::RangeError(
+                return Err(EcmaError::RangeError(
                     "Maximum call stack size exceeded".to_owned(),
-                )));
+                ));
             };
             if new_top > crate::vm::state::MAX_REG_STACK {
                 let _ = self.pop_frame();
-                return Some(Err(EcmaError::RangeError(
+                return Err(EcmaError::RangeError(
                     "Maximum call stack size exceeded".to_owned(),
-                )));
+                ));
             }
             if new_top > self.reg_stack.len() {
                 self.reg_stack.resize(new_top, JsValue::undefined());
@@ -8161,67 +8192,166 @@ impl Vm {
         let reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
         self.ensure_jit_reg_headroom();
         self.heap.enable_fast_meta();
-        let mut saved = None;
+        Ok(Some((
+            frame_idx,
+            reg_base,
+            reg_count as usize,
+            entry_tier,
+            compiled_ptr,
+        )))
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn record_baseline_backedge_and_maybe_promote(
+        &mut self,
+        proto_id: u32,
+        ctx_baseline_osr_budget: u64,
+    ) {
+        let delta = (u64::MAX - ctx_baseline_osr_budget).min(u64::from(u32::MAX)) as u32;
+        self.add_proto_backedge_work(proto_id, delta);
+        let should_promote = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| {
+                !e.disabled
+                    && !e.optimized
+                    && e.tier == JitCodeTier::Baseline
+                    && (self.sync_jit || !e.bg_pending)
+                    && self.baseline_tier_up_ready(
+                        proto_id,
+                        self.protos
+                            .get(proto_id as usize)
+                            .is_some_and(|p| p.has_loop),
+                        self.protos
+                            .get(proto_id as usize)
+                            .map_or(0, |p| p.code.len()),
+                        e.fast_execs,
+                    )
+            });
+        if should_promote {
+            self.maybe_compile_native_jit(proto_id);
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn handle_jit_error(
+        &mut self,
+        frame_idx: usize,
+        effective_pc: u32,
+        this_val: JsValue,
+        inlined_protos: Option<Vec<u32>>,
+        mut ctx_pending_error: Option<EcmaError>,
+    ) -> EcmaResult<JsValue> {
+        let err = ctx_pending_error
+            .take()
+            .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
+        if let Some(frame) = self.frames.get_mut(frame_idx) {
+            frame.ip = effective_pc as usize;
+        }
+        // Push one record per inlined callee so the error's stack trace lists them.
+        let saved_len = self.frames.len();
+        if let Some(protos) = inlined_protos {
+            for inlined_proto_id in protos {
+                let mut inlined = Frame::new(inlined_proto_id, self.reg_top, 0, this_val);
+                inlined.flags = crate::vm::FRAME_JIT;
+                self.push_raw_frame(inlined);
+            }
+        }
+        let handled = self.handle_exception(frame_idx, &err);
+        while self.frames.len() > saved_len {
+            self.frames.pop();
+        }
+        match handled {
+            Ok(true) => self.run_frame_loop(frame_idx).map(|exit| match exit {
+                FrameExit::Return(v) => v,
+                FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
+                FrameExit::SuspendedYield { value, .. } => value,
+            }),
+            Ok(false) => Err(err),
+            Err(handler_err) => Err(handler_err),
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn handle_jit_deopt(
+        &mut self,
+        frame_idx: usize,
+        proto_id: u32,
+        entry_tier: JitCodeTier,
+        effective_pc: u32,
+    ) -> EcmaResult<JsValue> {
+        if entry_tier != JitCodeTier::Baseline {
+            let mut disable_direct = false;
+            if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
+                entry.deopt_count = entry.deopt_count.saturating_add(1);
+                if entry.deopt_count >= MAX_JIT_DEOPTS {
+                    entry.disabled = true;
+                    disable_direct = true;
+                }
+            }
+            if disable_direct {
+                self.disable_direct_call_target(proto_id);
+            }
+        }
+        if let Some(frame) = self.frames.get_mut(frame_idx) {
+            frame.ip = effective_pc as usize;
+        }
+        self.run_frame_loop(frame_idx).map(|exit| match exit {
+            FrameExit::Return(v) => v,
+            FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
+            FrameExit::SuspendedYield { value, .. } => value,
+        })
+    }
+
+    #[cfg(feature = "jit")]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(crate) fn try_exec_native_jit(
+        &mut self,
+        callee: JsValue,
+        proto_id: u32,
+        args: &[JsValue],
+        this_val: JsValue,
+        new_target: JsValue,
+        is_derived_ctor: bool,
+        context: Option<Handle>,
+    ) -> Option<EcmaResult<JsValue>> {
+        let (frame_idx, reg_base, reg_count, entry_tier, compiled_ptr) = match self
+            .prepare_jit_frame(
+                callee,
+                proto_id,
+                args,
+                this_val,
+                new_target,
+                is_derived_ctor,
+                context,
+            ) {
+            Ok(Some(info)) => info,
+            Ok(None) => return None,
+            Err(err) => return Some(Err(err)),
+        };
+        let mut has_saved = false;
         let ctx_ptr = self.begin_jit_entry(
-            &mut saved,
+            &mut has_saved,
             frame_idx,
             proto_id,
             reg_base,
-            reg_count as usize,
+            reg_count,
             this_val.to_bits(),
             context.map_or(0, |h| JsValue::from_handle(h).to_bits()),
             0,
             u64::MAX,
         );
-        let Some(compiled_ptr) = self
-            .jit_table
-            .get(proto_id as usize)
-            .and_then(Option::as_ref)
-            .filter(|entry| !entry.disabled)
-            .and_then(|entry| entry.compiled.as_ref())
-            .map(std::sync::Arc::as_ptr)
-        else {
-            let _ = self.end_jit_entry(saved);
-            let _ = self.pop_frame();
-            return None;
-        };
         let (outcome, effective_pc, inlined_protos) =
             crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
-        let (
-            _ctx_fuel,
-            _ctx_ic_hits,
-            _ctx_deopt_site_id,
-            ctx_baseline_osr_budget,
-            mut ctx_pending_error,
-        ) = self.end_jit_entry(saved);
+        let (_, _, _, ctx_baseline_osr_budget, ctx_pending_error) = self.end_jit_entry(has_saved);
         if entry_tier == JitCodeTier::Baseline && ctx_baseline_osr_budget < u64::MAX {
-            let delta = (u64::MAX - ctx_baseline_osr_budget).min(u64::from(u32::MAX)) as u32;
-            self.add_proto_backedge_work(proto_id, delta);
-            let should_promote = self
-                .jit_table
-                .get(proto_id as usize)
-                .and_then(Option::as_ref)
-                .is_some_and(|e| {
-                    !e.disabled
-                        && !e.optimized
-                        && e.tier == JitCodeTier::Baseline
-                        && (self.sync_jit || !e.bg_pending)
-                        && self.baseline_tier_up_ready(
-                            proto_id,
-                            self.protos
-                                .get(proto_id as usize)
-                                .is_some_and(|p| p.has_loop),
-                            self.protos
-                                .get(proto_id as usize)
-                                .map_or(0, |p| p.code.len()),
-                            e.fast_execs,
-                        )
-                });
-            if should_promote {
-                self.maybe_compile_native_jit(proto_id);
-            }
+            self.record_baseline_backedge_and_maybe_promote(proto_id, ctx_baseline_osr_budget);
         }
-
         let result = match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
             crate::jit::JitOutcome::FuelExhausted { .. } => {
@@ -8231,58 +8361,15 @@ impl Vm {
                     Err(EcmaError::FuelExhausted)
                 }
             }
-            crate::jit::JitOutcome::Error { resume_pc: _ } => {
-                let err = ctx_pending_error
-                    .take()
-                    .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
-                if let Some(frame) = self.frames.get_mut(frame_idx) {
-                    frame.ip = effective_pc as usize;
-                }
-                // Push one record per inlined callee so the error's stack trace lists them.
-                let saved_len = self.frames.len();
-                if let Some(protos) = inlined_protos {
-                    for inlined_proto_id in protos {
-                        let mut inlined = Frame::new(inlined_proto_id, self.reg_top, 0, this_val);
-                        inlined.flags = crate::vm::FRAME_JIT;
-                        self.push_raw_frame(inlined);
-                    }
-                }
-                let handled = self.handle_exception(frame_idx, &err);
-                while self.frames.len() > saved_len {
-                    self.frames.pop();
-                }
-                match handled {
-                    Ok(true) => self.run_frame_loop(frame_idx).map(|exit| match exit {
-                        FrameExit::Return(v) => v,
-                        FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
-                        FrameExit::SuspendedYield { value, .. } => value,
-                    }),
-                    Ok(false) => Err(err),
-                    Err(handler_err) => Err(handler_err),
-                }
-            }
+            crate::jit::JitOutcome::Error { resume_pc: _ } => self.handle_jit_error(
+                frame_idx,
+                effective_pc,
+                this_val,
+                inlined_protos,
+                ctx_pending_error,
+            ),
             crate::jit::JitOutcome::Bailout { resume_pc: _ } => {
-                if entry_tier != JitCodeTier::Baseline {
-                    let mut disable_direct = false;
-                    if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
-                        entry.deopt_count = entry.deopt_count.saturating_add(1);
-                        if entry.deopt_count >= MAX_JIT_DEOPTS {
-                            entry.disabled = true;
-                            disable_direct = true;
-                        }
-                    }
-                    if disable_direct {
-                        self.disable_direct_call_target(proto_id);
-                    }
-                }
-                if let Some(frame) = self.frames.get_mut(frame_idx) {
-                    frame.ip = effective_pc as usize;
-                }
-                self.run_frame_loop(frame_idx).map(|exit| match exit {
-                    FrameExit::Return(v) => v,
-                    FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
-                    FrameExit::SuspendedYield { value, .. } => value,
-                })
+                self.handle_jit_deopt(frame_idx, proto_id, entry_tier, effective_pc)
             }
         };
         let _ = self.pop_frame();
@@ -8294,7 +8381,7 @@ impl Vm {
         &mut self,
         cmp_fn: JsValue,
         elem_len: usize,
-    ) -> Option<FastJsComparator> {
+    ) -> Option<Box<FastJsComparator>> {
         self.prepare_fast_callback_inner(cmp_fn, JsValue::undefined(), 2, elem_len, 16)
     }
 
@@ -8305,7 +8392,7 @@ impl Vm {
         this_arg: JsValue,
         argc: usize,
         elem_len: usize,
-    ) -> Option<FastJsComparator> {
+    ) -> Option<Box<FastJsComparator>> {
         self.prepare_fast_callback_inner(cb_fn, this_arg, argc, elem_len, 4)
     }
 
@@ -8317,7 +8404,7 @@ impl Vm {
         argc: usize,
         elem_len: usize,
         min_len: usize,
-    ) -> Option<FastJsComparator> {
+    ) -> Option<Box<FastJsComparator>> {
         if self.jit_compiler.is_none() || elem_len < min_len {
             return None;
         }
@@ -8603,7 +8690,7 @@ impl Vm {
         };
         let last_gc_runs = self.heap.gc_runs();
         let last_reg_stack_cap = self.reg_stack.capacity();
-        Some(FastJsComparator {
+        Some(Box::new(FastJsComparator {
             proto_id,
             compiled,
             reg_count,
@@ -8615,11 +8702,11 @@ impl Vm {
             last_gc_runs,
             last_reg_stack_cap,
             ctx,
-        })
+        }))
     }
 
     #[cfg(feature = "jit")]
-    pub(crate) fn finish_fast_cmp(&mut self, fast: FastJsComparator) {
+    pub(crate) fn finish_fast_cmp(&mut self, fast: Box<FastJsComparator>) {
         while self.frames.len() > fast.saved_frames_len {
             self.frames.pop();
         }
@@ -8627,7 +8714,7 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    pub(crate) fn finish_fast_callback(&mut self, fast: FastJsComparator) {
+    pub(crate) fn finish_fast_callback(&mut self, fast: Box<FastJsComparator>) {
         self.finish_fast_cmp(fast);
     }
 

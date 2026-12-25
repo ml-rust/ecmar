@@ -860,7 +860,7 @@ fn fn_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
                 .heap
                 .func(h)
                 .and_then(|f| vm.protos.get(f.proto_id() as usize))
-                .and_then(|p| p.source_text.as_deref())
+                .and_then(|p| p.source_text.as_deref().or_else(|| p.source_slice()))
             {
                 src.to_string()
             } else {

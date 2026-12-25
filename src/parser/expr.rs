@@ -496,6 +496,7 @@ impl<'a> Parser<'a> {
                 return Ok(None);
             };
 
+        let src_start = self.peek_byte_pos();
         if is_async {
             self.advance();
         }
@@ -554,6 +555,7 @@ impl<'a> Parser<'a> {
                 false,
                 strict,
             )?;
+            let src_end = self.last_tok_end_byte_pos();
             Ok(Expr::Function(Box::new(FuncDecl {
                 name: None,
                 params: std::sync::Arc::from(params),
@@ -562,6 +564,7 @@ impl<'a> Parser<'a> {
                 is_generator: false,
                 is_arrow: true,
                 is_method: false,
+                source_span: (src_start, src_end),
             })))
         })();
         self.restore_ctx(saved);
@@ -1558,6 +1561,7 @@ impl<'a> Parser<'a> {
         proto_data_count: &mut u8,
         lbrace_pos: usize,
     ) -> EcmaResult<ObjectProp> {
+        let prop_src_start = self.peek_byte_pos();
         let is_non_modifier_next = |tok: &TokenKind| {
             matches!(
                 tok,
@@ -1644,6 +1648,7 @@ impl<'a> Parser<'a> {
             self.restore_ctx(saved);
             let (params, body) = m_res?;
             let prefix = if is_setter { "set " } else { "get " };
+            let prop_src_end = self.last_tok_end_byte_pos();
             return Ok(ObjectProp::Accessor {
                 key,
                 computed,
@@ -1655,6 +1660,7 @@ impl<'a> Parser<'a> {
                     is_generator: false,
                     is_arrow: false,
                     is_method: true,
+                    source_span: (prop_src_start, prop_src_end),
                 },
                 is_setter,
             });
@@ -1687,6 +1693,7 @@ impl<'a> Parser<'a> {
             })();
             self.restore_ctx(saved);
             let (params, body) = m_res?;
+            let prop_src_end = self.last_tok_end_byte_pos();
             return Ok(ObjectProp::KeyValue {
                 key,
                 value: Expr::Function(Box::new(FuncDecl {
@@ -1697,6 +1704,7 @@ impl<'a> Parser<'a> {
                     is_generator,
                     is_arrow: false,
                     is_method: true,
+                    source_span: (prop_src_start, prop_src_end),
                 })),
                 computed,
                 is_shorthand: false,

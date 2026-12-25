@@ -1696,6 +1696,10 @@ impl Vm {
             meta.exported_bindings.clone(),
         )
         .map_err(|e| (EvalPhase::Parse, e))?;
+        let src_arc: Arc<str> = shared_source
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from(source));
+        crate::bytecode::FunctionProto::attach_source_arc(&mut protos, &src_arc);
         let count = protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut protos);
         let entry_pid = remap.map(entry_id);

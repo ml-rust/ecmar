@@ -291,17 +291,92 @@ impl Vm {
         args: &[JsValue],
         new_target: JsValue,
     ) -> EcmaResult<JsValue> {
+        if self.native_stack_limit == 0 {
+            return self.call_value_with_new_target_guarded(callee, this_val, args, new_target);
+        }
+        self.call_value_with_new_target_inner(callee, this_val, args, new_target)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_value_with_new_target_guarded(
+        &mut self,
+        callee: JsValue,
+        this_val: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let prev_stack_limit = self.enter_native_stack_guard();
+        let res = self.call_value_with_new_target_inner(callee, this_val, args, new_target);
+        self.restore_native_stack_guard(prev_stack_limit);
+        res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stack_limit_error(&self) -> EcmaError {
+        EcmaError::RangeError(format!(
+            "maximum call stack size exceeded{}",
+            self.format_stack_suffix()
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_a_function_error(&self, callee: JsValue) -> EcmaError {
+        EcmaError::TypeError(self.format_not_a_function(callee))
+    }
+
+    #[inline(never)]
+    fn call_builtin_with_realm(
+        &mut self,
+        f: crate::vm::BuiltinFn,
+        callee_realm: crate::vm::RealmId,
+        direct_eval: bool,
+        this_val: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> EcmaResult<JsValue> {
+        if direct_eval {
+            self.direct_eval_call = true;
+        }
+        let prev_realm = if !direct_eval && callee_realm != self.current_realm {
+            Some(self.switch_realm(callee_realm))
+        } else {
+            None
+        };
+        let prev_nt = std::mem::replace(
+            &mut self.active_new_target,
+            (!new_target.is_undefined()).then_some(new_target),
+        );
+        let r = f(self, this_val, args);
+        self.active_new_target = prev_nt;
+        self.direct_eval_call = false;
+        if let Some(prev) = prev_realm {
+            if let Err(err) = &r {
+                self.materialize_pending_error_in_current_realm(err);
+            }
+            self.switch_realm(prev);
+        }
+        r
+    }
+
+    #[inline(always)]
+    fn call_value_with_new_target_inner(
+        &mut self,
+        callee: JsValue,
+        this_val: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> EcmaResult<JsValue> {
         let is_direct_eval = std::mem::take(&mut self.direct_eval_call);
         self.consume_fuel()?;
-        let active_depth = self.frames.len();
-        if active_depth >= self.max_call_depth {
-            return Err(EcmaError::RangeError(format!(
-                "maximum call stack size exceeded{}",
-                self.format_stack_suffix()
-            )));
+        self.check_native_stack()?;
+        if self.frames.len() >= self.max_call_depth {
+            return Err(self.stack_limit_error());
         }
         let Some(handle) = callee.as_handle() else {
-            return Err(EcmaError::TypeError(self.format_not_a_function(callee)));
+            return Err(self.not_a_function_error(callee));
         };
         match handle.kind() {
             HeapKind::NativeFn => {
@@ -321,273 +396,272 @@ impl Vm {
                             f,
                             crate::builtins::global_eval as crate::vm::BuiltinFn,
                         );
-                    if direct_eval {
-                        self.direct_eval_call = true;
-                    }
-                    let prev_realm = if !direct_eval && callee_realm != self.current_realm {
-                        Some(self.switch_realm(callee_realm))
-                    } else {
-                        None
-                    };
-                    let prev_nt = std::mem::replace(
-                        &mut self.active_new_target,
-                        (!new_target.is_undefined()).then_some(new_target),
-                    );
-                    let r = f(self, this_val, args);
-                    self.active_new_target = prev_nt;
-                    self.direct_eval_call = false;
-                    if let Some(prev) = prev_realm {
-                        if let Err(err) = &r {
-                            self.materialize_pending_error_in_current_realm(err);
-                        }
-                        self.switch_realm(prev);
-                    }
-                    return r;
-                }
-                if let Some(NativeCallable::BuiltinCtor { ctor, prototype }) = self.natives.get(id)
-                {
-                    let ctor = *ctor;
-                    let proto = *prototype;
-                    let prev_realm = if callee_realm != self.current_realm {
-                        Some(self.switch_realm(callee_realm))
-                    } else {
-                        None
-                    };
-                    let prev_nt = std::mem::replace(
-                        &mut self.active_new_target,
-                        (!new_target.is_undefined()).then_some(new_target),
-                    );
-                    let root_mark = self.save_roots();
-                    self.push_root(JsValue::from_handle(proto));
-                    let r = ctor(self, this_val, args);
-                    self.restore_roots(root_mark);
-                    self.active_new_target = prev_nt;
-                    if let Some(prev) = prev_realm {
-                        if let Err(err) = &r {
-                            self.materialize_pending_error_in_current_realm(err);
-                        }
-                        self.switch_realm(prev);
-                    }
-                    return r;
-                }
-                if let Some(NativeCallable::HostMethodFast { fast_id, .. }) = self.natives.get(id) {
-                    let fid = *fast_id as usize;
-                    if let Some(spec) = self.fast_hosts.get(fid)
-                        && (spec.expected_argc == u8::MAX
-                            || args.len() == spec.expected_argc as usize)
+                    if !direct_eval
+                        && callee_realm == self.current_realm
+                        && new_target.is_undefined()
+                        && self.active_new_target.is_none()
                     {
-                        let func = spec.func;
-                        let user_data = spec.user_data;
-                        let (slots_ptr, slots_len) = self.heap.embedder_slots_raw();
-                        let mut status: i32 = 0;
-                        // SAFETY: Caller guaranteed `func` and `user_data` are valid when
-                        // registering `FastHostSpec`. `args` is a slice of `#[repr(transparent)]`
-                        // `u64` values, and `embedder_slots_raw()` returns valid backing storage.
-                        #[allow(unsafe_code)]
-                        let bits = unsafe {
-                            func(
-                                user_data,
-                                this_val.to_bits(),
-                                args.as_ptr().cast::<u64>(),
-                                args.len() as u32,
-                                slots_ptr,
-                                slots_len,
-                                &mut status,
-                            )
-                        };
-                        if status == 0 {
-                            return Ok(JsValue::from_bits(bits));
-                        }
+                        return f(self, this_val, args);
                     }
+                    return self.call_builtin_with_realm(
+                        f,
+                        callee_realm,
+                        direct_eval,
+                        this_val,
+                        args,
+                        new_target,
+                    );
                 }
-                if let Some(NativeCallable::HostGetterFast { fast_getter_id, .. }) =
-                    self.natives.get(id)
-                {
-                    let fgid = *fast_getter_id as usize;
-                    if let Some(spec) = self.fast_getters.get(fgid) {
-                        let func = spec.func;
-                        let user_data = spec.user_data;
-                        let (slots_ptr, slots_len) = self.heap.embedder_slots_raw();
-                        let mut status: i32 = 0;
-                        // SAFETY: Caller guaranteed `func` and `user_data` are valid when
-                        // registering `FastGetterSpec`. `embedder_slots_raw()` returns valid
-                        // backing storage.
-                        #[allow(unsafe_code)]
-                        let bits = unsafe {
-                            func(
-                                user_data,
-                                this_val.to_bits(),
-                                slots_ptr,
-                                slots_len,
-                                &mut status,
-                            )
-                        };
-                        if status == 0 {
-                            return Ok(JsValue::from_bits(bits));
-                        }
-                    }
-                }
-                // Temporarily swap out callable to satisfy borrow checker with zero unsafe.
-                let Some(slot) = self.natives.get_mut(id) else {
-                    return Err(EcmaError::TypeError("Unknown native function".into()));
-                };
-                let dummy = NativeCallable::Builtin(
-                    |_, _, _| {
-                        Err(EcmaError::TypeError(
-                            "Re-entrant call to native host function".into(),
-                        ))
-                    },
-                    None,
-                );
-                let mut callable = std::mem::replace(slot, dummy);
-                let skip_realm_switch = matches!(
-                    callable,
-                    NativeCallable::Bound { .. }
-                        | NativeCallable::PromiseResolve { .. }
-                        | NativeCallable::PromiseReject { .. }
-                        | NativeCallable::PromiseAllFulfill { .. }
-                        | NativeCallable::PromiseAllReject { .. }
-                );
-                let prev_realm = if !skip_realm_switch && callee_realm != self.current_realm {
-                    Some(self.switch_realm(callee_realm))
-                } else {
-                    None
-                };
-                let res = match &mut callable {
-                    NativeCallable::Builtin(f, _) => f(self, this_val, args),
-                    NativeCallable::Host(f) => f(self, args),
-                    NativeCallable::HostMethod(f) => f(self, this_val, args),
-                    NativeCallable::HostMethodFast { f, .. } => f(self, this_val, args),
-                    NativeCallable::HostGetterFast { f, .. } => f(self, this_val, args),
-                    NativeCallable::Dead => {
-                        Err(EcmaError::TypeError("Unknown native function".into()))
-                    }
-                    NativeCallable::HostCtor { ctor, prototype } => {
-                        let root_mark = self.save_roots();
-                        self.push_root(JsValue::from_handle(*prototype));
-                        let r = ctor(self, this_val, args);
-                        self.restore_roots(root_mark);
-                        r
-                    }
-                    NativeCallable::BuiltinCtor { ctor, prototype } => {
-                        let root_mark = self.save_roots();
-                        self.push_root(JsValue::from_handle(*prototype));
-                        let r = ctor(self, this_val, args);
-                        self.restore_roots(root_mark);
-                        r
-                    }
-                    NativeCallable::Bound {
-                        target,
-                        this_arg,
-                        bound_args,
-                    } => {
-                        let t = *target;
-                        let this = *this_arg;
-                        let total = bound_args.len() + args.len();
-                        if total <= 8 {
-                            let mut buf = [JsValue::undefined(); 8];
-                            buf[..bound_args.len()].copy_from_slice(bound_args);
-                            buf[bound_args.len()..total].copy_from_slice(args);
-                            if let Some(slot_back) = self.natives.get_mut(id) {
-                                *slot_back = callable;
-                            }
-                            return self.call_value(t, this, &buf[..total]);
-                        }
-                        let mut full_args = Vec::with_capacity(total);
-                        full_args.extend_from_slice(bound_args);
-                        full_args.extend_from_slice(args);
-                        if let Some(slot_back) = self.natives.get_mut(id) {
-                            *slot_back = callable;
-                        }
-                        return self.call_value(t, this, &full_args);
-                    }
-                    NativeCallable::PromiseResolve { promise, resolved } => {
-                        let p = *promise;
-                        let already = resolved.replace(true);
-                        if let Some(slot_back) = self.natives.get_mut(id) {
-                            *slot_back = callable;
-                        }
-                        if already {
-                            return Ok(JsValue::undefined());
-                        }
-                        let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-                        self.fulfill_promise(p, val);
-                        return Ok(JsValue::undefined());
-                    }
-                    NativeCallable::PromiseReject { promise, resolved } => {
-                        let p = *promise;
-                        let already = resolved.replace(true);
-                        if let Some(slot_back) = self.natives.get_mut(id) {
-                            *slot_back = callable;
-                        }
-                        if already {
-                            return Ok(JsValue::undefined());
-                        }
-                        let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-                        self.reject_promise(p, reason);
-                        return Ok(JsValue::undefined());
-                    }
-                    NativeCallable::PromiseAllFulfill {
-                        cap_promise,
-                        results_arr,
-                        index,
-                        remaining,
-                        already_called,
-                    } => {
-                        let already = already_called.replace(true);
-                        let cap_p = *cap_promise;
-                        let res_h = *results_arr;
-                        let idx = *index as usize;
-                        let should_fulfill = if !already {
-                            let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-                            let mut wrote = false;
-                            if let Some(mut elems) = self.heap.array_mut(res_h)
-                                && elems.set(idx, val)
-                            {
-                                wrote = true;
-                            }
-                            if wrote && val.as_handle().is_some() {
-                                self.heap.write_barrier(res_h.index() as usize);
-                            }
-                            let left = remaining.get().saturating_sub(1);
-                            remaining.set(left);
-                            left == 0
-                        } else {
-                            false
-                        };
-                        if let Some(slot_back) = self.natives.get_mut(id) {
-                            *slot_back = callable;
-                        }
-                        if should_fulfill {
-                            self.fulfill_promise(cap_p, JsValue::from_handle(res_h));
-                        }
-                        return Ok(JsValue::undefined());
-                    }
-                    NativeCallable::PromiseAllReject { cap_promise } => {
-                        let cap_p = *cap_promise;
-                        if let Some(slot_back) = self.natives.get_mut(id) {
-                            *slot_back = callable;
-                        }
-                        let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-                        self.reject_promise(cap_p, reason);
-                        return Ok(JsValue::undefined());
-                    }
-                };
-                if let Some(prev) = prev_realm {
-                    if let Err(err) = &res {
-                        self.materialize_pending_error_in_current_realm(err);
-                    }
-                    self.switch_realm(prev);
-                }
-                if let Some(slot_back) = self.natives.get_mut(id) {
-                    *slot_back = callable;
-                }
-                res
+                self.call_native_slow(id, callee_realm, this_val, args, new_target)
             }
             HeapKind::Function => self.call_js_function(handle, this_val, args, new_target),
             HeapKind::Proxy => crate::builtins::proxy_apply(self, handle, this_val, args),
-            _ => Err(EcmaError::TypeError(self.format_not_a_function(callee))),
+            _ => Err(self.not_a_function_error(callee)),
         }
+    }
+
+    #[inline(never)]
+    fn call_native_slow(
+        &mut self,
+        id: usize,
+        callee_realm: crate::vm::RealmId,
+        this_val: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> EcmaResult<JsValue> {
+        if let Some(NativeCallable::BuiltinCtor { ctor, prototype }) = self.natives.get(id) {
+            let ctor = *ctor;
+            let proto = *prototype;
+            let prev_realm = if callee_realm != self.current_realm {
+                Some(self.switch_realm(callee_realm))
+            } else {
+                None
+            };
+            let prev_nt = std::mem::replace(
+                &mut self.active_new_target,
+                (!new_target.is_undefined()).then_some(new_target),
+            );
+            let root_mark = self.save_roots();
+            self.push_root(JsValue::from_handle(proto));
+            let r = ctor(self, this_val, args);
+            self.restore_roots(root_mark);
+            self.active_new_target = prev_nt;
+            if let Some(prev) = prev_realm {
+                if let Err(err) = &r {
+                    self.materialize_pending_error_in_current_realm(err);
+                }
+                self.switch_realm(prev);
+            }
+            return r;
+        }
+        if let Some(NativeCallable::HostMethodFast { fast_id, .. }) = self.natives.get(id) {
+            let fid = *fast_id as usize;
+            if let Some(spec) = self.fast_hosts.get(fid)
+                && (spec.expected_argc == u8::MAX || args.len() == spec.expected_argc as usize)
+            {
+                let func = spec.func;
+                let user_data = spec.user_data;
+                let (slots_ptr, slots_len) = self.heap.embedder_slots_raw();
+                let mut status: i32 = 0;
+                // SAFETY: Caller guaranteed `func` and `user_data` are valid when
+                // registering `FastHostSpec`. `args` is a slice of `#[repr(transparent)]`
+                // `u64` values, and `embedder_slots_raw()` returns valid backing storage.
+                #[allow(unsafe_code)]
+                let bits = unsafe {
+                    func(
+                        user_data,
+                        this_val.to_bits(),
+                        args.as_ptr().cast::<u64>(),
+                        args.len() as u32,
+                        slots_ptr,
+                        slots_len,
+                        &mut status,
+                    )
+                };
+                if status == 0 {
+                    return Ok(JsValue::from_bits(bits));
+                }
+            }
+        }
+        if let Some(NativeCallable::HostGetterFast { fast_getter_id, .. }) = self.natives.get(id) {
+            let fgid = *fast_getter_id as usize;
+            if let Some(spec) = self.fast_getters.get(fgid) {
+                let func = spec.func;
+                let user_data = spec.user_data;
+                let (slots_ptr, slots_len) = self.heap.embedder_slots_raw();
+                let mut status: i32 = 0;
+                // SAFETY: Caller guaranteed `func` and `user_data` are valid when
+                // registering `FastGetterSpec`. `embedder_slots_raw()` returns valid
+                // backing storage.
+                #[allow(unsafe_code)]
+                let bits = unsafe {
+                    func(
+                        user_data,
+                        this_val.to_bits(),
+                        slots_ptr,
+                        slots_len,
+                        &mut status,
+                    )
+                };
+                if status == 0 {
+                    return Ok(JsValue::from_bits(bits));
+                }
+            }
+        }
+        // Temporarily swap out callable to satisfy borrow checker with zero unsafe.
+        let Some(slot) = self.natives.get_mut(id) else {
+            return Err(EcmaError::TypeError("Unknown native function".into()));
+        };
+        let dummy = NativeCallable::Builtin(
+            |_, _, _| {
+                Err(EcmaError::TypeError(
+                    "Re-entrant call to native host function".into(),
+                ))
+            },
+            None,
+        );
+        let mut callable = std::mem::replace(slot, dummy);
+        let skip_realm_switch = matches!(
+            callable,
+            NativeCallable::Bound { .. }
+                | NativeCallable::PromiseResolve { .. }
+                | NativeCallable::PromiseReject { .. }
+                | NativeCallable::PromiseAllFulfill { .. }
+                | NativeCallable::PromiseAllReject { .. }
+        );
+        let prev_realm = if !skip_realm_switch && callee_realm != self.current_realm {
+            Some(self.switch_realm(callee_realm))
+        } else {
+            None
+        };
+        let res = match &mut callable {
+            NativeCallable::Builtin(f, _) => f(self, this_val, args),
+            NativeCallable::Host(f) => f(self, args),
+            NativeCallable::HostMethod(f) => f(self, this_val, args),
+            NativeCallable::HostMethodFast { f, .. } => f(self, this_val, args),
+            NativeCallable::HostGetterFast { f, .. } => f(self, this_val, args),
+            NativeCallable::Dead => Err(EcmaError::TypeError("Unknown native function".into())),
+            NativeCallable::HostCtor { ctor, prototype } => {
+                let root_mark = self.save_roots();
+                self.push_root(JsValue::from_handle(*prototype));
+                let r = ctor(self, this_val, args);
+                self.restore_roots(root_mark);
+                r
+            }
+            NativeCallable::BuiltinCtor { ctor, prototype } => {
+                let root_mark = self.save_roots();
+                self.push_root(JsValue::from_handle(*prototype));
+                let r = ctor(self, this_val, args);
+                self.restore_roots(root_mark);
+                r
+            }
+            NativeCallable::Bound {
+                target,
+                this_arg,
+                bound_args,
+            } => {
+                let t = *target;
+                let this = *this_arg;
+                let total = bound_args.len() + args.len();
+                if total <= 8 {
+                    let mut buf = [JsValue::undefined(); 8];
+                    buf[..bound_args.len()].copy_from_slice(bound_args);
+                    buf[bound_args.len()..total].copy_from_slice(args);
+                    if let Some(slot_back) = self.natives.get_mut(id) {
+                        *slot_back = callable;
+                    }
+                    return self.call_value(t, this, &buf[..total]);
+                }
+                let mut full_args = Vec::with_capacity(total);
+                full_args.extend_from_slice(bound_args);
+                full_args.extend_from_slice(args);
+                if let Some(slot_back) = self.natives.get_mut(id) {
+                    *slot_back = callable;
+                }
+                return self.call_value(t, this, &full_args);
+            }
+            NativeCallable::PromiseResolve { promise, resolved } => {
+                let p = *promise;
+                let already = resolved.replace(true);
+                if let Some(slot_back) = self.natives.get_mut(id) {
+                    *slot_back = callable;
+                }
+                if already {
+                    return Ok(JsValue::undefined());
+                }
+                let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+                self.fulfill_promise(p, val);
+                return Ok(JsValue::undefined());
+            }
+            NativeCallable::PromiseReject { promise, resolved } => {
+                let p = *promise;
+                let already = resolved.replace(true);
+                if let Some(slot_back) = self.natives.get_mut(id) {
+                    *slot_back = callable;
+                }
+                if already {
+                    return Ok(JsValue::undefined());
+                }
+                let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+                self.reject_promise(p, reason);
+                return Ok(JsValue::undefined());
+            }
+            NativeCallable::PromiseAllFulfill {
+                cap_promise,
+                results_arr,
+                index,
+                remaining,
+                already_called,
+            } => {
+                let already = already_called.replace(true);
+                let cap_p = *cap_promise;
+                let res_h = *results_arr;
+                let idx = *index as usize;
+                let should_fulfill = if !already {
+                    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+                    let mut wrote = false;
+                    if let Some(mut elems) = self.heap.array_mut(res_h)
+                        && elems.set(idx, val)
+                    {
+                        wrote = true;
+                    }
+                    if wrote && val.as_handle().is_some() {
+                        self.heap.write_barrier(res_h.index() as usize);
+                    }
+                    let left = remaining.get().saturating_sub(1);
+                    remaining.set(left);
+                    left == 0
+                } else {
+                    false
+                };
+                if let Some(slot_back) = self.natives.get_mut(id) {
+                    *slot_back = callable;
+                }
+                if should_fulfill {
+                    self.fulfill_promise(cap_p, JsValue::from_handle(res_h));
+                }
+                return Ok(JsValue::undefined());
+            }
+            NativeCallable::PromiseAllReject { cap_promise } => {
+                let cap_p = *cap_promise;
+                if let Some(slot_back) = self.natives.get_mut(id) {
+                    *slot_back = callable;
+                }
+                let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+                self.reject_promise(cap_p, reason);
+                return Ok(JsValue::undefined());
+            }
+        };
+        if let Some(prev) = prev_realm {
+            if let Err(err) = &res {
+                self.materialize_pending_error_in_current_realm(err);
+            }
+            self.switch_realm(prev);
+        }
+        if let Some(slot_back) = self.natives.get_mut(id) {
+            *slot_back = callable;
+        }
+        res
     }
 
     pub(super) fn format_stack_suffix(&self) -> String {
@@ -964,6 +1038,7 @@ impl Vm {
     ///
     /// Runs the callee in native JIT code when possible. Otherwise pushes its frame
     /// and returns the frame index without running it.
+    #[inline(never)]
     fn start_js_call(
         &mut self,
         handle: Handle,
@@ -1149,6 +1224,7 @@ impl Vm {
         this_val
     }
 
+    #[inline(never)]
     fn call_js_function(
         &mut self,
         handle: crate::value::Handle,
@@ -1184,33 +1260,41 @@ impl Vm {
         let _ = self.pop_frame();
 
         if let Some(promise) = async_promise {
-            match res {
-                Ok(FrameExit::Return(val)) => self.fulfill_promise(promise, val),
-                Ok(FrameExit::SuspendedAsync(_)) => {}
-                Ok(FrameExit::SuspendedYield { value, .. }) => self.fulfill_promise(promise, value),
-                Err(err) => {
-                    if matches!(
-                        err,
-                        EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
-                    ) {
-                        return Err(err);
-                    }
-                    let reason = if let Some(exc) = self.pending_exception.take() {
-                        exc
-                    } else {
-                        self.error_to_js_value(&err)?
-                    };
-                    self.reject_promise(promise, reason);
+            return self.finish_async_call(promise, res);
+        }
+        match res? {
+            FrameExit::Return(val) => Ok(val),
+            FrameExit::SuspendedAsync(p) => Ok(JsValue::from_handle(p)),
+            FrameExit::SuspendedYield { value, .. } => Ok(value),
+        }
+    }
+
+    #[inline(never)]
+    fn finish_async_call(
+        &mut self,
+        promise: Handle,
+        res: EcmaResult<FrameExit>,
+    ) -> EcmaResult<JsValue> {
+        match res {
+            Ok(FrameExit::Return(val)) => self.fulfill_promise(promise, val),
+            Ok(FrameExit::SuspendedAsync(_)) => {}
+            Ok(FrameExit::SuspendedYield { value, .. }) => self.fulfill_promise(promise, value),
+            Err(err) => {
+                if matches!(
+                    err,
+                    EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
+                ) {
+                    return Err(err);
                 }
-            }
-            Ok(JsValue::from_handle(promise))
-        } else {
-            match res? {
-                FrameExit::Return(val) => Ok(val),
-                FrameExit::SuspendedAsync(p) => Ok(JsValue::from_handle(p)),
-                FrameExit::SuspendedYield { value, .. } => Ok(value),
+                let reason = if let Some(exc) = self.pending_exception.take() {
+                    exc
+                } else {
+                    self.error_to_js_value(&err)?
+                };
+                self.reject_promise(promise, reason);
             }
         }
+        Ok(JsValue::from_handle(promise))
     }
 
     /// Short call path used by `jit_call` for uncompiled bytecode functions.
@@ -1219,6 +1303,7 @@ impl Vm {
     /// [`Self::call_js_function`], and otherwise pushes a single frame without
     /// redundantly zero-filling slots overwritten by copied arguments.
     #[cfg(feature = "jit")]
+    #[inline(never)]
     pub(crate) fn call_uncompiled_js_from_jit(
         &mut self,
         handle: Handle,
@@ -1386,6 +1471,7 @@ impl Vm {
     }
 
     /// Calls a generator function: runs its prologue and returns the generator object.
+    #[inline(never)]
     fn call_generator_function(
         &mut self,
         handle: Handle,
@@ -2031,6 +2117,12 @@ impl Vm {
     /// Calls to plain bytecode functions push a frame and continue in this loop.
     /// Every frame above `entry_idx` is popped before this returns.
     pub(super) fn run_frame_loop(&mut self, entry_idx: usize) -> EcmaResult<FrameExit> {
+        if let Err(err) = self.check_native_stack() {
+            while self.frames.len() > entry_idx + 1 {
+                let _ = self.pop_frame();
+            }
+            return Err(err);
+        }
         let res = self.run_frame_loop_inner(entry_idx);
         while self.frames.len() > entry_idx + 1 {
             let _ = self.pop_frame();
@@ -2121,6 +2213,111 @@ impl Vm {
         caller
     }
 
+    #[inline(never)]
+    fn exec_get_global_miss(
+        &mut self,
+        proto_id: u32,
+        name_idx: u16,
+        allow_missing_for_typeof: bool,
+    ) -> EcmaResult<JsValue> {
+        let p_idx = proto_id as usize;
+        let n_idx = name_idx as usize;
+        let epoch = self.cur_realm.global_epoch;
+        let (name_owned, const_len) = self
+            .protos
+            .get(p_idx)
+            .map(|p| {
+                let name = p
+                    .constants
+                    .get(n_idx)
+                    .and_then(|c| match c {
+                        Constant::String(s) => Some(s.as_ref()),
+                        Constant::Utf16String(_) | Constant::Number(_) | Constant::BigInt(_) => {
+                            None
+                        }
+                    })
+                    .unwrap_or("")
+                    .to_owned();
+                (name, p.constants.len())
+            })
+            .unwrap_or_default();
+        let val = self.get_global_value(&name_owned, allow_missing_for_typeof)?;
+        if self.is_cacheable_plain_global(&name_owned) {
+            if self.proto_global_ic.len() <= p_idx {
+                self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
+            }
+            let min_len = const_len.max(n_idx + 1);
+            let row = &mut self.proto_global_ic[p_idx];
+            if row.len() < min_len {
+                row.resize(min_len, crate::ic::GlobalIcSlot::EMPTY);
+            }
+            let slot = &mut row[n_idx];
+            if slot.e0.epoch == epoch {
+                slot.e0.value = val;
+            } else if slot.e1.epoch == epoch {
+                slot.e1.value = val;
+            } else {
+                slot.e1 = slot.e0;
+                slot.e0 = crate::vm::GlobalIcEntry { epoch, value: val };
+            }
+        }
+        Ok(val)
+    }
+
+    #[inline(never)]
+    fn exec_set_global_fast(
+        &mut self,
+        proto_id: u32,
+        name_idx: u16,
+        val: JsValue,
+        is_strict: bool,
+        is_top_level: bool,
+    ) -> EcmaResult<()> {
+        let name_owned = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.constants.get(name_idx as usize))
+            .and_then(|c| match c {
+                Constant::String(s) => Some(s.as_ref()),
+                Constant::Utf16String(_) | Constant::Number(_) | Constant::BigInt(_) => None,
+            })
+            .unwrap_or("")
+            .to_owned();
+        self.set_global_value(&name_owned, val, is_strict, is_top_level)
+    }
+
+    #[inline(never)]
+    fn exec_get_prop_ic_proxy(
+        &mut self,
+        proto_id: u32,
+        name_idx: u16,
+        h: Handle,
+        receiver: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
+        crate::builtins::proxy_get_with_handle(self, h, key_h, receiver)
+    }
+
+    #[inline(never)]
+    fn exec_set_prop_ic_proxy(
+        &mut self,
+        proto_id: u32,
+        name_idx: u16,
+        h: Handle,
+        v: JsValue,
+        receiver: JsValue,
+    ) -> EcmaResult<()> {
+        let key_h = self.get_or_alloc_const_string(proto_id, u32::from(name_idx))?;
+        let ok = crate::builtins::proxy_set_with_handle(self, h, key_h, v, receiver)?;
+        if !ok && self.is_current_frame_strict() {
+            return Err(EcmaError::TypeError(
+                "'set' on proxy: trap returned falsish".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn run_frame_loop_inner(&mut self, entry_idx: usize) -> EcmaResult<FrameExit> {
         let mut safepoint_ticks: u64 = 0;
         let mut last_gc_tick: u64 = 0;
@@ -2273,44 +2470,12 @@ impl Vm {
                         );
                         Ok(v)
                     } else {
-                        let name_owned = constants
-                            .get(n_idx)
-                            .and_then(|c| match c {
-                                Constant::String(s) => Some(s.as_ref()),
-                                Constant::Utf16String(_)
-                                | Constant::Number(_)
-                                | Constant::BigInt(_) => None,
-                            })
-                            .unwrap_or("")
-                            .to_owned();
                         let allow_missing_for_typeof = matches!(
                             code.get(ip),
                             Some(OpCode::Typeof { src, .. }) if *src == dst
                         );
                         self.frames[frame_idx].ip = ip;
-                        let r = self.get_global_value(&name_owned, allow_missing_for_typeof);
-                        if let Ok(v) = r
-                            && self.is_cacheable_plain_global(&name_owned)
-                        {
-                            if self.proto_global_ic.len() <= p_idx {
-                                self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
-                            }
-                            let const_len = constants.len().max(n_idx + 1);
-                            let row = &mut self.proto_global_ic[p_idx];
-                            if row.len() < const_len {
-                                row.resize(const_len, crate::ic::GlobalIcSlot::EMPTY);
-                            }
-                            let slot = &mut row[n_idx];
-                            if slot.e0.epoch == epoch {
-                                slot.e0.value = v;
-                            } else if slot.e1.epoch == epoch {
-                                slot.e1.value = v;
-                            } else {
-                                slot.e1 = slot.e0;
-                                slot.e0 = crate::vm::GlobalIcEntry { epoch, value: v };
-                            }
-                        }
-                        r
+                        self.exec_get_global_miss(proto_id, name_idx, allow_missing_for_typeof)
                     };
                     match res {
                         Ok(val) => {
@@ -2335,19 +2500,15 @@ impl Vm {
                             .get(src as usize)
                             .copied()
                             .unwrap_or_else(JsValue::undefined);
-                        let name_owned = constants
-                            .get(name_idx as usize)
-                            .and_then(|c| match c {
-                                Constant::String(s) => Some(s.as_ref()),
-                                Constant::Utf16String(_)
-                                | Constant::Number(_)
-                                | Constant::BigInt(_) => None,
-                            })
-                            .unwrap_or("")
-                            .to_owned();
                         self.frames[frame_idx].ip = ip;
-                        self.set_global_value(&name_owned, val, is_strict, frame_idx == 0)
-                            .map(|()| None)
+                        self.exec_set_global_fast(
+                            proto_id,
+                            name_idx,
+                            val,
+                            is_strict,
+                            frame_idx == 0,
+                        )
+                        .map(|()| None)
                     }
                 }
                 OpCode::GetPropIc {
@@ -2380,11 +2541,7 @@ impl Vm {
                         && h.kind() == HeapKind::Proxy
                     {
                         self.frames[frame_idx].ip = ip;
-                        let r = self
-                            .get_or_alloc_const_string(proto_id, u32::from(name_idx))
-                            .and_then(|key_h| {
-                                crate::builtins::proxy_get_with_handle(self, h, key_h, receiver)
-                            });
+                        let r = self.exec_get_prop_ic_proxy(proto_id, name_idx, h, receiver);
                         ip = self.frames[frame_idx].ip;
                         r.map(|val| {
                             if let Some(slot) =
@@ -2424,19 +2581,7 @@ impl Vm {
                         && h.kind() == HeapKind::Proxy
                     {
                         self.frames[frame_idx].ip = ip;
-                        let r = self
-                            .get_or_alloc_const_string(proto_id, u32::from(name_idx))
-                            .and_then(|key_h| {
-                                let ok = crate::builtins::proxy_set_with_handle(
-                                    self, h, key_h, v, receiver,
-                                )?;
-                                if !ok && self.is_current_frame_strict() {
-                                    return Err(EcmaError::TypeError(
-                                        "'set' on proxy: trap returned falsish".into(),
-                                    ));
-                                }
-                                Ok(())
-                            });
+                        let r = self.exec_set_prop_ic_proxy(proto_id, name_idx, h, v, receiver);
                         ip = self.frames[frame_idx].ip;
                         r.map(|()| None)
                     } else {
@@ -3118,6 +3263,7 @@ impl Vm {
     ///
     /// Returns the frame index that resumes at its handler. Returns `err` when
     /// no frame up to and including `entry_idx` handles it.
+    #[inline(never)]
     fn unwind_to_handler(
         &mut self,
         entry_idx: usize,
@@ -3866,6 +4012,14 @@ impl Vm {
                 };
                 self.write_reg(frame_idx, dst, out);
             }
+            _ => return self.exec_call_spread_op(frame_idx, op),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_call_spread_op(&mut self, frame_idx: usize, op: OpCode) -> EcmaResult<()> {
+        match op {
             OpCode::CallSpread {
                 dst,
                 callee,
@@ -5362,27 +5516,72 @@ impl Vm {
                 && ha.kind() == HeapKind::String
             {
                 use std::fmt::Write;
-                let sa = self.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
-                let mut out = String::with_capacity(sa.len() + 12);
-                out.push_str(sa);
-                let _ = write!(&mut out, "{bi}");
-                self.heap.alloc_string(out)
+                if let Some((sa, _)) = self.heap.flatten_string_info(ha) {
+                    let mut out = String::with_capacity(sa.len() + 12);
+                    out.push_str(sa);
+                    let _ = write!(&mut out, "{bi}");
+                    self.heap.alloc_string(out)
+                } else {
+                    let mut out = Vec::with_capacity(self.heap.str_utf16_len(ha).unwrap_or(0) + 12);
+                    self.heap.append_utf16_to(ha, &mut out);
+                    let mut num_buf = String::with_capacity(12);
+                    let _ = write!(&mut num_buf, "{bi}");
+                    out.extend(num_buf.encode_utf16());
+                    self.heap
+                        .alloc_utf16_string_vec(out)
+                        .map(JsValue::from_handle)
+                }
             } else if let (Some(ai), Some(hb)) = (lprim.as_int(), rprim.as_handle())
                 && hb.kind() == HeapKind::String
             {
                 use std::fmt::Write;
-                let sb = self.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
-                let mut out = String::with_capacity(sb.len() + 12);
-                let _ = write!(&mut out, "{ai}");
-                out.push_str(sb);
-                self.heap.alloc_string(out)
+                if let Some((sb, _)) = self.heap.flatten_string_info(hb) {
+                    let mut out = String::with_capacity(sb.len() + 12);
+                    let _ = write!(&mut out, "{ai}");
+                    out.push_str(sb);
+                    self.heap.alloc_string(out)
+                } else {
+                    let mut out = Vec::with_capacity(self.heap.str_utf16_len(hb).unwrap_or(0) + 12);
+                    let mut num_buf = String::with_capacity(12);
+                    let _ = write!(&mut num_buf, "{ai}");
+                    out.extend(num_buf.encode_utf16());
+                    self.heap.append_utf16_to(hb, &mut out);
+                    self.heap
+                        .alloc_utf16_string_vec(out)
+                        .map(JsValue::from_handle)
+                }
             } else {
-                let sa = self.to_js_string(lprim)?;
-                let sb = self.to_js_string(rprim)?;
-                let mut out = String::with_capacity(sa.len() + sb.len());
-                out.push_str(&sa);
-                out.push_str(&sb);
-                self.heap.alloc_string(out)
+                let l_utf16 = lprim.as_handle().filter(|h| {
+                    h.kind() == HeapKind::String && self.heap.flatten_string_info(*h).is_none()
+                });
+                let r_utf16 = rprim.as_handle().filter(|h| {
+                    h.kind() == HeapKind::String && self.heap.flatten_string_info(*h).is_none()
+                });
+                if l_utf16.is_some() || r_utf16.is_some() {
+                    let mut out = Vec::new();
+                    if let Some(ha) = l_utf16 {
+                        self.heap.append_utf16_to(ha, &mut out);
+                    } else {
+                        let sa = self.to_js_string(lprim)?;
+                        out.extend(sa.encode_utf16());
+                    }
+                    if let Some(hb) = r_utf16 {
+                        self.heap.append_utf16_to(hb, &mut out);
+                    } else {
+                        let sb = self.to_js_string(rprim)?;
+                        out.extend(sb.encode_utf16());
+                    }
+                    self.heap
+                        .alloc_utf16_string_vec(out)
+                        .map(JsValue::from_handle)
+                } else {
+                    let sa = self.to_js_string(lprim)?;
+                    let sb = self.to_js_string(rprim)?;
+                    let mut out = String::with_capacity(sa.len() + sb.len());
+                    out.push_str(&sa);
+                    out.push_str(&sb);
+                    self.heap.alloc_string(out)
+                }
             }
         } else {
             let lnum = self.with_temp_roots(&[rprim], |vm| vm.to_numeric_checked(lprim))?;

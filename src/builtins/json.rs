@@ -17,7 +17,7 @@ use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::Vm;
 
 /// Maximum nesting depth permitted in `JSON.parse` and `JSON.stringify`.
-const MAX_JSON_DEPTH: usize = 256;
+const MAX_JSON_DEPTH: usize = 10_000;
 
 /// Marker `HostData` representing the `[[IsRawJSON]]` internal slot (ES2026 §25.5.3).
 struct RawJsonData;
@@ -795,6 +795,7 @@ fn stringify_value(
                         ));
                     }
                 }
+                vm.check_native_stack()?;
                 if depth >= MAX_JSON_DEPTH {
                     return Err(EcmaError::RangeError(
                         "Maximum JSON stringify depth exceeded".into(),
@@ -996,6 +997,7 @@ fn stringify_array(
     indent: &str,
     out: &mut String,
 ) -> EcmaResult<()> {
+    vm.check_native_stack()?;
     if depth >= MAX_JSON_DEPTH {
         return Err(EcmaError::RangeError(
             "Maximum JSON stringify depth exceeded".into(),
@@ -1345,6 +1347,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self, vm: &mut Vm) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
+        vm.check_native_stack()?;
         if self.depth >= MAX_JSON_DEPTH {
             return Err(EcmaError::SyntaxError(
                 "Maximum JSON nesting depth exceeded".into(),
@@ -1393,6 +1396,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self, vm: &mut Vm) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
+        vm.check_native_stack()?;
         if self.depth >= MAX_JSON_DEPTH {
             return Err(EcmaError::SyntaxError(
                 "Maximum JSON nesting depth exceeded".into(),

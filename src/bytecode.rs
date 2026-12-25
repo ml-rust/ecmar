@@ -1274,6 +1274,12 @@ pub struct FunctionProto {
     pub eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
     /// Exact source text for dynamic functions (`CreateDynamicFunction` `toString`).
     pub source_text: Option<Box<str>>,
+    /// Shared script/module source text backing `source_start..source_end` for `toString`.
+    pub source_arc: Option<std::sync::Arc<str>>,
+    /// Start byte offset in `source_arc` for `Function.prototype.toString`.
+    pub source_start: u32,
+    /// End byte offset (exclusive) in `source_arc` for `Function.prototype.toString`.
+    pub source_end: u32,
     /// Cached child `proto_id`s referenced by `OpCode::MakeClosure` in `code`.
     pub child_protos: Box<[u32]>,
 }
@@ -1325,6 +1331,9 @@ impl Default for FunctionProto {
             eval_lex_names: Vec::new(),
             eval_class_env: None,
             source_text: None,
+            source_arc: None,
+            source_start: 0,
+            source_end: 0,
             child_protos: Box::new([]),
         }
     }
@@ -1597,6 +1606,9 @@ impl FunctionProto {
             eval_lex_names: Vec::new(),
             eval_class_env: None,
             source_text: self.source_text.clone(),
+            source_arc: None,
+            source_start: 0,
+            source_end: 0,
             child_protos: Box::new([]),
         }
     }
@@ -1878,7 +1890,32 @@ impl FunctionProto {
         self.eval_class_env = None;
         self.ic_gc_epoch = 0;
         self.has_ic_handles = false;
+        self.source_text = None;
+        self.source_arc = None;
+        self.source_start = 0;
+        self.source_end = 0;
         self.child_protos = Box::new([]);
+    }
+
+    /// Returns the exact source slice for `Function.prototype.toString`, if available.
+    #[inline]
+    pub fn source_slice(&self) -> Option<&str> {
+        if self.source_end > self.source_start {
+            self.source_arc
+                .as_deref()
+                .and_then(|s| s.get(self.source_start as usize..self.source_end as usize))
+        } else {
+            None
+        }
+    }
+
+    /// Attaches a shared script source `Arc` to every prototype with a recorded source span.
+    pub fn attach_source_arc(protos: &mut [Self], source: &std::sync::Arc<str>) {
+        for proto in protos {
+            if proto.source_end > proto.source_start && proto.source_arc.is_none() {
+                proto.source_arc = Some(std::sync::Arc::clone(source));
+            }
+        }
     }
 
     /// Recomputes `child_protos` from `OpCode::MakeClosure` instructions in `code`.

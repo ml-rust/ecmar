@@ -179,13 +179,16 @@ pub const DEFAULT_HOT_THRESHOLD: u32 = 16;
 pub const DEFAULT_BASELINE_THRESHOLD: u32 = 8;
 
 /// Default maximum JavaScript call-stack depth before raising `RangeError`.
-pub const DEFAULT_MAX_CALL_DEPTH: usize = 128;
+pub const DEFAULT_MAX_CALL_DEPTH: usize = 10_000;
+
+/// Default native OS thread stack size assumed by the stack guard (8 MiB).
+pub const DEFAULT_NATIVE_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum number of pooled argument buffers kept in [`Vm::arg_pool`].
 pub(crate) const ARG_POOL_MAX: usize = 16;
 
-/// Maximum number of slots permitted on the contiguous VM register stack (1 MiB of `JsValue`).
-pub(crate) const MAX_REG_STACK: usize = 131_072;
+/// Maximum number of slots permitted on the contiguous VM register stack (8 MiB of `JsValue`).
+pub(crate) const MAX_REG_STACK: usize = 1_048_576;
 
 /// Lazy `{ index, input, groups }` metadata for a `RegExp.exec` result array.
 #[derive(Clone, Copy)]
@@ -1242,6 +1245,8 @@ pub struct VmConfig {
     pub sync_jit: bool,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
+    /// Native OS thread stack size budget in bytes for the stack guard (`0` = default 8 MiB).
+    pub max_native_stack_bytes: usize,
     /// Maximum executable JIT code bytes allocated by this VM's `CodeArena` (default: 64 MiB).
     pub max_jit_code_bytes: usize,
 }
@@ -1261,6 +1266,7 @@ impl std::fmt::Debug for VmConfig {
             )
             .field("sync_jit", &self.sync_jit)
             .field("max_call_depth", &self.max_call_depth)
+            .field("max_native_stack_bytes", &self.max_native_stack_bytes)
             .field("max_jit_code_bytes", &self.max_jit_code_bytes)
             .finish()
     }
@@ -1285,6 +1291,7 @@ impl Default for VmConfig {
             sync_tier2_budget_ns_per_sec: 20_000_000,
             sync_jit: false,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            max_native_stack_bytes: 0,
             max_jit_code_bytes: 64 * 1024 * 1024,
         }
     }
@@ -1825,6 +1832,10 @@ pub struct Vm {
     pub(crate) tier2_window_spent_ns: u64,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
+    /// Native OS thread stack size budget in bytes for the stack guard (`0` = default 8 MiB).
+    pub(crate) max_native_stack_bytes: usize,
+    /// Lowest permitted native stack pointer while inside a guarded VM entry (`0` = inactive).
+    pub(crate) native_stack_limit: usize,
     /// Shared atomic stop word holding `(turn << 1) | stop_bit`.
     pub(crate) stop_word: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Current monotonically increasing turn identifier (`>= 1`).
@@ -2311,10 +2322,12 @@ impl Vm {
             #[cfg(feature = "jit")]
             tier2_window_spent_ns: 0,
             max_call_depth: config.max_call_depth,
+            max_native_stack_bytes: config.max_native_stack_bytes,
+            native_stack_limit: 0,
             proxy_depth: 0,
             stop_word: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 1)),
             stop_turn: 1,
-            frames: FrameStack::with_capacity(config.max_call_depth.saturating_add(8)),
+            frames: FrameStack::with_capacity(64),
             arg_pool: Vec::new(),
             reg_stack: Vec::with_capacity(4096),
             reg_top: 0,
@@ -3157,6 +3170,13 @@ impl Vm {
                 return Err(err);
             }
         };
+        if let Some(src_arc) = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.source_arc.clone())
+        {
+            FunctionProto::attach_source_arc(&mut nested, &src_arc);
+        }
         let remap_nested = self.rebase_and_load_protos_with_map(&mut nested);
         let const_keys = self.resolve_const_keys(&compiled.constants);
         if !remap_nested.is_identity() {
@@ -3655,6 +3675,8 @@ impl Vm {
                 program.body.push(crate::ast::Stmt::Block(block_body));
             }
             let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, None)?;
+            let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
+            FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
             let count = new_protos.len();
             let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
             let entry_pid = remap.map(entry_id);
@@ -3725,6 +3747,8 @@ impl Vm {
         }
         let class_env = direct.as_ref().and_then(|c| c.class_env.as_deref());
         let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, class_env)?;
+        let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
+        FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
         let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
         if !program.is_module && !is_strict_eval {
             self.predeclare_script_vars(&program, false)?;
@@ -3810,6 +3834,18 @@ impl Vm {
         shared_source: Option<&Arc<str>>,
         kind: ScriptCacheKind,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        let prev_stack_limit = self.enter_native_stack_guard();
+        let res = self.eval_source_with_kind_and_phase_body(source, shared_source, kind);
+        self.restore_native_stack_guard(prev_stack_limit);
+        res
+    }
+
+    fn eval_source_with_kind_and_phase_body(
+        &mut self,
+        source: &str,
+        shared_source: Option<&Arc<str>>,
+        kind: ScriptCacheKind,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
         if let Err(err) = self.check_stop_signal() {
             self.acknowledge_stop();
@@ -3835,6 +3871,10 @@ impl Vm {
         let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
         let (mut new_protos, entry_id) =
             Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
+        let src_arc: std::sync::Arc<str> = shared_source
+            .map(std::sync::Arc::clone)
+            .unwrap_or_else(|| std::sync::Arc::from(source));
+        FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
         let count = new_protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
         let entry_pid = remap.map(entry_id);
@@ -7276,10 +7316,64 @@ impl Vm {
         self.frames.push(frame)
     }
 
+    /// Samples the current native stack pointer using a non-inlined stack probe.
+    #[inline(never)]
+    pub(crate) fn current_stack_ptr() -> usize {
+        let probe = 0u8;
+        std::hint::black_box(&raw const probe) as usize
+    }
+
+    /// Initializes the native stack guard if inactive and returns the previous limit.
+    #[inline]
+    pub(crate) fn enter_native_stack_guard(&mut self) -> usize {
+        let prev = self.native_stack_limit;
+        if prev == 0 {
+            self.native_stack_limit = self.compute_native_stack_limit();
+        }
+        prev
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_native_stack_limit(&self) -> usize {
+        let total = if self.max_native_stack_bytes > 0 {
+            self.max_native_stack_bytes
+        } else {
+            DEFAULT_NATIVE_STACK_BYTES
+        };
+        let headroom = (total / 8).clamp(96 * 1024, 160 * 1024);
+        let usable = total.saturating_sub(headroom);
+        Self::current_stack_ptr().saturating_sub(usable)
+    }
+
+    /// Restores a previously saved native stack guard limit.
+    #[inline]
+    pub(crate) fn restore_native_stack_guard(&mut self, prev: usize) {
+        self.native_stack_limit = prev;
+    }
+
+    /// Returns `RangeError` if the native stack pointer crossed below the guard limit.
+    #[inline]
+    pub(crate) fn check_native_stack(&self) -> EcmaResult<()> {
+        if self.native_stack_limit != 0 && Self::current_stack_ptr() < self.native_stack_limit {
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sets the embedder-configured native stack size budget in bytes (`0` = default 8 MiB).
+    #[inline]
+    pub fn set_native_stack_size(&mut self, bytes: usize) {
+        self.max_native_stack_bytes = bytes;
+    }
+
     /// Pushes `frame` onto the call stack and allocates `frame.reg_count` `undefined` slots
     /// on [`Vm::reg_stack`].
     #[inline]
     pub(crate) fn push_frame(&mut self, mut frame: Frame) -> EcmaResult<usize> {
+        self.check_native_stack()?;
         let base = self.reg_top;
         let Some(new_top) = base.checked_add(frame.reg_count) else {
             return Err(EcmaError::RangeError(
@@ -7307,6 +7401,7 @@ impl Vm {
         mut saved: SavedFrame,
         regs: &[JsValue],
     ) -> EcmaResult<usize> {
+        self.check_native_stack()?;
         let base = self.reg_top;
         let Some(new_top) = base.checked_add(regs.len()) else {
             return Err(EcmaError::RangeError(

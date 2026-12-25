@@ -4175,6 +4175,37 @@ impl Heap {
         self.collect_utf16_units(a) == self.collect_utf16_units(b)
     }
 
+    /// Checks ECMAScript `SameValue(x, y)` equality.
+    ///
+    /// Differs from `===` in that `NaN` equals `NaN` and `+0` does not equal `-0`.
+    /// Strings (including UTF-16 and cons strings) and BigInts are compared by value.
+    pub(crate) fn same_value(&self, a: JsValue, b: JsValue) -> bool {
+        if a.to_bits() == b.to_bits() {
+            return true;
+        }
+        if let (Some(na), Some(nb)) = (a.as_number(), b.as_number()) {
+            return (na.is_nan() && nb.is_nan()) || na.to_bits() == nb.to_bits();
+        }
+        if let (Some(ha), Some(hb)) = (a.as_handle(), b.as_handle()) {
+            if ha.kind() == HeapKind::String && hb.kind() == HeapKind::String {
+                return self.string_eq(ha, hb);
+            }
+            if ha.kind() == HeapKind::BigInt && hb.kind() == HeapKind::BigInt {
+                return matches!(
+                    (self.js_bigint(ha), self.js_bigint(hb)),
+                    (Some(ba), Some(bb)) if ba == bb
+                );
+            }
+            if ha.kind() == HeapKind::Symbol && hb.kind() == HeapKind::Symbol {
+                return matches!(
+                    (self.symbol(ha), self.symbol(hb)),
+                    (Some(sa), Some(sb)) if sa.id == sb.id
+                );
+            }
+        }
+        false
+    }
+
     /// Exact ECMAScript lexicographical comparison by UTF-16 code units.
     pub fn string_cmp(&self, a: Handle, b: Handle) -> std::cmp::Ordering {
         if a == b {
@@ -4845,10 +4876,7 @@ impl Heap {
                 )));
             }
             if matches!(prev.kind, PropertyKind::Data) && !prev.attrs.writable {
-                let same_value = value.to_bits() == existing_val.to_bits()
-                    || (value.as_f64().is_some_and(f64::is_nan)
-                        && existing_val.as_f64().is_some_and(f64::is_nan));
-                if !same_value {
+                if !self.same_value(value, existing_val) {
                     return Err(EcmaError::TypeError(format!(
                         "Cannot redefine non-configurable property '{}'",
                         shapes.key_name(key)

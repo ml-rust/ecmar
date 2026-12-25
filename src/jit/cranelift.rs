@@ -15827,9 +15827,17 @@ fn emit_set_index(
             let in_arr = builder
                 .ins()
                 .icmp(IntCC::UnsignedLessThan, key_i32, arr_len);
+            let proto_clean = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, object_proto_clean) as i32,
+            );
+            let clean_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, proto_clean, 0);
             let fast_ok = builder.ins().band(is_arr, len_ok);
             let fast_ok = builder.ins().band(fast_ok, ptr_ok);
             let fast_ok = builder.ins().band(fast_ok, in_arr);
+            let fast_ok = builder.ins().band(fast_ok, clean_ok);
 
             let hit_block = builder.create_block();
             builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
@@ -16789,7 +16797,15 @@ fn emit_call(
                         .ins()
                         .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
                     let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
+                    let proto_clean = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        state.ctx_ptr,
+                        offset_of!(JitContext, object_proto_clean) as i32,
+                    );
+                    let clean_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, proto_clean, 0);
                     let ok = builder.ins().band(is_arr, no_props);
+                    let ok = builder.ins().band(ok, clean_ok);
                     let inline_blk = builder.create_block();
                     let helper_blk = builder.create_block();
                     builder.set_cold_block(helper_blk);

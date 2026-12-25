@@ -1864,6 +1864,7 @@ pub(crate) fn replace(
     replacement: JsValue,
     functional: bool,
 ) -> EcmaResult<Option<JsValue>> {
+    vm.check_native_stack()?;
     if text(vm, s_val)?.len() > MAX_INPUT_BYTES {
         return Ok(None);
     }
@@ -1987,11 +1988,11 @@ pub(crate) fn replace(
 fn call_replace_cb(
     vm: &mut Vm,
     cb: JsValue,
-    #[cfg(feature = "jit")] fast_cb: &mut Option<crate::vm::FastJsComparator>,
+    #[cfg(feature = "jit")] fast_cb: &mut Option<Box<crate::vm::FastJsComparator>>,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     #[cfg(feature = "jit")]
-    if let Some(fast) = fast_cb.as_mut() {
+    if let Some(fast) = fast_cb.as_deref_mut() {
         return vm.call_fast_callback(fast, cb, args);
     }
     vm.call_value(cb, JsValue::undefined(), args)
@@ -2008,6 +2009,7 @@ fn replace_with_function(
     spans: &[Span],
     stride: usize,
 ) -> EcmaResult<JsValue> {
+    vm.check_native_stack()?;
     let match_count = spans.len().checked_div(stride).unwrap_or(0);
     if match_count == 0 {
         return Ok(s_val);

@@ -409,15 +409,7 @@ fn to_proxy_key(vm: &mut Vm, key: JsValue) -> EcmaResult<JsValue> {
 }
 
 fn same_value(vm: &Vm, a: JsValue, b: JsValue) -> bool {
-    if let (Some(sa), Some(sb)) = (
-        a.as_handle().and_then(|h| vm.heap.get_string(h)),
-        b.as_handle().and_then(|h| vm.heap.get_string(h)),
-    ) {
-        sa == sb
-    } else {
-        a.to_bits() == b.to_bits()
-            || (a.as_f64().is_some_and(f64::is_nan) && b.as_f64().is_some_and(f64::is_nan))
-    }
+    vm.same_value(a, b)
 }
 
 /// Returns `true` for an unfrozen shape-mode ordinary object with default attributes on

@@ -260,6 +260,7 @@ mod x86_64_impl {
     const OFF_INLINE_SLOTS_PTR: i32 = offset_of!(JitContext, inline_slots_ptr) as i32;
     const OFF_GLOBAL_EPOCH_PTR: i32 = offset_of!(JitContext, global_epoch_ptr) as i32;
     const OFF_ARRAY_PROPS_LEN_PTR: i32 = offset_of!(JitContext, array_props_len_ptr) as i32;
+    const OFF_OBJECT_PROTO_CLEAN: i32 = offset_of!(JitContext, object_proto_clean) as i32;
     const OFF_TYPEOF_BITS: i32 = offset_of!(JitContext, typeof_bits) as i32;
     const OFF_GLOBAL_ICS_PTR: i32 = offset_of!(JitContext, global_ics_ptr) as i32;
     const OFF_GLOBAL_ICS_LEN: i32 = offset_of!(JitContext, global_ics_len) as i32;
@@ -1548,6 +1549,10 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::R9, Reg::R9, 0);
                 self.a.test_rr(Reg::R9, Reg::R9);
                 miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.a.mov_rm32(Reg::R9, CTX, OFF_OBJECT_PROTO_CLEAN);
+                self.a.test_rr32(Reg::R9, Reg::R9);
+                miss.push(self.a.jcc_rel32(Cond::E));
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
                 self.a.mov_ri64(Reg::R9, TAG_MASK);

@@ -17,6 +17,16 @@ use crate::lexer::{Lexer, Token, TokenKind};
 /// Maximum nesting depth permitted by [`Parser`].
 const MAX_PARSE_DEPTH: usize = 256;
 
+/// Default native stack budget available to [`Parser`].
+///
+/// Kept conservative in release builds so parsing on small embedder threads (e.g. 1 MiB)
+/// trips a catchable `RangeError` instead of overflowing the OS stack; debug builds have
+/// much larger Rust stack frames and run under `RUST_MIN_STACK=33554432`.
+#[cfg(not(debug_assertions))]
+const PARSER_NATIVE_STACK_BUDGET: usize = 512 * 1024;
+#[cfg(debug_assertions)]
+const PARSER_NATIVE_STACK_BUDGET: usize = 8 * 1024 * 1024;
+
 pub(super) struct ParserCtx {
     is_strict: bool,
     in_async: bool,
@@ -48,6 +58,7 @@ pub struct Parser<'a> {
     pub(super) pos: usize,
     pub(super) step_count: usize,
     pub(super) depth: usize,
+    pub(super) native_stack_limit: usize,
     pub(super) is_module: bool,
     pub(super) is_strict: bool,
     pub(super) in_async: bool,
@@ -81,6 +92,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             step_count: 0,
             depth: 0,
+            native_stack_limit: crate::vm::Vm::current_stack_ptr()
+                .saturating_sub(PARSER_NATIVE_STACK_BUDGET),
             is_module: false,
             is_strict: false,
             in_async: false,
@@ -518,8 +531,26 @@ impl<'a> Parser<'a> {
         res
     }
 
+    /// Returns `RangeError` if the native stack pointer crossed below the guard limit.
+    #[inline]
+    pub(super) fn check_native_stack(&self) -> EcmaResult<()> {
+        if self.native_stack_limit != 0
+            && crate::vm::Vm::current_stack_ptr() < self.native_stack_limit
+        {
+            return Err(Self::stack_overflow_error());
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stack_overflow_error() -> EcmaError {
+        EcmaError::RangeError("Maximum call stack size exceeded".to_owned())
+    }
+
     /// Enters one level of syntax tree nesting. The caller restores `depth`.
     pub(super) fn nest(&mut self) -> EcmaResult<()> {
+        self.check_native_stack()?;
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(Self::depth_error());
         }
@@ -741,6 +772,56 @@ impl<'a> Parser<'a> {
 
     pub(super) fn is_eof(&mut self) -> bool {
         matches!(self.peek(), TokenKind::Eof)
+    }
+
+    /// Returns the starting byte offset of the current lookahead token.
+    #[inline]
+    pub(super) fn peek_byte_pos(&mut self) -> u32 {
+        self.ensure_window(1);
+        self.window
+            .front()
+            .filter(|t| !matches!(t.kind, TokenKind::Eof))
+            .map_or_else(
+                || u32::try_from(self.lexer.src().len()).unwrap_or(u32::MAX),
+                |t| u32::try_from(t.byte_pos).unwrap_or(u32::MAX),
+            )
+    }
+
+    /// Returns the exclusive end byte offset of the most recently consumed token.
+    #[inline]
+    pub(super) fn last_tok_end_byte_pos(&self) -> u32 {
+        let src = self.lexer.src();
+        if src.is_empty() {
+            return 0;
+        }
+        let start = self.last_tok.byte_pos.min(src.len());
+        let exact = match &self.last_tok.kind {
+            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket | TokenKind::Semi => {
+                Some(start.saturating_add(1))
+            }
+            TokenKind::Ident(s) if !self.last_tok.has_escape() => {
+                Some(start.saturating_add(s.len()))
+            }
+            TokenKind::True | TokenKind::Null | TokenKind::This => Some(start.saturating_add(4)),
+            TokenKind::False => Some(start.saturating_add(5)),
+            _ => None,
+        };
+        if let Some(end) = exact {
+            return u32::try_from(end.min(src.len())).unwrap_or(u32::MAX);
+        }
+        let bound = self
+            .window
+            .front()
+            .filter(|t| !matches!(t.kind, TokenKind::Eof))
+            .map_or(src.len(), |t| t.byte_pos.min(src.len()));
+        if bound <= start {
+            return u32::try_from(start).unwrap_or(u32::MAX);
+        }
+        let trimmed = src[start..bound].trim_end_matches(|c: char| {
+            c.is_ascii_whitespace()
+                || matches!(c, '\u{00a0}' | '\u{feff}' | '\u{2028}' | '\u{2029}')
+        });
+        u32::try_from(start.saturating_add(trimmed.len()).min(src.len())).unwrap_or(u32::MAX)
     }
 
     pub(super) fn advance(&mut self) -> &TokenKind<'a> {
@@ -1290,6 +1371,11 @@ impl<'a> Parser<'a> {
         is_async: bool,
         require_name: bool,
     ) -> EcmaResult<FuncDecl> {
+        let src_start = if is_async {
+            u32::try_from(self.last_tok.byte_pos).unwrap_or(u32::MAX)
+        } else {
+            self.peek_byte_pos()
+        };
         self.expect(&TokenKind::Function)?;
         let is_generator = self.eat(&TokenKind::Star);
         let name = if Self::is_contextual_ident(self.peek()) {
@@ -1347,6 +1433,7 @@ impl<'a> Parser<'a> {
                 )?;
             }
             self.validate_params(&params, is_async, is_generator, false, false, strict)?;
+            let src_end = self.last_tok_end_byte_pos();
             Ok(FuncDecl {
                 name,
                 params: std::sync::Arc::from(params),
@@ -1355,6 +1442,7 @@ impl<'a> Parser<'a> {
                 is_generator,
                 is_arrow: false,
                 is_method: false,
+                source_span: (src_start, src_end),
             })
         })();
         self.restore_ctx(saved);
@@ -1362,6 +1450,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_class_decl(&mut self, require_name: bool) -> EcmaResult<ClassDecl> {
+        let class_src_start = self.peek_byte_pos();
         self.expect(&TokenKind::Class)?;
         let class_saved = self.save_ctx();
         self.allow_in = true;
@@ -1403,6 +1492,7 @@ impl<'a> Parser<'a> {
                 if is_static {
                     self.advance();
                 }
+                let member_src_start = self.peek_byte_pos();
                 if is_static && matches!(self.peek(), TokenKind::LBrace) {
                     let saved = self.save_ctx();
                     self.allow_in = true;
@@ -1593,6 +1683,7 @@ impl<'a> Parser<'a> {
                             MethodKind::Normal => Some(member_name.clone()),
                         }
                     };
+                    let member_src_end = self.last_tok_end_byte_pos();
                     methods.push(ClassMethod {
                         name: member_name,
                         computed_key,
@@ -1604,6 +1695,7 @@ impl<'a> Parser<'a> {
                             is_generator,
                             is_arrow: false,
                             is_method: false,
+                            source_span: (member_src_start, member_src_end),
                         },
                         is_static,
                         is_private,
@@ -1675,6 +1767,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&TokenKind::RBrace)?;
+            let class_src_end = self.last_tok_end_byte_pos();
             Ok(ClassDecl {
                 name,
                 super_class,
@@ -1682,6 +1775,7 @@ impl<'a> Parser<'a> {
                 fields,
                 static_blocks,
                 static_order,
+                source_span: (class_src_start, class_src_end),
             })
         })();
         self.restore_ctx(class_saved);

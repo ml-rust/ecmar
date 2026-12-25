@@ -310,7 +310,7 @@ for (let i = 0; i < 120; i++) {
     depthOk = count === 81 && head instanceof Node;
   }
   try {
-    new Node(200);
+    new Node(10500);
   } catch (e) {
     if (e instanceof RangeError) overflowErr++;
   }

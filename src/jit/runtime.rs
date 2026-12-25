@@ -2373,6 +2373,14 @@ pub(crate) extern "C" fn jit_call_fast_getter(
 
 /// Invokes a monomorphic `NativeCallable::HostMethod` directly, syncing fuel and refreshing
 /// `JitContext` raw pointers only when heap metadata or the register stack moved.
+#[cold]
+#[inline(never)]
+fn record_host_method_stats(vm: &mut Vm, proto_id: u32, native_id: u32) {
+    let bname =
+        vm.describe_native_callable(JsValue::undefined(), crate::heap::NativeFnId(native_id));
+    vm.record_jit_builtin_exit(proto_id, bname);
+}
+
 pub(crate) extern "C" fn jit_call_host_method(
     ctx: *mut JitContext,
     native_id: u32,
@@ -2400,9 +2408,7 @@ pub(crate) extern "C" fn jit_call_host_method(
         let vm = &mut *vm_ptr;
         vm.stats.jit_exit_call_native += 1;
         if vm.jit_stats_enabled {
-            let bname = vm
-                .describe_native_callable(JsValue::undefined(), crate::heap::NativeFnId(native_id));
-            vm.record_jit_builtin_exit((*ctx).proto_id, bname);
+            record_host_method_stats(vm, (*ctx).proto_id, native_id);
         }
         vm.fuel = (*ctx).fuel;
         if let Err(err) = vm.consume_fuel() {
@@ -2633,33 +2639,32 @@ fn forwarded_call(
 /// Runs a call natively when it reaches a compiled closure in at most one hop.
 ///
 /// The caller has rooted `callee`, `this_val` and `args`.
-fn call_compiled(
+#[inline(never)]
+fn call_compiled_forwarded(
     vm: &mut Vm,
     callee: JsValue,
     this_val: JsValue,
     args: &[JsValue],
 ) -> Option<EcmaResult<JsValue>> {
-    if vm.frames.len() >= vm.max_call_depth {
-        return None;
-    }
     let mut buf = [JsValue::undefined(); MAX_FORWARD_ARGS];
-    let (closure, target, forwarded_argc, fuel) = match compiled_closure(vm, callee, this_val) {
-        Some(c) => (c, callee, None, 1),
-        None => {
-            let fwd = forwarded_call(vm, callee, this_val, args, &mut buf)?;
-            let c = compiled_closure(vm, fwd.target, fwd.this_val)?;
-            vm.push_root(fwd.target);
-            vm.push_root(c.this_val);
-            for &v in buf.get(..fwd.argc)? {
-                vm.push_root(v);
-            }
-            (c, fwd.target, Some(fwd.argc), fwd.fuel)
-        }
-    };
-    let call_args = match forwarded_argc {
-        Some(argc) => buf.get(..argc)?,
-        None => args,
-    };
+    let fwd = forwarded_call(vm, callee, this_val, args, &mut buf)?;
+    let closure = compiled_closure(vm, fwd.target, fwd.this_val)?;
+    vm.push_root(fwd.target);
+    vm.push_root(closure.this_val);
+    let call_args = buf.get(..fwd.argc)?;
+    for &v in call_args {
+        vm.push_root(v);
+    }
+    exec_compiled_closure(vm, closure, fwd.target, call_args, fwd.fuel)
+}
+
+fn exec_compiled_closure(
+    vm: &mut Vm,
+    closure: CompiledClosure,
+    target: JsValue,
+    call_args: &[JsValue],
+    fuel: u32,
+) -> Option<EcmaResult<JsValue>> {
     for _ in 0..fuel {
         if let Err(err) = vm.consume_fuel() {
             return Some(Err(err));
@@ -2709,6 +2714,165 @@ fn call_compiled(
     res
 }
 
+fn call_compiled(
+    vm: &mut Vm,
+    callee: JsValue,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> Option<EcmaResult<JsValue>> {
+    if vm.frames.len() >= vm.max_call_depth {
+        return None;
+    }
+    match compiled_closure(vm, callee, this_val) {
+        Some(closure) => exec_compiled_closure(vm, closure, callee, args, 1),
+        None => call_compiled_forwarded(vm, callee, this_val, args),
+    }
+}
+
+#[inline(never)]
+fn jit_call_record_ic(
+    ctx: *mut JitContext,
+    vm: &mut Vm,
+    proto_id: u32,
+    call_ic_idx: u32,
+    callee_bits: u64,
+    callee: JsValue,
+) -> Option<crate::ic::CallTarget> {
+    if call_ic_idx >= u32::from(u16::MAX) {
+        return None;
+    }
+    let prev = vm
+        .protos
+        .get(proto_id as usize)
+        .and_then(|p| p.call_ics.get(call_ic_idx as usize))
+        .map(|ic| ic.target);
+    vm.record_call_ic(proto_id, call_ic_idx as u16, callee);
+    if let Some(info) = vm
+        .protos
+        .get(proto_id as usize)
+        .and_then(|p| p.bound_call_ic(call_ic_idx as u16))
+        && info.callee_bits == callee_bits
+    {
+        // SAFETY: `ctx` is valid and exclusively accessed for this trampoline call.
+        unsafe {
+            (*ctx).last_bound_call = info;
+        }
+    }
+    prev
+}
+
+#[inline(never)]
+fn jit_call_classify_native(
+    vm: &mut Vm,
+    proto_id: u32,
+    callee: JsValue,
+    id: crate::heap::NativeFnId,
+) {
+    match vm.natives.get(id.0 as usize) {
+        Some(NativeCallable::Bound { .. }) => {
+            vm.stats.jit_slow_bound_call += 1;
+            vm.stats.jit_exit_call_bound += 1;
+        }
+        Some(NativeCallable::Builtin(f, _))
+            if std::ptr::fn_addr_eq(*f, crate::builtins::fn_apply as BuiltinFn)
+                || std::ptr::fn_addr_eq(*f, crate::builtins::fn_call as BuiltinFn) =>
+        {
+            vm.stats.jit_slow_apply += 1;
+            vm.stats.jit_exit_call_fn_call_apply += 1;
+        }
+        _ => {
+            vm.stats.jit_exit_call_native += 1;
+            if vm.jit_stats_enabled {
+                let bname = vm.describe_native_callable(callee, id);
+                vm.record_jit_builtin_exit(proto_id, bname);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn jit_call_record_compiled_stats(
+    vm: &mut Vm,
+    prev_ic_target: Option<crate::ic::CallTarget>,
+    is_js_fn_proto: Option<u32>,
+    callee: JsValue,
+    argc: usize,
+) {
+    if let Some(pid) = is_js_fn_proto {
+        let is_poly_or_miss = matches!(
+            prev_ic_target,
+            Some(
+                crate::ic::CallTarget::Polymorphic
+                    | crate::ic::CallTarget::NativeBuiltin { .. }
+                    | crate::ic::CallTarget::HostMethod { .. }
+                    | crate::ic::CallTarget::FastHost { .. }
+                    | crate::ic::CallTarget::BoundFn { .. }
+            )
+        ) || matches!(
+            prev_ic_target,
+            Some(crate::ic::CallTarget::JsProto { proto_id: prev }) if prev != pid
+        ) || matches!(
+            prev_ic_target,
+            Some(crate::ic::CallTarget::PolyJs { targets, .. })
+                if !targets.contains(&pid)
+        );
+        if is_poly_or_miss {
+            vm.stats.jit_exit_call_poly_target += 1;
+        } else if matches!(
+            prev_ic_target,
+            None | Some(crate::ic::CallTarget::Uninitialized)
+        ) {
+            vm.stats.jit_exit_call_cold_ic += 1;
+        } else {
+            let flags = vm.protos.get(pid as usize).map_or(0, |p| p.call_flags);
+            if (flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0 {
+                vm.stats.jit_exit_call_class_ctor += 1;
+            } else if (flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0 {
+                vm.stats.jit_exit_call_has_try += 1;
+            } else if (flags & crate::bytecode::CALL_FLAG_HAS_ARGUMENTS) != 0 {
+                vm.stats.jit_exit_call_uses_arguments += 1;
+            } else if (flags & crate::bytecode::CALL_FLAG_HAS_REST) != 0 {
+                vm.stats.jit_exit_call_has_rest += 1;
+            } else {
+                vm.stats.jit_exit_call_no_direct_target += 1;
+                if vm.jit_stats_enabled {
+                    let reason = classify_no_direct_target(vm, pid, callee, argc);
+                    vm.record_jit_no_direct_target_reason(reason);
+                }
+            }
+        }
+    } else if callee
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Proxy)
+    {
+        vm.stats.jit_exit_call_proxy += 1;
+    } else {
+        vm.stats.jit_exit_call_non_callable += 1;
+    }
+}
+
+#[inline(never)]
+fn jit_call_record_uncompiled_stats(
+    vm: &mut Vm,
+    proto_id: u32,
+    is_js_fn_proto: Option<u32>,
+    callee: JsValue,
+) {
+    if let Some(pid) = is_js_fn_proto {
+        vm.stats.jit_exit_call_not_compiled += 1;
+        if vm.jit_stats_enabled {
+            vm.record_jit_uncompiled_call(proto_id, pid);
+        }
+    } else if callee
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Proxy)
+    {
+        vm.stats.jit_exit_call_proxy += 1;
+    } else {
+        vm.stats.jit_exit_call_non_callable += 1;
+    }
+}
+
 /// Invokes a JS or native callable, syncing cooperative fuel with `ctx.fuel`.
 pub(crate) extern "C" fn jit_call(
     ctx: *mut JitContext,
@@ -2738,34 +2902,18 @@ pub(crate) extern "C" fn jit_call(
         |vm, _frame_idx, proto_id| {
             vm.fuel = saved_fuel;
             let callee = JsValue::from_bits(callee_bits);
-            let prev_ic_target = if call_ic_idx < u32::from(u16::MAX) {
-                vm.protos
-                    .get(proto_id as usize)
-                    .and_then(|p| p.call_ics.get(call_ic_idx as usize))
-                    .map(|ic| ic.target)
-            } else {
-                None
-            };
-            if call_ic_idx < u32::from(u16::MAX) {
-                vm.record_call_ic(proto_id, call_ic_idx as u16, callee);
-                if let Some(info) = vm
-                    .protos
-                    .get(proto_id as usize)
-                    .and_then(|p| p.bound_call_ic(call_ic_idx as u16))
-                    && info.callee_bits == callee_bits
-                {
-                    // SAFETY: `ctx` is valid and exclusively accessed for this trampoline call.
-                    unsafe {
-                        (*ctx).last_bound_call = info;
-                    }
-                }
-            }
+            let prev_ic_target =
+                jit_call_record_ic(ctx, vm, proto_id, call_ic_idx, callee_bits, callee);
             let this_val = JsValue::from_bits(this_bits);
             let saved_roots = vm.save_roots();
             vm.push_root(callee);
             vm.push_root(this_val);
             for &arg in args {
                 vm.push_root(arg);
+            }
+            if let Err(err) = vm.check_native_stack() {
+                vm.restore_roots(saved_roots);
+                return Err(err);
             }
             if vm.needs_gc_safepoint()
                 && let Err(err) = vm.gc_safepoint()
@@ -2780,29 +2928,7 @@ pub(crate) extern "C" fn jit_call(
                     && let Some(id) = vm.heap.native_fn(h)
                 {
                     is_native_classified = true;
-                    match vm.natives.get(id.0 as usize) {
-                        Some(NativeCallable::Bound { .. }) => {
-                            vm.stats.jit_slow_bound_call += 1;
-                            vm.stats.jit_exit_call_bound += 1;
-                        }
-                        Some(NativeCallable::Builtin(f, _))
-                            if std::ptr::fn_addr_eq(*f, crate::builtins::fn_apply as BuiltinFn)
-                                || std::ptr::fn_addr_eq(
-                                    *f,
-                                    crate::builtins::fn_call as BuiltinFn,
-                                ) =>
-                        {
-                            vm.stats.jit_slow_apply += 1;
-                            vm.stats.jit_exit_call_fn_call_apply += 1;
-                        }
-                        _ => {
-                            vm.stats.jit_exit_call_native += 1;
-                            if vm.jit_stats_enabled {
-                                let bname = vm.describe_native_callable(callee, id);
-                                vm.record_jit_builtin_exit(proto_id, bname);
-                            }
-                        }
-                    }
+                    jit_call_classify_native(vm, proto_id, callee, id);
                 } else if h.kind() == HeapKind::Function {
                     is_js_fn_proto = vm.heap.func(h).map(|f| f.proto_id());
                 }
@@ -2811,77 +2937,19 @@ pub(crate) extern "C" fn jit_call(
             let res = match call_compiled(vm, callee, this_val, args) {
                 Some(r) => {
                     if !is_native_classified {
-                        if let Some(pid) = is_js_fn_proto {
-                            let is_poly_or_miss = matches!(
-                                prev_ic_target,
-                                Some(
-                                    crate::ic::CallTarget::Polymorphic
-                                        | crate::ic::CallTarget::NativeBuiltin { .. }
-                                        | crate::ic::CallTarget::HostMethod { .. }
-                                        | crate::ic::CallTarget::FastHost { .. }
-                                        | crate::ic::CallTarget::BoundFn { .. }
-                                )
-                            ) || matches!(
-                                prev_ic_target,
-                                Some(crate::ic::CallTarget::JsProto { proto_id: prev }) if prev != pid
-                            ) || matches!(
-                                prev_ic_target,
-                                Some(crate::ic::CallTarget::PolyJs { targets, .. })
-                                    if !targets.contains(&pid)
-                            );
-                            if is_poly_or_miss {
-                                vm.stats.jit_exit_call_poly_target += 1;
-                            } else if matches!(
-                                prev_ic_target,
-                                None | Some(crate::ic::CallTarget::Uninitialized)
-                            ) {
-                                vm.stats.jit_exit_call_cold_ic += 1;
-                            } else {
-                                let flags = vm.protos.get(pid as usize).map_or(0, |p| p.call_flags);
-                                if (flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0 {
-                                    vm.stats.jit_exit_call_class_ctor += 1;
-                                } else if (flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0
-                                {
-                                    vm.stats.jit_exit_call_has_try += 1;
-                                } else if (flags & crate::bytecode::CALL_FLAG_HAS_ARGUMENTS) != 0 {
-                                    vm.stats.jit_exit_call_uses_arguments += 1;
-                                } else if (flags & crate::bytecode::CALL_FLAG_HAS_REST) != 0 {
-                                    vm.stats.jit_exit_call_has_rest += 1;
-                                } else {
-                                    vm.stats.jit_exit_call_no_direct_target += 1;
-                                    if vm.jit_stats_enabled {
-                                        let reason =
-                                            classify_no_direct_target(vm, pid, callee, args.len());
-                                        vm.record_jit_no_direct_target_reason(reason);
-                                    }
-                                }
-                            }
-                        } else if callee
-                            .as_handle()
-                            .is_some_and(|h| h.kind() == HeapKind::Proxy)
-                        {
-                            vm.stats.jit_exit_call_proxy += 1;
-                        } else {
-                            vm.stats.jit_exit_call_non_callable += 1;
-                        }
+                        jit_call_record_compiled_stats(
+                            vm,
+                            prev_ic_target,
+                            is_js_fn_proto,
+                            callee,
+                            args.len(),
+                        );
                     }
                     r
                 }
                 None => {
                     if !is_native_classified {
-                        if let Some(pid) = is_js_fn_proto {
-                            vm.stats.jit_exit_call_not_compiled += 1;
-                            if vm.jit_stats_enabled {
-                                vm.record_jit_uncompiled_call(proto_id, pid);
-                            }
-                        } else if callee
-                            .as_handle()
-                            .is_some_and(|h| h.kind() == HeapKind::Proxy)
-                        {
-                            vm.stats.jit_exit_call_proxy += 1;
-                        } else {
-                            vm.stats.jit_exit_call_non_callable += 1;
-                        }
+                        jit_call_record_uncompiled_stats(vm, proto_id, is_js_fn_proto, callee);
                     }
                     if let Some(fn_h) = callee
                         .as_handle()
@@ -3464,9 +3532,8 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                             }
                         };
                         JsValue::from_handle(h)
-                    } else {
+                    } else if let Some((sa, _)) = vm.heap.flatten_string_info(ha) {
                         use std::fmt::Write;
-                        let sa = vm.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
                         let mut buf = String::with_capacity(sa.len() + 12);
                         buf.push_str(sa);
                         let _ = write!(&mut buf, "{bi}");
@@ -3481,25 +3548,54 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                             }
                             other => other?,
                         }
+                    } else {
+                        let mut units =
+                            Vec::with_capacity(vm.heap.str_utf16_len(ha).unwrap_or(0) + num_len);
+                        vm.heap.append_utf16_to(ha, &mut units);
+                        units.extend(num_buf[..num_len].iter().map(|&b| u16::from(b)));
+                        let h = match vm.heap.alloc_utf16_string_vec(units.clone()) {
+                            Err(EcmaError::OutOfMemory) => {
+                                vm.collect_garbage();
+                                vm.heap.alloc_utf16_string_vec(units)?
+                            }
+                            other => other?,
+                        };
+                        JsValue::from_handle(h)
                     }
                 } else if let (Some(ai), Some(hb)) = (va.as_int(), vb.as_handle())
                     && hb.kind() == crate::value::HeapKind::String
                 {
-                    use std::fmt::Write;
-                    let sb = vm.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
-                    let mut buf = String::with_capacity(sb.len() + 12);
-                    let _ = write!(&mut buf, "{ai}");
-                    buf.push_str(sb);
-                    match vm.heap.alloc_string(buf) {
-                        Err(EcmaError::OutOfMemory) => {
-                            vm.collect_garbage();
-                            let sb = vm.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
-                            let mut retry = String::with_capacity(sb.len() + 12);
-                            let _ = write!(&mut retry, "{ai}");
-                            retry.push_str(sb);
-                            vm.heap.alloc_string(retry)?
+                    if let Some((sb, _)) = vm.heap.flatten_string_info(hb) {
+                        use std::fmt::Write;
+                        let mut buf = String::with_capacity(sb.len() + 12);
+                        let _ = write!(&mut buf, "{ai}");
+                        buf.push_str(sb);
+                        match vm.heap.alloc_string(buf) {
+                            Err(EcmaError::OutOfMemory) => {
+                                vm.collect_garbage();
+                                let sb = vm.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
+                                let mut retry = String::with_capacity(sb.len() + 12);
+                                let _ = write!(&mut retry, "{ai}");
+                                retry.push_str(sb);
+                                vm.heap.alloc_string(retry)?
+                            }
+                            other => other?,
                         }
-                        other => other?,
+                    } else {
+                        let mut num_buf = [0u8; 12];
+                        let num_len = crate::vm::fmt_i32_to_stack(ai, &mut num_buf);
+                        let mut units =
+                            Vec::with_capacity(num_len + vm.heap.str_utf16_len(hb).unwrap_or(0));
+                        units.extend(num_buf[..num_len].iter().map(|&b| u16::from(b)));
+                        vm.heap.append_utf16_to(hb, &mut units);
+                        let h = match vm.heap.alloc_utf16_string_vec(units.clone()) {
+                            Err(EcmaError::OutOfMemory) => {
+                                vm.collect_garbage();
+                                vm.heap.alloc_utf16_string_vec(units)?
+                            }
+                            other => other?,
+                        };
+                        JsValue::from_handle(h)
                     }
                 } else {
                     vm.add_values(va, vb)?
@@ -3758,6 +3854,7 @@ pub extern "C" fn jit_array_push_one(ctx: *mut JitContext, arr_bits: u64, val_bi
         return fallback;
     };
     if h.kind() != crate::value::HeapKind::Array
+        || !vm.is_virtual_alloc_proto_clean()
         || (!vm.array_props.is_empty() && vm.array_props.contains_key(&h))
     {
         return fallback;
@@ -4828,7 +4925,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
 /// call (including re-entrant execution inside `execute_raw`). This holds while
 /// `Vm::jit_ctx_depth > 0` because every site that replaces or drops a
 /// `CompiledNativeFn` pushes the old `Arc` into `Vm::jit_retired_code`.
-#[inline]
+#[inline(always)]
 pub(crate) fn exec_compiled_raw(
     compiled_ptr: *const crate::jit::CompiledNativeFn,
     ctx: *mut JitContext,

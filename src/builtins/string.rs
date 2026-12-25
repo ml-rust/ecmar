@@ -1747,6 +1747,7 @@ fn attach_match_meta(
 }
 
 pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    vm.check_native_stack()?;
     if this.is_null() || this.is_undefined() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
@@ -1773,11 +1774,11 @@ pub(crate) fn str_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
 fn call_str_cb(
     vm: &mut Vm,
     cb: JsValue,
-    #[cfg(feature = "jit")] fast_cb: &mut Option<crate::vm::FastJsComparator>,
+    #[cfg(feature = "jit")] fast_cb: &mut Option<Box<crate::vm::FastJsComparator>>,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     #[cfg(feature = "jit")]
-    if let Some(fast) = fast_cb.as_mut() {
+    if let Some(fast) = fast_cb.as_deref_mut() {
         return vm.call_fast_callback(fast, cb, args);
     }
     vm.call_value(cb, JsValue::undefined(), args)

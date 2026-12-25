@@ -93,6 +93,8 @@ pub struct FuncDecl {
     pub is_arrow: bool,
     /// Whether the function is a concise method or accessor (non-constructor, no `.prototype`).
     pub is_method: bool,
+    /// Byte offset span `(start, end)` in the original source text (`(0, 0)` if synthetic).
+    pub source_span: (u32, u32),
 }
 
 /// Kind of method declared inside a `class` body.
@@ -154,6 +156,8 @@ pub struct ClassDecl {
     /// Source declaration order of static elements: `true` for the next static
     /// field in `fields`, `false` for the next block in `static_blocks`.
     pub static_order: Vec<bool>,
+    /// Byte offset span `(start, end)` in the original source text (`(0, 0)` if synthetic).
+    pub source_span: (u32, u32),
 }
 
 /// `case` or `default` clause inside a `switch` statement.
