@@ -3720,7 +3720,9 @@ impl Vm {
             crate::property::PropertyAttributes::new(true, true, !is_script),
         );
         for name in &meta.fn_names {
+            self.ensure_lazy_global(name)?;
             let existed_in_globals = self.cur_realm.globals.contains_key(name);
+            let existing_global_val = self.cur_realm.globals.get(name).copied();
             self.predeclare_script_var_name(name, &mut changed);
             if let Some(gt) = self.cur_realm.global_this.as_handle() {
                 match self.heap.get_property_descriptor(gt, name, &self.shapes) {
@@ -3738,6 +3740,15 @@ impl Vm {
                             gt,
                             name,
                             JsValue::undefined(),
+                            global_var_desc,
+                            &mut self.shapes,
+                        );
+                    }
+                    None if !matches!(name.as_str(), "NaN" | "Infinity" | "undefined") => {
+                        let _ = self.heap.define_property(
+                            gt,
+                            name,
+                            existing_global_val.unwrap_or_else(JsValue::undefined),
                             global_var_desc,
                             &mut self.shapes,
                         );

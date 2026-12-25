@@ -999,8 +999,12 @@ impl Vm {
                 {
                     return None;
                 }
-                if Some(start) == self.cur_realm.global_this.as_handle()
-                    && self.cur_realm.globals.contains_key(key)
+                if let Some(gt_realm) = self.realm_of_global_this(start)
+                    && let Some(state) = self.realm_state(gt_realm)
+                    && (state.globals.contains_key(key) || {
+                        let bit = Self::lazy_builtin_bit(key);
+                        bit != 0 && (state.lazy_builtins & bit) == 0
+                    })
                 {
                     return None;
                 }
@@ -1198,8 +1202,12 @@ impl Vm {
                 {
                     return true;
                 }
-                if Some(handle) == self.cur_realm.global_this.as_handle()
-                    && self.cur_realm.globals.contains_key(key)
+                if let Some(gt_realm) = self.realm_of_global_this(handle)
+                    && let Some(state) = self.realm_state(gt_realm)
+                    && (state.globals.contains_key(key) || {
+                        let bit = Self::lazy_builtin_bit(key);
+                        bit != 0 && (state.lazy_builtins & bit) == 0
+                    })
                 {
                     return true;
                 }

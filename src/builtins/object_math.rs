@@ -3172,8 +3172,10 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                     .map(std::borrow::Cow::into_owned)
                     .collect()
             };
-            if Some(h) == vm.cur_realm.global_this.as_handle() {
-                for k in vm.cur_realm.globals.keys() {
+            if let Some(gt_realm) = vm.realm_of_global_this(h)
+                && let Some(state) = vm.realm_state(gt_realm)
+            {
+                for k in state.globals.keys() {
                     if !Vm::is_symbol_key(k)
                         && !k.starts_with('\0')
                         && !keys.iter().any(|existing| existing == k)
@@ -3441,8 +3443,8 @@ fn get_own_descriptor_for(
             if let Some(found) = vm.heap.get_property_descriptor(target_h, key, &vm.shapes) {
                 return Ok(Some(found));
             }
-            if Some(target_h) == vm.cur_realm.global_this.as_handle()
-                && let Some(&val) = vm.cur_realm.globals.get(key)
+            if let Some(gt_realm) = vm.realm_of_global_this(target_h)
+                && let Some(&val) = vm.realm_state(gt_realm).and_then(|s| s.globals.get(key))
             {
                 let attrs = if matches!(key, "NaN" | "Infinity" | "undefined") {
                     PropertyAttributes::new(false, false, false)
@@ -3769,9 +3771,7 @@ fn obj_get_own_property_descriptors(
     match target_h.kind() {
         HeapKind::Object => {
             for key in all_own_string_keys(vm, target) {
-                if let Some((val, desc)) =
-                    vm.heap.get_property_descriptor(target_h, &key, &vm.shapes)
-                {
+                if let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? {
                     let desc_obj = build_property_descriptor(vm, val, desc)?;
                     let _ = vm.heap.define_property(
                         out,

@@ -2530,7 +2530,24 @@ impl Vm {
         key: Option<PropertyKey>,
     ) -> OwnPropLookup {
         match h.kind() {
-            HeapKind::Object => self.lookup_object_own_prop(h, key),
+            HeapKind::Object => {
+                let res = self.lookup_object_own_prop(h, key);
+                if !matches!(res, OwnPropLookup::Absent) {
+                    return res;
+                }
+                if let Some(gt_realm) = self.realm_of_global_this(h)
+                    && let Some(&val) = self
+                        .realm_state(gt_realm)
+                        .and_then(|s| s.globals.get(name))
+                {
+                    let writable = !matches!(name, "NaN" | "Infinity" | "undefined");
+                    return OwnPropLookup::Data {
+                        value: val,
+                        writable,
+                    };
+                }
+                OwnPropLookup::Absent
+            }
             HeapKind::Array => {
                 if name == "length" {
                     let bag_res = self.lookup_builtin_bag_own_prop(h, key);
@@ -2740,6 +2757,11 @@ impl Vm {
                 break;
             }
             guard += 1;
+            if h.kind() == HeapKind::Object
+                && let Some(gt_realm) = self.realm_of_global_this(h)
+            {
+                self.ensure_lazy_global_in_realm(gt_realm, name)?;
+            }
             match self.own_property_of_handle(h, name, key) {
                 OwnPropLookup::Data { value, .. } => return Ok(value),
                 OwnPropLookup::Accessor {
@@ -2905,7 +2927,7 @@ impl Vm {
     /// Returns `true` if `handle.[[Set]](name, ...)` is blocked by a non-writable
     /// own or inherited data property (or a virtual read-only global).
     pub(crate) fn is_non_writable_for_set(&self, handle: Handle, name: &str) -> bool {
-        if Some(handle) == self.cur_realm.global_this.as_handle()
+        if self.realm_of_global_this(handle).is_some()
             && matches!(name, "NaN" | "Infinity" | "undefined")
             && self
                 .heap
@@ -3441,6 +3463,31 @@ impl Vm {
                     Some(k) => k,
                     None => self.shapes.atoms.key(name),
                 };
+                if let Some(gt_realm) = self.realm_of_global_this(handle)
+                    && self
+                        .heap
+                        .get_own_property(handle, name, &self.shapes)
+                        .is_none()
+                    && self.heap.obj(handle).is_some_and(|o| o.extensible())
+                {
+                    self.ensure_lazy_global_in_realm(gt_realm, name)?;
+                    if self
+                        .realm_state(gt_realm)
+                        .is_some_and(|s| s.globals.contains_key(name))
+                    {
+                        let desc = crate::property::PropertyDescriptor::data(
+                            crate::property::PropertyAttributes::new(true, false, true),
+                        );
+                        let _ = self
+                            .heap
+                            .define_property_key(handle, key, val, desc, &mut self.shapes)?;
+                        if self.heap.obj(handle).is_some_and(|o| o.is_prototype()) {
+                            self.on_proto_mutated(handle);
+                        }
+                        self.sync_global_this_write(handle, name, val);
+                        return Ok(());
+                    }
+                }
                 let slot = self
                     .heap
                     .set_property_key(handle, key, val, &mut self.shapes)?;
@@ -5931,10 +5978,11 @@ impl Vm {
             }
             guard += 1;
             if h.kind() == HeapKind::Object
-                && Some(h) == self.cur_realm.global_this.as_handle()
-                && (self.cur_realm.globals.contains_key(key_str) || {
+                && let Some(gt_realm) = self.realm_of_global_this(h)
+                && let Some(state) = self.realm_state(gt_realm)
+                && (state.globals.contains_key(key_str) || {
                     let bit = Self::lazy_builtin_bit(key_str);
-                    bit != 0 && (self.cur_realm.lazy_builtins & bit) == 0
+                    bit != 0 && (state.lazy_builtins & bit) == 0
                 })
             {
                 return true;
