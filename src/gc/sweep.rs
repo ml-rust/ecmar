@@ -6,6 +6,8 @@
 //! ([`GcHost::needs_free_callback`]) and clears its header.
 
 use super::arena::Arena;
+#[cfg(feature = "ic-check")]
+use super::block::BLOCK_WORDS;
 use super::block::{BlockUse, SweepState, block_start};
 use super::collector::Gc;
 use super::header::{CellState, HEADER_WORDS, word0_flags, word0_kind, word0_state_bits};
@@ -17,6 +19,10 @@ use super::trace::GcHost;
 /// Number of newly emptied 16 KiB blocks kept warm (2 MiB) instead of calling `MADV_DONTNEED`.
 const WARM_EMPTY_RESERVE_BLOCKS: u32 = 128;
 
+/// Poison pattern written to freed cell payload words under `ic-check`.
+#[cfg(feature = "ic-check")]
+const IC_CHECK_POISON_WORD: u64 = 0xDEAD_BEEF_DEAD_C0DE;
+
 /// Reports the dead cell at `cell` if the host needs it, then clears its header.
 #[inline]
 fn release_cell<H: GcHost + ?Sized>(
@@ -25,6 +31,7 @@ fn release_cell<H: GcHost + ?Sized>(
     host: &mut H,
     cell: u32,
     word0: u64,
+    #[cfg(feature = "ic-check")] words: u32,
 ) {
     let kind = word0_kind(word0);
     let flags = word0_flags(word0);
@@ -34,6 +41,10 @@ fn release_cell<H: GcHost + ?Sized>(
     }
     arena.write(cell, 0, 0);
     arena.write(cell, 1, 0);
+    #[cfg(feature = "ic-check")]
+    for off in 1..words.min(4096) {
+        arena.write(cell, off, IC_CHECK_POISON_WORD);
+    }
     stats.cells_freed += 1;
 }
 
@@ -68,7 +79,15 @@ impl Gc {
                     if state == CellState::Free.bits() {
                         free += 1;
                     } else if state == CellState::New.bits() {
-                        release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
+                        release_cell(
+                            &mut self.arena,
+                            &mut self.stats,
+                            host,
+                            cell,
+                            word0,
+                            #[cfg(feature = "ic-check")]
+                            w,
+                        );
                         free += 1;
                     }
                     cell += w;
@@ -83,7 +102,15 @@ impl Gc {
                     if word0_state_bits(word0) == CellState::Free.bits() {
                         free += 1;
                     } else if !meta.is_granule_marked(g) {
-                        release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
+                        release_cell(
+                            &mut self.arena,
+                            &mut self.stats,
+                            host,
+                            cell,
+                            word0,
+                            #[cfg(feature = "ic-check")]
+                            w,
+                        );
                         free += 1;
                     }
                     cell += w;
@@ -207,7 +234,15 @@ impl Gc {
                 Collection::Full => !meta.is_marked(0),
             };
             if dead {
-                release_cell(&mut self.arena, &mut self.stats, host, cell, word0);
+                release_cell(
+                    &mut self.arena,
+                    &mut self.stats,
+                    host,
+                    cell,
+                    word0,
+                    #[cfg(feature = "ic-check")]
+                    blocks.saturating_mul(BLOCK_WORDS),
+                );
                 self.space.release_run(b, blocks);
                 if collection == Collection::Full {
                     self.pending_os_release.push((b, blocks));

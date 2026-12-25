@@ -555,6 +555,12 @@ pub struct JitHelpers {
         extern "C" fn(*mut JitContext, u32, u64, *mut u32, *mut u64, u32) -> u32,
     /// Coerces and concatenates `count` values at `args_ptr` into a single inline, flat, or UTF-16 string.
     pub concat_n: extern "C" fn(*mut JitContext, *const u64, u32, u32) -> u64,
+    /// Verifies a JIT/Baseline property IC hit against the uncached lookup.
+    #[cfg(feature = "ic-check")]
+    pub ic_check_prop_hit: extern "C" fn(*mut JitContext, u64, u32, u32, u32, u64, u32),
+    /// Verifies a JIT/Baseline global IC hit against the uncached lookup.
+    #[cfg(feature = "ic-check")]
+    pub ic_check_global_hit: extern "C" fn(*mut JitContext, u32, u32, u64, u32),
 }
 
 /// Shared immutable table of default VM runtime trampolines.
@@ -626,7 +632,96 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     materialize_iter: jit_materialize_iter,
     collection_iter_next: jit_collection_iter_next,
     concat_n: jit_concat_n,
+    #[cfg(feature = "ic-check")]
+    ic_check_prop_hit: jit_ic_check_prop_hit,
+    #[cfg(feature = "ic-check")]
+    ic_check_global_hit: jit_ic_check_global_hit,
 };
+
+/// Verifies a JIT or Baseline inline-cache property hit against the uncached lookup.
+#[cfg(feature = "ic-check")]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_ic_check_prop_hit(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    proto_id: u32,
+    name_idx: u32,
+    ic_idx: u32,
+    hit_bits: u64,
+    kind_code: u32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` and `vm` remain valid and exclusively borrowed for this synchronous call.
+    let (vm_ptr, ctx_proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+    if vm_ptr.is_null() {
+        return;
+    }
+    let effective_proto_id = if proto_id == u32::MAX {
+        ctx_proto_id
+    } else {
+        proto_id
+    };
+    let kind = match kind_code {
+        0 => "jit_own_ic",
+        1 => "jit_proto_ic",
+        2 => "baseline_own_ic",
+        3 => "baseline_proto_ic",
+        4 => "jit_runtime_ic",
+        _ => "jit_unknown_ic",
+    };
+    // SAFETY: `vm_ptr` is valid for the duration of the JIT frame.
+    let vm = unsafe { &*vm_ptr };
+    vm.ic_check_verify_prop_const(
+        JsValue::from_bits(obj_bits),
+        effective_proto_id,
+        name_idx,
+        ic_idx as u16,
+        JsValue::from_bits(hit_bits),
+        "GetPropIc",
+        kind,
+    );
+}
+
+/// Verifies a JIT or Baseline inline-cache global hit against the uncached lookup.
+#[cfg(feature = "ic-check")]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_ic_check_global_hit(
+    ctx: *mut JitContext,
+    proto_id: u32,
+    name_idx: u32,
+    hit_bits: u64,
+    kind_code: u32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` and `vm` remain valid and exclusively borrowed for this synchronous call.
+    let (vm_ptr, ctx_proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+    if vm_ptr.is_null() {
+        return;
+    }
+    let effective_proto_id = if proto_id == u32::MAX {
+        ctx_proto_id
+    } else {
+        proto_id
+    };
+    let kind = match kind_code {
+        0 => "jit_global_ic",
+        1 => "baseline_global_ic",
+        _ => "jit_unknown_global_ic",
+    };
+    // SAFETY: `vm_ptr` is valid for the duration of the JIT frame.
+    let vm = unsafe { &*vm_ptr };
+    vm.ic_check_verify_global_const(
+        effective_proto_id,
+        name_idx,
+        JsValue::from_bits(hit_bits),
+        "GetGlobal",
+        kind,
+    );
+}
 
 /// Coerces and concatenates `count` values at `args_ptr` into a single inline, flat, or UTF-16 string.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]

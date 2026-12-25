@@ -10979,6 +10979,457 @@ impl Vm {
     }
 }
 
+#[cfg(feature = "ic-check")]
+impl Vm {
+    const IC_CHECK_POISON_WORD: u64 = 0xDEAD_BEEF_DEAD_C0DE;
+
+    #[inline]
+    fn ic_check_is_dangling(&self, val: JsValue) -> bool {
+        let Some(h) = val.as_handle() else {
+            return false;
+        };
+        let cell = h.index();
+        if !self.heap.is_cell_allocated(cell) {
+            return true;
+        }
+        self.heap.arena().read(cell, 1) == Self::IC_CHECK_POISON_WORD
+    }
+
+    #[inline]
+    fn ic_check_values_match(a: JsValue, b: JsValue) -> bool {
+        if a.to_bits() == b.to_bits() {
+            return true;
+        }
+        matches!((a.as_number(), b.as_number()), (Some(x), Some(y)) if x.is_nan() && y.is_nan())
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn ic_check_abort(
+        &self,
+        reason: &str,
+        site: (u32, u16),
+        op: &str,
+        cache_kind: &str,
+        name: &str,
+        hit_val: JsValue,
+        expected: JsValue,
+    ) -> ! {
+        let (proto_id, ic_idx) = site;
+        let fn_name = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.name.as_deref())
+            .unwrap_or("<anonymous>");
+        let hit_fmt = if self.ic_check_is_dangling(hit_val) {
+            "<DANGLING>".to_owned()
+        } else {
+            self.format_value(hit_val)
+        };
+        let exp_fmt = if self.ic_check_is_dangling(expected) {
+            "<DANGLING>".to_owned()
+        } else {
+            self.format_value(expected)
+        };
+        eprintln!(
+            "[ic-check] {reason} fn={fn_name} (proto={proto_id}, ic={ic_idx}) op={op} cache={cache_kind} prop={name:?} gc_minor={} gc_full={} hit={hit_fmt} (0x{:016x}) expected={exp_fmt} (0x{:016x})",
+            self.stats.gc_minor_count,
+            self.stats.gc_full_count,
+            hit_val.to_bits(),
+            expected.to_bits(),
+        );
+        std::process::abort();
+    }
+
+    /// Verifies a property inline-cache hit against a read-only walk of `obj` and its prototype chain.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ic_check_verify_prop(
+        &self,
+        obj: JsValue,
+        name: &str,
+        hit_val: JsValue,
+        proto_id: u32,
+        ic_idx: u16,
+        op: &str,
+        cache_kind: &str,
+    ) {
+        let site = (proto_id, ic_idx);
+        if self.ic_check_is_dangling(obj) {
+            self.ic_check_abort("DANGLING_HANDLE", site, op, cache_kind, name, hit_val, obj);
+        }
+        if self.ic_check_is_dangling(hit_val) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                op,
+                cache_kind,
+                name,
+                hit_val,
+                JsValue::undefined(),
+            );
+        }
+        let Some(start) = obj.as_handle() else {
+            return;
+        };
+        if start.kind() == HeapKind::Proxy {
+            self.ic_check_abort(
+                "MISMATCH_PROXY",
+                site,
+                op,
+                cache_kind,
+                name,
+                hit_val,
+                JsValue::undefined(),
+            );
+        }
+        let mut cur = Some(start);
+        for _ in 0..64 {
+            let Some(handle) = cur else {
+                let expected = JsValue::undefined();
+                if !Self::ic_check_values_match(hit_val, expected) {
+                    self.ic_check_abort("MISMATCH", site, op, cache_kind, name, hit_val, expected);
+                }
+                return;
+            };
+            if !self.heap.is_cell_allocated(handle.index())
+                || self.heap.arena().read(handle.index(), 1) == Self::IC_CHECK_POISON_WORD
+            {
+                self.ic_check_abort(
+                    "DANGLING_HANDLE",
+                    site,
+                    op,
+                    cache_kind,
+                    name,
+                    hit_val,
+                    JsValue::from_handle(handle),
+                );
+            }
+            match handle.kind() {
+                HeapKind::Object => {
+                    let Some(o) = self.heap.obj(handle) else {
+                        return;
+                    };
+                    let key = self.shapes.atoms.lookup_key(name);
+                    if o.is_dict() {
+                        if let Some(d) = o.dict()
+                            && let Some(k) = key
+                            && let Some(idx) = d.get_index(k)
+                            && let Some((_, val, desc)) = d.entries.get(idx)
+                        {
+                            if matches!(
+                                desc,
+                                Some(pd) if matches!(pd.kind, crate::property::PropertyKind::Accessor { .. })
+                            ) {
+                                self.ic_check_abort(
+                                    "MISMATCH_ACCESSOR",
+                                    site,
+                                    op,
+                                    cache_kind,
+                                    name,
+                                    hit_val,
+                                    JsValue::undefined(),
+                                );
+                            }
+                            if !Self::ic_check_values_match(hit_val, *val) {
+                                self.ic_check_abort(
+                                    "MISMATCH", site, op, cache_kind, name, hit_val, *val,
+                                );
+                            }
+                            return;
+                        }
+                    } else if let Some(k) = key
+                        && let Some(slot) = self.shapes.lookup_key(o.shape(), k)
+                    {
+                        if o.shape().has_accessor()
+                            && self.shapes.slot_attrs(o.shape(), slot).is_accessor()
+                        {
+                            self.ic_check_abort(
+                                "MISMATCH_ACCESSOR",
+                                site,
+                                op,
+                                cache_kind,
+                                name,
+                                hit_val,
+                                JsValue::undefined(),
+                            );
+                        }
+                        let expected = self
+                            .heap
+                            .get_object_slot(handle, slot)
+                            .unwrap_or_else(JsValue::undefined);
+                        if !Self::ic_check_values_match(hit_val, expected) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, expected,
+                            );
+                        }
+                        return;
+                    }
+                    if let Some(gt_realm) = self.realm_of_global_this(handle)
+                        && let Some(&gval) =
+                            self.realm_state(gt_realm).and_then(|s| s.globals.get(name))
+                    {
+                        if !Self::ic_check_values_match(hit_val, gval) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, gval,
+                            );
+                        }
+                        return;
+                    }
+                    cur = o.proto();
+                }
+                HeapKind::Array => {
+                    if name == "length" {
+                        let expected = Self::number_to_value(self.array_logical_len(handle) as f64);
+                        if !Self::ic_check_values_match(hit_val, expected) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, expected,
+                            );
+                        }
+                        return;
+                    }
+                    if let Some(m) = self.get_regexp_match(handle)
+                        && let Some(expected) =
+                            ArrayPropBag::regexp_prop(m.index, m.input, m.groups, name)
+                    {
+                        if !Self::ic_check_values_match(hit_val, expected) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, expected,
+                            );
+                        }
+                        return;
+                    }
+                    if self.array_props_len > 0
+                        && let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&handle).copied()
+                        && let Some((val, desc)) =
+                            self.heap.get_property_descriptor(bag, name, &self.shapes)
+                    {
+                        if matches!(desc.kind, crate::property::PropertyKind::Accessor { .. }) {
+                            self.ic_check_abort(
+                                "MISMATCH_ACCESSOR",
+                                site,
+                                op,
+                                cache_kind,
+                                name,
+                                hit_val,
+                                JsValue::undefined(),
+                            );
+                        }
+                        if !Self::ic_check_values_match(hit_val, val) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, val,
+                            );
+                        }
+                        return;
+                    }
+                    if let Some(idx) = crate::atom::parse_array_index(name)
+                        && let Some(a) = self.heap.array(handle)
+                        && let Some(expected) =
+                            a.get(idx as usize).copied().filter(|v| !v.is_empty())
+                    {
+                        if !Self::ic_check_values_match(hit_val, expected) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, expected,
+                            );
+                        }
+                        return;
+                    }
+                    cur = self.effective_builtin_proto(handle, self.cur_realm.array_proto);
+                }
+                HeapKind::Function => {
+                    let Some(fn_view) = self.heap.func(handle) else {
+                        return;
+                    };
+                    if let Some(bag) = fn_view.props()
+                        && let Some((val, desc)) =
+                            self.heap.get_property_descriptor(bag, name, &self.shapes)
+                    {
+                        if matches!(desc.kind, crate::property::PropertyKind::Accessor { .. }) {
+                            self.ic_check_abort(
+                                "MISMATCH_ACCESSOR",
+                                site,
+                                op,
+                                cache_kind,
+                                name,
+                                hit_val,
+                                JsValue::undefined(),
+                            );
+                        }
+                        if !Self::ic_check_values_match(hit_val, val) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, val,
+                            );
+                        }
+                        return;
+                    }
+                    if matches!(
+                        name,
+                        "length" | "name" | "prototype" | "arguments" | "caller"
+                    ) {
+                        return;
+                    }
+                    cur = fn_view.proto().or(self.cur_realm.function_proto);
+                }
+                HeapKind::String => {
+                    if name == "length" {
+                        let len = self.heap.str_utf16_len(handle).unwrap_or(0);
+                        let expected = JsValue::from_int(len as i32);
+                        if !Self::ic_check_values_match(hit_val, expected) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, expected,
+                            );
+                        }
+                        return;
+                    }
+                    if crate::atom::parse_array_index(name).is_some() {
+                        return;
+                    }
+                    cur = self.cur_realm.string_proto;
+                }
+                HeapKind::Proxy => {
+                    self.ic_check_abort(
+                        "MISMATCH_PROXY",
+                        site,
+                        op,
+                        cache_kind,
+                        name,
+                        hit_val,
+                        JsValue::undefined(),
+                    );
+                }
+                _ => {
+                    if self.array_props_len > 0
+                        && let Some(ArrayPropBag::Obj(bag)) = self.array_props.get(&handle).copied()
+                        && let Some((val, desc)) =
+                            self.heap.get_property_descriptor(bag, name, &self.shapes)
+                    {
+                        if matches!(desc.kind, crate::property::PropertyKind::Accessor { .. }) {
+                            self.ic_check_abort(
+                                "MISMATCH_ACCESSOR",
+                                site,
+                                op,
+                                cache_kind,
+                                name,
+                                hit_val,
+                                JsValue::undefined(),
+                            );
+                        }
+                        if !Self::ic_check_values_match(hit_val, val) {
+                            self.ic_check_abort(
+                                "MISMATCH", site, op, cache_kind, name, hit_val, val,
+                            );
+                        }
+                        return;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Verifies a property inline-cache hit where the property name comes from `proto_id`'s constant pool.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ic_check_verify_prop_const(
+        &self,
+        obj: JsValue,
+        proto_id: u32,
+        name_idx: u32,
+        ic_idx: u16,
+        hit_val: JsValue,
+        op: &str,
+        cache_kind: &str,
+    ) {
+        let Some(name) = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.constants.get(name_idx as usize))
+            .and_then(|c| match c {
+                Constant::String(s) => Some(s.as_ref()),
+                Constant::Utf16String(_) | Constant::Number(_) | Constant::BigInt(_) => None,
+            })
+        else {
+            return;
+        };
+        self.ic_check_verify_prop(obj, name, hit_val, proto_id, ic_idx, op, cache_kind);
+    }
+
+    /// Verifies a `GetGlobal` inline-cache hit against the realm's global binding and `globalThis`.
+    pub(crate) fn ic_check_verify_global_const(
+        &self,
+        proto_id: u32,
+        name_idx: u32,
+        hit_val: JsValue,
+        op: &str,
+        cache_kind: &str,
+    ) {
+        let site = (proto_id, u16::MAX);
+        if self.ic_check_is_dangling(hit_val) {
+            self.ic_check_abort(
+                "DANGLING_HANDLE",
+                site,
+                op,
+                cache_kind,
+                "<global>",
+                hit_val,
+                JsValue::undefined(),
+            );
+        }
+        let Some(name) = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.constants.get(name_idx as usize))
+            .and_then(|c| match c {
+                Constant::String(s) => Some(s.as_ref()),
+                Constant::Utf16String(_) | Constant::Number(_) | Constant::BigInt(_) => None,
+            })
+        else {
+            return;
+        };
+        if !self.is_cacheable_plain_global(name) {
+            self.ic_check_abort(
+                "MISMATCH_NON_CACHEABLE_GLOBAL",
+                site,
+                op,
+                cache_kind,
+                name,
+                hit_val,
+                JsValue::undefined(),
+            );
+        }
+        if let Some(gt) = self.cur_realm.global_this.as_handle()
+            && let Some((gt_val, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
+        {
+            if matches!(desc.kind, crate::property::PropertyKind::Accessor { .. }) {
+                self.ic_check_abort(
+                    "MISMATCH_ACCESSOR",
+                    site,
+                    op,
+                    cache_kind,
+                    name,
+                    hit_val,
+                    JsValue::undefined(),
+                );
+            }
+            if !Self::ic_check_values_match(hit_val, gt_val) {
+                self.ic_check_abort("MISMATCH", site, op, cache_kind, name, hit_val, gt_val);
+            }
+        }
+        let Some(expected) = self.cur_realm.globals.get(name).copied() else {
+            self.ic_check_abort(
+                "MISMATCH_MISSING_GLOBAL",
+                site,
+                op,
+                cache_kind,
+                name,
+                hit_val,
+                JsValue::undefined(),
+            );
+        };
+        if !Self::ic_check_values_match(hit_val, expected) {
+            self.ic_check_abort("MISMATCH", site, op, cache_kind, name, hit_val, expected);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1406,6 +1406,16 @@ impl Vm {
                                     self.mark_proto_ic_young(proto_id);
                                 }
                             }
+                            #[cfg(feature = "ic-check")]
+                            self.ic_check_verify_prop(
+                                obj,
+                                name,
+                                val,
+                                proto_id,
+                                ic_idx,
+                                "GetPropIc",
+                                "dict_ic",
+                            );
                             return Ok(val);
                         }
                         return self.read_object_slot(handle, slot, obj);
@@ -1419,7 +1429,20 @@ impl Vm {
                         .and_then(|ic| ic.lookup(shape))
                     {
                         self.stats.ic_hits += 1;
-                        return self.read_object_slot(handle, slot, obj);
+                        let res = self.read_object_slot(handle, slot, obj);
+                        #[cfg(feature = "ic-check")]
+                        if let Ok(val) = res {
+                            self.ic_check_verify_prop(
+                                obj,
+                                name,
+                                val,
+                                proto_id,
+                                ic_idx,
+                                "GetPropIc",
+                                "own_ic",
+                            );
+                        }
+                        return res;
                     }
                     // Fast path: check inline cache for prototype getter hit.
                     if let Some(res) = self.try_hit_proto_accessor_ic(handle, obj, proto_id, ic_idx)
@@ -1428,6 +1451,16 @@ impl Vm {
                     }
                     // Fast path: check inline cache for prototype data property hit.
                     if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        #[cfg(feature = "ic-check")]
+                        self.ic_check_verify_prop(
+                            obj,
+                            name,
+                            val,
+                            proto_id,
+                            ic_idx,
+                            "GetPropIc",
+                            "proto_data_ic",
+                        );
                         return Ok(val);
                     }
                     self.stats.ic_misses += 1;
@@ -1522,6 +1555,16 @@ impl Vm {
                         return res;
                     }
                     if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                        #[cfg(feature = "ic-check")]
+                        self.ic_check_verify_prop(
+                            obj,
+                            name,
+                            val,
+                            proto_id,
+                            ic_idx,
+                            "GetPropIc",
+                            "array_proto_data_ic",
+                        );
                         return Ok(val);
                     }
                     self.record_proto_ic(
@@ -1559,6 +1602,16 @@ impl Vm {
                     return res;
                 }
                 if let Some(val) = self.try_hit_proto_data_ic(handle, proto_id, ic_idx) {
+                    #[cfg(feature = "ic-check")]
+                    self.ic_check_verify_prop(
+                        obj,
+                        name,
+                        val,
+                        proto_id,
+                        ic_idx,
+                        "GetPropIc",
+                        "string_proto_data_ic",
+                    );
                     return Ok(val);
                 }
                 self.record_proto_ic(

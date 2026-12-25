@@ -1295,6 +1295,10 @@ struct HelperSigs {
     materialize_iter: SigRef,
     collection_iter_next: SigRef,
     concat_n: SigRef,
+    #[cfg(feature = "ic-check")]
+    ic_check_prop_hit: SigRef,
+    #[cfg(feature = "ic-check")]
+    ic_check_global_hit: SigRef,
 }
 
 impl HelperSigs {
@@ -1524,6 +1528,24 @@ impl HelperSigs {
             context_op: builder.import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I32)),
             make_closure: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             load_new_target: builder.import_signature(mk(&[ptr_ty], types::I64)),
+            #[cfg(feature = "ic-check")]
+            ic_check_prop_hit: builder.import_signature(mk_void(&[
+                ptr_ty,
+                types::I64,
+                types::I32,
+                types::I32,
+                types::I32,
+                types::I64,
+                types::I32,
+            ])),
+            #[cfg(feature = "ic-check")]
+            ic_check_global_hit: builder.import_signature(mk_void(&[
+                ptr_ty,
+                types::I32,
+                types::I32,
+                types::I64,
+                types::I32,
+            ])),
         }
     }
 }
@@ -6341,6 +6363,51 @@ fn emit_typeof(
     Some(false)
 }
 
+#[cfg(feature = "ic-check")]
+fn emit_ic_check_global_hit(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    name_idx: u16,
+    hit_val: Value,
+) {
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, ic_check_global_hit));
+    let proto_v = builder
+        .ins()
+        .iconst(types::I32, i64::from(state.caller_proto_id));
+    let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+    let kind_v = builder.ins().iconst(types::I32, 0);
+    builder.ins().call_indirect(
+        state.sigs.ic_check_global_hit,
+        fn_ptr,
+        &[state.ctx_ptr, proto_v, name_v, hit_val, kind_v],
+    );
+}
+
+#[cfg(feature = "ic-check")]
+#[allow(clippy::too_many_arguments)]
+fn emit_ic_check_prop_hit(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    obj_v: Value,
+    name_idx: u16,
+    ic_idx: u16,
+    hit_val: Value,
+    kind_code: u32,
+) {
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, ic_check_prop_hit));
+    let proto_v = builder
+        .ins()
+        .iconst(types::I32, i64::from(state.caller_proto_id));
+    let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+    let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
+    let kind_v = builder.ins().iconst(types::I32, i64::from(kind_code));
+    builder.ins().call_indirect(
+        state.sigs.ic_check_prop_hit,
+        fn_ptr,
+        &[state.ctx_ptr, obj_v, proto_v, name_v, ic_v, hit_val, kind_v],
+    );
+}
+
 fn emit_get_global(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -6422,6 +6489,8 @@ fn emit_get_global(
         slot_ptr,
         (offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, value)) as i32,
     );
+    #[cfg(feature = "ic-check")]
+    emit_ic_check_global_hit(builder, state, name_idx, cached_val0);
     builder.def_var(state.tmp_i64, cached_val0);
     builder.ins().jump(done_block, &[]);
 
@@ -6432,6 +6501,8 @@ fn emit_get_global(
         slot_ptr,
         (offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, value)) as i32,
     );
+    #[cfg(feature = "ic-check")]
+    emit_ic_check_global_hit(builder, state, name_idx, cached_val1);
     builder.def_var(state.tmp_i64, cached_val1);
     builder.ins().jump(done_block, &[]);
 
@@ -11237,6 +11308,8 @@ fn emit_get_prop(
                 fact.hdr_ptr,
                 (16 + entry.slot * 8) as i32,
             );
+            #[cfg(feature = "ic-check")]
+            emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 0);
             state.bump_ic_hit(builder);
             state.write_reg(builder, dst, val, pc + 1)?;
             return Some(false);
@@ -11259,6 +11332,8 @@ fn emit_get_prop(
             builder.switch_to_block(miss_block);
             state.jump_deopt(builder, pc);
             builder.switch_to_block(hit_cont);
+            #[cfg(feature = "ic-check")]
+            emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 0);
             state.bump_ic_hit(builder);
             state.write_reg(builder, dst, val, pc + 1)?;
             return Some(false);
@@ -11312,6 +11387,8 @@ fn emit_get_prop(
         state.jump_deopt(builder, pc);
 
         builder.switch_to_block(hit_cont);
+        #[cfg(feature = "ic-check")]
+        emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 0);
         state.record_shape_fact(
             obj_v,
             KnownObjFact {
@@ -11374,6 +11451,8 @@ fn emit_get_prop(
         let val = builder
             .ins()
             .load(types::I64, MemFlagsData::trusted(), entries_ptr, byte_off);
+        #[cfg(feature = "ic-check")]
+        emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 0);
         state.bump_ic_hit(builder);
         builder.ins().jump(done_block, &[BlockArg::Value(val)]);
 
@@ -11421,6 +11500,8 @@ fn emit_get_prop(
             let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
             let hit_val =
                 emit_mega_prop_get(builder, state, obj_hdr, obj_shape, atom_v, slow_block);
+            #[cfg(feature = "ic-check")]
+            emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, hit_val, 0);
             state.bump_ic_hit(builder);
             builder.ins().jump(done_block, &[BlockArg::Value(hit_val)]);
 
@@ -11656,6 +11737,8 @@ fn emit_get_prop(
             let val = builder
                 .ins()
                 .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+            #[cfg(feature = "ic-check")]
+            emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 0);
             state.bump_ic_hit(builder);
             builder.def_var(state.tmp_i64, val);
             builder.ins().jump(done_block, &[]);
@@ -11841,6 +11924,8 @@ fn emit_get_prop(
                     builder
                         .ins()
                         .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+                #[cfg(feature = "ic-check")]
+                emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, loaded_val, 1);
                 state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, loaded_val);
                 builder.ins().jump(done_block, &[]);
@@ -12175,6 +12260,8 @@ fn emit_get_prop(
 
                 builder.switch_to_block(loaded_blk);
                 let val = builder.block_params(loaded_blk)[0];
+                #[cfg(feature = "ic-check")]
+                emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 1);
                 state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, val);
                 builder.ins().jump(done_block, &[]);
@@ -12523,6 +12610,8 @@ fn emit_get_prop(
                 builder
                     .ins()
                     .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+            #[cfg(feature = "ic-check")]
+            emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, loaded_val, 0);
             state.bump_ic_hit(builder);
             builder.def_var(state.tmp_i64, loaded_val);
             builder.ins().jump(done_block, &[]);
@@ -12783,6 +12872,8 @@ fn emit_get_prop(
 
             builder.switch_to_block(loaded_blk);
             let val = builder.block_params(loaded_blk)[0];
+            #[cfg(feature = "ic-check")]
+            emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 1);
             state.bump_ic_hit(builder);
             builder.def_var(state.tmp_i64, val);
             builder.ins().jump(done_block, &[]);
@@ -12842,6 +12933,8 @@ fn emit_get_prop(
                     builder
                         .ins()
                         .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+                #[cfg(feature = "ic-check")]
+                emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 1);
                 state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, val);
                 builder.ins().jump(done_block, &[]);
@@ -12914,6 +13007,8 @@ fn emit_get_prop(
             let val = builder
                 .ins()
                 .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+            #[cfg(feature = "ic-check")]
+            emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, val, 1);
             state.bump_ic_hit(builder);
             builder.def_var(state.tmp_i64, val);
             builder.ins().jump(done_block, &[]);
@@ -12940,6 +13035,8 @@ fn emit_get_prop(
         let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
         let mega_val =
             emit_mega_prop_get(builder, state, obj_hdr, obj_shape, atom_v, mega_miss_blk);
+        #[cfg(feature = "ic-check")]
+        emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, mega_val, 0);
         state.bump_ic_hit(builder);
         builder.def_var(state.tmp_i64, mega_val);
         builder.ins().jump(done_block, &[]);

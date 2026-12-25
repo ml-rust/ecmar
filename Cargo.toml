@@ -15,6 +15,7 @@ include = ["src/**", "tests/**", "examples/**", "CRATE.md", "LICENSE", "SECURITY
 [features]
 default = []
 gc-verify-edges = []
+ic-check = []
 jit = [
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",

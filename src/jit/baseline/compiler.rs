@@ -323,6 +323,10 @@ mod x86_64_impl {
     const OFF_STR_EQ: i32 = offset_of!(JitHelpers, str_eq) as i32;
     const OFF_BARRIER_CELL: i32 = offset_of!(JitHelpers, barrier_cell) as i32;
     const OFF_INSTANCEOF: i32 = offset_of!(JitHelpers, instanceof) as i32;
+    #[cfg(feature = "ic-check")]
+    const OFF_IC_CHECK_PROP_HIT: i32 = offset_of!(JitHelpers, ic_check_prop_hit) as i32;
+    #[cfg(feature = "ic-check")]
+    const OFF_IC_CHECK_GLOBAL_HIT: i32 = offset_of!(JitHelpers, ic_check_global_hit) as i32;
 
     const OFF_GIC_E0_EPOCH: i32 =
         (offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, epoch)) as i32;
@@ -1148,6 +1152,33 @@ mod x86_64_impl {
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
+        #[cfg(feature = "ic-check")]
+        fn emit_ic_check_global_hit(&mut self, name_idx: u16) {
+            self.a.mov_rr(Reg::Rcx, Reg::Rax);
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rm32(Reg::Rsi, CTX, OFF_PROTO_ID);
+            self.a.mov_ri32(Reg::Rdx, u32::from(name_idx));
+            self.a.mov_ri32(Reg::R8, 1);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_IC_CHECK_GLOBAL_HIT);
+            self.a.call_r(Reg::Rax);
+        }
+
+        #[cfg(feature = "ic-check")]
+        fn emit_ic_check_prop_hit(&mut self, obj: u16, name_idx: u16, ic_idx: u16, kind_code: u32) {
+            self.a.mov_rr(Reg::R9, Reg::Rax);
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(obj));
+            self.a.mov_rm32(Reg::Rdx, CTX, OFF_PROTO_ID);
+            self.a.mov_ri32(Reg::Rcx, u32::from(name_idx));
+            self.a.mov_ri32(Reg::R8, u32::from(ic_idx));
+            self.a.mov_ri32(Reg::R10, kind_code);
+            self.a.mov_mr(Reg::Rsp, 0, Reg::R10);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, OFF_IC_CHECK_PROP_HIT);
+            self.a.call_r(Reg::Rax);
+        }
+
         fn emit_get_global(&mut self, proto: &FunctionProto, pc: u32, dst: u16, name_idx: u16) {
             self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_LEN);
             self.a.mov_ri32(Reg::Rcx, u32::from(name_idx));
@@ -1174,6 +1205,8 @@ mod x86_64_impl {
             self.a
                 .mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_E1_VALUE);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            #[cfg(feature = "ic-check")]
+            self.emit_ic_check_global_hit(name_idx);
             let j_done1 = self.a.jmp_rel32();
 
             let hit0_pos = self.a.pos();
@@ -1181,6 +1214,8 @@ mod x86_64_impl {
             self.a
                 .mov_rm(Reg::Rax, Reg::Rax, byte_off + OFF_GIC_E0_VALUE);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            #[cfg(feature = "ic-check")]
+            self.emit_ic_check_global_hit(name_idx);
             let j_done = self.a.jmp_rel32();
 
             let slow_pos = self.a.pos();
@@ -1254,6 +1289,8 @@ mod x86_64_impl {
                 let off = ARENA_OBJ_INLINE_SLOTS + (entry.slot as i32) * 8;
                 self.a.mov_rm(Reg::Rax, Reg::Rdx, off);
                 self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                #[cfg(feature = "ic-check")]
+                self.emit_ic_check_prop_hit(obj, name_idx, ic_idx, 2);
                 emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
                 j_done = Some(self.a.jmp_rel32());
             }

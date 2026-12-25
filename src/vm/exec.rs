@@ -2263,6 +2263,14 @@ impl Vm {
                             }
                         });
                     let res = if let Some(v) = cached {
+                        #[cfg(feature = "ic-check")]
+                        self.ic_check_verify_global_const(
+                            proto_id,
+                            u32::from(name_idx),
+                            v,
+                            "GetGlobal",
+                            "interp_global_ic",
+                        );
                         Ok(v)
                     } else {
                         let name_owned = constants
@@ -2353,6 +2361,16 @@ impl Vm {
                         .copied()
                         .unwrap_or_else(JsValue::undefined);
                     if let Some(val) = self.try_get_prop_ic_fast(receiver, proto_id, ic_idx) {
+                        #[cfg(feature = "ic-check")]
+                        self.ic_check_verify_prop_const(
+                            receiver,
+                            proto_id,
+                            u32::from(name_idx),
+                            ic_idx,
+                            val,
+                            "GetPropIc",
+                            "interp_fast_ic",
+                        );
                         if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
                         {
                             *slot = val;
