@@ -53,6 +53,8 @@ mod arena_store;
 /// Arena words of an ordinary object cell, read by JIT inline allocation.
 #[cfg(feature = "jit")]
 pub(crate) const OBJ_CELL_WORDS: u32 = arena_store::OBJ_CELL_WORDS;
+#[cfg(feature = "jit")]
+pub(crate) use arena_store::TA_FLAG_WRITABLE;
 mod fn_cell;
 #[cfg(feature = "jit")]
 pub(crate) use fn_cell::{
@@ -2058,6 +2060,28 @@ pub(crate) const GEN_YOUNG: u8 = 0;
 #[cfg(feature = "jit")]
 pub(crate) const GEN_OLD: u8 = 1;
 
+/// Cached `word1.proto` cell indices for built-in instances allocated in the current realm.
+/// Updated from `RealmState` whenever a prototype is created or the active realm switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DefaultProtos {
+    pub(crate) array: u32,
+    pub(crate) promise: u32,
+    pub(crate) map: u32,
+    pub(crate) set: u32,
+    pub(crate) typed_array: u32,
+    pub(crate) typed_array_protos: [u32; 12],
+    pub(crate) regexp: u32,
+    pub(crate) generator: u32,
+    pub(crate) async_generator: u32,
+    pub(crate) weak_map: u32,
+    pub(crate) weak_set: u32,
+    pub(crate) weak_ref: u32,
+    pub(crate) finalization_registry: u32,
+    pub(crate) data_view: u32,
+    pub(crate) array_buffer: u32,
+    pub(crate) shared_array_buffer: u32,
+}
+
 /// Bounded generational mark-sweep heap for ECMAScript objects and captured-variable contexts.
 #[derive(Debug)]
 pub struct Heap {
@@ -2078,10 +2102,9 @@ pub struct Heap {
     /// Tracked `(backing_buffer, cell)` entries for `TypedArray` arena cells so
     /// buffer detach/resize can sync inline headers in O(# live TypedArrays).
     ta_cells: Vec<(Handle, u32)>,
-    /// Currently active realm (`RealmId::ROOT` unless `Vm::switch_realm` switched it).
-    /// Non-root built-in allocations record this in `tables.cell_realms` and set
-    /// `FAST_META_SLOW` so prototype lookups and ICs resolve against the creating realm.
-    current_realm: crate::vm::RealmId,
+    /// Cached `word1.proto` cell indices for built-in instances allocated in the current realm.
+    /// Updated from `RealmState` whenever a prototype is created or the active realm switches.
+    default_protos: DefaultProtos,
     /// Test-only countdown: when `Some(1)`, the next `check_budget` call returns `OutOfMemory`.
     #[cfg(test)]
     fail_check_budget_after: std::cell::Cell<Option<usize>>,
@@ -2113,7 +2136,7 @@ impl Heap {
             full_gc_runs: 0,
             minor_gc_runs: 0,
             ta_cells: Vec::new(),
-            current_realm: crate::vm::RealmId::ROOT,
+            default_protos: DefaultProtos::default(),
             #[cfg(test)]
             fail_check_budget_after: std::cell::Cell::new(None),
         }
@@ -2301,39 +2324,22 @@ impl Heap {
         }
     }
 
-    /// Synchronizes the heap's active realm with `Vm::current_realm`.
+    /// Updates the cached default prototype cell indices used when allocating built-in instances.
     #[inline]
-    pub(crate) fn set_current_realm(&mut self, realm: crate::vm::RealmId) {
-        self.current_realm = realm;
+    pub(crate) fn set_default_protos(&mut self, protos: DefaultProtos) {
+        self.default_protos = protos;
     }
 
-    /// Returns the creating realm recorded for `handle`, or `RealmId::ROOT`.
+    /// Reads the raw `Header::proto` cell index (`0` when unset or `null`).
     #[inline]
-    pub(crate) fn cell_realm(&self, handle: Handle) -> crate::vm::RealmId {
-        if self.tables.cell_realms.is_empty() {
-            return crate::vm::RealmId::ROOT;
-        }
-        self.tables
-            .cell_realms
-            .get(&handle.index())
-            .copied()
-            .unwrap_or(crate::vm::RealmId::ROOT)
+    pub(crate) fn cell_proto_index(&self, handle: Handle) -> u32 {
+        self.gc.proto(handle.index())
     }
 
-    /// Returns `true` when `cell` was allocated in a non-root realm.
+    /// Updates a cell's `Header::proto` field with the GC write barrier.
     #[inline]
-    fn is_non_root_cell(&self, cell: u32) -> bool {
-        !self.tables.cell_realms.is_empty() && self.tables.cell_realms.contains_key(&cell)
-    }
-
-    /// Records `self.current_realm` on a freshly allocated non-root built-in cell
-    /// and sets `FAST_META_SLOW` so JIT proto-IC fast paths bail out to the slow path.
-    #[inline]
-    fn record_cell_realm(&mut self, cell: u32) {
-        self.gc
-            .set_flags(cell, self.gc.flags(cell).with(CellFlags::HAS_SPARSE_DATA));
-        self.tables.cell_realms.insert(cell, self.current_realm);
-        self.gc.set_shape(cell, FAST_META_SLOW);
+    pub(crate) fn set_cell_proto(&mut self, handle: Handle, proto: Option<Handle>) {
+        self.gc.set_proto(handle.index(), proto.map_or(0, Handle::index));
     }
 
     /// Restores an array cell's shape word from `FAST_META_SLOW` back to `FAST_META_ARRAY`
@@ -2344,9 +2350,6 @@ impl Heap {
             return;
         }
         let cell = handle.index();
-        if self.is_non_root_cell(cell) {
-            return;
-        }
         if !self.gc.is_allocated(cell) || self.gc.shape(cell) != FAST_META_SLOW {
             return;
         }
@@ -2373,9 +2376,6 @@ impl Heap {
             return;
         }
         let cell = handle.index();
-        if self.is_non_root_cell(cell) {
-            return;
-        }
         if self.gc.is_allocated(cell) && self.gc.shape(cell) == FAST_META_SLOW {
             self.gc.set_shape(cell, 0);
         }
@@ -2392,9 +2392,6 @@ impl Heap {
     #[inline]
     pub(crate) fn mark_builtin_fast(&mut self, handle: Handle) {
         let cell = handle.index();
-        if self.is_non_root_cell(cell) {
-            return;
-        }
         if self.gc.is_allocated(cell) && self.gc.shape(cell) == FAST_META_SLOW {
             self.gc.set_shape(cell, 0);
         }
@@ -2485,6 +2482,7 @@ impl Heap {
     pub(crate) fn jit_alloc_state(
         &mut self,
         object_proto: Option<Handle>,
+        array_proto: Option<Handle>,
     ) -> crate::jit::JitAllocState {
         let nursery_budget = self.gc.policy().nursery_budget();
         let (cursors, live_bytes, allocated_since_gc, gc_stress) = self.gc.inline_alloc_ptrs();
@@ -2497,6 +2495,7 @@ impl Heap {
             next_full_trigger: std::ptr::addr_of!(self.next_full_trigger),
             nursery_budget,
             object_proto: u64::from(object_proto.map_or(0, Handle::index)),
+            array_proto: u64::from(array_proto.map_or(0, Handle::index)),
         }
     }
 
@@ -2831,14 +2830,6 @@ impl Heap {
         self.gc
             .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, payload_idx as u64);
         self.side_bytes = self.side_bytes.saturating_add(side_cost);
-        if self.current_realm != crate::vm::RealmId::ROOT
-            && !matches!(
-                kind,
-                HeapKind::Symbol | HeapKind::NativeFn | HeapKind::Proxy
-            )
-        {
-            self.record_cell_realm(cell);
-        }
         Ok(Handle::new(kind, cell))
     }
 
@@ -2979,15 +2970,17 @@ impl Heap {
                 Ok(Handle::new(HeapKind::Context, cell))
             }
             HeapObject::Array(a) => {
+                let arr_proto = self.default_protos.array;
                 if a.len() <= arena_store::INLINE_ARRAY_CAP {
                     let len = a.len() as u32;
                     let init = CellInit::new(HeapKind::Array as u8)
                         .with_shape(FAST_META_INLINE_ARRAY)
-                        .with_flags(CellFlags::EXTENSIBLE.with(arena_store::ARRAY_FLAG_INLINE));
+                        .with_flags(CellFlags::EXTENSIBLE.with(arena_store::ARRAY_FLAG_INLINE))
+                        .with_proto(arr_proto);
                     let cell =
                         self.alloc_arena_cell(arena_store::inline_array_cell_words(len), init)?;
                     self.gc
-                        .write_raw(cell, 1, crate::gc::header::encode_word1(0, len));
+                        .write_raw(cell, 1, crate::gc::header::encode_word1(arr_proto, len));
                     for (i, &v) in a.iter().enumerate() {
                         self.gc.write_value(
                             cell,
@@ -2995,14 +2988,12 @@ impl Heap {
                             v.to_bits(),
                         );
                     }
-                    if self.current_realm != crate::vm::RealmId::ROOT {
-                        self.record_cell_realm(cell);
-                    }
                     Ok(Handle::new(HeapKind::Array, cell))
                 } else {
                     let init = CellInit::new(HeapKind::Array as u8)
                         .with_shape(FAST_META_ARRAY)
-                        .with_flags(CellFlags::EXTENSIBLE);
+                        .with_flags(CellFlags::EXTENSIBLE)
+                        .with_proto(arr_proto);
                     let cell = self.alloc_arena_cell(arena_store::ARRAY_CELL_WORDS, init)?;
                     let idx = self.tables.arrays.alloc(a);
                     self.gc
@@ -3011,9 +3002,6 @@ impl Heap {
                         arena_store::sync_array_cell(&mut self.gc, cell, elems);
                     }
                     self.side_bytes = self.side_bytes.saturating_add(side_cost);
-                    if self.current_realm != crate::vm::RealmId::ROOT {
-                        self.record_cell_realm(cell);
-                    }
                     Ok(Handle::new(HeapKind::Array, cell))
                 }
             }
@@ -3043,71 +3031,81 @@ impl Heap {
                     })
             }
             HeapObject::Promise(p) => {
+                let proto = self.default_protos.promise;
                 let idx = self.tables.promises.alloc(*p);
-                self.alloc_payload_cell(HeapKind::Promise, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::Promise, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.promises.free(idx);
                     })
             }
             HeapObject::Map(m) => {
+                let proto = self.default_protos.map;
                 let idx = self.tables.maps.alloc(*m);
-                self.alloc_payload_cell(HeapKind::Map, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::Map, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.maps.free(idx);
                     })
             }
             HeapObject::Set(s) => {
+                let proto = self.default_protos.set;
                 let idx = self.tables.sets.alloc(*s);
-                self.alloc_payload_cell(HeapKind::Set, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::Set, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.sets.free(idx);
                     })
             }
             HeapObject::WeakMap(w) => {
+                let proto = self.default_protos.weak_map;
                 let idx = self.tables.weak_maps.alloc(w);
-                self.alloc_payload_cell(HeapKind::WeakMap, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::WeakMap, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.weak_maps.free(idx);
                     })
             }
             HeapObject::WeakSet(w) => {
+                let proto = self.default_protos.weak_set;
                 let idx = self.tables.weak_sets.alloc(w);
-                self.alloc_payload_cell(HeapKind::WeakSet, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::WeakSet, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.weak_sets.free(idx);
                     })
             }
             HeapObject::WeakRef(w) => {
+                let proto = self.default_protos.weak_ref;
                 let idx = self.tables.weak_refs.alloc(w);
-                self.alloc_payload_cell(HeapKind::WeakRef, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::WeakRef, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.weak_refs.free(idx);
                     })
             }
             HeapObject::FinalizationRegistry(f) => {
+                let proto = self.default_protos.finalization_registry;
                 let idx = self.tables.finalization_registries.alloc(*f);
-                self.alloc_payload_cell(HeapKind::FinalizationRegistry, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::FinalizationRegistry, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.finalization_registries.free(idx);
                     })
             }
             HeapObject::RegExp(r) => {
+                let proto = self.default_protos.regexp;
                 let idx = self.tables.regexps.alloc(*r);
-                self.alloc_payload_cell(HeapKind::RegExp, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::RegExp, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.regexps.free(idx);
                     })
             }
             HeapObject::ArrayBuffer(b) => {
+                let proto = self.default_protos.array_buffer;
                 let idx = self.tables.array_buffers.alloc(*b);
-                self.alloc_payload_cell(HeapKind::ArrayBuffer, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::ArrayBuffer, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.array_buffers.free(idx);
                     })
             }
             HeapObject::SharedArrayBuffer(b) => {
+                let proto = self.default_protos.shared_array_buffer;
                 let idx = self.tables.shared_array_buffers.alloc(b);
-                self.alloc_payload_cell(HeapKind::SharedArrayBuffer, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::SharedArrayBuffer, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.shared_array_buffers.free(idx);
                     })
@@ -3115,8 +3113,17 @@ impl Heap {
             HeapObject::TypedArray(t) => {
                 let tag = arena_store::ta_fast_tag(t.kind);
                 let buf_h = t.buffer;
+                let ta_proto = self
+                    .default_protos
+                    .typed_array_protos
+                    .get(t.kind as usize)
+                    .copied()
+                    .filter(|&p| p != 0)
+                    .unwrap_or(self.default_protos.typed_array);
                 let idx = self.tables.typed_arrays.alloc(t);
-                let init = CellInit::new(HeapKind::TypedArray as u8).with_shape(tag);
+                let init = CellInit::new(HeapKind::TypedArray as u8)
+                    .with_shape(tag)
+                    .with_proto(ta_proto);
                 let cell = self
                     .alloc_arena_cell(arena_store::TA_CELL_WORDS, init)
                     .inspect_err(|_| {
@@ -3127,21 +3134,24 @@ impl Heap {
                 self.side_bytes = self.side_bytes.saturating_add(side_cost);
                 arena_store::sync_typed_array_cell(&mut self.gc, &self.tables, cell);
                 self.ta_cells.push((buf_h, cell));
-                if self.current_realm != crate::vm::RealmId::ROOT {
-                    self.record_cell_realm(cell);
-                }
                 Ok(Handle::new(HeapKind::TypedArray, cell))
             }
             HeapObject::DataView(d) => {
+                let proto = self.default_protos.data_view;
                 let idx = self.tables.data_views.alloc(d);
-                self.alloc_payload_cell(HeapKind::DataView, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::DataView, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.data_views.free(idx);
                     })
             }
             HeapObject::Generator(g) => {
+                let proto = if g.is_async {
+                    self.default_protos.async_generator
+                } else {
+                    self.default_protos.generator
+                };
                 let idx = self.tables.generators.alloc(*g);
-                self.alloc_payload_cell(HeapKind::Generator, idx, 0, side_cost)
+                self.alloc_payload_cell(HeapKind::Generator, idx, proto, side_cost)
                     .inspect_err(|_| {
                         self.tables.generators.free(idx);
                     })
@@ -3962,18 +3972,17 @@ impl Heap {
     pub(crate) fn alloc_inline_array_bits(&mut self, bits: &[u64]) -> EcmaResult<Handle> {
         debug_assert!(bits.len() <= arena_store::INLINE_ARRAY_CAP);
         let len = bits.len() as u32;
+        let arr_proto = self.default_protos.array;
         let init = CellInit::new(HeapKind::Array as u8)
             .with_shape(FAST_META_INLINE_ARRAY)
-            .with_flags(CellFlags::EXTENSIBLE.with(arena_store::ARRAY_FLAG_INLINE));
+            .with_flags(CellFlags::EXTENSIBLE.with(arena_store::ARRAY_FLAG_INLINE))
+            .with_proto(arr_proto);
         let cell = self.alloc_arena_cell(arena_store::inline_array_cell_words(len), init)?;
         self.gc
-            .write_raw(cell, 1, crate::gc::header::encode_word1(0, len));
+            .write_raw(cell, 1, crate::gc::header::encode_word1(arr_proto, len));
         for (i, &b) in bits.iter().enumerate() {
             self.gc
                 .write_value(cell, crate::gc::header::HEADER_WORDS + i as u32, b);
-        }
-        if self.current_realm != crate::vm::RealmId::ROOT {
-            self.record_cell_realm(cell);
         }
         Ok(Handle::new(HeapKind::Array, cell))
     }
@@ -4208,11 +4217,7 @@ impl Heap {
                 crate::gc::header::HEADER_WORDS + len as u32,
                 val.to_bits(),
             );
-            self.gc.write_raw(
-                cell,
-                1,
-                crate::gc::header::encode_word1(0, (len + 1) as u32),
-            );
+            self.gc.set_storage_raw(cell, (len + 1) as u32);
             return Some((len + 1) as i32);
         }
         let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
@@ -4252,11 +4257,7 @@ impl Heap {
                 return None;
             }
             self.gc.write_raw(cell, last_off, 0);
-            self.gc.write_raw(
-                cell,
-                1,
-                crate::gc::header::encode_word1(0, (len - 1) as u32),
-            );
+            self.gc.set_storage_raw(cell, (len - 1) as u32);
             return Some(last);
         }
         let idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;

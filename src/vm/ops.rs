@@ -551,8 +551,7 @@ impl Vm {
                     .cur_realm
                     .data_view_proto
                     .or(self.cur_realm.object_proto);
-                self.instance_protos.is_empty()
-                    && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
                     && self.effective_builtin_proto(handle, dv_proto) == entry.expected_proto
             }
             HeapKind::TypedArray => {
@@ -572,8 +571,7 @@ impl Vm {
                     .copied()
                     .flatten()
                     .or(self.cur_realm.typed_array_proto);
-                self.instance_protos.is_empty()
-                    && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
                     && self.effective_builtin_proto(handle, ta_proto) == entry.expected_proto
             }
             HeapKind::String => self.cur_realm.string_proto == entry.expected_proto,
@@ -604,8 +602,7 @@ impl Vm {
                         .or(self.cur_realm.object_proto),
                     _ => None,
                 };
-                self.instance_protos.is_empty()
-                    && (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
+                (self.array_props_len == 0 || !self.array_props.contains_key(&handle))
                     && self.effective_builtin_proto(handle, default) == entry.expected_proto
             }
             HeapKind::Symbol => {

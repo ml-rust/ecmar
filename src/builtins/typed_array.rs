@@ -418,6 +418,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, ab_proto, "detached", ab_get_detached)?;
     install_getter(vm, ab_proto, "immutable", ab_get_immutable)?;
     vm.cur_realm.array_buffer_proto = Some(ab_proto);
+    vm.sync_heap_default_protos();
     let ab_ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: array_buffer_ctor,
         prototype: ab_proto,
@@ -470,6 +471,7 @@ pub(crate) fn install_array_buffer(vm: &mut Vm) -> EcmaResult<()> {
     install_getter(vm, sab_proto, "maxByteLength", sab_get_max_byte_length)?;
     install_getter(vm, sab_proto, "growable", sab_get_growable)?;
     vm.cur_realm.shared_array_buffer_proto = Some(sab_proto);
+    vm.sync_heap_default_protos();
     let sab_ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: shared_array_buffer_ctor,
         prototype: sab_proto,
@@ -695,6 +697,7 @@ pub(crate) fn install_typed_arrays(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
         if let Some(slot) = vm.cur_realm.typed_array_protos.get_mut(kind as usize) {
             *slot = Some(ctor_proto);
         }
+        vm.sync_heap_default_protos();
         let id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
             ctor: f,
             prototype: ctor_proto,
@@ -917,6 +920,7 @@ pub(crate) fn install_data_view_and_atomics(vm: &mut Vm, object_proto: Handle) -
     install_getter(vm, dv_proto, "byteLength", dv_get_byte_length)?;
     install_getter(vm, dv_proto, "byteOffset", dv_get_byte_offset)?;
     vm.cur_realm.data_view_proto = Some(dv_proto);
+    vm.sync_heap_default_protos();
     let dv_ctor_id = vm.alloc_native_id(crate::vm::NativeCallable::BuiltinCtor {
         ctor: data_view_ctor,
         prototype: dv_proto,

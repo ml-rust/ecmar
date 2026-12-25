@@ -39,6 +39,7 @@ pub(crate) fn install(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()> {
     let fr_proto = vm.heap.alloc_object(Some(object_proto))?;
     vm.cur_realm.finalization_registry_proto = Some(fr_proto);
     install_finalization_registry(vm, fr_proto)?;
+    vm.sync_heap_default_protos();
     Ok(())
 }
 

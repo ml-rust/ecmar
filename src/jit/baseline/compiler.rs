@@ -951,10 +951,10 @@ mod x86_64_impl {
                             HeapKind::Array => {
                                 self.emit_guard_handle_prefix(ARRAY_HANDLE_PREFIX, &mut miss);
                                 self.emit_arena_hdr(&mut miss);
-                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
-                                self.a
-                                    .cmp_ri32(Reg::Rcx, crate::heap::FAST_META_SLOW as i32);
-                                miss.push(self.a.jcc_rel32(Cond::E));
+                                let want_proto = entry.expected_proto.map_or(0, |h| h.index());
+                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_PROTO);
+                                self.a.cmp_ri32(Reg::Rcx, want_proto as i32);
+                                miss.push(self.a.jcc_rel32(Cond::Ne));
                                 self.a.mov_rm(Reg::R9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                                 self.a.mov_rm(Reg::R9, Reg::R9, 0);
                                 self.a.test_rr(Reg::R9, Reg::R9);
@@ -970,10 +970,10 @@ mod x86_64_impl {
                             HeapKind::RegExp => {
                                 self.emit_guard_handle_prefix(REGEXP_HANDLE_PREFIX, &mut miss);
                                 self.emit_arena_hdr(&mut miss);
-                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
-                                self.a
-                                    .cmp_ri32(Reg::Rcx, crate::heap::FAST_META_SLOW as i32);
-                                miss.push(self.a.jcc_rel32(Cond::E));
+                                let want_proto = entry.expected_proto.map_or(0, |h| h.index());
+                                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_PROTO);
+                                self.a.cmp_ri32(Reg::Rcx, want_proto as i32);
+                                miss.push(self.a.jcc_rel32(Cond::Ne));
                                 self.a.mov_rm(Reg::R9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                                 self.a.mov_rm(Reg::R9, Reg::R9, 0);
                                 self.a.test_rr(Reg::R9, Reg::R9);
@@ -1450,9 +1450,10 @@ mod x86_64_impl {
                 self.emit_guard_handle_prefix(TYPED_ARRAY_HANDLE_PREFIX, &mut miss);
                 self.emit_arena_hdr(&mut miss);
 
-                // TypedArray writable flag (1 = writable, attached, non-resizable).
-                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_PROTO);
-                self.a.test_rr32(Reg::R9, Reg::R9);
+                // TypedArray writable flag (TA_FLAG_WRITABLE in header flags byte).
+                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                self.a.mov_ri32(Reg::R11, u32::from(crate::heap::TA_FLAG_WRITABLE.bits()));
+                self.a.test_rr32(Reg::R9, Reg::R11);
                 miss.push(self.a.jcc_rel32(Cond::E));
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));

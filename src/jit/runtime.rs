@@ -189,6 +189,8 @@ pub struct JitAllocState {
     pub nursery_budget: u64,
     /// Handle index of `Object.prototype` (`0` when unset).
     pub object_proto: u64,
+    /// Handle index of `Array.prototype` (`0` when unset).
+    pub array_proto: u64,
 }
 
 impl JitAllocState {
@@ -202,6 +204,7 @@ impl JitAllocState {
         next_full_trigger: std::ptr::null(),
         nursery_budget: 0,
         object_proto: 0,
+        array_proto: 0,
     };
 }
 

@@ -1544,11 +1544,11 @@ impl Arm64BaselineEmitter {
                             self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
                             self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
                             self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
-                            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
-                            self.a
-                                .mov_imm64(Reg::X10, u64::from(crate::heap::FAST_META_SLOW));
+                            let want_proto = entry.expected_proto.map_or(0, |h| h.index());
+                            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_PROTO_OFF);
+                            self.a.mov_imm64(Reg::X10, u64::from(want_proto));
                             self.a.cmp_w(Reg::X9, Reg::X10);
-                            miss.push(self.a.b_cond_rel19(Cond::Eq));
+                            miss.push(self.a.b_cond_rel19(Cond::Ne));
                             self.a.ldr_u64(Reg::X9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                             self.a.ldr_u64(Reg::X9, Reg::X9, 0);
                             miss.push(self.a.cbnz(Reg::X9));
@@ -1567,11 +1567,11 @@ impl Arm64BaselineEmitter {
                             self.a.mov_imm64(Reg::X10, 0xFFFF_FFFF);
                             self.a.and_rr(Reg::X8, Reg::X0, Reg::X10);
                             self.emit_arena_hdr(Reg::X8, Reg::X2, Reg::X9, &mut miss);
-                            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_SHAPE_OFF);
-                            self.a
-                                .mov_imm64(Reg::X10, u64::from(crate::heap::FAST_META_SLOW));
+                            let want_proto = entry.expected_proto.map_or(0, |h| h.index());
+                            self.a.ldr_u32(Reg::X9, Reg::X2, ARENA_HDR_PROTO_OFF);
+                            self.a.mov_imm64(Reg::X10, u64::from(want_proto));
                             self.a.cmp_w(Reg::X9, Reg::X10);
-                            miss.push(self.a.b_cond_rel19(Cond::Eq));
+                            miss.push(self.a.b_cond_rel19(Cond::Ne));
                             self.a.ldr_u64(Reg::X9, CTX, OFF_ARRAY_PROPS_LEN_PTR);
                             self.a.ldr_u64(Reg::X9, Reg::X9, 0);
                             miss.push(self.a.cbnz(Reg::X9));

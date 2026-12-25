@@ -82,6 +82,13 @@ impl Gc {
             self.barrier(owner);
         }
     }
+
+    /// Sets the storage field of `owner` to a non-handle scalar without running the write barrier.
+    #[inline]
+    pub fn set_storage_raw(&mut self, owner: u32, storage: u32) {
+        let w1 = self.arena.read(owner, 1);
+        self.arena.write(owner, 1, word1_with_storage(w1, storage));
+    }
 }
 
 #[cfg(test)]

@@ -80,6 +80,7 @@ pub fn install_builtins(vm: &mut Vm) -> EcmaResult<()> {
     vm.heap.mark_as_prototype(async_gen_proto);
     vm.cur_realm.generator_proto = Some(gen_proto);
     vm.cur_realm.async_generator_proto = Some(async_gen_proto);
+    vm.sync_heap_default_protos();
     generator::install(vm, gen_proto, async_gen_proto)?;
     disposable::install_async_iterator_dispose(vm, async_gen_proto)?;
     if let Some(mut o) = vm.heap.obj_mut(gen_proto) {
@@ -282,6 +283,7 @@ pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
             let typed_array_proto = vm.heap.alloc_object(Some(obj_proto))?;
             vm.heap.mark_as_prototype(typed_array_proto);
             vm.cur_realm.typed_array_proto = Some(typed_array_proto);
+            vm.sync_heap_default_protos();
             typed_array::install_array_buffer(vm)
                 .and_then(|()| typed_array::install_typed_arrays(vm, typed_array_proto))
                 .and_then(|()| typed_array::install_data_view_and_atomics(vm, obj_proto))

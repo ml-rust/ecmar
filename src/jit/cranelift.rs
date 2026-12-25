@@ -4458,9 +4458,13 @@ fn build_ir<'a>(
                 let mut ok = builder.ins().band(tag_ok, len_ok);
                 ok = builder.ins().band(ok, ptr_ok);
                 if hta.has_store {
-                    let writable = builder
+                    let ta_flags = builder
                         .ins()
-                        .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+                        .load(types::I8, MemFlagsData::trusted(), hdr, 7);
+                    let writable = builder.ins().band_imm_s(
+                        ta_flags,
+                        i64::from(crate::heap::TA_FLAG_WRITABLE.bits()),
+                    );
                     let is_writable = builder.ins().icmp_imm_s(IntCC::NotEqual, writable, 0);
                     ok = builder.ins().band(ok, is_writable);
                 }
@@ -7885,15 +7889,15 @@ fn emit_inlined_pure_callee(
                                     ARRAY_HANDLE_PREFIX,
                                     slow_blk,
                                 );
-                                let shape =
+                                let proto =
                                     builder
                                         .ins()
-                                        .load(types::I32, MemFlagsData::trusted(), hdr, 0);
-                                let not_slow = builder.ins().icmp_imm_s(
-                                    IntCC::NotEqual,
-                                    shape,
-                                    i64::from(crate::heap::FAST_META_SLOW),
+                                        .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+                                let want_proto = builder.ins().iconst(
+                                    types::I32,
+                                    i64::from(entry.expected_proto.map_or(0, Handle::index)),
                                 );
+                                let proto_ok = builder.ins().icmp(IntCC::Equal, proto, want_proto);
                                 let props_len_ptr = builder.ins().load(
                                     state.ptr_ty,
                                     MemFlagsData::trusted(),
@@ -7907,7 +7911,7 @@ fn emit_inlined_pure_callee(
                                     0,
                                 );
                                 let no_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
-                                let ok = builder.ins().band(not_slow, no_props);
+                                let ok = builder.ins().band(proto_ok, no_props);
                                 builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
                             }
                             crate::value::HeapKind::String => {
@@ -7932,15 +7936,15 @@ fn emit_inlined_pure_callee(
                                     want_kind_prefix,
                                     slow_blk,
                                 );
-                                let shape =
+                                let proto =
                                     builder
                                         .ins()
-                                        .load(types::I32, MemFlagsData::trusted(), hdr, 0);
-                                let not_slow = builder.ins().icmp_imm_s(
-                                    IntCC::NotEqual,
-                                    shape,
-                                    i64::from(crate::heap::FAST_META_SLOW),
+                                        .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+                                let want_proto = builder.ins().iconst(
+                                    types::I32,
+                                    i64::from(entry.expected_proto.map_or(0, Handle::index)),
                                 );
+                                let proto_ok = builder.ins().icmp(IntCC::Equal, proto, want_proto);
                                 let props_len_ptr = builder.ins().load(
                                     state.ptr_ty,
                                     MemFlagsData::trusted(),
@@ -7954,7 +7958,7 @@ fn emit_inlined_pure_callee(
                                     0,
                                 );
                                 let no_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
-                                let ok = builder.ins().band(not_slow, no_props);
+                                let ok = builder.ins().band(proto_ok, no_props);
                                 builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
                             }
                             crate::value::HeapKind::TypedArray => {
@@ -8507,11 +8511,22 @@ fn emit_load_dense_array_args(
     let ok1 = builder.ins().band(is_arr, len_ok);
     let mut ok2 = builder.ins().band(ok1, ptr_ok);
     if check_iter_intact {
-        // Custom prototype (e.g. Array subclass or `Object.setPrototypeOf`) may override `[Symbol.iterator]`.
+        // Compare Header::proto directly against the active realm's Array.prototype;
+        // one compare covers realm, `Object.setPrototypeOf`, null-proto, and subclasses.
         let arr_proto = builder
             .ins()
             .load(types::I32, MemFlagsData::trusted(), arr_hdr, 8);
-        let default_proto = builder.ins().icmp_imm_s(IntCC::Equal, arr_proto, 0);
+        let expected_arr_proto_64 = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, alloc) as i32
+                + offset_of!(crate::jit::JitAllocState, array_proto) as i32,
+        );
+        let expected_arr_proto = builder.ins().ireduce(types::I32, expected_arr_proto_64);
+        let default_proto = builder
+            .ins()
+            .icmp(IntCC::Equal, arr_proto, expected_arr_proto);
         ok2 = builder.ins().band(ok2, default_proto);
     }
     let copy_blk = builder.create_block();
@@ -11118,15 +11133,15 @@ fn emit_get_prop(
                 if let Some(want_kind_prefix) = builtin_proto_handle_prefix(kind) {
                     let (_recv_off, recv_hdr) =
                         emit_arena_kind_hdr(builder, state, obj_v, want_kind_prefix, slow_block);
-                    let shape =
+                    let recv_proto =
                         builder
                             .ins()
-                            .load(types::I32, MemFlagsData::trusted(), recv_hdr, 0);
-                    let not_slow = builder.ins().icmp_imm_s(
-                        IntCC::NotEqual,
-                        shape,
-                        i64::from(crate::heap::FAST_META_SLOW),
+                            .load(types::I32, MemFlagsData::trusted(), recv_hdr, 8);
+                    let want_proto = builder.ins().iconst(
+                        types::I32,
+                        i64::from(entry.expected_proto.map_or(0, Handle::index)),
                     );
+                    let proto_ok = builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
                     let props_len_ptr = builder.ins().load(
                         state.ptr_ty,
                         MemFlagsData::trusted(),
@@ -11138,7 +11153,7 @@ fn emit_get_prop(
                             .ins()
                             .load(types::I64, MemFlagsData::trusted(), props_len_ptr, 0);
                     let no_array_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
-                    let recv_ok = builder.ins().band(not_slow, no_array_props);
+                    let recv_ok = builder.ins().band(proto_ok, no_array_props);
                     builder
                         .ins()
                         .brif(recv_ok, holder_check, &[], slow_block, &[]);
@@ -14265,9 +14280,13 @@ fn emit_set_index(
             let ta_tag = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), ta_hdr, 0);
-            let ta_writable = builder
+            let ta_flags = builder
                 .ins()
-                .load(types::I32, MemFlagsData::trusted(), ta_hdr, 8);
+                .load(types::I8, MemFlagsData::trusted(), ta_hdr, 7);
+            let ta_writable = builder.ins().band_imm_s(
+                ta_flags,
+                i64::from(crate::heap::TA_FLAG_WRITABLE.bits()),
+            );
             let ta_len = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), ta_hdr, 12);
@@ -18606,7 +18625,9 @@ mod tests {
         // The inline fast paths read the real arena, as in production.
         let arena_mask = vm.heap.arena_mask();
         let arena_base = vm.heap.arena_base_mut();
-        let alloc = vm.heap.jit_alloc_state(vm.cur_realm.object_proto);
+        let alloc = vm
+            .heap
+            .jit_alloc_state(vm.cur_realm.object_proto, vm.cur_realm.array_proto);
         let stop_word_ptr = vm.stop_word_ptr();
         let mut ctx = JitContext {
             vm,

@@ -27,7 +27,7 @@ use super::{
     JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
 };
 use crate::fxhash::FxHashMap;
-use crate::gc::header::{HEADER_WORDS, encode_word1};
+use crate::gc::header::HEADER_WORDS;
 use crate::gc::{CellFlags, Gc};
 use crate::property::{AccessorPair, HostData};
 use crate::shape::ShapeId;
@@ -471,7 +471,7 @@ impl ArrayViewMut<'_> {
 
     #[inline]
     fn set_inline_len(&mut self, len: usize) {
-        self.gc.write_raw(self.cell, 1, encode_word1(0, len as u32));
+        self.gc.set_storage_raw(self.cell, len as u32);
     }
 
     #[inline]

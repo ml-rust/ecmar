@@ -6653,7 +6653,9 @@ impl Vm {
         let fn_call_bits = self.cur_realm.fn_call_bits;
         let fn_apply_bits = self.cur_realm.fn_apply_bits;
         let global_this_bits = self.cur_realm.global_this.to_bits();
-        let alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
+        let alloc = self
+            .heap
+            .jit_alloc_state(self.cur_realm.object_proto, self.cur_realm.array_proto);
         let stop_word_ptr = self.stop_word_ptr();
         let mut ctx = Box::new(crate::jit::JitContext::new_persistent(
             vm_ptr,
@@ -6705,6 +6707,10 @@ impl Vm {
             .cur_realm
             .object_proto
             .map_or(0, |h| u64::from(h.index()));
+        let array_proto = self
+            .cur_realm
+            .array_proto
+            .map_or(0, |h| u64::from(h.index()));
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
             ctx.realm_index = realm_index;
             ctx.global_epoch_ptr = global_epoch_ptr;
@@ -6718,6 +6724,7 @@ impl Vm {
             ctx.fn_apply_bits = fn_apply_bits;
             ctx.global_this_bits = global_this_bits;
             ctx.alloc.object_proto = object_proto;
+            ctx.alloc.array_proto = array_proto;
         }
     }
 
@@ -7464,7 +7471,9 @@ impl Vm {
         let global_this_bits = self.cur_realm.global_this.to_bits();
         let arena_mask = self.heap.arena_mask();
         let arena_base = self.heap.arena_base_mut();
-        let alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
+        let alloc = self
+            .heap
+            .jit_alloc_state(self.cur_realm.object_proto, self.cur_realm.array_proto);
         let realm_index = self.current_realm.index();
         let stop_word_ptr = self.stop_word_ptr();
         let vm_ptr = std::ptr::from_mut(self);
@@ -7631,7 +7640,9 @@ impl Vm {
             fast.ctx.reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
             fast.ctx.arena_base = arena_base;
             fast.ctx.arena_mask = self.heap.arena_mask();
-            fast.ctx.alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
+            fast.ctx.alloc = self
+                .heap
+                .jit_alloc_state(self.cur_realm.object_proto, self.cur_realm.array_proto);
             let (global_ics_ptr, global_ics_len) = self.global_ic_raw(fast.proto_id);
             fast.ctx.global_ics_ptr = global_ics_ptr;
             fast.ctx.global_ics_len = global_ics_len;

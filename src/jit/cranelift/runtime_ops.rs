@@ -22,7 +22,7 @@ use super::{
     emit_cond_branch_with_loop_edges, emit_direct_call_sequence,
 };
 use crate::bytecode::OpCode;
-use crate::gc::header::{CellFlags, CellState, encode_word0, encode_word1};
+use crate::gc::header::{CellFlags, CellState, encode_word0};
 use crate::gc::size_class::SizeClass;
 use crate::heap::{
     ARRAY_FLAG_INLINE, FAST_ARRAY_ITER_SLOTS, FAST_META_INLINE_ARRAY, FAST_META_SLOW,
@@ -899,9 +899,16 @@ pub(super) fn emit_inline_array(
     );
     let word0 = builder.ins().iconst(types::I64, word0 as i64);
     builder.ins().store(flags, word0, hdr, 0);
-    let word1 = encode_word1(0, vals.len() as u32);
-    let word1 = builder.ins().iconst(types::I64, word1 as i64);
-    builder.ins().store(flags, word1, hdr, 8);
+    let arr_proto_64 = builder.ins().load(
+        types::I64,
+        flags,
+        state.ctx_ptr,
+        offset_of!(JitContext, alloc) as i32 + offset_of!(JitAllocState, array_proto) as i32,
+    );
+    let arr_proto_32 = builder.ins().ireduce(types::I32, arr_proto_64);
+    let arr_len_32 = builder.ins().iconst(types::I32, vals.len() as i64);
+    builder.ins().store(flags, arr_proto_32, hdr, 8);
+    builder.ins().store(flags, arr_len_32, hdr, 12);
     let zero = builder.ins().iconst(types::I64, 0);
     for i in 0..(words as usize - 2) {
         let word = vals.get(i).copied().unwrap_or(zero);

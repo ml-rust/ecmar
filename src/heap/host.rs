@@ -510,12 +510,6 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
     let proto = word1_proto(word1);
     let storage = word1_storage(word1);
 
-    if visitor.is_full()
-        && !tables.cell_realms.is_empty()
-        && let Some(&realm) = tables.cell_realms.get(&cell)
-    {
-        visitor.record_fn_realm(realm);
-    }
 
     match hk {
         HeapKind::Object => {
@@ -572,11 +566,11 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
                 visit_handle(visitor, EdgeDesc::Internal("cons_right"), *right);
             }
         }
-        HeapKind::Symbol
-        | HeapKind::BigInt
-        | HeapKind::RegExp
-        | HeapKind::ArrayBuffer
-        | HeapKind::SharedArrayBuffer => {
+        HeapKind::Symbol | HeapKind::BigInt => {
+            visit_array_props(array_props, hk, cell, visitor);
+        }
+        HeapKind::RegExp | HeapKind::ArrayBuffer | HeapKind::SharedArrayBuffer => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::NativeFn => {
@@ -584,11 +578,13 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_native_fn(tables, native_tables, cell, payload_idx, visitor);
         }
         HeapKind::Promise => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             visit_promise(tables, native_tables, payload_idx, visitor);
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::Map => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             if let Some(m) = tables.maps.get(payload_idx) {
                 for (i, &(k, v)) in m.entries.iter().enumerate() {
@@ -599,6 +595,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::Set => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             if let Some(s) = tables.sets.get(payload_idx) {
                 for (i, &v) in s.entries.iter().enumerate() {
@@ -608,6 +605,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::TypedArray => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             if let Some(ta) = tables.typed_arrays.get(payload_idx) {
                 visit_handle(visitor, EdgeDesc::Internal("buffer"), ta.buffer);
@@ -615,6 +613,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::DataView => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             if let Some(dv) = tables.data_views.get(payload_idx) {
                 visit_handle(visitor, EdgeDesc::Internal("buffer"), dv.buffer);
@@ -622,6 +621,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::Generator => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             if let Some(g) = tables.generators.get(payload_idx) {
                 if visitor.is_full() {
@@ -660,6 +660,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             }
         }
         HeapKind::Iterator => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             if let Some(it) = tables.iterators.get(payload_idx) {
                 match &it.source {
@@ -722,6 +723,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::WeakMap => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             if !visitor.is_full() {
                 let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
                 if let Some(wm) = tables.weak_maps.get(payload_idx) {
@@ -736,6 +738,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::WeakSet => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             if !visitor.is_full() {
                 let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
                 if let Some(ws) = tables.weak_sets.get(payload_idx) {
@@ -749,6 +752,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::WeakRef => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             if !visitor.is_full() {
                 let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
                 if let Some(wr) = tables.weak_refs.get(payload_idx)
@@ -762,6 +766,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_array_props(array_props, hk, cell, visitor);
         }
         HeapKind::FinalizationRegistry => {
+            visitor.edge(EdgeDesc::Internal("prototype"), proto);
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             if let Some(fr) = tables.finalization_registries.get(payload_idx) {
                 visit_js_value(

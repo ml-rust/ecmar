@@ -2020,55 +2020,86 @@ impl Vm {
     /// prototypes in a single load, and notifies validity cells if `obj` is itself a prototype.
     #[inline]
     pub(crate) fn set_instance_proto(&mut self, obj: Handle, proto: Option<Handle>) {
-        let obj_realm = self.obj_realm_state(obj);
-        let default_proto = match obj.kind() {
-            HeapKind::Array => obj_realm.array_proto,
-            HeapKind::Map => obj_realm.map_proto,
-            HeapKind::Set => obj_realm.set_proto,
-            HeapKind::RegExp => obj_realm.regexp_proto,
-            HeapKind::DataView => obj_realm.data_view_proto,
-            HeapKind::Promise => obj_realm.promise_proto,
-            HeapKind::ArrayBuffer => obj_realm.array_buffer_proto,
-            HeapKind::SharedArrayBuffer => obj_realm.shared_array_buffer_proto,
-            HeapKind::WeakMap => obj_realm.weak_map_proto,
-            HeapKind::WeakSet => obj_realm.weak_set_proto,
-            HeapKind::WeakRef => obj_realm.weak_ref_proto,
-            HeapKind::FinalizationRegistry => obj_realm.finalization_registry_proto,
-            HeapKind::TypedArray => None,
-            _ => {
-                let old_proto = self.instance_protos.insert(obj, proto).flatten();
-                if proto.is_some() {
-                    self.dirty_instance_protos.insert(obj);
-                }
-                if old_proto != proto {
-                    self.on_set_prototype_of(obj, old_proto, proto);
-                }
-                return;
+        let stores_header_proto = matches!(
+            obj.kind(),
+            HeapKind::Array
+                | HeapKind::Map
+                | HeapKind::Set
+                | HeapKind::RegExp
+                | HeapKind::DataView
+                | HeapKind::Promise
+                | HeapKind::ArrayBuffer
+                | HeapKind::SharedArrayBuffer
+                | HeapKind::WeakMap
+                | HeapKind::WeakSet
+                | HeapKind::WeakRef
+                | HeapKind::FinalizationRegistry
+                | HeapKind::TypedArray
+                | HeapKind::Generator
+        );
+        if !stores_header_proto {
+            let old_proto = self.instance_protos.insert(obj, proto).flatten();
+            if proto.is_some() {
+                self.dirty_instance_protos.insert(obj);
+            }
+            if old_proto != proto {
+                self.on_set_prototype_of(obj, old_proto, proto);
+            }
+            return;
+        }
+        let default_proto = self.default_proto_for_handle(&self.cur_realm, obj);
+        let old_proto = if !self.instance_protos.is_empty()
+            && let Some(&p) = self.instance_protos.get(&obj)
+        {
+            p
+        } else {
+            let idx = self.heap.cell_proto_index(obj);
+            if idx != 0 {
+                Some(Handle::new(HeapKind::Object, idx))
+            } else {
+                default_proto
             }
         };
-        let old_proto = if self.instance_protos.contains_key(&obj) {
-            self.instance_protos.get(&obj).copied().flatten()
-        } else {
-            default_proto
+        // Write the real prototype into Header::proto (with GC write barrier).
+        self.heap.set_cell_proto(obj, proto);
+        // Only keep a side-table entry when `null` (to distinguish from early bootstrap `0`)
+        // or when the prototype is not a plain `HeapKind::Object` (e.g. a Proxy/Function).
+        let needs_side_entry = match proto {
+            None => true,
+            Some(p) => p.kind() != HeapKind::Object,
         };
-        if proto == default_proto && obj.kind() != HeapKind::TypedArray {
-            self.instance_protos.remove(&obj);
-            if !self.array_props.contains_key(&obj) {
-                match obj.kind() {
-                    HeapKind::Array => self.heap.mark_array_fast(obj),
-                    HeapKind::Map | HeapKind::Set => self.heap.mark_collection_fast(obj),
-                    _ => self.heap.mark_builtin_fast(obj),
-                }
-            }
-        } else {
+        if needs_side_entry {
             self.instance_protos.insert(obj, proto);
             if proto.is_some() {
                 self.dirty_instance_protos.insert(obj);
             }
+        } else if !self.instance_protos.is_empty() {
+            self.instance_protos.remove(&obj);
+        }
+        if !self.array_props.contains_key(&obj) {
             match obj.kind() {
-                HeapKind::Array => self.heap.mark_array_slow(obj),
-                HeapKind::Map | HeapKind::Set => self.heap.mark_collection_slow(obj),
-                _ => self.heap.mark_builtin_slow(obj),
+                HeapKind::Array => {
+                    if proto == default_proto {
+                        self.heap.mark_array_fast(obj);
+                    } else {
+                        self.heap.mark_array_slow(obj);
+                    }
+                }
+                HeapKind::Map | HeapKind::Set => {
+                    if proto == default_proto {
+                        self.heap.mark_collection_fast(obj);
+                    } else {
+                        self.heap.mark_collection_slow(obj);
+                    }
+                }
+                HeapKind::TypedArray => {}
+                _ => {
+                    if proto == default_proto {
+                        self.heap.mark_builtin_fast(obj);
+                    } else {
+                        self.heap.mark_builtin_slow(obj);
+                    }
+                }
             }
         }
         if old_proto != proto {
@@ -3088,10 +3119,51 @@ impl Vm {
         let old_state = std::mem::replace(&mut self.cur_realm, new_state);
         self.realms[old.index as usize].state = Some(old_state);
         self.current_realm = target;
-        self.heap.set_current_realm(target);
+        self.sync_heap_default_protos();
         #[cfg(feature = "jit")]
         self.sync_jit_ctx_realm();
         old
+    }
+
+    /// Synchronizes `Heap::default_protos` (and `JitContext::alloc.array_proto`) with `self.cur_realm`.
+    #[inline]
+    pub(crate) fn sync_heap_default_protos(&mut self) {
+        let idx = |opt: Option<Handle>| opt.map_or(0, Handle::index);
+        let mut typed_array_protos = [0u32; 12];
+        for (dst, src) in typed_array_protos
+            .iter_mut()
+            .zip(self.cur_realm.typed_array_protos.iter())
+        {
+            *dst = idx(*src);
+        }
+        self.heap.set_default_protos(crate::heap::DefaultProtos {
+            array: idx(self.cur_realm.array_proto),
+            promise: idx(self.cur_realm.promise_proto),
+            map: idx(self.cur_realm.map_proto),
+            set: idx(self.cur_realm.set_proto),
+            typed_array: idx(self.cur_realm.typed_array_proto),
+            typed_array_protos,
+            regexp: idx(self.cur_realm.regexp_proto),
+            generator: idx(self.cur_realm.generator_proto),
+            async_generator: idx(self.cur_realm.async_generator_proto),
+            weak_map: idx(self.cur_realm.weak_map_proto),
+            weak_set: idx(self.cur_realm.weak_set_proto),
+            weak_ref: idx(self.cur_realm.weak_ref_proto),
+            finalization_registry: idx(self.cur_realm.finalization_registry_proto),
+            data_view: idx(self.cur_realm.data_view_proto.or(self.cur_realm.object_proto)),
+            array_buffer: idx(self
+                .cur_realm
+                .array_buffer_proto
+                .or(self.cur_realm.object_proto)),
+            shared_array_buffer: idx(self
+                .cur_realm
+                .shared_array_buffer_proto
+                .or(self.cur_realm.object_proto)),
+        });
+        #[cfg(feature = "jit")]
+        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.alloc.array_proto = u64::from(idx(self.cur_realm.array_proto));
+        }
     }
 
     /// Returns the owning realm of a callable or Proxy value per ECMA-262 §7.3.24.
@@ -7319,17 +7391,6 @@ impl Vm {
         Some(path)
     }
 
-    /// Returns the realm state in which `h` was created (falls back to `cur_realm`).
-    #[inline]
-    pub(crate) fn obj_realm_state(&self, h: Handle) -> &crate::vm::RealmState {
-        let rid = self.heap.cell_realm(h);
-        if rid == self.current_realm {
-            &self.cur_realm
-        } else {
-            self.realm_state(rid).unwrap_or(&self.cur_realm)
-        }
-    }
-
     /// Returns the default intrinsic prototype for a built-in handle in `realm`.
     #[inline]
     pub(crate) fn default_proto_for_handle(
@@ -7369,7 +7430,8 @@ impl Vm {
     }
 
     /// Returns the effective `[[Prototype]]` for a non-`Object` built-in instance,
-    /// consulting `instance_protos` first and then the object's creating realm.
+    /// consulting `instance_protos` (for explicit `null` or non-`Object` prototypes)
+    /// and otherwise reading `Header::proto` directly.
     #[inline]
     pub(crate) fn effective_builtin_proto(
         &self,
@@ -7381,16 +7443,29 @@ impl Vm {
         {
             return p;
         }
-        if self.realms.len() == 1 {
-            return default;
+        if matches!(
+            h.kind(),
+            HeapKind::Array
+                | HeapKind::Map
+                | HeapKind::Set
+                | HeapKind::RegExp
+                | HeapKind::DataView
+                | HeapKind::Promise
+                | HeapKind::ArrayBuffer
+                | HeapKind::SharedArrayBuffer
+                | HeapKind::WeakMap
+                | HeapKind::WeakSet
+                | HeapKind::WeakRef
+                | HeapKind::FinalizationRegistry
+                | HeapKind::TypedArray
+                | HeapKind::Generator
+        ) {
+            let proto_idx = self.heap.cell_proto_index(h);
+            if proto_idx != 0 {
+                return Some(Handle::new(HeapKind::Object, proto_idx));
+            }
         }
-        let rid = self.heap.cell_realm(h);
-        if rid == self.current_realm {
-            default
-        } else {
-            let realm = self.realm_state(rid).unwrap_or(&self.cur_realm);
-            self.default_proto_for_handle(realm, h).or(default)
-        }
+        default
     }
 
     /// Stores lazy `RegExp.exec` match metadata for `handle` in the O(1) side-table.

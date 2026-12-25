@@ -275,6 +275,11 @@ pub fn promote_inline_array(gc: &mut Gc, tables: &mut SideTables, cell: u32) -> 
     idx
 }
 
+/// Header flag on `HeapKind::TypedArray` cells indicating the backing buffer is writable
+/// (not detached, not resizable, no `on_before_read`, not immutable).
+/// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on typed array cells.
+pub const TA_FLAG_WRITABLE: CellFlags = CellFlags::HAS_ELEMENTS;
+
 /// Header flag on `HeapKind::String` cells indicating all bytes are ASCII (`< 0x80`).
 /// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on string cells.
 pub const STR_FLAG_ASCII: CellFlags = CellFlags::HAS_ELEMENTS;
@@ -463,9 +468,6 @@ pub struct SideTables {
     pub fn_eval_ids: FxHashMap<u32, u64>,
     /// Sparse per-closure owning realm IDs (keyed by cell offset; omitted for `RealmId::ROOT`).
     pub(crate) fn_realms: FxHashMap<u32, crate::vm::RealmId>,
-    /// Sparse per-cell creating realm IDs for built-in instances allocated outside
-    /// `RealmId::ROOT` (keyed by cell offset; omitted for `RealmId::ROOT`).
-    pub(crate) cell_realms: FxHashMap<u32, crate::vm::RealmId>,
     /// String payloads (`HeapKind::String`).
     pub strings: SlotTable<JsString>,
     /// Symbol payloads (`HeapKind::Symbol`).
@@ -812,9 +814,6 @@ impl SideTables {
         if !self.fn_realms.is_empty() {
             self.fn_realms.remove(&cell_offset);
         }
-        if !self.cell_realms.is_empty() {
-            self.cell_realms.remove(&cell_offset);
-        }
     }
 
     /// Returns the accessor pair for `(cell, slot)`, if present.
@@ -1083,7 +1082,7 @@ pub fn write_obj_slot(
 #[inline]
 pub fn sync_array_cell(gc: &mut Gc, cell: u32, elems: &[JsValue]) {
     let len = elems.len().min(u32::MAX as usize) as u32;
-    gc.write_raw(cell, 1, encode_word1(0, len));
+    gc.set_storage_raw(cell, len);
     gc.write_raw(cell, ARRAY_DATA_PTR_OFFSET, elems.as_ptr() as usize as u64);
 }
 
@@ -1101,7 +1100,7 @@ pub fn cache_is_current(gc: &Gc, tables: &SideTables, cell: u32) -> bool {
             } else {
                 tables.arrays.get(payload_idx).is_none_or(|elems| {
                     let len = elems.len().min(u32::MAX as usize) as u32;
-                    gc.read(cell, 1) == encode_word1(0, len)
+                    gc.storage(cell) == len
                         && gc.read(cell, ARRAY_DATA_PTR_OFFSET) == elems.as_ptr() as usize as u64
                 })
             }
@@ -1115,7 +1114,8 @@ pub fn cache_is_current(gc: &Gc, tables: &SideTables, cell: u32) -> bool {
         Some(HeapKind::TypedArray) => tables.typed_arrays.get(payload_idx).is_none_or(|ta| {
             let (writable, len, data_ptr) = ta_cached_fields(gc, tables, ta);
             gc.shape(cell) == ta_fast_tag(ta.kind)
-                && gc.read(cell, 1) == encode_word1(writable, len)
+                && gc.flags(cell).contains(TA_FLAG_WRITABLE) == (writable != 0)
+                && gc.storage(cell) == len
                 && gc.read(cell, TA_DATA_PTR_OFFSET) == data_ptr
         }),
         _ => true,
@@ -1160,7 +1160,8 @@ pub fn sync_typed_array_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
     if gc.shape(cell) != FAST_META_SLOW {
         gc.set_shape(cell, tag);
     }
-    gc.write_raw(cell, 1, encode_word1(writable, len));
+    set_cell_flag(gc, cell, TA_FLAG_WRITABLE, writable != 0);
+    gc.set_storage_raw(cell, len);
     gc.write_raw(cell, TA_DATA_PTR_OFFSET, data_ptr);
 }
 
