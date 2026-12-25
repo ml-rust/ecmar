@@ -6679,6 +6679,9 @@ impl Vm {
             stop_word_ptr,
         ));
         ctx.realm_index = self.current_realm.index();
+        ctx.string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
+        ctx.symbol_proto_idx = self.cur_realm.symbol_proto.map_or(0, Handle::index);
+        ctx.function_proto_idx = self.cur_realm.function_proto.map_or(0, Handle::index);
         self.jit_ctx = Some(ctx);
         Some(())
     }
@@ -6711,12 +6714,18 @@ impl Vm {
             .cur_realm
             .array_proto
             .map_or(0, |h| u64::from(h.index()));
+        let string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
+        let symbol_proto_idx = self.cur_realm.symbol_proto.map_or(0, Handle::index);
+        let function_proto_idx = self.cur_realm.function_proto.map_or(0, Handle::index);
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
             ctx.realm_index = realm_index;
             ctx.global_epoch_ptr = global_epoch_ptr;
             ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
             ctx.for_in_ver_ptr = for_in_ver_ptr;
             ctx.string_proto_ver_ptr = string_proto_ver_ptr;
+            ctx.string_proto_idx = string_proto_idx;
+            ctx.symbol_proto_idx = symbol_proto_idx;
+            ctx.function_proto_idx = function_proto_idx;
             ctx.iteration_intact_ptr = iteration_intact_ptr;
             ctx.fast_array_iters_ptr = fast_array_iters_ptr;
             ctx.builtin_fn_bits = builtin_fn_bits;
@@ -6791,6 +6800,9 @@ impl Vm {
                 self.cur_realm
                     .object_proto
                     .map_or(0, |h| u64::from(h.index())),
+                self.cur_realm.string_proto.map_or(0, Handle::index),
+                self.cur_realm.symbol_proto.map_or(0, Handle::index),
+                self.cur_realm.function_proto.map_or(0, Handle::index),
             ))
         } else {
             None
@@ -6819,6 +6831,9 @@ impl Vm {
             fn_call_bits,
             fn_apply_bits,
             object_proto,
+            string_proto_idx,
+            symbol_proto_idx,
+            function_proto_idx,
         )) = outer_ptrs
         {
             ctx.vm = vm_ptr;
@@ -6827,6 +6842,9 @@ impl Vm {
             ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
             ctx.for_in_ver_ptr = for_in_ver_ptr;
             ctx.string_proto_ver_ptr = string_proto_ver_ptr;
+            ctx.string_proto_idx = string_proto_idx;
+            ctx.symbol_proto_idx = symbol_proto_idx;
+            ctx.function_proto_idx = function_proto_idx;
             ctx.array_props_len_ptr = array_props_len_ptr;
             ctx.reg_top_ptr = reg_top_ptr;
             ctx.iteration_intact_ptr = iteration_intact_ptr;
@@ -7499,6 +7517,9 @@ impl Vm {
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,
+            string_proto_idx: self.cur_realm.string_proto.map_or(0, Handle::index),
+            symbol_proto_idx: self.cur_realm.symbol_proto.map_or(0, Handle::index),
+            function_proto_idx: self.cur_realm.function_proto.map_or(0, Handle::index),
             array_props_len_ptr,
             iteration_intact_ptr: std::ptr::addr_of!(self.cur_realm.iteration_intact),
             fast_array_iters_ptr: self.cur_realm.fast_array_iters.as_mut_ptr(),

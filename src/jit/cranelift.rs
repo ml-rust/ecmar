@@ -5716,13 +5716,19 @@ fn emit_virtual_alloc(
         state.ctx_ptr,
         offset_of!(JitContext, scalar_repl_ver_ptr) as i32,
     );
+    let want_ver_ptr = builder.ins().iconst(
+        state.ptr_ty,
+        state.scalar_repl_guard.version_ptr() as usize as i64,
+    );
+    let ptr_ok = builder.ins().icmp(IntCC::Equal, ver_ptr, want_ver_ptr);
     let cur_ver = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), ver_ptr, 0);
     let want_ver = builder
         .ins()
         .iconst(types::I32, state.scalar_repl_guard.version as i64);
-    let ver_ok = builder.ins().icmp(IntCC::Equal, cur_ver, want_ver);
+    let ver_eq = builder.ins().icmp(IntCC::Equal, cur_ver, want_ver);
+    let ver_ok = builder.ins().band(ptr_ok, ver_eq);
     state.record_validity_cell(state.scalar_repl_guard);
     let ok_blk = builder.create_block();
     let deopt_blk = builder.create_block();
@@ -7916,7 +7922,21 @@ fn emit_inlined_pure_callee(
                                 let prefix = builder.ins().ushr(obj_v, shift_32);
                                 let want_prefix =
                                     builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
-                                let ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                                let prefix_ok =
+                                    builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                                let realm_proto = builder.ins().load(
+                                    types::I32,
+                                    MemFlagsData::trusted(),
+                                    state.ctx_ptr,
+                                    offset_of!(JitContext, string_proto_idx) as i32,
+                                );
+                                let want_proto = builder.ins().iconst(
+                                    types::I32,
+                                    i64::from(entry.expected_proto.map_or(0, Handle::index)),
+                                );
+                                let proto_ok =
+                                    builder.ins().icmp(IntCC::Equal, realm_proto, want_proto);
+                                let ok = builder.ins().band(prefix_ok, proto_ok);
                                 builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
                             }
                             crate::value::HeapKind::RegExp | crate::value::HeapKind::DataView => {
@@ -7976,6 +7996,18 @@ fn emit_inlined_pure_callee(
                                     .ins()
                                     .iconst(types::I32, i64::from(entry.receiver_shape.0));
                                 let tag_ok = builder.ins().icmp(IntCC::Equal, ta_tag, want_tag);
+                                let recv_proto = builder.ins().load(
+                                    types::I32,
+                                    MemFlagsData::trusted(),
+                                    recv_hdr,
+                                    8,
+                                );
+                                let want_proto = builder.ins().iconst(
+                                    types::I32,
+                                    i64::from(entry.expected_proto.map_or(0, Handle::index)),
+                                );
+                                let proto_ok =
+                                    builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
                                 let props_len_ptr = builder.ins().load(
                                     state.ptr_ty,
                                     MemFlagsData::trusted(),
@@ -7989,7 +8021,8 @@ fn emit_inlined_pure_callee(
                                     0,
                                 );
                                 let no_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
-                                let ok = builder.ins().band(tag_ok, no_props);
+                                let tag_proto_ok = builder.ins().band(tag_ok, proto_ok);
+                                let ok = builder.ins().band(tag_proto_ok, no_props);
                                 builder.ins().brif(ok, holder_check, &[], slow_blk, &[]);
                             }
                             _ => {
@@ -11053,9 +11086,21 @@ fn emit_get_prop(
                 let prefix = builder.ins().ushr(obj_v, shift_32);
                 let want_prefix = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
                 let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                let realm_proto = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    state.ctx_ptr,
+                    offset_of!(JitContext, string_proto_idx) as i32,
+                );
+                let want_proto = builder.ins().iconst(
+                    types::I32,
+                    i64::from(entry.expected_proto.map_or(0, Handle::index)),
+                );
+                let proto_ok = builder.ins().icmp(IntCC::Equal, realm_proto, want_proto);
+                let recv_ok = builder.ins().band(prefix_ok, proto_ok);
                 builder
                     .ins()
-                    .brif(prefix_ok, holder_check, &[], slow_block, &[]);
+                    .brif(recv_ok, holder_check, &[], slow_block, &[]);
             }
             crate::value::HeapKind::Symbol => {
                 let shift_32 = builder.ins().iconst(types::I64, 32);
@@ -11065,9 +11110,21 @@ fn emit_get_prop(
                     0xfffd_0000_u32 as i64 | (crate::value::HeapKind::Symbol as u8 as i64),
                 );
                 let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+                let realm_proto = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    state.ctx_ptr,
+                    offset_of!(JitContext, symbol_proto_idx) as i32,
+                );
+                let want_proto = builder.ins().iconst(
+                    types::I32,
+                    i64::from(entry.expected_proto.map_or(0, Handle::index)),
+                );
+                let proto_ok = builder.ins().icmp(IntCC::Equal, realm_proto, want_proto);
+                let recv_ok = builder.ins().band(prefix_ok, proto_ok);
                 builder
                     .ins()
-                    .brif(prefix_ok, holder_check, &[], slow_block, &[]);
+                    .brif(recv_ok, holder_check, &[], slow_block, &[]);
             }
             crate::value::HeapKind::Function => {
                 let (_fn_off, fn_hdr) =
@@ -11085,9 +11142,30 @@ fn emit_get_prop(
                         builder
                             .ins()
                             .load(types::I32, MemFlagsData::trusted(), fn_hdr, 8);
-                    let want_proto_idx = entry.expected_proto.map_or(0, |h| h.index());
+                    let fn_state = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        fn_hdr,
+                        FN_STATE_OFFSET,
+                    );
+                    let masked_state = builder.ins().band_imm_s(fn_state, 0b11);
+                    let is_plain = builder.ins().icmp_imm_s(IntCC::Equal, masked_state, 0);
+                    let is_default = builder.ins().icmp_imm_s(IntCC::Equal, fn_proto, 0);
+                    let use_realm_proto = builder.ins().band(is_default, is_plain);
+                    let realm_fn_proto = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        state.ctx_ptr,
+                        offset_of!(JitContext, function_proto_idx) as i32,
+                    );
+                    let eff_proto = builder
+                        .ins()
+                        .select(use_realm_proto, realm_fn_proto, fn_proto);
+                    let want_proto_idx = entry.expected_proto.map_or(0, Handle::index);
                     let want_proto = builder.ins().iconst(types::I32, i64::from(want_proto_idx));
-                    let proto_ok = builder.ins().icmp(IntCC::Equal, fn_proto, want_proto);
+                    let eff_nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, eff_proto, 0);
+                    let proto_eq = builder.ins().icmp(IntCC::Equal, eff_proto, want_proto);
+                    let proto_ok = builder.ins().band(eff_nonzero, proto_eq);
                     let no_props = builder.ins().icmp_imm_s(IntCC::Equal, props_idx, 0);
                     let recv_ok = builder.ins().band(proto_ok, no_props);
                     builder
@@ -11110,6 +11188,15 @@ fn emit_get_prop(
                     .ins()
                     .iconst(types::I32, i64::from(entry.receiver_shape.0));
                 let tag_ok = builder.ins().icmp(IntCC::Equal, ta_tag, want_tag);
+                let recv_proto =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), recv_hdr, 8);
+                let want_proto = builder.ins().iconst(
+                    types::I32,
+                    i64::from(entry.expected_proto.map_or(0, Handle::index)),
+                );
+                let proto_ok = builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
                 let props_len_ptr = builder.ins().load(
                     state.ptr_ty,
                     MemFlagsData::trusted(),
@@ -11121,7 +11208,8 @@ fn emit_get_prop(
                         .ins()
                         .load(types::I64, MemFlagsData::trusted(), props_len_ptr, 0);
                 let no_array_props = builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0);
-                let recv_ok = builder.ins().band(tag_ok, no_array_props);
+                let tag_proto_ok = builder.ins().band(tag_ok, proto_ok);
+                let recv_ok = builder.ins().band(tag_proto_ok, no_array_props);
                 builder
                     .ins()
                     .brif(recv_ok, holder_check, &[], slow_block, &[]);
@@ -14683,13 +14771,18 @@ fn emit_fused_string_char_at_char_code_at(
             state.ctx_ptr,
             offset_of!(JitContext, string_proto_ver_ptr) as i32,
         );
+        let want_ver_ptr = builder
+            .ins()
+            .iconst(state.ptr_ty, sp_guard.version_ptr() as usize as i64);
+        let ptr_ok = builder.ins().icmp(IntCC::Equal, ver_ptr, want_ver_ptr);
         let cur_ver = builder
             .ins()
             .load(types::I32, MemFlagsData::trusted(), ver_ptr, 0);
         state.record_validity_cell(sp_guard);
-        builder
+        let ver_eq = builder
             .ins()
-            .icmp_imm_s(IntCC::Equal, cur_ver, sp_guard.version as i64)
+            .icmp_imm_s(IntCC::Equal, cur_ver, sp_guard.version as i64);
+        builder.ins().band(ptr_ok, ver_eq)
     } else {
         builder.ins().iconst(types::I8, 0)
     };
@@ -18180,6 +18273,9 @@ mod tests {
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,
+            string_proto_idx: vm.cur_realm.string_proto.map_or(0, Handle::index),
+            symbol_proto_idx: vm.cur_realm.symbol_proto.map_or(0, Handle::index),
+            function_proto_idx: vm.cur_realm.function_proto.map_or(0, Handle::index),
             array_props_len_ptr,
             global_ics_ptr,
             global_ics_len,
@@ -18647,6 +18743,9 @@ mod tests {
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,
+            string_proto_idx: vm.cur_realm.string_proto.map_or(0, Handle::index),
+            symbol_proto_idx: vm.cur_realm.symbol_proto.map_or(0, Handle::index),
+            function_proto_idx: vm.cur_realm.function_proto.map_or(0, Handle::index),
             array_props_len_ptr,
             global_ics_ptr,
             global_ics_len,

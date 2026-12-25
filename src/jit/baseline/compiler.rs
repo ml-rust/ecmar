@@ -240,6 +240,7 @@ mod x86_64_impl {
     const OFF_INLINE_SLOTS_PTR: i32 = offset_of!(JitContext, inline_slots_ptr) as i32;
     const OFF_GLOBAL_EPOCH_PTR: i32 = offset_of!(JitContext, global_epoch_ptr) as i32;
     const OFF_ARRAY_PROPS_LEN_PTR: i32 = offset_of!(JitContext, array_props_len_ptr) as i32;
+    const OFF_STRING_PROTO_IDX: i32 = offset_of!(JitContext, string_proto_idx) as i32;
     const OFF_TYPEOF_BITS: i32 = offset_of!(JitContext, typeof_bits) as i32;
     const OFF_GLOBAL_ICS_PTR: i32 = offset_of!(JitContext, global_ics_ptr) as i32;
     const OFF_GLOBAL_ICS_LEN: i32 = offset_of!(JitContext, global_ics_len) as i32;
@@ -965,6 +966,10 @@ mod x86_64_impl {
                                 self.a.shr_ri8(Reg::R9, 32);
                                 self.a.mov_ri32(Reg::R10, STRING_HANDLE_PREFIX as u32);
                                 self.a.cmp_rr(Reg::R9, Reg::R10);
+                                miss.push(self.a.jcc_rel32(Cond::Ne));
+                                let want_proto = entry.expected_proto.map_or(0, |h| h.index());
+                                self.a.mov_rm32(Reg::Rcx, CTX, OFF_STRING_PROTO_IDX);
+                                self.a.cmp_ri32(Reg::Rcx, want_proto as i32);
                                 miss.push(self.a.jcc_rel32(Cond::Ne));
                             }
                             HeapKind::RegExp => {

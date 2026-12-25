@@ -103,6 +103,12 @@ pub struct JitContext {
     pub for_in_ver_ptr: *const u32,
     /// Pointer to `String.prototype`'s validity cell `u32` version word.
     pub string_proto_ver_ptr: *const u32,
+    /// Handle index of active realm's `String.prototype` (`0` when unset).
+    pub string_proto_idx: u32,
+    /// Handle index of active realm's `Symbol.prototype` (`0` when unset).
+    pub symbol_proto_idx: u32,
+    /// Handle index of active realm's `Function.prototype` (`0` when unset).
+    pub function_proto_idx: u32,
     /// Pointer to `Vm::array_props_len`.
     pub array_props_len_ptr: *const u64,
     /// Pointer to `Vm::iteration_intact`.
@@ -293,6 +299,9 @@ impl JitContext {
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,
+            string_proto_idx: 0,
+            symbol_proto_idx: 0,
+            function_proto_idx: 0,
             array_props_len_ptr,
             global_ics_ptr: std::ptr::null(),
             iteration_intact_ptr,

@@ -4208,11 +4208,11 @@ fn arr_to_sorted(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
         vm.push_root(cmp_fn);
     }
     for i in 0..len {
-        if i & 0x3FF == 0 {
-            if let Err(err) = vm.check_stop_signal() {
-                vm.restore_roots(mark);
-                return Err(err);
-            }
+        if i & 0x3FF == 0
+            && let Err(err) = vm.check_stop_signal()
+        {
+            vm.restore_roots(mark);
+            return Err(err);
         }
         let key = Vm::number_to_value(i as f64);
         match vm.get_index(this, key) {
@@ -4354,11 +4354,11 @@ fn arr_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     vm.push_root(this);
     vm.push_root(value);
     for k in 0..len {
-        if k & 0x3FF == 0 {
-            if let Err(err) = vm.check_stop_signal() {
-                vm.restore_roots(mark);
-                return Err(err);
-            }
+        if k & 0x3FF == 0
+            && let Err(err) = vm.check_stop_signal()
+        {
+            vm.restore_roots(mark);
+            return Err(err);
         }
         if k == idx {
             elems.push(value);

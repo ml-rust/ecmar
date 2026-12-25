@@ -627,7 +627,10 @@ impl Vm {
                         Some(f)
                             if f.props().is_none()
                                 && !f.has_null_proto()
-                                && f.proto() == entry.expected_proto
+                                && f.proto()
+                                    .or_else(|| self.fn_default_proto(f.is_async(), f.is_generator()))
+                                    .or(self.cur_realm.object_proto)
+                                    == entry.expected_proto
                     )
                 }
             }
@@ -2250,7 +2253,7 @@ impl Vm {
                     }
                     self.record_proto_ic(
                         handle,
-                        (crate::shape::ShapeId::ROOT, fn_proto),
+                        (crate::shape::ShapeId::ROOT, walk_proto),
                         walk_proto,
                         name,
                         key,

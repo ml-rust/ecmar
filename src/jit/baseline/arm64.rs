@@ -556,6 +556,7 @@ const OFF_INLINE_SLOTS_PTR: usize = offset_of!(JitContext, inline_slots_ptr);
 const OFF_SLOT_GEN_PTR: usize = offset_of!(JitContext, slot_gen_ptr);
 const OFF_GLOBAL_EPOCH_PTR: usize = offset_of!(JitContext, global_epoch_ptr);
 const OFF_ARRAY_PROPS_LEN_PTR: usize = offset_of!(JitContext, array_props_len_ptr);
+const OFF_STRING_PROTO_IDX: usize = offset_of!(JitContext, string_proto_idx);
 const OFF_TYPEOF_BITS: usize = offset_of!(JitContext, typeof_bits);
 const OFF_GLOBAL_ICS_PTR: usize = offset_of!(JitContext, global_ics_ptr);
 const OFF_GLOBAL_ICS_LEN: usize = offset_of!(JitContext, global_ics_len);
@@ -1557,6 +1558,11 @@ impl Arm64BaselineEmitter {
                             self.a.lsr_imm(Reg::X9, Reg::X0, 32);
                             self.a.mov_imm64(Reg::X10, STRING_HANDLE_PREFIX);
                             self.a.cmp_rr(Reg::X9, Reg::X10);
+                            miss.push(self.a.b_cond_rel19(Cond::Ne));
+                            let want_proto = entry.expected_proto.map_or(0, |h| h.index());
+                            self.a.ldr_u32(Reg::X9, CTX, OFF_STRING_PROTO_IDX);
+                            self.a.mov_imm64(Reg::X10, u64::from(want_proto));
+                            self.a.cmp_w(Reg::X9, Reg::X10);
                             miss.push(self.a.b_cond_rel19(Cond::Ne));
                         }
                         HeapKind::RegExp => {

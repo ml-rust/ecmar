@@ -955,13 +955,19 @@ pub(super) fn emit_object_literal(
             state.ptr_ty,
             offset_of!(JitContext, scalar_repl_ver_ptr),
         );
+        let want_ver_ptr = builder.ins().iconst(
+            state.ptr_ty,
+            state.scalar_repl_guard.version_ptr() as usize as i64,
+        );
+        let ptr_ok = builder.ins().icmp(IntCC::Equal, ver_ptr, want_ver_ptr);
         let ver = builder
             .ins()
             .load(types::I32, MemFlagsData::trusted(), ver_ptr, 0);
-        let same =
+        let ver_eq =
             builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, ver, state.scalar_repl_guard.version as i64);
+        let same = builder.ins().band(ptr_ok, ver_eq);
         state.record_validity_cell(state.scalar_repl_guard);
         let guarded = builder.create_block();
         builder.ins().brif(same, guarded, &[], slow, &[]);
