@@ -14,7 +14,7 @@ mod intl;
 mod iterator;
 mod json;
 mod number;
-mod object_math;
+pub(crate) mod object_math;
 mod proxy;
 pub(crate) mod regexp_fast;
 pub(crate) mod string;

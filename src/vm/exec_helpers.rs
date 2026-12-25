@@ -7,6 +7,7 @@ use super::state::{
     MAX_OSR_CACHE_ENTRIES, OsrCacheEntry,
 };
 use crate::atom::PropertyKey;
+use crate::builtins::object_math::is_object_like_handle;
 use crate::bytecode::OpCode;
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
@@ -1825,16 +1826,15 @@ impl Vm {
             }
             return Ok(None);
         }
+        let realm = self
+            .realm_state(self.heap.fn_realm(fn_handle))
+            .unwrap_or(&self.cur_realm);
         let parent_proto = if is_generator && is_async {
-            self.cur_realm
-                .async_generator_proto
-                .or(self.cur_realm.object_proto)
+            realm.async_generator_proto.or(realm.object_proto)
         } else if is_generator {
-            self.cur_realm
-                .generator_proto
-                .or(self.cur_realm.object_proto)
+            realm.generator_proto.or(realm.object_proto)
         } else {
-            self.cur_realm.object_proto
+            realm.object_proto
         };
         let po = self.heap.alloc_object(parent_proto)?;
         if !is_generator {
@@ -2275,28 +2275,24 @@ impl Vm {
             };
             // ES2024 CreateDynamicFunction, RegExp, and TypedArray read/validate
             // arguments before calling GetPrototypeFromConstructor(newTarget, ...).
+            let ctor_realm = self.get_function_realm(ctor)?;
             let defer_proto_lookup = new_target.is_some_and(|nt| !nt.is_nullish())
-                && (self.cur_realm.globals.get("Function") == Some(&ctor)
-                    || self.cur_realm.globals.get("RegExp") == Some(&ctor)
-                    || self.cur_realm.typed_array_protos.contains(&Some(proto))
-                    || self.cur_realm.array_buffer_proto == Some(proto)
-                    || self.cur_realm.data_view_proto == Some(proto));
+                && self.realm_state(ctor_realm).is_some_and(|realm| {
+                    realm.globals.get("Function") == Some(&ctor)
+                        || realm.globals.get("RegExp") == Some(&ctor)
+                        || realm.typed_array_protos.contains(&Some(proto))
+                        || realm.array_buffer_proto == Some(proto)
+                        || realm.data_view_proto == Some(proto)
+                });
             let mut final_proto = if defer_proto_lookup {
                 proto
             } else if let Some(nt) = new_target
                 && !nt.is_nullish()
             {
-                let nt_realm = self.get_function_realm(nt)?;
-                let fallback = self.intrinsic_proto_in_realm(proto, nt_realm);
-                self.get_property(nt, "prototype")?
-                    .as_handle()
-                    .filter(|h| {
-                        !matches!(
-                            h.kind(),
-                            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-                        )
-                    })
-                    .unwrap_or(fallback)
+                match self.get_property(nt, "prototype")?.as_handle() {
+                    Some(h) if is_object_like_handle(h) => h,
+                    _ => self.fallback_proto(proto, ctor_realm, nt)?,
+                }
             } else {
                 proto
             };
@@ -2316,18 +2312,14 @@ impl Vm {
             {
                 let root_mark = self.save_roots();
                 self.push_root(result);
-                let proto_val = self.get_property(nt, "prototype");
+                let looked_up =
+                    self.get_property(nt, "prototype")
+                        .and_then(|p| match p.as_handle() {
+                            Some(h) if is_object_like_handle(h) => Ok(h),
+                            _ => self.fallback_proto(proto, ctor_realm, nt),
+                        });
                 self.restore_roots(root_mark);
-                let fallback = self.intrinsic_proto_in_realm(proto, self.get_function_realm(nt)?);
-                final_proto = proto_val?
-                    .as_handle()
-                    .filter(|h| {
-                        !matches!(
-                            h.kind(),
-                            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-                        )
-                    })
-                    .unwrap_or(fallback);
+                final_proto = looked_up?;
                 self.mark_proto_chain_as_prototype(final_proto);
             }
             if is_constructor_object_override(result) {
@@ -2400,16 +2392,19 @@ impl Vm {
             )));
         }
         let ctor_proto = self.ensure_fn_prototype(ch)?;
-        let proto = if let Some(nt) = new_target
-            && !nt.is_nullish()
-        {
-            self.get_property(nt, "prototype")?
+        let explicit_nt = new_target.filter(|nt| !nt.is_nullish());
+        let own_proto = match explicit_nt {
+            Some(nt) => self
+                .get_property(nt, "prototype")?
                 .as_handle()
-                .filter(|h| h.kind() == HeapKind::Object)
-                .or(ctor_proto)
-                .or(self.cur_realm.object_proto)
-        } else {
-            ctor_proto.or(self.cur_realm.object_proto)
+                .filter(|&h| is_object_like_handle(h)),
+            None => ctor_proto,
+        };
+        let proto = match (own_proto, self.cur_realm.object_proto) {
+            (None, Some(p)) => {
+                Some(self.fallback_proto(p, self.current_realm, explicit_nt.unwrap_or(ctor))?)
+            }
+            (p, _) => p,
         };
         if let Some(p) = proto {
             self.mark_proto_chain_as_prototype(p);

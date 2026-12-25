@@ -4702,7 +4702,7 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     Ok(JsValue::from_bool(frozen))
 }
 
-fn is_object_like_handle(h: Handle) -> bool {
+pub(crate) fn is_object_like_handle(h: Handle) -> bool {
     !matches!(
         h.kind(),
         HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
