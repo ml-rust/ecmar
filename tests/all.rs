@@ -1336,6 +1336,96 @@ fn class_fields_static_blocks_accessors_and_private_members() -> EcmaResult<()> 
 }
 
 #[test]
+fn private_members_cannot_be_installed_twice() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            // Returning an existing object from the base constructor re-runs the
+            // derived class's initializers on it.
+            class Ret { constructor(o) { return o; } }
+            const again = (K) => {
+                const o = {};
+                new K(o);
+                try { new K(o); return false; } catch (e) { return e instanceof TypeError; }
+            };
+            const log = [];
+            const field = again(class extends Ret { a = log.push("a"); #f = log.push("f"); b = log.push("b"); });
+            const method = again(class extends Ret { #m() {} });
+            const accessor = again(class extends Ret { get #a() { return 1; } set #a(v) {} });
+
+            // A second evaluation of the same class has its own names, so it may
+            // install them on an object the first one already initialized.
+            const make = () => class extends Ret { #m() { return 1; } static call(o) { return o.#m(); } };
+            const [K1, K2] = [make(), make()];
+            const o = {};
+            new K1(o);
+            new K2(o);
+            [field, log.join(""), method, accessor, K2.call(o)].join();
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "true,afbaf,true,true,1");
+    Ok(())
+}
+
+/// A field initializer can construct the class again on the same object.
+#[test]
+fn private_fields_reject_reentrant_initialization() -> EcmaResult<()> {
+    let body = r#"
+        class Ret { constructor(o) { return o; } }
+        const threw = (f) => { try { f(); return false; } catch (e) { return e instanceof TypeError; } };
+        let reenter = true;
+        const again = (K, o) => { if (reenter) { reenter = false; new K(o); } };
+        const run = (K) => { reenter = true; return threw(() => new K({})); };
+        const out = [];
+        for (let i = 0; i < 2; i++) {
+            class Own extends Ret { #f = (again(Own, this), 1); }
+            class Before extends Ret { a = again(Before, this); #f = 1; }
+            class Second extends Ret { #f = 1; #g = (again(Second, this), 2); }
+            class Method extends Ret { #m() {} a = again(Method, this); }
+            class Fine extends Ret { #f = 1; #g = this.#f + 1; static sum(o) { return o.#f + o.#g; } }
+            out.push(run(Own), run(Before), run(Second), run(Method), Fine.sum(new Fine({})));
+        }
+        // Two evaluations of one class can both initialize the same object.
+        const make = () => class extends Ret { #f = 1; #g = 2; static sum(o) { return o.#f + o.#g; } };
+        const [K1, K2] = [make(), make()];
+        const o = {};
+        new K1(o);
+        new K2(o);
+        out.push(K2.sum(o), threw(() => new K2(o)));
+        const pair = (v) => class extends Ret {
+            #m() { return v; } get #a() { return v; } set #a(x) { this.#f = x; } #f = v;
+            static run(o) { const r = o.#m() + o.#a + o.#f; o.#a = 5; return r + o.#f; } };
+        const [P1, P2] = [pair(1), pair(2)];
+        const p = {};
+        new P1(p);
+        new P2(p);
+        out.push(P2.run(p), threw(() => P1.run(p)), threw(() => new P2(p)));
+    "#;
+    let expected = "true,true,true,true,3,true,true,true,true,3,3,true,11,true,true";
+    for src in [
+        format!("{body} out.join();"),
+        format!("(() => {{ {body} return out.join(); }})()"),
+    ] {
+        let mut realm = Realm::new()?;
+        let out = realm.eval(&src)?;
+        assert_eq!(realm.format_value(out), expected);
+    }
+    let mut realm = Realm::new()?;
+    let out = realm.eval(
+        r#"
+            class Ret { constructor(o) { return o; } }
+            let reenter = true;
+            class C extends Ret {
+                #f = reenter ? (reenter = false, new C(this), 2) : 1;
+            }
+            try { new C({}); "no error"; } catch (e) { e instanceof TypeError; }
+        "#,
+    )?;
+    assert_eq!(realm.format_value(out), "true");
+    Ok(())
+}
+
+#[test]
 fn review_fixes_private_in_replace_all_split_switch_and_nested_labels() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     let out = realm.eval(

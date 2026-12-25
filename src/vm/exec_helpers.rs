@@ -489,12 +489,18 @@ impl Vm {
     /// Initializes a private member slot (`#name`) on an object or class constructor.
     ///
     /// `name` carries a `\0get:`, `\0set:` or `\0meth:` prefix for accessors and methods.
+    /// A leading `\0new:` drops a member of the same name that an earlier evaluation of
+    /// the class installed.
     pub(super) fn exec_init_private(
         &mut self,
         obj: JsValue,
         name: &str,
         val: JsValue,
     ) -> EcmaResult<()> {
+        let (replace, name) = match name.strip_prefix("\0new:") {
+            Some(k) => (true, k),
+            None => (false, name),
+        };
         let (kind, display) = if let Some(k) = name.strip_prefix("\0get:") {
             (1u8, k)
         } else if let Some(k) = name.strip_prefix("\0set:") {
@@ -522,6 +528,10 @@ impl Vm {
                     "Cannot initialize private member '{display}' on non-extensible object"
                 )));
             }
+        }
+        if replace && self.heap.get_private(bag, key, &self.shapes).is_some() {
+            self.heap
+                .force_remove_property_key(bag, key, &mut self.shapes)?;
         }
         match kind {
             1 => self
