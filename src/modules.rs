@@ -524,7 +524,16 @@ impl Vm {
         }
         if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
             let ns = self.get_or_alloc_module_namespace(&cache_key, existing)?;
-            self.queue_settle_promise(promise, JsValue::from_handle(ns), true);
+            if let Some(&tla_p) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
+                && self
+                    .heap
+                    .promise(tla_p)
+                    .is_some_and(|p| matches!(p.state, PromiseState::Pending))
+            {
+                self.attach_tla_waiter(promise, ns, vec![(cache_key, tla_p)])?;
+            } else {
+                self.queue_settle_promise(promise, JsValue::from_handle(ns), true);
+            }
             self.restore_roots(root_mark);
             return Ok(JsValue::from_handle(promise));
         }
@@ -672,7 +681,16 @@ impl Vm {
             }
             if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
                 let ns = self.get_or_alloc_module_namespace(&cache_key, existing)?;
-                self.queue_settle_promise(promise, JsValue::from_handle(ns), true);
+                if let Some(&tla_p) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
+                    && self
+                        .heap
+                        .promise(tla_p)
+                        .is_some_and(|p| matches!(p.state, PromiseState::Pending))
+                {
+                    self.attach_tla_waiter(promise, ns, vec![(cache_key, tla_p)])?;
+                } else {
+                    self.queue_settle_promise(promise, JsValue::from_handle(ns), true);
+                }
                 return Ok(());
             }
         } else if phase == 2 {
@@ -774,41 +792,6 @@ impl Vm {
                 .deferred_sources
                 .insert(key, source);
         }
-    }
-
-    /// Finds any already-started top-level `await` body promises reachable from `root`
-    /// that are still pending.
-    fn find_pending_tla_deps(&self, root: &ModuleKey) -> Vec<(String, Handle)> {
-        let mut visited: FxHashSet<ModuleKey> = FxHashSet::default();
-        let mut stack: Vec<ModuleKey> = vec![root.clone()];
-        let mut pending = Vec::new();
-        let mut seen_tla: FxHashSet<String> = FxHashSet::default();
-
-        while let Some(key) = stack.pop() {
-            if !visited.insert(key.clone()) {
-                continue;
-            }
-            let cache_key = module_cache_key(&key.0, key.1.as_deref());
-            if let Some(&body_h) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
-                && self
-                    .heap
-                    .promise(body_h)
-                    .is_some_and(|p| matches!(p.state, PromiseState::Pending))
-            {
-                if seen_tla.insert(cache_key.clone()) {
-                    pending.push((cache_key, body_h));
-                }
-                continue;
-            }
-            if let Some(node) = self.cur_realm.pending_modules.nodes.get(&key) {
-                for dep in &node.deps {
-                    if !visited.contains(dep) {
-                        stack.push(dep.clone());
-                    }
-                }
-            }
-        }
-        pending
     }
 
     /// Ensures `key` has been requested (deduplicated against `pending_modules.nodes` and
@@ -1161,28 +1144,6 @@ impl Vm {
             }
 
             // Normal import (phase == 0) or source phase import (phase == 1).
-            if waiter.phase == 0
-                && !self.cur_realm.modules.contains_key(&cache_key)
-                && !self.cur_realm.module_eval_errors.contains_key(&cache_key)
-            {
-                let pending_deps = self.find_pending_tla_deps(&waiter.root);
-                if !pending_deps.is_empty() {
-                    self.save_deferred_sources(&waiter.root);
-                    let source = match self.get_loaded_source(resolved, import_type) {
-                        Some(s) => s,
-                        None => self.request_module_source_sync(resolved, import_type)?,
-                    };
-                    self.attach_deferred_eval_waiter(
-                        waiter.promise,
-                        resolved.to_owned(),
-                        source,
-                        import_type.map(str::to_owned),
-                        pending_deps,
-                    )?;
-                    return Ok(());
-                }
-            }
-
             let mut tla_pending: Vec<(String, Handle)> = Vec::new();
             let raw_ns = if let Some((err, exc_val)) = self.get_module_eval_error(&cache_key) {
                 if let Some(v) = exc_val {
@@ -1293,108 +1254,6 @@ impl Vm {
                     Ok(JsValue::undefined())
                 }),
                 &[JsValue::from_handle(waiter_promise)],
-            )?;
-
-            let _ = self.promise_then(body_promise, Some(on_fulfilled), Some(on_rejected))?;
-        }
-        Ok(())
-    }
-
-    /// Defers evaluating `resolved` until all in-flight top-level `await` dependencies in
-    /// `pending_deps` settle, so live imported bindings are populated before its body runs.
-    fn attach_deferred_eval_waiter(
-        &mut self,
-        waiter_promise: Handle,
-        resolved: String,
-        source: String,
-        import_type: Option<String>,
-        pending_deps: Vec<(String, Handle)>,
-    ) -> EcmaResult<()> {
-        let remaining = Rc::new(Cell::new(pending_deps.len()));
-        let rejected = Rc::new(Cell::new(false));
-        let roots = [JsValue::from_handle(waiter_promise)];
-
-        for (dep_cache_key, body_promise) in pending_deps {
-            let rem = Rc::clone(&remaining);
-            let rej = Rc::clone(&rejected);
-            let r = resolved.clone();
-            let s = source.clone();
-            let it = import_type.clone();
-            let key_ful = dep_cache_key.clone();
-            let on_fulfilled = self.alloc_host_method_rooted(
-                Box::new(move |vm, _this, _args| {
-                    vm.cur_realm.pending_modules.pending_tla.remove(&key_ful);
-                    if rej.get() {
-                        return Ok(JsValue::undefined());
-                    }
-                    let left = rem.get().saturating_sub(1);
-                    rem.set(left);
-                    if left == 0 {
-                        let cache_key = module_cache_key(&r, it.as_deref());
-                        let mut tla_pending: Vec<(String, Handle)> = Vec::new();
-                        match vm.load_and_eval_module_inner(
-                            &r,
-                            &s,
-                            it.as_deref(),
-                            Some(&mut tla_pending),
-                        ) {
-                            Ok(raw_ns) => {
-                                let ns_proxy =
-                                    vm.get_or_alloc_module_namespace(&cache_key, raw_ns)?;
-                                if !tla_pending.is_empty() {
-                                    vm.attach_tla_waiter(waiter_promise, ns_proxy, tla_pending)?;
-                                } else {
-                                    vm.fulfill_promise(
-                                        waiter_promise,
-                                        JsValue::from_handle(ns_proxy),
-                                    );
-                                }
-                            }
-                            Err((_, err)) => {
-                                if matches!(err, EcmaError::Timeout) {
-                                    return Err(err);
-                                }
-                                let reason = vm
-                                    .pending_exception
-                                    .take()
-                                    .or_else(|| vm.error_to_js_value(&err).ok())
-                                    .unwrap_or_else(JsValue::undefined);
-                                vm.reject_promise(waiter_promise, reason);
-                            }
-                        }
-                    }
-                    Ok(JsValue::undefined())
-                }),
-                &roots,
-            )?;
-
-            let rej_flag = Rc::clone(&rejected);
-            let on_rejected = self.alloc_host_method_rooted(
-                Box::new(move |vm, _this, args| {
-                    vm.cur_realm
-                        .pending_modules
-                        .pending_tla
-                        .remove(&dep_cache_key);
-                    let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
-                    let err_msg = crate::builtins::format_error_object(vm, reason)
-                        .unwrap_or_else(|| vm.format_value(reason));
-                    let err = EcmaError::Thrown(err_msg);
-                    if let Some(h) = reason.as_handle() {
-                        vm.cur_realm
-                            .modules
-                            .insert(format!("{dep_cache_key}\0eval_err"), h);
-                    }
-                    vm.cur_realm
-                        .module_eval_errors
-                        .entry(dep_cache_key.clone())
-                        .or_insert((err, Some(reason)));
-                    if !rej_flag.get() {
-                        rej_flag.set(true);
-                        vm.reject_promise(waiter_promise, reason);
-                    }
-                    Ok(JsValue::undefined())
-                }),
-                &roots,
             )?;
 
             let _ = self.promise_then(body_promise, Some(on_fulfilled), Some(on_rejected))?;
@@ -1873,6 +1732,15 @@ impl Vm {
             return Err((EvalPhase::Runtime, err));
         }
         if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
+            if let Some(out) = tla_pending
+                && let Some(&tla_p) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
+                && self
+                    .heap
+                    .promise(tla_p)
+                    .is_some_and(|p| matches!(p.state, PromiseState::Pending))
+            {
+                out.push((cache_key.clone(), tla_p));
+            }
             return Ok((resolved, existing));
         }
         let source = if let Some(loaded) = self.get_loaded_source(&resolved, import_type) {
@@ -2331,6 +2199,15 @@ impl Vm {
             return Err((EvalPhase::Runtime, err));
         }
         if let Some(existing) = self.cur_realm.modules.get(&cache_key).copied() {
+            if let Some(out) = tla_pending
+                && let Some(&tla_p) = self.cur_realm.pending_modules.pending_tla.get(&cache_key)
+                && self
+                    .heap
+                    .promise(tla_p)
+                    .is_some_and(|p| matches!(p.state, PromiseState::Pending))
+            {
+                out.push((cache_key.clone(), tla_p));
+            }
             return Ok(existing);
         }
         self.cur_realm.module_eval_errors.remove(&cache_key);
