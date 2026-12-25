@@ -812,7 +812,9 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             } else {
-                let c = self.src[self.pos..].chars().next().unwrap();
+                let Some(c) = self.src[self.pos..].chars().next() else {
+                    break;
+                };
                 if is_ident_part(c) {
                     self.pos += c.len_utf8();
                     self.col += 1;
@@ -1250,7 +1252,9 @@ impl<'a> Lexer<'a> {
                     s.push(b as char);
                 }
             } else {
-                let ch = self.src[self.pos..].chars().next().unwrap();
+                let Some(ch) = self.src[self.pos..].chars().next() else {
+                    break;
+                };
                 self.pos += ch.len_utf8();
                 self.col += 1;
                 if let Some(buf) = u16_buf.as_mut() {
@@ -1397,7 +1401,9 @@ impl<'a> Lexer<'a> {
                 }
                 r_buf.push('\n');
             } else {
-                let ch = self.advance().unwrap();
+                let Some(ch) = self.advance() else {
+                    break;
+                };
                 if let Some(buf) = cooked_u16.as_mut() {
                     let mut tmp = [0u16; 2];
                     buf.extend_from_slice(ch.encode_utf16(&mut tmp));
@@ -1594,7 +1600,9 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             } else {
-                let c = self.src[self.pos..].chars().next().unwrap();
+                let Some(c) = self.src[self.pos..].chars().next() else {
+                    break;
+                };
                 if is_ident_part(c) {
                     self.pos += c.len_utf8();
                     self.col += 1;

@@ -2729,7 +2729,7 @@ impl Vm {
                 let source: &str = owned_source.as_deref().unwrap_or(root_source);
 
                 if import_type.as_deref() == Some("json") {
-                    let parsed = crate::builtins::parse_json_str(self, &source).map_err(|e| {
+                    let parsed = crate::builtins::parse_json_str(self, source).map_err(|e| {
                         let phase = if is_root {
                             EvalPhase::Parse
                         } else {

@@ -48,8 +48,10 @@ impl ModuleLoader for SharedLoader {
 
 #[test]
 fn eval_shared_retains_same_arc_and_hits_cache() -> EcmaResult<()> {
-    let mut cfg = VmConfig::default();
-    cfg.max_script_cache_bytes = Some(1024 * 1024);
+    let cfg = VmConfig {
+        max_script_cache_bytes: Some(1024 * 1024),
+        ..VmConfig::default()
+    };
     let mut realm = Realm::with_config(cfg)?;
 
     let src: Arc<str> =
@@ -75,7 +77,9 @@ fn eval_shared_retains_same_arc_and_hits_cache() -> EcmaResult<()> {
     let stats_after_second = realm.stats();
     assert_eq!(stats_after_second.script_cache_hits, 1);
 
-    let third = realm.eval_shared_with_phase(Arc::clone(&src)).unwrap();
+    let third = realm
+        .eval_shared_with_phase(Arc::clone(&src))
+        .map_err(|(_, e)| e)?;
     assert_eq!(realm.format_value(third), "6");
     assert_eq!(realm.stats().script_cache_hits, 2);
 
@@ -84,8 +88,10 @@ fn eval_shared_retains_same_arc_and_hits_cache() -> EcmaResult<()> {
 
 #[test]
 fn eval_in_realm_shared_reuses_arc_across_realms() -> EcmaResult<()> {
-    let mut cfg = VmConfig::default();
-    cfg.max_script_cache_bytes = Some(1024 * 1024);
+    let cfg = VmConfig {
+        max_script_cache_bytes: Some(1024 * 1024),
+        ..VmConfig::default()
+    };
     let mut realm = Realm::with_config(cfg)?;
     let r2 = realm.create_realm()?;
 
@@ -100,7 +106,7 @@ fn eval_in_realm_shared_reuses_arc_across_realms() -> EcmaResult<()> {
 
     let v3 = realm
         .eval_in_realm_shared_with_phase(r2, Arc::clone(&src))
-        .unwrap();
+        .map_err(|(_, e)| e)?;
     assert_eq!(realm.format_value(v3), "44");
     assert_eq!(realm.stats().script_cache_hits, 2);
 
@@ -109,8 +115,10 @@ fn eval_in_realm_shared_reuses_arc_across_realms() -> EcmaResult<()> {
 
 #[test]
 fn eval_module_shared_retains_same_arc() -> EcmaResult<()> {
-    let mut cfg = VmConfig::default();
-    cfg.max_script_cache_bytes = Some(1024 * 1024);
+    let cfg = VmConfig {
+        max_script_cache_bytes: Some(1024 * 1024),
+        ..VmConfig::default()
+    };
     let mut realm = Realm::with_config(cfg)?;
 
     let src: Arc<str> = Arc::from("export const answer = 42;");
@@ -128,8 +136,10 @@ fn eval_module_shared_retains_same_arc() -> EcmaResult<()> {
 
 #[test]
 fn async_multi_module_and_multi_realm_share_arc_sources() -> EcmaResult<()> {
-    let mut cfg = VmConfig::default();
-    cfg.max_script_cache_bytes = Some(1024 * 1024);
+    let cfg = VmConfig {
+        max_script_cache_bytes: Some(1024 * 1024),
+        ..VmConfig::default()
+    };
     let mut realm = Realm::with_config(cfg)?;
     let r2 = realm.create_realm()?;
 

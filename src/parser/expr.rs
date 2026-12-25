@@ -465,29 +465,30 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn try_parse_arrow(&mut self) -> EcmaResult<Option<Expr>> {
-        let (is_async, is_single_ident, is_paren_arrow) = if matches!(self.peek(), TokenKind::Async)
-            && self.peek_line_at(1) == self.current_line()
-        {
-            if Parser::is_contextual_ident(self.peek_at(1))
-                && matches!(self.peek_at(2), TokenKind::Arrow)
-                && self.peek_line_at(2) == self.peek_line_at(1)
+        let (is_async, is_single_ident, _is_paren_arrow) =
+            if matches!(self.peek(), TokenKind::Async)
+                && self.peek_line_at(1) == self.current_line()
             {
-                (true, true, false)
-            } else if matches!(self.peek_at(1), TokenKind::LParen) && self.is_paren_arrow(1) {
-                (true, false, true)
+                if Parser::is_contextual_ident(self.peek_at(1))
+                    && matches!(self.peek_at(2), TokenKind::Arrow)
+                    && self.peek_line_at(2) == self.peek_line_at(1)
+                {
+                    (true, true, false)
+                } else if matches!(self.peek_at(1), TokenKind::LParen) && self.is_paren_arrow(1) {
+                    (true, false, true)
+                } else {
+                    return Ok(None);
+                }
+            } else if Parser::is_contextual_ident(self.peek())
+                && matches!(self.peek_at(1), TokenKind::Arrow)
+                && self.peek_line_at(1) == self.current_line()
+            {
+                (false, true, false)
+            } else if matches!(self.peek(), TokenKind::LParen) && self.is_paren_arrow(0) {
+                (false, false, true)
             } else {
                 return Ok(None);
-            }
-        } else if Parser::is_contextual_ident(self.peek())
-            && matches!(self.peek_at(1), TokenKind::Arrow)
-            && self.peek_line_at(1) == self.current_line()
-        {
-            (false, true, false)
-        } else if matches!(self.peek(), TokenKind::LParen) && self.is_paren_arrow(0) {
-            (false, false, true)
-        } else {
-            return Ok(None);
-        };
+            };
 
         if is_async {
             self.advance();
@@ -509,10 +510,8 @@ impl<'a> Parser<'a> {
                 default: None,
                 is_rest: false,
             }])
-        } else if is_paren_arrow {
-            self.parse_params()
         } else {
-            unreachable!()
+            self.parse_params()
         };
         self.in_async = saved_param_async;
         self.in_async_params = saved_param_async_params;
@@ -1827,10 +1826,8 @@ impl<'a> Parser<'a> {
                         stack.push(3);
                     }
                 }
-                TokenKind::TemplateTail { .. } => {
-                    if stack.last() == Some(&3) {
-                        stack.pop();
-                    }
+                TokenKind::TemplateTail { .. } if stack.last() == Some(&3) => {
+                    stack.pop();
                 }
                 _ => {}
             }

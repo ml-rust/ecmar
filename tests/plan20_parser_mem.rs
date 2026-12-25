@@ -2,27 +2,28 @@
 
 use std::borrow::Cow;
 
+use ecmar::error::EcmaResult;
 use ecmar::lexer::{Lexer, TokenKind};
 use ecmar::parser::Parser;
 
 #[test]
-fn lexer_borrows_unescaped_tokens_and_owns_escaped() {
+fn lexer_borrows_unescaped_tokens_and_owns_escaped() -> EcmaResult<()> {
     let src = r#"ident "plain" "esc\n" `tpl` `a\nb`; /foo[\/]bar/gi #priv"#;
     let mut lex = Lexer::new(src);
 
-    let t = lex.next_token().unwrap();
+    let t = lex.next_token()?;
     assert!(matches!(t.kind, TokenKind::Ident(Cow::Borrowed("ident"))));
     assert!(!t.has_escape());
 
-    let t = lex.next_token().unwrap();
+    let t = lex.next_token()?;
     assert!(matches!(t.kind, TokenKind::String(Cow::Borrowed("plain"))));
     assert!(!t.has_escape());
 
-    let t = lex.next_token().unwrap();
+    let t = lex.next_token()?;
     assert!(matches!(&t.kind, TokenKind::String(Cow::Owned(s)) if s == "esc\n"));
     assert!(t.has_escape());
 
-    let t = lex.next_token().unwrap();
+    let t = lex.next_token()?;
     assert!(matches!(
         t.kind,
         TokenKind::TemplateNoSub {
@@ -31,7 +32,7 @@ fn lexer_borrows_unescaped_tokens_and_owns_escaped() {
         }
     ));
 
-    let t = lex.next_token().unwrap();
+    let t = lex.next_token()?;
     assert!(matches!(
         &t.kind,
         TokenKind::TemplateNoSub {
@@ -40,10 +41,10 @@ fn lexer_borrows_unescaped_tokens_and_owns_escaped() {
         } if c == "a\nb" && r == r"a\nb"
     ));
 
-    let t = lex.next_token().unwrap();
+    let t = lex.next_token()?;
     assert!(matches!(t.kind, TokenKind::Semi));
 
-    let t = lex.next_token().unwrap();
+    let t = lex.next_token()?;
     assert!(matches!(
         t.kind,
         TokenKind::RegExp {
@@ -52,11 +53,12 @@ fn lexer_borrows_unescaped_tokens_and_owns_escaped() {
         }
     ));
 
-    let t = lex.next_token().unwrap();
+    let t = lex.next_token()?;
     assert!(matches!(
         t.kind,
         TokenKind::PrivateIdent(Cow::Borrowed("#priv"))
     ));
+    Ok(())
 }
 
 #[test]
@@ -97,7 +99,7 @@ fn nested_parens_and_async_calls_scale_linearly() {
 }
 
 #[test]
-fn arrow_vs_paren_and_async_forms() {
+fn arrow_vs_paren_and_async_forms() -> EcmaResult<()> {
     for valid in [
         "(a) => a",
         "((a) => (b) => a + b)",
@@ -108,7 +110,7 @@ fn arrow_vs_paren_and_async_forms() {
         "() => ({ a: 1 })",
         "((((1))))",
     ] {
-        Parser::parse_source(valid).unwrap_or_else(|e| panic!("expected valid `{valid}`: {e:?}"));
+        let _ = Parser::parse_source(valid)?;
     }
 
     for invalid in [
@@ -124,30 +126,33 @@ fn arrow_vs_paren_and_async_forms() {
             "expected syntax error for `{invalid}`"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn destructuring_defaults_and_cover_init() {
-    Parser::parse_source("({ a = 1 } = x);").unwrap();
-    Parser::parse_source("({ a = { b = 2 } } = x);").unwrap();
-    Parser::parse_source("for ({ a = 1 } of xs) {}").unwrap();
-    Parser::parse_source("for ({ a = 1 } in xs) {}").unwrap();
+fn destructuring_defaults_and_cover_init() -> EcmaResult<()> {
+    let _ = Parser::parse_source("({ a = 1 } = x);")?;
+    let _ = Parser::parse_source("({ a = { b = 2 } } = x);")?;
+    let _ = Parser::parse_source("for ({ a = 1 } of xs) {}")?;
+    let _ = Parser::parse_source("for ({ a = 1 } in xs) {}")?;
     assert!(Parser::parse_source("({ a = 1 });").is_err());
     assert!(Parser::parse_source("({ a = 1, b = 2 });").is_err());
+    Ok(())
 }
 
 #[test]
-fn strict_mode_legacy_octal_checks() {
-    Parser::parse_source("077;").unwrap();
-    Parser::parse_source("077; function f() { 'use strict'; return 1; }").unwrap();
+fn strict_mode_legacy_octal_checks() -> EcmaResult<()> {
+    let _ = Parser::parse_source("077;")?;
+    let _ = Parser::parse_source("077; function f() { 'use strict'; return 1; }")?;
     assert!(Parser::parse_source("'use strict'; 077;").is_err());
     assert!(Parser::parse_source("function f() { 'use strict'; return 077; }").is_err());
     assert!(Parser::parse_source("function f() { 'use strict'; return '\\07'; }").is_err());
     assert!(Parser::parse_module_source("077;").is_err());
+    Ok(())
 }
 
 #[test]
-fn regex_vs_division_and_templates_parse() {
+fn regex_vs_division_and_templates_parse() -> EcmaResult<()> {
     for src in [
         "const x = a / b / c;",
         "function f() { return /abc/gi; }",
@@ -156,8 +161,9 @@ fn regex_vs_division_and_templates_parse() {
         "const crlf = `a\r\nb`;",
         "tag`raw\\n${x}end`;",
     ] {
-        Parser::parse_source(src).unwrap_or_else(|e| panic!("failed to parse `{src}`: {e:?}"));
+        let _ = Parser::parse_source(src)?;
     }
+    Ok(())
 }
 
 #[test]
