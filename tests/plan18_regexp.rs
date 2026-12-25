@@ -149,3 +149,188 @@ fn jit_cached_lazy_regexp_test_and_exec() -> EcmaResult<()> {
     "#;
     assert_eval_str(src, "64:world")
 }
+
+#[test]
+fn fast_trim_and_whitespace_alt_patterns() -> EcmaResult<()> {
+    let src = r#"
+        const trim = /^[\s\uFEFF\xA0]+|[\s\uFEFF\xA0]+$/g;
+        const inputs = [
+            "",
+            "   ",
+            "\uFEFF\xA0\t\n\r\f\v ",
+            "abc",
+            "  abc",
+            "abc  ",
+            "  abc  ",
+            "\uFEFFhello\xA0",
+            "\xA0\u2003hi\u3000\uFEFF",
+            "a".repeat(200) + "é",
+            " " + "a".repeat(200) + "’ ",
+            "a b c",
+        ];
+        const out = inputs.map((s) => {
+            trim.lastIndex = 0;
+            const t = trim.test(s);
+            trim.lastIndex = 0;
+            const e = trim.exec(s);
+            const r = s.replace(trim, "");
+            return [t, e ? e.index + ":" + e[0].length : "null", r.length, r].join(",");
+        });
+        out.join("|");
+    "#;
+    let long_a = "a".repeat(200);
+    let expected = [
+        "false,null,0,".to_owned(),
+        "true,0:3,0,".to_owned(),
+        "true,0:8,0,".to_owned(),
+        "false,null,3,abc".to_owned(),
+        "true,0:2,3,abc".to_owned(),
+        "true,3:2,3,abc".to_owned(),
+        "true,0:2,3,abc".to_owned(),
+        "true,0:1,5,hello".to_owned(),
+        "true,0:2,2,hi".to_owned(),
+        format!("false,null,201,{long_a}é"),
+        format!("true,0:1,201,{long_a}’"),
+        "false,null,5,a b c".to_owned(),
+    ]
+    .join("|");
+    assert_eval_str(src, &expected)
+}
+
+#[test]
+fn fast_jquery_trim_handles_leading_trailing_and_escapes() -> EcmaResult<()> {
+    let src = r#"
+        const trimjq = /^[\x20\t\r\n\f]+|((?:^|[^\\])(?:\\.)*)[\x20\t\r\n\f]+$/g;
+        const cases = [
+            "",
+            "abc",
+            "   ",
+            "  abc",
+            "abc  ",
+            "  abc  ",
+            "a\\ ",
+            "a\\\\ ",
+            "a\nb  ",
+            "  " + "x".repeat(120) + "é",
+            "x".repeat(120) + "’",
+        ];
+        const out = cases.map((s) => {
+            trimjq.lastIndex = 0;
+            const e1 = trimjq.exec(s);
+            const li1 = trimjq.lastIndex;
+            const e2 = e1 ? trimjq.exec(s) : null;
+            const r = s.replace(trimjq, "$1");
+            const fmt = (m) => m ? m.index + ":" + JSON.stringify(m[0]) + ":" + (m[1] === undefined ? "U" : JSON.stringify(m[1])) : "null";
+            return [fmt(e1), li1, fmt(e2), JSON.stringify(r)].join(",");
+        });
+        out.join("|");
+    "#;
+    let long_x = "x".repeat(120);
+    let expected = [
+        r#"null,0,null,"""#.to_owned(),
+        r#"null,0,null,"abc""#.to_owned(),
+        r#"0:"   ":U,3,null,"""#.to_owned(),
+        r#"0:"  ":U,2,null,"abc""#.to_owned(),
+        r#"2:"c  ":"c",5,null,"abc""#.to_owned(),
+        r#"0:"  ":U,2,4:"c  ":"c","abc""#.to_owned(),
+        r#"null,0,null,"a\\ ""#.to_owned(),
+        r#"0:"a\\\\ ":"a\\\\",4,null,"a\\\\""#.to_owned(),
+        r#"2:"b  ":"b",5,null,"a\nb""#.to_owned(),
+        format!(r#"0:"  ":U,2,null,"{long_x}é""#),
+        format!(r#"null,0,null,"{long_x}’""#),
+    ]
+    .join("|");
+    assert_eval_str(src, &expected)
+}
+
+#[test]
+fn fast_literal_alt_and_anchored_and_ordered_priority() -> EcmaResult<()> {
+    let src = r#"
+        const alti = /<script|<style|<link/i;
+        const alt = /<script|<style|<link/;
+        const ms = /^-ms-/;
+        const ordered = /ab|abc/;
+        const single = /<script/i;
+        const stickyAlt = /foo|bar/y;
+        stickyAlt.lastIndex = 3;
+        const sm = stickyAlt.exec("xxxbar");
+        const smLi = stickyAlt.lastIndex;
+        const stickyMiss = /foo|bar/y;
+        stickyMiss.lastIndex = 1;
+        const sm2 = stickyMiss.exec("xxxbar");
+        const sm2Li = stickyMiss.lastIndex;
+        const html = "<div><span>hello</span></div>";
+        const htmlUpper = "<div><STYLE>body{}</STYLE><SCRIPT></SCRIPT></div>";
+        const msRe = ms.exec("-ms-flex");
+        const msMiss = ms.exec("a-ms-flex");
+        const msGlobal = /^-ms-/g;
+        const msG1 = msGlobal.exec("-ms-a");
+        const msG2 = msGlobal.exec("-ms-a");
+        const mHtml = alti.exec(html);
+        const mUpper = alti.exec(htmlUpper);
+        const mCase = alt.exec(htmlUpper);
+        const mSingle = single.exec(htmlUpper);
+        const mOrd = ordered.exec("abc");
+        const unicodeI = /script/iu;
+        const longS = "\u017Fcript";
+        const mUnicodeI = unicodeI.test(longS);
+        [
+            alti.test(html),
+            mHtml ? mHtml[0] : "null",
+            mUpper ? mUpper.index + ":" + mUpper[0] : "null",
+            mCase ? mCase[0] : "null",
+            mSingle ? mSingle.index + ":" + mSingle[0] : "null",
+            msRe ? msRe.index + ":" + msRe[0] : "null",
+            msMiss ? msMiss[0] : "null",
+            msG1 ? msG1[0] : "null",
+            msG2 ? msG2[0] : "null",
+            mOrd ? mOrd[0] : "null",
+            sm ? sm.index + ":" + sm[0] + ":" + smLi : "null",
+            sm2 ? sm2[0] : "null:" + sm2Li,
+            mUnicodeI,
+            "x<STYLE>y".replace(alti, "!"),
+        ].join("|");
+    "#;
+    assert_eval_str(
+        src,
+        "false|null|5:<STYLE|null|26:<SCRIPT|0:-ms-|null|-ms-|null|ab|3:bar:6|null:0|true|x!>y",
+    )
+}
+
+#[test]
+fn fast_ascii_char_class_and_byte_capture() -> EcmaResult<()> {
+    let src = r#"
+        const cls = /[&<>"'=]/;
+        const clsG = /[&<>"'`=]/g;
+        const dash = /-([a-z])/g;
+        const dashI = /-([a-z])/gi;
+        const stickyCls = /[a-z]/y;
+        stickyCls.lastIndex = 2;
+        const sc = stickyCls.exec("12x4");
+        const scLi = stickyCls.lastIndex;
+        const stickyDash = /-([a-z])/y;
+        stickyDash.lastIndex = 3;
+        const sd = stickyDash.exec("foo-bar");
+        const sdLi = stickyDash.lastIndex;
+        const res = [
+            cls.test("plain text é ’"),
+            cls.test("a=b"),
+            cls.exec("a<b>c").index + ":" + cls.exec("a<b>c")[0],
+            "a&b<c`d'e".match(clsG).join(""),
+            "border-top-left-radius".replace(dash, (_, c) => c.toUpperCase()),
+            "a-b-C".replace(dash, "$1"),
+            "a-b-C".replace(dashI, "$1"),
+            dash.test("no-Match-Here"),
+            (dash.lastIndex = 0, dash.exec("foo-z")[0] + ":" + dash.exec("foo-z")),
+            (dash.lastIndex = 0, (() => { const m = dash.exec("foo-z"); return m[0] + "," + m[1] + "," + m.index + "," + dash.lastIndex + "," + RegExp.$1; })()),
+            sc ? sc[0] + ":" + scLi : "null",
+            sd ? sd[0] + ":" + sd[1] + ":" + sdLi : "null",
+            "trailing-".replace(dash, "!"),
+        ].join("|");
+        res;
+    "#;
+    assert_eval_str(
+        src,
+        "false|true|1:<|&<`'|borderTopLeftRadius|ab-C|abC|false|-z:null|-z,z,3,5,z|x:3|-b:b:5|trailing-",
+    )
+}

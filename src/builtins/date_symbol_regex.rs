@@ -637,7 +637,9 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
                     source,
                     ignore_case,
                     multiline,
+                    dot_all,
                     sticky,
+                    parsed.unicode,
                     parsed.unicode_sets,
                 );
                 let candidate = Arc::new(SharedCompiledRegex {

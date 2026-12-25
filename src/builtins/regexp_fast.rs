@@ -67,7 +67,7 @@ fn ascii_bitmap_contains(bits: &[u64; 2], b: u8) -> bool {
 }
 
 /// A character class predicate for anchored fast-path matching.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FastClass {
     /// Exact ECMA-262 WhiteSpace | LineTerminator (`\s`).
     JsWhitespace,
@@ -172,8 +172,18 @@ impl FastClass {
     }
 }
 
-/// Specialized matcher for anchored char-class patterns that `regexr` would
-/// otherwise route to `PikeVm` and scan from every byte offset.
+/// Outcome of attempting to execute a [`FastMatcher`].
+pub(crate) enum FastMatch {
+    /// Match found; spans have been appended.
+    Matched,
+    /// Guaranteed no match; nothing appended.
+    NoMatch,
+    /// Rare edge case; caller must fall back to the compiled `regexr` engine.
+    Fallback,
+}
+
+/// Specialized matcher for common patterns that `regexr` would otherwise route
+/// to `PikeVm` and scan from every byte offset.
 #[derive(Debug, Clone)]
 pub(crate) enum FastMatcher {
     /// `^<class>(+|*)|<class>(+|*)$` (non-multiline, non-sticky, non-unicode-sets).
@@ -183,8 +193,31 @@ pub(crate) enum FastMatcher {
         end_class: FastClass,
         end_min: usize,
     },
+    /// `^<class>+|((?:^|[^\\])(?:\\.)*)<class>+$` (non-multiline, non-sticky,
+    /// non-dotAll, non-unicode-sets). Fast-paths leading match and O(1)
+    /// trailing non-match rejection; falls back to `regexr` when the last byte
+    /// is in `<class>`.
+    StartAltEscapedEnd { class: FastClass },
     /// `<class>(+|*)$` (non-multiline, non-sticky, non-unicode-sets).
     EndAnchored { class: FastClass, min: usize },
+    /// Top-level alternation of 1..=16 pure ASCII literal branches, optionally
+    /// start-anchored (`^`).
+    LiteralAlt {
+        branches: Vec<Box<[u8]>>,
+        first_bytes: Box<[u64; 2]>,
+        first_list: [u8; 4],
+        first_list_len: u8,
+        start_anchored: bool,
+        ignore_case: bool,
+    },
+    /// Single positive ASCII character class `[...]` (no captures).
+    AsciiCharClass { bits: Box<[u64; 2]> },
+    /// `<ascii_byte>(<ascii_class>)` with one capture group.
+    AsciiBytePlusClassCapture {
+        prefix: u8,
+        class: Box<[u64; 2]>,
+        ignore_case: bool,
+    },
 }
 
 fn parse_quant(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
@@ -209,27 +242,188 @@ fn parse_hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_class_escape_byte(bytes: &[u8], pos: usize) -> Option<(u8, usize)> {
+#[inline]
+fn bytes_eq_ascii(a: u8, b: u8, ignore_case: bool) -> bool {
+    a == b || (ignore_case && a.eq_ignore_ascii_case(&b))
+}
+
+#[inline]
+fn starts_with_ascii(haystack: &[u8], pos: usize, needle: &[u8], ignore_case: bool) -> bool {
+    let end = match pos.checked_add(needle.len()) {
+        Some(end) if end <= haystack.len() => end,
+        _ => return false,
+    };
+    let slice = &haystack[pos..end];
+    if !ignore_case {
+        slice == needle
+    } else {
+        slice.eq_ignore_ascii_case(needle)
+    }
+}
+
+fn parse_class_escape_char(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
     let esc = *bytes.get(pos + 1)?;
     match esc {
-        b't' => Some((b'\t', pos + 2)),
-        b'n' => Some((b'\n', pos + 2)),
-        b'r' => Some((b'\r', pos + 2)),
-        b'f' => Some((0x0C, pos + 2)),
-        b'v' => Some((0x0B, pos + 2)),
+        b't' => Some(('\t', pos + 2)),
+        b'n' => Some(('\n', pos + 2)),
+        b'r' => Some(('\r', pos + 2)),
+        b'f' => Some(('\x0C', pos + 2)),
+        b'v' => Some(('\x0B', pos + 2)),
         b'x' => {
             let hi = parse_hex_digit(*bytes.get(pos + 2)?)?;
             let lo = parse_hex_digit(*bytes.get(pos + 3)?)?;
             let val = (hi << 4) | lo;
-            (val < 0x80).then_some((val, pos + 4))
+            char::from_u32(u32::from(val)).map(|ch| (ch, pos + 4))
+        }
+        b'u' => {
+            let h0 = parse_hex_digit(*bytes.get(pos + 2)?)?;
+            let h1 = parse_hex_digit(*bytes.get(pos + 3)?)?;
+            let h2 = parse_hex_digit(*bytes.get(pos + 4)?)?;
+            let h3 = parse_hex_digit(*bytes.get(pos + 5)?)?;
+            let val =
+                (u32::from(h0) << 12) | (u32::from(h1) << 8) | (u32::from(h2) << 4) | u32::from(h3);
+            char::from_u32(val).map(|ch| (ch, pos + 6))
         }
         b'\\' | b'-' | b']' | b'[' | b'^' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'{'
-        | b'}' | b'|' | b'/' | b'$' => Some((esc, pos + 2)),
+        | b'}' | b'|' | b'/' | b'$' => Some((esc as char, pos + 2)),
         _ => None,
     }
 }
 
-fn parse_fast_class(bytes: &[u8], pos: usize, ignore_case: bool) -> Option<(FastClass, usize)> {
+fn parse_class_escape_byte(bytes: &[u8], pos: usize) -> Option<(u8, usize)> {
+    let (ch, next) = parse_class_escape_char(bytes, pos)?;
+    u8::try_from(ch).ok().filter(|&b| b < 0x80).map(|b| (b, next))
+}
+
+fn parse_bracket_class(
+    source: &str,
+    pos: usize,
+    ignore_case: bool,
+) -> Option<(FastClass, usize)> {
+    let bytes = source.as_bytes();
+    if bytes.get(pos) != Some(&b'[') {
+        return None;
+    }
+    let mut p = pos + 1;
+    if bytes.get(p) == Some(&b'^') {
+        return None;
+    }
+    // Fast case: `[\s]` alone.
+    if bytes.get(p..p + 3) == Some(b"\\s]") {
+        return Some((FastClass::JsWhitespace, p + 3));
+    }
+    let mut bits = [0u64; 2];
+    let mut any = false;
+    let mut has_s = false;
+    let mut all_ws = true;
+    while let Some(&b) = bytes.get(p) {
+        if b == b']' {
+            if has_s {
+                return all_ws.then_some((FastClass::JsWhitespace, p + 1));
+            }
+            return any.then_some((FastClass::Ascii(Box::new(bits)), p + 1));
+        }
+        if b == b'\\' {
+            match bytes.get(p + 1)? {
+                b's' => {
+                    has_s = true;
+                    any = true;
+                    p += 2;
+                    continue;
+                }
+                b'd' => {
+                    if has_s {
+                        return None;
+                    }
+                    all_ws = false;
+                    for d in b'0'..=b'9' {
+                        ascii_bitmap_set(&mut bits, d, false);
+                    }
+                    any = true;
+                    p += 2;
+                    continue;
+                }
+                b'w' => {
+                    if has_s {
+                        return None;
+                    }
+                    all_ws = false;
+                    for d in b'0'..=b'9' {
+                        ascii_bitmap_set(&mut bits, d, false);
+                    }
+                    for c in b'A'..=b'Z' {
+                        ascii_bitmap_set(&mut bits, c, false);
+                    }
+                    for c in b'a'..=b'z' {
+                        ascii_bitmap_set(&mut bits, c, false);
+                    }
+                    ascii_bitmap_set(&mut bits, b'_', false);
+                    any = true;
+                    p += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if b == b'[' {
+            return None;
+        }
+        let (lo_ch, after_lo) = if b == b'\\' {
+            parse_class_escape_char(bytes, p)?
+        } else if b < 0x80 {
+            (b as char, p + 1)
+        } else {
+            let ch = source[p..].chars().next()?;
+            (ch, p + ch.len_utf8())
+        };
+        if bytes.get(after_lo) == Some(&b'-')
+            && bytes.get(after_lo + 1).is_some_and(|&n| n != b']')
+        {
+            if has_s {
+                return None;
+            }
+            all_ws = false;
+            let lo = u8::try_from(lo_ch).ok().filter(|&v| v < 0x80)?;
+            let rb = bytes[after_lo + 1];
+            let (hi, after_hi) = if rb == b'\\' {
+                parse_class_escape_byte(bytes, after_lo + 1)?
+            } else if rb < 0x80 && rb != b'[' {
+                (rb, after_lo + 2)
+            } else {
+                return None;
+            };
+            if lo > hi {
+                return None;
+            }
+            for c in lo..=hi {
+                ascii_bitmap_set(&mut bits, c, ignore_case);
+            }
+            any = true;
+            p = after_hi;
+        } else if is_js_ws(lo_ch) {
+            if let Ok(lo) = u8::try_from(lo_ch)
+                && lo < 0x80
+            {
+                ascii_bitmap_set(&mut bits, lo, ignore_case);
+            }
+            any = true;
+            p = after_lo;
+        } else {
+            if has_s {
+                return None;
+            }
+            all_ws = false;
+            let lo = u8::try_from(lo_ch).ok().filter(|&v| v < 0x80)?;
+            ascii_bitmap_set(&mut bits, lo, ignore_case);
+            any = true;
+            p = after_lo;
+        }
+    }
+    None
+}
+
+fn parse_fast_class(source: &str, pos: usize, ignore_case: bool) -> Option<(FastClass, usize)> {
+    let bytes = source.as_bytes();
     match *bytes.get(pos)? {
         b'\\' => match *bytes.get(pos + 1)? {
             b's' => Some((FastClass::JsWhitespace, pos + 2)),
@@ -242,100 +436,8 @@ fn parse_fast_class(bytes: &[u8], pos: usize, ignore_case: bool) -> Option<(Fast
                 Some((FastClass::Ascii(Box::new(bits)), next))
             }
         },
-        b'[' => {
-            let mut p = pos + 1;
-            if bytes.get(p) == Some(&b'^') {
-                return None;
-            }
-            // Fast case: `[\s]` alone.
-            if bytes.get(p..p + 3) == Some(b"\\s]") {
-                return Some((FastClass::JsWhitespace, p + 3));
-            }
-            let mut bits = [0u64; 2];
-            let mut any = false;
-            while let Some(&b) = bytes.get(p) {
-                if b == b']' {
-                    return any.then_some((FastClass::Ascii(Box::new(bits)), p + 1));
-                }
-                if b == b'\\' {
-                    match bytes.get(p + 1)? {
-                        b'd' => {
-                            for d in b'0'..=b'9' {
-                                ascii_bitmap_set(&mut bits, d, false);
-                            }
-                            any = true;
-                            p += 2;
-                            continue;
-                        }
-                        b'w' => {
-                            for d in b'0'..=b'9' {
-                                ascii_bitmap_set(&mut bits, d, false);
-                            }
-                            for c in b'A'..=b'Z' {
-                                ascii_bitmap_set(&mut bits, c, false);
-                            }
-                            for c in b'a'..=b'z' {
-                                ascii_bitmap_set(&mut bits, c, false);
-                            }
-                            ascii_bitmap_set(&mut bits, b'_', false);
-                            any = true;
-                            p += 2;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                let (lo, after_lo) = if b == b'\\' {
-                    parse_class_escape_byte(bytes, p)?
-                } else if b < 0x80 && b != b'[' {
-                    (b, p + 1)
-                } else {
-                    return None;
-                };
-                if bytes.get(after_lo) == Some(&b'-')
-                    && bytes.get(after_lo + 1).is_some_and(|&n| n != b']')
-                {
-                    let rb = bytes[after_lo + 1];
-                    let (hi, after_hi) = if rb == b'\\' {
-                        parse_class_escape_byte(bytes, after_lo + 1)?
-                    } else if rb < 0x80 && rb != b'[' {
-                        (rb, after_lo + 2)
-                    } else {
-                        return None;
-                    };
-                    if lo > hi {
-                        return None;
-                    }
-                    for c in lo..=hi {
-                        ascii_bitmap_set(&mut bits, c, ignore_case);
-                    }
-                    any = true;
-                    p = after_hi;
-                } else {
-                    ascii_bitmap_set(&mut bits, lo, ignore_case);
-                    any = true;
-                    p = after_lo;
-                }
-            }
-            None
-        }
-        b if b < 0x80
-            && !matches!(
-                b,
-                b'^' | b'$'
-                    | b'.'
-                    | b'*'
-                    | b'+'
-                    | b'?'
-                    | b'('
-                    | b')'
-                    | b'['
-                    | b']'
-                    | b'{'
-                    | b'}'
-                    | b'|'
-            ) =>
-        {
+        b'[' => parse_bracket_class(source, pos, ignore_case),
+        b if is_plain_ascii_literal_byte(b) => {
             let mut bits = [0u64; 2];
             ascii_bitmap_set(&mut bits, b, ignore_case);
             Some((FastClass::Ascii(Box::new(bits)), pos + 1))
@@ -344,53 +446,198 @@ fn parse_fast_class(bytes: &[u8], pos: usize, ignore_case: bool) -> Option<(Fast
     }
 }
 
+#[inline]
+fn is_plain_ascii_literal_byte(b: u8) -> bool {
+    b < 0x80
+        && !matches!(
+            b,
+            b'^' | b'$'
+                | b'.'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'|'
+                | b'\\'
+        )
+}
+
+fn parse_literal_alt(source: &str, ignore_case: bool, multiline: bool) -> Option<FastMatcher> {
+    let bytes = source.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut branches = Vec::new();
+    let mut anchored: Option<bool> = None;
+    let mut first_bytes = [0u64; 2];
+    for part in bytes.split(|&b| b == b'|') {
+        if branches.len() >= 16 {
+            return None;
+        }
+        let (is_anchored, lit) = match part.strip_prefix(b"^") {
+            Some(rest) => {
+                if multiline {
+                    return None;
+                }
+                (true, rest)
+            }
+            None => (false, part),
+        };
+        if let Some(prev) = anchored
+            && prev != is_anchored
+        {
+            return None;
+        }
+        anchored = Some(is_anchored);
+        if lit.is_empty() || !lit.iter().all(|&b| is_plain_ascii_literal_byte(b)) {
+            return None;
+        }
+        ascii_bitmap_set(&mut first_bytes, lit[0], ignore_case);
+        branches.push(lit.to_vec().into_boxed_slice());
+    }
+    let start_anchored = anchored?;
+    if branches.is_empty() {
+        return None;
+    }
+    let mut first_list = [0u8; 4];
+    let mut first_list_len = 0u8;
+    for b in 0u8..128 {
+        if ascii_bitmap_contains(&first_bytes, b) {
+            if (first_list_len as usize) < first_list.len() {
+                first_list[first_list_len as usize] = b;
+            }
+            first_list_len = first_list_len.saturating_add(1);
+        }
+    }
+    Some(FastMatcher::LiteralAlt {
+        branches,
+        first_bytes: Box::new(first_bytes),
+        first_list,
+        first_list_len,
+        start_anchored,
+        ignore_case,
+    })
+}
+
+fn parse_ascii_byte_plus_class_capture(
+    source: &str,
+    ignore_case: bool,
+) -> Option<FastMatcher> {
+    let bytes = source.as_bytes();
+    let (prefix, after_prefix) = match *bytes.first()? {
+        b'\\' => parse_class_escape_byte(bytes, 0)?,
+        b if is_plain_ascii_literal_byte(b) => (b, 1),
+        _ => return None,
+    };
+    if bytes.get(after_prefix) != Some(&b'(') {
+        return None;
+    }
+    let (class, after_class) = parse_bracket_class(source, after_prefix + 1, ignore_case)?;
+    let FastClass::Ascii(bits) = class else {
+        return None;
+    };
+    if bytes.get(after_class) == Some(&b')') && after_class + 1 == bytes.len() {
+        Some(FastMatcher::AsciiBytePlusClassCapture {
+            prefix,
+            class: bits,
+            ignore_case,
+        })
+    } else {
+        None
+    }
+}
+
+const ESCAPED_END_PREFIX: &[u8] = b"((?:^|[^\\\\])(?:\\\\.)*)";
+
 impl FastMatcher {
     /// Compiles a specialized matcher if `source` and flags match a supported shape.
     pub(crate) fn compile(
         source: &str,
         ignore_case: bool,
         multiline: bool,
+        dot_all: bool,
         sticky: bool,
+        unicode: bool,
         unicode_sets: bool,
     ) -> Option<Self> {
-        if multiline || sticky || unicode_sets {
+        if unicode_sets {
             return None;
         }
         let bytes = source.as_bytes();
-        if bytes.first() == Some(&b'^') {
-            let (start_class, p) = parse_fast_class(bytes, 1, ignore_case)?;
-            let (start_min, p) = parse_quant(bytes, p)?;
-            if bytes.get(p) != Some(&b'|') {
-                return None;
-            }
-            let (end_class, p) = parse_fast_class(bytes, p + 1, ignore_case)?;
-            let (end_min, p) = parse_quant(bytes, p)?;
-            if p + 1 == bytes.len() && bytes[p] == b'$' {
-                Some(Self::StartAltEnd {
-                    start_class,
-                    start_min,
-                    end_class,
-                    end_min,
-                })
-            } else {
-                None
-            }
-        } else {
-            let (class, p) = parse_fast_class(bytes, 0, ignore_case)?;
-            let (min, p) = parse_quant(bytes, p)?;
-            if p + 1 == bytes.len() && bytes[p] == b'$' {
-                Some(Self::EndAnchored { class, min })
-            } else {
-                None
+        if !multiline && !sticky {
+            if bytes.first() == Some(&b'^') {
+                if let Some((start_class, p)) = parse_fast_class(source, 1, ignore_case)
+                    && let Some((start_min, p)) = parse_quant(bytes, p)
+                    && bytes.get(p) == Some(&b'|')
+                {
+                    let alt_pos = p + 1;
+                    if let Some((end_class, p)) = parse_fast_class(source, alt_pos, ignore_case)
+                        && let Some((end_min, p)) = parse_quant(bytes, p)
+                        && p + 1 == bytes.len()
+                        && bytes[p] == b'$'
+                    {
+                        return Some(Self::StartAltEnd {
+                            start_class,
+                            start_min,
+                            end_class,
+                            end_min,
+                        });
+                    }
+                    if !dot_all
+                        && start_min == 1
+                        && bytes.get(alt_pos..alt_pos + ESCAPED_END_PREFIX.len())
+                            == Some(ESCAPED_END_PREFIX)
+                        && let Some((end_class, p)) =
+                            parse_fast_class(source, alt_pos + ESCAPED_END_PREFIX.len(), ignore_case)
+                        && let Some((end_min, p)) = parse_quant(bytes, p)
+                        && end_min == 1
+                        && p + 1 == bytes.len()
+                        && bytes[p] == b'$'
+                        && start_class == end_class
+                    {
+                        return Some(Self::StartAltEscapedEnd { class: start_class });
+                    }
+                }
+            } else if let Some((class, p)) = parse_fast_class(source, 0, ignore_case)
+                && let Some((min, p)) = parse_quant(bytes, p)
+                && p + 1 == bytes.len()
+                && bytes[p] == b'$'
+            {
+                return Some(Self::EndAnchored { class, min });
             }
         }
+        // In unicode mode with `i`, non-ASCII characters (`ſ`, `K`) fold to ASCII.
+        if ignore_case && unicode {
+            return None;
+        }
+        if let Some((FastClass::Ascii(bits), end)) = parse_bracket_class(source, 0, ignore_case)
+            && end == bytes.len()
+        {
+            return Some(Self::AsciiCharClass { bits });
+        }
+        if let Some(m) = parse_ascii_byte_plus_class_capture(source, ignore_case) {
+            return Some(m);
+        }
+        parse_literal_alt(source, ignore_case, multiline)
     }
 
     #[inline]
-    pub(crate) fn find_from(&self, input: &str, start: usize) -> Option<(usize, usize)> {
+    pub(crate) fn match_into(
+        &self,
+        input: &str,
+        start: usize,
+        sticky: bool,
+        captures: bool,
+        spans: &mut Vec<Span>,
+    ) -> FastMatch {
         let len = input.len();
         if start > len {
-            return None;
+            return FastMatch::NoMatch;
         }
         match self {
             Self::StartAltEnd {
@@ -402,29 +649,188 @@ impl FastMatcher {
                 if start == 0 {
                     let end = start_class.scan_forward(input, 0);
                     if *start_min == 0 || end > 0 {
-                        return Some((0, end));
+                        spans.push(Some((0, end)));
+                        return FastMatch::Matched;
                     }
                 }
                 if *end_min > 0 && start >= len {
-                    return None;
+                    return FastMatch::NoMatch;
                 }
                 let tail_start = end_class.scan_backward(input, start, len);
                 if *end_min == 0 || tail_start < len {
-                    Some((tail_start, len))
+                    spans.push(Some((tail_start, len)));
+                    FastMatch::Matched
                 } else {
-                    None
+                    FastMatch::NoMatch
+                }
+            }
+            Self::StartAltEscapedEnd { class } => {
+                if start == 0 {
+                    let end = class.scan_forward(input, 0);
+                    if end > 0 {
+                        spans.push(Some((0, end)));
+                        if captures {
+                            spans.push(None);
+                        }
+                        return FastMatch::Matched;
+                    }
+                }
+                if start >= len || class.scan_backward(input, start, len) == len {
+                    FastMatch::NoMatch
+                } else {
+                    FastMatch::Fallback
                 }
             }
             Self::EndAnchored { class, min } => {
                 if *min > 0 && start >= len {
-                    return None;
+                    return FastMatch::NoMatch;
                 }
                 let tail_start = class.scan_backward(input, start, len);
                 if *min == 0 || tail_start < len {
-                    Some((tail_start, len))
+                    spans.push(Some((tail_start, len)));
+                    FastMatch::Matched
                 } else {
-                    None
+                    FastMatch::NoMatch
                 }
+            }
+            Self::LiteralAlt {
+                branches,
+                first_bytes,
+                first_list,
+                first_list_len,
+                start_anchored,
+                ignore_case,
+            } => {
+                let bytes = input.as_bytes();
+                if *start_anchored {
+                    if start != 0 {
+                        return FastMatch::NoMatch;
+                    }
+                    for branch in branches {
+                        if starts_with_ascii(bytes, 0, branch, *ignore_case) {
+                            spans.push(Some((0, branch.len())));
+                            return FastMatch::Matched;
+                        }
+                    }
+                    return FastMatch::NoMatch;
+                }
+                if sticky {
+                    for branch in branches {
+                        if starts_with_ascii(bytes, start, branch, *ignore_case) {
+                            spans.push(Some((start, start + branch.len())));
+                            return FastMatch::Matched;
+                        }
+                    }
+                    return FastMatch::NoMatch;
+                }
+                let mut i = start;
+                match *first_list_len {
+                    1 => {
+                        let b0 = first_list[0];
+                        while i < len {
+                            if bytes[i] == b0 {
+                                for branch in branches {
+                                    if starts_with_ascii(bytes, i, branch, *ignore_case) {
+                                        spans.push(Some((i, i + branch.len())));
+                                        return FastMatch::Matched;
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                    2 => {
+                        let b0 = first_list[0];
+                        let b1 = first_list[1];
+                        while i < len {
+                            let b = bytes[i];
+                            if b == b0 || b == b1 {
+                                for branch in branches {
+                                    if starts_with_ascii(bytes, i, branch, *ignore_case) {
+                                        spans.push(Some((i, i + branch.len())));
+                                        return FastMatch::Matched;
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        while i < len {
+                            let b = bytes[i];
+                            if b < 128 && ascii_bitmap_contains(first_bytes, b) {
+                                for branch in branches {
+                                    if starts_with_ascii(bytes, i, branch, *ignore_case) {
+                                        spans.push(Some((i, i + branch.len())));
+                                        return FastMatch::Matched;
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                FastMatch::NoMatch
+            }
+            Self::AsciiCharClass { bits } => {
+                let bytes = input.as_bytes();
+                if sticky {
+                    if let Some(&b) = bytes.get(start)
+                        && b < 128
+                        && ascii_bitmap_contains(bits, b)
+                    {
+                        spans.push(Some((start, start + 1)));
+                        return FastMatch::Matched;
+                    }
+                    return FastMatch::NoMatch;
+                }
+                let mut i = start;
+                while i < len {
+                    let b = bytes[i];
+                    if b < 128 && ascii_bitmap_contains(bits, b) {
+                        spans.push(Some((i, i + 1)));
+                        return FastMatch::Matched;
+                    }
+                    i += 1;
+                }
+                FastMatch::NoMatch
+            }
+            Self::AsciiBytePlusClassCapture {
+                prefix,
+                class,
+                ignore_case,
+            } => {
+                let bytes = input.as_bytes();
+                if sticky {
+                    if start.saturating_add(2) <= len
+                        && bytes_eq_ascii(bytes[start], *prefix, *ignore_case)
+                        && bytes[start + 1] < 128
+                        && ascii_bitmap_contains(class, bytes[start + 1])
+                    {
+                        spans.push(Some((start, start + 2)));
+                        if captures {
+                            spans.push(Some((start + 1, start + 2)));
+                        }
+                        return FastMatch::Matched;
+                    }
+                    return FastMatch::NoMatch;
+                }
+                let limit = len.saturating_sub(1);
+                let mut i = start;
+                while i < limit {
+                    if bytes_eq_ascii(bytes[i], *prefix, *ignore_case) {
+                        let next = bytes[i + 1];
+                        if next < 128 && ascii_bitmap_contains(class, next) {
+                            spans.push(Some((i, i + 2)));
+                            if captures {
+                                spans.push(Some((i + 1, i + 2)));
+                            }
+                            return FastMatch::Matched;
+                        }
+                    }
+                    i += 1;
+                }
+                FastMatch::NoMatch
             }
         }
     }
@@ -568,13 +974,11 @@ fn match_into(
     spans: &mut Vec<Span>,
 ) -> EcmaResult<bool> {
     if let Some(fast) = shared.fast.as_ref() {
-        return match fast.find_from(input, start) {
-            Some(m) => {
-                spans.push(Some(m));
-                Ok(true)
-            }
-            None => Ok(false),
-        };
+        match fast.match_into(input, start, sticky, captures, spans) {
+            FastMatch::Matched => return Ok(true),
+            FastMatch::NoMatch => return Ok(false),
+            FastMatch::Fallback => {}
+        }
     }
     let regex = shared.get_or_compile()?;
     let limit = |_| EcmaError::RangeError("RegExp backtracking limit exceeded".into());
