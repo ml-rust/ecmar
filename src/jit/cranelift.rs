@@ -37,7 +37,7 @@ use crate::jit::ir::{
 };
 use crate::jit::runtime::{
     CONTEXT_OP_COPY, CONTEXT_OP_POP, CONTEXT_OP_PUSH, JitContext, JitHelpers, SINGLE_OP_BAILOUT,
-    SINGLE_OP_RETURN,
+    SINGLE_OP_OK, SINGLE_OP_RETURN,
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::GlobalIcEntry;
@@ -779,7 +779,10 @@ impl JitCompiler {
         Vec<crate::vm::ValidityCellGuard>,
     )> {
         self.ctx.clear();
-        let isa = if optimize {
+        let isa = if optimize
+            && crate::vm::Vm::proto_benefits_from_tier2(main.proto)
+            && !is_fallback_heavy(main.proto)
+        {
             self.isa.as_ref()
         } else {
             self.fast_isa.as_ref()
@@ -885,6 +888,19 @@ pub fn is_eligible(proto: &FunctionProto) -> bool {
     } else {
         has_loop_back || trampoline_ops * 2 < code_len
     }
+}
+
+fn is_fallback_heavy(proto: &FunctionProto) -> bool {
+    let code_len = proto.code.len();
+    if code_len == 0 {
+        return false;
+    }
+    let fallback_ops = proto
+        .code
+        .iter()
+        .filter(|op| is_single_op_fallback(**op))
+        .count();
+    fallback_ops * 4 >= code_len
 }
 
 fn is_single_op_fallback(op: OpCode) -> bool {
@@ -1725,8 +1741,8 @@ struct IrState<'a> {
     fuel_exhausted_block: Block,
     bailout_block: Block,
     error_block: Block,
+    single_op_exit_block: Block,
     deopt_stubs: ColdExitCache,
-    error_stubs: std::cell::RefCell<std::collections::HashMap<u32, Block>>,
     error_flush_stubs: ColdExitCache,
 }
 
@@ -2079,16 +2095,6 @@ impl<'a> IrState<'a> {
         cache.borrow_mut().insert(key, stub);
     }
 
-    fn error_stub_for_pc(&self, builder: &mut FunctionBuilder<'_>, pc: u32) -> (Block, bool) {
-        if let Some(&stub) = self.error_stubs.borrow().get(&pc) {
-            return (stub, false);
-        }
-        let stub = builder.create_block();
-        builder.set_cold_block(stub);
-        self.error_stubs.borrow_mut().insert(pc, stub);
-        (stub, true)
-    }
-
     fn jump_deopt(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
         let target_pc = self.current_deopt_rewind_pc.get().unwrap_or(pc);
         self.emit_cold_exit_stub(
@@ -2124,8 +2130,8 @@ impl<'a> IrState<'a> {
     }
 
     /// Checks `JitContext::has_error` after a helper call whose caller already
-    /// flushed `live_mask(pc)` to `regs_ptr`, jumping straight to a per-PC cold
-    /// stub without re-flushing live registers.
+    /// flushed `live_mask(pc)` to `regs_ptr`, jumping directly to the shared
+    /// per-function `error_block` with `pc` as a block parameter.
     fn check_helper_error_flushed(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
         let has_err = builder.ins().load(
             types::I32,
@@ -2134,16 +2140,11 @@ impl<'a> IrState<'a> {
             offset_of!(JitContext, has_error) as i32,
         );
         let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
-        let (err_stub, is_new) = self.error_stub_for_pc(builder, pc);
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
         let ok = builder.create_block();
-        builder.ins().brif(is_err, err_stub, &[], ok, &[]);
-        if is_new {
-            builder.switch_to_block(err_stub);
-            let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
-            builder
-                .ins()
-                .jump(self.error_block, &[BlockArg::Value(pc_v)]);
-        }
+        builder
+            .ins()
+            .brif(is_err, self.error_block, &[BlockArg::Value(pc_v)], ok, &[]);
         builder.switch_to_block(ok);
     }
 
@@ -3847,6 +3848,10 @@ fn build_ir<'a>(
     let error_block = builder.create_block();
     builder.append_block_param(error_block, types::I32);
     builder.set_cold_block(error_block);
+    let single_op_exit_block = builder.create_block();
+    builder.append_block_param(single_op_exit_block, types::I32); // status
+    builder.append_block_param(single_op_exit_block, types::I32); // pc + 1
+    builder.set_cold_block(single_op_exit_block);
 
     let mut starts = collect_block_starts(&proto.code, osr_entry);
     let mut block_pred_counts = compute_block_pred_counts(&proto.code, osr_entry);
@@ -4335,8 +4340,8 @@ fn build_ir<'a>(
         fuel_exhausted_block,
         bailout_block,
         error_block,
+        single_op_exit_block,
         deopt_stubs: std::cell::RefCell::new(std::collections::HashMap::new()),
-        error_stubs: std::cell::RefCell::new(std::collections::HashMap::new()),
         error_flush_stubs: std::cell::RefCell::new(std::collections::HashMap::new()),
     };
 
@@ -4910,6 +4915,50 @@ fn build_ir<'a>(
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
     builder.ins().return_(&[err_code]);
+
+    builder.switch_to_block(single_op_exit_block);
+    let so_status = *builder.block_params(single_op_exit_block).first()?;
+    let so_pc = *builder.block_params(single_op_exit_block).get(1)?;
+    let is_bail = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, so_status, i64::from(SINGLE_OP_BAILOUT));
+    let so_bail_bb = builder.create_block();
+    let so_not_bail_bb = builder.create_block();
+    builder.set_cold_block(so_bail_bb);
+    builder.set_cold_block(so_not_bail_bb);
+    builder
+        .ins()
+        .brif(is_bail, so_bail_bb, &[], so_not_bail_bb, &[]);
+
+    builder.switch_to_block(so_bail_bb);
+    let rpc = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, resume_pc) as i32,
+    );
+    builder.ins().jump(bailout_block, &[BlockArg::Value(rpc)]);
+
+    builder.switch_to_block(so_not_bail_bb);
+    let is_ret = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, so_status, i64::from(SINGLE_OP_RETURN));
+    let so_ret_bb = builder.create_block();
+    builder.set_cold_block(so_ret_bb);
+    builder.ins().brif(
+        is_ret,
+        so_ret_bb,
+        &[],
+        error_block,
+        &[BlockArg::Value(so_pc)],
+    );
+
+    builder.switch_to_block(so_ret_bb);
+    state.flush_exit_state(builder);
+    let ok_code = builder
+        .ins()
+        .iconst(types::I32, i64::from(JIT_STATUS_OK_INT));
+    builder.ins().return_(&[ok_code]);
 
     Some((
         state.deopt_sites.into_inner(),
@@ -5685,46 +5734,21 @@ fn emit_single_op_fallback(
     let status = *builder.inst_results(inst).first()?;
     state.reload_fuel(builder);
 
-    let is_bail = builder
+    let is_ok = builder
         .ins()
-        .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_BAILOUT));
-    let bail_bb = builder.create_block();
-    let check_ret_bb = builder.create_block();
-    builder.ins().brif(is_bail, bail_bb, &[], check_ret_bb, &[]);
-
-    builder.set_cold_block(bail_bb);
-    builder.switch_to_block(bail_bb);
-    builder.seal_block(bail_bb);
-    let rpc = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, resume_pc) as i32,
-    );
-    builder
-        .ins()
-        .jump(state.bailout_block, &[BlockArg::Value(rpc)]);
-
-    builder.switch_to_block(check_ret_bb);
-    builder.seal_block(check_ret_bb);
-    let is_ret = builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_RETURN));
-    let ret_bb = builder.create_block();
+        .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_OK));
     let cont_bb = builder.create_block();
-    builder.ins().brif(is_ret, ret_bb, &[], cont_bb, &[]);
-
-    builder.switch_to_block(ret_bb);
-    builder.seal_block(ret_bb);
-    state.flush_exit_state(builder);
-    let ok_code = builder
-        .ins()
-        .iconst(types::I32, i64::from(JIT_STATUS_OK_INT));
-    builder.ins().return_(&[ok_code]);
+    let next_pc_v = builder.ins().iconst(types::I32, i64::from(pc + 1));
+    builder.ins().brif(
+        is_ok,
+        cont_bb,
+        &[],
+        state.single_op_exit_block,
+        &[BlockArg::Value(status), BlockArg::Value(next_pc_v)],
+    );
 
     builder.switch_to_block(cont_bb);
     builder.seal_block(cont_bb);
-    state.check_helper_error_flushed(builder, pc + 1);
     state.reload_fast_meta(builder);
     if let Some(dst) = dst_opt
         && !state.boxed_mask.get(dst as usize).copied().unwrap_or(false)
@@ -11161,17 +11185,15 @@ fn emit_get_prop(
     }
 
     if !is_length && !is_prototype && ic_entries.is_empty() && !has_any_proto {
-        let mega_atom = match state.proto.const_keys.get(name_idx as usize) {
-            Some(Some(crate::atom::PropertyKey::String(atom))) if atom.0 < u32::MAX => {
-                Some(atom.0 + 1)
-            }
-            _ => None,
-        };
-        if let Some(atom_plus_one) = mega_atom {
+        if ic.is_some_and(|s| s.state() == crate::ic::IcState::Megamorphic)
+            && let Some(Some(crate::atom::PropertyKey::String(atom))) =
+                state.proto.const_keys.get(name_idx as usize)
+            && atom.0 < u32::MAX
+        {
             let slow_block = builder.create_block();
             builder.set_cold_block(slow_block);
             let done_block = builder.create_block();
-            let res_param = builder.append_block_param(done_block, types::I64);
+            let _res_param = builder.append_block_param(done_block, types::I64);
             let (_cell_off, obj_hdr, obj_shape) = emit_arena_object_hdr(
                 builder,
                 state,
@@ -11179,7 +11201,7 @@ fn emit_get_prop(
                 slow_block,
                 crate::gc::header::CellFlags::DICT_MODE.bits(),
             );
-            let atom_v = builder.ins().iconst(types::I32, i64::from(atom_plus_one));
+            let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
             let hit_val =
                 emit_mega_prop_get(builder, state, obj_hdr, obj_shape, atom_v, slow_block);
             state.bump_ic_hit(builder);
@@ -11204,7 +11226,8 @@ fn emit_get_prop(
 
             builder.switch_to_block(done_block);
             state.clear_shape_facts();
-            state.write_reg(builder, dst, res_param, pc + 1)?;
+            let res = builder.block_params(done_block)[0];
+            state.write_reg(builder, dst, res, pc + 1)?;
             return Some(false);
         }
         state.emit_flush_regs(builder, state.live_mask(pc));
@@ -11221,6 +11244,7 @@ fn emit_get_prop(
         state.reload_fuel(builder);
         state.check_helper_error_flushed(builder, pc + 1);
         state.reload_fast_meta(builder);
+        state.clear_shape_facts();
         state.write_reg(builder, dst, val, pc + 1)?;
         return Some(false);
     }
@@ -12682,6 +12706,7 @@ fn emit_get_prop(
     builder.switch_to_block(slow_block);
     if !is_length
         && !is_prototype
+        && ic.is_some_and(|s| s.state() == crate::ic::IcState::Megamorphic)
         && let Some(Some(crate::atom::PropertyKey::String(atom))) =
             state.proto.const_keys.get(name_idx as usize)
         && atom.0 < u32::MAX
@@ -14526,14 +14551,14 @@ fn emit_get_index(
         .get(pc as usize)
         .copied()
         .unwrap_or(0);
-    let emit_arr = fb == 0 || (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
+    let emit_arr = (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
     let enabled_tas: Vec<TaKindDesc> = TA_KIND_DESCS
         .iter()
         .copied()
-        .filter(|d| fb == 0 || (fb & d.fb_bit) != 0)
+        .filter(|d| (fb & d.fb_bit) != 0)
         .collect();
     let emit_ta = !enabled_tas.is_empty();
-    let emit_str = fb == 0 || (fb & crate::bytecode::IDX_FB_OTHER) != 0;
+    let emit_str = (fb & crate::bytecode::IDX_FB_OTHER) != 0;
     let emit_any_int_ta = enabled_tas
         .iter()
         .any(|d| !matches!(d.kind, TaElemKind::F32 | TaElemKind::F64));
@@ -15249,11 +15274,11 @@ fn emit_set_index(
         .get(pc as usize)
         .copied()
         .unwrap_or(0);
-    let emit_arr = fb == 0 || (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
+    let emit_arr = (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
     let enabled_tas: Vec<TaKindDesc> = TA_KIND_DESCS
         .iter()
         .copied()
-        .filter(|d| fb == 0 || (fb & d.fb_bit) != 0)
+        .filter(|d| (fb & d.fb_bit) != 0)
         .collect();
     let emit_ta = !enabled_tas.is_empty();
     let emit_f32 = enabled_tas.iter().any(|d| d.kind == TaElemKind::F32);
