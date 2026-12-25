@@ -11788,16 +11788,15 @@ mod code_cache_limit_tests {
 
     #[test]
     fn two_realms_share_process_limit() -> EcmaResult<()> {
-        let Some(_guard) =
-            crate::jit::exec_mem::TestTotalJitBytesGuard::reserve_leaving(512 * 1024)
-        else {
-            return Err(EcmaError::RangeError(
-                "failed to reserve process JIT budget for test".into(),
-            ));
-        };
+        let budget = crate::jit::exec_mem::TestJitBudget::new(512 * 1024);
 
         let mut realm1 = crate::Realm::with_config(small_cache_cfg(16 * 1024 * 1024))?;
         let mut realm2 = crate::Realm::with_config(small_cache_cfg(16 * 1024 * 1024))?;
+        realm1
+            .vm_mut()
+            .code_arena
+            .set_test_budget(std::sync::Arc::clone(&budget));
+        realm2.vm_mut().code_arena.set_test_budget(budget);
 
         fill_until_full(realm1.vm_mut(), "r1", 500)?;
         assert!(
