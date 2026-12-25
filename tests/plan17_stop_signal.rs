@@ -327,18 +327,12 @@ fn large_array_like_and_infinite_iterator_builtins_stop_promptly() {
             "lastIndexOf",
             "Array.prototype.lastIndexOf.call({length:2**53-1},1)",
         ),
-        (
-            "every",
-            "Array.prototype.every.call({length:2**53-1},x=>1)",
-        ),
+        ("every", "Array.prototype.every.call({length:2**53-1},x=>1)"),
         (
             "reduce",
             "Array.prototype.reduce.call({length:2**53-1},x=>0)",
         ),
-        (
-            "fill",
-            "Array.prototype.fill.call({length:2**53-1},1)",
-        ),
+        ("fill", "Array.prototype.fill.call({length:2**53-1},1)"),
         (
             "copyWithin",
             "Array.prototype.copyWithin.call({length:2**53-1},0,5)",
@@ -347,14 +341,8 @@ fn large_array_like_and_infinite_iterator_builtins_stop_promptly() {
             "splice",
             "Array.prototype.splice.call({length:2**53-1},0,1)",
         ),
-        (
-            "shift",
-            "Array.prototype.shift.call({length:2**53-1})",
-        ),
-        (
-            "flat",
-            "Array.prototype.flat.call({length:2**53-1})",
-        ),
+        ("shift", "Array.prototype.shift.call({length:2**53-1})"),
+        ("flat", "Array.prototype.flat.call({length:2**53-1})"),
         (
             "concat",
             "var o={length:2**53-1,[Symbol.isConcatSpreadable]:true};[].concat(o)",
@@ -379,10 +367,7 @@ fn large_array_like_and_infinite_iterator_builtins_stop_promptly() {
             "iter_helper_inf",
             "function*g(){while(1)yield 1} g().filter(()=>false).next()",
         ),
-        (
-            "microrec",
-            "function f(){Promise.resolve().then(f)} f()",
-        ),
+        ("microrec", "function f(){Promise.resolve().then(f)} f()"),
     ];
 
     for &(name, src) in cases {
@@ -394,12 +379,19 @@ fn large_array_like_and_infinite_iterator_builtins_stop_promptly() {
             handle.request_stop(turn);
         });
         let start = Instant::now();
-        let res = realm.eval(src).and_then(|_| realm.drain_microtasks().map(|_| ecmar::JsValue::undefined()));
+        let res = realm.eval(src).and_then(|_| {
+            realm
+                .drain_microtasks()
+                .map(|_| ecmar::JsValue::undefined())
+        });
         let elapsed = start.elapsed();
         let _ = stopper.join();
         realm.end_turn();
         assert_eq!(res, Err(EcmaError::Timeout), "case={name}");
-        assert!(elapsed < Duration::from_secs(2), "case={name} took {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "case={name} took {elapsed:?}"
+        );
         let ok = realm.eval("1 + 1").expect("usable after stop");
         assert_eq!(ok.as_number(), Some(2.0), "case={name}");
     }
