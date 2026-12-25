@@ -102,27 +102,24 @@ fn arrow_param_syntax_and_early_errors_preserved() {
         "async\n(a) => 1",
     ];
     for src in cases {
-        let err =
-            Parser::parse_source(src).expect_err(&format!("expected SyntaxError for {src:?}"));
-        match err {
-            EcmaError::SyntaxError(msg) => {
-                assert!(!msg.is_empty(), "empty SyntaxError message for {src:?}");
-                assert_ne!(
-                    msg, "Maximum parser nesting depth exceeded",
-                    "unexpected depth error for {src:?}"
-                );
-            }
-            other => panic!("expected SyntaxError for {src:?}, got {other:?}"),
-        }
+        let res = Parser::parse_source(src);
+        assert!(
+            matches!(
+                &res,
+                Err(EcmaError::SyntaxError(msg))
+                    if !msg.is_empty() && msg != "Maximum parser nesting depth exceeded"
+            ),
+            "expected non-depth SyntaxError for {src:?}, got {res:?}"
+        );
     }
 }
 
 #[test]
 fn legacy_octal_strict_check_with_prefix_table() {
-    let err = Parser::parse_source("(function(){'use strict'; return 010;})").unwrap_err();
+    let res = Parser::parse_source("(function(){'use strict'; return 010;})");
     assert!(
-        matches!(&err, EcmaError::SyntaxError(msg) if msg.contains("Octal literals")),
-        "expected octal SyntaxError, got {err:?}"
+        matches!(&res, Err(EcmaError::SyntaxError(msg)) if msg.contains("Octal literals")),
+        "expected octal SyntaxError, got {res:?}"
     );
     assert!(Parser::parse_source("(function(){ return 010;})").is_ok());
 }
