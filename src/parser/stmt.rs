@@ -61,51 +61,122 @@ impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
         let n = tokens.len();
         let mut matching_delim = vec![u32::MAX; n];
-        let mut next_legacy_octal = vec![u32::MAX; n];
-        let mut stack: Vec<(usize, u8)> = Vec::new();
+        let mut next_legacy_octal: Vec<u32> = Vec::new();
+        let mut inline_stack = [(0usize, 0u8); 32];
+        let mut inline_len = 0usize;
+        let mut overflow_stack: Vec<(usize, u8)> = Vec::new();
         let mut next_octal_fill = 0usize;
+        let push_delim = |inline: &mut [(usize, u8); 32],
+                          len: &mut usize,
+                          overflow: &mut Vec<(usize, u8)>,
+                          item: (usize, u8)| {
+            if overflow.is_empty() && *len < inline.len() {
+                inline[*len] = item;
+                *len += 1;
+            } else {
+                overflow.push(item);
+            }
+        };
+        let peek_delim = |inline: &[(usize, u8); 32],
+                          len: usize,
+                          overflow: &[(usize, u8)]|
+         -> Option<(usize, u8)> {
+            if let Some(&top) = overflow.last() {
+                Some(top)
+            } else if len > 0 {
+                Some(inline[len - 1])
+            } else {
+                None
+            }
+        };
+        let pop_delim = |len: &mut usize, overflow: &mut Vec<(usize, u8)>| {
+            if overflow.pop().is_none() && *len > 0 {
+                *len -= 1;
+            }
+        };
         for (i, tok) in tokens.iter().enumerate() {
             if tok.has_legacy_octal {
+                if next_legacy_octal.is_empty() {
+                    next_legacy_octal.resize(n, u32::MAX);
+                }
                 next_legacy_octal[next_octal_fill..=i].fill(i as u32);
                 next_octal_fill = i + 1;
             }
             match &tok.kind {
-                TokenKind::LParen => stack.push((i, 0)),
-                TokenKind::LBracket => stack.push((i, 1)),
-                TokenKind::LBrace => stack.push((i, 2)),
-                TokenKind::TemplateHead { .. } => stack.push((i, 3)),
+                TokenKind::LParen => {
+                    push_delim(
+                        &mut inline_stack,
+                        &mut inline_len,
+                        &mut overflow_stack,
+                        (i, 0),
+                    );
+                }
+                TokenKind::LBracket => {
+                    push_delim(
+                        &mut inline_stack,
+                        &mut inline_len,
+                        &mut overflow_stack,
+                        (i, 1),
+                    );
+                }
+                TokenKind::LBrace => {
+                    push_delim(
+                        &mut inline_stack,
+                        &mut inline_len,
+                        &mut overflow_stack,
+                        (i, 2),
+                    );
+                }
+                TokenKind::TemplateHead { .. } => {
+                    push_delim(
+                        &mut inline_stack,
+                        &mut inline_len,
+                        &mut overflow_stack,
+                        (i, 3),
+                    );
+                }
                 TokenKind::RParen => {
-                    if let Some(&(open, 0)) = stack.last() {
-                        stack.pop();
+                    if let Some((open, 0)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
+                    {
+                        pop_delim(&mut inline_len, &mut overflow_stack);
                         matching_delim[open] = i as u32;
                         matching_delim[i] = open as u32;
                     }
                 }
                 TokenKind::RBracket => {
-                    if let Some(&(open, 1)) = stack.last() {
-                        stack.pop();
+                    if let Some((open, 1)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
+                    {
+                        pop_delim(&mut inline_len, &mut overflow_stack);
                         matching_delim[open] = i as u32;
                         matching_delim[i] = open as u32;
                     }
                 }
                 TokenKind::RBrace => {
-                    if let Some(&(open, 2)) = stack.last() {
-                        stack.pop();
+                    if let Some((open, 2)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
+                    {
+                        pop_delim(&mut inline_len, &mut overflow_stack);
                         matching_delim[open] = i as u32;
                         matching_delim[i] = open as u32;
                     }
                 }
                 TokenKind::TemplateMiddle { .. } => {
-                    if let Some(&(open, 3)) = stack.last() {
-                        stack.pop();
+                    if let Some((open, 3)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
+                    {
+                        pop_delim(&mut inline_len, &mut overflow_stack);
                         matching_delim[open] = i as u32;
                         matching_delim[i] = open as u32;
-                        stack.push((i, 3));
+                        push_delim(
+                            &mut inline_stack,
+                            &mut inline_len,
+                            &mut overflow_stack,
+                            (i, 3),
+                        );
                     }
                 }
                 TokenKind::TemplateTail { .. } => {
-                    if let Some(&(open, 3)) = stack.last() {
-                        stack.pop();
+                    if let Some((open, 3)) = peek_delim(&inline_stack, inline_len, &overflow_stack)
+                    {
+                        pop_delim(&mut inline_len, &mut overflow_stack);
                         matching_delim[open] = i as u32;
                         matching_delim[i] = open as u32;
                     }
