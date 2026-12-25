@@ -10176,6 +10176,21 @@ impl Vm {
         self.reclaiming_code = false;
     }
 
+    /// Fast inline guard for JIT trampolines: `true` when `gc_safepoint()`
+    /// needs to run code reclamation or a heap collection.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn needs_gc_safepoint(&self) -> bool {
+        self.heap.should_collect()
+            || (!self.reclaiming_code
+                && (self.code_reclaim_first_full_pending
+                    || self.code_reclaim_due
+                    || self.code_cache_full
+                    || (self.code_arena.max_bytes() > 0
+                        && self.code_arena.allocated_bytes().saturating_mul(4)
+                            >= self.code_arena.max_bytes().saturating_mul(3))))
+    }
+
     /// Runs a GC safepoint, collecting if needed and enforcing `max_heap_bytes`.
     pub(crate) fn gc_safepoint(&mut self) -> EcmaResult<()> {
         #[cfg(feature = "jit")]

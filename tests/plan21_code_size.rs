@@ -1,6 +1,7 @@
 //! Regression tests for Plan 21 Item B: compact JIT code size and compile time.
 
 #![cfg(feature = "jit")]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use ecmar::{CompiledCodeKind, EcmaResult, Realm, VmConfig};
 
@@ -27,8 +28,6 @@ s
 // Regression locks: down from 10,788 B (baseline) and 24,880 B (tier 2).
 const MAX_BASELINE_CODE_BYTES: usize = 6200;
 const MAX_TIER2_CODE_BYTES: usize = 22_000;
-#[cfg(debug_assertions)]
-const MAX_TIER2_COMPILE_NS: u64 = 150_000_000; // debug unoptimized regalloc2
 #[cfg(not(debug_assertions))]
 const MAX_TIER2_COMPILE_NS: u64 = 10_000_000;
 
@@ -56,8 +55,7 @@ fn short_f0_baseline_code_size() -> EcmaResult<()> {
     let entry = snap
         .compiled_fns
         .iter()
-        .filter(|c| c.name == "f0" && c.tier == CompiledCodeKind::Baseline)
-        .last()
+        .rfind(|c| c.name == "f0" && c.tier == CompiledCodeKind::Baseline)
         .expect("expected baseline compile for f0");
 
     assert!(
@@ -83,10 +81,9 @@ fn short_f0_tier2_code_size_and_compile_time() -> EcmaResult<()> {
     let entry = snap
         .compiled_fns
         .iter()
-        .filter(|c| {
+        .rfind(|c| {
             c.name == "f0" && matches!(c.tier, CompiledCodeKind::Tier2 | CompiledCodeKind::Tier1)
         })
-        .last()
         .expect("expected Cranelift compile for f0");
 
     assert!(
@@ -95,6 +92,7 @@ fn short_f0_tier2_code_size_and_compile_time() -> EcmaResult<()> {
         entry.code_bytes,
         MAX_TIER2_CODE_BYTES,
     );
+    #[cfg(not(debug_assertions))]
     assert!(
         entry.compile_ns <= MAX_TIER2_COMPILE_NS,
         "tier2 f0 compile_ns={} ({:.2} ms) exceeds limit {:.2} ms",

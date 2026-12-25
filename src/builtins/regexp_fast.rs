@@ -1914,7 +1914,7 @@ fn replace_with_function(
     spans: &[Span],
     stride: usize,
 ) -> EcmaResult<JsValue> {
-    let match_count = if stride == 0 { 0 } else { spans.len() / stride };
+    let match_count = spans.len().checked_div(stride).unwrap_or(0);
     if match_count == 0 {
         return Ok(s_val);
     }
