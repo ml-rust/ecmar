@@ -1,12 +1,12 @@
 //! ES Module loader trait, cyclic module graph linking, and import/export execution.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::ast::{ExportDecl, Program, Stmt};
 use crate::compiler::Compiler;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
+use crate::fxhash::FxHashMap;
 use crate::heap::{HeapObject, JsProxy};
 use crate::parser::Parser;
 use crate::property::{PropertyAttributes, PropertyDescriptor};
@@ -15,7 +15,7 @@ use crate::value::{Handle, JsValue};
 use crate::vm::{ModuleDepOrder, ModuleImportMeta, ModuleReexportMeta, ModuleStaticMeta, Vm};
 
 #[derive(Default)]
-struct ModuleExportMeta {
+pub(crate) struct ModuleExportMeta {
     local_exports: HashMap<String, String>,
     indirect_exports: HashMap<String, (String, String)>,
     star_exports: Vec<String>,
@@ -28,20 +28,10 @@ enum ExportResolution {
     Ambiguous,
 }
 
-type ModuleEvalErrorMap = HashMap<(usize, String), (EcmaError, Option<JsValue>)>;
 type CompiledModuleResult = Result<(u32, Arc<ModuleStaticMeta>, Vec<u32>), (EvalPhase, EcmaError)>;
 
-thread_local! {
-    static MODULE_EXPORT_META: RefCell<HashMap<(usize, String), ModuleExportMeta>> =
-        RefCell::new(HashMap::new());
-    static MODULE_EVALUATING: RefCell<HashSet<(usize, String)>> =
-        RefCell::new(HashSet::new());
-    static MODULE_EVAL_ERRORS: RefCell<ModuleEvalErrorMap> =
-        RefCell::new(HashMap::new());
-}
-
 fn resolve_export(
-    vm_id: usize,
+    export_meta: &FxHashMap<String, ModuleExportMeta>,
     module_url: &str,
     export_name: &str,
     resolve_set: &mut Vec<(String, String)>,
@@ -55,38 +45,27 @@ fn resolve_export(
     }
     resolve_set.push((module_url.to_owned(), export_name.to_owned()));
 
-    let (local, indirect, star_exports) = MODULE_EXPORT_META.with(|map| {
-        let map = map.borrow();
-        let Some(meta) = map.get(&(vm_id, module_url.to_owned())) else {
-            return (None, None, Vec::new());
-        };
-        let local = meta.local_exports.get(export_name).cloned();
-        let indirect = meta.indirect_exports.get(export_name).cloned();
-        let stars = if local.is_none() && indirect.is_none() && export_name != "default" {
-            meta.star_exports.clone()
-        } else {
-            Vec::new()
-        };
-        (local, indirect, stars)
-    });
+    let Some(meta) = export_meta.get(module_url) else {
+        return ExportResolution::Null;
+    };
 
-    if let Some(binding) = local {
+    if let Some(binding) = meta.local_exports.get(export_name) {
         return ExportResolution::Resolved {
             module: module_url.to_owned(),
-            binding,
+            binding: binding.clone(),
         };
     }
-    if let Some((target_url, import_name)) = indirect {
+    if let Some((target_url, import_name)) = meta.indirect_exports.get(export_name) {
         if import_name == "*namespace*" {
             return ExportResolution::Resolved {
-                module: target_url,
+                module: target_url.clone(),
                 binding: "*namespace*".to_owned(),
             };
         }
         return resolve_export(
-            vm_id,
-            &target_url,
-            &import_name,
+            export_meta,
+            target_url,
+            import_name,
             resolve_set,
             export_star_set,
         );
@@ -99,10 +78,10 @@ fn resolve_export(
     }
 
     let mut star_res = ExportResolution::Null;
-    for target_url in star_exports {
+    for target_url in &meta.star_exports {
         let res = resolve_export(
-            vm_id,
-            &target_url,
+            export_meta,
+            target_url,
             export_name,
             resolve_set,
             export_star_set,
@@ -128,7 +107,7 @@ fn resolve_export(
 }
 
 fn resolve_export_checked(
-    vm_id: usize,
+    export_meta: &FxHashMap<String, ModuleExportMeta>,
     module_url: &str,
     export_name: &str,
     specifier: &str,
@@ -136,7 +115,7 @@ fn resolve_export_checked(
     let mut resolve_set = Vec::new();
     let mut export_star_set = HashSet::new();
     match resolve_export(
-        vm_id,
+        export_meta,
         module_url,
         export_name,
         &mut resolve_set,
@@ -158,12 +137,16 @@ fn resolve_export_checked(
     }
 }
 
-fn is_export_ambiguous(vm_id: usize, module_url: &str, export_name: &str) -> bool {
+fn is_export_ambiguous(
+    export_meta: &FxHashMap<String, ModuleExportMeta>,
+    module_url: &str,
+    export_name: &str,
+) -> bool {
     let mut resolve_set = Vec::new();
     let mut export_star_set = HashSet::new();
     matches!(
         resolve_export(
-            vm_id,
+            export_meta,
             module_url,
             export_name,
             &mut resolve_set,
@@ -173,18 +156,21 @@ fn is_export_ambiguous(vm_id: usize, module_url: &str, export_name: &str) -> boo
     )
 }
 
-fn collect_module_export_names(vm_id: usize, module_url: &str) -> Vec<String> {
+fn collect_module_export_names(
+    export_meta: &FxHashMap<String, ModuleExportMeta>,
+    module_url: &str,
+) -> Vec<String> {
     let mut names = HashSet::new();
     let mut visited = HashSet::new();
-    collect_export_names_inner(vm_id, module_url, &mut visited, &mut names, false);
+    collect_export_names_inner(export_meta, module_url, &mut visited, &mut names, false);
     names
         .into_iter()
-        .filter(|name| !is_export_ambiguous(vm_id, module_url, name))
+        .filter(|name| !is_export_ambiguous(export_meta, module_url, name))
         .collect()
 }
 
 fn collect_export_names_inner(
-    vm_id: usize,
+    export_meta: &FxHashMap<String, ModuleExportMeta>,
     module_url: &str,
     visited: &mut HashSet<String>,
     out: &mut HashSet<String>,
@@ -193,29 +179,21 @@ fn collect_export_names_inner(
     if !visited.insert(module_url.to_owned()) {
         return;
     }
-    let (local_keys, indirect_keys, star_exports) = MODULE_EXPORT_META.with(|map| {
-        let map = map.borrow();
-        let Some(meta) = map.get(&(vm_id, module_url.to_owned())) else {
-            return (Vec::new(), Vec::new(), Vec::new());
-        };
-        (
-            meta.local_exports.keys().cloned().collect(),
-            meta.indirect_exports.keys().cloned().collect(),
-            meta.star_exports.clone(),
-        )
-    });
-    for k in local_keys {
+    let Some(meta) = export_meta.get(module_url) else {
+        return;
+    };
+    for k in meta.local_exports.keys() {
         if !(from_star && k == "default") {
-            out.insert(k);
+            out.insert(k.clone());
         }
     }
-    for k in indirect_keys {
+    for k in meta.indirect_exports.keys() {
         if !(from_star && k == "default") {
-            out.insert(k);
+            out.insert(k.clone());
         }
     }
-    for star in star_exports {
-        collect_export_names_inner(vm_id, &star, visited, out, true);
+    for star in &meta.star_exports {
+        collect_export_names_inner(export_meta, star, visited, out, true);
     }
 }
 
@@ -239,16 +217,9 @@ impl Vm {
     /// Evicts a single cached ES module by its resolved URL so its namespace and closure
     /// graph can be reclaimed on the next major GC. Returns `true` if the URL was present.
     pub fn evict_module(&mut self, url: &str) -> bool {
-        let vm_id = std::ptr::from_ref(self) as usize;
-        MODULE_EXPORT_META.with(|map| {
-            map.borrow_mut().remove(&(vm_id, url.to_owned()));
-        });
-        MODULE_EVALUATING.with(|set| {
-            set.borrow_mut().remove(&(vm_id, url.to_owned()));
-        });
-        MODULE_EVAL_ERRORS.with(|map| {
-            map.borrow_mut().remove(&(vm_id, url.to_owned()));
-        });
+        self.cur_realm.module_export_meta.remove(url);
+        self.cur_realm.module_evaluating.remove(url);
+        self.cur_realm.module_eval_errors.remove(url);
         self.cur_realm.modules.remove(&format!("{url}\0defer"));
         self.cur_realm.modules.remove(&format!("{url}\0ns"));
         self.cur_realm.modules.remove(&format!("{url}\0eval_err"));
@@ -258,19 +229,15 @@ impl Vm {
     /// Evicts all cached ES modules whose resolved URL starts with `prefix` (e.g. a torn-down
     /// iframe's `axp-frame://{slot}/{gen}|` prefix). Returns the number of evicted entries.
     pub fn evict_modules_with_prefix(&mut self, prefix: &str) -> usize {
-        let vm_id = std::ptr::from_ref(self) as usize;
-        MODULE_EXPORT_META.with(|map| {
-            map.borrow_mut()
-                .retain(|(id, url), _| *id != vm_id || !url.starts_with(prefix));
-        });
-        MODULE_EVALUATING.with(|set| {
-            set.borrow_mut()
-                .retain(|(id, url)| *id != vm_id || !url.starts_with(prefix));
-        });
-        MODULE_EVAL_ERRORS.with(|map| {
-            map.borrow_mut()
-                .retain(|(id, url), _| *id != vm_id || !url.starts_with(prefix));
-        });
+        self.cur_realm
+            .module_export_meta
+            .retain(|url, _| !url.starts_with(prefix));
+        self.cur_realm
+            .module_evaluating
+            .retain(|url| !url.starts_with(prefix));
+        self.cur_realm
+            .module_eval_errors
+            .retain(|url, _| !url.starts_with(prefix));
         let before = self
             .cur_realm
             .modules
@@ -291,16 +258,9 @@ impl Vm {
 
     /// Clears all cached ES module namespaces from this VM. Returns the number of evicted entries.
     pub fn clear_modules(&mut self) -> usize {
-        let vm_id = std::ptr::from_ref(self) as usize;
-        MODULE_EXPORT_META.with(|map| {
-            map.borrow_mut().retain(|(id, _), _| *id != vm_id);
-        });
-        MODULE_EVALUATING.with(|set| {
-            set.borrow_mut().retain(|(id, _)| *id != vm_id);
-        });
-        MODULE_EVAL_ERRORS.with(|map| {
-            map.borrow_mut().retain(|(id, _), _| *id != vm_id);
-        });
+        self.cur_realm.module_export_meta.clear();
+        self.cur_realm.module_evaluating.clear();
+        self.cur_realm.module_eval_errors.clear();
         let count = self
             .cur_realm
             .modules
@@ -311,32 +271,12 @@ impl Vm {
         count
     }
 
-    /// Purges thread-local module metadata left over when a previous `Vm` at the same
-    /// address was dropped without clearing `self.modules`.
-    fn purge_stale_module_tls(&self) {
-        if self.cur_realm.modules.is_empty() {
-            let vm_id = std::ptr::from_ref(self) as usize;
-            MODULE_EXPORT_META.with(|map| {
-                map.borrow_mut().retain(|(id, _), _| *id != vm_id);
-            });
-            MODULE_EVALUATING.with(|set| {
-                set.borrow_mut().retain(|(id, _)| *id != vm_id);
-            });
-            MODULE_EVAL_ERRORS.with(|map| {
-                map.borrow_mut().retain(|(id, _), _| *id != vm_id);
-            });
-        }
-    }
-
-    /// Returns the cached runtime evaluation error for `resolved` only if this VM
-    /// actually holds an entry for `resolved`, preventing cross-VM address-reuse collisions.
-    fn get_module_eval_error(&mut self, resolved: &str) -> Option<(EcmaError, Option<JsValue>)> {
-        self.purge_stale_module_tls();
+    /// Returns the cached runtime evaluation error for `resolved` if present in this realm.
+    fn get_module_eval_error(&self, resolved: &str) -> Option<(EcmaError, Option<JsValue>)> {
         if !self.cur_realm.modules.contains_key(resolved) {
             return None;
         }
-        let vm_id = std::ptr::from_ref(self) as usize;
-        MODULE_EVAL_ERRORS.with(|map| map.borrow().get(&(vm_id, resolved.to_owned())).cloned())
+        self.cur_realm.module_eval_errors.get(resolved).cloned()
     }
 
     /// Parses, links, and evaluates an ES module source string at `url`.
@@ -467,9 +407,8 @@ impl Vm {
         if !seen.insert(resolved.to_owned()) {
             return Ok(());
         }
-        let vm_id = std::ptr::from_ref(self) as usize;
         if self.cur_realm.modules.contains_key(resolved)
-            || MODULE_EVALUATING.with(|set| set.borrow().contains(&(vm_id, resolved.to_owned())))
+            || self.cur_realm.module_evaluating.contains(resolved)
         {
             return Ok(());
         }
@@ -534,13 +473,12 @@ impl Vm {
         let tag_sym = symbol_to_string_tag(self);
         let tag_key = tag_sym.map(|s| self.to_property_key(s).into_owned());
 
-        let vm_id = std::ptr::from_ref(self) as usize;
         let mut export_set: HashSet<String> = self
             .own_keys(JsValue::from_handle(raw_ns))
             .into_iter()
             .filter(|k| !Vm::is_symbol_key(k) && tag_key.as_deref() != Some(k.as_str()))
             .collect();
-        for name in collect_module_export_names(vm_id, resolved) {
+        for name in collect_module_export_names(&self.cur_realm.module_export_meta, resolved) {
             if !Vm::is_symbol_key(&name) && tag_key.as_deref() != Some(name.as_str()) {
                 export_set.insert(name);
             }
@@ -862,7 +800,6 @@ impl Vm {
         let resolved = loader
             .resolve(specifier, referrer)
             .map_err(|e| (EvalPhase::Resolution, e))?;
-        self.purge_stale_module_tls();
         let defer_key = format!("{resolved}\0defer");
         if let Some(existing) = self.cur_realm.modules.get(&defer_key).copied() {
             return Ok((resolved, existing));
@@ -870,28 +807,27 @@ impl Vm {
         let source = loader
             .load(&resolved, import_type)
             .map_err(|e| (EvalPhase::Resolution, e))?;
-        let vm_id = std::ptr::from_ref(self) as usize;
         if import_type == Some("json") {
             let _ = crate::builtins::parse_json_str(self, &source)
                 .map_err(|e| (EvalPhase::Resolution, e))?;
             let mut meta = ModuleExportMeta::default();
             meta.local_exports
                 .insert("default".into(), "default".into());
-            MODULE_EXPORT_META.with(|map| {
-                map.borrow_mut().insert((vm_id, resolved.clone()), meta);
-            });
+            self.cur_realm
+                .module_export_meta
+                .insert(resolved.clone(), meta);
         } else if import_type == Some("text") {
             let mut meta = ModuleExportMeta::default();
             meta.local_exports
                 .insert("default".into(), "default".into());
-            MODULE_EXPORT_META.with(|map| {
-                map.borrow_mut().insert((vm_id, resolved.clone()), meta);
-            });
+            self.cur_realm
+                .module_export_meta
+                .insert(resolved.clone(), meta);
         } else {
             let meta = self
                 .get_or_cache_module_meta(&source, import_type)
                 .map_err(|(_, e)| (EvalPhase::Resolution, e))?;
-            self.register_module_meta(vm_id, &resolved, &meta);
+            self.register_module_meta(&resolved, &meta);
         }
         let proxy_h = self
             .alloc_deferred_namespace(resolved.clone(), source, import_type.map(str::to_owned))
@@ -910,8 +846,7 @@ impl Vm {
         if !seen.insert(resolved.to_owned()) {
             return true;
         }
-        let vm_id = std::ptr::from_ref(self) as usize;
-        if MODULE_EVALUATING.with(|set| set.borrow().contains(&(vm_id, resolved.to_owned()))) {
+        if self.cur_realm.module_evaluating.contains(resolved) {
             return false;
         }
         if self.cur_realm.modules.contains_key(resolved) {
@@ -993,11 +928,11 @@ impl Vm {
         let tag_sym = symbol_to_string_tag(self);
         let tag_key = tag_sym.map(|s| self.to_property_key(s).into_owned());
 
-        let vm_id = std::ptr::from_ref(self) as usize;
-        let export_set: HashSet<String> = collect_module_export_names(vm_id, &resolved)
-            .into_iter()
-            .filter(|k| !Vm::is_symbol_key(k) && tag_key.as_deref() != Some(k.as_str()))
-            .collect();
+        let export_set: HashSet<String> =
+            collect_module_export_names(&self.cur_realm.module_export_meta, &resolved)
+                .into_iter()
+                .filter(|k| !Vm::is_symbol_key(k) && tag_key.as_deref() != Some(k.as_str()))
+                .collect();
         let mut export_keys: Vec<String> = export_set.iter().cloned().collect();
         export_keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 
@@ -1246,7 +1181,6 @@ impl Vm {
         source: &str,
         import_type: Option<&str>,
     ) -> Result<Handle, (EvalPhase, EcmaError)> {
-        let vm_id = std::ptr::from_ref(self) as usize;
         if let Some((err, exc_val)) = self.get_module_eval_error(resolved) {
             if let Some(v) = exc_val {
                 self.pending_exception = Some(v);
@@ -1256,9 +1190,7 @@ impl Vm {
         if let Some(existing) = self.cur_realm.modules.get(resolved).copied() {
             return Ok(existing);
         }
-        MODULE_EVAL_ERRORS.with(|map| {
-            map.borrow_mut().remove(&(vm_id, resolved.to_owned()));
-        });
+        self.cur_realm.module_eval_errors.remove(resolved);
 
         // Pre-allocate and register the namespace object before evaluating body
         // so cyclic imports share the exact same live namespace object.
@@ -1270,9 +1202,7 @@ impl Vm {
             .modules
             .insert(resolved.to_owned(), ns_handle);
 
-        MODULE_EVALUATING.with(|set| {
-            set.borrow_mut().insert((vm_id, resolved.to_owned()));
-        });
+        self.cur_realm.module_evaluating.insert(resolved.to_owned());
         let res = (|| {
             if import_type == Some("json") {
                 let parsed = crate::builtins::parse_json_str(self, source)
@@ -1284,9 +1214,9 @@ impl Vm {
                 let mut meta = ModuleExportMeta::default();
                 meta.local_exports
                     .insert("default".into(), "default".into());
-                MODULE_EXPORT_META.with(|map| {
-                    map.borrow_mut().insert((vm_id, resolved.to_owned()), meta);
-                });
+                self.cur_realm
+                    .module_export_meta
+                    .insert(resolved.to_owned(), meta);
                 return Ok(ns_handle);
             }
             if import_type == Some("text") {
@@ -1301,17 +1231,17 @@ impl Vm {
                 let mut meta = ModuleExportMeta::default();
                 meta.local_exports
                     .insert("default".into(), "default".into());
-                MODULE_EXPORT_META.with(|map| {
-                    map.borrow_mut().insert((vm_id, resolved.to_owned()), meta);
-                });
+                self.cur_realm
+                    .module_export_meta
+                    .insert(resolved.to_owned(), meta);
                 return Ok(ns_handle);
             }
 
             let (entry_pid, meta) = self.get_or_compile_module_cached(source, import_type)?;
-            self.register_module_meta(vm_id, resolved, &meta);
+            self.register_module_meta(resolved, &meta);
 
             let (dep_handles, star_reexports) =
-                self.link_module_deps(vm_id, resolved, ns_handle, &meta)?;
+                self.link_module_deps(resolved, ns_handle, &meta)?;
 
             let url_val = self
                 .heap
@@ -1371,7 +1301,7 @@ impl Vm {
                 let keys = self.own_keys(JsValue::from_handle(dep_ns));
                 for key in keys {
                     if key != "default"
-                        && !is_export_ambiguous(vm_id, resolved, &key)
+                        && !is_export_ambiguous(&self.cur_realm.module_export_meta, resolved, &key)
                         && self
                             .heap
                             .get_own_property(ns_handle, &key, &self.shapes)
@@ -1385,9 +1315,7 @@ impl Vm {
 
             Ok(ns_handle)
         })();
-        MODULE_EVALUATING.with(|set| {
-            set.borrow_mut().remove(&(vm_id, resolved.to_owned()));
-        });
+        self.cur_realm.module_evaluating.remove(resolved);
         if let Err((phase, ref err)) = res {
             if phase == EvalPhase::Runtime {
                 let exc_val = self.pending_exception;
@@ -1396,21 +1324,18 @@ impl Vm {
                         .modules
                         .insert(format!("{resolved}\0eval_err"), h);
                 }
-                MODULE_EVAL_ERRORS.with(|map| {
-                    map.borrow_mut()
-                        .insert((vm_id, resolved.to_owned()), (err.clone(), exc_val));
-                });
+                self.cur_realm
+                    .module_eval_errors
+                    .insert(resolved.to_owned(), (err.clone(), exc_val));
             } else {
-                MODULE_EXPORT_META.with(|map| {
-                    map.borrow_mut().remove(&(vm_id, resolved.to_owned()));
-                });
+                self.cur_realm.module_export_meta.remove(resolved);
                 self.cur_realm.modules.remove(resolved);
             }
         }
         res
     }
 
-    fn register_module_meta(&self, vm_id: usize, resolved: &str, static_meta: &ModuleStaticMeta) {
+    fn register_module_meta(&mut self, resolved: &str, static_meta: &ModuleStaticMeta) {
         let mut import_entries: HashMap<String, (String, String)> = HashMap::new();
         for imp in &static_meta.imports {
             if imp.source_phase {
@@ -1485,14 +1410,13 @@ impl Vm {
                 }
             }
         }
-        MODULE_EXPORT_META.with(|map| {
-            map.borrow_mut().insert((vm_id, resolved.to_owned()), meta);
-        });
+        self.cur_realm
+            .module_export_meta
+            .insert(resolved.to_owned(), meta);
     }
 
     fn link_module_deps(
         &mut self,
-        vm_id: usize,
         referrer: &str,
         ns_handle: Handle,
         static_meta: &ModuleStaticMeta,
@@ -1544,7 +1468,12 @@ impl Vm {
                     raw_deps[idx] = Some(dep_ns);
 
                     if imp.default_binding.is_some() {
-                        resolve_export_checked(vm_id, &dep_resolved, "default", &imp.source)?;
+                        resolve_export_checked(
+                            &self.cur_realm.module_export_meta,
+                            &dep_resolved,
+                            "default",
+                            &imp.source,
+                        )?;
                     }
                     if imp.namespace_binding.is_some() {
                         let dep_ns_obj = self
@@ -1553,7 +1482,12 @@ impl Vm {
                         proxy_deps[idx] = Some(dep_ns_obj);
                     }
                     for (_, imported) in &imp.named {
-                        resolve_export_checked(vm_id, &dep_resolved, imported, &imp.source)?;
+                        resolve_export_checked(
+                            &self.cur_realm.module_export_meta,
+                            &dep_resolved,
+                            imported,
+                            &imp.source,
+                        )?;
                     }
                 }
                 ModuleDepOrder::Reexport(idx) => match &static_meta.reexports[idx] {
@@ -1565,7 +1499,12 @@ impl Vm {
                         let (_, dep_ns) =
                             self.resolve_and_eval_module(source, referrer, import_type.as_deref())?;
                         for (local, exported) in specs {
-                            resolve_export_checked(vm_id, referrer, exported, source)?;
+                            resolve_export_checked(
+                                &self.cur_realm.module_export_meta,
+                                referrer,
+                                exported,
+                                source,
+                            )?;
                             self.define_reexport_getter(ns_handle, dep_ns, exported, local)
                                 .map_err(|e| (EvalPhase::Resolution, e))?;
                         }
@@ -1594,7 +1533,13 @@ impl Vm {
                             star_reexports.push(dep_ns);
                             let keys = self.own_keys(JsValue::from_handle(dep_ns));
                             for key in keys {
-                                if key != "default" && !is_export_ambiguous(vm_id, referrer, &key) {
+                                if key != "default"
+                                    && !is_export_ambiguous(
+                                        &self.cur_realm.module_export_meta,
+                                        referrer,
+                                        &key,
+                                    )
+                                {
                                     self.define_reexport_getter(ns_handle, dep_ns, &key, &key)
                                         .map_err(|e| (EvalPhase::Resolution, e))?;
                                 }

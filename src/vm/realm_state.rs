@@ -132,6 +132,12 @@ pub(crate) struct RealmState {
     pub(crate) modules: FxHashMap<String, Handle>,
     /// URL of the currently executing ES module (used by `import.meta` and dynamic `import()`).
     pub(crate) current_module_url: Option<String>,
+    /// Static export/re-export metadata for resolved modules in this realm.
+    pub(crate) module_export_meta: FxHashMap<String, crate::modules::ModuleExportMeta>,
+    /// Module URLs currently being evaluated in this realm.
+    pub(crate) module_evaluating: FxHashSet<String>,
+    /// Cached runtime evaluation errors per resolved module URL in this realm.
+    pub(crate) module_eval_errors: FxHashMap<String, (crate::EcmaError, Option<crate::JsValue>)>,
 
     // ── RegExp, iteration & scalar-repl intact flags ───────────────────────────
     /// Bitmask of unmodified built-in iteration protocols (`ITER_INTACT_*`).
@@ -219,6 +225,9 @@ impl RealmState {
 
             modules: FxHashMap::default(),
             current_module_url: None,
+            module_export_meta: FxHashMap::default(),
+            module_evaluating: FxHashSet::default(),
+            module_eval_errors: FxHashMap::default(),
 
             iteration_intact: 0,
             fast_array_iters: [FastArrayIter::default(); FAST_ARRAY_ITER_SLOTS],
@@ -250,6 +259,13 @@ impl RealmState {
         }
         for ns in self.modules.values() {
             f("modules", JsValue::from_handle(*ns));
+        }
+        for (_, exc_val) in self.module_eval_errors.values() {
+            if let Some(val) = exc_val
+                && val.as_handle().is_some()
+            {
+                f("module_eval_errors", *val);
+            }
         }
         for proto in [
             self.object_proto,
