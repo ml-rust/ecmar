@@ -2845,7 +2845,11 @@ impl Vm {
                             Ok(FrameExit::Return(JsValue::from_bits(bits)))
                         }
                         crate::jit::JitOutcome::FuelExhausted { .. } => {
-                            Err(EcmaError::FuelExhausted)
+                            if self.is_stop_requested() {
+                                Err(EcmaError::Timeout)
+                            } else {
+                                Err(EcmaError::FuelExhausted)
+                            }
                         }
                         crate::jit::JitOutcome::Error { .. } => {
                             let err = ctx_pending_error.take().unwrap_or_else(|| {
@@ -3004,6 +3008,12 @@ impl Vm {
                 Err(err) => {
                     if let Some(gh) = gen_handle {
                         self.complete_generator(gh);
+                    }
+                    if matches!(
+                        err,
+                        EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
+                    ) {
+                        return Err(err);
                     }
                     let reason = if let Some(exc) = self.pending_exception.take() {
                         exc
@@ -3434,7 +3444,12 @@ impl Vm {
                         }
                         return Ok(GeneratorStep::Value(val, true));
                     }
-                    if let Some(p) = async_promise {
+                    if matches!(
+                        err,
+                        EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
+                    ) {
+                        Err(err)
+                    } else if let Some(p) = async_promise {
                         let reason = if let Some(exc) = self.pending_exception.take() {
                             exc
                         } else {
@@ -4938,7 +4953,7 @@ impl Vm {
         proto_id: u32,
         target: u32,
     ) -> OsrOutcome {
-        if self.jit_compiler.is_none() || self.watchdog.is_some() {
+        if self.jit_compiler.is_none() {
             return OsrOutcome::Skip;
         }
         if !self.sync_jit {
@@ -5918,7 +5933,9 @@ impl Vm {
             }
             crate::jit::JitOutcome::FuelExhausted { resume_pc } => {
                 restore_frame(self, resume_pc);
-                if tier_up_capped && ctx_baseline_osr_budget == 0 && ctx_fuel != 0 {
+                if self.is_stop_requested() {
+                    OsrOutcome::Error(EcmaError::Timeout)
+                } else if tier_up_capped && ctx_baseline_osr_budget == 0 && ctx_fuel != 0 {
                     self.add_proto_backedge_work(proto_id, BASELINE_OSR_TIER_UP_SLICE as u32);
                     let use_sync_tier2 = self.sync_jit
                         || (!is_large_fn
@@ -6637,6 +6654,7 @@ impl Vm {
         let fn_apply_bits = self.cur_realm.fn_apply_bits;
         let global_this_bits = self.cur_realm.global_this.to_bits();
         let alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
+        let stop_word_ptr = self.stop_word_ptr();
         let mut ctx = Box::new(crate::jit::JitContext::new_persistent(
             vm_ptr,
             typeof_bits,
@@ -6656,6 +6674,7 @@ impl Vm {
             arena_base,
             arena_mask,
             alloc,
+            stop_word_ptr,
         ));
         ctx.realm_index = self.current_realm.index();
         self.jit_ctx = Some(ctx);
@@ -7137,7 +7156,13 @@ impl Vm {
 
         let result = match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
-            crate::jit::JitOutcome::FuelExhausted { .. } => Err(EcmaError::FuelExhausted),
+            crate::jit::JitOutcome::FuelExhausted { .. } => {
+                if self.is_stop_requested() {
+                    Err(EcmaError::Timeout)
+                } else {
+                    Err(EcmaError::FuelExhausted)
+                }
+            }
             crate::jit::JitOutcome::Error { resume_pc: _ } => {
                 let err = ctx_pending_error
                     .take()
@@ -7441,6 +7466,7 @@ impl Vm {
         let arena_base = self.heap.arena_base_mut();
         let alloc = self.heap.jit_alloc_state(self.cur_realm.object_proto);
         let realm_index = self.current_realm.index();
+        let stop_word_ptr = self.stop_word_ptr();
         let vm_ptr = std::ptr::from_mut(self);
         let ctx = crate::jit::JitContext {
             vm: vm_ptr,
@@ -7492,6 +7518,7 @@ impl Vm {
             arena_base,
             arena_mask,
             alloc,
+            stop_word_ptr,
         };
         let last_gc_runs = self.heap.gc_runs();
         let last_reg_stack_cap = self.reg_stack.capacity();
@@ -7628,7 +7655,13 @@ impl Vm {
 
         match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
-            crate::jit::JitOutcome::FuelExhausted { .. } => Err(EcmaError::FuelExhausted),
+            crate::jit::JitOutcome::FuelExhausted { .. } => {
+                if self.is_stop_requested() {
+                    Err(EcmaError::Timeout)
+                } else {
+                    Err(EcmaError::FuelExhausted)
+                }
+            }
             crate::jit::JitOutcome::Error { .. } => Err(fast
                 .ctx
                 .pending_error

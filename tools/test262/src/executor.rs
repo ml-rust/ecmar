@@ -119,11 +119,6 @@ fn execute_in_realm(
         ..Default::default()
     };
 
-    if opts.timeout_ms > 0 {
-        let deadline = Instant::now() + Duration::from_millis(opts.timeout_ms);
-        cfg.watchdog = Some(Box::new(move || Instant::now() >= deadline));
-    }
-
     if opts.jit
         && let Some(threshold) = opts.jit_threshold
     {
@@ -134,6 +129,39 @@ fn execute_in_realm(
     let mut realm = match Realm::with_config(cfg) {
         Ok(r) => r,
         Err(err) => return classify_error(&err),
+    };
+
+    struct StopGuard {
+        cancel: Option<std::sync::mpsc::Sender<()>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.cancel.take();
+            if let Some(h) = self.join.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _stop_guard = if opts.timeout_ms > 0 {
+        let stop_handle = realm.stop_handle();
+        let stop_turn = realm.begin_turn();
+        let timeout = Duration::from_millis(opts.timeout_ms);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let join = std::thread::spawn(move || {
+            if matches!(
+                rx.recv_timeout(timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                stop_handle.request_stop(stop_turn);
+            }
+        });
+        Some(StopGuard {
+            cancel: Some(tx),
+            join: Some(join),
+        })
+    } else {
+        None
     };
 
     realm.set_jit_enabled(opts.jit);

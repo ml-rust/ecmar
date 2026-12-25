@@ -418,7 +418,7 @@ fn array_from_iterable(
         let mut k = 0usize;
         loop {
             vm.consume_fuel()?;
-            vm.check_watchdog()?;
+            vm.check_stop_signal()?;
             let Some(v) = next_iterator_value(vm, iter_h)? else {
                 break;
             };
@@ -501,7 +501,7 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             for i in 0..len {
                 if i & 0x3FF == 0 {
                     vm.consume_fuel()?;
-                    vm.check_watchdog()?;
+                    vm.check_stop_signal()?;
                 }
                 let v = if let Some(units) = &str_units {
                     JsValue::from_handle(vm.heap.alloc_utf16_string(&[units[i]])?)
@@ -538,7 +538,7 @@ fn array_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         for i in 0..len {
             if i & 0x3FF == 0 {
                 vm.consume_fuel()?;
-                vm.check_watchdog()?;
+                vm.check_stop_signal()?;
             }
             let v = if let Some(units) = &str_units {
                 JsValue::from_handle(vm.heap.alloc_utf16_string(&[units[i]])?)
@@ -950,7 +950,10 @@ fn from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, mut index: usize) -> EcmaResu
     }
     let res = (|| -> EcmaResult<()> {
         loop {
-            if let Err(err) = vm.consume_fuel().and_then(|()| vm.check_watchdog()) {
+            if let Err(err) = vm.consume_fuel().and_then(|()| vm.check_stop_signal()) {
+                if matches!(err, EcmaError::Timeout) {
+                    return Err(err);
+                }
                 let reason = take_error_value(vm, &err);
                 vm.reject_promise(ctx.promise, reason);
                 return Ok(());
@@ -1062,8 +1065,11 @@ fn from_async_array_like_step(
     let res = (|| -> EcmaResult<()> {
         while index < len {
             if index & 0x3FF == 0
-                && let Err(err) = vm.consume_fuel().and_then(|()| vm.check_watchdog())
+                && let Err(err) = vm.consume_fuel().and_then(|()| vm.check_stop_signal())
             {
+                if matches!(err, EcmaError::Timeout) {
+                    return Err(err);
+                }
                 let reason = take_error_value(vm, &err);
                 vm.reject_promise(promise, reason);
                 return Ok(());
@@ -2056,7 +2062,7 @@ fn arr_unshift(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         for (i, k) in (0..len).rev().enumerate() {
             if i & 0x3FF == 0 {
                 vm.consume_fuel()?;
-                vm.check_watchdog()?;
+                vm.check_stop_signal()?;
             }
             let from = Vm::number_to_value(k as f64);
             let to = Vm::number_to_value((k + arg_count) as f64);
@@ -2792,7 +2798,7 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             for i in start..end {
                 if (i - start) & 0x3FF == 0 {
                     vm.consume_fuel()?;
-                    vm.check_watchdog()?;
+                    vm.check_stop_signal()?;
                 }
                 let elem = vm.get_index(this, Vm::number_to_value(i as f64))?;
                 vm.push_root(elem);
@@ -2807,7 +2813,7 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     for i in start..end {
         if (i - start) & 0x3FF == 0 {
             vm.consume_fuel()?;
-            vm.check_watchdog()?;
+            vm.check_stop_signal()?;
         }
         let elem = vm.get_index(this, Vm::number_to_value(i as f64))?;
         sliced.push(elem);
@@ -2847,6 +2853,9 @@ fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         }
     };
     for i in 0..len {
+        if i & 0x3FF == 0 {
+            vm.check_stop_signal()?;
+        }
         if i > 0 {
             if let Some(buf) = out_u16.as_mut() {
                 buf.extend_from_slice(sep_units);
@@ -3485,7 +3494,7 @@ fn splice_array_in_place(
             for k in 0..del_count {
                 if k & 0x3FF == 0 {
                     vm.consume_fuel()?;
-                    vm.check_watchdog()?;
+                    vm.check_stop_signal()?;
                 }
                 let idx = start + k;
                 let key = Vm::number_to_value(idx as f64);
@@ -3502,7 +3511,7 @@ fn splice_array_in_place(
             for k in 0..del_count {
                 if k & 0x3FF == 0 {
                     vm.consume_fuel()?;
-                    vm.check_watchdog()?;
+                    vm.check_stop_signal()?;
                 }
                 let idx = start + k;
                 let key = Vm::number_to_value(idx as f64);
@@ -3763,7 +3772,7 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         while i < actual_start {
             if i & 0x3FF == 0 {
                 vm.consume_fuel()?;
-                vm.check_watchdog()?;
+                vm.check_stop_signal()?;
             }
             let val = vm.get_index(this, Vm::number_to_value(i as f64))?;
             vm.heap.update_array_elems(out_h, |a| a.push(val));
@@ -3776,7 +3785,7 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         while i < new_len {
             if i & 0x3FF == 0 {
                 vm.consume_fuel()?;
-                vm.check_watchdog()?;
+                vm.check_stop_signal()?;
             }
             let val = vm.get_index(this, Vm::number_to_value(r as f64))?;
             vm.heap.update_array_elems(out_h, |a| a.push(val));
@@ -3828,6 +3837,7 @@ fn merge_sort_with_cmp(
             let mut lo = 0usize;
             let mut hi = i;
             while lo < hi {
+                vm.check_stop_signal()?;
                 let mid = lo + (hi - lo) / 2;
                 let res = call_sort_cmp(
                     vm,
@@ -4111,7 +4121,7 @@ fn arr_reverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
     for lower in 0..middle {
         if lower & 0x3FF == 0 {
             vm.consume_fuel()?;
-            vm.check_watchdog()?;
+            vm.check_stop_signal()?;
         }
         let upper = len - lower - 1;
         let lower_key = Vm::number_to_value(lower as f64);

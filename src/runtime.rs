@@ -352,9 +352,28 @@ impl Realm {
         self.vm.enqueue_microtask(callback);
     }
 
-    /// Installs or clears the optional wall-clock watchdog callback.
-    pub fn set_watchdog(&mut self, watchdog: Option<Box<dyn Fn() -> bool>>) {
-        self.vm.set_watchdog(watchdog);
+    /// Returns a cloneable, `Send + Sync` handle for requesting stops from another thread.
+    #[inline]
+    pub fn stop_handle(&self) -> crate::StopHandle {
+        self.vm.stop_handle()
+    }
+
+    /// Starts a new turn, clears any pending stop bit, and returns its turn identifier.
+    #[inline]
+    pub fn begin_turn(&mut self) -> u64 {
+        self.vm.begin_turn()
+    }
+
+    /// Ends the current turn, invalidating its identifier and clearing any pending stop bit.
+    #[inline]
+    pub fn end_turn(&mut self) {
+        self.vm.end_turn();
+    }
+
+    /// Returns the active turn identifier.
+    #[inline]
+    pub fn current_turn(&self) -> u64 {
+        self.vm.current_turn()
     }
 
     /// Runs tracing mark-sweep garbage collection and returns bytes reclaimed.

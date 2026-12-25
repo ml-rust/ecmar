@@ -1,0 +1,307 @@
+//! Integration tests for Plan 17 Item A: cooperative turn-scoped stop signal.
+
+use ecmar::{EcmaError, Realm, StopHandle, VmConfig};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Interpreter,
+    Baseline,
+    Cranelift,
+    Osr,
+    SecondRealm,
+}
+
+impl Mode {
+    const ALL: [Self; 5] = [
+        Self::Interpreter,
+        Self::Baseline,
+        Self::Cranelift,
+        Self::Osr,
+        Self::SecondRealm,
+    ];
+}
+
+fn make_realm(mode: Mode) -> Realm {
+    let mut cfg = VmConfig {
+        fuel: u64::MAX,
+        max_heap_bytes: 256 << 20,
+        max_call_depth: 1_000_000,
+        ..VmConfig::default()
+    };
+    match mode {
+        Mode::Interpreter => {
+            cfg.baseline_threshold = u32::MAX;
+            cfg.hot_threshold = u32::MAX;
+        }
+        Mode::Baseline => {
+            cfg.baseline_threshold = 2;
+            cfg.hot_threshold = 1_000_000;
+            cfg.sync_jit = true;
+        }
+        Mode::Cranelift => {
+            cfg.baseline_threshold = 2;
+            cfg.hot_threshold = 20;
+            cfg.sync_jit = true;
+            cfg.sync_tier2_budget_ns_per_sec = u64::MAX;
+        }
+        Mode::Osr => {
+            cfg.baseline_threshold = 2;
+            cfg.hot_threshold = 20;
+            cfg.sync_jit = true;
+            cfg.sync_tier2_budget_ns_per_sec = u64::MAX;
+        }
+        Mode::SecondRealm => {
+            cfg.baseline_threshold = 2;
+            cfg.hot_threshold = 20;
+            cfg.sync_jit = true;
+            cfg.sync_tier2_budget_ns_per_sec = u64::MAX;
+        }
+    }
+    let mut realm = Realm::with_config(cfg).expect("create realm");
+    realm.set_jit_enabled(!matches!(mode, Mode::Interpreter));
+    realm
+}
+
+fn run_with_stop(mode: Mode, name: &str, warmup: Option<&str>, hang_src: &str) {
+    let mut realm = make_realm(mode);
+    let other_realm = matches!(mode, Mode::SecondRealm).then(|| {
+        realm.create_realm().expect("create second realm")
+    });
+
+    if let Some(w) = warmup {
+        let res = match other_realm {
+            Some(id) => realm.eval_in_realm(id, w),
+            None => realm.eval(w),
+        };
+        assert!(res.is_ok(), "{name} ({mode:?}) warmup failed: {res:?}");
+    }
+
+    let handle = realm.stop_handle();
+    let turn = realm.begin_turn();
+    let start = Instant::now();
+    let requested_ns = Arc::new(AtomicU64::new(0));
+    let requested_ns_bg = Arc::clone(&requested_ns);
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        requested_ns_bg.store(start.elapsed().as_nanos() as u64, Ordering::Release);
+        handle.request_stop(turn);
+    });
+
+    let err = match other_realm {
+        Some(id) => realm.eval_in_realm(id, hang_src),
+        None => realm.eval(hang_src),
+    };
+    let finished_ns = start.elapsed().as_nanos() as u64;
+    let _ = stopper.join();
+
+    assert_eq!(
+        err,
+        Err(EcmaError::Timeout),
+        "{name} ({mode:?}) expected Timeout, got {err:?}"
+    );
+    let req_ns = requested_ns.load(Ordering::Acquire);
+    if req_ns > 0 {
+        let latency = Duration::from_nanos(finished_ns.saturating_sub(req_ns));
+        assert!(
+            latency <= Duration::from_millis(50),
+            "{name} ({mode:?}) stop latency {latency:?} exceeded 50ms"
+        );
+    }
+
+    // VM remains usable after stop.
+    let ok = match other_realm {
+        Some(id) => realm.eval_in_realm(id, "1 + 1"),
+        None => realm.eval("1 + 1"),
+    }
+    .expect("eval 1+1 after stop");
+    assert_eq!(ok.as_number(), Some(2.0), "{name} ({mode:?}) 1+1 != 2");
+}
+
+#[test]
+fn stop_handle_is_send_sync_and_outlives_realm() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<StopHandle>();
+
+    let handle;
+    let turn;
+    {
+        let mut realm = Realm::new().expect("create realm");
+        handle = realm.stop_handle();
+        turn = realm.begin_turn();
+    }
+    // Using the handle after the realm is dropped is safe and updates the shared atomic word.
+    assert!(handle.request_stop(turn));
+    assert!(handle.is_stop_requested(turn));
+    assert!(!handle.request_stop(turn));
+}
+
+#[test]
+fn stale_turn_request_does_nothing() {
+    let mut realm = make_realm(Mode::Cranelift);
+    let handle = realm.stop_handle();
+
+    let t1 = realm.begin_turn();
+    let v = realm.eval("1 + 1").expect("turn 1 eval");
+    assert_eq!(v.as_number(), Some(2.0));
+
+    let t2 = realm.begin_turn();
+    assert_ne!(t1, t2);
+    // Late request for old turn t1 must be ignored.
+    assert!(!handle.request_stop(t1));
+    assert!(!handle.is_stop_requested(t2));
+
+    let v2 = realm
+        .eval("var s = 0; for (var i = 0; i < 10000; i++) s += i; s")
+        .expect("turn 2 eval must not be stopped by stale turn 1");
+    assert_eq!(v2.as_number(), Some(49_995_000.0));
+}
+
+#[test]
+fn pending_microtasks_stay_queued_after_stop() {
+    let mut realm = make_realm(Mode::Interpreter);
+    realm.eval("globalThis.ran = 0;").expect("init");
+    let cb = realm.eval("(() => { globalThis.ran += 1; })").expect("cb");
+    realm.enqueue_microtask(cb);
+
+    let handle = realm.stop_handle();
+    let turn = realm.begin_turn();
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
+        handle.request_stop(turn);
+    });
+    let err = realm.eval("while (true) {}");
+    let _ = stopper.join();
+    assert_eq!(err, Err(EcmaError::Timeout));
+
+    // Pending microtask must still be queued and run when host chooses to drain.
+    realm.drain_microtasks().expect("drain remaining microtasks");
+    let ran = realm.eval("globalThis.ran").expect("read ran");
+    assert_eq!(ran.as_number(), Some(1.0));
+}
+
+#[test]
+fn endless_loops_stop_in_all_modes() {
+    let cases: &[(&str, Option<&str>, &str)] = &[
+        (
+            "while",
+            Some("function f(n){var i=0;while(n){i=(i+1)|0;}return i} for(var k=0;k<200;k++)f(0);"),
+            "f(1)",
+        ),
+        (
+            "for_ever",
+            Some("function f(n){var i=0;for(;;){if(!n)break;i=(i+1)|0;}return i} for(var k=0;k<200;k++)f(0);"),
+            "f(1)",
+        ),
+        (
+            "do_while",
+            Some("function f(n){var i=0;do{i=(i+1)|0;}while(n);return i} for(var k=0;k<200;k++)f(0);"),
+            "f(1)",
+        ),
+        (
+            "nested",
+            Some("function f(n){var s=0;for(var i=0;i<n;i++){while(n>1){s=(s+1)|0;}}return s} for(var k=0;k<200;k++)f(1);"),
+            "f(2)",
+        ),
+        (
+            "catch_loops_again",
+            Some("function f(n){try{if(n)throw 1;}catch(e){while(true){}}return 0} for(var k=0;k<200;k++)f(0);"),
+            "f(1)",
+        ),
+        (
+            "generator",
+            Some("function* g(n){var i=0;while(n){i=(i+1)|0;}yield i;}"),
+            "g(1).next()",
+        ),
+        (
+            "async_fn",
+            Some("async function af(n){var i=0;while(n){i=(i+1)|0;}return i;}"),
+            "af(1)",
+        ),
+        (
+            "getter",
+            Some("var o={get x(){while(true){}}};"),
+            "o.x",
+        ),
+        (
+            "sort_comparator",
+            Some("var arr=[3,1,2,4];"),
+            "arr.sort(function(a,b){while(true){}return a-b;})",
+        ),
+        (
+            "forEach_callback",
+            Some("var arr=[1,2,3];"),
+            "arr.forEach(function(){while(true){}})",
+        ),
+        (
+            "recursion",
+            Some("function f(n){return n<=1?n:f(n-1)+f(n-2);} f(10);"),
+            "f(100)",
+        ),
+    ];
+
+    for mode in Mode::ALL {
+        for &(name, warmup, hang) in cases {
+            run_with_stop(mode, name, warmup, hang);
+        }
+    }
+}
+
+#[test]
+fn try_finally_does_not_run_on_stop() {
+    for mode in Mode::ALL {
+        let mut realm = make_realm(mode);
+        let other_realm = matches!(mode, Mode::SecondRealm).then(|| {
+            realm.create_realm().expect("create second realm")
+        });
+        let init = "globalThis.finallyRan = false;";
+        let _ = match other_realm {
+            Some(id) => realm.eval_in_realm(id, init),
+            None => realm.eval(init),
+        }
+        .expect("init");
+
+        let handle = realm.stop_handle();
+        let turn = realm.begin_turn();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            handle.request_stop(turn);
+        });
+        let src = "try { while (true) {} } finally { globalThis.finallyRan = true; }";
+        let err = match other_realm {
+            Some(id) => realm.eval_in_realm(id, src),
+            None => realm.eval(src),
+        };
+        let _ = stopper.join();
+        assert_eq!(err, Err(EcmaError::Timeout), "mode={mode:?}");
+
+        let ran = match other_realm {
+            Some(id) => realm.eval_in_realm(id, "globalThis.finallyRan"),
+            None => realm.eval("globalThis.finallyRan"),
+        }
+        .expect("read finallyRan");
+        assert_eq!(ran.as_bool(), Some(false), "finally ran in {mode:?}");
+    }
+}
+
+#[test]
+fn builtins_honor_pre_armed_stop_signal() {
+    for src in [
+        "'abc'.repeat(2000)",
+        "new Array(2000).fill('a').join(',')",
+        "JSON.stringify({a:1,b:2,c:3})",
+        "JSON.parse('[1,2,3]')",
+    ] {
+        let mut realm = make_realm(Mode::Interpreter);
+        let handle = realm.stop_handle();
+        let turn = realm.begin_turn();
+        assert!(handle.request_stop(turn));
+        let err = realm.eval(src);
+        assert_eq!(err, Err(EcmaError::Timeout), "src={src}");
+        let ok = realm.eval("1 + 1").expect("usable after stop");
+        assert_eq!(ok.as_number(), Some(2.0));
+    }
+}

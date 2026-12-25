@@ -730,6 +730,7 @@ fn stringify_value(
     indent: &str,
     out: &mut String,
 ) -> EcmaResult<()> {
+    vm.check_stop_signal()?;
     if val.is_null() || val.is_undefined() {
         out.push_str("null");
     } else if let Some(b) = val.as_bool() {
@@ -1363,7 +1364,12 @@ impl<'a> JsonParser<'a> {
         if self.peek() == Some(b']') {
             self.pos += 1;
         } else {
+            let mut count = 0usize;
             loop {
+                if count & 0x3FF == 0 {
+                    vm.check_stop_signal()?;
+                }
+                count += 1;
                 let (elem, elem_node) = self.parse_value(vm)?;
                 elems.push(elem);
                 if let Some(n) = elem_node {
@@ -1429,7 +1435,12 @@ impl<'a> JsonParser<'a> {
         if !more {
             self.pos += 1;
         }
+        let mut count = 0usize;
         while more {
+            if count & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
+            count += 1;
             self.skip_ws();
             if self.peek() != Some(b'"') {
                 return Err(EcmaError::SyntaxError("Expected JSON string key".into()));

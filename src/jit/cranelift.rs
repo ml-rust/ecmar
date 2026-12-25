@@ -1700,6 +1700,7 @@ struct IrState<'a> {
     args_slot: Option<StackSlot>,
     lit_vals_slot: Option<StackSlot>,
     fuel_var: Variable,
+    stop_word_ptr: Value,
     tmp_f64_a: Variable,
     tmp_f64_b: Variable,
     tmp_bool: Variable,
@@ -4050,6 +4051,12 @@ fn build_ir<'a>(
         offset_of!(JitContext, fuel) as i32,
     );
     builder.def_var(fuel_var, fuel_init);
+    let stop_word_ptr = builder.ins().load(
+        ptr_ty,
+        MemFlagsData::trusted().with_readonly(),
+        ctx_ptr,
+        offset_of!(JitContext, stop_word_ptr) as i32,
+    );
     let arena_base = builder.ins().load(
         ptr_ty,
         MemFlagsData::trusted(),
@@ -4209,7 +4216,26 @@ fn build_ir<'a>(
             builder.def_var(slot.idx_var, z32);
         }
     }
-    builder.ins().jump(start_block, &[]);
+    {
+        // Function-entry stop check (handles pure recursion without loops).
+        let entry_pc = osr_entry.unwrap_or(0) as u32;
+        let word = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), stop_word_ptr);
+        let stop_bit = builder.ins().band_imm_u(word, 1);
+        let stopped = builder.ins().icmp_imm_s(IntCC::NotEqual, stop_bit, 0);
+        let stop_blk = builder.create_block();
+        builder.set_cold_block(stop_blk);
+        builder
+            .ins()
+            .brif(stopped, stop_blk, &[], start_block, &[]);
+        builder.switch_to_block(stop_blk);
+        builder.seal_block(stop_blk);
+        let pc_v = builder.ins().iconst(types::I32, i64::from(entry_pc));
+        builder
+            .ins()
+            .jump(fuel_exhausted_block, &[BlockArg::Value(pc_v)]);
+    }
 
     let state = IrState {
         proto,
@@ -4271,6 +4297,7 @@ fn build_ir<'a>(
         args_slot,
         lit_vals_slot,
         fuel_var,
+        stop_word_ptr,
         tmp_f64_a,
         tmp_f64_b,
         tmp_bool,
@@ -17888,6 +17915,30 @@ fn emit_loop_back(
 ) -> Option<bool> {
     let blk = blocks.get(target as usize).copied().flatten()?;
     state.record_edge_facts(blk);
+
+    // Non-hoistable cooperative stop check: lowers to a plain `mov` on x86_64
+    // and `ldar` on aarch64, while `AtomicLoad` prevents LICM/egraph hoisting.
+    let stop_word =
+        builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), state.stop_word_ptr);
+    let stop_bit = builder.ins().band_imm_u(stop_word, 1);
+    let is_stopped = builder.ins().icmp_imm_s(IntCC::NotEqual, stop_bit, 0);
+    let stop_prep = builder.create_block();
+    builder.set_cold_block(stop_prep);
+    let after_stop = builder.create_block();
+    builder
+        .ins()
+        .brif(is_stopped, stop_prep, &[], after_stop, &[]);
+
+    builder.switch_to_block(stop_prep);
+    state.emit_flush_regs(builder, state.live_mask(pc));
+    let stop_pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+    builder
+        .ins()
+        .jump(state.fuel_exhausted_block, &[BlockArg::Value(stop_pc_v)]);
+
+    builder.switch_to_block(after_stop);
     if !state.has_fuel_limit {
         builder.ins().jump(blk, &[]);
         return Some(true);
@@ -18091,6 +18142,7 @@ mod tests {
         let reg_stack_cap = vm.reg_stack.len();
         let reg_top_ptr = std::ptr::addr_of_mut!(vm.reg_top);
         let global_this_bits = vm.cur_realm.global_this.to_bits();
+        let stop_word_ptr = vm.stop_word_ptr();
         let mut ctx = JitContext {
             vm: &mut vm,
             frame_idx,
@@ -18141,6 +18193,7 @@ mod tests {
             arena_base: std::ptr::null_mut(),
             arena_mask: 0,
             alloc: crate::jit::runtime::JitAllocState::DISABLED,
+            stop_word_ptr,
         };
         let outcome = compiled.execute(&mut ctx);
         (vm, outcome)
@@ -18554,6 +18607,7 @@ mod tests {
         let arena_mask = vm.heap.arena_mask();
         let arena_base = vm.heap.arena_base_mut();
         let alloc = vm.heap.jit_alloc_state(vm.cur_realm.object_proto);
+        let stop_word_ptr = vm.stop_word_ptr();
         let mut ctx = JitContext {
             vm,
             frame_idx,
@@ -18604,6 +18658,7 @@ mod tests {
             arena_base,
             arena_mask,
             alloc,
+            stop_word_ptr,
         };
         let outcome = compiled.execute(&mut ctx);
         vm.pop_frame();

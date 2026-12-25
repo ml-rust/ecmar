@@ -1421,7 +1421,7 @@ pub(super) fn regexp_symbol_match(
     let mut matches = Vec::new();
     loop {
         vm.consume_fuel()?;
-        vm.check_watchdog()?;
+        vm.check_stop_signal()?;
         let result = regexp_exec_abstract(vm, this, s_val)?;
         if result.is_null() {
             if matches.is_empty() {
@@ -1634,7 +1634,7 @@ pub(super) fn regexp_symbol_replace(
     let mut results = Vec::new();
     loop {
         vm.consume_fuel()?;
-        vm.check_watchdog()?;
+        vm.check_stop_signal()?;
         let result = regexp_exec_abstract(vm, this, s_val)?;
         if result.is_null() {
             break;
@@ -1948,7 +1948,7 @@ pub(super) fn regexp_symbol_split(
     let mut q = 0_usize;
     while q < size {
         vm.consume_fuel()?;
-        vm.check_watchdog()?;
+        vm.check_stop_signal()?;
         set_last_index_strict(vm, splitter, Vm::number_to_value(q as f64))?;
         let z = regexp_exec_abstract(vm, splitter, s_val)?;
         if z.is_null() {

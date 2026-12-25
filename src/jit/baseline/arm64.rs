@@ -561,6 +561,7 @@ const OFF_GLOBAL_ICS_PTR: usize = offset_of!(JitContext, global_ics_ptr);
 const OFF_GLOBAL_ICS_LEN: usize = offset_of!(JitContext, global_ics_len);
 const OFF_THIS_BITS: usize = offset_of!(JitContext, this_bits);
 const OFF_FUEL: usize = offset_of!(JitContext, fuel);
+const OFF_STOP_WORD_PTR: usize = offset_of!(JitContext, stop_word_ptr);
 const OFF_OUT_BITS: usize = offset_of!(JitContext, out_bits);
 const OFF_RESUME_PC: usize = offset_of!(JitContext, resume_pc);
 const OFF_CONTEXT_BITS: usize = offset_of!(JitContext, context_bits);
@@ -1026,7 +1027,27 @@ impl Arm64BaselineEmitter {
         self.patch_b26(done_slow, done_pos);
     }
 
+    fn emit_stop_check(&mut self, target: u32) {
+        self.a.ldr_u64(Reg::X9, CTX, OFF_STOP_WORD_PTR);
+        self.a.ldr_u64(Reg::X9, Reg::X9, 0);
+        self.a.mov_imm64(Reg::X10, 1);
+        self.a.tst_rr(Reg::X9, Reg::X10);
+        let stopped = self.a.b_cond_rel19(Cond::Ne);
+        let cont = self.a.b_rel26();
+
+        let stop_pos = self.a.pos();
+        self.patch_b19(stopped, stop_pos);
+        self.a.mov_imm64(Reg::X0, u64::from(target));
+        self.a.str_u32(Reg::X0, CTX, OFF_RESUME_PC);
+        let j_fuel = self.a.b_rel26();
+        self.exit_fuel_patches.push(j_fuel);
+
+        let cont_pos = self.a.pos();
+        self.patch_b26(cont, cont_pos);
+    }
+
     fn emit_loop_back(&mut self, target: u32) {
+        self.emit_stop_check(target);
         // Skip decrement when fuel is unlimited (`u64::MAX`).
         self.a.mov_imm64(Reg::X9, u64::MAX);
         self.a.cmp_rr(FUEL, Reg::X9);
@@ -2317,6 +2338,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
     let boxed_regs = collect_boxed_regs(proto, extra_boxed);
     let mut e = Arm64BaselineEmitter::new(proto.code.len());
     e.emit_prologue();
+    e.emit_stop_check(0);
 
     let mut pc_offsets = Vec::with_capacity(proto.code.len() + 1);
     for (pc_usize, &op) in proto.code.iter().enumerate() {

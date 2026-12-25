@@ -974,17 +974,16 @@ fn enqueue_microtask_and_watchdog_and_call_depth() -> EcmaResult<()> {
     let depth_err = realm.eval("function rec(n) { return rec(n + 1); } rec(0);");
     assert!(matches!(depth_err, Err(EcmaError::RangeError(_))));
 
-    // Watchdog timeout aborts loops and cannot be caught by try/catch.
-    let ticks = Rc::new(Cell::new(0u32));
-    let ticks_wd = Rc::clone(&ticks);
-    realm.set_watchdog(Some(Box::new(move || {
-        let next = ticks_wd.get() + 1;
-        ticks_wd.set(next);
-        next >= 2
-    })));
+    // Stop signal aborts loops and cannot be caught by try/catch.
+    let handle = realm.stop_handle();
+    let turn = realm.begin_turn();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(handle.request_stop(turn));
+    });
     let timeout_err = realm.eval("try { while (true) {} } catch (e) { 'caught'; }");
+    let _ = stopper.join();
     assert_eq!(timeout_err, Err(EcmaError::Timeout));
-    assert!(ticks.get() >= 2);
     Ok(())
 }
 

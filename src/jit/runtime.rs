@@ -164,6 +164,8 @@ pub struct JitContext {
     pub arena_mask: u32,
     /// Allocator state shared with `Heap` for inline object allocation.
     pub alloc: JitAllocState,
+    /// Pointer to the VM's shared `Arc<AtomicU64>` stop word (`(turn << 1) | stop_bit`).
+    pub stop_word_ptr: *const u64,
 }
 
 /// Addresses that inline allocation reads and updates, shared with Rust so no
@@ -265,6 +267,7 @@ impl JitContext {
         arena_base: *mut u64,
         arena_mask: u32,
         alloc: JitAllocState,
+        stop_word_ptr: *const u64,
     ) -> Self {
         Self {
             vm,
@@ -317,6 +320,7 @@ impl JitContext {
             arena_base,
             arena_mask,
             alloc,
+            stop_word_ptr,
         }
     }
 
@@ -2194,7 +2198,7 @@ fn call_compiled(
             return Some(Err(err));
         }
     }
-    if let Err(err) = vm.check_watchdog() {
+    if let Err(err) = vm.check_stop_signal() {
         return Some(Err(err));
     }
     let callee_realm = target
@@ -3051,7 +3055,12 @@ pub extern "C" fn jit_resume_child_in_place(
             JsValue::undefined().to_bits()
         }
         crate::jit::JIT_STATUS_FUEL_EXHAUSTED => {
-            record_error(ctx, EcmaError::FuelExhausted);
+            let err = if vm.is_stop_requested() {
+                EcmaError::Timeout
+            } else {
+                EcmaError::FuelExhausted
+            };
+            record_error(ctx, err);
             JsValue::undefined().to_bits()
         }
         _ => {

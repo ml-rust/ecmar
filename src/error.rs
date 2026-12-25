@@ -31,7 +31,7 @@ pub enum EcmaError {
     OutOfMemory,
     /// Execution exhausted the configured cooperative fuel budget.
     FuelExhausted,
-    /// Execution exceeded the configured watchdog timeout.
+    /// Execution was stopped by a cooperative stop signal or timeout.
     Timeout,
     /// Uncaught value thrown by user code.
     Thrown(String),

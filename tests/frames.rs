@@ -1,8 +1,5 @@
 //! Integration tests for the flat frame stack and the call protocol.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
 use ecmar::{EcmaError, EcmaResult, JsValue, Realm, VmConfig};
 
 fn eval_str(realm: &mut Realm, src: &str) -> EcmaResult<String> {
@@ -299,16 +296,15 @@ fn stack_trace_lists_frames_innermost_first() -> EcmaResult<()> {
 fn watchdog_aborts_deep_frames_and_leaves_a_clean_stack() -> EcmaResult<()> {
     let mut realm = Realm::new()?;
     realm.eval("function spin() { while (true) {} } function a() { return spin(); }")?;
-    let ticks = Rc::new(Cell::new(0u32));
-    let ticks_wd = Rc::clone(&ticks);
-    realm.set_watchdog(Some(Box::new(move || {
-        let next = ticks_wd.get() + 1;
-        ticks_wd.set(next);
-        next >= 2
-    })));
+    let handle = realm.stop_handle();
+    let turn = realm.begin_turn();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(handle.request_stop(turn));
+    });
     let err = realm.eval("try { a(); } catch (e) { 'caught'; }");
+    let _ = stopper.join();
     assert_eq!(err, Err(EcmaError::Timeout));
-    realm.set_watchdog(None);
     realm.eval("function three() { return 1 + 2; }")?;
     assert_eq!(eval_str(&mut realm, "three()")?, "3");
     Ok(())

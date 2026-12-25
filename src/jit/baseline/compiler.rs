@@ -245,6 +245,7 @@ mod x86_64_impl {
     const OFF_GLOBAL_ICS_LEN: i32 = offset_of!(JitContext, global_ics_len) as i32;
     const OFF_THIS_BITS: i32 = offset_of!(JitContext, this_bits) as i32;
     const OFF_FUEL: i32 = offset_of!(JitContext, fuel) as i32;
+    const OFF_STOP_WORD_PTR: i32 = offset_of!(JitContext, stop_word_ptr) as i32;
     const OFF_OSR_BUDGET: i32 = offset_of!(JitContext, baseline_osr_budget) as i32;
     const OFF_IC_HITS: i32 = offset_of!(JitContext, ic_hits) as i32;
     const OFF_OUT_BITS: i32 = offset_of!(JitContext, out_bits) as i32;
@@ -3165,7 +3166,27 @@ mod x86_64_impl {
             self.a.patch_rel32(j_done, done_pos);
         }
 
+        fn emit_stop_check(&mut self, target: u32) {
+            self.a.mov_rm(Reg::Rax, CTX, OFF_STOP_WORD_PTR);
+            self.a.mov_rm(Reg::Rax, Reg::Rax, 0);
+            self.a.mov_ri32(Reg::Rcx, 1);
+            self.a.test_rr32(Reg::Rax, Reg::Rcx);
+            let stopped = self.a.jcc_rel32(Cond::Ne);
+            let cont = self.a.jmp_rel32();
+
+            let stop_pos = self.a.pos();
+            self.a.patch_rel32(stopped, stop_pos);
+            self.a.mov_ri32(Reg::Rax, target);
+            self.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rax);
+            let j_fuel = self.a.jmp_rel32();
+            self.exit_fuel_patches.push(j_fuel);
+
+            let cont_pos = self.a.pos();
+            self.a.patch_rel32(cont, cont_pos);
+        }
+
         fn emit_loop_back(&mut self, target: u32) {
+            self.emit_stop_check(target);
             // Skip decrement when fuel is unlimited (`u64::MAX`).
             self.a.mov_ri64(Reg::Rcx, u64::MAX);
             self.a.cmp_rr(FUEL, Reg::Rcx);
@@ -3270,6 +3291,7 @@ mod x86_64_impl {
         let boxed_regs = collect_boxed_regs(proto, extra_boxed);
         let mut e = BaselineEmitter::new(proto.code.len());
         e.emit_prologue();
+        e.emit_stop_check(osr_entry.unwrap_or(0) as u32);
         if let Some(epc) = osr_entry {
             let j_osr = e.a.jmp_rel32();
             e.pc_patches.push((j_osr, epc as u32));

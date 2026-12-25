@@ -2175,7 +2175,7 @@ fn drain_wrapped_iterator(vm: &mut Vm, iter: JsValue) -> EcmaResult<Vec<JsValue>
         let mut out = Vec::new();
         loop {
             vm.consume_fuel()?;
-            vm.check_watchdog()?;
+            vm.check_stop_signal()?;
             let step = vm.call_value(next_fn, iter, &[])?;
             if step.as_handle().is_none_or(|h| {
                 matches!(
@@ -3498,6 +3498,7 @@ fn merge_sort(
     merge_sort(vm, &mut values[mid..], &mut scratch[mid..], cmp)?;
     let (mut i, mut j, mut k) = (0, mid, 0);
     while i < mid && j < len {
+        vm.check_stop_signal()?;
         let res = vm.call_value(cmp, JsValue::undefined(), &[values[i], values[j]])?;
         if to_number_checked(vm, res)? > 0.0 {
             scratch[k] = values[j];

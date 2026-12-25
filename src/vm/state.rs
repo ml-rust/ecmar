@@ -612,8 +612,6 @@ pub struct VmConfig {
     pub max_call_depth: usize,
     /// Maximum executable JIT code bytes allocated by this VM's `CodeArena` (default: 64 MiB).
     pub max_jit_code_bytes: usize,
-    /// Optional wall-clock watchdog returning `true` when execution must abort.
-    pub watchdog: Option<Box<dyn Fn() -> bool>>,
 }
 
 impl std::fmt::Debug for VmConfig {
@@ -632,7 +630,6 @@ impl std::fmt::Debug for VmConfig {
             .field("sync_jit", &self.sync_jit)
             .field("max_call_depth", &self.max_call_depth)
             .field("max_jit_code_bytes", &self.max_jit_code_bytes)
-            .field("has_watchdog", &self.watchdog.is_some())
             .finish()
     }
 }
@@ -657,8 +654,43 @@ impl Default for VmConfig {
             sync_jit: false,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_jit_code_bytes: 64 * 1024 * 1024,
-            watchdog: None,
         }
+    }
+}
+
+/// Thread-safe handle used to request cooperative termination of a VM turn.
+///
+/// The backing atomic word stores `(turn << 1) | stop_bit`:
+/// - Bit `0` is `1` when a stop has been requested for the active turn.
+/// - Bits `1..64` hold the monotonically increasing turn identifier.
+///
+/// Packing both into one `AtomicU64` lets compiled code check for a stop with
+/// a single load and bit-test, and lets [`StopHandle::request_stop`] ignore
+/// stale turn identifiers atomically without racing with `begin_turn`.
+#[derive(Clone, Debug)]
+pub struct StopHandle {
+    state: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl StopHandle {
+    /// Requests that the VM stop executing `turn`.
+    ///
+    /// Returns `true` if `turn` is the active turn and had not already been stopped.
+    /// Requests for older, inactive, or already-stopped turns do nothing and return `false`.
+    #[inline]
+    pub fn request_stop(&self, turn: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let expected = turn << 1;
+        self.state
+            .compare_exchange(expected, expected | 1, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Returns `true` if a stop has been requested for `turn`.
+    #[inline]
+    pub fn is_stop_requested(&self, turn: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        self.state.load(Ordering::Relaxed) == ((turn << 1) | 1)
     }
 }
 
@@ -1156,8 +1188,10 @@ pub struct Vm {
     pub(crate) tier2_window_spent_ns: u64,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
-    /// Optional wall-clock watchdog returning `true` when execution must abort.
-    pub(crate) watchdog: Option<Box<dyn Fn() -> bool>>,
+    /// Shared atomic stop word holding `(turn << 1) | stop_bit`.
+    pub(crate) stop_word: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Current monotonically increasing turn identifier (`>= 1`).
+    pub(crate) stop_turn: u64,
     /// Current recursive `Proxy` trap dispatch depth.
     pub(crate) proxy_depth: usize,
     /// Active call stack, shared by interpreter frames and direct JIT frames.
@@ -1550,7 +1584,8 @@ impl Vm {
             tier2_window_spent_ns: 0,
             max_call_depth: config.max_call_depth,
             proxy_depth: 0,
-            watchdog: config.watchdog,
+            stop_word: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 1)),
+            stop_turn: 1,
             frames: FrameStack::with_capacity(config.max_call_depth.saturating_add(8)),
             arg_pool: Vec::new(),
             reg_stack: Vec::with_capacity(4096),
@@ -2897,6 +2932,10 @@ impl Vm {
         kind: ScriptCacheKind,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
+        if let Err(err) = self.check_stop_signal() {
+            self.acknowledge_stop();
+            return Err((EvalPhase::Runtime, err));
+        }
         if let Some((entry_pid, decls, _proto_ids)) =
             self.script_cache.get_and_touch(kind, false, source)
         {
@@ -2905,9 +2944,13 @@ impl Vm {
                 self.predeclare_script_decls(&decls, true)
                     .map_err(|e| (EvalPhase::Runtime, e))?;
             }
-            return self
+            let res = self
                 .run_script(entry_pid, source.as_bytes().contains(&b'`'))
                 .map_err(|e| (EvalPhase::Runtime, e));
+            if matches!(res, Err((_, EcmaError::Timeout))) {
+                self.acknowledge_stop();
+            }
+            return res;
         }
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
         let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
@@ -2932,6 +2975,9 @@ impl Vm {
             .run_script(entry_pid, source.as_bytes().contains(&b'`'))
             .map_err(|e| (EvalPhase::Runtime, e));
         self.evict_script_cache_over_cap();
+        if matches!(res, Err((_, EcmaError::Timeout))) {
+            self.acknowledge_stop();
+        }
         res
     }
 
@@ -5927,22 +5973,76 @@ impl Vm {
         self.microtasks.push_back(Microtask::RunCallback(callback));
     }
 
-    /// Installs or clears the optional wall-clock watchdog callback.
-    pub fn set_watchdog(&mut self, watchdog: Option<Box<dyn Fn() -> bool>>) {
-        self.watchdog = watchdog;
-        // Direct native calls skip the watchdog, so publish or withdraw them here.
-        #[cfg(feature = "jit")]
-        for proto_id in 0..self.jit_direct_targets.len() {
-            self.update_direct_call_target(proto_id as u32);
+    /// Returns a cloneable, `Send + Sync` handle for requesting stops from another thread.
+    #[inline]
+    pub fn stop_handle(&self) -> StopHandle {
+        StopHandle {
+            state: std::sync::Arc::clone(&self.stop_word),
         }
     }
 
-    /// Checks the optional wall-clock watchdog, returning [`EcmaError::Timeout`] if triggered.
+    /// Advances to a fresh turn identifier, clears any pending stop bit, and returns the new turn.
+    ///
+    /// Pass the returned turn to [`StopHandle::request_stop`] so a late timer from an
+    /// earlier turn cannot interrupt a newer turn.
     #[inline]
-    pub(crate) fn check_watchdog(&self) -> EcmaResult<()> {
-        if let Some(ref wd) = self.watchdog
-            && wd()
-        {
+    pub fn begin_turn(&mut self) -> u64 {
+        let next = self.next_stop_turn();
+        self.stop_word
+            .store(next << 1, std::sync::atomic::Ordering::Release);
+        next
+    }
+
+    /// Ends the current turn by advancing the turn identifier and clearing any pending stop bit.
+    ///
+    /// Subsequent [`StopHandle::request_stop`] calls carrying the old turn number do nothing.
+    #[inline]
+    pub fn end_turn(&mut self) {
+        let _ = self.begin_turn();
+    }
+
+    /// Returns the active turn identifier.
+    #[inline]
+    pub fn current_turn(&self) -> u64 {
+        self.stop_turn
+    }
+
+    /// Advances `stop_turn` modulo `2^63`, skipping `0`.
+    #[inline]
+    fn next_stop_turn(&mut self) -> u64 {
+        let mut next = self.stop_turn.wrapping_add(1) & ((1u64 << 63) - 1);
+        if next == 0 {
+            next = 1;
+        }
+        self.stop_turn = next;
+        next
+    }
+
+    /// Clears a triggered stop signal after returning [`EcmaError::Timeout`] from a top-level call.
+    ///
+    /// Advances the turn so any late request for the stopped turn also has no effect.
+    #[inline]
+    pub(crate) fn acknowledge_stop(&mut self) {
+        let _ = self.begin_turn();
+    }
+
+    /// Returns a raw pointer to the shared stop word (`u64` layout identical to `AtomicU64`).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn stop_word_ptr(&self) -> *const u64 {
+        self.stop_word.as_ptr().cast_const()
+    }
+
+    /// Returns `true` if the cooperative stop bit is set on the active turn.
+    #[inline]
+    pub(crate) fn is_stop_requested(&self) -> bool {
+        (self.stop_word.load(std::sync::atomic::Ordering::Relaxed) & 1) != 0
+    }
+
+    /// Checks the cooperative stop signal, returning [`EcmaError::Timeout`] if requested.
+    #[inline]
+    pub(crate) fn check_stop_signal(&self) -> EcmaResult<()> {
+        if self.is_stop_requested() {
             return Err(EcmaError::Timeout);
         }
         Ok(())
@@ -5989,12 +6089,11 @@ impl Vm {
         // return path would leak. Class constructors leave `fn_ptr` null so calling
         // without `new` still throws, while non-derived constructors populate
         // `construct_fn_ptr`. Arrows that capture `this` never carry `FN_FLAG_DIRECT`,
-        // so the caller guard rejects them. Native code cannot run the watchdog closure.
+        // so the caller guard rejects them.
         let has_try_or_with = (proto.call_flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0;
         let has_new_target = (proto.call_flags & crate::bytecode::CALL_FLAG_USES_NEW_TARGET) != 0;
         let has_super_call = (proto.call_flags & crate::bytecode::CALL_FLAG_USES_SUPER_CALL) != 0;
-        let base_eligible = self.watchdog.is_none()
-            && !proto.is_generator
+        let base_eligible = !proto.is_generator
             && !proto.is_async
             && proto.arguments_reg.is_none()
             && !has_try_or_with;

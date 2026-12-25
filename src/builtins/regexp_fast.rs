@@ -843,7 +843,7 @@ fn collect(
     }
     while cached.is_none() && in_range {
         vm.consume_fuel()?;
-        vm.check_watchdog()?;
+        vm.check_stop_signal()?;
         let before = spans.len();
         let s = text(vm, s_val)?;
         if !match_into(
@@ -1205,7 +1205,7 @@ pub(crate) fn split(
     let (mut p, mut q) = (0, 0);
     while q < size && parts.len() < limit {
         vm.consume_fuel()?;
-        vm.check_watchdog()?;
+        vm.check_stop_signal()?;
         spans.clear();
         let s = text(vm, s_val)?;
         if !match_into(&regex, None, fast, &s, q, false, true, &mut spans)? {

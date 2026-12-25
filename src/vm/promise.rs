@@ -1,6 +1,6 @@
 //! Promise settlement, reactions, and FIFO microtask queue execution.
 
-use crate::error::EcmaResult;
+use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{AsyncGenJob, PromiseReaction, PromiseState};
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{Microtask, Vm};
@@ -325,6 +325,10 @@ impl Vm {
     /// Executes all queued Promise microtask jobs in strict FIFO order.
     pub fn drain_microtasks(&mut self) -> EcmaResult<()> {
         loop {
+            if let Err(err) = self.check_stop_signal() {
+                self.acknowledge_stop();
+                return Err(err);
+            }
             // Each job boundary is a safepoint. Code that only awaits never reaches a loop
             // back-edge or call safepoint, so nothing else would collect its garbage. The
             // queue is a root set, so collect before taking the next job off it.
@@ -358,7 +362,12 @@ impl Vm {
                         self.switch_realm(prev);
                     }
                     self.restore_roots(root_mark);
-                    step_res?;
+                    if let Err(err) = step_res {
+                        if matches!(err, EcmaError::Timeout) {
+                            self.acknowledge_stop();
+                        }
+                        return Err(err);
+                    }
                 }
                 Microtask::RunCallback(cb) => {
                     let root_mark = self.save_roots();
@@ -377,7 +386,12 @@ impl Vm {
                     let step_res =
                         self.resume_async_continuation(continuation_id, value, is_fulfill);
                     self.restore_roots(root_mark);
-                    step_res?;
+                    if let Err(err) = step_res {
+                        if matches!(err, EcmaError::Timeout) {
+                            self.acknowledge_stop();
+                        }
+                        return Err(err);
+                    }
                 }
                 Microtask::RunFinalizer {
                     callback,
@@ -401,7 +415,12 @@ impl Vm {
                     self.push_root(then_fn);
                     let step_res = self.run_thenable_job(promise, thenable, then_fn);
                     self.restore_roots(root_mark);
-                    step_res?;
+                    if let Err(err) = step_res {
+                        if matches!(err, EcmaError::Timeout) {
+                            self.acknowledge_stop();
+                        }
+                        return Err(err);
+                    }
                 }
                 Microtask::AsyncGen {
                     result,

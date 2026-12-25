@@ -250,6 +250,12 @@ impl Vm {
             (Ok(FrameExit::Return(v)), None) => Ok(v),
             (Ok(FrameExit::SuspendedYield { value, .. }), _) => Ok(value),
             (Err(err), Some(p)) => {
+                if matches!(
+                    err,
+                    EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
+                ) {
+                    return Err(err);
+                }
                 let reason = if let Some(exc) = self.pending_exception.take() {
                     exc
                 } else {
@@ -1026,6 +1032,12 @@ impl Vm {
                 Ok(FrameExit::SuspendedAsync(_)) => {}
                 Ok(FrameExit::SuspendedYield { value, .. }) => self.fulfill_promise(promise, value),
                 Err(err) => {
+                    if matches!(
+                        err,
+                        EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
+                    ) {
+                        return Err(err);
+                    }
                     let reason = if let Some(exc) = self.pending_exception.take() {
                         exc
                     } else {
@@ -1581,7 +1593,7 @@ impl Vm {
         })
     }
 
-    /// Runs cooperative GC and watchdog checks at loop back-edges and calls.
+    /// Runs cooperative GC and stop-signal checks at loop back-edges and calls.
     #[inline]
     fn interp_safepoint(
         &mut self,
@@ -1589,6 +1601,7 @@ impl Vm {
         last_gc_tick: &mut u64,
         gc_interval: &mut u64,
     ) -> EcmaResult<()> {
+        self.check_stop_signal()?;
         if self.heap.max_heap_bytes() > 0 && self.heap.live_bytes() >= self.heap.next_full_trigger()
         {
             self.gc_safepoint()?;
@@ -1610,7 +1623,6 @@ impl Vm {
                     *gc_interval = 64;
                 }
             }
-            self.check_watchdog()?;
         }
         Ok(())
     }
@@ -2914,6 +2926,11 @@ impl Vm {
                         } else {
                             Ok(step)
                         }
+                    } else if matches!(
+                        err,
+                        EcmaError::FuelExhausted | EcmaError::OutOfMemory | EcmaError::Timeout
+                    ) {
+                        Err(err)
                     } else if let Some(p) = async_promise {
                         let reason = if let Some(exc) = self.pending_exception.take() {
                             exc

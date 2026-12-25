@@ -2021,7 +2021,12 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         let mut pos = 0usize;
         let mut last_char_byte = 0usize;
         let mut last_char_idx = 0usize;
+        let mut iter = 0usize;
         while let Some(rel) = s[pos..].find(&needle) {
+            if iter & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
+            iter += 1;
             let abs = pos + rel;
             out.push_str(&s[pos..abs]);
             let m_val = vm.heap.alloc_string(&needle)?;
@@ -2547,7 +2552,10 @@ fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             .filter(|&t| t.saturating_mul(2) <= MAX_REPEAT_BYTES)
             .ok_or_else(|| EcmaError::RangeError("Invalid string length".into()))?;
         let mut out = Vec::with_capacity(total_u16);
-        for _ in 0..count {
+        for i in 0..count {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
             out.extend_from_slice(&units);
         }
         return vm
@@ -2568,7 +2576,20 @@ fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         }
         return alloc_short(vm, &out[..total]);
     }
-    let out = receiver_str_info(vm, this)?.0.repeat(count);
+    vm.check_stop_signal()?;
+    let unit = receiver_str_info(vm, this)?.0.into_owned();
+    let out = if count > 1024 && total > 65_536 {
+        let mut buf = String::with_capacity(total);
+        for i in 0..count {
+            if i & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
+            buf.push_str(&unit);
+        }
+        buf
+    } else {
+        unit.repeat(count)
+    };
     vm.heap.alloc_string(out)
 }
 
