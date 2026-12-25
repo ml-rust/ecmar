@@ -173,6 +173,56 @@ pub struct TryStmt {
     pub finally_body: Option<Vec<Stmt>>,
 }
 
+/// `switch (discriminant) { cases... }` statement.
+#[derive(Debug, Clone)]
+pub struct SwitchStmt {
+    /// Discriminant expression evaluated once.
+    pub discr: Expr,
+    /// Case and default clauses in source order.
+    pub cases: Vec<SwitchCase>,
+}
+
+/// C-style `for (init; cond; update) body` statement.
+#[derive(Debug, Clone)]
+pub struct ForStmt {
+    /// Optional initializer.
+    pub init: Option<ForInit>,
+    /// Optional condition.
+    pub cond: Option<Expr>,
+    /// Optional update expression.
+    pub update: Option<Expr>,
+    /// Loop body.
+    pub body: Box<Stmt>,
+}
+
+/// `for (x of iterable) body` or `for await (x of iterable) body` statement.
+#[derive(Debug, Clone)]
+pub struct ForOfStmt {
+    /// Optional declaration kind.
+    pub kind: Option<VarKind>,
+    /// Loop binding pattern.
+    pub pattern: Pattern,
+    /// Iterable expression.
+    pub iterable: Expr,
+    /// Loop body.
+    pub body: Box<Stmt>,
+    /// Whether this is a `for await..of` loop.
+    pub is_await: bool,
+}
+
+/// `for (k in object) body` statement.
+#[derive(Debug, Clone)]
+pub struct ForInStmt {
+    /// Optional declaration kind.
+    pub kind: Option<VarKind>,
+    /// Loop binding pattern.
+    pub pattern: Pattern,
+    /// Object expression.
+    pub object: Expr,
+    /// Loop body.
+    pub body: Box<Stmt>,
+}
+
 /// For-loop initializer.
 #[derive(Debug, Clone)]
 pub enum ForInit {
@@ -184,7 +234,6 @@ pub enum ForInit {
 
 /// Statement AST node.
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
 pub enum Stmt {
     /// Empty statement `;`.
     Empty,
@@ -201,12 +250,12 @@ pub enum Stmt {
         /// Binding pattern.
         pattern: Pattern,
         /// Optional initializer expression.
-        init: Option<Expr>,
+        init: Option<Box<Expr>>,
     },
     /// Function declaration.
-    Function(FuncDecl),
+    Function(Box<FuncDecl>),
     /// Class declaration.
-    Class(ClassDecl),
+    Class(Box<ClassDecl>),
     /// `return expr?`
     Return(Option<Expr>),
     /// `throw expr`
@@ -223,12 +272,7 @@ pub enum Stmt {
         body: Box<Stmt>,
     },
     /// `switch (discriminant) { cases... }`
-    Switch {
-        /// Discriminant expression evaluated once.
-        discr: Expr,
-        /// Case and default clauses in source order.
-        cases: Vec<SwitchCase>,
-    },
+    Switch(Box<SwitchStmt>),
     /// `if (cond) consequent else alternate?`
     If {
         /// Condition expression.
@@ -253,42 +297,13 @@ pub enum Stmt {
         cond: Expr,
     },
     /// C-style `for (init; cond; update) body`.
-    For {
-        /// Optional initializer.
-        init: Option<ForInit>,
-        /// Optional condition.
-        cond: Option<Expr>,
-        /// Optional update expression.
-        update: Option<Expr>,
-        /// Loop body.
-        body: Box<Stmt>,
-    },
+    For(Box<ForStmt>),
     /// `for (x of iterable) body` or `for await (x of iterable) body`
-    ForOf {
-        /// Optional declaration kind.
-        kind: Option<VarKind>,
-        /// Loop binding pattern.
-        pattern: Pattern,
-        /// Iterable expression.
-        iterable: Expr,
-        /// Loop body.
-        body: Box<Stmt>,
-        /// Whether this is a `for await..of` loop.
-        is_await: bool,
-    },
+    ForOf(Box<ForOfStmt>),
     /// `for (k in object) body`
-    ForIn {
-        /// Optional declaration kind.
-        kind: Option<VarKind>,
-        /// Loop binding pattern.
-        pattern: Pattern,
-        /// Object expression.
-        object: Expr,
-        /// Loop body.
-        body: Box<Stmt>,
-    },
+    ForIn(Box<ForInStmt>),
     /// `try` / `catch` / `finally`.
-    Try(TryStmt),
+    Try(Box<TryStmt>),
     /// `with (object) body`
     With {
         /// Object expression pushed onto the scope chain.
@@ -297,9 +312,9 @@ pub enum Stmt {
         body: Box<Stmt>,
     },
     /// ES module `import` declaration.
-    Import(ImportDecl),
+    Import(Box<ImportDecl>),
     /// ES module `export` declaration.
-    Export(ExportDecl),
+    Export(Box<ExportDecl>),
 }
 
 /// Named import specifier (`local` or `imported as local`).
@@ -696,22 +711,46 @@ impl Expr {
     }
 }
 
+/// Regular expression literal `/pattern/flags`.
+#[derive(Debug, Clone)]
+pub struct RegExpLit {
+    /// Pattern source string.
+    pub pattern: String,
+    /// Flags string.
+    pub flags: String,
+}
+
+/// Template literal alternating string chunks and interpolated expressions.
+#[derive(Debug, Clone)]
+pub struct TemplateLit {
+    /// Raw string segments (`parts.len() == exprs.len() + 1`).
+    pub parts: Vec<String>,
+    /// Interpolated expressions.
+    pub exprs: Vec<Expr>,
+}
+
+/// Tagged template object literal cached per source site (ECMA-262 §13.2.8.4).
+#[derive(Debug, Clone)]
+pub struct TemplateObjectLit {
+    /// Globally unique monotonic site identifier.
+    pub site_id: u64,
+    /// Cooked string segments.
+    pub cooked: Vec<String>,
+    /// Raw string segments.
+    pub raw: Vec<String>,
+}
+
 /// Expression AST node.
 #[derive(Debug, Clone)]
 pub enum Expr {
     /// Numeric literal.
     Number(f64),
     /// BigInt literal.
-    BigInt(crate::bigint::JsBigInt),
+    BigInt(Box<crate::bigint::JsBigInt>),
     /// String literal.
     String(String),
     /// Regular expression literal `/pattern/flags`.
-    RegExp {
-        /// Pattern source string.
-        pattern: String,
-        /// Flags string.
-        flags: String,
-    },
+    RegExp(Box<RegExpLit>),
     /// Boolean literal.
     Bool(bool),
     /// `null`
@@ -729,25 +768,13 @@ pub enum Expr {
     /// Object literal.
     Object(Vec<ObjectProp>),
     /// Template literal alternating string chunks and interpolated expressions.
-    Template {
-        /// Raw string segments (`parts.len() == exprs.len() + 1`).
-        parts: Vec<String>,
-        /// Interpolated expressions.
-        exprs: Vec<Expr>,
-    },
+    Template(Box<TemplateLit>),
     /// Tagged template object literal cached per source site (ECMA-262 §13.2.8.4).
-    TemplateObject {
-        /// Globally unique monotonic site identifier.
-        site_id: u64,
-        /// Cooked string segments.
-        cooked: Vec<String>,
-        /// Raw string segments.
-        raw: Vec<String>,
-    },
+    TemplateObject(Box<TemplateObjectLit>),
     /// Function expression or arrow function.
-    Function(FuncDecl),
+    Function(Box<FuncDecl>),
     /// Class expression.
-    Class(ClassDecl),
+    Class(Box<ClassDecl>),
     /// Unary prefix operation.
     Unary {
         /// Operator.

@@ -95,7 +95,9 @@ impl Compiler {
                 Ok(())
             }
             Expr::BigInt(n) => {
-                let idx = self.cur_mut()?.add_const(Constant::BigInt(n.clone()))?;
+                let idx = self
+                    .cur_mut()?
+                    .add_const(Constant::BigInt(n.as_ref().clone()))?;
                 self.cur_mut()?.emit(OpCode::LoadConst { dst, idx });
                 Ok(())
             }
@@ -104,9 +106,9 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::LoadConst { dst, idx });
                 Ok(())
             }
-            Expr::RegExp { pattern, flags } => {
-                let pattern_idx = self.cur_mut()?.add_string_const(pattern)?;
-                let flags_idx = self.cur_mut()?.add_string_const(flags)?;
+            Expr::RegExp(re) => {
+                let pattern_idx = self.cur_mut()?.add_string_const(&re.pattern)?;
+                let flags_idx = self.cur_mut()?.add_string_const(&re.flags)?;
                 self.cur_mut()?.emit(OpCode::NewRegExp {
                     dst,
                     pattern_idx,
@@ -139,18 +141,14 @@ impl Compiler {
             Expr::Ident(name) => self.emit_read_ident(name, dst),
             Expr::Array(elems) => self.compile_array(elems, dst),
             Expr::Object(props) => self.compile_object(props, dst),
-            Expr::Template { parts, exprs } => self.compile_template(parts, exprs, dst),
-            Expr::TemplateObject {
-                site_id,
-                cooked,
-                raw,
-            } => {
+            Expr::Template(tpl) => self.compile_template(&tpl.parts, &tpl.exprs, dst),
+            Expr::TemplateObject(obj) => {
                 let idx = self
                     .cur_mut()?
                     .add_template_site(crate::bytecode::TemplateSite {
-                        site_id: *site_id,
-                        cooked: cooked.clone(),
-                        raw: raw.clone(),
+                        site_id: obj.site_id,
+                        cooked: obj.cooked.clone(),
+                        raw: obj.raw.clone(),
                     })?;
                 self.cur_mut()?.emit(OpCode::GetTemplateObject { dst, idx });
                 Ok(())

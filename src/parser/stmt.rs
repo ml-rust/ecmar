@@ -6,8 +6,9 @@ use crate::fxhash::FxHashSet;
 
 use crate::ast::{
     ArrayElem, AssignOp, CallArg, ClassDecl, ClassField, ClassMethod, ExportDecl, ExportSpec, Expr,
-    ForInit, FuncDecl, ImportDecl, ImportSpec, MethodKind, ObjectPatProp, ObjectProp, Param,
-    Pattern, Program, Stmt, SwitchCase, TryStmt, VarKind,
+    ForInStmt, ForInit, ForOfStmt, ForStmt, FuncDecl, ImportDecl, ImportSpec, MethodKind,
+    ObjectPatProp, ObjectProp, Param, Pattern, Program, Stmt, SwitchCase, SwitchStmt, TryStmt,
+    VarKind,
 };
 use crate::bytecode::EvalPrivateName;
 use crate::error::{EcmaError, EcmaResult};
@@ -989,7 +990,7 @@ impl<'a> Parser<'a> {
             && self.peek_line_at(1) == self.current_line()
         {
             self.advance();
-            return Ok(Stmt::Function(self.parse_func_decl(true, true)?));
+            return Ok(Stmt::Function(Box::new(self.parse_func_decl(true, true)?)));
         }
         if matches!(
             self.peek(),
@@ -1027,8 +1028,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Const => self.parse_var_stmt(VarKind::Const),
             TokenKind::Var => self.parse_var_stmt(VarKind::Var),
-            TokenKind::Function => Ok(Stmt::Function(self.parse_func_decl(false, true)?)),
-            TokenKind::Class => Ok(Stmt::Class(self.parse_class_decl(true)?)),
+            TokenKind::Function => Ok(Stmt::Function(Box::new(self.parse_func_decl(false, true)?))),
+            TokenKind::Class => Ok(Stmt::Class(Box::new(self.parse_class_decl(true)?))),
             TokenKind::Return => self.parse_return(),
             TokenKind::Throw => self.parse_throw(),
             TokenKind::Break => {
@@ -1202,7 +1203,7 @@ impl<'a> Parser<'a> {
             decls.push(Stmt::VarDecl {
                 kind,
                 pattern,
-                init,
+                init: init.map(Box::new),
             });
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -1695,7 +1696,7 @@ impl<'a> Parser<'a> {
         self.switch_depth -= 1;
         switch_res?;
         validate_switch_redeclarations(&cases, self.is_strict)?;
-        Ok(Stmt::Switch { discr, cases })
+        Ok(Stmt::Switch(Box::new(SwitchStmt { discr, cases })))
     }
 
     fn parse_return(&mut self) -> EcmaResult<Stmt> {
@@ -1832,13 +1833,13 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
                 check_for_head_lex_bindings(var_kind, &pattern, &body)?;
-                return Ok(Stmt::ForOf {
+                return Ok(Stmt::ForOf(Box::new(ForOfStmt {
                     kind: Some(var_kind),
                     pattern,
                     iterable,
                     body,
                     is_await,
-                });
+                })));
             }
             if self.eat(&TokenKind::In) {
                 if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
@@ -1850,12 +1851,12 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
                 check_for_head_lex_bindings(var_kind, &pattern, &body)?;
-                return Ok(Stmt::ForIn {
+                return Ok(Stmt::ForIn(Box::new(ForInStmt {
                     kind: Some(var_kind),
                     pattern,
                     object,
                     body,
-                });
+                })));
             }
             let mut decls = Vec::new();
             let first_init = if self.eat(&TokenKind::Eq) {
@@ -1925,24 +1926,24 @@ impl<'a> Parser<'a> {
                 let iterable = self.parse_assign_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
-                return Ok(Stmt::ForOf {
+                return Ok(Stmt::ForOf(Box::new(ForOfStmt {
                     kind: None,
                     pattern: Pattern::Ident(name),
                     iterable,
                     body,
                     is_await,
-                });
+                })));
             }
             self.expect(&TokenKind::In)?;
             let object = self.parse_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = self.parse_loop_body()?;
-            return Ok(Stmt::ForIn {
+            return Ok(Stmt::ForIn(Box::new(ForInStmt {
                 kind: None,
                 pattern: Pattern::Ident(name),
                 object,
                 body,
-            });
+            })));
         }
         let lhs_start_tok = self.pos;
         let lhs_start_byte = self.current_byte_pos();
@@ -1991,13 +1992,13 @@ impl<'a> Parser<'a> {
 
     fn finish_for_of_lhs(lhs: Expr, iterable: Expr, body: Stmt, is_await: bool) -> Stmt {
         if let Expr::Ident(name) = lhs {
-            return Stmt::ForOf {
+            return Stmt::ForOf(Box::new(ForOfStmt {
                 kind: None,
                 pattern: Pattern::Ident(name),
                 iterable,
                 body: Box::new(body),
                 is_await,
-            };
+            }));
         }
         let tmp = "\0for_lhs".to_string();
         let assign = Stmt::Expr(Expr::Assign {
@@ -2005,23 +2006,23 @@ impl<'a> Parser<'a> {
             target: Box::new(lhs),
             value: Box::new(Expr::Ident(tmp.clone())),
         });
-        Stmt::ForOf {
+        Stmt::ForOf(Box::new(ForOfStmt {
             kind: Some(VarKind::Const),
             pattern: Pattern::Ident(tmp),
             iterable,
             body: Box::new(Stmt::Block(vec![assign, body])),
             is_await,
-        }
+        }))
     }
 
     fn finish_for_in_lhs(lhs: Expr, object: Expr, body: Stmt) -> Stmt {
         if let Expr::Ident(name) = lhs {
-            return Stmt::ForIn {
+            return Stmt::ForIn(Box::new(ForInStmt {
                 kind: None,
                 pattern: Pattern::Ident(name),
                 object,
                 body: Box::new(body),
-            };
+            }));
         }
         let tmp = "\0for_lhs".to_string();
         let assign = Stmt::Expr(Expr::Assign {
@@ -2029,12 +2030,12 @@ impl<'a> Parser<'a> {
             target: Box::new(lhs),
             value: Box::new(Expr::Ident(tmp.clone())),
         });
-        Stmt::ForIn {
+        Stmt::ForIn(Box::new(ForInStmt {
             kind: Some(VarKind::Const),
             pattern: Pattern::Ident(tmp),
             object,
             body: Box::new(Stmt::Block(vec![assign, body])),
-        }
+        }))
     }
 
     fn parse_for_tail(&mut self, init: Option<ForInit>) -> EcmaResult<Stmt> {
@@ -2065,12 +2066,12 @@ impl<'a> Parser<'a> {
             }
             check_lex_head_names_vs_body(&head_names, &body)?;
         }
-        Ok(Stmt::For {
+        Ok(Stmt::For(Box::new(ForStmt {
             init,
             cond,
             update,
             body,
-        })
+        })))
     }
 
     fn parse_try(&mut self) -> EcmaResult<Stmt> {
@@ -2114,7 +2115,7 @@ impl<'a> Parser<'a> {
                         Stmt::VarDecl {
                             kind: VarKind::Let,
                             pattern: pat,
-                            init: Some(Expr::Ident(temp_name.clone())),
+                            init: Some(Box::new(Expr::Ident(temp_name.clone()))),
                         },
                         Stmt::Block(body),
                     ];
@@ -2141,12 +2142,12 @@ impl<'a> Parser<'a> {
                 "Missing catch or finally after try".into(),
             ));
         }
-        Ok(Stmt::Try(TryStmt {
+        Ok(Stmt::Try(Box::new(TryStmt {
             block,
             catch_param,
             catch_body,
             finally_body,
-        }))
+        })))
     }
 
     fn parse_with(&mut self) -> EcmaResult<Stmt> {
@@ -2226,7 +2227,7 @@ impl<'a> Parser<'a> {
             self.advance();
             let import_type = self.parse_import_attributes()?;
             self.eat_semi()?;
-            return Ok(Stmt::Import(ImportDecl {
+            return Ok(Stmt::Import(Box::new(ImportDecl {
                 default_binding: None,
                 namespace_binding: None,
                 named: Vec::new(),
@@ -2234,7 +2235,7 @@ impl<'a> Parser<'a> {
                 import_type,
                 deferred: false,
                 source_phase: false,
-            }));
+            })));
         }
         let mut deferred = false;
         let mut source_phase = false;
@@ -2273,7 +2274,7 @@ impl<'a> Parser<'a> {
         let source = self.expect_string_lit()?;
         let import_type = self.parse_import_attributes()?;
         self.eat_semi()?;
-        Ok(Stmt::Import(ImportDecl {
+        Ok(Stmt::Import(Box::new(ImportDecl {
             default_binding,
             namespace_binding,
             named,
@@ -2281,7 +2282,7 @@ impl<'a> Parser<'a> {
             import_type,
             deferred,
             source_phase,
-        }))
+        })))
     }
 
     fn expect_module_export_name(&mut self) -> EcmaResult<String> {
@@ -2327,21 +2328,21 @@ impl<'a> Parser<'a> {
         self.advance();
         if self.eat(&TokenKind::Default) {
             let expr = if matches!(self.peek(), TokenKind::Function) {
-                crate::ast::Expr::Function(self.parse_func_decl(false, false)?)
+                crate::ast::Expr::Function(Box::new(self.parse_func_decl(false, false)?))
             } else if matches!(self.peek(), TokenKind::Async)
                 && matches!(self.peek_at(1), TokenKind::Function)
                 && self.peek_line_at(1) == self.current_line()
             {
                 self.advance();
-                crate::ast::Expr::Function(self.parse_func_decl(true, false)?)
+                crate::ast::Expr::Function(Box::new(self.parse_func_decl(true, false)?))
             } else if matches!(self.peek(), TokenKind::Class) {
-                crate::ast::Expr::Class(self.parse_class_decl(false)?)
+                crate::ast::Expr::Class(Box::new(self.parse_class_decl(false)?))
             } else {
                 let e = self.parse_assign_expr()?;
                 self.eat_semi()?;
                 e
             };
-            return Ok(Stmt::Export(ExportDecl::Default(Box::new(expr))));
+            return Ok(Stmt::Export(Box::new(ExportDecl::Default(Box::new(expr)))));
         }
         if self.eat(&TokenKind::Star) {
             let namespace = if self.eat_contextual("as") {
@@ -2353,11 +2354,11 @@ impl<'a> Parser<'a> {
             let source = self.expect_string_lit()?;
             let import_type = self.parse_import_attributes()?;
             self.eat_semi()?;
-            return Ok(Stmt::Export(ExportDecl::All {
+            return Ok(Stmt::Export(Box::new(ExportDecl::All {
                 namespace,
                 source,
                 import_type,
-            }));
+            })));
         }
         if self.eat(&TokenKind::LBrace) {
             let mut specs = Vec::new();
@@ -2391,14 +2392,14 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.eat_semi()?;
-            return Ok(Stmt::Export(ExportDecl::Named {
+            return Ok(Stmt::Export(Box::new(ExportDecl::Named {
                 specs,
                 source,
                 import_type,
-            }));
+            })));
         }
         let decl = self.parse_stmt()?;
-        Ok(Stmt::Export(ExportDecl::Decl(Box::new(decl))))
+        Ok(Stmt::Export(Box::new(ExportDecl::Decl(Box::new(decl)))))
     }
 }
 
@@ -2715,33 +2716,28 @@ fn collect_var_declared_names(stmt: &Stmt, out: &mut Vec<String>) {
         | Stmt::DoWhile { body, .. }
         | Stmt::With { body, .. }
         | Stmt::Labeled { body, .. } => collect_var_declared_names(body, out),
-        Stmt::For { init, body, .. } => {
-            if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
+        Stmt::For(f) => {
+            if let Some(ForInit::Vars(VarKind::Var, decls)) = &f.init {
                 for (pat, _) in decls {
                     collect_pattern_bound_names(pat, out);
                 }
             }
-            collect_var_declared_names(body, out);
+            collect_var_declared_names(&f.body, out);
         }
-        Stmt::ForIn {
-            kind,
-            pattern,
-            body,
-            ..
-        }
-        | Stmt::ForOf {
-            kind,
-            pattern,
-            body,
-            ..
-        } => {
-            if matches!(kind, Some(VarKind::Var)) {
-                collect_pattern_bound_names(pattern, out);
+        Stmt::ForIn(fi) => {
+            if matches!(fi.kind, Some(VarKind::Var)) {
+                collect_pattern_bound_names(&fi.pattern, out);
             }
-            collect_var_declared_names(body, out);
+            collect_var_declared_names(&fi.body, out);
         }
-        Stmt::Switch { cases, .. } => {
-            for case in cases {
+        Stmt::ForOf(fo) => {
+            if matches!(fo.kind, Some(VarKind::Var)) {
+                collect_pattern_bound_names(&fo.pattern, out);
+            }
+            collect_var_declared_names(&fo.body, out);
+        }
+        Stmt::Switch(sw) => {
+            for case in &sw.cases {
                 for s in &case.body {
                     collect_var_declared_names(s, out);
                 }
@@ -2928,7 +2924,7 @@ fn validate_module_exports(body: &[Stmt]) -> EcmaResult<()> {
                     add_strict_lexical(spec.local.clone(), &mut lex_names, &plain_funcs)?;
                 }
             }
-            Stmt::Export(decl) => match decl {
+            Stmt::Export(decl) => match decl.as_ref() {
                 ExportDecl::Default(expr) => {
                     add_export("default".into())?;
                     match expr.as_ref() {
@@ -3070,7 +3066,7 @@ fn node_contains(expr: &Expr, check: InitCheck) -> bool {
             ObjectProp::Accessor { key, computed, .. } => *computed && expr_contains(key, check),
             ObjectProp::Spread(e) => expr_contains(e, check),
         }),
-        Expr::Template { exprs, .. } => exprs.iter().any(|e| expr_contains(e, check)),
+        Expr::Template(tpl) => tpl.exprs.iter().any(|e| expr_contains(e, check)),
         Expr::Function(f) if f.is_arrow => {
             let in_params = f.params.iter().any(|p| {
                 pat_contains(&p.pattern, check)
@@ -3141,13 +3137,13 @@ fn stmt_contains(stmt: &Stmt, check: InitCheck) -> bool {
             stmts.iter().any(|s| stmt_contains(s, check))
         }
         Stmt::VarDecl { pattern, init, .. } => {
-            pat_contains(pattern, check) || init.as_ref().is_some_and(|i| expr_contains(i, check))
+            pat_contains(pattern, check) || init.as_deref().is_some_and(|i| expr_contains(i, check))
         }
         Stmt::Class(c) => class_contains(c, check),
         Stmt::Labeled { body, .. } => stmt_contains(body, check),
-        Stmt::Switch { discr, cases } => {
-            expr_contains(discr, check)
-                || cases.iter().any(|c| {
+        Stmt::Switch(sw) => {
+            expr_contains(&sw.discr, check)
+                || sw.cases.iter().any(|c| {
                     c.test.as_ref().is_some_and(|t| expr_contains(t, check))
                         || c.body.iter().any(|s| stmt_contains(s, check))
                 })
@@ -3166,40 +3162,25 @@ fn stmt_contains(stmt: &Stmt, check: InitCheck) -> bool {
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             expr_contains(cond, check) || stmt_contains(body, check)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            init.as_ref().is_some_and(|i| match i {
+        Stmt::For(f) => {
+            f.init.as_ref().is_some_and(|i| match i {
                 ForInit::Expr(e) => expr_contains(e, check),
                 ForInit::Vars(_, vars) => vars.iter().any(|(p, init)| {
                     pat_contains(p, check) || init.as_ref().is_some_and(|e| expr_contains(e, check))
                 }),
-            }) || cond.as_ref().is_some_and(|e| expr_contains(e, check))
-                || update.as_ref().is_some_and(|e| expr_contains(e, check))
-                || stmt_contains(body, check)
+            }) || f.cond.as_ref().is_some_and(|e| expr_contains(e, check))
+                || f.update.as_ref().is_some_and(|e| expr_contains(e, check))
+                || stmt_contains(&f.body, check)
         }
-        Stmt::ForOf {
-            pattern,
-            iterable,
-            body,
-            ..
-        } => {
-            pat_contains(pattern, check)
-                || expr_contains(iterable, check)
-                || stmt_contains(body, check)
+        Stmt::ForOf(fo) => {
+            pat_contains(&fo.pattern, check)
+                || expr_contains(&fo.iterable, check)
+                || stmt_contains(&fo.body, check)
         }
-        Stmt::ForIn {
-            pattern,
-            object,
-            body,
-            ..
-        } => {
-            pat_contains(pattern, check)
-                || expr_contains(object, check)
-                || stmt_contains(body, check)
+        Stmt::ForIn(fi) => {
+            pat_contains(&fi.pattern, check)
+                || expr_contains(&fi.object, check)
+                || stmt_contains(&fi.body, check)
         }
         Stmt::Try(t) => {
             t.block.iter().any(|s| stmt_contains(s, check))
@@ -3261,9 +3242,9 @@ fn validate_private_names_stmt<'a>(
         Stmt::Function(f) => validate_private_names_func(f, scopes),
         Stmt::Class(c) => validate_private_names_class(c, scopes),
         Stmt::Labeled { body, .. } => validate_private_names_stmt(body, scopes),
-        Stmt::Switch { discr, cases } => {
-            validate_private_names_expr(discr, scopes)?;
-            for case in cases {
+        Stmt::Switch(sw) => {
+            validate_private_names_expr(&sw.discr, scopes)?;
+            for case in &sw.cases {
                 if let Some(test) = &case.test {
                     validate_private_names_expr(test, scopes)?;
                 }
@@ -3287,13 +3268,8 @@ fn validate_private_names_stmt<'a>(
             validate_private_names_expr(cond, scopes)?;
             validate_private_names_stmt(body, scopes)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            if let Some(i) = init {
+        Stmt::For(f) => {
+            if let Some(i) = &f.init {
                 match i {
                     ForInit::Expr(e) => validate_private_names_expr(e, scopes)?,
                     ForInit::Vars(_, vars) => {
@@ -3306,33 +3282,23 @@ fn validate_private_names_stmt<'a>(
                     }
                 }
             }
-            if let Some(e) = cond {
+            if let Some(e) = &f.cond {
                 validate_private_names_expr(e, scopes)?;
             }
-            if let Some(e) = update {
+            if let Some(e) = &f.update {
                 validate_private_names_expr(e, scopes)?;
             }
-            validate_private_names_stmt(body, scopes)
+            validate_private_names_stmt(&f.body, scopes)
         }
-        Stmt::ForOf {
-            pattern,
-            iterable,
-            body,
-            ..
-        } => {
-            validate_private_names_pat(pattern, scopes)?;
-            validate_private_names_expr(iterable, scopes)?;
-            validate_private_names_stmt(body, scopes)
+        Stmt::ForOf(fo) => {
+            validate_private_names_pat(&fo.pattern, scopes)?;
+            validate_private_names_expr(&fo.iterable, scopes)?;
+            validate_private_names_stmt(&fo.body, scopes)
         }
-        Stmt::ForIn {
-            pattern,
-            object,
-            body,
-            ..
-        } => {
-            validate_private_names_pat(pattern, scopes)?;
-            validate_private_names_expr(object, scopes)?;
-            validate_private_names_stmt(body, scopes)
+        Stmt::ForIn(fi) => {
+            validate_private_names_pat(&fi.pattern, scopes)?;
+            validate_private_names_expr(&fi.object, scopes)?;
+            validate_private_names_stmt(&fi.body, scopes)
         }
         Stmt::Try(t) => {
             validate_private_names_stmts(&t.block, scopes)?;
@@ -3348,8 +3314,10 @@ fn validate_private_names_stmt<'a>(
             validate_private_names_expr(object, scopes)?;
             validate_private_names_stmt(body, scopes)
         }
-        Stmt::Export(ExportDecl::Decl(inner)) => validate_private_names_stmt(inner, scopes),
-        Stmt::Export(_) => Ok(()),
+        Stmt::Export(exp) => match exp.as_ref() {
+            ExportDecl::Decl(inner) => validate_private_names_stmt(inner, scopes),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -3469,14 +3437,14 @@ fn validate_private_names_node<'a>(
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
-        | Expr::RegExp { .. }
+        | Expr::RegExp(_)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
         | Expr::NewTarget
         | Expr::Super
         | Expr::Ident(_)
-        | Expr::TemplateObject { .. }
+        | Expr::TemplateObject(_)
         | Expr::ImportMeta => Ok(()),
         Expr::Array(elems) => {
             for elem in elems {
@@ -3515,7 +3483,13 @@ fn validate_private_names_node<'a>(
             }
             Ok(())
         }
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+        Expr::Template(tpl) => {
+            for e in &tpl.exprs {
+                validate_private_names_expr(e, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::Sequence(exprs) => {
             for e in exprs {
                 validate_private_names_expr(e, scopes)?;
             }

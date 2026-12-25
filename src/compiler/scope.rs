@@ -792,8 +792,10 @@ impl Compiler {
         for stmt in prog_body {
             match stmt {
                 Stmt::Function(f) => compiler.compile_func_stmt(f)?,
-                Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
-                    if let Stmt::Function(f) = inner.as_ref() {
+                Stmt::Export(exp) => {
+                    if let crate::ast::ExportDecl::Decl(inner) = exp.as_ref()
+                        && let Stmt::Function(f) = inner.as_ref()
+                    {
                         compiler.compile_func_stmt(f)?;
                     }
                 }
@@ -852,8 +854,11 @@ impl Compiler {
         for (i, stmt) in prog_body.iter().enumerate() {
             match stmt {
                 Stmt::Function(_) => continue,
-                Stmt::Export(crate::ast::ExportDecl::Decl(inner))
-                    if matches!(inner.as_ref(), Stmt::Function(_)) =>
+                Stmt::Export(exp)
+                    if matches!(
+                        exp.as_ref(),
+                        crate::ast::ExportDecl::Decl(inner) if matches!(inner.as_ref(), Stmt::Function(_))
+                    ) =>
                 {
                     continue;
                 }
@@ -891,8 +896,8 @@ impl Compiler {
                 else_branch.as_deref(),
                 Some(result_reg),
             ),
-            Stmt::Switch { discr, cases } => {
-                self.compile_switch_with_result(discr, cases, Some(result_reg))
+            Stmt::Switch(sw) => {
+                self.compile_switch_with_result(&sw.discr, &sw.cases, Some(result_reg))
             }
             Stmt::Labeled { label, body } => {
                 self.compile_labeled_with_result(label, body, Some(result_reg))
@@ -903,38 +908,28 @@ impl Compiler {
             Stmt::DoWhile { body, cond } => {
                 self.compile_do_while_with_result(body, cond, Some(result_reg))
             }
-            Stmt::For {
-                init,
-                cond,
-                update,
-                body,
-            } => self.compile_for_with_result(
-                init.as_ref(),
-                cond.as_ref(),
-                update.as_ref(),
-                body,
+            Stmt::For(f) => self.compile_for_with_result(
+                f.init.as_ref(),
+                f.cond.as_ref(),
+                f.update.as_ref(),
+                &f.body,
                 Some(result_reg),
             ),
-            Stmt::ForOf {
-                kind,
-                pattern,
-                iterable,
-                body,
-                is_await,
-            } => self.compile_for_of_with_result(
-                *kind,
-                pattern,
-                iterable,
-                body,
-                *is_await,
+            Stmt::ForOf(fo) => self.compile_for_of_with_result(
+                fo.kind,
+                &fo.pattern,
+                &fo.iterable,
+                &fo.body,
+                fo.is_await,
                 Some(result_reg),
             ),
-            Stmt::ForIn {
-                kind,
-                pattern,
-                object,
-                body,
-            } => self.compile_for_in_with_result(*kind, pattern, object, body, Some(result_reg)),
+            Stmt::ForIn(fi) => self.compile_for_in_with_result(
+                fi.kind,
+                &fi.pattern,
+                &fi.object,
+                &fi.body,
+                Some(result_reg),
+            ),
             Stmt::Try(try_stmt) => self.compile_try_with_result(try_stmt, Some(result_reg)),
             Stmt::With { object, body } => {
                 self.compile_with_with_result(object, body, Some(result_reg))
@@ -1601,33 +1596,28 @@ impl Compiler {
             | Stmt::With { body, .. } => {
                 self.collect_script_non_deletable(body, false);
             }
-            Stmt::For { init, body, .. } => {
-                if let Some(crate::ast::ForInit::Vars(crate::ast::VarKind::Var, decls)) = init {
+            Stmt::For(f) => {
+                if let Some(crate::ast::ForInit::Vars(crate::ast::VarKind::Var, decls)) = &f.init {
                     for (pat, _) in decls {
                         self.add_pattern_to_script_non_deletable(pat);
                     }
                 }
-                self.collect_script_non_deletable(body, false);
+                self.collect_script_non_deletable(&f.body, false);
             }
-            Stmt::ForIn {
-                kind,
-                pattern,
-                body,
-                ..
-            }
-            | Stmt::ForOf {
-                kind,
-                pattern,
-                body,
-                ..
-            } => {
-                if matches!(kind, Some(crate::ast::VarKind::Var)) {
-                    self.add_pattern_to_script_non_deletable(pattern);
+            Stmt::ForIn(fi) => {
+                if matches!(fi.kind, Some(crate::ast::VarKind::Var)) {
+                    self.add_pattern_to_script_non_deletable(&fi.pattern);
                 }
-                self.collect_script_non_deletable(body, false);
+                self.collect_script_non_deletable(&fi.body, false);
             }
-            Stmt::Switch { cases, .. } => {
-                for case in cases {
+            Stmt::ForOf(fo) => {
+                if matches!(fo.kind, Some(crate::ast::VarKind::Var)) {
+                    self.add_pattern_to_script_non_deletable(&fo.pattern);
+                }
+                self.collect_script_non_deletable(&fo.body, false);
+            }
+            Stmt::Switch(sw) => {
+                for case in &sw.cases {
                     for s in &case.body {
                         self.collect_script_non_deletable(s, false);
                     }
@@ -1779,8 +1769,10 @@ impl Compiler {
                         state.script_tdz.insert(name.to_owned());
                     }
                 }
-                Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
-                    self.predeclare_script_tdz(std::slice::from_ref(inner.as_ref()));
+                Stmt::Export(exp) => {
+                    if let crate::ast::ExportDecl::Decl(inner) = exp.as_ref() {
+                        self.predeclare_script_tdz(std::slice::from_ref(inner.as_ref()));
+                    }
                 }
                 _ => {}
             }
@@ -2189,11 +2181,11 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
         Stmt::Expr(e) | Stmt::Throw(e) => expr_has_await(e),
         Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_await),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => has_top_level_await(ss),
-        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(expr_has_await),
+        Stmt::VarDecl { init, .. } => init.as_deref().is_some_and(expr_has_await),
         Stmt::Labeled { body, .. } => stmt_has_await(body),
-        Stmt::Switch { discr, cases } => {
-            expr_has_await(discr)
-                || cases.iter().any(|c| {
+        Stmt::Switch(sw) => {
+            expr_has_await(&sw.discr)
+                || sw.cases.iter().any(|c| {
                     c.test.as_ref().is_some_and(expr_has_await) || has_top_level_await(&c.body)
                 })
         }
@@ -2209,13 +2201,8 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             expr_has_await(cond) || stmt_has_await(body)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            let init_has = match init {
+        Stmt::For(f) => {
+            let init_has = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls
                     .iter()
                     .any(|(_, e)| e.as_ref().is_some_and(expr_has_await)),
@@ -2223,24 +2210,19 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
                 None => false,
             };
             init_has
-                || cond.as_ref().is_some_and(expr_has_await)
-                || update.as_ref().is_some_and(expr_has_await)
-                || stmt_has_await(body)
+                || f.cond.as_ref().is_some_and(expr_has_await)
+                || f.update.as_ref().is_some_and(expr_has_await)
+                || stmt_has_await(&f.body)
         }
-        Stmt::ForOf {
-            iterable,
-            body,
-            is_await,
-            ..
-        } => *is_await || expr_has_await(iterable) || stmt_has_await(body),
-        Stmt::ForIn { object, body, .. } => expr_has_await(object) || stmt_has_await(body),
+        Stmt::ForOf(fo) => fo.is_await || expr_has_await(&fo.iterable) || stmt_has_await(&fo.body),
+        Stmt::ForIn(fi) => expr_has_await(&fi.object) || stmt_has_await(&fi.body),
         Stmt::Try(t) => {
             has_top_level_await(&t.block)
                 || t.catch_body.as_deref().is_some_and(has_top_level_await)
                 || t.finally_body.as_deref().is_some_and(has_top_level_await)
         }
         Stmt::With { object, body } => expr_has_await(object) || stmt_has_await(body),
-        Stmt::Export(ex) => match ex {
+        Stmt::Export(ex) => match ex.as_ref() {
             crate::ast::ExportDecl::Default(e) => expr_has_await(e),
             crate::ast::ExportDecl::Decl(s) => stmt_has_await(s),
             crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
@@ -2260,14 +2242,14 @@ fn node_has_await(expr: &Expr) -> bool {
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
-        | Expr::RegExp { .. }
+        | Expr::RegExp(_)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
         | Expr::NewTarget
         | Expr::Super
         | Expr::Ident(_)
-        | Expr::TemplateObject { .. }
+        | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => expr_has_await(x),
@@ -2282,7 +2264,8 @@ fn node_has_await(expr: &Expr) -> bool {
             }
             crate::ast::ObjectProp::Spread(x) => expr_has_await(x),
         }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_await),
+        Expr::Template(tpl) => tpl.exprs.iter().any(expr_has_await),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_has_await),
         Expr::Unary { arg, .. } => expr_has_await(arg),
         Expr::Update { target, .. } => expr_has_await(target),
         Expr::Binary { right, .. } => expr_has_await(right),
@@ -2369,11 +2352,13 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
         Stmt::Expr(e) | Stmt::Throw(e) => expr_mentions_ident(e, name),
         Stmt::Return(opt) => opt.as_ref().is_some_and(|e| expr_mentions_ident(e, name)),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_mention_ident(ss, name),
-        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(|e| expr_mentions_ident(e, name)),
+        Stmt::VarDecl { init, .. } => init
+            .as_deref()
+            .is_some_and(|e| expr_mentions_ident(e, name)),
         Stmt::Labeled { body, .. } => stmt_mentions_ident(body, name),
-        Stmt::Switch { discr, cases } => {
-            expr_mentions_ident(discr, name)
-                || cases.iter().any(|c| {
+        Stmt::Switch(sw) => {
+            expr_mentions_ident(&sw.discr, name)
+                || sw.cases.iter().any(|c| {
                     c.test
                         .as_ref()
                         .is_some_and(|e| expr_mentions_ident(e, name))
@@ -2394,13 +2379,8 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             expr_mentions_ident(cond, name) || stmt_mentions_ident(body, name)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            let init_mentions = match init {
+        Stmt::For(f) => {
+            let init_mentions = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(_, e)| {
                     e.as_ref()
                         .is_some_and(|expr| expr_mentions_ident(expr, name))
@@ -2409,17 +2389,19 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
                 None => false,
             };
             init_mentions
-                || cond.as_ref().is_some_and(|e| expr_mentions_ident(e, name))
-                || update
+                || f.cond
                     .as_ref()
                     .is_some_and(|e| expr_mentions_ident(e, name))
-                || stmt_mentions_ident(body, name)
+                || f.update
+                    .as_ref()
+                    .is_some_and(|e| expr_mentions_ident(e, name))
+                || stmt_mentions_ident(&f.body, name)
         }
-        Stmt::ForOf { iterable, body, .. } => {
-            expr_mentions_ident(iterable, name) || stmt_mentions_ident(body, name)
+        Stmt::ForOf(fo) => {
+            expr_mentions_ident(&fo.iterable, name) || stmt_mentions_ident(&fo.body, name)
         }
-        Stmt::ForIn { object, body, .. } => {
-            expr_mentions_ident(object, name) || stmt_mentions_ident(body, name)
+        Stmt::ForIn(fi) => {
+            expr_mentions_ident(&fi.object, name) || stmt_mentions_ident(&fi.body, name)
         }
         Stmt::Try(t) => {
             stmts_mention_ident(&t.block, name)
@@ -2433,7 +2415,7 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
         Stmt::With { object, body } => {
             expr_mentions_ident(object, name) || stmt_mentions_ident(body, name)
         }
-        Stmt::Export(ex) => match ex {
+        Stmt::Export(ex) => match ex.as_ref() {
             crate::ast::ExportDecl::Default(e) => expr_mentions_ident(e, name),
             crate::ast::ExportDecl::Decl(s) => stmt_mentions_ident(s, name),
             crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
@@ -2467,13 +2449,13 @@ fn node_mentions_ident(expr: &Expr, name: &str) -> bool {
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
-        | Expr::RegExp { .. }
+        | Expr::RegExp(_)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
         | Expr::NewTarget
         | Expr::Super
-        | Expr::TemplateObject { .. }
+        | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
@@ -2490,9 +2472,8 @@ fn node_mentions_ident(expr: &Expr, name: &str) -> bool {
             }
             crate::ast::ObjectProp::Spread(x) => expr_mentions_ident(x, name),
         }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
-            exprs.iter().any(|e| expr_mentions_ident(e, name))
-        }
+        Expr::Template(tpl) => tpl.exprs.iter().any(|e| expr_mentions_ident(e, name)),
+        Expr::Sequence(exprs) => exprs.iter().any(|e| expr_mentions_ident(e, name)),
         Expr::Unary { arg, .. } => expr_mentions_ident(arg, name),
         Expr::Update { target, .. } => expr_mentions_ident(target, name),
         Expr::Binary { right, .. } => expr_mentions_ident(right, name),
@@ -2631,8 +2612,8 @@ fn bind_hoisted_vars_in_stmt<'a>(
         } => bind_pattern_names(pattern, bound, added),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => bind_hoisted_vars_in_stmts(ss, bound, added),
         Stmt::Labeled { body, .. } => bind_hoisted_vars_in_stmt(body, bound, added),
-        Stmt::Switch { cases, .. } => {
-            for c in cases {
+        Stmt::Switch(sw) => {
+            for c in &sw.cases {
                 bind_hoisted_vars_in_stmts(&c.body, bound, added);
             }
         }
@@ -2649,30 +2630,25 @@ fn bind_hoisted_vars_in_stmt<'a>(
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
             bind_hoisted_vars_in_stmt(body, bound, added);
         }
-        Stmt::For { init, body, .. } => {
-            if let Some(crate::ast::ForInit::Vars(crate::ast::VarKind::Var, decls)) = init {
+        Stmt::For(f) => {
+            if let Some(crate::ast::ForInit::Vars(crate::ast::VarKind::Var, decls)) = &f.init {
                 for (pat, _) in decls {
                     bind_pattern_names(pat, bound, added);
                 }
             }
-            bind_hoisted_vars_in_stmt(body, bound, added);
+            bind_hoisted_vars_in_stmt(&f.body, bound, added);
         }
-        Stmt::ForOf {
-            kind,
-            pattern,
-            body,
-            ..
-        }
-        | Stmt::ForIn {
-            kind,
-            pattern,
-            body,
-            ..
-        } => {
-            if *kind == Some(crate::ast::VarKind::Var) {
-                bind_pattern_names(pattern, bound, added);
+        Stmt::ForOf(fo) => {
+            if fo.kind == Some(crate::ast::VarKind::Var) {
+                bind_pattern_names(&fo.pattern, bound, added);
             }
-            bind_hoisted_vars_in_stmt(body, bound, added);
+            bind_hoisted_vars_in_stmt(&fo.body, bound, added);
+        }
+        Stmt::ForIn(fi) => {
+            if fi.kind == Some(crate::ast::VarKind::Var) {
+                bind_pattern_names(&fi.pattern, bound, added);
+            }
+            bind_hoisted_vars_in_stmt(&fi.body, bound, added);
         }
         Stmt::Try(t) => {
             bind_hoisted_vars_in_stmts(&t.block, bound, added);
@@ -2784,19 +2760,19 @@ fn collect_stmt_free_idents<'a>(
         Stmt::VarDecl { pattern, init, .. } => {
             collect_pattern_free_idents(pattern, bound, seen, out)
                 && init
-                    .as_ref()
+                    .as_deref()
                     .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
         }
         Stmt::Labeled { body, .. } => collect_stmt_free_idents(body, bound, seen, out),
-        Stmt::Switch { discr, cases } => {
-            if !collect_expr_free_idents(discr, bound, seen, out) {
+        Stmt::Switch(sw) => {
+            if !collect_expr_free_idents(&sw.discr, bound, seen, out) {
                 return false;
             }
             let mut added = Vec::new();
-            for c in cases {
+            for c in &sw.cases {
                 bind_lexical_decls_in_stmts(&c.body, bound, &mut added);
             }
-            let ok = cases.iter().all(|c| {
+            let ok = sw.cases.iter().all(|c| {
                 c.test
                     .as_ref()
                     .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
@@ -2820,12 +2796,7 @@ fn collect_stmt_free_idents<'a>(
             collect_expr_free_idents(cond, bound, seen, out)
                 && collect_stmt_free_idents(body, bound, seen, out)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
+        Stmt::For(f) => {
             let mut added = Vec::new();
             if let Some(crate::ast::ForInit::Vars(
                 crate::ast::VarKind::Let
@@ -2833,13 +2804,13 @@ fn collect_stmt_free_idents<'a>(
                 | crate::ast::VarKind::Using
                 | crate::ast::VarKind::AwaitUsing,
                 decls,
-            )) = init
+            )) = &f.init
             {
                 for (pat, _) in decls {
                     bind_pattern_names(pat, bound, &mut added);
                 }
             }
-            let init_ok = match init {
+            let init_ok = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().all(|(pat, e)| {
                     collect_pattern_free_idents(pat, bound, seen, out)
                         && e.as_ref()
@@ -2849,26 +2820,20 @@ fn collect_stmt_free_idents<'a>(
                 None => true,
             };
             let ok = init_ok
-                && cond
+                && f.cond
                     .as_ref()
                     .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
-                && update
+                && f.update
                     .as_ref()
                     .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
-                && collect_stmt_free_idents(body, bound, seen, out);
+                && collect_stmt_free_idents(&f.body, bound, seen, out);
             unbind_names(bound, added);
             ok
         }
-        Stmt::ForOf {
-            kind,
-            pattern,
-            iterable,
-            body,
-            ..
-        } => {
+        Stmt::ForOf(fo) => {
             let mut added = Vec::new();
             if matches!(
-                kind,
+                fo.kind,
                 Some(
                     crate::ast::VarKind::Let
                         | crate::ast::VarKind::Const
@@ -2876,24 +2841,18 @@ fn collect_stmt_free_idents<'a>(
                         | crate::ast::VarKind::AwaitUsing
                 )
             ) {
-                bind_pattern_names(pattern, bound, &mut added);
+                bind_pattern_names(&fo.pattern, bound, &mut added);
             }
-            let ok = collect_pattern_free_idents(pattern, bound, seen, out)
-                && collect_expr_free_idents(iterable, bound, seen, out)
-                && collect_stmt_free_idents(body, bound, seen, out);
+            let ok = collect_pattern_free_idents(&fo.pattern, bound, seen, out)
+                && collect_expr_free_idents(&fo.iterable, bound, seen, out)
+                && collect_stmt_free_idents(&fo.body, bound, seen, out);
             unbind_names(bound, added);
             ok
         }
-        Stmt::ForIn {
-            kind,
-            pattern,
-            object,
-            body,
-            ..
-        } => {
+        Stmt::ForIn(fi) => {
             let mut added = Vec::new();
             if matches!(
-                kind,
+                fi.kind,
                 Some(
                     crate::ast::VarKind::Let
                         | crate::ast::VarKind::Const
@@ -2901,11 +2860,11 @@ fn collect_stmt_free_idents<'a>(
                         | crate::ast::VarKind::AwaitUsing
                 )
             ) {
-                bind_pattern_names(pattern, bound, &mut added);
+                bind_pattern_names(&fi.pattern, bound, &mut added);
             }
-            let ok = collect_pattern_free_idents(pattern, bound, seen, out)
-                && collect_expr_free_idents(object, bound, seen, out)
-                && collect_stmt_free_idents(body, bound, seen, out);
+            let ok = collect_pattern_free_idents(&fi.pattern, bound, seen, out)
+                && collect_expr_free_idents(&fi.object, bound, seen, out)
+                && collect_stmt_free_idents(&fi.body, bound, seen, out);
             unbind_names(bound, added);
             ok
         }
@@ -2979,11 +2938,11 @@ fn collect_node_free_idents<'a>(
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
-        | Expr::RegExp { .. }
+        | Expr::RegExp(_)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
-        | Expr::TemplateObject { .. }
+        | Expr::TemplateObject(_)
         | Expr::ImportMeta => true,
         Expr::Function(f) => collect_func_free_idents(f, bound, seen, out),
         Expr::Array(elems) => elems.iter().all(|e| match e {
@@ -3013,7 +2972,11 @@ fn collect_node_free_idents<'a>(
             }
             crate::ast::ObjectProp::Spread(x) => collect_expr_free_idents(x, bound, seen, out),
         }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs
+        Expr::Template(tpl) => tpl
+            .exprs
+            .iter()
+            .all(|e| collect_expr_free_idents(e, bound, seen, out)),
+        Expr::Sequence(exprs) => exprs
             .iter()
             .all(|e| collect_expr_free_idents(e, bound, seen, out)),
         Expr::Unary { arg, .. } => collect_expr_free_idents(arg, bound, seen, out),
@@ -3156,8 +3119,10 @@ fn collect_stmt_lex_names<'a>(stmt: &'a Stmt, include_funcs: bool, out: &mut Has
                 out.insert(name);
             }
         }
-        Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
-            collect_stmt_lex_names(inner, include_funcs, out);
+        Stmt::Export(exp) => {
+            if let crate::ast::ExportDecl::Decl(inner) = exp.as_ref() {
+                collect_stmt_lex_names(inner, include_funcs, out);
+            }
         }
         _ => {}
     }
@@ -3244,14 +3209,14 @@ fn walk_annex_b_stmt<'a>(
                 }
             }
         }
-        Stmt::Switch { cases, .. } => {
+        Stmt::Switch(sw) => {
             let mut switch_lex = outer_lex.clone();
-            for case in cases {
+            for case in &sw.cases {
                 for s in &case.body {
                     collect_stmt_lex_names(s, true, &mut switch_lex);
                 }
             }
-            for case in cases {
+            for case in &sw.cases {
                 for s in &case.body {
                     if let Stmt::Function(func) = s {
                         record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
@@ -3261,37 +3226,35 @@ fn walk_annex_b_stmt<'a>(
                 }
             }
         }
-        Stmt::For { init, body, .. } => {
-            if let Some(crate::ast::ForInit::Vars(kind, decls)) = init
+        Stmt::For(f) => {
+            if let Some(crate::ast::ForInit::Vars(kind, decls)) = &f.init
                 && is_lexical_var_kind(*kind)
             {
                 let mut child_lex = outer_lex.clone();
                 for (pat, _) in decls {
                     collect_pattern_bound_names_ref(pat, &mut child_lex);
                 }
-                walk_annex_b_stmt(body, param_names, &child_lex, ptrs, seen_names, names);
+                walk_annex_b_stmt(&f.body, param_names, &child_lex, ptrs, seen_names, names);
             } else {
-                walk_annex_b_stmt(body, param_names, outer_lex, ptrs, seen_names, names);
+                walk_annex_b_stmt(&f.body, param_names, outer_lex, ptrs, seen_names, names);
             }
         }
-        Stmt::ForIn {
-            kind,
-            pattern,
-            body,
-            ..
-        }
-        | Stmt::ForOf {
-            kind,
-            pattern,
-            body,
-            ..
-        } => {
-            if kind.is_some_and(is_lexical_var_kind) {
+        Stmt::ForIn(fi) => {
+            if fi.kind.is_some_and(is_lexical_var_kind) {
                 let mut child_lex = outer_lex.clone();
-                collect_pattern_bound_names_ref(pattern, &mut child_lex);
-                walk_annex_b_stmt(body, param_names, &child_lex, ptrs, seen_names, names);
+                collect_pattern_bound_names_ref(&fi.pattern, &mut child_lex);
+                walk_annex_b_stmt(&fi.body, param_names, &child_lex, ptrs, seen_names, names);
             } else {
-                walk_annex_b_stmt(body, param_names, outer_lex, ptrs, seen_names, names);
+                walk_annex_b_stmt(&fi.body, param_names, outer_lex, ptrs, seen_names, names);
+            }
+        }
+        Stmt::ForOf(fo) => {
+            if fo.kind.is_some_and(is_lexical_var_kind) {
+                let mut child_lex = outer_lex.clone();
+                collect_pattern_bound_names_ref(&fo.pattern, &mut child_lex);
+                walk_annex_b_stmt(&fo.body, param_names, &child_lex, ptrs, seen_names, names);
+            } else {
+                walk_annex_b_stmt(&fo.body, param_names, outer_lex, ptrs, seen_names, names);
             }
         }
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::With { body, .. } => {

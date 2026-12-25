@@ -57,30 +57,24 @@ fn stmt_has_hoisted_var_name(stmt: &Stmt, name: &str) -> bool {
         | Stmt::DoWhile { body, .. }
         | Stmt::Labeled { body, .. }
         | Stmt::With { body, .. } => stmt_has_hoisted_var_name(body, name),
-        Stmt::For { init, body, .. } => {
+        Stmt::For(f) => {
             let init_has = matches!(
-                init,
+                &f.init,
                 Some(ForInit::Vars(VarKind::Var, decls))
                     if decls.iter().any(|(p, _)| pattern_binds_name(p, name))
             );
-            init_has || stmt_has_hoisted_var_name(body, name)
+            init_has || stmt_has_hoisted_var_name(&f.body, name)
         }
-        Stmt::ForIn {
-            kind,
-            pattern,
-            body,
-            ..
+        Stmt::ForIn(fi) => {
+            (fi.kind == Some(VarKind::Var) && pattern_binds_name(&fi.pattern, name))
+                || stmt_has_hoisted_var_name(&fi.body, name)
         }
-        | Stmt::ForOf {
-            kind,
-            pattern,
-            body,
-            ..
-        } => {
-            (*kind == Some(VarKind::Var) && pattern_binds_name(pattern, name))
-                || stmt_has_hoisted_var_name(body, name)
+        Stmt::ForOf(fo) => {
+            (fo.kind == Some(VarKind::Var) && pattern_binds_name(&fo.pattern, name))
+                || stmt_has_hoisted_var_name(&fo.body, name)
         }
-        Stmt::Switch { cases, .. } => cases
+        Stmt::Switch(sw) => sw
+            .cases
             .iter()
             .any(|case| stmts_have_hoisted_var_name(&case.body, name)),
         Stmt::Try(t) => {
@@ -223,12 +217,12 @@ fn stmt_has_super(stmt: &Stmt) -> bool {
         Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_super),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_super),
         Stmt::VarDecl { pattern, init, .. } => {
-            pattern_has_super(pattern) || init.as_ref().is_some_and(expr_has_super)
+            pattern_has_super(pattern) || init.as_deref().is_some_and(expr_has_super)
         }
         Stmt::Labeled { body, .. } => stmt_has_super(body),
-        Stmt::Switch { discr, cases } => {
-            expr_has_super(discr)
-                || cases.iter().any(|c| {
+        Stmt::Switch(sw) => {
+            expr_has_super(&sw.discr)
+                || sw.cases.iter().any(|c| {
                     c.test.as_ref().is_some_and(expr_has_super) || c.body.iter().any(stmt_has_super)
                 })
         }
@@ -244,13 +238,8 @@ fn stmt_has_super(stmt: &Stmt) -> bool {
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             expr_has_super(cond) || stmt_has_super(body)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            let init_has = match init {
+        Stmt::For(f) => {
+            let init_has = match &f.init {
                 Some(ForInit::Vars(_, decls)) => decls.iter().any(|(pat, e)| {
                     pattern_has_super(pat) || e.as_ref().is_some_and(expr_has_super)
                 }),
@@ -258,22 +247,18 @@ fn stmt_has_super(stmt: &Stmt) -> bool {
                 None => false,
             };
             init_has
-                || cond.as_ref().is_some_and(expr_has_super)
-                || update.as_ref().is_some_and(expr_has_super)
-                || stmt_has_super(body)
+                || f.cond.as_ref().is_some_and(expr_has_super)
+                || f.update.as_ref().is_some_and(expr_has_super)
+                || stmt_has_super(&f.body)
         }
-        Stmt::ForOf {
-            pattern,
-            iterable,
-            body,
-            ..
-        } => pattern_has_super(pattern) || expr_has_super(iterable) || stmt_has_super(body),
-        Stmt::ForIn {
-            pattern,
-            object,
-            body,
-            ..
-        } => pattern_has_super(pattern) || expr_has_super(object) || stmt_has_super(body),
+        Stmt::ForOf(fo) => {
+            pattern_has_super(&fo.pattern)
+                || expr_has_super(&fo.iterable)
+                || stmt_has_super(&fo.body)
+        }
+        Stmt::ForIn(fi) => {
+            pattern_has_super(&fi.pattern) || expr_has_super(&fi.object) || stmt_has_super(&fi.body)
+        }
         Stmt::Try(t) => {
             t.block.iter().any(stmt_has_super)
                 || t.catch_body
@@ -284,7 +269,7 @@ fn stmt_has_super(stmt: &Stmt) -> bool {
                     .is_some_and(|ss| ss.iter().any(stmt_has_super))
         }
         Stmt::With { object, body } => expr_has_super(object) || stmt_has_super(body),
-        Stmt::Export(ex) => match ex {
+        Stmt::Export(ex) => match ex.as_ref() {
             crate::ast::ExportDecl::Default(e) => expr_has_super(e),
             crate::ast::ExportDecl::Decl(s) => stmt_has_super(s),
             crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
@@ -306,13 +291,13 @@ fn node_has_super(expr: &Expr) -> bool {
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
-        | Expr::RegExp { .. }
+        | Expr::RegExp(_)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
         | Expr::NewTarget
         | Expr::Ident(_)
-        | Expr::TemplateObject { .. }
+        | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => expr_has_super(x),
@@ -329,7 +314,8 @@ fn node_has_super(expr: &Expr) -> bool {
             }
             crate::ast::ObjectProp::Spread(x) => expr_has_super(x),
         }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_super),
+        Expr::Template(tpl) => tpl.exprs.iter().any(expr_has_super),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_has_super),
         Expr::Unary { arg, .. } => expr_has_super(arg),
         Expr::Update { target, .. } => expr_has_super(target),
         Expr::Binary { right, .. } => expr_has_super(right),
@@ -392,12 +378,12 @@ fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
         Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_direct_eval),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_direct_eval),
         Stmt::VarDecl { pattern, init, .. } => {
-            pattern_has_direct_eval(pattern) || init.as_ref().is_some_and(expr_has_direct_eval)
+            pattern_has_direct_eval(pattern) || init.as_deref().is_some_and(expr_has_direct_eval)
         }
         Stmt::Labeled { body, .. } => stmt_has_direct_eval(body),
-        Stmt::Switch { discr, cases } => {
-            expr_has_direct_eval(discr)
-                || cases.iter().any(|c| {
+        Stmt::Switch(sw) => {
+            expr_has_direct_eval(&sw.discr)
+                || sw.cases.iter().any(|c| {
                     c.test.as_ref().is_some_and(expr_has_direct_eval)
                         || c.body.iter().any(stmt_has_direct_eval)
                 })
@@ -414,13 +400,8 @@ fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             expr_has_direct_eval(cond) || stmt_has_direct_eval(body)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            let init_has = match init {
+        Stmt::For(f) => {
+            let init_has = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(p, init)| {
                     pattern_has_direct_eval(p) || init.as_ref().is_some_and(expr_has_direct_eval)
                 }),
@@ -428,25 +409,19 @@ fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
                 None => false,
             };
             init_has
-                || cond.as_ref().is_some_and(expr_has_direct_eval)
-                || update.as_ref().is_some_and(expr_has_direct_eval)
-                || stmt_has_direct_eval(body)
+                || f.cond.as_ref().is_some_and(expr_has_direct_eval)
+                || f.update.as_ref().is_some_and(expr_has_direct_eval)
+                || stmt_has_direct_eval(&f.body)
         }
-        Stmt::ForIn {
-            pattern,
-            object: rhs,
-            body,
-            ..
+        Stmt::ForIn(fi) => {
+            pattern_has_direct_eval(&fi.pattern)
+                || expr_has_direct_eval(&fi.object)
+                || stmt_has_direct_eval(&fi.body)
         }
-        | Stmt::ForOf {
-            pattern,
-            iterable: rhs,
-            body,
-            ..
-        } => {
-            pattern_has_direct_eval(pattern)
-                || expr_has_direct_eval(rhs)
-                || stmt_has_direct_eval(body)
+        Stmt::ForOf(fo) => {
+            pattern_has_direct_eval(&fo.pattern)
+                || expr_has_direct_eval(&fo.iterable)
+                || stmt_has_direct_eval(&fo.body)
         }
         Stmt::Try(t) => {
             t.block.iter().any(stmt_has_direct_eval)
@@ -487,14 +462,14 @@ fn node_has_direct_eval(expr: &Expr) -> bool {
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
-        | Expr::RegExp { .. }
+        | Expr::RegExp(_)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
         | Expr::Super
         | Expr::NewTarget
         | Expr::Ident(_)
-        | Expr::TemplateObject { .. }
+        | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
@@ -513,9 +488,8 @@ fn node_has_direct_eval(expr: &Expr) -> bool {
             }
             crate::ast::ObjectProp::Spread(x) => expr_has_direct_eval(x),
         }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
-            exprs.iter().any(expr_has_direct_eval)
-        }
+        Expr::Template(tpl) => tpl.exprs.iter().any(expr_has_direct_eval),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_has_direct_eval),
         Expr::Unary { arg, .. } => expr_has_direct_eval(arg),
         Expr::Update { target, .. } => expr_has_direct_eval(target),
         Expr::Binary { right, .. } => expr_has_direct_eval(right),
@@ -600,12 +574,12 @@ fn stmt_has_outer_new_target(stmt: &Stmt) -> bool {
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_outer_new_target),
         Stmt::VarDecl { pattern, init, .. } => {
             pattern_has_outer_new_target(pattern)
-                || init.as_ref().is_some_and(expr_has_outer_new_target)
+                || init.as_deref().is_some_and(expr_has_outer_new_target)
         }
         Stmt::Labeled { body, .. } => stmt_has_outer_new_target(body),
-        Stmt::Switch { discr, cases } => {
-            expr_has_outer_new_target(discr)
-                || cases.iter().any(|c| {
+        Stmt::Switch(sw) => {
+            expr_has_outer_new_target(&sw.discr)
+                || sw.cases.iter().any(|c| {
                     c.test.as_ref().is_some_and(expr_has_outer_new_target)
                         || c.body.iter().any(stmt_has_outer_new_target)
                 })
@@ -624,13 +598,8 @@ fn stmt_has_outer_new_target(stmt: &Stmt) -> bool {
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             expr_has_outer_new_target(cond) || stmt_has_outer_new_target(body)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            let init_has = match init {
+        Stmt::For(f) => {
+            let init_has = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(p, init)| {
                     pattern_has_outer_new_target(p)
                         || init.as_ref().is_some_and(expr_has_outer_new_target)
@@ -639,25 +608,19 @@ fn stmt_has_outer_new_target(stmt: &Stmt) -> bool {
                 None => false,
             };
             init_has
-                || cond.as_ref().is_some_and(expr_has_outer_new_target)
-                || update.as_ref().is_some_and(expr_has_outer_new_target)
-                || stmt_has_outer_new_target(body)
+                || f.cond.as_ref().is_some_and(expr_has_outer_new_target)
+                || f.update.as_ref().is_some_and(expr_has_outer_new_target)
+                || stmt_has_outer_new_target(&f.body)
         }
-        Stmt::ForIn {
-            pattern,
-            object: rhs,
-            body,
-            ..
+        Stmt::ForIn(fi) => {
+            pattern_has_outer_new_target(&fi.pattern)
+                || expr_has_outer_new_target(&fi.object)
+                || stmt_has_outer_new_target(&fi.body)
         }
-        | Stmt::ForOf {
-            pattern,
-            iterable: rhs,
-            body,
-            ..
-        } => {
-            pattern_has_outer_new_target(pattern)
-                || expr_has_outer_new_target(rhs)
-                || stmt_has_outer_new_target(body)
+        Stmt::ForOf(fo) => {
+            pattern_has_outer_new_target(&fo.pattern)
+                || expr_has_outer_new_target(&fo.iterable)
+                || stmt_has_outer_new_target(&fo.body)
         }
         Stmt::Try(t) => {
             t.block.iter().any(stmt_has_outer_new_target)
@@ -687,13 +650,13 @@ fn node_has_outer_new_target(expr: &Expr) -> bool {
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
-        | Expr::RegExp { .. }
+        | Expr::RegExp(_)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
         | Expr::Super
         | Expr::Ident(_)
-        | Expr::TemplateObject { .. }
+        | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
@@ -712,9 +675,8 @@ fn node_has_outer_new_target(expr: &Expr) -> bool {
             }
             crate::ast::ObjectProp::Spread(x) => expr_has_outer_new_target(x),
         }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
-            exprs.iter().any(expr_has_outer_new_target)
-        }
+        Expr::Template(tpl) => tpl.exprs.iter().any(expr_has_outer_new_target),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_has_outer_new_target),
         Expr::Unary { arg, .. } => expr_has_outer_new_target(arg),
         Expr::Update { target, .. } => expr_has_outer_new_target(target),
         Expr::Binary { right, .. } => expr_has_outer_new_target(right),
@@ -748,7 +710,7 @@ fn expr_writes_dst_once(expr: &Expr) -> bool {
         Expr::Number(_)
             | Expr::BigInt(_)
             | Expr::String(_)
-            | Expr::RegExp { .. }
+            | Expr::RegExp(_)
             | Expr::Bool(_)
             | Expr::Null
             | Expr::This
@@ -787,7 +749,8 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
             init,
         } if matches!(kind, VarKind::Using | VarKind::AwaitUsing) => {
             let init_expr = init
-                .clone()
+                .as_deref()
+                .cloned()
                 .unwrap_or_else(|| Expr::Ident("undefined".into()));
             let is_await = *kind == VarKind::AwaitUsing;
             let mark_awaited = if is_await {
@@ -808,7 +771,7 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
                     Stmt::VarDecl {
                         kind: VarKind::Const,
                         pattern: Pattern::Ident(name.clone()),
-                        init: Some(init_expr),
+                        init: Some(Box::new(init_expr)),
                     },
                     Stmt::Expr(Expr::Call {
                         callee: Link::new(Expr::Member {
@@ -828,7 +791,7 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
                 let decl = Stmt::VarDecl {
                     kind: VarKind::Const,
                     pattern: pattern.clone(),
-                    init: Some(Expr::Call {
+                    init: Some(Box::new(Expr::Call {
                         callee: Link::new(Expr::Member {
                             object: Link::new(Expr::Ident(stack_name.into())),
                             property: "use".into(),
@@ -836,7 +799,7 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
                         }),
                         args: vec![CallArg::Value(init_expr)],
                         optional: false,
-                    }),
+                    })),
                 };
                 if let Some(mark) = mark_awaited {
                     Stmt::VarDeclList(vec![decl, mark])
@@ -877,10 +840,10 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
     let stack_decl = Stmt::VarDecl {
         kind: VarKind::Const,
         pattern: Pattern::Ident(stack_name.clone()),
-        init: Some(Expr::New {
+        init: Some(Box::new(Expr::New {
             callee: Link::new(Expr::Ident(ctor_name.into())),
             args: Vec::new(),
-        }),
+        })),
     };
     let rewritten: Vec<Stmt> = stmts
         .iter()
@@ -904,7 +867,7 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
         out.push(Stmt::VarDecl {
             kind: VarKind::Let,
             pattern: Pattern::Ident(flag_name.clone()),
-            init: Some(Expr::Bool(false)),
+            init: Some(Box::new(Expr::Bool(false))),
         });
         Stmt::If {
             cond: Expr::Ident(flag_name),
@@ -914,12 +877,12 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
     } else {
         Stmt::Expr(dispose_call)
     };
-    let try_stmt = Stmt::Try(TryStmt {
+    let try_stmt = Stmt::Try(Box::new(TryStmt {
         block: vec![Stmt::Block(rewritten)],
         catch_param: None,
         catch_body: None,
         finally_body: Some(vec![finally_stmt]),
-    });
+    }));
     out.push(try_stmt);
     Some(out)
 }
@@ -968,15 +931,21 @@ fn copy_annex_b_fn_ptrs_stmt(
         }
         (Stmt::While { body: ob, .. }, Stmt::While { body: cb, .. })
         | (Stmt::DoWhile { body: ob, .. }, Stmt::DoWhile { body: cb, .. })
-        | (Stmt::For { body: ob, .. }, Stmt::For { body: cb, .. })
-        | (Stmt::ForIn { body: ob, .. }, Stmt::ForIn { body: cb, .. })
-        | (Stmt::ForOf { body: ob, .. }, Stmt::ForOf { body: cb, .. })
         | (Stmt::With { body: ob, .. }, Stmt::With { body: cb, .. })
         | (Stmt::Labeled { body: ob, .. }, Stmt::Labeled { body: cb, .. }) => {
             copy_annex_b_fn_ptrs_stmt(ob, cb, ptrs);
         }
-        (Stmt::Switch { cases: oc, .. }, Stmt::Switch { cases: cc, .. }) => {
-            for (o_case, c_case) in oc.iter().zip(cc.iter()) {
+        (Stmt::For(of), Stmt::For(cf)) => {
+            copy_annex_b_fn_ptrs_stmt(&of.body, &cf.body, ptrs);
+        }
+        (Stmt::ForIn(of), Stmt::ForIn(cf)) => {
+            copy_annex_b_fn_ptrs_stmt(&of.body, &cf.body, ptrs);
+        }
+        (Stmt::ForOf(of), Stmt::ForOf(cf)) => {
+            copy_annex_b_fn_ptrs_stmt(&of.body, &cf.body, ptrs);
+        }
+        (Stmt::Switch(os), Stmt::Switch(cs)) => {
+            for (o_case, c_case) in os.cases.iter().zip(cs.cases.iter()) {
                 copy_annex_b_fn_ptrs(&o_case.body, &c_case.body, ptrs);
             }
         }
@@ -1038,7 +1007,7 @@ impl Compiler {
                 kind,
                 pattern,
                 init,
-            } => self.compile_var_decl(*kind, pattern, init.as_ref()),
+            } => self.compile_var_decl(*kind, pattern, init.as_deref()),
             Stmt::Function(func) => self.compile_func_stmt(func),
             Stmt::Class(class) => self.compile_class_stmt(class),
             Stmt::Return(expr) => self.with_saved_regs(|c| {
@@ -1131,7 +1100,7 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Labeled { label, body } => self.compile_labeled(label, body),
-            Stmt::Switch { discr, cases } => self.compile_switch(discr, cases),
+            Stmt::Switch(sw) => self.compile_switch(&sw.discr, &sw.cases),
             Stmt::If {
                 cond,
                 then_branch,
@@ -1139,25 +1108,13 @@ impl Compiler {
             } => self.compile_if(cond, then_branch, else_branch.as_deref()),
             Stmt::While { cond, body } => self.compile_while(cond, body),
             Stmt::DoWhile { body, cond } => self.compile_do_while(body, cond),
-            Stmt::For {
-                init,
-                cond,
-                update,
-                body,
-            } => self.compile_for(init.as_ref(), cond.as_ref(), update.as_ref(), body),
-            Stmt::ForOf {
-                kind,
-                pattern,
-                iterable,
-                body,
-                is_await,
-            } => self.compile_for_of(*kind, pattern, iterable, body, *is_await),
-            Stmt::ForIn {
-                kind,
-                pattern,
-                object,
-                body,
-            } => self.compile_for_in(*kind, pattern, object, body),
+            Stmt::For(f) => {
+                self.compile_for(f.init.as_ref(), f.cond.as_ref(), f.update.as_ref(), &f.body)
+            }
+            Stmt::ForOf(fo) => {
+                self.compile_for_of(fo.kind, &fo.pattern, &fo.iterable, &fo.body, fo.is_await)
+            }
+            Stmt::ForIn(fi) => self.compile_for_in(fi.kind, &fi.pattern, &fi.object, &fi.body),
             Stmt::Try(try_stmt) => self.compile_try(try_stmt),
             Stmt::With { object, body } => self.compile_with(object, body),
             Stmt::Import(_) => Ok(()),
@@ -1303,10 +1260,10 @@ impl Compiler {
             body,
             Stmt::While { .. }
                 | Stmt::DoWhile { .. }
-                | Stmt::For { .. }
-                | Stmt::ForOf { .. }
-                | Stmt::ForIn { .. }
-                | Stmt::Switch { .. }
+                | Stmt::For(_)
+                | Stmt::ForOf(_)
+                | Stmt::ForIn(_)
+                | Stmt::Switch(_)
                 | Stmt::Labeled { .. }
         );
         if is_breakable_target {
@@ -1461,33 +1418,28 @@ impl Compiler {
             | Stmt::DoWhile { body, .. }
             | Stmt::Labeled { body, .. }
             | Stmt::With { body, .. } => self.predeclare_hoisted_vars_stmt(body),
-            Stmt::For { init, body, .. } => {
-                if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
+            Stmt::For(f) => {
+                if let Some(ForInit::Vars(VarKind::Var, decls)) = &f.init {
                     for (pattern, _) in decls {
                         self.predeclare_pattern(pattern, false, false)?;
                     }
                 }
-                self.predeclare_hoisted_vars_stmt(body)
+                self.predeclare_hoisted_vars_stmt(&f.body)
             }
-            Stmt::ForIn {
-                kind,
-                pattern,
-                body,
-                ..
-            }
-            | Stmt::ForOf {
-                kind,
-                pattern,
-                body,
-                ..
-            } => {
-                if *kind == Some(VarKind::Var) {
-                    self.predeclare_pattern(pattern, false, false)?;
+            Stmt::ForIn(fi) => {
+                if fi.kind == Some(VarKind::Var) {
+                    self.predeclare_pattern(&fi.pattern, false, false)?;
                 }
-                self.predeclare_hoisted_vars_stmt(body)
+                self.predeclare_hoisted_vars_stmt(&fi.body)
             }
-            Stmt::Switch { cases, .. } => {
-                for case in cases {
+            Stmt::ForOf(fo) => {
+                if fo.kind == Some(VarKind::Var) {
+                    self.predeclare_pattern(&fo.pattern, false, false)?;
+                }
+                self.predeclare_hoisted_vars_stmt(&fo.body)
+            }
+            Stmt::Switch(sw) => {
+                for case in &sw.cases {
                     self.predeclare_hoisted_vars(&case.body)?;
                 }
                 Ok(())
@@ -1502,8 +1454,12 @@ impl Compiler {
                 }
                 Ok(())
             }
-            Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
-                self.predeclare_hoisted_vars_stmt(inner)
+            Stmt::Export(exp) => {
+                if let crate::ast::ExportDecl::Decl(inner) = exp.as_ref() {
+                    self.predeclare_hoisted_vars_stmt(inner)
+                } else {
+                    Ok(())
+                }
             }
             _ => Ok(()),
         }
@@ -1595,8 +1551,10 @@ impl Compiler {
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
                 }
-                Stmt::Export(crate::ast::ExportDecl::Decl(inner)) => {
-                    self.predeclare_bindings(std::slice::from_ref(inner.as_ref()))?;
+                Stmt::Export(exp) => {
+                    if let crate::ast::ExportDecl::Decl(inner) = exp.as_ref() {
+                        self.predeclare_bindings(std::slice::from_ref(inner.as_ref()))?;
+                    }
                 }
                 _ => {}
             }
@@ -3895,15 +3853,15 @@ impl Compiler {
                 block_stmts.push(Stmt::VarDecl {
                     kind: *k,
                     pattern: pat.clone(),
-                    init: init_expr.clone(),
+                    init: init_expr.clone().map(Box::new),
                 });
             }
-            block_stmts.push(Stmt::For {
+            block_stmts.push(Stmt::For(Box::new(crate::ast::ForStmt {
                 init: None,
                 cond: cond.cloned(),
                 update: update.cloned(),
                 body: Box::new(body.clone()),
-            });
+            })));
             return match result_reg {
                 Some(r) => self.compile_script_stmt(&Stmt::Block(block_stmts), r),
                 None => self.compile_stmt(&Stmt::Block(block_stmts)),
@@ -4051,7 +4009,7 @@ impl Compiler {
                 Stmt::VarDecl {
                     kind: k,
                     pattern: Pattern::Ident(name.clone()),
-                    init: Some(Expr::Ident(tmp_name.clone())),
+                    init: Some(Box::new(Expr::Ident(tmp_name.clone()))),
                 },
                 body.clone(),
             ]);

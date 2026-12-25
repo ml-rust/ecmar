@@ -59,7 +59,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             .eval_in_realm(r2, &source)
             .map(|value| realm.format_value(value))
     } else {
-        realm.eval(&source).map(|value| realm.format_value(value))
+        realm
+            .eval_shared(std::sync::Arc::from(source))
+            .map(|value| realm.format_value(value))
     };
     let outcome = result.and_then(|value| {
         realm.drain_microtasks()?;

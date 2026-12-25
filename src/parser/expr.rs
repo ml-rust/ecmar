@@ -549,14 +549,14 @@ impl<'a> Parser<'a> {
                 false,
                 strict,
             )?;
-            Ok(Expr::Function(FuncDecl {
+            Ok(Expr::Function(Box::new(FuncDecl {
                 name: None,
                 params: std::sync::Arc::from(params),
                 body: std::sync::Arc::from(body),
                 is_async,
                 is_generator: false,
                 is_arrow: true,
-            }))
+            })))
         })();
         self.restore_ctx(saved);
         res.map(Some)
@@ -1254,7 +1254,7 @@ impl<'a> Parser<'a> {
             TokenKind::BigInt(n) => {
                 let n = n.clone();
                 self.advance();
-                Ok(Expr::BigInt(n))
+                Ok(Expr::BigInt(Box::new(n)))
             }
             TokenKind::String(s) => {
                 let s = s.as_ref().to_owned();
@@ -1264,20 +1264,26 @@ impl<'a> Parser<'a> {
             TokenKind::RegExp { pattern, flags } => {
                 let (pattern, flags) = ((*pattern).to_owned(), (*flags).to_owned());
                 self.advance();
-                Ok(Expr::RegExp { pattern, flags })
+                Ok(Expr::RegExp(Box::new(crate::ast::RegExpLit {
+                    pattern,
+                    flags,
+                })))
             }
             TokenKind::TemplateNoSub { cooked, .. } => {
                 let cooked = cooked.as_ref().to_owned();
                 self.advance();
-                Ok(Expr::Template {
+                Ok(Expr::Template(Box::new(crate::ast::TemplateLit {
                     parts: vec![cooked],
                     exprs: Vec::new(),
-                })
+                })))
             }
             TokenKind::TemplateHead { cooked, raw } => {
                 let (cooked, raw) = (cooked.as_ref().to_owned(), raw.as_ref().to_owned());
                 let (parts, _, exprs) = self.parse_template_parts(cooked, raw)?;
-                Ok(Expr::Template { parts, exprs })
+                Ok(Expr::Template(Box::new(crate::ast::TemplateLit {
+                    parts,
+                    exprs,
+                })))
             }
             TokenKind::True => {
                 self.advance();
@@ -1390,19 +1396,21 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::Ident("let".into()))
             }
-            TokenKind::Function => Ok(Expr::Function(self.parse_func_decl(false, false)?)),
+            TokenKind::Function => Ok(Expr::Function(Box::new(
+                self.parse_func_decl(false, false)?,
+            ))),
             TokenKind::Async => {
                 if matches!(self.peek_at(1), TokenKind::Function)
                     && self.peek_line_at(1) == self.current_line()
                 {
                     self.advance();
-                    Ok(Expr::Function(self.parse_func_decl(true, false)?))
+                    Ok(Expr::Function(Box::new(self.parse_func_decl(true, false)?)))
                 } else {
                     self.advance();
                     Ok(Expr::Ident("async".into()))
                 }
             }
-            TokenKind::Class => Ok(Expr::Class(self.parse_class_decl(false)?)),
+            TokenKind::Class => Ok(Expr::Class(Box::new(self.parse_class_decl(false)?))),
             other => Err(EcmaError::SyntaxError(format!(
                 "Unexpected token in expression: {other:?}"
             ))),
@@ -1446,11 +1454,11 @@ impl<'a> Parser<'a> {
         exprs: Vec<Expr>,
     ) -> Vec<CallArg> {
         let site_id = NEXT_TEMPLATE_SITE_ID.fetch_add(1, Ordering::Relaxed);
-        let template_obj = Expr::TemplateObject {
+        let template_obj = Expr::TemplateObject(Box::new(crate::ast::TemplateObjectLit {
             site_id,
             cooked: parts,
             raw: raw_parts,
-        };
+        }));
         let mut args = Vec::with_capacity(1 + exprs.len());
         args.push(CallArg::Value(template_obj));
         for e in exprs {
@@ -1654,14 +1662,14 @@ impl<'a> Parser<'a> {
             let (params, body) = m_res?;
             return Ok(ObjectProp::KeyValue {
                 key,
-                value: Expr::Function(FuncDecl {
+                value: Expr::Function(Box::new(FuncDecl {
                     name: None,
                     params: std::sync::Arc::from(params),
                     body: std::sync::Arc::from(body),
                     is_async,
                     is_generator,
                     is_arrow: false,
-                }),
+                })),
                 computed,
             });
         }

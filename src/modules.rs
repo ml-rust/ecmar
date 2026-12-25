@@ -2230,14 +2230,17 @@ impl Vm {
                             stack.push((child_url, imp.import_type.clone()));
                         }
                     }
-                    Stmt::Export(ExportDecl::Named {
-                        source: Some(src), ..
-                    })
-                    | Stmt::Export(ExportDecl::All { source: src, .. }) => {
-                        if let Ok(child_url) = loader.resolve(src, &cur_resolved) {
-                            stack.push((child_url, None));
+                    Stmt::Export(exp) => match exp.as_ref() {
+                        ExportDecl::Named {
+                            source: Some(src), ..
                         }
-                    }
+                        | ExportDecl::All { source: src, .. } => {
+                            if let Ok(child_url) = loader.resolve(src, &cur_resolved) {
+                                stack.push((child_url, None));
+                            }
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
@@ -3931,7 +3934,7 @@ fn collect_module_static_meta(program: &Program) -> ModuleStaticMeta {
                         .collect(),
                 });
             }
-            Stmt::Export(exp) => match exp {
+            Stmt::Export(exp) => match exp.as_ref() {
                 ExportDecl::Decl(inner) => {
                     decl_exports.clear();
                     collect_decl_exports(inner, &mut decl_exports);
@@ -4145,11 +4148,11 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
         Stmt::Expr(e) | Stmt::Throw(e) => expr_has_await(e),
         Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_await),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => has_top_level_await(ss),
-        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(expr_has_await),
+        Stmt::VarDecl { init, .. } => init.as_deref().is_some_and(expr_has_await),
         Stmt::Labeled { body, .. } => stmt_has_await(body),
-        Stmt::Switch { discr, cases } => {
-            expr_has_await(discr)
-                || cases.iter().any(|c| {
+        Stmt::Switch(sw) => {
+            expr_has_await(&sw.discr)
+                || sw.cases.iter().any(|c| {
                     c.test.as_ref().is_some_and(expr_has_await) || has_top_level_await(&c.body)
                 })
         }
@@ -4165,13 +4168,8 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             expr_has_await(cond) || stmt_has_await(body)
         }
-        Stmt::For {
-            init,
-            cond,
-            update,
-            body,
-        } => {
-            let init_has = match init {
+        Stmt::For(f) => {
+            let init_has = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls
                     .iter()
                     .any(|(_, e)| e.as_ref().is_some_and(expr_has_await)),
@@ -4179,24 +4177,19 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
                 None => false,
             };
             init_has
-                || cond.as_ref().is_some_and(expr_has_await)
-                || update.as_ref().is_some_and(expr_has_await)
-                || stmt_has_await(body)
+                || f.cond.as_ref().is_some_and(expr_has_await)
+                || f.update.as_ref().is_some_and(expr_has_await)
+                || stmt_has_await(&f.body)
         }
-        Stmt::ForOf {
-            iterable,
-            body,
-            is_await,
-            ..
-        } => *is_await || expr_has_await(iterable) || stmt_has_await(body),
-        Stmt::ForIn { object, body, .. } => expr_has_await(object) || stmt_has_await(body),
+        Stmt::ForOf(fo) => fo.is_await || expr_has_await(&fo.iterable) || stmt_has_await(&fo.body),
+        Stmt::ForIn(fi) => expr_has_await(&fi.object) || stmt_has_await(&fi.body),
         Stmt::Try(t) => {
             has_top_level_await(&t.block)
                 || t.catch_body.as_deref().is_some_and(has_top_level_await)
                 || t.finally_body.as_deref().is_some_and(has_top_level_await)
         }
         Stmt::With { object, body } => expr_has_await(object) || stmt_has_await(body),
-        Stmt::Export(ex) => match ex {
+        Stmt::Export(ex) => match ex.as_ref() {
             ExportDecl::Default(e) => expr_has_await(e),
             ExportDecl::Decl(s) => stmt_has_await(s),
             ExportDecl::Named { .. } | ExportDecl::All { .. } => false,
@@ -4216,14 +4209,14 @@ fn node_has_await(expr: &crate::ast::Expr) -> bool {
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
-        | Expr::RegExp { .. }
+        | Expr::RegExp(_)
         | Expr::Bool(_)
         | Expr::Null
         | Expr::This
         | Expr::NewTarget
         | Expr::Super
         | Expr::Ident(_)
-        | Expr::TemplateObject { .. }
+        | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             ArrayElem::Value(x) | ArrayElem::Spread(x) => expr_has_await(x),
@@ -4234,7 +4227,8 @@ fn node_has_await(expr: &crate::ast::Expr) -> bool {
             ObjectProp::Accessor { key, computed, .. } => *computed && expr_has_await(key),
             ObjectProp::Spread(x) => expr_has_await(x),
         }),
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(expr_has_await),
+        Expr::Template(tpl) => tpl.exprs.iter().any(expr_has_await),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_has_await),
         Expr::Unary { arg, .. } => expr_has_await(arg),
         Expr::Update { target, .. } => expr_has_await(target),
         Expr::Binary { right, .. } => expr_has_await(right),

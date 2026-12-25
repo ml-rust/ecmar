@@ -3143,12 +3143,12 @@ impl Vm {
                         return false;
                     }
                 }
-                Stmt::For { init, body, .. } => {
-                    if matches!(init, Some(ForInit::Vars(VarKind::Var, _))) {
+                Stmt::For(f) => {
+                    if matches!(f.init, Some(ForInit::Vars(VarKind::Var, _))) {
                         return false;
                     }
                     if !Self::collect_simple_eval_vars(
-                        std::slice::from_ref(body.as_ref()),
+                        std::slice::from_ref(f.body.as_ref()),
                         var_names,
                         seen,
                         has_top_fn,
@@ -3157,12 +3157,12 @@ impl Vm {
                         return false;
                     }
                 }
-                Stmt::ForIn { kind, body, .. } | Stmt::ForOf { kind, body, .. } => {
-                    if *kind == Some(VarKind::Var) {
+                Stmt::ForIn(fi) => {
+                    if fi.kind == Some(VarKind::Var) {
                         return false;
                     }
                     if !Self::collect_simple_eval_vars(
-                        std::slice::from_ref(body.as_ref()),
+                        std::slice::from_ref(fi.body.as_ref()),
                         var_names,
                         seen,
                         has_top_fn,
@@ -3171,8 +3171,22 @@ impl Vm {
                         return false;
                     }
                 }
-                Stmt::Switch { cases, .. } => {
-                    for case in cases {
+                Stmt::ForOf(fo) => {
+                    if fo.kind == Some(VarKind::Var) {
+                        return false;
+                    }
+                    if !Self::collect_simple_eval_vars(
+                        std::slice::from_ref(fo.body.as_ref()),
+                        var_names,
+                        seen,
+                        has_top_fn,
+                        false,
+                    ) {
+                        return false;
+                    }
+                }
+                Stmt::Switch(sw) => {
+                    for case in &sw.cases {
                         if !Self::collect_simple_eval_vars(
                             &case.body, var_names, seen, has_top_fn, false,
                         ) {
@@ -3236,7 +3250,7 @@ impl Vm {
                         *stmt = Stmt::Expr(Expr::Assign {
                             op: AssignOp::Assign,
                             target: Box::new(Expr::Ident(name)),
-                            value: Box::new(value),
+                            value,
                         });
                     }
                 }
@@ -3255,15 +3269,21 @@ impl Vm {
                 }
                 Stmt::While { body, .. }
                 | Stmt::DoWhile { body, .. }
-                | Stmt::For { body, .. }
-                | Stmt::ForIn { body, .. }
-                | Stmt::ForOf { body, .. }
                 | Stmt::Labeled { body, .. }
                 | Stmt::With { body, .. } => {
                     Self::rewrite_simple_eval_vars(std::slice::from_mut(body.as_mut()));
                 }
-                Stmt::Switch { cases, .. } => {
-                    for case in cases {
+                Stmt::For(f) => {
+                    Self::rewrite_simple_eval_vars(std::slice::from_mut(f.body.as_mut()));
+                }
+                Stmt::ForIn(fi) => {
+                    Self::rewrite_simple_eval_vars(std::slice::from_mut(fi.body.as_mut()));
+                }
+                Stmt::ForOf(fo) => {
+                    Self::rewrite_simple_eval_vars(std::slice::from_mut(fo.body.as_mut()));
+                }
+                Stmt::Switch(sw) => {
+                    for case in &mut sw.cases {
                         Self::rewrite_simple_eval_vars(&mut case.body);
                     }
                 }
@@ -4323,33 +4343,28 @@ impl Vm {
             | Stmt::With { body, .. } => {
                 Self::collect_script_var_names_stmt(body, var_out, annex_b_fns, false);
             }
-            Stmt::For { init, body, .. } => {
-                if let Some(ForInit::Vars(VarKind::Var, decls)) = init {
+            Stmt::For(f) => {
+                if let Some(ForInit::Vars(VarKind::Var, decls)) = &f.init {
                     for (pattern, _) in decls {
                         Self::collect_pattern_names(pattern, var_out);
                     }
                 }
-                Self::collect_script_var_names_stmt(body, var_out, annex_b_fns, false);
+                Self::collect_script_var_names_stmt(&f.body, var_out, annex_b_fns, false);
             }
-            Stmt::ForIn {
-                kind,
-                pattern,
-                body,
-                ..
-            }
-            | Stmt::ForOf {
-                kind,
-                pattern,
-                body,
-                ..
-            } => {
-                if *kind == Some(VarKind::Var) {
-                    Self::collect_pattern_names(pattern, var_out);
+            Stmt::ForIn(fi) => {
+                if fi.kind == Some(VarKind::Var) {
+                    Self::collect_pattern_names(&fi.pattern, var_out);
                 }
-                Self::collect_script_var_names_stmt(body, var_out, annex_b_fns, false);
+                Self::collect_script_var_names_stmt(&fi.body, var_out, annex_b_fns, false);
             }
-            Stmt::Switch { cases, .. } => {
-                for case in cases {
+            Stmt::ForOf(fo) => {
+                if fo.kind == Some(VarKind::Var) {
+                    Self::collect_pattern_names(&fo.pattern, var_out);
+                }
+                Self::collect_script_var_names_stmt(&fo.body, var_out, annex_b_fns, false);
+            }
+            Stmt::Switch(sw) => {
+                for case in &sw.cases {
                     Self::collect_script_var_names_stmts(
                         &case.body,
                         var_out,

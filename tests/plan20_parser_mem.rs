@@ -159,3 +159,17 @@ fn regex_vs_division_and_templates_parse() {
         Parser::parse_source(src).unwrap_or_else(|e| panic!("failed to parse `{src}`: {e:?}"));
     }
 }
+
+#[test]
+fn ast_expr_and_stmt_sizes_bounded() {
+    let expr_size = std::mem::size_of::<ecmar::ast::Expr>();
+    let stmt_size = std::mem::size_of::<ecmar::ast::Stmt>();
+    assert!(
+        expr_size <= 48,
+        "Expr grew too large: {expr_size} bytes (expected <= 48)"
+    );
+    assert!(
+        stmt_size <= 64,
+        "Stmt grew too large: {stmt_size} bytes (expected <= 64)"
+    );
+}
