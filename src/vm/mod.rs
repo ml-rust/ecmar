@@ -35,7 +35,10 @@ pub(crate) use script_cache::{
     ScriptCacheKind, ScriptDeclMeta,
 };
 #[cfg(feature = "jit")]
-pub(crate) use state::GcReason;
+pub(crate) use state::{
+    GcReason, MEGA_FLAG_OWN_DATA, MEGA_FLAG_WRITABLE, MEGA_PROP_CACHE_MASK, MEGA_PROP_HASH_MUL,
+    MegaPropEntry,
+};
 pub(crate) use state::lookup_regexp_results_cache_slice;
 pub(crate) use state::{
     ArrayPropBag, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch, NativeCallable,

@@ -172,6 +172,8 @@ pub struct JitContext {
     pub alloc: JitAllocState,
     /// Pointer to the VM's shared `Arc<AtomicU64>` stop word (`(turn << 1) | stop_bit`).
     pub stop_word_ptr: *const u64,
+    /// Pointer to `Vm::mega_prop_cache` (`[MegaPropEntry; MEGA_PROP_CACHE_LEN]`).
+    pub(crate) mega_prop_cache_ptr: *const crate::vm::MegaPropEntry,
 }
 
 /// Addresses that inline allocation reads and updates, shared with Rust so no
@@ -256,7 +258,7 @@ pub struct SavedJitEntry {
 impl JitContext {
     /// Allocates a persistent `JitContext` populated with VM-invariant fields.
     #[allow(clippy::too_many_arguments)]
-    pub fn new_persistent(
+    pub(crate) fn new_persistent(
         vm: *mut Vm,
         typeof_bits: [u64; 8],
         ascii_chars_ptr: *const u64,
@@ -277,6 +279,7 @@ impl JitContext {
         arena_mask: u32,
         alloc: JitAllocState,
         stop_word_ptr: *const u64,
+        mega_prop_cache_ptr: *const crate::vm::MegaPropEntry,
     ) -> Self {
         Self {
             vm,
@@ -333,6 +336,7 @@ impl JitContext {
             arena_mask,
             alloc,
             stop_word_ptr,
+            mega_prop_cache_ptr,
         }
     }
 
@@ -1637,10 +1641,22 @@ pub extern "C" fn jit_get_prop(
                     );
                 }
                 let val = res?;
-                if let Some(h) = obj.as_handle()
-                    && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
-                {
-                    vm.heap.refresh_fast_meta_if_slow(h);
+                if let Some(h) = obj.as_handle() {
+                    if h.kind() == HeapKind::Object
+                        && let crate::atom::PropertyKey::String(atom) = key
+                        && vm.realm_of_global_this(h).is_none()
+                        && let Some(o) = vm.heap.obj(h)
+                        && !o.is_dict()
+                    {
+                        let shape = o.shape();
+                        if let Some(slot_idx) = vm.shapes.lookup_key(shape, key) {
+                            let allow_writable = !o.frozen() && !o.is_prototype();
+                            vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                        }
+                    }
+                    if matches!(h.kind(), HeapKind::Object | HeapKind::Array) {
+                        vm.heap.refresh_fast_meta_if_slow(h);
+                    }
                 }
                 Ok(val.to_bits())
             })
@@ -1803,10 +1819,25 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                     return Ok(vm.get_or_alloc_ascii_char(byte)?.to_bits());
                 }
                 let val = vm.get_index(obj, key)?;
-                if let Some(h) = obj.as_handle()
-                    && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
-                {
-                    vm.heap.refresh_fast_meta_if_slow(h);
+                if let Some(h) = obj.as_handle() {
+                    if h.kind() == HeapKind::Object
+                        && let Some(kh) = key.as_handle()
+                        && kh.kind() == HeapKind::String
+                        && let Some(atom) = vm.heap.string_cached_atom(kh)
+                        && vm.realm_of_global_this(h).is_none()
+                        && let Some(o) = vm.heap.obj(h)
+                        && !o.is_dict()
+                    {
+                        let shape = o.shape();
+                        let prop_key = crate::atom::PropertyKey::String(atom);
+                        if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
+                            let allow_writable = !o.frozen() && !o.is_prototype();
+                            vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                        }
+                    }
+                    if matches!(h.kind(), HeapKind::Object | HeapKind::Array) {
+                        vm.heap.refresh_fast_meta_if_slow(h);
+                    }
                 }
                 Ok(val.to_bits())
             })
@@ -1831,13 +1862,31 @@ pub extern "C" fn jit_set_index(
         vm.with_temp_roots(&[obj, key, val], |vm| {
             vm.gc_safepoint()?;
             vm.set_index(obj, key, val)?;
-            if let Some(h) = obj.as_handle()
-                && matches!(
+            if let Some(h) = obj.as_handle() {
+                if h.kind() == HeapKind::Object
+                    && let Some(kh) = key.as_handle()
+                    && kh.kind() == HeapKind::String
+                    && vm.realm_of_global_this(h).is_none()
+                {
+                    let prop_key = vm.intern_string_handle_key(kh);
+                    if let crate::atom::PropertyKey::String(atom) = prop_key
+                        && let Some(o) = vm.heap.obj(h)
+                        && !o.is_dict()
+                        && !o.frozen()
+                        && !o.is_prototype()
+                    {
+                        let shape = o.shape();
+                        if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
+                            vm.record_mega_prop_own(shape, atom, slot_idx, true);
+                        }
+                    }
+                }
+                if matches!(
                     h.kind(),
                     HeapKind::Object | HeapKind::Array | HeapKind::TypedArray
-                )
-            {
-                vm.heap.refresh_fast_meta(h);
+                ) {
+                    vm.heap.refresh_fast_meta(h);
+                }
             }
             Ok(0)
         })

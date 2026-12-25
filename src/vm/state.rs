@@ -846,6 +846,48 @@ pub struct ConsoleEntry {
     pub message: String,
 }
 
+/// Number of slots in the VM-wide direct-mapped megamorphic property cache.
+#[cfg(feature = "jit")]
+pub(crate) const MEGA_PROP_CACHE_LEN: usize = 4096;
+/// Bitmask for indexing [`Vm::mega_prop_cache`].
+#[cfg(feature = "jit")]
+pub(crate) const MEGA_PROP_CACHE_MASK: u32 = (MEGA_PROP_CACHE_LEN as u32) - 1;
+/// Multiplicative hash constant shared between Rust and Cranelift.
+#[cfg(feature = "jit")]
+pub(crate) const MEGA_PROP_HASH_MUL: u32 = 0x9e37_79b9;
+/// Entry flag: own data property on a non-dict `HeapKind::Object`.
+#[cfg(feature = "jit")]
+pub(crate) const MEGA_FLAG_OWN_DATA: u32 = 1;
+/// Entry flag: own data property is writable and receiver is not `globalThis`.
+#[cfg(feature = "jit")]
+pub(crate) const MEGA_FLAG_WRITABLE: u32 = 2;
+
+/// Direct-mapped VM-wide cache entry mapping `(ShapeId, Atom)` to an own data slot.
+#[cfg(feature = "jit")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MegaPropEntry {
+    /// Exact full `ShapeId.0` (`0` = empty/invalid; `ShapeId::ROOT` has no properties).
+    pub(crate) shape_id: u32,
+    /// `atom.0 + 1` (`0` = empty).
+    pub(crate) atom_plus_one: u32,
+    /// Own slot index (inline if `< INLINE_PROP_SLOTS`, else overflow `slot_idx - INLINE_PROP_SLOTS`).
+    pub(crate) slot_idx: u32,
+    /// Bitmask of `MEGA_FLAG_*` flags.
+    pub(crate) flags: u32,
+}
+
+#[cfg(feature = "jit")]
+const _: () = assert!(std::mem::size_of::<MegaPropEntry>() == 16);
+
+/// Computes the direct-mapped cache index for `(shape_id, atom_plus_one)`.
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) const fn mega_prop_hash(shape_id: u32, atom_plus_one: u32) -> usize {
+    ((shape_id.wrapping_mul(MEGA_PROP_HASH_MUL)) ^ atom_plus_one) as usize
+        & (MEGA_PROP_CACHE_MASK as usize)
+}
+
 /// Runtime telemetry reported by the VM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VmStats {
@@ -1858,6 +1900,9 @@ pub struct Vm {
     pub(crate) jit_prop_exit_kind: u8,
     /// Cached `JITSTATS` env flag (zero overhead when false).
     pub(crate) jit_stats_enabled: bool,
+    /// VM-wide direct-mapped megamorphic property cache (`(shape, atom) -> own data slot`).
+    #[cfg(feature = "jit")]
+    pub(crate) mega_prop_cache: Box<[MegaPropEntry]>,
     /// Detailed per-function exit and compiled-code lifecycle stats (allocated only when `jit_stats_enabled`).
     #[cfg(feature = "jit")]
     pub(crate) jit_detail_stats: Option<Box<JitDetailStats>>,
@@ -2212,6 +2257,8 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_prop_exit_kind: 0,
             jit_stats_enabled: std::env::var_os("JITSTATS").is_some(),
+            #[cfg(feature = "jit")]
+            mega_prop_cache: vec![MegaPropEntry::default(); MEGA_PROP_CACHE_LEN].into_boxed_slice(),
             #[cfg(feature = "jit")]
             jit_detail_stats: None,
             #[cfg(feature = "jit")]
@@ -5903,6 +5950,8 @@ impl Vm {
         if hit_scalar {
             self.cur_realm.scalar_repl_cell.bump();
         }
+        #[cfg(feature = "jit")]
+        self.clear_mega_prop_cache();
         self.bump_for_in_proto_ver();
     }
 
@@ -10065,6 +10114,48 @@ impl Vm {
             return Cow::Borrowed(format_symbol_key_stack(sym.id, buf));
         }
         Cow::Owned(self.format_value(key))
+    }
+
+    /// Records an own data property on a non-dict `HeapKind::Object` in `mega_prop_cache`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_mega_prop_own(
+        &mut self,
+        shape: ShapeId,
+        atom: crate::atom::Atom,
+        slot_idx: u32,
+        allow_writable: bool,
+    ) {
+        if shape.0 == 0 || atom.0 == u32::MAX {
+            return;
+        }
+        let attrs = self.shapes.slot_attrs(shape, slot_idx);
+        if attrs.is_accessor() {
+            return;
+        }
+        let atom_plus_one = atom.0 + 1;
+        let flags = MEGA_FLAG_OWN_DATA
+            | if allow_writable && attrs.writable() {
+                MEGA_FLAG_WRITABLE
+            } else {
+                0
+            };
+        let idx = mega_prop_hash(shape.0, atom_plus_one);
+        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+            *entry = MegaPropEntry {
+                shape_id: shape.0,
+                atom_plus_one,
+                slot_idx,
+                flags,
+            };
+        }
+    }
+
+    /// Clears all entries in `mega_prop_cache`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn clear_mega_prop_cache(&mut self) {
+        self.mega_prop_cache.fill(MegaPropEntry::default());
     }
 
     /// Looks up the [`PropertyKey`] of a `HeapKind::String` handle without interning,

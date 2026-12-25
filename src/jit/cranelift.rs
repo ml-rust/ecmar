@@ -6582,6 +6582,300 @@ fn emit_arena_write_barrier(
     builder.switch_to_block(done_wb_blk);
 }
 
+/// Probes the VM-wide direct-mapped megamorphic property cache for an own data property
+/// on an already-validated non-dict `HeapKind::Object` with `(hdr_ptr, shape_i32)`.
+///
+/// Branches to `slow_block` on cache miss or out-of-bounds overflow slot.
+/// Returns the loaded `JsValue` bits in the continuation block.
+fn emit_mega_prop_get(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    hdr_ptr: Value,
+    shape_i32: Value,
+    atom_plus_one_i32: Value,
+    slow_block: Block,
+) -> Value {
+    let base_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, mega_prop_cache_ptr) as i32,
+    );
+    let base_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, base_ptr, 0);
+    let shape_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, shape_i32, 0);
+    let atom_nz = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, atom_plus_one_i32, 0);
+    let pre_ok = builder.ins().band(base_ok, shape_nz);
+    let pre_ok = builder.ins().band(pre_ok, atom_nz);
+    let probe_blk = builder.create_block();
+    builder.ins().brif(pre_ok, probe_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(probe_blk);
+    let hash_mul = builder
+        .ins()
+        .iconst(types::I32, i64::from(crate::vm::MEGA_PROP_HASH_MUL));
+    let h1 = builder.ins().imul(shape_i32, hash_mul);
+    let h2 = builder.ins().bxor(h1, atom_plus_one_i32);
+    let idx_i32 = builder
+        .ins()
+        .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+    let idx_ptr = if state.ptr_ty == types::I32 {
+        idx_i32
+    } else {
+        builder.ins().uextend(state.ptr_ty, idx_i32)
+    };
+    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 4);
+    let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
+
+    let cached_shape = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 0);
+    let cached_atom = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 4);
+    let slot_idx = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
+    let flags = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 12);
+
+    let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, shape_i32);
+    let at_ok = builder
+        .ins()
+        .icmp(IntCC::Equal, cached_atom, atom_plus_one_i32);
+    let fl_bit = builder
+        .ins()
+        .band_imm_s(flags, i64::from(crate::vm::MEGA_FLAG_OWN_DATA));
+    let fl_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, fl_bit, 0);
+    let hit_ok = builder.ins().band(sh_ok, at_ok);
+    let hit_ok = builder.ins().band(hit_ok, fl_ok);
+
+    let load_blk = builder.create_block();
+    builder.ins().brif(hit_ok, load_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(load_blk);
+    let is_inline = builder.ins().icmp_imm_s(
+        IntCC::UnsignedLessThan,
+        slot_idx,
+        INLINE_PROP_SLOTS as i64,
+    );
+    let inline_blk = builder.create_block();
+    let ov_check_blk = builder.create_block();
+    let ov_hdr_blk = builder.create_block();
+    let ov_load_blk = builder.create_block();
+    let join_blk = builder.create_block();
+    let loaded_param = builder.append_block_param(join_blk, types::I64);
+    builder
+        .ins()
+        .brif(is_inline, inline_blk, &[], ov_check_blk, &[]);
+
+    // Inline slot: *(u64*)(hdr_ptr + 16 + slot_idx * 8)
+    builder.switch_to_block(inline_blk);
+    let in_idx_ptr = if state.ptr_ty == types::I32 {
+        slot_idx
+    } else {
+        builder.ins().uextend(state.ptr_ty, slot_idx)
+    };
+    let in_off = builder.ins().ishl_imm_s(in_idx_ptr, 3);
+    let in_addr = builder.ins().iadd(hdr_ptr, in_off);
+    let in_val = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), in_addr, 16);
+    builder.ins().jump(join_blk, &[BlockArg::Value(in_val)]);
+
+    // Overflow slot: ov = *(u32*)(hdr_ptr + 12); check ov != 0 && ov_idx < ov_len
+    builder.switch_to_block(ov_check_blk);
+    let ov = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), hdr_ptr, 12);
+    let ov_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, ov, 0);
+    builder.ins().brif(ov_nz, ov_hdr_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(ov_hdr_blk);
+    let ov_hdr = emit_arena_hdr(builder, state, ov);
+    let ov_len = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), ov_hdr, 16);
+    let inline_cnt = builder.ins().iconst(types::I32, INLINE_PROP_SLOTS as i64);
+    let ov_idx = builder.ins().isub(slot_idx, inline_cnt);
+    let ov_in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, ov_idx, ov_len);
+    builder
+        .ins()
+        .brif(ov_in_bounds, ov_load_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(ov_load_blk);
+    let ov_idx_ptr = if state.ptr_ty == types::I32 {
+        ov_idx
+    } else {
+        builder.ins().uextend(state.ptr_ty, ov_idx)
+    };
+    let ov_off = builder.ins().ishl_imm_s(ov_idx_ptr, 3);
+    let ov_addr = builder.ins().iadd(ov_hdr, ov_off);
+    let ov_val = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), ov_addr, 24);
+    builder.ins().jump(join_blk, &[BlockArg::Value(ov_val)]);
+
+    builder.switch_to_block(join_blk);
+    loaded_param
+}
+
+/// Probes the VM-wide direct-mapped megamorphic property cache for a writable own data
+/// property on an already-validated non-dict, non-frozen, non-prototype `HeapKind::Object`.
+///
+/// Branches to `slow_block` on `globalThis`, cache miss, or out-of-bounds overflow slot.
+/// Emits the sticky-mark write barrier on the cell owning the target slot (inline or
+/// overflow) and jumps to `done_block` on hit.
+#[allow(clippy::too_many_arguments)]
+fn emit_mega_prop_set(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    obj_v: Value,
+    cell_off: Value,
+    hdr_ptr: Value,
+    shape_i32: Value,
+    atom_plus_one_i32: Value,
+    new_val: Value,
+    slow_block: Block,
+    done_block: Block,
+) {
+    let global_this = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_this_bits) as i32,
+    );
+    let not_global = builder.ins().icmp(IntCC::NotEqual, obj_v, global_this);
+    let base_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, mega_prop_cache_ptr) as i32,
+    );
+    let base_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, base_ptr, 0);
+    let shape_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, shape_i32, 0);
+    let atom_nz = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, atom_plus_one_i32, 0);
+    let pre_ok = builder.ins().band(not_global, base_ok);
+    let pre_ok = builder.ins().band(pre_ok, shape_nz);
+    let pre_ok = builder.ins().band(pre_ok, atom_nz);
+    let probe_blk = builder.create_block();
+    builder.ins().brif(pre_ok, probe_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(probe_blk);
+    let hash_mul = builder
+        .ins()
+        .iconst(types::I32, i64::from(crate::vm::MEGA_PROP_HASH_MUL));
+    let h1 = builder.ins().imul(shape_i32, hash_mul);
+    let h2 = builder.ins().bxor(h1, atom_plus_one_i32);
+    let idx_i32 = builder
+        .ins()
+        .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+    let idx_ptr = if state.ptr_ty == types::I32 {
+        idx_i32
+    } else {
+        builder.ins().uextend(state.ptr_ty, idx_i32)
+    };
+    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 4);
+    let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
+
+    let cached_shape = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 0);
+    let cached_atom = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 4);
+    let slot_idx = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
+    let flags = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 12);
+
+    let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, shape_i32);
+    let at_ok = builder
+        .ins()
+        .icmp(IntCC::Equal, cached_atom, atom_plus_one_i32);
+    let want_flags = crate::vm::MEGA_FLAG_OWN_DATA | crate::vm::MEGA_FLAG_WRITABLE;
+    let fl_bits = builder.ins().band_imm_s(flags, i64::from(want_flags));
+    let fl_ok = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, fl_bits, i64::from(want_flags));
+    let hit_ok = builder.ins().band(sh_ok, at_ok);
+    let hit_ok = builder.ins().band(hit_ok, fl_ok);
+
+    let store_blk = builder.create_block();
+    builder.ins().brif(hit_ok, store_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(store_blk);
+    let is_inline = builder.ins().icmp_imm_s(
+        IntCC::UnsignedLessThan,
+        slot_idx,
+        INLINE_PROP_SLOTS as i64,
+    );
+    let inline_blk = builder.create_block();
+    let ov_check_blk = builder.create_block();
+    let ov_hdr_blk = builder.create_block();
+    let ov_store_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(is_inline, inline_blk, &[], ov_check_blk, &[]);
+
+    // Inline slot store + write barrier on object cell.
+    builder.switch_to_block(inline_blk);
+    let in_idx_ptr = if state.ptr_ty == types::I32 {
+        slot_idx
+    } else {
+        builder.ins().uextend(state.ptr_ty, slot_idx)
+    };
+    let in_off = builder.ins().ishl_imm_s(in_idx_ptr, 3);
+    let in_addr = builder.ins().iadd(hdr_ptr, in_off);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), new_val, in_addr, 16);
+    emit_arena_write_barrier(builder, state, cell_off, hdr_ptr, new_val);
+    state.bump_ic_hit(builder);
+    builder.ins().jump(done_block, &[]);
+
+    // Overflow slot store + write barrier on overflow KIND_SLOTS cell.
+    builder.switch_to_block(ov_check_blk);
+    let ov = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), hdr_ptr, 12);
+    let ov_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, ov, 0);
+    builder.ins().brif(ov_nz, ov_hdr_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(ov_hdr_blk);
+    let ov_hdr = emit_arena_hdr(builder, state, ov);
+    let ov_len = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), ov_hdr, 16);
+    let inline_cnt = builder.ins().iconst(types::I32, INLINE_PROP_SLOTS as i64);
+    let ov_idx = builder.ins().isub(slot_idx, inline_cnt);
+    let ov_in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, ov_idx, ov_len);
+    builder
+        .ins()
+        .brif(ov_in_bounds, ov_store_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(ov_store_blk);
+    let ov_idx_ptr = if state.ptr_ty == types::I32 {
+        ov_idx
+    } else {
+        builder.ins().uextend(state.ptr_ty, ov_idx)
+    };
+    let ov_off = builder.ins().ishl_imm_s(ov_idx_ptr, 3);
+    let ov_addr = builder.ins().iadd(ov_hdr, ov_off);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), new_val, ov_addr, 24);
+    emit_arena_write_barrier(builder, state, ov, ov_hdr, new_val);
+    state.bump_ic_hit(builder);
+    builder.ins().jump(done_block, &[]);
+}
+
 /// Returns `true` if `proto` is a small, forward-only, side-effect-free leaf function
 /// eligible for speculative inline expansion inside a caller.
 fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
@@ -10228,6 +10522,52 @@ fn emit_get_prop(
     }
 
     if !is_length && !is_prototype && ic_entries.is_empty() && !has_any_proto {
+        let mega_atom = match state.proto.const_keys.get(name_idx as usize) {
+            Some(Some(crate::atom::PropertyKey::String(atom))) if atom.0 < u32::MAX => {
+                Some(atom.0 + 1)
+            }
+            _ => None,
+        };
+        if let Some(atom_plus_one) = mega_atom {
+            let slow_block = builder.create_block();
+            builder.set_cold_block(slow_block);
+            let done_block = builder.create_block();
+            let res_param = builder.append_block_param(done_block, types::I64);
+            let (_cell_off, obj_hdr, obj_shape) = emit_arena_object_hdr(
+                builder,
+                state,
+                obj_v,
+                slow_block,
+                crate::gc::header::CellFlags::DICT_MODE.bits(),
+            );
+            let atom_v = builder.ins().iconst(types::I32, i64::from(atom_plus_one));
+            let hit_val =
+                emit_mega_prop_get(builder, state, obj_hdr, obj_shape, atom_v, slow_block);
+            state.bump_ic_hit(builder);
+            builder.ins().jump(done_block, &[BlockArg::Value(hit_val)]);
+
+            builder.switch_to_block(slow_block);
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
+            let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
+            let inst = builder.ins().call_indirect(
+                state.sigs.get_prop,
+                fn_ptr,
+                &[state.ctx_ptr, obj_v, name_v, ic_v],
+            );
+            let slow_val = *builder.inst_results(inst).first()?;
+            state.reload_fuel(builder);
+            state.check_helper_error_flushed(builder, pc + 1);
+            state.reload_fast_meta(builder);
+            builder.ins().jump(done_block, &[BlockArg::Value(slow_val)]);
+
+            builder.switch_to_block(done_block);
+            state.clear_shape_facts();
+            state.write_reg(builder, dst, res_param, pc + 1)?;
+            return Some(false);
+        }
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
@@ -11701,6 +12041,29 @@ fn emit_get_prop(
     }
 
     builder.switch_to_block(slow_block);
+    if !is_length
+        && !is_prototype
+        && let Some(Some(crate::atom::PropertyKey::String(atom))) =
+            state.proto.const_keys.get(name_idx as usize)
+        && atom.0 < u32::MAX
+    {
+        let mega_miss_blk = builder.create_block();
+        builder.set_cold_block(mega_miss_blk);
+        let (_cell_off, obj_hdr, obj_shape) = emit_arena_object_hdr(
+            builder,
+            state,
+            obj_v,
+            mega_miss_blk,
+            crate::gc::header::CellFlags::DICT_MODE.bits(),
+        );
+        let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
+        let mega_val =
+            emit_mega_prop_get(builder, state, obj_hdr, obj_shape, atom_v, mega_miss_blk);
+        state.bump_ic_hit(builder);
+        builder.def_var(state.tmp_i64, mega_val);
+        builder.ins().jump(done_block, &[]);
+        builder.switch_to_block(mega_miss_blk);
+    }
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
@@ -13835,6 +14198,35 @@ fn emit_get_index(
     }
 
     builder.switch_to_block(slow_block);
+    if !use_local_f64 {
+        let mega_miss_blk = builder.create_block();
+        builder.set_cold_block(mega_miss_blk);
+        let (_obj_cell, obj_hdr, obj_shape) = emit_arena_object_hdr(
+            builder,
+            state,
+            obj_v,
+            mega_miss_blk,
+            crate::gc::header::CellFlags::DICT_MODE.bits(),
+        );
+        let (_key_cell, key_hdr) =
+            emit_arena_kind_hdr(builder, state, key_v, STRING_HANDLE_PREFIX, mega_miss_blk);
+        let atom_plus_one =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), key_hdr, 8);
+        let mega_val = emit_mega_prop_get(
+            builder,
+            state,
+            obj_hdr,
+            obj_shape,
+            atom_plus_one,
+            mega_miss_blk,
+        );
+        state.bump_ic_hit(builder);
+        builder.def_var(state.tmp_i64, mega_val);
+        builder.ins().jump(done_block, &[]);
+        builder.switch_to_block(mega_miss_blk);
+    }
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_index));
@@ -14568,6 +14960,35 @@ fn emit_set_index(
         Some(v) => v,
         None => state.read_reg(builder, val, pc)?,
     };
+    {
+        let mega_miss_blk = builder.create_block();
+        builder.set_cold_block(mega_miss_blk);
+        let forbidden = crate::gc::header::CellFlags::DICT_MODE
+            .with(crate::gc::header::CellFlags::FROZEN)
+            .with(crate::gc::header::CellFlags::IS_PROTOTYPE)
+            .bits();
+        let (obj_cell, obj_hdr, obj_shape) =
+            emit_arena_object_hdr(builder, state, obj_v, mega_miss_blk, forbidden);
+        let (_key_cell, key_hdr) =
+            emit_arena_kind_hdr(builder, state, key_v, STRING_HANDLE_PREFIX, mega_miss_blk);
+        let atom_plus_one =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), key_hdr, 8);
+        emit_mega_prop_set(
+            builder,
+            state,
+            obj_v,
+            obj_cell,
+            obj_hdr,
+            obj_shape,
+            atom_plus_one,
+            val_v,
+            mega_miss_blk,
+            done_block,
+        );
+        builder.switch_to_block(mega_miss_blk);
+    }
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_index));
@@ -18305,6 +18726,7 @@ mod tests {
             arena_mask: 0,
             alloc: crate::jit::runtime::JitAllocState::DISABLED,
             stop_word_ptr,
+            mega_prop_cache_ptr: std::ptr::null(),
         };
         let outcome = compiled.execute(&mut ctx);
         (vm, outcome)
@@ -18775,6 +19197,7 @@ mod tests {
             arena_mask,
             alloc,
             stop_word_ptr,
+            mega_prop_cache_ptr: std::ptr::null(),
         };
         let outcome = compiled.execute(&mut ctx);
         vm.pop_frame();

@@ -308,3 +308,134 @@ fn keys_repro_sums_match_node() -> EcmaResult<()> {
         "19500,19500,1000,19500",
     )
 }
+
+#[test]
+fn mega_prop_40_shapes_inline_and_overflow_read() -> EcmaResult<()> {
+    assert_eval_str(
+        r#"
+        var objs = [];
+        var expected = 0;
+        for (var i = 0; i < 40; i++) {
+            var o = {};
+            var pad = i % 10;
+            for (var p = 0; p < pad; p++) {
+                o["p" + i + "_" + p] = p;
+            }
+            o.v = i + 1;
+            objs.push(o);
+            expected += i + 1;
+        }
+        function sumV(arr) {
+            var s = 0;
+            for (var i = 0; i < arr.length; i++) s += arr[i].v;
+            return s;
+        }
+        var total = 0;
+        for (var r = 0; r < 200; r++) total += sumV(objs);
+        String(total === expected * 200);
+        "#,
+        "true",
+    )
+}
+
+#[test]
+fn mega_prop_index_read_write_overflow_and_write_barrier() -> EcmaResult<()> {
+    assert_eval_str(
+        r#"
+        var o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+        var keys = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        function bump(obj, ks, iter) {
+            for (var i = 0; i < ks.length; i++) {
+                var k = ks[i];
+                var prev = obj[k];
+                var next = typeof prev === "number" ? prev + 1 : prev.n + 1;
+                if (iter % 10 === 0) {
+                    obj[k] = { n: next, tag: "iter_" + iter };
+                } else {
+                    obj[k] = next;
+                }
+            }
+        }
+        for (var j = 0; j < 200; j++) {
+            bump(o, keys, j);
+            if (j % 25 === 0) {
+                var trash = [];
+                for (var t = 0; t < 200; t++) trash.push({ x: t, y: "s" + t });
+            }
+        }
+        var out = [];
+        for (var i = 0; i < keys.length; i++) {
+            var v = o[keys[i]];
+            out.push(typeof v === "number" ? v : v.n);
+        }
+        out.join(",");
+        "#,
+        "201,202,203,204,205,206,207,208",
+    )
+}
+
+#[test]
+fn mega_prop_guards_readonly_accessor_global_dict_and_delete() -> EcmaResult<()> {
+    assert_eval_str(
+        r#"
+        "use strict";
+        // 1. Non-writable property must never be overwritten via mega_prop_cache.
+        var ro = { x: 1 };
+        Object.defineProperty(ro, "x", { value: 42, writable: false, enumerable: true, configurable: false });
+        function writeKey(o, k, v) { o[k] = v; }
+        var roErr = 0;
+        var roKey = "x";
+        for (var i = 0; i < 60; i++) {
+            try { writeKey(ro, roKey, i); } catch (e) { roErr++; }
+        }
+
+        // 2. Accessor property must invoke getter/setter, never raw slot load/store.
+        var accLog = 0;
+        var acc = { _v: 10 };
+        Object.defineProperty(acc, "x", {
+            get: function () { accLog++; return this._v; },
+            set: function (v) { accLog += 10; this._v = v; },
+            enumerable: true,
+            configurable: true
+        });
+        function readKey(o, k) { return o[k]; }
+        var accSum = 0;
+        for (var i = 0; i < 60; i++) {
+            accSum += readKey(acc, roKey);
+            writeKey(acc, roKey, 10 + (i % 2));
+        }
+
+        // 3. globalThis writes must remain visible as global bindings.
+        globalThis.megaGlobal = 1;
+        var gKey = "megaGlobal";
+        for (var i = 0; i < 60; i++) {
+            writeKey(globalThis, gKey, i);
+        }
+        var gOk = (megaGlobal === 59 && readKey(globalThis, gKey) === 59);
+
+        // 4. Frozen object sharing shape must reject writes.
+        var f1 = { m: 1, n: 2 };
+        var f2 = { m: 1, n: 2 };
+        Object.freeze(f2);
+        var mKey = "m";
+        var fErr = 0;
+        for (var i = 0; i < 60; i++) {
+            writeKey(f1, mKey, i);
+            try { writeKey(f2, mKey, i); } catch (e) { fErr++; }
+        }
+
+        // 5. Delete and re-add (dict mode) must stay accurate.
+        var d = { p: 1, q: 2, r: 3 };
+        delete d.p;
+        d.p = 99;
+        var pKey = "p";
+        var dSum = 0;
+        for (var i = 0; i < 60; i++) {
+            dSum += readKey(d, pKey);
+        }
+
+        [ro.x, roErr, accLog, accSum, gOk, f1.m, f2.m, fErr, dSum].join(",");
+        "#,
+        "42,60,660,629,true,59,1,60,5940",
+    )
+}

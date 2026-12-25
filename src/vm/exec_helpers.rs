@@ -7147,6 +7147,7 @@ impl Vm {
             .heap
             .jit_alloc_state(self.cur_realm.object_proto, self.cur_realm.array_proto);
         let stop_word_ptr = self.stop_word_ptr();
+        let mega_prop_cache_ptr = self.mega_prop_cache.as_ptr();
         let mut ctx = Box::new(crate::jit::JitContext::new_persistent(
             vm_ptr,
             typeof_bits,
@@ -7167,6 +7168,7 @@ impl Vm {
             arena_mask,
             alloc,
             stop_word_ptr,
+            mega_prop_cache_ptr,
         ));
         ctx.realm_index = self.current_realm.index();
         ctx.string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
@@ -7270,6 +7272,7 @@ impl Vm {
                 .jit_ctx
                 .as_deref()
                 .is_some_and(|c| c.vm.cast_const() != vm_ptr_check || c.realm_index != realm_index);
+        let mega_prop_cache_ptr = self.mega_prop_cache.as_ptr();
         let outer_ptrs = if need_vm_init {
             let string_proto_ver_ptr = self
                 .string_proto_cell()
@@ -7308,6 +7311,7 @@ impl Vm {
         } else {
             None
         };
+        ctx.mega_prop_cache_ptr = mega_prop_cache_ptr;
         if let Some((
             global_epoch_ptr,
             scalar_repl_ver_ptr,
@@ -8042,6 +8046,7 @@ impl Vm {
             arena_mask,
             alloc,
             stop_word_ptr,
+            mega_prop_cache_ptr: self.mega_prop_cache.as_ptr(),
         };
         let last_gc_runs = self.heap.gc_runs();
         let last_reg_stack_cap = self.reg_stack.capacity();
