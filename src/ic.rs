@@ -556,6 +556,15 @@ impl PropertyIc {
         &self.transitions
     }
 
+    /// Returns the total number of cached shape entries across data, proto, setter, and transition slots.
+    #[inline]
+    pub fn shape_count(&self) -> usize {
+        self.len as usize
+            + self.proto_count as usize
+            + self.setter_count as usize
+            + self.transition_count as usize
+    }
+
     /// Returns the number of populated shape-transition cache entries.
     #[inline]
     pub const fn transition_count(&self) -> usize {

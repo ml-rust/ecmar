@@ -7,7 +7,8 @@ use crate::property::{HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
 use crate::vm::{
-    ConsoleEntry, HostFn, HostMethodFn, OptFnCodeSize, RealmId, Vm, VmConfig, VmStats,
+    ConsoleEntry, HostFn, HostMethodFn, JitDetailStatsSnapshot, OptFnCodeSize, RealmId, Vm,
+    VmConfig, VmStats,
 };
 pub use crate::vm::{FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec};
 
@@ -490,6 +491,30 @@ impl Realm {
     #[inline]
     pub fn largest_optimized_fns(&self, limit: usize) -> Vec<OptFnCodeSize> {
         self.vm.largest_optimized_fns(limit)
+    }
+
+    /// Returns whether detailed `JITSTATS=1` telemetry collection is enabled.
+    #[inline]
+    pub fn jit_stats_enabled(&self) -> bool {
+        self.vm.jit_stats_enabled()
+    }
+
+    /// Enables or disables detailed `JITSTATS` telemetry collection on this realm.
+    #[inline]
+    pub fn set_jit_stats_enabled(&mut self, enabled: bool) {
+        self.vm.set_jit_stats_enabled(enabled);
+    }
+
+    /// Returns a snapshot of detailed `JITSTATS=1` telemetry, if enabled.
+    #[inline]
+    pub fn jit_detail_stats_snapshot(&self) -> Option<JitDetailStatsSnapshot> {
+        self.vm.jit_detail_stats_snapshot()
+    }
+
+    /// Formats the detailed `JITSTATS=1` summary report, if enabled.
+    #[inline]
+    pub fn format_jit_detail_stats(&self) -> Option<String> {
+        self.vm.format_jit_detail_stats()
     }
 
     /// Returns the number of dead function IDs currently pinned because live or retired

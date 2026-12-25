@@ -4937,6 +4937,7 @@ impl Vm {
                     if self.jit_table.len() <= idx {
                         self.jit_table.resize_with(idx + 1, || None);
                     }
+                    let mut bg_installed_stats = None;
                     if let Some(slot) = self.jit_table.get_mut(idx) {
                         let new_tier = if res.optimize {
                             JitCodeTier::CraneliftSpeed
@@ -4947,6 +4948,17 @@ impl Vm {
                         if let Some(entry) = slot.as_mut() {
                             let failed = installed.is_none();
                             if let Some(new_fn) = installed {
+                                let new_bytes = new_fn.code_size();
+                                let replace_reason = if res.optimize {
+                                    crate::vm::ReplaceReason::Tier2Upgrade
+                                } else {
+                                    crate::vm::ReplaceReason::Superseded
+                                };
+                                let kind = if res.optimize {
+                                    crate::vm::CompiledCodeKind::Tier2
+                                } else {
+                                    crate::vm::CompiledCodeKind::Tier1
+                                };
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
                                     Some(new_fn),
@@ -4956,6 +4968,9 @@ impl Vm {
                                 entry.tier = new_tier;
                                 entry.last_used_epoch = self.code_age_epoch;
                                 entry.no_room_cleanup_epoch = None;
+                                if self.jit_stats_enabled {
+                                    bg_installed_stats = Some((kind, new_bytes, replace_reason));
+                                }
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -4976,6 +4991,7 @@ impl Vm {
                             } else {
                                 0
                             };
+                            let installed_bytes = installed.as_ref().map(|f| f.code_size());
                             *slot = Some(JitTableEntry {
                                 compiled: installed,
                                 tier: new_tier,
@@ -4992,7 +5008,27 @@ impl Vm {
                                 no_room_cleanup_epoch: None,
                                 baseline_unsupported: false,
                             });
+                            if self.jit_stats_enabled
+                                && let Some(new_bytes) = installed_bytes
+                            {
+                                let kind = if res.optimize {
+                                    crate::vm::CompiledCodeKind::Tier2
+                                } else {
+                                    crate::vm::CompiledCodeKind::Tier1
+                                };
+                                bg_installed_stats =
+                                    Some((kind, new_bytes, crate::vm::ReplaceReason::Superseded));
+                            }
                         }
+                    }
+                    if let Some((kind, new_bytes, replace_reason)) = bg_installed_stats {
+                        self.record_jit_compile_install(
+                            proto_id,
+                            kind,
+                            res.compile_ns,
+                            new_bytes,
+                            replace_reason,
+                        );
                     }
                     self.update_direct_call_target(proto_id);
                 }
@@ -5395,9 +5431,20 @@ impl Vm {
                             self.stats.jit_fg_cranelift_compiles.saturating_add(1);
                         let compiled = match outcome {
                             crate::jit::CompileOutcome::Compiled(f) => {
-                                self.record_cranelift_code_size(op_count, f.code_size());
+                                let code_size = f.code_size();
+                                self.record_cranelift_code_size(op_count, code_size);
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier1_compiles += 1;
+                                if self.jit_stats_enabled {
+                                    self.record_jit_osr_install(
+                                        proto_id,
+                                        target,
+                                        Some(boxed.clone()),
+                                        fg_ns,
+                                        code_size,
+                                        crate::vm::ReplaceReason::Superseded,
+                                    );
+                                }
                                 Some(f)
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -5494,7 +5541,8 @@ impl Vm {
                         self.record_sync_tier2_ns(fg_ns);
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
-                                self.record_cranelift_code_size(op_count, new_fn.code_size());
+                                let code_size = new_fn.code_size();
+                                self.record_cranelift_code_size(op_count, code_size);
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier2_compiles += 1;
                                 let jit_active =
@@ -5510,6 +5558,16 @@ impl Vm {
                                     entry.optimized = true;
                                     entry.last_used_epoch = self.code_age_epoch;
                                     entry.no_room_cleanup_epoch = None;
+                                }
+                                if self.jit_stats_enabled {
+                                    self.record_jit_osr_install(
+                                        proto_id,
+                                        target,
+                                        Some(boxed.clone()),
+                                        fg_ns,
+                                        code_size,
+                                        crate::vm::ReplaceReason::Tier2Upgrade,
+                                    );
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -5632,6 +5690,9 @@ impl Vm {
             let is_unopt = !entry.optimized;
             if is_unopt {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
+            }
+            if self.jit_stats_enabled {
+                self.record_jit_osr_run(proto_id, target, Some(&boxed));
             }
             (compiled, is_unopt)
         } else {
@@ -5874,9 +5935,20 @@ impl Vm {
                             self.stats.jit_fg_cranelift_compiles.saturating_add(1);
                         let compiled = match outcome {
                             crate::jit::CompileOutcome::Compiled(f) => {
-                                self.record_cranelift_code_size(op_count, f.code_size());
+                                let code_size = f.code_size();
+                                self.record_cranelift_code_size(op_count, code_size);
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier1_compiles += 1;
+                                if self.jit_stats_enabled {
+                                    self.record_jit_osr_install(
+                                        proto_id,
+                                        target,
+                                        None,
+                                        fg_ns,
+                                        code_size,
+                                        crate::vm::ReplaceReason::Superseded,
+                                    );
+                                }
                                 Some(f)
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -6110,6 +6182,9 @@ impl Vm {
             let is_unopt = !entry.optimized;
             if is_unopt {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
+            }
+            if self.jit_stats_enabled {
+                self.record_jit_osr_run(proto_id, target, None);
             }
             (compiled, is_unopt)
         };
@@ -6546,10 +6621,8 @@ impl Vm {
             Some(&mut self.code_arena),
         )
         .map(std::sync::Arc::new);
-        self.stats.jit_compile_ns = self
-            .stats
-            .jit_compile_ns
-            .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let baseline_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.stats.jit_compile_ns = self.stats.jit_compile_ns.saturating_add(baseline_ns);
         let compiled = match outcome {
             crate::jit::CompileOutcome::Compiled(c) => c,
             crate::jit::CompileOutcome::NoRoom => {
@@ -6590,6 +6663,15 @@ impl Vm {
         self.heap.enable_fast_meta();
         self.stats.native_jit_compilations += 1;
         self.stats.jit_baseline_compiles += 1;
+        if self.jit_stats_enabled {
+            self.record_jit_compile_install(
+                proto_id,
+                crate::vm::CompiledCodeKind::Baseline,
+                baseline_ns,
+                code_size,
+                crate::vm::ReplaceReason::Superseded,
+            );
+        }
         if self.jit_table.len() <= idx {
             self.jit_table.resize_with(idx + 1, || None);
         }
@@ -6804,8 +6886,10 @@ impl Vm {
                 }
             };
             let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
+            let mut fg_installed_stats = None;
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
                 if let Some(new_fn) = recompiled {
+                    let new_bytes = new_fn.code_size();
                     Self::replace_jit_compiled(
                         &mut entry.compiled,
                         Some(new_fn),
@@ -6821,6 +6905,19 @@ impl Vm {
                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                     entry.last_used_epoch = self.code_age_epoch;
                     entry.no_room_cleanup_epoch = None;
+                    if self.jit_stats_enabled {
+                        let kind = if optimize {
+                            crate::vm::CompiledCodeKind::Tier2
+                        } else {
+                            crate::vm::CompiledCodeKind::Tier1
+                        };
+                        let replace_reason = if optimize {
+                            crate::vm::ReplaceReason::Tier2Upgrade
+                        } else {
+                            crate::vm::ReplaceReason::Superseded
+                        };
+                        fg_installed_stats = Some((kind, new_bytes, replace_reason));
+                    }
                 } else {
                     entry.optimized = true;
                     entry.recompile_count = max_recompiles;
@@ -6829,6 +6926,15 @@ impl Vm {
                     }
                 }
                 entry.compiled_ic_epoch = proto_ic_epoch;
+            }
+            if let Some((kind, new_bytes, replace_reason)) = fg_installed_stats {
+                self.record_jit_compile_install(
+                    proto_id,
+                    kind,
+                    elapsed_ns,
+                    new_bytes,
+                    replace_reason,
+                );
             }
             self.update_direct_call_target(proto_id);
             return;
@@ -6889,10 +6995,20 @@ impl Vm {
             self.stats.jit_fg_cranelift_compiles.saturating_add(1);
         let compiled = match outcome {
             crate::jit::CompileOutcome::Compiled(c) => {
-                self.record_cranelift_code_size(op_count, c.code_size());
+                let code_size = c.code_size();
+                self.record_cranelift_code_size(op_count, code_size);
                 self.heap.enable_fast_meta();
                 self.stats.native_jit_compilations += 1;
                 self.stats.jit_tier1_compiles += 1;
+                if self.jit_stats_enabled {
+                    self.record_jit_compile_install(
+                        proto_id,
+                        crate::vm::CompiledCodeKind::Tier1,
+                        fg_ns,
+                        code_size,
+                        crate::vm::ReplaceReason::Superseded,
+                    );
+                }
                 Some(c)
             }
             crate::jit::CompileOutcome::NoRoom => {
@@ -7447,6 +7563,9 @@ impl Vm {
             })?;
         if !was_used {
             self.update_direct_call_target(proto_id);
+        }
+        if self.jit_stats_enabled {
+            self.record_jit_fn_run(proto_id);
         }
         let rest_val = if has_rest {
             let rest_slice = args.get(param_count..).unwrap_or(&[]);

@@ -2758,7 +2758,14 @@ fn add_vm_stats(acc: &mut VmStats, s: VmStats) {
     acc.jit_exit_call_native += s.jit_exit_call_native;
     acc.jit_exit_call_bound += s.jit_exit_call_bound;
     acc.jit_exit_call_not_compiled += s.jit_exit_call_not_compiled;
-    acc.jit_exit_call_other += s.jit_exit_call_other;
+    acc.jit_exit_call_cold_ic += s.jit_exit_call_cold_ic;
+    acc.jit_exit_call_no_direct_target += s.jit_exit_call_no_direct_target;
+    acc.jit_exit_call_has_try += s.jit_exit_call_has_try;
+    acc.jit_exit_call_has_rest += s.jit_exit_call_has_rest;
+    acc.jit_exit_call_uses_arguments += s.jit_exit_call_uses_arguments;
+    acc.jit_exit_call_class_ctor += s.jit_exit_call_class_ctor;
+    acc.jit_exit_call_proxy += s.jit_exit_call_proxy;
+    acc.jit_exit_call_non_callable += s.jit_exit_call_non_callable;
     acc.jit_exit_call_spread += s.jit_exit_call_spread;
     acc.jit_exit_construct_slow += s.jit_exit_construct_slow;
     acc.jit_exit_setter_public += s.jit_exit_setter_public;
@@ -3333,14 +3340,21 @@ fn main() -> Result<(), String> {
         println!();
         if std::env::var_os("JITSTATS").is_some() {
             eprintln!(
-                "JITSTATS call_exits {id}: poly={poly} call_apply={ca} native={nat} bound={bnd} not_compiled={nc} other={oth} spread={spr} construct={con} setter_pub={spub} setter_priv={spriv} getter_pub={gpub} getter_priv={gpriv} priv_meth_in={pmi} closure={clo} rest={rst} reentry={re}",
+                "JITSTATS call_exits {id}: poly={poly} call_apply={ca} native={nat} bound={bnd} not_compiled={nc} cold_ic={cic} no_direct={nd} has_try={ht} has_rest={hr} uses_args={ua} class_ctor={cc} proxy={prx} non_callable={ncl} spread={spr} construct={con} setter_pub={spub} setter_priv={spriv} getter_pub={gpub} getter_priv={gpriv} priv_meth_in={pmi} closure={clo} rest={rst} reentry={re}",
                 id = spec.id,
                 poly = stats.jit_exit_call_poly_target,
                 ca = stats.jit_exit_call_fn_call_apply,
                 nat = stats.jit_exit_call_native,
                 bnd = stats.jit_exit_call_bound,
                 nc = stats.jit_exit_call_not_compiled,
-                oth = stats.jit_exit_call_other,
+                cic = stats.jit_exit_call_cold_ic,
+                nd = stats.jit_exit_call_no_direct_target,
+                ht = stats.jit_exit_call_has_try,
+                hr = stats.jit_exit_call_has_rest,
+                ua = stats.jit_exit_call_uses_arguments,
+                cc = stats.jit_exit_call_class_ctor,
+                prx = stats.jit_exit_call_proxy,
+                ncl = stats.jit_exit_call_non_callable,
                 spr = stats.jit_exit_call_spread,
                 con = stats.jit_exit_construct_slow,
                 spub = stats.jit_exit_setter_public,

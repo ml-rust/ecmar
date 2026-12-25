@@ -349,6 +349,494 @@ impl OptFnCodeSize {
     }
 }
 
+/// Execution tier label reported in `JITSTATS` telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JitTierKind {
+    /// Bytecode interpreter.
+    Interpreter,
+    /// Baseline native JIT tier.
+    Baseline,
+    /// Cranelift optimizing JIT tier (Tier-1 or Tier-2).
+    Optimized,
+}
+
+impl JitTierKind {
+    /// Returns the short label used in `JITSTATS` output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Interpreter => "Interpreter",
+            Self::Baseline => "Baseline",
+            Self::Optimized => "Optimized",
+        }
+    }
+}
+
+/// Compiled artifact kind tracked by per-function lifecycle telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CompiledCodeKind {
+    /// Baseline whole-function or loop JIT code.
+    Baseline,
+    /// Cranelift Tier-1 (non-optimized) code.
+    Tier1,
+    /// Cranelift Tier-2 (optimized) code.
+    Tier2,
+    /// On-stack replacement loop code.
+    Osr,
+}
+
+impl CompiledCodeKind {
+    /// Returns the short label used in `JITSTATS` output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Tier1 => "tier1",
+            Self::Tier2 => "tier2",
+            Self::Osr => "osr",
+        }
+    }
+}
+
+/// Reason a compiled code artifact was replaced or evicted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReplaceReason {
+    /// Still active (or never replaced before snapshot).
+    NeverReplaced,
+    /// Upgraded to a higher optimization tier (e.g. baseline -> Tier-2).
+    Tier2Upgrade,
+    /// Evicted due to executable code cache pressure (`reclaim_code`).
+    CodePressureEvict,
+    /// Invalidated due to IC epoch change / shape or prototype mutation.
+    Invalidation,
+    /// Superseded by a recompilation of the same tier.
+    Superseded,
+    /// Dropped because the prototype or realm was reclaimed.
+    RealmDrop,
+}
+
+impl ReplaceReason {
+    /// Returns the short label used in `JITSTATS` output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NeverReplaced => "never_replaced",
+            Self::Tier2Upgrade => "tier2_upgrade",
+            Self::CodePressureEvict => "code_pressure_evict",
+            Self::Invalidation => "invalidation",
+            Self::Superseded => "superseded",
+            Self::RealmDrop => "realm_drop",
+        }
+    }
+}
+
+/// Property access kind for `JITSTATS` property-miss tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PropAccessKind {
+    /// Property load (`GetProp`).
+    Get,
+    /// Property store (`SetProp`).
+    Set,
+    /// Own property definition (`DefineOwnProp`).
+    Define,
+}
+
+impl PropAccessKind {
+    /// Returns the short label used in `JITSTATS` output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Set => "set",
+            Self::Define => "define",
+        }
+    }
+}
+
+/// Keyed access opcode kind for `JITSTATS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyedAccessOp {
+    /// Computed property read (`GetIndex`).
+    GetIndex,
+    /// Computed property write (`SetIndex`).
+    SetIndex,
+    /// Computed own-property define (`DefineOwnIndex`).
+    DefineIndex,
+}
+
+impl KeyedAccessOp {
+    /// Returns the short label used in `JITSTATS` output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GetIndex => "GetIndex",
+            Self::SetIndex => "SetIndex",
+            Self::DefineIndex => "DefineOwnIndex",
+        }
+    }
+}
+
+/// Key value classification for keyed-access telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyKind {
+    /// 32-bit signed integer key.
+    Int,
+    /// String key.
+    String,
+    /// Symbol key.
+    Symbol,
+    /// Any other key (float, object, boolean, null, undefined, bigint).
+    Other,
+}
+
+impl KeyKind {
+    /// Returns the short label used in `JITSTATS` output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Int => "int",
+            Self::String => "string",
+            Self::Symbol => "symbol",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Telemetry for compiled-caller calls to a non-compiled JS callee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UncompiledCallStat {
+    /// Number of observed exits to this `(caller, callee)` pair.
+    pub count: u64,
+    /// Most recently observed hotness counter on the callee prototype.
+    pub last_hotness: u64,
+    /// Most recently observed tier of the callee prototype.
+    pub last_tier: JitTierKind,
+}
+
+/// Telemetry for property-access IC misses from compiled code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PropMissStat {
+    /// Number of observed misses for this `(proto_id, access_kind)`.
+    pub count: u64,
+    /// Maximum number of shapes seen at the IC site on any miss.
+    pub max_shapes: usize,
+    /// Sum of shape counts seen across all misses (for average calculation).
+    pub total_shapes: u64,
+}
+
+/// Per-compiled-artifact lifecycle telemetry recorded when `JITSTATS=1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledFnLifecycle {
+    /// Monotonic identifier for this compiled artifact.
+    pub compile_id: u64,
+    /// Function prototype identifier.
+    pub proto_id: u32,
+    /// Function name, or `"<anon>"` for unnamed functions.
+    pub name: String,
+    /// Artifact tier (`Baseline`, `Tier1`, `Tier2`, or `Osr`).
+    pub tier: CompiledCodeKind,
+    /// Time spent compiling this artifact (nanoseconds).
+    pub compile_ns: u64,
+    /// Generated native machine code size (bytes).
+    pub code_bytes: usize,
+    /// Number of times this compiled artifact was entered (counted only when `JITSTATS` is enabled).
+    pub run_count: u64,
+    /// Reason this artifact was replaced or evicted (`NeverReplaced` if still active).
+    pub replaced_reason: ReplaceReason,
+}
+
+/// Snapshot of detailed `JITSTATS=1` exit and compiled-function lifecycle telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JitDetailStatsSnapshot {
+    /// Per `(caller_proto_id, callee_proto_id)` uncompiled call exits.
+    pub uncompiled_calls: std::collections::BTreeMap<(u32, u32), UncompiledCallStat>,
+    /// Per `(proto_id, op_variant_name)` unsupported-op exits through `jit_exec_single_op`.
+    pub unsupported_ops: std::collections::BTreeMap<(u32, String), u64>,
+    /// Per `(proto_id, access_kind)` property IC misses from compiled code.
+    pub prop_misses: std::collections::BTreeMap<(u32, PropAccessKind), PropMissStat>,
+    /// Per `(proto_id, op, key_kind)` keyed accesses from compiled code.
+    pub keyed_accesses: std::collections::BTreeMap<(u32, KeyedAccessOp, KeyKind), u64>,
+    /// Per `(proto_id, builtin_name)` built-in calls without a direct path.
+    pub builtin_exits: std::collections::BTreeMap<(u32, String), u64>,
+    /// Lifecycle records for every compiled artifact installed while stats were enabled.
+    pub compiled_fns: Vec<CompiledFnLifecycle>,
+    /// Total compile time across all recorded artifacts (nanoseconds).
+    pub total_compile_ns: u64,
+    /// Compile time spent on artifacts that ran fewer than 10 times (nanoseconds).
+    pub compile_time_under_10_runs_ns: u64,
+    /// Number of recorded artifacts that ran fewer than 10 times.
+    pub compiled_under_10_runs_count: usize,
+    /// Function names keyed by `proto_id` for readable reporting.
+    pub proto_names: std::collections::BTreeMap<u32, String>,
+}
+
+impl JitDetailStatsSnapshot {
+    /// Fraction `[0.0, 100.0]` of total compile time spent on code that ran fewer than 10 times.
+    pub fn under_10_runs_compile_pct(&self) -> f64 {
+        if self.total_compile_ns == 0 {
+            0.0
+        } else {
+            (self.compile_time_under_10_runs_ns as f64 / self.total_compile_ns as f64) * 100.0
+        }
+    }
+
+    fn fn_name(&self, proto_id: u32) -> &str {
+        self.proto_names
+            .get(&proto_id)
+            .map(String::as_str)
+            .unwrap_or("<anon>")
+    }
+
+    /// Formats the detailed `JITSTATS=1` summary lines.
+    pub fn format_summary(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "jit_detail: compile_time_under_10_runs: {:.2} ms / {:.2} ms ({:.1}%) ({}/{} compiled)",
+            self.compile_time_under_10_runs_ns as f64 / 1_000_000.0,
+            self.total_compile_ns as f64 / 1_000_000.0,
+            self.under_10_runs_compile_pct(),
+            self.compiled_under_10_runs_count,
+            self.compiled_fns.len(),
+        );
+        let mut top_compiled: Vec<&CompiledFnLifecycle> = self.compiled_fns.iter().collect();
+        top_compiled.sort_unstable_by(|a, b| {
+            b.compile_ns
+                .cmp(&a.compile_ns)
+                .then_with(|| a.compile_id.cmp(&b.compile_id))
+        });
+        for c in top_compiled.into_iter().take(10) {
+            let _ = writeln!(
+                out,
+                "jit_compiled proto={} name={} tier={} compile_us={:.1} code_bytes={} runs={} replaced={}",
+                c.proto_id,
+                c.name,
+                c.tier.as_str(),
+                c.compile_ns as f64 / 1_000.0,
+                c.code_bytes,
+                c.run_count,
+                c.replaced_reason.as_str(),
+            );
+        }
+        let mut top_uncompiled: Vec<(&(u32, u32), &UncompiledCallStat)> =
+            self.uncompiled_calls.iter().collect();
+        top_uncompiled.sort_unstable_by(|a, b| b.1.count.cmp(&a.1.count));
+        for ((caller, callee), st) in top_uncompiled.into_iter().take(10) {
+            let _ = writeln!(
+                out,
+                "jit_exit_uncompiled caller={}({}) callee={}({}) count={} hotness={} tier={}",
+                caller,
+                self.fn_name(*caller),
+                callee,
+                self.fn_name(*callee),
+                st.count,
+                st.last_hotness,
+                st.last_tier.as_str(),
+            );
+        }
+        let mut top_ops: Vec<(&(u32, String), &u64)> = self.unsupported_ops.iter().collect();
+        top_ops.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for ((proto_id, op_name), count) in top_ops.into_iter().take(10) {
+            let _ = writeln!(
+                out,
+                "jit_exit_unsupported_op proto={}({}) op={} count={}",
+                proto_id,
+                self.fn_name(*proto_id),
+                op_name,
+                count,
+            );
+        }
+        let mut top_prop: Vec<(&(u32, PropAccessKind), &PropMissStat)> =
+            self.prop_misses.iter().collect();
+        top_prop.sort_unstable_by(|a, b| b.1.count.cmp(&a.1.count));
+        for ((proto_id, kind), st) in top_prop.into_iter().take(10) {
+            let _ = writeln!(
+                out,
+                "jit_exit_prop_miss proto={}({}) kind={} count={} max_shapes={}",
+                proto_id,
+                self.fn_name(*proto_id),
+                kind.as_str(),
+                st.count,
+                st.max_shapes,
+            );
+        }
+        let mut top_keyed: Vec<(&(u32, KeyedAccessOp, KeyKind), &u64)> =
+            self.keyed_accesses.iter().collect();
+        top_keyed.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for ((proto_id, op, key_kind), count) in top_keyed.into_iter().take(10) {
+            let _ = writeln!(
+                out,
+                "jit_exit_keyed proto={}({}) op={} key_kind={} count={}",
+                proto_id,
+                self.fn_name(*proto_id),
+                op.as_str(),
+                key_kind.as_str(),
+                count,
+            );
+        }
+        let mut top_builtin: Vec<(&(u32, String), &u64)> = self.builtin_exits.iter().collect();
+        top_builtin.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for ((proto_id, bname), count) in top_builtin.into_iter().take(10) {
+            let _ = writeln!(
+                out,
+                "jit_exit_builtin proto={}({}) name={} count={}",
+                proto_id,
+                self.fn_name(*proto_id),
+                bname,
+                count,
+            );
+        }
+        out
+    }
+}
+
+/// Internal backing storage for `JITSTATS=1` detailed telemetry.
+#[cfg(feature = "jit")]
+#[derive(Debug, Default)]
+pub(crate) struct JitDetailStats {
+    next_compile_id: u64,
+    snapshot: JitDetailStatsSnapshot,
+    active_proto_compile: FxHashMap<u32, usize>,
+    active_osr_compile: FxHashMap<(u32, u32, Option<Box<[u16]>>), usize>,
+}
+
+#[cfg(feature = "jit")]
+impl JitDetailStats {
+    fn note_proto_name(&mut self, proto_id: u32, name: &str) {
+        self.snapshot
+            .proto_names
+            .entry(proto_id)
+            .or_insert_with(|| name.to_owned());
+    }
+
+    fn record_compile_install(
+        &mut self,
+        proto_id: u32,
+        name: String,
+        tier: CompiledCodeKind,
+        compile_ns: u64,
+        code_bytes: usize,
+        replace_reason: ReplaceReason,
+    ) {
+        self.note_proto_name(proto_id, &name);
+        if let Some(prev_idx) = self.active_proto_compile.remove(&proto_id)
+            && let Some(prev) = self.snapshot.compiled_fns.get_mut(prev_idx)
+            && prev.replaced_reason == ReplaceReason::NeverReplaced
+        {
+            prev.replaced_reason = replace_reason;
+        }
+        let compile_id = self.next_compile_id;
+        self.next_compile_id = self.next_compile_id.saturating_add(1);
+        let idx = self.snapshot.compiled_fns.len();
+        self.snapshot.compiled_fns.push(CompiledFnLifecycle {
+            compile_id,
+            proto_id,
+            name,
+            tier,
+            compile_ns,
+            code_bytes,
+            run_count: 0,
+            replaced_reason: ReplaceReason::NeverReplaced,
+        });
+        self.active_proto_compile.insert(proto_id, idx);
+    }
+
+    fn record_osr_install(
+        &mut self,
+        proto_id: u32,
+        name: String,
+        entry_pc: u32,
+        boxed_key: Option<Box<[u16]>>,
+        compile_ns: u64,
+        code_bytes: usize,
+        replace_reason: ReplaceReason,
+    ) {
+        self.note_proto_name(proto_id, &name);
+        let key = (proto_id, entry_pc, boxed_key);
+        if let Some(prev_idx) = self.active_osr_compile.remove(&key)
+            && let Some(prev) = self.snapshot.compiled_fns.get_mut(prev_idx)
+            && prev.replaced_reason == ReplaceReason::NeverReplaced
+        {
+            prev.replaced_reason = replace_reason;
+        }
+        let compile_id = self.next_compile_id;
+        self.next_compile_id = self.next_compile_id.saturating_add(1);
+        let idx = self.snapshot.compiled_fns.len();
+        self.snapshot.compiled_fns.push(CompiledFnLifecycle {
+            compile_id,
+            proto_id,
+            name,
+            tier: CompiledCodeKind::Osr,
+            compile_ns,
+            code_bytes,
+            run_count: 0,
+            replaced_reason: ReplaceReason::NeverReplaced,
+        });
+        self.active_osr_compile.insert(key, idx);
+    }
+
+    fn record_fn_run(&mut self, proto_id: u32) {
+        if let Some(&idx) = self.active_proto_compile.get(&proto_id)
+            && let Some(entry) = self.snapshot.compiled_fns.get_mut(idx)
+        {
+            entry.run_count = entry.run_count.saturating_add(1);
+        }
+    }
+
+    fn record_osr_run(&mut self, proto_id: u32, entry_pc: u32, boxed_key: Option<&[u16]>) {
+        let key = (proto_id, entry_pc, boxed_key.map(Box::from));
+        if let Some(&idx) = self.active_osr_compile.get(&key)
+            && let Some(entry) = self.snapshot.compiled_fns.get_mut(idx)
+        {
+            entry.run_count = entry.run_count.saturating_add(1);
+        }
+    }
+
+    fn mark_fn_replaced(&mut self, proto_id: u32, reason: ReplaceReason) {
+        if let Some(idx) = self.active_proto_compile.remove(&proto_id)
+            && let Some(entry) = self.snapshot.compiled_fns.get_mut(idx)
+            && entry.replaced_reason == ReplaceReason::NeverReplaced
+        {
+            entry.replaced_reason = reason;
+        }
+    }
+
+    fn mark_osr_replaced(
+        &mut self,
+        proto_id: u32,
+        entry_pc: u32,
+        boxed_key: Option<&[u16]>,
+        reason: ReplaceReason,
+    ) {
+        let key = (proto_id, entry_pc, boxed_key.map(Box::from));
+        if let Some(idx) = self.active_osr_compile.remove(&key)
+            && let Some(entry) = self.snapshot.compiled_fns.get_mut(idx)
+            && entry.replaced_reason == ReplaceReason::NeverReplaced
+        {
+            entry.replaced_reason = reason;
+        }
+    }
+
+    fn snapshot(&self) -> JitDetailStatsSnapshot {
+        let mut snap = self.snapshot.clone();
+        let mut total_ns: u64 = 0;
+        let mut under_10_ns: u64 = 0;
+        let mut under_10_count: usize = 0;
+        for c in &snap.compiled_fns {
+            total_ns = total_ns.saturating_add(c.compile_ns);
+            if c.run_count < 10 {
+                under_10_ns = under_10_ns.saturating_add(c.compile_ns);
+                under_10_count += 1;
+            }
+        }
+        snap.total_compile_ns = total_ns;
+        snap.compile_time_under_10_runs_ns = under_10_ns;
+        snap.compiled_under_10_runs_count = under_10_count;
+        snap
+    }
+}
+
 /// Captured console output entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleEntry {
@@ -479,8 +967,22 @@ pub struct VmStats {
     pub jit_exit_call_bound: u64,
     /// Compiled-code exits to `jit_call` for a JS closure where `call_compiled` returned `None`.
     pub jit_exit_call_not_compiled: u64,
-    /// Compiled-code exits to `jit_call` for any other reason (e.g. cold IC, non-callable).
-    pub jit_exit_call_other: u64,
+    /// Compiled-code exits to `jit_call` where the call IC was uninitialized/cold or absent.
+    pub jit_exit_call_cold_ic: u64,
+    /// Compiled-code exits to `jit_call` for a JS closure matching the mono IC with no direct target linked.
+    pub jit_exit_call_no_direct_target: u64,
+    /// Compiled-code exits to `jit_call` for a JS closure with `try`/`with` handlers.
+    pub jit_exit_call_has_try: u64,
+    /// Compiled-code exits to `jit_call` for a JS closure with a rest parameter.
+    pub jit_exit_call_has_rest: u64,
+    /// Compiled-code exits to `jit_call` for a JS closure that uses `arguments`.
+    pub jit_exit_call_uses_arguments: u64,
+    /// Compiled-code exits to `jit_call` for a class constructor.
+    pub jit_exit_call_class_ctor: u64,
+    /// Compiled-code exits to `jit_call` for a `Proxy` callee.
+    pub jit_exit_call_proxy: u64,
+    /// Compiled-code exits to `jit_call` for a non-callable value.
+    pub jit_exit_call_non_callable: u64,
     /// Compiled-code exits to `jit_call_spread` (`CallSpread`, `CallMethodSpread`, `ConstructSpread`).
     pub jit_exit_call_spread: u64,
     /// Compiled-code exits to `jit_construct` or `jit_exec_single_op(SuperCall/SuperCallSpread)`.
@@ -1354,6 +1856,11 @@ pub struct Vm {
     /// Active JIT property/private exit helper (`0`=none, `1`=get_prop, `2`=set_prop, `3`=get_private, `4`=set_private).
     #[cfg(feature = "jit")]
     pub(crate) jit_prop_exit_kind: u8,
+    /// Cached `JITSTATS` env flag (zero overhead when false).
+    pub(crate) jit_stats_enabled: bool,
+    /// Detailed per-function exit and compiled-code lifecycle stats (allocated only when `jit_stats_enabled`).
+    #[cfg(feature = "jit")]
+    pub(crate) jit_detail_stats: Option<Box<JitDetailStats>>,
     /// Zero-alloc cache mapping `(proto_id, loop_header_pc)` to OSR entries with no boxed regs.
     #[cfg(feature = "jit")]
     pub(crate) osr_unboxed_cache: FxHashMap<(u32, u32), OsrCacheEntry>,
@@ -1704,6 +2211,9 @@ impl Vm {
             jit_ctx_depth: 0,
             #[cfg(feature = "jit")]
             jit_prop_exit_kind: 0,
+            jit_stats_enabled: std::env::var_os("JITSTATS").is_some(),
+            #[cfg(feature = "jit")]
+            jit_detail_stats: None,
             #[cfg(feature = "jit")]
             osr_unboxed_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
@@ -7780,6 +8290,13 @@ impl Vm {
                     if let Some(slot) = self.jit_table.get_mut(pid)
                         && let Some(mut entry) = slot.take()
                     {
+                        if self.jit_stats_enabled {
+                            Self::mark_jit_fn_replaced(
+                                self.jit_detail_stats.as_deref_mut(),
+                                pid as u32,
+                                ReplaceReason::Invalidation,
+                            );
+                        }
                         Self::replace_jit_compiled(
                             &mut entry.compiled,
                             None,
@@ -7931,6 +8448,13 @@ impl Vm {
                 if let Some(slot) = self.jit_table.get_mut(pid)
                     && let Some(mut entry) = slot.take()
                 {
+                    if self.jit_stats_enabled {
+                        Self::mark_jit_fn_replaced(
+                            self.jit_detail_stats.as_deref_mut(),
+                            pid as u32,
+                            ReplaceReason::RealmDrop,
+                        );
+                    }
                     Self::replace_jit_compiled(
                         &mut entry.compiled,
                         None,
@@ -8209,6 +8733,320 @@ impl Vm {
         #[cfg(not(feature = "jit"))]
         {
             0
+        }
+    }
+
+    /// Returns whether detailed `JITSTATS=1` telemetry collection is enabled.
+    #[inline]
+    pub fn jit_stats_enabled(&self) -> bool {
+        self.jit_stats_enabled
+    }
+
+    /// Enables or disables detailed `JITSTATS` telemetry collection on this VM.
+    #[inline]
+    pub fn set_jit_stats_enabled(&mut self, enabled: bool) {
+        self.jit_stats_enabled = enabled;
+        #[cfg(feature = "jit")]
+        if enabled && self.jit_detail_stats.is_none() {
+            self.jit_detail_stats = Some(Box::new(JitDetailStats::default()));
+        }
+    }
+
+    /// Returns a snapshot of detailed `JITSTATS=1` telemetry, if enabled and populated.
+    pub fn jit_detail_stats_snapshot(&self) -> Option<JitDetailStatsSnapshot> {
+        #[cfg(feature = "jit")]
+        {
+            if !self.jit_stats_enabled {
+                return None;
+            }
+            Some(
+                self.jit_detail_stats
+                    .as_deref()
+                    .map_or_else(JitDetailStatsSnapshot::default, JitDetailStats::snapshot),
+            )
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            None
+        }
+    }
+
+    /// Formats the detailed `JITSTATS=1` summary report, if enabled.
+    pub fn format_jit_detail_stats(&self) -> Option<String> {
+        self.jit_detail_stats_snapshot()
+            .map(|s| s.format_summary())
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_detail_mut(&mut self) -> &mut JitDetailStats {
+        self.jit_detail_stats
+            .get_or_insert_with(|| Box::new(JitDetailStats::default()))
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn proto_display_name(&self, proto_id: u32) -> String {
+        self.protos
+            .get(proto_id as usize)
+            .and_then(|p| p.name.as_deref())
+            .unwrap_or("<anon>")
+            .to_owned()
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn mark_jit_fn_replaced(
+        detail: Option<&mut JitDetailStats>,
+        proto_id: u32,
+        reason: ReplaceReason,
+    ) {
+        if let Some(d) = detail {
+            d.mark_fn_replaced(proto_id, reason);
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn mark_jit_osr_replaced(
+        detail: Option<&mut JitDetailStats>,
+        proto_id: u32,
+        entry_pc: u32,
+        boxed_key: Option<&[u16]>,
+        reason: ReplaceReason,
+    ) {
+        if let Some(d) = detail {
+            d.mark_osr_replaced(proto_id, entry_pc, boxed_key, reason);
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_compile_install(
+        &mut self,
+        proto_id: u32,
+        tier: CompiledCodeKind,
+        compile_ns: u64,
+        code_bytes: usize,
+        replace_reason: ReplaceReason,
+    ) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let name = self.proto_display_name(proto_id);
+        self.jit_detail_mut().record_compile_install(
+            proto_id,
+            name,
+            tier,
+            compile_ns,
+            code_bytes,
+            replace_reason,
+        );
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_osr_install(
+        &mut self,
+        proto_id: u32,
+        entry_pc: u32,
+        boxed_key: Option<Box<[u16]>>,
+        compile_ns: u64,
+        code_bytes: usize,
+        replace_reason: ReplaceReason,
+    ) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let name = self.proto_display_name(proto_id);
+        self.jit_detail_mut().record_osr_install(
+            proto_id,
+            name,
+            entry_pc,
+            boxed_key,
+            compile_ns,
+            code_bytes,
+            replace_reason,
+        );
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_jit_fn_run(&mut self, proto_id: u32) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        if let Some(d) = self.jit_detail_stats.as_deref_mut() {
+            d.record_fn_run(proto_id);
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_jit_osr_run(
+        &mut self,
+        proto_id: u32,
+        entry_pc: u32,
+        boxed_key: Option<&[u16]>,
+    ) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        if let Some(d) = self.jit_detail_stats.as_deref_mut() {
+            d.record_osr_run(proto_id, entry_pc, boxed_key);
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_uncompiled_call(&mut self, caller_proto: u32, callee_proto: u32) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let caller_name = self.proto_display_name(caller_proto);
+        let callee_name = self.proto_display_name(callee_proto);
+        let last_hotness = self
+            .protos
+            .get(callee_proto as usize)
+            .map_or(0, |p| u64::from(p.hotness));
+        let last_tier = self
+            .jit_table
+            .get(callee_proto as usize)
+            .and_then(Option::as_ref)
+            .filter(|e| !e.disabled && e.compiled.is_some())
+            .map_or(JitTierKind::Interpreter, |e| match e.tier {
+                JitCodeTier::Baseline => JitTierKind::Baseline,
+                JitCodeTier::CraneliftFast | JitCodeTier::CraneliftSpeed => JitTierKind::Optimized,
+            });
+        let detail = self.jit_detail_mut();
+        detail.note_proto_name(caller_proto, &caller_name);
+        detail.note_proto_name(callee_proto, &callee_name);
+        let entry = detail
+            .snapshot
+            .uncompiled_calls
+            .entry((caller_proto, callee_proto))
+            .or_insert(UncompiledCallStat {
+                count: 0,
+                last_hotness,
+                last_tier,
+            });
+        entry.count = entry.count.saturating_add(1);
+        entry.last_hotness = last_hotness;
+        entry.last_tier = last_tier;
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_unsupported_op(
+        &mut self,
+        proto_id: u32,
+        op: crate::bytecode::OpCode,
+    ) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let name = self.proto_display_name(proto_id);
+        let dbg = format!("{op:?}");
+        let end = dbg
+            .find(|c: char| c == ' ' || c == '{' || c == '(')
+            .unwrap_or(dbg.len());
+        let op_name = dbg[..end].to_owned();
+        let detail = self.jit_detail_mut();
+        detail.note_proto_name(proto_id, &name);
+        *detail
+            .snapshot
+            .unsupported_ops
+            .entry((proto_id, op_name))
+            .or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_prop_miss(
+        &mut self,
+        proto_id: u32,
+        ic_idx: u16,
+        kind: PropAccessKind,
+    ) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let name = self.proto_display_name(proto_id);
+        let shapes = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.ic(ic_idx as usize))
+            .map_or(0, crate::ic::PropertyIc::shape_count);
+        let detail = self.jit_detail_mut();
+        detail.note_proto_name(proto_id, &name);
+        let entry = detail
+            .snapshot
+            .prop_misses
+            .entry((proto_id, kind))
+            .or_default();
+        entry.count = entry.count.saturating_add(1);
+        if shapes > entry.max_shapes {
+            entry.max_shapes = shapes;
+        }
+        entry.total_shapes = entry.total_shapes.saturating_add(shapes as u64);
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_keyed_access(
+        &mut self,
+        proto_id: u32,
+        op: KeyedAccessOp,
+        key: JsValue,
+    ) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let name = self.proto_display_name(proto_id);
+        let key_kind = if key.as_int().is_some() {
+            KeyKind::Int
+        } else if let Some(h) = key.as_handle() {
+            match h.kind() {
+                HeapKind::String => KeyKind::String,
+                HeapKind::Symbol => KeyKind::Symbol,
+                _ => KeyKind::Other,
+            }
+        } else {
+            KeyKind::Other
+        };
+        let detail = self.jit_detail_mut();
+        detail.note_proto_name(proto_id, &name);
+        *detail
+            .snapshot
+            .keyed_accesses
+            .entry((proto_id, op, key_kind))
+            .or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_builtin_exit(&mut self, proto_id: u32, builtin_name: String) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let name = self.proto_display_name(proto_id);
+        let detail = self.jit_detail_mut();
+        detail.note_proto_name(proto_id, &name);
+        *detail
+            .snapshot
+            .builtin_exits
+            .entry((proto_id, builtin_name))
+            .or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn describe_native_callable(&self, callee: JsValue, id: crate::NativeFnId) -> String {
+        let _ = callee;
+        match self.natives.get(id.0 as usize) {
+            Some(NativeCallable::Builtin(_, Some(bid))) => format!("{bid:?}"),
+            Some(NativeCallable::Builtin(_, None)) => "Builtin".to_owned(),
+            Some(NativeCallable::Host(_)) => "Host".to_owned(),
+            Some(NativeCallable::HostMethod(_)) => "HostMethod".to_owned(),
+            Some(NativeCallable::HostMethodFast { .. }) => "HostMethodFast".to_owned(),
+            Some(NativeCallable::HostGetterFast { .. }) => "HostGetterFast".to_owned(),
+            Some(NativeCallable::HostCtor { .. }) => "HostCtor".to_owned(),
+            Some(NativeCallable::BuiltinCtor { .. }) => "BuiltinCtor".to_owned(),
+            Some(NativeCallable::Bound { .. }) => "Bound".to_owned(),
+            Some(NativeCallable::PromiseResolve { .. }) => "PromiseResolve".to_owned(),
+            Some(NativeCallable::PromiseReject { .. }) => "PromiseReject".to_owned(),
+            Some(NativeCallable::PromiseAllFulfill { .. }) => "PromiseAllFulfill".to_owned(),
+            Some(_) => "NativeCallable".to_owned(),
+            None => format!("NativeFn({})", id.0),
         }
     }
 
@@ -8824,6 +9662,13 @@ impl Vm {
                                         lost_threshold / 2
                                     };
                                 }
+                                if self.jit_stats_enabled {
+                                    Self::mark_jit_fn_replaced(
+                                        self.jit_detail_stats.as_deref_mut(),
+                                        pid as u32,
+                                        ReplaceReason::CodePressureEvict,
+                                    );
+                                }
                                 self.stats.jit_code_evicted_fns =
                                     self.stats.jit_code_evicted_fns.saturating_add(1);
                             }
@@ -8852,6 +9697,15 @@ impl Vm {
                                 evicted = true;
                             }
                             if evicted {
+                                if self.jit_stats_enabled {
+                                    Self::mark_jit_osr_replaced(
+                                        self.jit_detail_stats.as_deref_mut(),
+                                        key.0,
+                                        key.1,
+                                        None,
+                                        ReplaceReason::CodePressureEvict,
+                                    );
+                                }
                                 self.stats.jit_code_evicted_fns =
                                     self.stats.jit_code_evicted_fns.saturating_add(1);
                             }
@@ -8880,6 +9734,15 @@ impl Vm {
                                 evicted = true;
                             }
                             if evicted {
+                                if self.jit_stats_enabled {
+                                    Self::mark_jit_osr_replaced(
+                                        self.jit_detail_stats.as_deref_mut(),
+                                        key.0,
+                                        key.1,
+                                        Some(&key.2),
+                                        ReplaceReason::CodePressureEvict,
+                                    );
+                                }
                                 self.stats.jit_code_evicted_fns =
                                     self.stats.jit_code_evicted_fns.saturating_add(1);
                             }

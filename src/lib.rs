@@ -68,7 +68,9 @@ pub use runtime::Realm;
 pub use shape::{Shape, ShapeId, ShapeTable, SlotAttrs};
 pub use value::{Handle, HeapKind, JsValue};
 pub use vm::{
-    ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH, FastGetterFn, FastGetterSpec, FastHostFn,
-    FastHostSpec, HostFn, HostMethodFn, MemoryBreakdown, Microtask, MinorGcProfile, OptFnCodeSize,
-    OwnPropertySnapshot, RealmId, StopHandle, Vm, VmConfig, VmStats,
+    CompiledCodeKind, CompiledFnLifecycle, ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH,
+    FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec, HostFn, HostMethodFn,
+    JitDetailStatsSnapshot, JitTierKind, KeyKind, KeyedAccessOp, MemoryBreakdown, Microtask,
+    MinorGcProfile, OptFnCodeSize, OwnPropertySnapshot, PropAccessKind, PropMissStat, RealmId,
+    ReplaceReason, StopHandle, UncompiledCallStat, Vm, VmConfig, VmStats,
 };

@@ -110,13 +110,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_bg_discard_unsupported,
         );
         eprintln!(
-            "jit_call_exits: poly={} call_apply={} native={} bound={} not_compiled={} other={} spread={} construct={} setter_pub={} setter_priv={} getter_pub={} getter_priv={} priv_meth_in={} closure={} rest={} reentry={}",
+            "jit_call_exits: poly={} call_apply={} native={} bound={} not_compiled={} cold_ic={} no_direct={} has_try={} has_rest={} uses_args={} class_ctor={} proxy={} non_callable={} spread={} construct={} setter_pub={} setter_priv={} getter_pub={} getter_priv={} priv_meth_in={} closure={} rest={} reentry={}",
             s.jit_exit_call_poly_target,
             s.jit_exit_call_fn_call_apply,
             s.jit_exit_call_native,
             s.jit_exit_call_bound,
             s.jit_exit_call_not_compiled,
-            s.jit_exit_call_other,
+            s.jit_exit_call_cold_ic,
+            s.jit_exit_call_no_direct_target,
+            s.jit_exit_call_has_try,
+            s.jit_exit_call_has_rest,
+            s.jit_exit_call_uses_arguments,
+            s.jit_exit_call_class_ctor,
+            s.jit_exit_call_proxy,
+            s.jit_exit_call_non_callable,
             s.jit_exit_call_spread,
             s.jit_exit_construct_slow,
             s.jit_exit_setter_public,
@@ -128,6 +135,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_exit_rest_array_alloc,
             s.jit_exit_reentry_from_jit,
         );
+        if let Some(detail) = realm.format_jit_detail_stats() {
+            eprint!("{detail}");
+        }
         eprintln!(
             "script_cache: hits={} misses={} bytes={} evictions={}",
             s.script_cache_hits,
