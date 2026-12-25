@@ -504,4 +504,100 @@ impl Realm {
     pub fn vm_mut(&mut self) -> &mut Vm {
         &mut self.vm
     }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn set_jit_clock_for_test(&mut self, clock_fn: fn() -> u64) {
+        self.vm.jit_clock_fn = clock_fn;
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn proto_id_by_name_for_test(&self, name: &str) -> Option<u32> {
+        self.vm
+            .protos
+            .iter()
+            .position(|p| p.name.as_deref() == Some(name))
+            .map(|i| i as u32)
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn proto_hotness_for_test(&self, proto_id: u32) -> Option<u32> {
+        self.vm.protos.get(proto_id as usize).map(|p| p.hotness)
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn set_proto_hotness_for_test(&mut self, proto_id: u32, hotness: u32) {
+        if let Some(p) = self.vm.protos.get_mut(proto_id as usize) {
+            p.hotness = hotness;
+        }
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn insert_osr_no_room_placeholder_for_test(&mut self, proto_id: u32, entry_pc: u32) {
+        self.vm.mark_osr_unboxed_no_room(&(proto_id, entry_pc));
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn mark_proto_no_room_for_test(&mut self, proto_id: u32) {
+        self.vm.mark_proto_no_room(proto_id);
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn evict_proto_for_test(&mut self, proto_id: u32) -> u64 {
+        let idx = proto_id as usize;
+        let epoch = self.vm.code_cleanup_epoch;
+        let now = self.vm.jit_clock_now_ms();
+        self.vm.last_code_reclaim_ms = now;
+        if let Some(Some(entry)) = self.vm.jit_table.get_mut(idx) {
+            entry.compiled = None;
+            entry.optimized = false;
+            entry.fast_execs = 0;
+            entry.used = false;
+            entry.evicted_in_cleanup_epoch = Some(epoch);
+            entry.no_room_cleanup_epoch = None;
+        }
+        if let Some(target) = self.vm.jit_direct_targets.get_mut(idx) {
+            *target = crate::jit::runtime::DirectCallTarget::default();
+        }
+        now
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn reclaim_code_for_test(&mut self) {
+        self.vm.reclaim_code();
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn code_reclaim_wait_ms_for_test(&self) -> u64 {
+        self.vm.code_reclaim_wait_ms
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn set_code_cache_full_for_test(&mut self, full: bool, wait_ms: u64) {
+        self.vm.code_cache_full = full;
+        self.vm.code_reclaim_wait_ms = wait_ms;
+        self.vm.code_reclaim_first_full_pending = false;
+        self.vm.last_code_reclaim_ms = self.vm.jit_clock_now_ms();
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn poll_code_reclaim_timer_for_test(&mut self) {
+        self.vm.poll_code_reclaim_timer();
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn code_reclaim_due_for_test(&self) -> bool {
+        self.vm.code_reclaim_due
+    }
 }

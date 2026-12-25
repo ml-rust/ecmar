@@ -1194,7 +1194,20 @@ impl Vm {
         } else {
             Vec::new()
         };
-        let (baseline_crossed, jit_crossed, is_hot, hit_no_room) = {
+        #[cfg(feature = "jit")]
+        let (can_compile, can_baseline, hit_no_room) = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .map_or((true, true, false), |e| {
+                let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
+                let evicted = self.is_eviction_blocked(e.evicted_in_cleanup_epoch);
+                let can = e.compiled.is_none() && !e.disabled && !evicted && !no_room;
+                (can, can && !e.baseline_unsupported, no_room)
+            });
+        #[cfg(not(feature = "jit"))]
+        let hit_no_room = false;
+        let (baseline_crossed, jit_crossed, is_hot) = {
             let Some(proto) = self.protos.get_mut(proto_id as usize) else {
                 return false;
             };
@@ -1215,25 +1228,10 @@ impl Vm {
                 }
             }
             #[cfg(feature = "jit")]
-            let (can_compile, hit_no_room) = self
-                .jit_table
-                .get(proto_id as usize)
-                .and_then(Option::as_ref)
-                .map_or((true, false), |e| {
-                    let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
-                    let can = e.compiled.is_none()
-                        && !e.disabled
-                        && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
-                        && !no_room;
-                    (can, no_room)
-                });
-            #[cfg(not(feature = "jit"))]
-            let hit_no_room = false;
-            #[cfg(feature = "jit")]
             let baseline_crossed = self.baseline_threshold > 0
                 && self.baseline_threshold < u32::MAX
-                && proto.hotness == self.baseline_threshold
-                && can_compile;
+                && proto.hotness >= self.baseline_threshold
+                && can_baseline;
             #[cfg(not(feature = "jit"))]
             let baseline_crossed = false;
             #[cfg(feature = "jit")]
@@ -1254,7 +1252,6 @@ impl Vm {
                 baseline_crossed,
                 jit_crossed,
                 proto.hotness >= self.hot_threshold,
-                hit_no_room,
             )
         };
         #[cfg(feature = "jit")]

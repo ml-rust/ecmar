@@ -522,3 +522,223 @@ fn two_realms_shared_script_drop_one_and_reclaim_code() -> EcmaResult<()> {
 
     Ok(())
 }
+
+/// (a) An OSR placeholder (`compiled: None`) from `no_room` or eviction must not block
+///     whole-function baseline compilation.
+#[cfg(feature = "jit")]
+#[test]
+fn osr_placeholder_does_not_block_baseline_compile() -> EcmaResult<()> {
+    let mut realm = new_realm(
+        VmConfig {
+            baseline_threshold: 4,
+            hot_threshold: 1000,
+            jit_loop_free_threshold: 1000,
+            ..Default::default()
+        },
+        true,
+    )?;
+    realm.eval("function targetA(x) { return (x * 3 + 1) | 0; }")?;
+    let pid = realm
+        .proto_id_by_name_for_test("targetA")
+        .expect("targetA proto should exist");
+    realm.insert_osr_no_room_placeholder_for_test(pid, 0);
+
+    let before = realm.stats().jit_baseline_compiles;
+    let res = realm.eval("var acc = 0; for (var i = 0; i < 6; i++) acc = targetA(i); acc")?;
+    assert_eq!(realm.format_value(res), "16");
+    assert!(
+        realm.stats().jit_baseline_compiles > before,
+        "OSR placeholder with compiled: None must not block baseline compilation"
+    );
+    Ok(())
+}
+
+/// (b) A function whose hotness crossed `baseline_threshold` while blocked must still
+///     compile baseline once unblocked (`>=`, not `==`).
+#[cfg(feature = "jit")]
+#[test]
+fn baseline_compiles_after_crossing_threshold_while_blocked() -> EcmaResult<()> {
+    let mut realm = new_realm(
+        VmConfig {
+            baseline_threshold: 4,
+            hot_threshold: 1000,
+            jit_loop_free_threshold: 1000,
+            ..Default::default()
+        },
+        true,
+    )?;
+    realm.eval("function targetB(x) { return (x * 5 + 2) | 0; }")?;
+    let pid = realm
+        .proto_id_by_name_for_test("targetB")
+        .expect("targetB proto should exist");
+    realm.set_proto_hotness_for_test(pid, 6);
+    realm.mark_proto_no_room_for_test(pid);
+
+    let before = realm.stats().jit_baseline_compiles;
+    realm.eval("targetB(1); targetB(2);")?;
+    assert_eq!(
+        realm.stats().jit_baseline_compiles,
+        before,
+        "blocked proto must not compile baseline during no_room epoch"
+    );
+
+    realm.set_code_cache_full_for_test(true, 0);
+    realm.reclaim_code_for_test();
+    realm.set_code_cache_full_for_test(false, 500);
+    realm.set_proto_hotness_for_test(pid, 6);
+    let res = realm.eval("targetB(3)")?;
+    assert_eq!(realm.format_value(res), "17");
+    assert!(
+        realm.stats().jit_baseline_compiles > before,
+        "proto with hotness > baseline_threshold must compile baseline once unblocked"
+    );
+    Ok(())
+}
+
+/// (c) An evicted function stays blocked before +500 ms and recompiles once the fake clock
+///     advances >= 500 ms without needing another cleanup.
+#[cfg(feature = "jit")]
+#[test]
+fn evicted_fn_recompiles_after_500ms_without_new_cleanup() -> EcmaResult<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLOCK_C: AtomicU64 = AtomicU64::new(1_000);
+    fn fake_clock_c() -> u64 {
+        CLOCK_C.load(Ordering::Relaxed)
+    }
+    CLOCK_C.store(1_000, Ordering::Relaxed);
+
+    let mut realm = new_realm(
+        VmConfig {
+            baseline_threshold: 4,
+            hot_threshold: 1000,
+            jit_loop_free_threshold: 1000,
+            ..Default::default()
+        },
+        true,
+    )?;
+    realm.set_jit_clock_for_test(fake_clock_c);
+    realm.eval("function targetC(x) { return (x * 7 + 3) | 0; }")?;
+    let pid = realm
+        .proto_id_by_name_for_test("targetC")
+        .expect("targetC proto should exist");
+    realm.eval("for (var i = 0; i < 4; i++) targetC(i);")?;
+    let after_first = realm.stats().jit_baseline_compiles;
+    assert!(after_first >= 1, "targetC should have compiled baseline");
+
+    let evicted_at = realm.evict_proto_for_test(pid);
+    realm.set_proto_hotness_for_test(pid, 4);
+    let cleanups_before = realm.stats().jit_code_cleanups;
+
+    CLOCK_C.store(evicted_at + 499, Ordering::Relaxed);
+    let r1 = realm.eval("targetC(1)")?;
+    assert_eq!(realm.format_value(r1), "10");
+    assert_eq!(
+        realm.stats().jit_baseline_compiles,
+        after_first,
+        "evicted proto must remain blocked before +500 ms"
+    );
+
+    CLOCK_C.store(evicted_at + 500, Ordering::Relaxed);
+    let r2 = realm.eval("targetC(2)")?;
+    assert_eq!(realm.format_value(r2), "17");
+    assert!(
+        realm.stats().jit_baseline_compiles > after_first,
+        "evicted proto must recompile once +500 ms elapsed"
+    );
+    assert_eq!(
+        realm.stats().jit_code_cleanups,
+        cleanups_before,
+        "recompilation after +500 ms must not require another cleanup"
+    );
+    Ok(())
+}
+
+/// (d) A generator function that received a `mark_proto_no_room` placeholder still counts
+///     calls and compiles baseline after cleanup advances the epoch.
+#[cfg(feature = "jit")]
+#[test]
+fn generator_with_no_room_placeholder_compiles_after_cleanup() -> EcmaResult<()> {
+    let mut realm = new_realm(
+        VmConfig {
+            baseline_threshold: 4,
+            hot_threshold: 1000,
+            jit_loop_free_threshold: 1000,
+            ..Default::default()
+        },
+        true,
+    )?;
+    realm.eval("function* targetD(n) { for (let i = 0; i < n; i++) yield i; }")?;
+    let pid = realm
+        .proto_id_by_name_for_test("targetD")
+        .expect("targetD proto should exist");
+    realm.mark_proto_no_room_for_test(pid);
+
+    let before = realm.stats().jit_baseline_compiles;
+    realm.eval("for (let v of targetD(3)) {}")?;
+    assert_eq!(
+        realm.stats().jit_baseline_compiles,
+        before,
+        "generator must not compile while blocked by no_room in current epoch"
+    );
+
+    realm.set_code_cache_full_for_test(true, 0);
+    realm.reclaim_code_for_test();
+    realm.set_code_cache_full_for_test(false, 500);
+    let res = realm
+        .eval("let s = 0; for (let r = 0; r < 6; r++) { for (let v of targetD(4)) s += v; } s")?;
+    assert_eq!(realm.format_value(res), "36");
+    assert!(
+        realm.stats().jit_baseline_compiles > before,
+        "generator with prior no_room placeholder must compile after cleanup"
+    );
+    Ok(())
+}
+
+/// (e) After retry wait backs off above 500 ms, refusing a brand-new function without code
+///     resets retry wait back to 500 ms so cleanup becomes due after +500 ms.
+#[cfg(feature = "jit")]
+#[test]
+fn first_refusal_without_code_resets_retry_wait_to_500ms() -> EcmaResult<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLOCK_E: AtomicU64 = AtomicU64::new(10_000);
+    fn fake_clock_e() -> u64 {
+        CLOCK_E.load(Ordering::Relaxed)
+    }
+    CLOCK_E.store(10_000, Ordering::Relaxed);
+
+    let mut realm = new_realm(VmConfig::default(), true)?;
+    realm.set_jit_clock_for_test(fake_clock_e);
+    realm.eval("function targetE(x) { return (x + 1) | 0; }")?;
+    let pid = realm
+        .proto_id_by_name_for_test("targetE")
+        .expect("targetE proto should exist");
+
+    realm.set_code_cache_full_for_test(true, 2_000);
+    assert_eq!(realm.code_reclaim_wait_ms_for_test(), 2_000);
+
+    realm.mark_proto_no_room_for_test(pid);
+    assert_eq!(
+        realm.code_reclaim_wait_ms_for_test(),
+        500,
+        "first refusal of a function without code must reset retry wait to 500 ms"
+    );
+
+    CLOCK_E.store(10_499, Ordering::Relaxed);
+    for _ in 0..4_096 {
+        realm.poll_code_reclaim_timer_for_test();
+    }
+    assert!(
+        !realm.code_reclaim_due_for_test(),
+        "cleanup must not be due before +500 ms"
+    );
+
+    CLOCK_E.store(10_500, Ordering::Relaxed);
+    for _ in 0..4_096 {
+        realm.poll_code_reclaim_timer_for_test();
+    }
+    assert!(
+        realm.code_reclaim_due_for_test(),
+        "cleanup must be due after +500 ms once retry wait reset"
+    );
+    Ok(())
+}

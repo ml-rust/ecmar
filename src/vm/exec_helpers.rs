@@ -3,8 +3,8 @@
 use super::state::RealmId;
 #[cfg(feature = "jit")]
 use super::state::{
-    JitCodeTier, JitTableEntry, MAX_JIT_DEOPTS, MAX_JIT_RECOMPILES, MAX_OSR_CACHE_ENTRIES,
-    OsrCacheEntry,
+    CODE_RECLAIM_INITIAL_WAIT_MS, JitCodeTier, JitTableEntry, MAX_JIT_DEOPTS, MAX_JIT_RECOMPILES,
+    MAX_OSR_CACHE_ENTRIES, OsrCacheEntry,
 };
 use crate::atom::PropertyKey;
 use crate::bytecode::OpCode;
@@ -2777,20 +2777,30 @@ impl Vm {
     fn run_generator_frame(&mut self, frame_idx: usize, proto_id: u32) -> EcmaResult<FrameExit> {
         #[cfg(feature = "jit")]
         {
-            if self.baseline_threshold > 0
-                && self.baseline_threshold < u32::MAX
-                && self
+            if self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX {
+                let (can_count, hit_no_room) = self
                     .jit_table
                     .get(proto_id as usize)
                     .and_then(Option::as_ref)
-                    .is_none()
-            {
-                let crossed = self.protos.get_mut(proto_id as usize).is_some_and(|p| {
-                    p.hotness = p.hotness.saturating_add(1);
-                    p.hotness == self.baseline_threshold
-                });
-                if crossed {
-                    self.maybe_compile_baseline_jit(proto_id);
+                    .map_or((true, false), |e| {
+                        let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
+                        let can = e.compiled.is_none()
+                            && !e.disabled
+                            && !e.baseline_unsupported
+                            && !self.is_eviction_blocked(e.evicted_in_cleanup_epoch)
+                            && !no_room;
+                        (can, no_room)
+                    });
+                if hit_no_room {
+                    self.poll_code_reclaim_timer();
+                } else if can_count {
+                    let crossed = self.protos.get_mut(proto_id as usize).is_some_and(|p| {
+                        p.hotness = p.hotness.saturating_add(1);
+                        p.hotness >= self.baseline_threshold
+                    });
+                    if crossed {
+                        self.maybe_compile_baseline_jit(proto_id);
+                    }
                 }
             }
             let has_baseline = self
@@ -4395,7 +4405,7 @@ impl Vm {
 
     #[cfg(feature = "jit")]
     #[inline]
-    fn mark_proto_no_room(&mut self, proto_id: u32) {
+    pub(crate) fn mark_proto_no_room(&mut self, proto_id: u32) {
         let idx = proto_id as usize;
         if self.jit_table.len() <= idx {
             self.jit_table.resize_with(idx + 1, || None);
@@ -4415,8 +4425,14 @@ impl Vm {
             last_used_epoch: 0,
             evicted_in_cleanup_epoch: None,
             no_room_cleanup_epoch: None,
+            baseline_unsupported: false,
         });
+        let first_refusal_without_code =
+            entry.compiled.is_none() && entry.no_room_cleanup_epoch.is_none();
         entry.no_room_cleanup_epoch = Some(epoch);
+        if first_refusal_without_code {
+            self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+        }
     }
 
     #[cfg(feature = "jit")]
@@ -4424,7 +4440,12 @@ impl Vm {
     fn mark_osr_boxed_no_room(&mut self, key: &(u32, u32, Box<[u16]>)) {
         let epoch = self.code_cleanup_epoch;
         if let Some(entry) = self.osr_boxed_cache.get_mut(key) {
+            let first_refusal_without_code =
+                entry.compiled.is_none() && entry.no_room_cleanup_epoch.is_none();
             entry.no_room_cleanup_epoch = Some(epoch);
+            if first_refusal_without_code {
+                self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+            }
         } else if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len() < MAX_OSR_CACHE_ENTRIES
         {
             self.osr_boxed_cache.insert(
@@ -4444,15 +4465,21 @@ impl Vm {
                     no_room_cleanup_epoch: Some(epoch),
                 },
             );
+            self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
         }
     }
 
     #[cfg(feature = "jit")]
     #[inline]
-    fn mark_osr_unboxed_no_room(&mut self, key: &(u32, u32)) {
+    pub(crate) fn mark_osr_unboxed_no_room(&mut self, key: &(u32, u32)) {
         let epoch = self.code_cleanup_epoch;
         if let Some(entry) = self.osr_unboxed_cache.get_mut(key) {
+            let first_refusal_without_code =
+                entry.compiled.is_none() && entry.no_room_cleanup_epoch.is_none();
             entry.no_room_cleanup_epoch = Some(epoch);
+            if first_refusal_without_code {
+                self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+            }
         } else if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len() < MAX_OSR_CACHE_ENTRIES
         {
             self.osr_unboxed_cache.insert(
@@ -4472,6 +4499,7 @@ impl Vm {
                     no_room_cleanup_epoch: Some(epoch),
                 },
             );
+            self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
         }
     }
 
@@ -4513,7 +4541,7 @@ impl Vm {
                 .and_then(Option::as_ref)
                 .is_some_and(|entry| {
                     entry.disabled
-                        || entry.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch)
+                        || self.is_eviction_blocked(entry.evicted_in_cleanup_epoch)
                         || entry.no_room_cleanup_epoch == Some(self.code_cleanup_epoch)
                         || (entry.optimized && !optimize)
                         || (entry.optimized && ic_epoch < entry.compiled_ic_epoch)
@@ -4531,7 +4559,7 @@ impl Vm {
                 };
                 entry.is_some_and(|e| {
                     e.disabled
-                        || e.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch)
+                        || self.is_eviction_blocked(e.evicted_in_cleanup_epoch)
                         || e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch)
                         || (e.optimized && !optimize)
                         || (e.optimized && ic_epoch < e.compiled_ic_epoch)
@@ -4932,6 +4960,7 @@ impl Vm {
                                 );
                                 entry.tier = new_tier;
                                 entry.last_used_epoch = self.code_age_epoch;
+                                entry.no_room_cleanup_epoch = None;
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -4966,6 +4995,7 @@ impl Vm {
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
                                 no_room_cleanup_epoch: None,
+                                baseline_unsupported: false,
                             });
                         }
                     }
@@ -4989,6 +5019,7 @@ impl Vm {
                                     &mut self.jit_retired_code,
                                 );
                                 entry.last_used_epoch = self.code_age_epoch;
+                                entry.no_room_cleanup_epoch = None;
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -5042,6 +5073,7 @@ impl Vm {
                                     &mut self.jit_retired_code,
                                 );
                                 entry.last_used_epoch = self.code_age_epoch;
+                                entry.no_room_cleanup_epoch = None;
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -5103,7 +5135,7 @@ impl Vm {
         }
         if matches!(
             self.jit_table.get(proto_id as usize),
-            Some(Some(e)) if e.compiled.is_none()
+            Some(Some(e)) if e.compiled.is_none() && (e.disabled || e.bg_pending)
         ) {
             return OsrOutcome::Skip;
         }
@@ -5131,7 +5163,7 @@ impl Vm {
             if self
                 .osr_boxed_cache
                 .get(&key)
-                .is_some_and(|e| e.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch))
+                .is_some_and(|e| self.is_eviction_blocked(e.evicted_in_cleanup_epoch))
             {
                 return OsrOutcome::Skip;
             }
@@ -5219,6 +5251,7 @@ impl Vm {
                                 entry.compiled_ic_epoch = proto_ic_epoch;
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
                                 entry.last_used_epoch = self.code_age_epoch;
+                                entry.no_room_cleanup_epoch = None;
                             }
                         }
                         crate::jit::CompileOutcome::NoRoom => {
@@ -5234,7 +5267,7 @@ impl Vm {
                     e.compiled.is_none()
                         && !e.disabled
                         && !e.bg_pending
-                        && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
+                        && !self.is_eviction_blocked(e.evicted_in_cleanup_epoch)
                 });
             if boxed_needs_compile {
                 if !self.osr_boxed_cache.contains_key(&key)
@@ -5481,6 +5514,7 @@ impl Vm {
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.optimized = true;
                                     entry.last_used_epoch = self.code_age_epoch;
+                                    entry.no_room_cleanup_epoch = None;
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -5572,6 +5606,7 @@ impl Vm {
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                                     entry.last_used_epoch = self.code_age_epoch;
+                                    entry.no_room_cleanup_epoch = None;
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -5689,6 +5724,7 @@ impl Vm {
                                 entry.compiled_ic_epoch = proto_ic_epoch;
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
                                 entry.last_used_epoch = self.code_age_epoch;
+                                entry.no_room_cleanup_epoch = None;
                             }
                         }
                         crate::jit::CompileOutcome::NoRoom => {
@@ -5702,7 +5738,7 @@ impl Vm {
             if self
                 .osr_unboxed_cache
                 .get(&key)
-                .is_some_and(|e| e.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch))
+                .is_some_and(|e| self.is_eviction_blocked(e.evicted_in_cleanup_epoch))
             {
                 return OsrOutcome::Skip;
             }
@@ -5711,7 +5747,7 @@ impl Vm {
                     e.compiled.is_none()
                         && !e.disabled
                         && !e.bg_pending
-                        && e.evicted_in_cleanup_epoch != Some(self.code_cleanup_epoch)
+                        && !self.is_eviction_blocked(e.evicted_in_cleanup_epoch)
                 });
             if unboxed_needs_compile {
                 if !self.osr_unboxed_cache.contains_key(&key)
@@ -5956,6 +5992,7 @@ impl Vm {
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.optimized = true;
                                     entry.last_used_epoch = self.code_age_epoch;
+                                    entry.no_room_cleanup_epoch = None;
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -6047,6 +6084,7 @@ impl Vm {
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                                     entry.last_used_epoch = self.code_age_epoch;
+                                    entry.no_room_cleanup_epoch = None;
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -6431,7 +6469,8 @@ impl Vm {
             }
             if e.compiled.is_some()
                 || e.disabled
-                || e.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch)
+                || e.baseline_unsupported
+                || self.is_eviction_blocked(e.evicted_in_cleanup_epoch)
             {
                 return;
             }
@@ -6450,9 +6489,11 @@ impl Vm {
         // If this function already ran via Baseline OSR, let its next call
         // hit `try_exec_osr` Tier-2 promotion rather than installing a second
         // whole-function Baseline copy that resets `fast_execs`.
-        if self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
-            || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id)
-        {
+        if self.osr_unboxed_cache.iter().any(|(&(p, _), e)| {
+            p == proto_id && !e.disabled && (e.compiled.is_some() || e.bg_pending)
+        }) || self.osr_boxed_cache.iter().any(|(&(p, _, _), e)| {
+            p == proto_id && !e.disabled && (e.compiled.is_some() || e.bg_pending)
+        }) {
             return;
         }
         if self
@@ -6523,6 +6564,28 @@ impl Vm {
             }
             crate::jit::CompileOutcome::Unsupported => {
                 self.stats.jit_baseline_rejected += 1;
+                if self.jit_table.len() <= idx {
+                    self.jit_table.resize_with(idx + 1, || None);
+                }
+                if let Some(slot) = self.jit_table.get_mut(idx) {
+                    let entry = slot.get_or_insert_with(|| JitTableEntry {
+                        compiled: None,
+                        tier: JitCodeTier::Baseline,
+                        deopt_count: 0,
+                        disabled: false,
+                        compiled_ic_epoch: proto_ic_epoch,
+                        recompile_count: 0,
+                        optimized: false,
+                        fast_execs: 0,
+                        bg_pending: false,
+                        used: false,
+                        last_used_epoch: 0,
+                        evicted_in_cleanup_epoch: None,
+                        no_room_cleanup_epoch: None,
+                        baseline_unsupported: true,
+                    });
+                    entry.baseline_unsupported = true;
+                }
                 return;
             }
         };
@@ -6553,6 +6616,7 @@ impl Vm {
                 last_used_epoch: self.code_age_epoch,
                 evicted_in_cleanup_epoch: None,
                 no_room_cleanup_epoch: None,
+                baseline_unsupported: false,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -6606,7 +6670,7 @@ impl Vm {
                 self.poll_code_reclaim_timer();
                 return;
             }
-            if entry.evicted_in_cleanup_epoch == Some(self.code_cleanup_epoch) || entry.disabled {
+            if self.is_eviction_blocked(entry.evicted_in_cleanup_epoch) || entry.disabled {
                 return;
             }
             if entry.compiled.is_some() {
@@ -6660,8 +6724,14 @@ impl Vm {
                 && optimize
                 && has_loop
                 && !is_large_fn
-                && (self.osr_unboxed_cache.keys().any(|&(p, _)| p == proto_id)
-                    || self.osr_boxed_cache.keys().any(|&(p, _, _)| p == proto_id));
+                && (self
+                    .osr_unboxed_cache
+                    .iter()
+                    .any(|(&(p, _), e)| p == proto_id && e.compiled.is_some())
+                    || self
+                        .osr_boxed_cache
+                        .iter()
+                        .any(|(&(p, _, _), e)| p == proto_id && e.compiled.is_some()));
             let use_sync_tier2 = self.sync_jit
                 || (has_osr && self.frames.len() <= 1 && self.can_spend_sync_tier2_budget());
             if !use_sync_tier2 {
@@ -6755,6 +6825,7 @@ impl Vm {
                     entry.optimized = optimize;
                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                     entry.last_used_epoch = self.code_age_epoch;
+                    entry.no_room_cleanup_epoch = None;
                 } else {
                     entry.optimized = true;
                     entry.recompile_count = max_recompiles;
@@ -6845,9 +6916,10 @@ impl Vm {
         }
         let last_used_epoch = if compiled_ok { self.code_age_epoch } else { 0 };
         if let Some(slot) = self.jit_table.get_mut(idx) {
-            let (prev_deopt, prev_recompile) = slot
-                .as_ref()
-                .map_or((0, 0), |e| (e.deopt_count, e.recompile_count));
+            let (prev_deopt, prev_recompile, prev_baseline_unsupported) =
+                slot.as_ref().map_or((0, 0, false), |e| {
+                    (e.deopt_count, e.recompile_count, e.baseline_unsupported)
+                });
             *slot = Some(JitTableEntry {
                 compiled,
                 tier: if optimize {
@@ -6866,6 +6938,7 @@ impl Vm {
                 last_used_epoch,
                 evicted_in_cleanup_epoch: None,
                 no_room_cleanup_epoch: None,
+                baseline_unsupported: prev_baseline_unsupported,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -11723,6 +11796,7 @@ mod code_cache_limit_tests {
             last_used_epoch: 0,
             evicted_in_cleanup_epoch: None,
             no_room_cleanup_epoch: None,
+            baseline_unsupported: false,
         });
         entry.bg_pending = true;
         realm.vm_mut().pending_bg_jobs.insert(key.clone());
@@ -12352,6 +12426,7 @@ mod code_cache_limit_tests {
                 last_used_epoch: vm.code_age_epoch,
                 evicted_in_cleanup_epoch: None,
                 no_room_cleanup_epoch: None,
+                baseline_unsupported: false,
             });
             let before = vm.stats.jit_compile_failures;
             for _ in 0..1000 {
@@ -12411,6 +12486,7 @@ mod code_cache_limit_tests {
             last_used_epoch: 0,
             evicted_in_cleanup_epoch: None,
             no_room_cleanup_epoch: None,
+            baseline_unsupported: false,
         });
         vm.pending_bg_jobs.insert(key.clone());
         vm.bg_pending_estimates.insert(key.clone(), 1024);

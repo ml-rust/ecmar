@@ -1470,6 +1470,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) evicted_in_cleanup_epoch: Option<u64>,
     /// `Vm::code_cleanup_epoch` at which a compile request for this entry found no room.
     pub(crate) no_room_cleanup_epoch: Option<u64>,
+    /// `true` if Baseline compilation returned `Unsupported` for this function.
+    pub(crate) baseline_unsupported: bool,
 }
 
 /// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
@@ -1827,6 +1829,18 @@ impl Vm {
         (self.jit_clock_fn)()
     }
 
+    /// Returns `true` if `evicted_epoch` matches the current cleanup epoch and fewer than
+    /// [`CODE_RECLAIM_INITIAL_WAIT_MS`] (500 ms) have elapsed since the last `reclaim_code` pass.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn is_eviction_blocked(&self, evicted_epoch: Option<u64>) -> bool {
+        evicted_epoch == Some(self.code_cleanup_epoch)
+            && self
+                .jit_clock_now_ms()
+                .saturating_sub(self.last_code_reclaim_ms)
+                < CODE_RECLAIM_INITIAL_WAIT_MS
+    }
+
     /// Marks the JIT code cache as full, scheduling the first-full clean-up and resetting
     /// the retry wait to 500 ms on the `false -> true` transition.
     #[cfg(feature = "jit")]
@@ -1859,6 +1873,7 @@ impl Vm {
                 self.code_cache_full = false;
                 self.code_reclaim_first_full_pending = false;
                 self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+                self.code_cleanup_epoch = self.code_cleanup_epoch.saturating_add(1);
             }
         }
     }
@@ -8647,6 +8662,18 @@ impl Vm {
         self.record_jit_code_usage_epoch();
 
         let jit_active = self.jit_code_active();
+        let on_stack_protos: crate::fxhash::FxHashSet<u32> = if jit_active {
+            let mut set: crate::fxhash::FxHashSet<u32> =
+                self.frames.iter().map(|f| f.proto_id).collect();
+            if let Some(ctx) = self.jit_ctx.as_deref()
+                && ctx.proto_id != u32::MAX
+            {
+                set.insert(ctx.proto_id);
+            }
+            set
+        } else {
+            crate::fxhash::FxHashSet::default()
+        };
 
         // Step 3: if still above 1/2 of the limit, evict slabs ordered by
         // (newest entry age, live bytes) ascending until projected use is at or below 1/2.
@@ -8699,15 +8726,12 @@ impl Vm {
                 .collect();
             ordered.sort_by_key(|(newest_age, live_bytes, _)| (*newest_age, *live_bytes));
 
-            let mut evicted_live_bytes: usize = 0;
-            for (_, slab_live_bytes, slab_entries) in ordered {
-                let projected_bytes = if jit_active {
-                    self.code_arena
-                        .allocated_bytes()
-                        .saturating_sub(evicted_live_bytes)
-                } else {
-                    self.code_arena.allocated_bytes()
-                };
+            let mut retired_evicted_bytes: usize = 0;
+            for (_, _, slab_entries) in ordered {
+                let projected_bytes = self
+                    .code_arena
+                    .allocated_bytes()
+                    .saturating_sub(retired_evicted_bytes);
                 if projected_bytes.saturating_mul(2) <= max_bytes {
                     break;
                 }
@@ -8716,19 +8740,25 @@ impl Vm {
                         EvictTarget::WholeFn(pid) => {
                             let mut evicted_tier: Option<(JitCodeTier, bool)> = None;
                             if let Some(Some(entry)) = self.jit_table.get_mut(pid)
-                                && entry.compiled.is_some()
+                                && let Some(compiled_ref) = entry.compiled.as_ref()
                             {
+                                let retire = jit_active && on_stack_protos.contains(&(pid as u32));
+                                if retire {
+                                    retired_evicted_bytes = retired_evicted_bytes
+                                        .saturating_add(compiled_ref.mapped_size());
+                                }
                                 evicted_tier = Some((entry.tier, entry.optimized));
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
                                     None,
-                                    jit_active,
+                                    retire,
                                     &mut self.jit_retired_code,
                                 );
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
                                 entry.used = false;
                                 entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
+                                entry.no_room_cleanup_epoch = None;
                             }
                             if let Some(target) = self.jit_direct_targets.get_mut(pid) {
                                 *target = crate::jit::runtime::DirectCallTarget::default();
@@ -8766,18 +8796,24 @@ impl Vm {
                         EvictTarget::OsrUnboxed(key) => {
                             let mut evicted = false;
                             if let Some(entry) = self.osr_unboxed_cache.get_mut(&key)
-                                && entry.compiled.is_some()
+                                && let Some(compiled_ref) = entry.compiled.as_ref()
                             {
+                                let retire = jit_active && on_stack_protos.contains(&key.0);
+                                if retire {
+                                    retired_evicted_bytes = retired_evicted_bytes
+                                        .saturating_add(compiled_ref.mapped_size());
+                                }
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
                                     None,
-                                    jit_active,
+                                    retire,
                                     &mut self.jit_retired_code,
                                 );
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
                                 entry.used = false;
                                 entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
+                                entry.no_room_cleanup_epoch = None;
                                 evicted = true;
                             }
                             if evicted {
@@ -8788,18 +8824,24 @@ impl Vm {
                         EvictTarget::OsrBoxed(key) => {
                             let mut evicted = false;
                             if let Some(entry) = self.osr_boxed_cache.get_mut(&key)
-                                && entry.compiled.is_some()
+                                && let Some(compiled_ref) = entry.compiled.as_ref()
                             {
+                                let retire = jit_active && on_stack_protos.contains(&key.0);
+                                if retire {
+                                    retired_evicted_bytes = retired_evicted_bytes
+                                        .saturating_add(compiled_ref.mapped_size());
+                                }
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
                                     None,
-                                    jit_active,
+                                    retire,
                                     &mut self.jit_retired_code,
                                 );
                                 entry.optimized = false;
                                 entry.fast_execs = 0;
                                 entry.used = false;
                                 entry.evicted_in_cleanup_epoch = Some(cleanup_epoch);
+                                entry.no_room_cleanup_epoch = None;
                                 evicted = true;
                             }
                             if evicted {
@@ -8809,7 +8851,6 @@ impl Vm {
                         }
                     }
                 }
-                evicted_live_bytes = evicted_live_bytes.saturating_add(slab_live_bytes);
                 self.code_arena.release_unused_slab();
             }
         }
