@@ -2516,6 +2516,9 @@ impl Vm {
             let proto = crate::builtins::proxy_get_prototype_of(self, h)?;
             return Ok(proto.as_handle());
         }
+        if h.kind() == HeapKind::BigInt {
+            self.ensure_lazy_bigint()?;
+        }
         Ok(self.direct_proto_of_handle(h))
     }
 

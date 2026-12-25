@@ -1183,6 +1183,9 @@ fn obj_proto_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     if h.kind() == HeapKind::Proxy {
         return crate::builtins::proxy::proxy_get_prototype_of(vm, h);
     }
+    if h.kind() == HeapKind::BigInt {
+        vm.ensure_lazy_bigint()?;
+    }
     let proto = get_proto_handle(vm, h);
     Ok(proto.map_or_else(JsValue::null, JsValue::from_handle))
 }
@@ -4765,6 +4768,9 @@ fn obj_get_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     };
     if h.kind() == HeapKind::Proxy {
         return crate::builtins::proxy::proxy_get_prototype_of(vm, h);
+    }
+    if h.kind() == HeapKind::BigInt {
+        vm.ensure_lazy_bigint()?;
     }
     let proto = get_proto_handle(vm, h);
     Ok(proto.map_or_else(JsValue::null, JsValue::from_handle))

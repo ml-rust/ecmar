@@ -183,6 +183,7 @@ fn ecma_error_to_js_value(vm: &mut Vm, err: EcmaError) -> EcmaResult<JsValue> {
 }
 
 fn alloc_suppressed_error(vm: &mut Vm, new_err: JsValue, prev_err: JsValue) -> EcmaResult<JsValue> {
+    vm.ensure_lazy_global("SuppressedError")?;
     let Some(ctor) = vm.cur_realm.globals.get("SuppressedError").copied() else {
         return Ok(new_err);
     };
