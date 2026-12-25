@@ -7390,7 +7390,9 @@ impl Vm {
         this_val: JsValue,
     ) -> EcmaResult<JsValue> {
         let mut disable_direct = false;
-        if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
+        if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize)
+            && entry.tier != JitCodeTier::Baseline
+        {
             entry.deopt_count = entry.deopt_count.saturating_add(1);
             if entry.deopt_count >= MAX_JIT_DEOPTS {
                 entry.disabled = true;
@@ -7605,27 +7607,29 @@ impl Vm {
         }
         self.jit_ctx_depth += 1;
 
-        let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
-        let inline_slots_ptr = self.heap.inline_slots_raw();
-        let slot_gen_ptr = self.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
-        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
-        let direct_targets_len = self.jit_direct_targets.len();
-        let frame_stack = self.frames.prepare_jit(self.max_call_depth);
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
-        let global_this_bits = self.cur_realm.global_this.to_bits();
         let vm_frames_depth = self.frames.len() as u32;
         let fuel = self.fuel;
-        // Outermost-only VM fields: avoid `validity_cell_for` HashMap lookup on nested re-entry.
-        let vm_ptr_check = std::ptr::from_ref(self);
+        let vm_ptr_addr = std::ptr::from_ref(self) as usize;
         let realm_index = self.current_realm.index();
-        let need_vm_init = !was_nested
-            || self
-                .jit_ctx
-                .as_deref()
-                .is_some_and(|c| c.vm.cast_const() != vm_ptr_check || c.realm_index != realm_index);
-        let mega_prop_cache_ptr = self.mega_prop_cache.as_ptr();
+        let gc_runs = self.heap.gc_runs();
+        let global_epoch = self.cur_realm.global_epoch;
+        let scalar_repl_ver = self.cur_realm.scalar_repl_cell.version();
+        let max_call_depth = self.max_call_depth;
+        let need_vm_init = self.jit_cache_vm_ptr != vm_ptr_addr
+            || self.jit_cache_realm_index != realm_index
+            || self.jit_cache_gc_runs != gc_runs
+            || self.jit_cache_global_epoch != global_epoch
+            || self.jit_cache_scalar_repl_ver != u64::from(scalar_repl_ver);
+        let need_frame_stack =
+            self.jit_cache_vm_ptr != vm_ptr_addr || self.jit_cache_max_call_depth != max_call_depth;
+        let frame_stack = if need_frame_stack {
+            Some(self.frames.prepare_jit(max_call_depth))
+        } else {
+            None
+        };
         let outer_ptrs = if need_vm_init {
             let string_proto_ver_ptr = self
                 .string_proto_cell()
@@ -7651,10 +7655,39 @@ impl Vm {
                 self.cur_realm.function_proto.map_or(0, Handle::index),
                 self.current_obj_has_own_prop_bits(),
                 u32::from(self.is_virtual_alloc_proto_clean()),
+                self.cur_realm.global_this.to_bits(),
+                self.mega_prop_cache.as_ptr(),
             ))
         } else {
             None
         };
+        let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+        let inline_slots_ptr = self.heap.inline_slots_raw();
+        let slot_gen_ptr = self.heap.slot_gen_raw();
+        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
+        let direct_targets_len = self.jit_direct_targets.len();
+        let direct_targets_addr = direct_targets_ptr as usize;
+        let need_direct_targets = self.jit_cache_direct_targets_ptr != direct_targets_addr
+            || self.jit_cache_direct_targets_len != direct_targets_len;
+        let need_reg_stack = self.jit_cache_reg_stack_cap != reg_stack_cap;
+        let cur_argc = self.frames.get(frame_idx).map_or(0, |f| u32::from(f.argc));
+        if need_vm_init {
+            self.jit_cache_vm_ptr = vm_ptr_addr;
+            self.jit_cache_realm_index = realm_index;
+            self.jit_cache_gc_runs = gc_runs;
+            self.jit_cache_global_epoch = global_epoch;
+            self.jit_cache_scalar_repl_ver = u64::from(scalar_repl_ver);
+        }
+        if need_frame_stack {
+            self.jit_cache_max_call_depth = max_call_depth;
+        }
+        if need_direct_targets {
+            self.jit_cache_direct_targets_ptr = direct_targets_addr;
+            self.jit_cache_direct_targets_len = direct_targets_len;
+        }
+        if need_reg_stack {
+            self.jit_cache_reg_stack_cap = reg_stack_cap;
+        }
         let vm_ptr = std::ptr::from_mut(self);
 
         let Some(ctx) = self.jit_ctx.as_deref_mut() else {
@@ -7666,7 +7699,6 @@ impl Vm {
         } else {
             None
         };
-        ctx.mega_prop_cache_ptr = mega_prop_cache_ptr;
         if let Some((
             global_epoch_ptr,
             scalar_repl_ver_ptr,
@@ -7685,10 +7717,13 @@ impl Vm {
             function_proto_idx,
             obj_has_own_prop_bits,
             object_proto_clean,
+            global_this_bits,
+            mega_prop_cache_ptr,
         )) = outer_ptrs
         {
             ctx.vm = vm_ptr;
             ctx.realm_index = realm_index;
+            ctx.mega_prop_cache_ptr = mega_prop_cache_ptr;
             ctx.global_epoch_ptr = global_epoch_ptr;
             ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
             ctx.for_in_ver_ptr = for_in_ver_ptr;
@@ -7706,8 +7741,31 @@ impl Vm {
             ctx.alloc.object_proto = object_proto;
             ctx.obj_has_own_prop_bits = obj_has_own_prop_bits;
             ctx.object_proto_clean = object_proto_clean;
+            ctx.global_this_bits = global_this_bits;
         }
-        let cur_argc = self.frames.get(frame_idx).map_or(0, |f| u32::from(f.argc));
+        if let Some(fs) = frame_stack {
+            ctx.frame_stack = fs;
+        }
+        if ctx.fast_meta_ptr != fast_meta_ptr {
+            ctx.fast_meta_ptr = fast_meta_ptr;
+        }
+        if ctx.fast_meta_len != fast_meta_len {
+            ctx.fast_meta_len = fast_meta_len;
+        }
+        if ctx.inline_slots_ptr != inline_slots_ptr {
+            ctx.inline_slots_ptr = inline_slots_ptr;
+        }
+        if ctx.slot_gen_ptr != slot_gen_ptr {
+            ctx.slot_gen_ptr = slot_gen_ptr;
+        }
+        if need_direct_targets {
+            ctx.direct_targets_ptr = direct_targets_ptr;
+            ctx.direct_targets_len = direct_targets_len;
+        }
+        if need_reg_stack || ctx.reg_stack_base_ptr != reg_stack_base_ptr {
+            ctx.reg_stack_base_ptr = reg_stack_base_ptr;
+            ctx.reg_stack_cap = reg_stack_cap;
+        }
         ctx.frame_idx = frame_idx;
         ctx.proto_id = proto_id;
         if ctx.has_error != 0 {
@@ -7722,22 +7780,10 @@ impl Vm {
         ctx.out_bits = JsValue::undefined().to_bits();
         ctx.resume_pc = resume_pc;
         ctx.this_bits = this_bits;
-        ctx.fast_meta_ptr = fast_meta_ptr;
-        ctx.fast_meta_len = fast_meta_len;
-        ctx.inline_slots_ptr = inline_slots_ptr;
-        ctx.slot_gen_ptr = slot_gen_ptr;
         ctx.global_ics_ptr = global_ics_ptr;
         ctx.global_ics_len = global_ics_len;
         if ctx.ic_hits != 0 {
             ctx.ic_hits = 0;
-        }
-        ctx.direct_targets_ptr = direct_targets_ptr;
-        ctx.direct_targets_len = direct_targets_len;
-        ctx.frame_stack = frame_stack;
-        ctx.reg_stack_base_ptr = reg_stack_base_ptr;
-        ctx.reg_stack_cap = reg_stack_cap;
-        if ctx.global_this_bits != global_this_bits {
-            ctx.global_this_bits = global_this_bits;
         }
         ctx.vm_frames_depth = vm_frames_depth;
         ctx.context_bits = context_bits;
@@ -7794,27 +7840,63 @@ impl Vm {
             let (global_ics_ptr, global_ics_len) = self.global_ic_raw(saved_proto_id);
             let direct_targets_ptr = self.jit_direct_targets.as_ptr();
             let direct_targets_len = self.jit_direct_targets.len();
-            let frame_stack = self.frames.prepare_jit(self.max_call_depth);
+            let direct_targets_addr = direct_targets_ptr as usize;
             let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
             let reg_stack_cap = self.reg_stack.len();
+            let max_call_depth = self.max_call_depth;
+            let vm_ptr_addr = std::ptr::from_ref(self) as usize;
+            let need_frame_stack = self.jit_cache_vm_ptr != vm_ptr_addr
+                || self.jit_cache_max_call_depth != max_call_depth;
+            let frame_stack = if need_frame_stack {
+                self.jit_cache_max_call_depth = max_call_depth;
+                Some(self.frames.prepare_jit(max_call_depth))
+            } else {
+                None
+            };
+            let need_direct_targets = self.jit_cache_direct_targets_ptr != direct_targets_addr
+                || self.jit_cache_direct_targets_len != direct_targets_len;
+            if need_direct_targets {
+                self.jit_cache_direct_targets_ptr = direct_targets_addr;
+                self.jit_cache_direct_targets_len = direct_targets_len;
+            }
+            let need_reg_stack = self.jit_cache_reg_stack_cap != reg_stack_cap;
+            if need_reg_stack {
+                self.jit_cache_reg_stack_cap = reg_stack_cap;
+            }
             let global_this_bits = self.cur_realm.global_this.to_bits();
             let cur_fuel = self.fuel;
             if let Some(ctx) = self.jit_ctx.as_deref_mut() {
                 ctx.restore_entry(saved);
                 ctx.fuel = cur_fuel;
-                ctx.fast_meta_ptr = fast_meta_ptr;
-                ctx.fast_meta_len = fast_meta_len;
-                ctx.inline_slots_ptr = inline_slots_ptr;
-                ctx.slot_gen_ptr = slot_gen_ptr;
+                if ctx.fast_meta_ptr != fast_meta_ptr {
+                    ctx.fast_meta_ptr = fast_meta_ptr;
+                }
+                if ctx.fast_meta_len != fast_meta_len {
+                    ctx.fast_meta_len = fast_meta_len;
+                }
+                if ctx.inline_slots_ptr != inline_slots_ptr {
+                    ctx.inline_slots_ptr = inline_slots_ptr;
+                }
+                if ctx.slot_gen_ptr != slot_gen_ptr {
+                    ctx.slot_gen_ptr = slot_gen_ptr;
+                }
                 ctx.global_ics_ptr = global_ics_ptr;
                 ctx.global_ics_len = global_ics_len;
-                ctx.direct_targets_ptr = direct_targets_ptr;
-                ctx.direct_targets_len = direct_targets_len;
-                ctx.frame_stack = frame_stack;
-                ctx.reg_stack_base_ptr = reg_stack_base_ptr;
-                ctx.reg_stack_cap = reg_stack_cap;
+                if need_direct_targets {
+                    ctx.direct_targets_ptr = direct_targets_ptr;
+                    ctx.direct_targets_len = direct_targets_len;
+                }
+                if let Some(fs) = frame_stack {
+                    ctx.frame_stack = fs;
+                }
+                if need_reg_stack || ctx.reg_stack_base_ptr != reg_stack_base_ptr {
+                    ctx.reg_stack_base_ptr = reg_stack_base_ptr;
+                    ctx.reg_stack_cap = reg_stack_cap;
+                }
                 ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(saved_reg_base);
-                ctx.global_this_bits = global_this_bits;
+                if ctx.global_this_bits != global_this_bits {
+                    ctx.global_this_bits = global_this_bits;
+                }
             }
         }
         (

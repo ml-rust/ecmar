@@ -9773,11 +9773,15 @@ fn emit_direct_call_sequence_ext(
     let fits_stack = builder
         .ins()
         .icmp(IntCC::UnsignedLessThanOrEqual, new_top, reg_stack_cap);
-    let argc_ok = builder.ins().icmp(
+    let argc_fits = builder.ins().icmp(
         IntCC::UnsignedGreaterThanOrEqual,
         target_reg_count_32,
         argc_v32,
     );
+    let no_rest_or_args = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, target_has_rest_flags, 0);
+    let argc_ok = builder.ins().bor(argc_fits, no_rest_or_args);
     let ok1 = builder.ins().band(depth_ok, no_wrap);
     let ok2 = builder.ins().band(fits_stack, argc_ok);
     let mut all_ok = builder.ins().band(ok1, ok2);
@@ -9891,7 +9895,14 @@ fn emit_direct_call_sequence_ext(
         builder.ins().uextend(state.ptr_ty, argc_v32)
     };
     let one = builder.ins().iconst(state.ptr_ty, 1);
+    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+    let fill_idx_var = builder.declare_var(state.ptr_ty);
+    builder.def_var(fill_idx_var, argc_ptr);
+    let fill_hdr = builder.create_block();
+    let fill_body = builder.create_block();
+    let fill_done = builder.create_block();
     if let Some((src_args_ptr, _)) = dyn_args {
+        let copy_argc_ptr = builder.ins().select(argc_fits, argc_ptr, target_reg_count);
         let copy_idx_var = builder.declare_var(state.ptr_ty);
         let zero_ptr_c = builder.ins().iconst(state.ptr_ty, 0);
         builder.def_var(copy_idx_var, zero_ptr_c);
@@ -9901,7 +9912,9 @@ fn emit_direct_call_sequence_ext(
         builder.ins().jump(copy_hdr, &[]);
         builder.switch_to_block(copy_hdr);
         let ci = builder.use_var(copy_idx_var);
-        let more_copy = builder.ins().icmp(IntCC::UnsignedLessThan, ci, argc_ptr);
+        let more_copy = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, ci, copy_argc_ptr);
         builder
             .ins()
             .brif(more_copy, copy_body, &[], copy_done, &[]);
@@ -9919,7 +9932,15 @@ fn emit_direct_call_sequence_ext(
         builder.def_var(copy_idx_var, next_ci);
         builder.ins().jump(copy_hdr, &[]);
         builder.switch_to_block(copy_done);
-    } else {
+        builder.ins().jump(fill_hdr, &[]);
+    } else if !arg_vals.is_empty() {
+        let store_fit_blk = builder.create_block();
+        let store_trunc_blk = builder.create_block();
+        builder.set_cold_block(store_trunc_blk);
+        builder
+            .ins()
+            .brif(argc_fits, store_fit_blk, &[], store_trunc_blk, &[]);
+        builder.switch_to_block(store_fit_blk);
         for (i, &arg_v) in arg_vals.iter().enumerate() {
             builder.ins().store(
                 MemFlagsData::trusted(),
@@ -9928,14 +9949,27 @@ fn emit_direct_call_sequence_ext(
                 (i * 8) as i32,
             );
         }
+        builder.ins().jump(fill_hdr, &[]);
+        builder.switch_to_block(store_trunc_blk);
+        for (i, &arg_v) in arg_vals.iter().enumerate() {
+            let store_blk = builder.create_block();
+            let has_slot =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThan, target_reg_count_32, i as i64);
+            builder.ins().brif(has_slot, store_blk, &[], fill_done, &[]);
+            builder.switch_to_block(store_blk);
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                arg_v,
+                callee_regs_ptr,
+                (i * 8) as i32,
+            );
+        }
+        builder.ins().jump(fill_done, &[]);
+    } else {
+        builder.ins().jump(fill_hdr, &[]);
     }
-    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-    let fill_idx_var = builder.declare_var(state.ptr_ty);
-    builder.def_var(fill_idx_var, argc_ptr);
-    let fill_hdr = builder.create_block();
-    let fill_body = builder.create_block();
-    let fill_done = builder.create_block();
-    builder.ins().jump(fill_hdr, &[]);
     builder.switch_to_block(fill_hdr);
     let cur_fill = builder.use_var(fill_idx_var);
     let more_fill = builder

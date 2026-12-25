@@ -4282,12 +4282,13 @@ pub const SINGLE_OP_RETURN: i32 = 3;
 
 fn classify_no_direct_target(vm: &Vm, pid: u32, callee: JsValue, argc: usize) -> &'static str {
     let entry = vm.jit_table.get(pid as usize).and_then(Option::as_ref);
+    let target_null = vm
+        .jit_direct_targets
+        .get(pid as usize)
+        .is_none_or(|t| t.fn_ptr.is_null());
     if let Some(e) = entry {
         if e.eviction_count > 0 && e.compiled.is_none() {
             return "evicted";
-        }
-        if !e.disabled && e.compiled.is_some() && e.tier == crate::vm::JitCodeTier::Baseline {
-            return "baseline_only";
         }
         if e.compiled.is_none() && !e.disabled {
             return "not_installed";
@@ -4305,6 +4306,14 @@ fn classify_no_direct_target(vm: &Vm, pid: u32, callee: JsValue, argc: usize) ->
         if proto.is_async || proto.is_generator || proto.is_strict {
             return "other";
         }
+    }
+    if target_null
+        && let Some(e) = entry
+        && !e.disabled
+        && e.compiled.is_some()
+        && e.tier == crate::vm::JitCodeTier::Baseline
+    {
+        return "baseline_only";
     }
     if callee
         .as_handle()

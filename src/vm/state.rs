@@ -1994,6 +1994,33 @@ pub struct Vm {
     /// Current nesting depth of active native JIT / OSR entries sharing `jit_ctx`.
     #[cfg(feature = "jit")]
     pub(crate) jit_ctx_depth: u32,
+    /// Cached `Vm` pointer last written into `jit_ctx`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_vm_ptr: usize,
+    /// Cached `current_realm.index()` last written into `jit_ctx`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_realm_index: u32,
+    /// Cached `heap.gc_runs()` last used to refresh `jit_ctx` realm/heap pointers.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_gc_runs: u64,
+    /// Cached `cur_realm.global_epoch` last used to refresh `jit_ctx` realm pointers.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_global_epoch: u64,
+    /// Cached `cur_realm.scalar_repl_cell.version()` last synced into `jit_ctx`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_scalar_repl_ver: u64,
+    /// Cached `max_call_depth` last passed to `frames.prepare_jit`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_max_call_depth: usize,
+    /// Cached `reg_stack.len()` last written into `jit_ctx`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_reg_stack_cap: usize,
+    /// Cached `jit_direct_targets.as_ptr()` last written into `jit_ctx`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_direct_targets_ptr: usize,
+    /// Cached `jit_direct_targets.len()` last written into `jit_ctx`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_cache_direct_targets_len: usize,
     /// Active JIT property/private exit helper (`0`=none, `1`=get_prop, `2`=set_prop, `3`=get_private, `4`=set_private).
     #[cfg(feature = "jit")]
     pub(crate) jit_prop_exit_kind: u8,
@@ -2369,6 +2396,24 @@ impl Vm {
             jit_ctx: None,
             #[cfg(feature = "jit")]
             jit_ctx_depth: 0,
+            #[cfg(feature = "jit")]
+            jit_cache_vm_ptr: 0,
+            #[cfg(feature = "jit")]
+            jit_cache_realm_index: u32::MAX,
+            #[cfg(feature = "jit")]
+            jit_cache_gc_runs: u64::MAX,
+            #[cfg(feature = "jit")]
+            jit_cache_global_epoch: u64::MAX,
+            #[cfg(feature = "jit")]
+            jit_cache_scalar_repl_ver: u64::MAX,
+            #[cfg(feature = "jit")]
+            jit_cache_max_call_depth: 0,
+            #[cfg(feature = "jit")]
+            jit_cache_reg_stack_cap: 0,
+            #[cfg(feature = "jit")]
+            jit_cache_direct_targets_ptr: 0,
+            #[cfg(feature = "jit")]
+            jit_cache_direct_targets_len: 0,
             #[cfg(feature = "jit")]
             jit_prop_exit_kind: 0,
             #[cfg(feature = "jit")]
@@ -7107,16 +7152,14 @@ impl Vm {
         let base_eligible =
             !proto.is_generator && !proto.is_async && proto.arguments_reg.is_none() && !has_with;
         let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
-        // Baseline functions do not increment hotness on direct-call entry, so publishing
-        // `JitCodeTier::Baseline` here would trap hot callees in Baseline and prevent Tier-2
-        // Cranelift promotion. Only publish Cranelift targets.
+        // Publish both Baseline and Cranelift targets so direct calls jump straight into
+        // compiled Baseline code without leaving the JIT. Direct calls increment
+        // `DirectCallTarget::runs`, which `flush_direct_call_runs` folds into `fast_execs`.
         let jit_entry = if base_eligible {
             self.jit_table
                 .get(idx)
                 .and_then(Option::as_ref)
-                .filter(|e| {
-                    !e.disabled && e.tier != JitCodeTier::Baseline && (e.optimized || !is_large_fn)
-                })
+                .filter(|e| !e.disabled && (e.optimized || !is_large_fn))
         } else {
             None
         };
