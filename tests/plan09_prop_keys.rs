@@ -4,18 +4,28 @@
 //! interpreter, default JIT, sync JIT, and Cranelift-only modes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use ecmar::{EcmaResult, Realm, VmConfig};
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
-// SAFETY: forwards directly to `System` after incrementing an atomic counter.
+fn bump_thread_alloc_count() {
+    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
+}
+
+fn thread_alloc_count() -> usize {
+    ALLOC_COUNT.with(Cell::get)
+}
+
+// SAFETY: forwards directly to `System` after incrementing a thread-local counter.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        bump_thread_alloc_count();
         unsafe { System.alloc(layout) }
     }
 
@@ -24,7 +34,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        bump_thread_alloc_count();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -109,9 +119,9 @@ fn has_own_property_in_get_index_zero_alloc() -> EcmaResult<()> {
     "#;
     let _ = realm.eval(setup)?;
 
-    let before = ALLOC_COUNT.load(Ordering::Relaxed);
+    let before = thread_alloc_count();
     let res = realm.eval("run(2000)")?;
-    let after = ALLOC_COUNT.load(Ordering::Relaxed);
+    let after = thread_alloc_count();
     let allocs = after.saturating_sub(before);
 
     assert_eq!(realm.format_value(res), "158000");
@@ -140,9 +150,9 @@ fn array_push_ordinary_array_zero_alloc_per_push() -> EcmaResult<()> {
     "#;
     let _ = realm.eval(setup)?;
 
-    let before = ALLOC_COUNT.load(Ordering::Relaxed);
+    let before = thread_alloc_count();
     let res = realm.eval("runPush(2000)")?;
-    let after = ALLOC_COUNT.load(Ordering::Relaxed);
+    let after = thread_alloc_count();
     let allocs = after.saturating_sub(before);
 
     assert_eq!(realm.format_value(res), "2010");

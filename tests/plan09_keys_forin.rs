@@ -3,18 +3,32 @@
 //! differential tests across interpreter, default JIT, sync JIT, and Cranelift-only modes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use ecmar::{EcmaResult, Realm, VmConfig};
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
-// SAFETY: forwards directly to `System` after incrementing an atomic counter.
+fn bump_thread_alloc_count() {
+    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
+}
+
+fn reset_thread_alloc_count() {
+    ALLOC_COUNT.with(|c| c.set(0));
+}
+
+fn thread_alloc_count() -> usize {
+    ALLOC_COUNT.with(Cell::get)
+}
+
+// SAFETY: forwards directly to `System` after incrementing a thread-local counter.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        bump_thread_alloc_count();
         unsafe { System.alloc(layout) }
     }
 
@@ -23,7 +37,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        bump_thread_alloc_count();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -117,9 +131,9 @@ fn cached_shape_for_in_and_object_keys_zero_alloc_per_key() -> EcmaResult<()> {
     // Warm up slab capacity without background threads.
     let _ = realm.collect_garbage();
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    reset_thread_alloc_count();
     let for_in_count = realm.eval("__benchForIn(__obj, 200)")?;
-    let for_in_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let for_in_allocs = thread_alloc_count();
     assert_eq!(realm.format_value(for_in_count), "4000");
     // 200 loops * 20 keys = 4,000 keys. Zero per-key allocs: at most ~1 array vec per loop.
     assert!(
@@ -129,9 +143,9 @@ fn cached_shape_for_in_and_object_keys_zero_alloc_per_key() -> EcmaResult<()> {
 
     let _ = realm.collect_garbage();
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    reset_thread_alloc_count();
     let keys_count = realm.eval("__benchObjectKeys(__obj, 200)")?;
-    let keys_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let keys_allocs = thread_alloc_count();
     assert_eq!(realm.format_value(keys_count), "4000");
     assert!(
         keys_allocs <= 250,
