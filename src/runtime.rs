@@ -197,8 +197,16 @@ impl Realm {
 
     /// Completes a previously pending [`ModuleLoader::request`] for `(resolved, import_type)`.
     ///
-    /// Call this outside a running turn. Returns `Ok(())` and does nothing if the request
-    /// was cancelled by realm teardown or module eviction.
+    /// Call this outside a running turn. One `finish_module_load` call answers **all** live
+    /// realms waiting for `(resolved, import_type)`—a host with multiple fetches for one URL
+    /// makes only **one** `finish_module_load` call.
+    ///
+    /// The arrived source or error is stored into every waiting realm first, and each realm is
+    /// then advanced. If any realm returns an error (such as [`EcmaError::Timeout`]), the first
+    /// error is returned after all waiting realms have been processed.
+    ///
+    /// Returns `Ok(())` and does nothing if the request was cancelled by realm teardown or
+    /// module eviction.
     pub fn finish_module_load(
         &mut self,
         resolved: &str,

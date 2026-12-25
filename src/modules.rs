@@ -568,9 +568,14 @@ impl Vm {
 
     /// Completes a previously pending [`ModuleLoader::request`] for `(resolved, import_type)`.
     ///
-    /// Call this outside a running turn. Checks both the active realm and all live (non-dropped)
-    /// realms for pending requests matching `(resolved, import_type)`, advancing each owning realm
-    /// inside the current turn so the stop signal applies.
+    /// Call this outside a running turn. One `finish_module_load` call answers **all** live
+    /// (non-dropped) realms waiting for `(resolved, import_type)`—a host with multiple fetches
+    /// for one URL makes only **one** `finish_module_load` call.
+    ///
+    /// The arrived source or error is stored into every waiting realm first, and each realm is
+    /// then advanced inside the current turn so the stop signal applies. If any realm returns an
+    /// error (such as [`EcmaError::Timeout`]), the first error is returned after all waiting
+    /// realms have been processed.
     ///
     /// Returns `Ok(())` and does nothing if the request was cancelled by `drop_realm`,
     /// `evict_module`, `evict_modules_with_prefix`, or `clear_modules`. Returns an error if no
@@ -621,7 +626,7 @@ impl Vm {
         }
 
         let prev_realm = self.current_realm;
-        for realm_id in target_realms {
+        for &realm_id in &target_realms {
             if realm_id != self.current_realm {
                 self.switch_realm(realm_id);
             }
@@ -643,21 +648,28 @@ impl Vm {
                     );
                 }
             }
-            let advance_res = self.advance_pending_modules();
-            if let Err(err) = advance_res {
-                if self.current_realm != prev_realm {
-                    self.switch_realm(prev_realm);
-                }
+        }
+        let mut first_err: Option<EcmaError> = None;
+        for realm_id in target_realms {
+            if realm_id != self.current_realm {
+                self.switch_realm(realm_id);
+            }
+            if let Err(err) = self.advance_pending_modules() {
                 if matches!(err, EcmaError::Timeout) {
                     self.acknowledge_stop();
                 }
-                return Err(err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
         if self.current_realm != prev_realm {
             self.switch_realm(prev_realm);
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Starts a dynamic `import()` for an already-resolved `(resolved, import_type)`.
