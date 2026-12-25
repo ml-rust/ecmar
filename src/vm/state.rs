@@ -1498,6 +1498,8 @@ pub(crate) struct DirectEvalCtx {
     pub(crate) new_target: JsValue,
     /// Calling function, whose closure context `class_env.captures` refer to.
     pub(crate) callee: JsValue,
+    /// Calling frame's own lexical context (used when `class_env.use_frame_context` is set).
+    pub(crate) frame_context: Option<Handle>,
 }
 
 /// Cached byte offsets from the most recent successful `RegExp` match, backing
@@ -3596,10 +3598,14 @@ impl Vm {
             } else {
                 JsValue::undefined()
             };
-            let initial_context = callee
-                .as_handle()
-                .and_then(|h| self.heap.func(h))
-                .and_then(|f| f.context());
+            let initial_context = if c.class_env.as_ref().is_some_and(|e| e.use_frame_context) {
+                c.frame_context
+            } else {
+                callee
+                    .as_handle()
+                    .and_then(|h| self.heap.func(h))
+                    .and_then(|f| f.context())
+            };
             let out = self.run_script_with_this_and_context(
                 entry_pid,
                 c.this_val,

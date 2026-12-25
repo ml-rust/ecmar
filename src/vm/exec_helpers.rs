@@ -8187,16 +8187,19 @@ impl Vm {
                 .fast_execs
                 .saturating_add(u32::try_from(elem_len).unwrap_or(u32::MAX));
         }
-        let (is_small_cb, has_cold_ics, proto_ic_epoch, has_try_or_with) =
+        let (is_small_cb, has_cold_ics, proto_ic_epoch, unsupported_cb) =
             self.protos.get(proto_id as usize).map(|p| {
                 (
                     p.code.len() <= 64 && p.reg_count <= 32,
                     p.has_ics() && p.ic_epoch == 0,
                     p.ic_epoch,
-                    (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0,
+                    (p.call_flags
+                        & (crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH
+                            | crate::bytecode::CALL_FLAG_UNESCAPED_ARGS))
+                        != 0,
                 )
             })?;
-        if has_try_or_with {
+        if unsupported_cb {
             return None;
         }
         // Avoid compiling a callback with completely empty property ICs; let

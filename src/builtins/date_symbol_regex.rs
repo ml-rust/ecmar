@@ -2395,18 +2395,6 @@ pub(super) const fn utf16_unit_to_pua_char(unit: u16) -> char {
     }
 }
 
-/// Decodes a `char` produced by [`utf16_unit_to_pua_char`] back to UTF-16 code unit(s).
-#[inline]
-pub(super) fn push_pua_char_to_utf16(ch: char, out: &mut Vec<u16>) {
-    let cp = ch as u32;
-    if (0x10_0000..=0x10_07FF).contains(&cp) {
-        out.push((0xD800 + (cp - 0x10_0000)) as u16);
-    } else {
-        let mut buf = [0u16; 2];
-        out.extend_from_slice(ch.encode_utf16(&mut buf));
-    }
-}
-
 /// Encodes a flat UTF-8 string into Plane-16 UTF-16 code-unit representation
 /// if and only if it contains at least one astral character (`> U+FFFF`).
 pub(super) fn encode_str_to_pua_if_astral(s: &str) -> Option<String> {
@@ -7883,11 +7871,16 @@ fn exec_to_array(
     h: Handle,
     s_val: JsValue,
 ) -> EcmaResult<(JsValue, bool)> {
-    let unicode = match vm.heap.regexp(h) {
-        Some(re) => re.flags.contains('u') || re.flags.contains('v'),
+    let (unicode, encoded) = match vm.heap.regexp(h) {
+        Some(re) => {
+            let unicode = re.flags.contains('u') || re.flags.contains('v');
+            let encoded = crate::builtins::regexp_fast::encode_subject_if_needed(
+                vm, s_val, unicode, &re.source,
+            );
+            (unicode, encoded)
+        }
         None => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
-    let encoded = crate::builtins::regexp_fast::encode_subject_if_needed(vm, s_val, unicode);
     let mut spans = vm.cur_realm.regexp_fast.take_spans();
     if !crate::builtins::regexp_fast::builtin_exec_encoded(
         vm,
@@ -7910,7 +7903,9 @@ fn exec_to_array(
     for span in &spans {
         items.push(match *span {
             Some((a, b)) => match encoded.as_deref() {
-                Some(enc) => crate::builtins::regexp_fast::alloc_pua_substring(vm, enc, a, b)?,
+                Some(enc) => crate::builtins::regexp_fast::alloc_encoded_substring(
+                    vm, s_val, enc, unicode, a, b,
+                )?,
                 None => crate::builtins::string::alloc_substring(vm, s_val, a, b)?,
             },
             None => JsValue::undefined(),

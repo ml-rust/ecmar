@@ -22,33 +22,105 @@ fn pressure_script(prefix: &str, count: usize, calls: usize) -> String {
     s
 }
 
-/// 1. Under code pressure, eviction resets hotness and backs off recompile thresholds
-///    so short-lived functions do not thrash into thousands of recompiles.
+/// 1. Under code pressure with deterministic synchronous compilation, eviction resets
+///    hotness and backs off recompile thresholds so functions respect exact call-count
+///    gates, never thrash into recompiles, and stay within the code-size cap.
 #[test]
 fn eviction_resets_hotness_and_backs_off() -> EcmaResult<()> {
+    const MAX_BYTES: usize = 512 * 1024;
+    const FN_COUNT: usize = 120;
+    const CALLS_PER_FN: usize = 10;
+
+    // Above CALLS_PER_FN: no function (outer or inner closure) may compile.
+    let gated_cfg = VmConfig {
+        sync_jit: true,
+        baseline_threshold: 16,
+        hot_threshold: u32::MAX,
+        max_jit_code_bytes: MAX_BYTES,
+        ..VmConfig::default()
+    };
+    let mut gated_realm = Realm::with_config(gated_cfg)?;
+    let gated_out = gated_realm.eval(&pressure_script("e", FN_COUNT, CALLS_PER_FN))?;
+    let expected = gated_realm.format_value(gated_out);
+    #[cfg(feature = "jit")]
+    {
+        let gated_stats = gated_realm.stats();
+        assert_eq!(
+            gated_stats.jit_baseline_compiles, 0,
+            "expected 0 baseline compiles when threshold (16) > calls ({CALLS_PER_FN})"
+        );
+        assert_eq!(gated_stats.jit_tier2_compiles, 0);
+    }
+
+    // Deterministic synchronous compilation + eviction backoff under tight code cap.
     let cfg = VmConfig {
-        max_jit_code_bytes: 512 * 1024,
+        sync_jit: true,
+        baseline_threshold: 10,
+        hot_threshold: 10,
+        jit_loop_free_threshold: 10,
+        max_jit_code_bytes: MAX_BYTES,
         ..VmConfig::default()
     };
     let mut realm = Realm::with_config(cfg)?;
-    let out = realm.eval(&pressure_script("e", 120, 10))?;
-    let first = realm.format_value(out);
-    let out2 = realm.eval(&pressure_script("e", 120, 10))?;
-    assert_eq!(realm.format_value(out2), first);
+    let out = realm.eval(&pressure_script("e", FN_COUNT, CALLS_PER_FN))?;
+    assert_eq!(realm.format_value(out), expected);
+
+    // Compile a numeric loop function, force code pressure to evict it, then verify
+    // hotness reset + backoff prevents immediate recompilation on a small call count.
+    let target_src = r#"
+        function targetWork(n) {
+            var s = 0;
+            for (var i = 0; i < n; i++) s = (s + i * 3 + 1) | 0;
+            return s;
+        }
+        var exp = targetWork(40);
+        for (var k = 0; k < 15; k++) {
+            if (targetWork(40) !== exp) throw new Error("mismatch");
+        }
+        exp;
+    "#;
+    let t_exp = realm.eval(target_src)?;
+    let t_exp_str = realm.format_value(t_exp);
+
+    #[cfg(feature = "jit")]
+    let compiles_before_pressure = realm.stats().native_jit_compilations;
+
+    let mut pressure = String::new();
+    for i in 0..80 {
+        pressure.push_str(&format!(
+            "function p{i}(n){{var s={i};for(var j=0;j<n;j++)s=(s+j*3+1)|0;return s;}}\n"
+        ));
+    }
+    pressure.push_str("var tot=0;\n");
+    for i in 0..80 {
+        pressure.push_str(&format!("for(var c=0;c<12;c++)tot=(tot+p{i}(40))|0;\n"));
+    }
+    pressure.push_str("tot;");
+    let _ = realm.eval(&pressure)?;
+
+    #[cfg(feature = "jit")]
+    let compiles_after_pressure = realm.stats().native_jit_compilations;
+
+    let t_after = realm.eval("var r=0; for (var k=0; k<8; k++) r = targetWork(40); r;")?;
+    assert_eq!(realm.format_value(t_after), t_exp_str);
 
     #[cfg(feature = "jit")]
     {
         let stats = realm.stats();
         assert!(
-            stats.jit_code_bytes_in_use <= 512 * 1024,
-            "code in use {} exceeded cap",
-            stats.jit_code_bytes_in_use
+            stats.jit_code_bytes_in_use <= MAX_BYTES,
+            "code in use {} exceeded cap {}",
+            stats.jit_code_bytes_in_use,
+            MAX_BYTES
         );
-        // 10-run functions of this size should not wastefully compile or thrash.
+        assert_eq!(stats.jit_compile_failures, 0);
         assert!(
-            stats.jit_baseline_compiles < 120,
-            "expected size-gated baseline compiles < 120, got {}",
-            stats.jit_baseline_compiles
+            compiles_before_pressure > 0,
+            "expected targetWork to compile synchronously"
+        );
+        assert_eq!(
+            stats.native_jit_compilations, compiles_after_pressure,
+            "expected backoff to prevent recompiling targetWork after only 8 calls"
         );
     }
     Ok(())

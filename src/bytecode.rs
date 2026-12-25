@@ -1141,6 +1141,9 @@ pub struct EvalClassEnv {
     /// `(init_reg, init_ctx_slot, this_reg, this_ctx_slot)` for the enclosing derived constructor
     /// frame so direct `eval("super(...)")` updates its derived `this` box.
     pub derived_this_slots: Option<(u16, Option<u16>, u16, Option<u16>)>,
+    /// True when `captures` are relative to the caller frame's own lexical context
+    /// rather than `callee.context()`.
+    pub use_frame_context: bool,
 }
 
 /// `FunctionProto::call_flags`: function is declared `async`.

@@ -2531,6 +2531,163 @@ impl Compiler {
         Ok(())
     }
 
+    /// Links sloppy-mode simple parameters to their corresponding `arguments[i]`
+    /// properties using context-backed getter/setter accessors (ES §10.4.4.7).
+    ///
+    /// Only called for non-strict, non-arrow functions with a materialized `arguments`
+    /// object. Forces simple parameters to be captured in the function's root context
+    /// so writes to either the parameter (including via `eval`, `catch`, or closures)
+    /// or `arguments[i]` stay synchronized. `delete arguments[i]` removes the own
+    /// accessor property and permanently breaks the link for that index.
+    fn emit_mapped_arguments_links(
+        &mut self,
+        params: &[Param],
+        param_regs: &[u16],
+        args_reg: u16,
+    ) -> EcmaResult<()> {
+        if params.is_empty()
+            || !params.iter().all(|p| {
+                p.default.is_none() && !p.is_rest && matches!(p.pattern, Pattern::Ident(_))
+            })
+        {
+            return Ok(());
+        }
+        let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut links: Vec<(usize, String, u16)> = Vec::new();
+        let mut need_retry = false;
+        for (i, param) in params.iter().enumerate().rev() {
+            let Pattern::Ident(name) = &param.pattern else {
+                continue;
+            };
+            if !seen_names.insert(name.as_str()) {
+                continue;
+            }
+            let Some(&reg) = param_regs.get(i) else {
+                continue;
+            };
+            let state = self.cur_mut()?;
+            if let Some(local) = state.local_for_reg(reg) {
+                if let Some(slot) = local.ctx_slot {
+                    links.push((i, name.clone(), slot));
+                } else {
+                    let decl_id = local.decl_id;
+                    state.discovered_captures.insert(decl_id);
+                    need_retry = true;
+                }
+            }
+        }
+        if need_retry || links.is_empty() {
+            return Ok(());
+        }
+        links.reverse();
+        if self.cur()?.eval_class_env.is_none() {
+            let captures = links
+                .iter()
+                .map(|(_, name, slot)| crate::bytecode::LazyCapture {
+                    name: name.clone(),
+                    depth: 0,
+                    slot: *slot,
+                    is_const: false,
+                    tdz: false,
+                })
+                .collect();
+            self.cur_mut()?.eval_class_env =
+                Some(std::sync::Arc::new(crate::bytecode::EvalClassEnv {
+                    super_ctx: None,
+                    private_names: Vec::new(),
+                    captures,
+                    derived_this_slots: None,
+                    use_frame_context: true,
+                }));
+        }
+        let saved_regs = self.cur()?.next_reg;
+        let argc_reg = self.alloc_temp()?;
+        let idx_reg = self.alloc_temp()?;
+        let cmp_reg = self.alloc_temp()?;
+        let key_reg = self.alloc_temp()?;
+        let fn_reg = self.alloc_temp()?;
+        self.cur_mut()?.emit(OpCode::GetArgCount { dst: argc_reg });
+        let mut done_jumps: Vec<usize> = Vec::with_capacity(links.len());
+        for (i, _name, slot) in links {
+            self.cur_mut()?.emit(OpCode::LoadSmi {
+                dst: idx_reg,
+                val: i as i32,
+            });
+            self.cur_mut()?.emit(OpCode::Lt {
+                dst: cmp_reg,
+                a: idx_reg,
+                b: argc_reg,
+            });
+            let j_done = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: cmp_reg,
+                target: 0,
+            });
+            done_jumps.push(j_done);
+
+            let mut getter = crate::bytecode::FunctionProto::default();
+            getter.reg_count = 1;
+            getter.code = std::sync::Arc::new(vec![
+                OpCode::LoadCtx {
+                    dst: 0,
+                    depth: 0,
+                    slot,
+                },
+                OpCode::Return { src: 0 },
+            ]);
+            getter.sync_call_flags();
+            let getter_pid = self.finished.len() as u32;
+            self.finished.push(getter);
+
+            let mut setter = crate::bytecode::FunctionProto::default();
+            setter.param_count = 1;
+            setter.reg_count = 1;
+            setter.code = std::sync::Arc::new(vec![
+                OpCode::StoreCtx {
+                    depth: 0,
+                    slot,
+                    src: 0,
+                },
+                OpCode::LoadUndef { dst: 0 },
+                OpCode::Return { src: 0 },
+            ]);
+            setter.sync_call_flags();
+            let setter_pid = self.finished.len() as u32;
+            self.finished.push(setter);
+
+            let key_idx = self.cur_mut()?.add_string_const(&i.to_string())?;
+            self.cur_mut()?.emit(OpCode::LoadConst {
+                dst: key_reg,
+                idx: key_idx,
+            });
+            self.cur_mut()?.emit(OpCode::MakeClosure {
+                dst: fn_reg,
+                proto_id: getter_pid,
+            });
+            self.cur_mut()?.emit(OpCode::DefineObjectAccessor {
+                obj: args_reg,
+                key: key_reg,
+                func: fn_reg,
+                is_setter: false,
+            });
+            self.cur_mut()?.emit(OpCode::MakeClosure {
+                dst: fn_reg,
+                proto_id: setter_pid,
+            });
+            self.cur_mut()?.emit(OpCode::DefineObjectAccessor {
+                obj: args_reg,
+                key: key_reg,
+                func: fn_reg,
+                is_setter: true,
+            });
+        }
+        let end_pc = self.cur()?.code.len() as u32;
+        for j in done_jumps {
+            self.cur_mut()?.patch_jump(j, end_pc);
+        }
+        self.cur_mut()?.restore_regs(saved_regs);
+        Ok(())
+    }
+
     /// Compiles parameters and body of `func` into the frame already pushed on `self.funcs`.
     #[allow(clippy::too_many_arguments)]
     fn compile_function_body(
@@ -2607,6 +2764,10 @@ impl Compiler {
                 let args_reg = self.declare_local("arguments", false)?;
                 self.cur_mut()?.arguments_reg = Some(args_reg);
                 self.emit_sync_local(args_reg)?;
+                if !is_strict {
+                    let param_regs: Vec<u16> = param_inits.iter().map(|&(r, _, _, _)| r).collect();
+                    self.emit_mapped_arguments_links(&func.params, &param_regs, args_reg)?;
+                }
             }
         }
 
@@ -3138,6 +3299,10 @@ impl Compiler {
                 let args_reg = self.declare_local("arguments", false)?;
                 self.cur_mut()?.arguments_reg = Some(args_reg);
                 self.emit_sync_local(args_reg)?;
+                if !lazy.is_strict {
+                    let param_regs: Vec<u16> = param_inits.iter().map(|&(r, _, _, _)| r).collect();
+                    self.emit_mapped_arguments_links(&lazy.params, &param_regs, args_reg)?;
+                }
             }
         }
 

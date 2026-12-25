@@ -103,7 +103,7 @@ fn escaped_arguments_still_allocate_object() -> EcmaResult<()> {
             return out.join('|');
         })()
     "#;
-    assert_eq!(eval_str(src)?, "2|7|8|7|22|33|8|55|66|99|1|1|0,undefined");
+    assert_eq!(eval_str(src)?, "2|7|8|7|22|33|8|55|66|99|42|1|0,undefined");
     Ok(())
 }
 

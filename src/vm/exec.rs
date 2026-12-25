@@ -703,21 +703,28 @@ impl Vm {
                     .copied()
                     .unwrap_or_else(JsValue::undefined));
             }
+            if let Some(obj_proto) = self.cur_realm.object_proto {
+                let key = i.to_string();
+                return self.get_property(JsValue::from_handle(obj_proto), &key);
+            }
             return Ok(JsValue::undefined());
         }
-        let key = self.to_property_key(idx_val);
+        let key = self.to_property_key(idx_val).into_owned();
         if key == "length" {
             return Ok(JsValue::from_int(argc as i32));
         }
         if let Ok(i) = key.parse::<usize>()
             && i < argc
-            && i.to_string() == key.as_ref()
+            && i.to_string() == key
         {
             return Ok(self
                 .reg_stack
                 .get(args_base + i)
                 .copied()
                 .unwrap_or_else(JsValue::undefined));
+        }
+        if let Some(obj_proto) = self.cur_realm.object_proto {
+            return self.get_property(JsValue::from_handle(obj_proto), &key);
         }
         Ok(JsValue::undefined())
     }

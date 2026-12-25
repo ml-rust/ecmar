@@ -366,8 +366,7 @@ dependencies = [
 [[package]]
 name = "regexr"
 version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faa8e01f7954d103e615f1c2fdff6a6fe7b445b50d66e3db8fb47a0d8ec90790"
+source = "git+https://github.com/ml-rust/regexr?rev=af8e0b1b99042cc07cdfa4b5324ff9ee7eec9b68#af8e0b1b99042cc07cdfa4b5324ff9ee7eec9b68"
 dependencies = [
  "aho-corasick",
  "dynasm",

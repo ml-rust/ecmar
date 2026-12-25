@@ -237,6 +237,7 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         callee: vm
             .active_function_of_frame(vm.frames.len() - 1)
             .map_or(frame.callee, JsValue::from_handle),
+        frame_context: frame.context(),
     };
     vm.eval_source_with_strict(&source, Some(ctx))
 }

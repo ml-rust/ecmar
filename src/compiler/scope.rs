@@ -1350,6 +1350,7 @@ impl Compiler {
             private_names,
             captures,
             derived_this_slots,
+            use_frame_context: false,
         }));
         Ok(())
     }

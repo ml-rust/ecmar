@@ -10,9 +10,8 @@ use std::sync::Arc;
 use crate::builtins::ceil_char_boundary;
 use crate::builtins::date_symbol_regex::{
     MAX_INPUT_BYTES, captures_from_offset, encode_str_to_pua_if_astral, find_from_offset,
-    get_regexp_last_index, push_pua_char_to_utf16, set_regexp_last_index,
-    set_regexp_last_index_strict, sticky_anchored, utf16_offset_to_byte_floor,
-    utf16_unit_to_pua_char,
+    get_regexp_last_index, set_regexp_last_index, set_regexp_last_index_strict, sticky_anchored,
+    utf16_offset_to_byte_floor, utf16_unit_to_pua_char,
 };
 use crate::builtins::string::{alloc_substring, byte_to_utf16_offset, utf16_offset_to_byte_ceil};
 use crate::error::{EcmaError, EcmaResult};
@@ -1139,7 +1138,56 @@ fn cached_match(
 ///   Valid surrogate pairs stay combined as astral code points; lone surrogates map to Plane 16.
 ///
 /// Returns `None` for ASCII and BMP-only strings without lone surrogates (zero allocation).
-pub(crate) fn encode_subject_if_needed(vm: &Vm, s_val: JsValue, unicode: bool) -> Option<String> {
+/// Candidate BMP noncharacters used as stand-ins for lone surrogates in `u`/`v` mode.
+const SURROGATE_MARKERS: &[char] = &[
+    '\u{FDD0}', '\u{FDD1}', '\u{FDD2}', '\u{FDD3}', '\u{FDD4}', '\u{FDD5}', '\u{FDD6}', '\u{FDD7}',
+    '\u{FDD8}', '\u{FDD9}', '\u{FDDA}', '\u{FDDB}', '\u{FDDC}', '\u{FDDD}', '\u{FDDE}', '\u{FDDF}',
+    '\u{FDE0}', '\u{FDE1}', '\u{FDE2}', '\u{FDE3}', '\u{FDE4}', '\u{FDE5}', '\u{FDE6}', '\u{FDE7}',
+    '\u{FDE8}', '\u{FDE9}', '\u{FDEA}', '\u{FDEB}', '\u{FDEC}', '\u{FDED}', '\u{FDEE}', '\u{FDEF}',
+    '\u{FFFE}', '\u{FFFF}',
+];
+
+#[inline]
+fn u16_hex_lower(code: u16) -> [u8; 4] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    [
+        HEX[((code >> 12) & 0xF) as usize],
+        HEX[((code >> 8) & 0xF) as usize],
+        HEX[((code >> 4) & 0xF) as usize],
+        HEX[(code & 0xF) as usize],
+    ]
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
+fn pick_surrogate_marker(units: &[u16], pattern_source: &str) -> char {
+    let pat_bytes = pattern_source.as_bytes();
+    for &ch in SURROGATE_MARKERS {
+        let code = ch as u16;
+        if units.contains(&code) || pattern_source.contains(ch) {
+            continue;
+        }
+        let hex = u16_hex_lower(code);
+        if contains_ascii_ci(pat_bytes, &hex) {
+            continue;
+        }
+        return ch;
+    }
+    '\u{FDD0}'
+}
+
+pub(crate) fn encode_subject_if_needed(
+    vm: &Vm,
+    s_val: JsValue,
+    unicode: bool,
+    pattern_source: &str,
+) -> Option<String> {
     let sh = s_val.as_handle()?;
     let js_str = vm.heap.js_string(sh)?;
     if js_str.is_ascii() {
@@ -1147,6 +1195,25 @@ pub(crate) fn encode_subject_if_needed(vm: &Vm, s_val: JsValue, unicode: bool) -
     }
     if unicode {
         let units = js_str.as_utf16_slice()?;
+        let has_lone = units.iter().enumerate().any(|(i, &u)| {
+            if (0xD800..=0xDBFF).contains(&u) {
+                !units
+                    .get(i + 1)
+                    .is_some_and(|&lo| (0xDC00..=0xDFFF).contains(&lo))
+            } else if (0xDC00..=0xDFFF).contains(&u) {
+                i == 0
+                    || !units
+                        .get(i - 1)
+                        .is_some_and(|&hi| (0xD800..=0xDBFF).contains(&hi))
+            } else {
+                false
+            }
+        });
+        let marker = if has_lone {
+            pick_surrogate_marker(units, pattern_source)
+        } else {
+            '\u{FDD0}'
+        };
         let mut out = String::with_capacity(units.len() * 3);
         let mut i = 0;
         while i < units.len() {
@@ -1159,7 +1226,7 @@ pub(crate) fn encode_subject_if_needed(vm: &Vm, s_val: JsValue, unicode: bool) -
                 if let Some(ch) = char::from_u32(cp) {
                     out.push(ch);
                 } else {
-                    out.push('\u{FDD0}');
+                    out.push(marker);
                 }
                 i += 2;
                 continue;
@@ -1167,7 +1234,7 @@ pub(crate) fn encode_subject_if_needed(vm: &Vm, s_val: JsValue, unicode: bool) -
             if let Some(ch) = char::from_u32(u as u32) {
                 out.push(ch);
             } else {
-                out.push('\u{FDD0}');
+                out.push(marker);
             }
             i += 1;
         }
@@ -1186,14 +1253,7 @@ pub(crate) fn encode_subject_if_needed(vm: &Vm, s_val: JsValue, unicode: bool) -
 
 #[inline]
 fn pua_char_utf16_len(ch: char, unicode: bool) -> usize {
-    let cp = ch as u32;
-    if (0x10_0000..=0x10_07FF).contains(&cp) {
-        1
-    } else if unicode {
-        ch.len_utf16()
-    } else {
-        1
-    }
+    if unicode { ch.len_utf16() } else { 1 }
 }
 
 pub(crate) fn pua_utf16_to_byte(enc: &str, target_u16: usize, unicode: bool) -> usize {
@@ -1216,37 +1276,54 @@ pub(crate) fn pua_byte_to_utf16(enc: &str, byte_idx: usize, unicode: bool) -> us
         .sum()
 }
 
-pub(crate) fn alloc_pua_substring(
+/// Maps byte range `start..end` in `enc` back to UTF-16 code-unit offsets in the original
+/// subject string `s_val`, then allocates that substring directly from `s_val`.
+pub(crate) fn alloc_encoded_substring(
     vm: &mut Vm,
+    s_val: JsValue,
     enc: &str,
+    unicode: bool,
     start: usize,
     end: usize,
 ) -> EcmaResult<JsValue> {
-    let slice = enc.get(start..end).unwrap_or_default();
-    let mut units = Vec::with_capacity(slice.len());
-    for ch in slice.chars() {
-        push_pua_char_to_utf16(ch, &mut units);
+    if start >= end {
+        return vm.heap.alloc_str("").map(JsValue::from_handle);
+    }
+    let u_start = pua_byte_to_utf16(enc, start, unicode);
+    let u_end = pua_byte_to_utf16(enc, end, unicode);
+    let h = s_val
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    let units = vm.heap.collect_utf16_units(h);
+    let u_end = u_end.min(units.len());
+    let u_start = u_start.min(u_end);
+    if u_start == 0 && u_end == units.len() {
+        return Ok(s_val);
     }
     vm.heap
-        .alloc_utf16_string_vec(units)
+        .alloc_utf16_string(&units[u_start..u_end])
         .map(JsValue::from_handle)
 }
 
-fn push_pua_slice_to_utf16(
+fn push_encoded_slice_to_utf16(
     out: &mut Vec<u16>,
     enc: &str,
+    subject_u16: &[u16],
+    unicode: bool,
     start: usize,
     end: usize,
     max_len: usize,
 ) -> EcmaResult<()> {
-    let slice = enc.get(start..end).unwrap_or_default();
-    for ch in slice.chars() {
-        push_pua_char_to_utf16(ch, out);
+    if start >= end {
+        return Ok(());
     }
-    if out.len().saturating_mul(2) > max_len {
-        return Err(EcmaError::RangeError("Invalid string length".into()));
+    let u_start = pua_byte_to_utf16(enc, start, unicode).min(subject_u16.len());
+    let u_end = pua_byte_to_utf16(enc, end, unicode).min(subject_u16.len());
+    if u_start >= u_end {
+        return Ok(());
     }
-    Ok(())
+    push_utf16_slice(out, &subject_u16[u_start..u_end], max_len)
 }
 
 fn js_string_to_utf16_vec(vm: &Vm, s_val: JsValue) -> EcmaResult<Vec<u16>> {
@@ -1278,10 +1355,12 @@ fn push_utf16_slice(out: &mut Vec<u16>, part: &[u16], max_len: usize) -> EcmaRes
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_replacement_utf16(
     out: &mut Vec<u16>,
     template_u16: &[u16],
     subject_pua: Option<&str>,
+    unicode: bool,
     subject_u16: &[u16],
     caps: &[Span],
     groups: Option<&NamedGroups>,
@@ -1290,7 +1369,7 @@ fn expand_replacement_utf16(
     let (start, end) = caps.first().copied().flatten().unwrap_or_default();
     let push_span = |out: &mut Vec<u16>, a: usize, b: usize| -> EcmaResult<()> {
         if let Some(enc) = subject_pua {
-            push_pua_slice_to_utf16(out, enc, a, b, max_len)
+            push_encoded_slice_to_utf16(out, enc, subject_u16, unicode, a, b, max_len)
         } else {
             push_utf16_slice(out, subject_u16.get(a..b).unwrap_or_default(), max_len)
         }
@@ -1398,11 +1477,10 @@ pub(crate) fn builtin_exec(
     spans: &mut Vec<Span>,
     captures: bool,
 ) -> EcmaResult<bool> {
-    let unicode = vm
-        .heap
-        .regexp(rx)
-        .is_some_and(|re| re.flags.contains('u') || re.flags.contains('v'));
-    let encoded = encode_subject_if_needed(vm, s_val, unicode);
+    let encoded = vm.heap.regexp(rx).and_then(|re| {
+        let unicode = re.flags.contains('u') || re.flags.contains('v');
+        encode_subject_if_needed(vm, s_val, unicode, &re.source)
+    });
     builtin_exec_encoded(vm, this, rx, s_val, encoded.as_deref(), spans, captures)
 }
 
@@ -1790,7 +1868,10 @@ pub(crate) fn replace(
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let encoded = encode_subject_if_needed(vm, s_val, pat.unicode);
+    let encoded = {
+        let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
+        encode_subject_if_needed(vm, s_val, pat.unicode, src)
+    };
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let stride = collect(vm, rx, &pat, s_val, encoded.as_deref(), &mut spans)?;
@@ -1814,13 +1895,9 @@ pub(crate) fn replace(
             )
         })?
     } else if encoded.is_some() || js_string_has_lone_surrogate(vm, replacement) {
-        let subject_u16 = if encoded.is_some() {
-            Vec::new()
-        } else {
-            js_string_to_utf16_vec(vm, s_val)?
-        };
+        let subject_u16 = js_string_to_utf16_vec(vm, s_val)?;
         let template_u16 = js_string_to_utf16_vec(vm, replacement)?;
-        let mut out = Vec::with_capacity(encoded.as_deref().map_or(subject_u16.len(), str::len));
+        let mut out = Vec::with_capacity(subject_u16.len());
         let mut copied = 0usize;
         for caps in spans.chunks_exact(stride) {
             let Some((start, end)) = caps.first().copied().flatten() else {
@@ -1828,7 +1905,15 @@ pub(crate) fn replace(
             };
             if start >= copied {
                 if let Some(enc) = encoded.as_deref() {
-                    push_pua_slice_to_utf16(&mut out, enc, copied, start, max_len)?;
+                    push_encoded_slice_to_utf16(
+                        &mut out,
+                        enc,
+                        &subject_u16,
+                        pat.unicode,
+                        copied,
+                        start,
+                        max_len,
+                    )?;
                 } else {
                     push_utf16_slice(
                         &mut out,
@@ -1840,6 +1925,7 @@ pub(crate) fn replace(
                     &mut out,
                     &template_u16,
                     encoded.as_deref(),
+                    pat.unicode,
                     &subject_u16,
                     caps,
                     pat.info.groups.as_ref(),
@@ -1849,7 +1935,15 @@ pub(crate) fn replace(
             }
         }
         if let Some(enc) = encoded.as_deref() {
-            push_pua_slice_to_utf16(&mut out, enc, copied, enc.len(), max_len)?;
+            push_encoded_slice_to_utf16(
+                &mut out,
+                enc,
+                &subject_u16,
+                pat.unicode,
+                copied,
+                enc.len(),
+                max_len,
+            )?;
         } else {
             push_utf16_slice(
                 &mut out,
@@ -1930,7 +2024,8 @@ fn replace_with_function(
             vm.prepare_fast_callback(function, JsValue::undefined(), arg_count, estimated_calls);
         let res = (|| -> EcmaResult<JsValue> {
             if let Some(enc) = encoded {
-                let mut out: Vec<u16> = Vec::new();
+                let subject_u16 = js_string_to_utf16_vec(vm, s_val)?;
+                let mut out: Vec<u16> = Vec::with_capacity(subject_u16.len());
                 let mut copied = 0usize;
                 let (mut byte, mut unit) = (0usize, 0usize);
                 let mut args = if simple_match {
@@ -1946,7 +2041,7 @@ fn replace_with_function(
                         continue;
                     };
                     let result = if simple_match {
-                        let m_val = alloc_pua_substring(vm, enc, start, end)?;
+                        let m_val = alloc_encoded_substring(vm, s_val, enc, unicode, start, end)?;
                         unit += pua_byte_to_utf16(&enc[byte..], start - byte, unicode);
                         byte = start;
                         let fixed = [m_val, Vm::number_to_value(unit as f64), s_val];
@@ -1961,7 +2056,9 @@ fn replace_with_function(
                         args.clear();
                         for span in caps {
                             args.push(match *span {
-                                Some((a, b)) => alloc_pua_substring(vm, enc, a, b)?,
+                                Some((a, b)) => {
+                                    alloc_encoded_substring(vm, s_val, enc, unicode, a, b)?
+                                }
                                 None => JsValue::undefined(),
                             });
                         }
@@ -1992,13 +2089,29 @@ fn replace_with_function(
                         vm.heap.alloc_string(s)?
                     };
                     if start >= copied {
-                        push_pua_slice_to_utf16(&mut out, enc, copied, start, max_len)?;
+                        push_encoded_slice_to_utf16(
+                            &mut out,
+                            enc,
+                            &subject_u16,
+                            unicode,
+                            copied,
+                            start,
+                            max_len,
+                        )?;
                         let rep_u16 = js_string_to_utf16_vec(vm, result_val)?;
                         push_utf16_slice(&mut out, &rep_u16, max_len)?;
                         copied = end;
                     }
                 }
-                push_pua_slice_to_utf16(&mut out, enc, copied, enc.len(), max_len)?;
+                push_encoded_slice_to_utf16(
+                    &mut out,
+                    enc,
+                    &subject_u16,
+                    unicode,
+                    copied,
+                    enc.len(),
+                    max_len,
+                )?;
                 return vm
                     .heap
                     .alloc_utf16_string_vec(out)
@@ -2114,7 +2227,10 @@ pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResul
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let encoded = encode_subject_if_needed(vm, s_val, pat.unicode);
+    let encoded = {
+        let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
+        encode_subject_if_needed(vm, s_val, pat.unicode, src)
+    };
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let stride = collect(vm, rx, &pat, s_val, encoded.as_deref(), &mut spans)?;
@@ -2123,7 +2239,7 @@ pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResul
         for caps in spans.chunks_exact(stride) {
             let (a, b) = caps.first().copied().flatten().unwrap_or_default();
             items.push(match encoded.as_deref() {
-                Some(enc) => alloc_pua_substring(vm, enc, a, b)?,
+                Some(enc) => alloc_encoded_substring(vm, s_val, enc, pat.unicode, a, b)?,
                 None => alloc_substring(vm, s_val, a, b)?,
             });
         }
@@ -2142,7 +2258,10 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let encoded = encode_subject_if_needed(vm, s_val, pat.unicode);
+    let encoded = {
+        let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
+        encode_subject_if_needed(vm, s_val, pat.unicode, src)
+    };
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let index = if let Some(enc) = encoded.as_deref() {
@@ -2182,7 +2301,10 @@ pub(crate) fn split(
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let encoded = encode_subject_if_needed(vm, s_val, pat.unicode);
+    let encoded = {
+        let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
+        encode_subject_if_needed(vm, s_val, pat.unicode, src)
+    };
     let size = encoded.as_deref().map_or(raw_size, str::len);
     let limit = limit as usize;
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
@@ -2265,7 +2387,7 @@ pub(crate) fn split(
     for part in parts {
         items.push(match part {
             Some((a, b)) => match encoded.as_deref() {
-                Some(enc) => alloc_pua_substring(vm, enc, a, b)?,
+                Some(enc) => alloc_encoded_substring(vm, s_val, enc, pat.unicode, a, b)?,
                 None => alloc_substring(vm, s_val, a, b)?,
             },
             None => JsValue::undefined(),

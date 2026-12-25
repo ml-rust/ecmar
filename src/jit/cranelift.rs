@@ -1706,6 +1706,8 @@ struct IrState<'a> {
     active_no_overflow_inc_mask: Cell<u64>,
     active_loop_range: Cell<Option<(usize, usize)>>,
     active_loop_idx: Cell<Option<usize>>,
+    proto_ta_fb: u16,
+    in_loop_pcs: Vec<bool>,
     hoisted_ta_vars: Vec<Vec<HoistedTaSlot>>,
     fast_iters: Vec<FastIterSlot>,
     local_ta_cache: std::cell::RefCell<Vec<LocalTaEntry>>,
@@ -1923,6 +1925,24 @@ impl<'a> IrState<'a> {
         vars.iter().find(|&&(r, _, _, _, _)| r == reg).map(
             |&(_, ta_tag, ptr_var, len_var, bce_iv_reg)| (ta_tag, ptr_var, len_var, bce_iv_reg),
         )
+    }
+
+    fn is_in_loop(&self, pc: u32) -> bool {
+        self.in_loop_pcs.get(pc as usize).copied().unwrap_or(false)
+    }
+
+    fn effective_index_fb(&self, pc: u32) -> u16 {
+        let fb = self
+            .proto
+            .index_feedback
+            .get(pc as usize)
+            .copied()
+            .unwrap_or(0);
+        if fb == 0 && self.proto_ta_fb != 0 && self.is_in_loop(pc) {
+            IDX_FB_ALL_TA
+        } else {
+            fb
+        }
     }
 
     #[inline]
@@ -4307,6 +4327,29 @@ fn build_ir<'a>(
         active_no_overflow_inc_mask: Cell::new(0),
         active_loop_range: Cell::new(None),
         active_loop_idx: Cell::new(None),
+        proto_ta_fb: proto
+            .index_feedback
+            .iter()
+            .copied()
+            .fold(0u16, |acc, b| acc | (b & IDX_FB_ALL_TA)),
+        in_loop_pcs: if proto
+            .index_feedback
+            .iter()
+            .any(|&b| (b & IDX_FB_ALL_TA) != 0)
+        {
+            let mut flags = vec![false; proto.code.len()];
+            for (pc, op) in proto.code.iter().enumerate() {
+                if let OpCode::LoopBack { target } = *op {
+                    let start = (target as usize).min(pc);
+                    for flag in flags.iter_mut().take(pc + 1).skip(start) {
+                        *flag = true;
+                    }
+                }
+            }
+            flags
+        } else {
+            Vec::new()
+        },
         hoisted_ta_vars,
         fast_iters,
         local_ta_cache: std::cell::RefCell::new(Vec::new()),
@@ -5394,7 +5437,6 @@ fn emit_op(
             let slow_blk = builder.create_block();
             builder.set_cold_block(slow_blk);
             let in_bounds_blk = builder.create_block();
-            let oob_blk = builder.create_block();
             let done_blk = builder.create_block();
             builder.ins().brif(is_int, int_blk, &[], slow_blk, &[]);
 
@@ -5411,7 +5453,7 @@ fn emit_op(
                 .icmp(IntCC::UnsignedLessThan, idx_i32, cur_argc);
             builder
                 .ins()
-                .brif(in_bounds, in_bounds_blk, &[], oob_blk, &[]);
+                .brif(in_bounds, in_bounds_blk, &[], slow_blk, &[]);
 
             builder.switch_to_block(in_bounds_blk);
             let rs_base = builder.ins().load(
@@ -5438,11 +5480,6 @@ fn emit_op(
                 .ins()
                 .load(types::I64, MemFlagsData::trusted(), slot_addr, 0);
             builder.def_var(state.tmp_i64, arg_val);
-            builder.ins().jump(done_blk, &[]);
-
-            builder.switch_to_block(oob_blk);
-            let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-            builder.def_var(state.tmp_i64, undef_v);
             builder.ins().jump(done_blk, &[]);
 
             builder.switch_to_block(slow_blk);
@@ -14021,6 +14058,16 @@ struct TaKindDesc {
     kind: TaElemKind,
 }
 
+const IDX_FB_ALL_TA: u16 = crate::bytecode::IDX_FB_TA_F32
+    | crate::bytecode::IDX_FB_TA_I32
+    | crate::bytecode::IDX_FB_TA_F64
+    | crate::bytecode::IDX_FB_TA_U8
+    | crate::bytecode::IDX_FB_TA_U32
+    | crate::bytecode::IDX_FB_TA_I8
+    | crate::bytecode::IDX_FB_TA_U8C
+    | crate::bytecode::IDX_FB_TA_I16
+    | crate::bytecode::IDX_FB_TA_U16;
+
 const TA_KIND_DESCS: [TaKindDesc; 9] = [
     TaKindDesc {
         fb_bit: crate::bytecode::IDX_FB_TA_F32,
@@ -14612,18 +14659,23 @@ fn emit_get_index(
     let obj_v = state.read_reg(builder, obj, pc)?;
     let key_v = state.read_reg(builder, key, pc)?;
 
-    let fb = state
+    let raw_fb = state
         .proto
         .index_feedback
         .get(pc as usize)
         .copied()
         .unwrap_or(0);
+    let fb = state.effective_index_fb(pc);
     let emit_arr = (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
-    let enabled_tas: Vec<TaKindDesc> = TA_KIND_DESCS
+    let mut enabled_tas: Vec<TaKindDesc> = TA_KIND_DESCS
         .iter()
         .copied()
         .filter(|d| (fb & d.fb_bit) != 0)
         .collect();
+    if raw_fb == 0 && state.proto_ta_fb != 0 && !enabled_tas.is_empty() {
+        let pfb = state.proto_ta_fb;
+        enabled_tas.sort_by_key(|d| u8::from((pfb & d.fb_bit) == 0));
+    }
     let emit_ta = !enabled_tas.is_empty();
     let emit_str = (fb & crate::bytecode::IDX_FB_OTHER) != 0;
     let emit_any_int_ta = enabled_tas
@@ -15335,18 +15387,23 @@ fn emit_set_index(
         return Some(false);
     }
 
-    let fb = state
+    let raw_fb = state
         .proto
         .index_feedback
         .get(pc as usize)
         .copied()
         .unwrap_or(0);
+    let fb = state.effective_index_fb(pc);
     let emit_arr = (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
-    let enabled_tas: Vec<TaKindDesc> = TA_KIND_DESCS
+    let mut enabled_tas: Vec<TaKindDesc> = TA_KIND_DESCS
         .iter()
         .copied()
         .filter(|d| (fb & d.fb_bit) != 0)
         .collect();
+    if raw_fb == 0 && state.proto_ta_fb != 0 && !enabled_tas.is_empty() {
+        let pfb = state.proto_ta_fb;
+        enabled_tas.sort_by_key(|d| u8::from((pfb & d.fb_bit) == 0));
+    }
     let emit_ta = !enabled_tas.is_empty();
     let emit_f32 = enabled_tas.iter().any(|d| d.kind == TaElemKind::F32);
     let emit_f64 = enabled_tas.iter().any(|d| d.kind == TaElemKind::F64);
