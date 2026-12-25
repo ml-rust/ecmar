@@ -325,7 +325,10 @@ impl Vm {
                     } else {
                         None
                     };
-                    let prev_nt = self.active_new_target.take();
+                    let prev_nt = std::mem::replace(
+                        &mut self.active_new_target,
+                        (!new_target.is_undefined()).then_some(new_target),
+                    );
                     let r = f(self, this_val, args);
                     self.active_new_target = prev_nt;
                     self.direct_eval_call = false;
@@ -346,7 +349,10 @@ impl Vm {
                     } else {
                         None
                     };
-                    let prev_nt = self.active_new_target.take();
+                    let prev_nt = std::mem::replace(
+                        &mut self.active_new_target,
+                        (!new_target.is_undefined()).then_some(new_target),
+                    );
                     let root_mark = self.save_roots();
                     self.push_root(JsValue::from_handle(proto));
                     let r = ctor(self, this_val, args);
