@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::fxhash::FxHashSet;
+
 use crate::ast::{
     ArrayElem, AssignOp, CallArg, ClassDecl, ClassField, ClassMethod, ExportDecl, ExportSpec, Expr,
     ForInit, FuncDecl, ImportDecl, ImportSpec, MethodKind, ObjectPatProp, ObjectProp, Param,
@@ -508,11 +510,22 @@ impl Parser {
                 }
                 collect_var_declared_names(stmt, &mut var_names);
             }
-            for name in &var_names {
-                if param_names.iter().any(|p| p == name) {
-                    return Err(EcmaError::SyntaxError(format!(
-                        "Identifier '{name}' has already been declared"
-                    )));
+            if param_names.len() <= 16 {
+                for name in &var_names {
+                    if param_names.iter().any(|p| p == name) {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Identifier '{name}' has already been declared"
+                        )));
+                    }
+                }
+            } else {
+                let param_set: FxHashSet<&str> = param_names.iter().map(String::as_str).collect();
+                for name in &var_names {
+                    if param_set.contains(name.as_str()) {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Identifier '{name}' has already been declared"
+                        )));
+                    }
                 }
             }
         }
@@ -2432,10 +2445,10 @@ fn check_lex_head_names_vs_body(head_names: &[String], body: &Stmt) -> EcmaResul
     }
     let mut var_names = Vec::new();
     collect_var_declared_names(body, &mut var_names);
-    for name in head_names {
-        if var_names.iter().any(|v| v == name) {
+    for v in &var_names {
+        if seen.contains(v.as_str()) {
             return Err(EcmaError::SyntaxError(format!(
-                "Identifier '{name}' has already been declared"
+                "Identifier '{v}' has already been declared"
             )));
         }
     }
@@ -2712,11 +2725,22 @@ fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) ->
             _ => {}
         }
     }
-    for name in param_names {
-        if lex_names.contains(name) {
-            return Err(EcmaError::SyntaxError(format!(
-                "Identifier '{name}' has already been declared"
-            )));
+    if lex_names.len() <= 16 {
+        for name in param_names {
+            if lex_names.contains(name) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
+        }
+    } else {
+        let lex_set: FxHashSet<&str> = lex_names.iter().map(String::as_str).collect();
+        for name in param_names {
+            if lex_set.contains(name.as_str()) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
         }
     }
     Ok(())

@@ -21,7 +21,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::fxhash::{FxHashMap, fx_map_with_capacity};
+use std::cell::Cell;
+
+use crate::fxhash::{FxHashMap, FxHashSet, fx_map_with_capacity};
 
 /// Number of locals in a single scope above which a hash map replaces linear lookup.
 const SCOPE_MAP_THRESHOLD: usize = 8;
@@ -84,6 +86,8 @@ pub(super) struct Local {
     pub(super) ctx_slot: Option<u16>,
     /// The binding started in TDZ (`let`/`const`/`class`), so closure accesses check the hole.
     pub(super) lexical: bool,
+    /// Previous local index sharing the same `reg`, or `u32::MAX` if none.
+    pub(super) prev_for_reg: u32,
 }
 
 /// One active lexical scope of a function.
@@ -179,6 +183,8 @@ pub(super) struct FuncState {
     pub(super) call_ics: Vec<crate::ic::CallIc>,
     pub(super) template_sites: Vec<TemplateSite>,
     pub(super) locals: Vec<Local>,
+    /// Latest local index in `locals` for each register, or `u32::MAX` if none.
+    reg_to_local: Vec<u32>,
     /// Outer bindings reachable through the closure context when materializing a lazy prototype.
     pub(super) prebound: Vec<LazyCapture>,
     pub(super) scope_depth: u32,
@@ -268,6 +274,7 @@ impl FuncState {
             call_ics: Vec::new(),
             template_sites: Vec::new(),
             locals: Vec::new(),
+            reg_to_local: Vec::new(),
             prebound: Vec::new(),
             scope_depth: 0,
             scopes: vec![ScopeFrame {
@@ -307,6 +314,26 @@ impl FuncState {
             annex_b_fn_ptrs: HashSet::new(),
             annex_b_hoisted_names: Vec::new(),
             for_await_iters: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn local_for_reg(&self, reg: u16) -> Option<&Local> {
+        let &idx = self.reg_to_local.get(reg as usize)?;
+        if idx == u32::MAX {
+            None
+        } else {
+            self.locals.get(idx as usize)
+        }
+    }
+
+    #[inline]
+    pub(super) fn local_for_reg_mut(&mut self, reg: u16) -> Option<&mut Local> {
+        let &idx = self.reg_to_local.get(reg as usize)?;
+        if idx == u32::MAX {
+            None
+        } else {
+            self.locals.get_mut(idx as usize)
         }
     }
 
@@ -578,6 +605,8 @@ pub struct Compiler {
     pub(super) capture_hints: HashMap<(usize, usize, usize, usize), CapturePlan>,
     /// Address of a chain node already compiled into a register, and that register.
     pub(super) precompiled: Option<(usize, u16)>,
+    /// Deterministic compilation work-step counter for scaling tests.
+    pub(super) work_steps: Cell<usize>,
 }
 
 /// Builds the capture-hint cache key for a function AST node.
@@ -598,6 +627,15 @@ impl Compiler {
     /// The returned `entry_id` indexes the top-level script prototype.
     pub fn compile(program: &Program) -> EcmaResult<(Vec<FunctionProto>, u32)> {
         Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None)
+    }
+
+    /// Compiles JavaScript source and returns the deterministic compiler work-step count.
+    #[doc(hidden)]
+    pub fn compile_source_step_count_for_test(source: &str) -> EcmaResult<usize> {
+        let program = crate::parser::Parser::parse_source(source)?;
+        let (_, _, steps) =
+            Self::compile_with_module_env_counted(&program, HashMap::new(), HashMap::new(), None)?;
+        Ok(steps)
     }
 
     /// Compiles a direct `eval` [`Program`] inside the caller's class environment.
@@ -636,6 +674,21 @@ impl Compiler {
         exported_bindings: HashMap<String, String>,
         eval_env: Option<&EvalClassEnv>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
+        let (protos, entry_id, _) = Self::compile_with_module_env_counted(
+            program,
+            imported_bindings,
+            exported_bindings,
+            eval_env,
+        )?;
+        Ok((protos, entry_id))
+    }
+
+    fn compile_with_module_env_counted(
+        program: &Program,
+        imported_bindings: HashMap<String, (u16, String)>,
+        exported_bindings: HashMap<String, String>,
+        eval_env: Option<&EvalClassEnv>,
+    ) -> EcmaResult<(Vec<FunctionProto>, u32, usize)> {
         let is_async = program.is_module && has_top_level_await(&program.body);
         let is_strict = program.is_module || has_use_strict_directive(&program.body);
         let mut compiler = Self {
@@ -647,6 +700,7 @@ impl Compiler {
             private_scopes: Vec::new(),
             capture_hints: HashMap::new(),
             precompiled: None,
+            work_steps: Cell::new(0),
         };
         let mut plan = CapturePlan::default();
         for _ in 0..MAX_CAPTURE_PASSES {
@@ -685,11 +739,16 @@ impl Compiler {
                     proto.call_flags |= crate::bytecode::CALL_FLAG_MODULE;
                 }
             }
-            return Ok((compiler.finished, entry_id));
+            return Ok((compiler.finished, entry_id, compiler.work_steps.get()));
         }
         Err(EcmaError::SyntaxError(
             "Internal compiler error: captured-variable analysis did not converge".into(),
         ))
+    }
+
+    #[inline]
+    pub(super) fn bump_steps(&self, n: usize) {
+        self.work_steps.set(self.work_steps.get().saturating_add(n));
     }
 
     /// Compiles one pass of a script or module body into the pushed root frame.
@@ -964,7 +1023,13 @@ impl Compiler {
     pub(super) fn pop_scope(&mut self) -> EcmaResult<()> {
         let state = self.cur_mut()?;
         let depth = state.scope_depth;
-        while state.locals.last().is_some_and(|l| l.depth == depth) {
+        while let Some(local) = state.locals.last() {
+            if local.depth != depth {
+                break;
+            }
+            if let Some(slot) = state.reg_to_local.get_mut(local.reg as usize) {
+                *slot = local.prev_for_reg;
+            }
             state.locals.pop();
         }
         if depth > 0
@@ -1014,6 +1079,12 @@ impl Compiler {
             None
         };
         let pos = state.locals.len();
+        let reg_idx = reg as usize;
+        if state.reg_to_local.len() <= reg_idx {
+            state.reg_to_local.resize(reg_idx + 1, u32::MAX);
+        }
+        let prev_for_reg = state.reg_to_local[reg_idx];
+        state.reg_to_local[reg_idx] = pos as u32;
         state.locals.push(Local {
             name: name.to_owned(),
             depth,
@@ -1024,7 +1095,9 @@ impl Compiler {
             decl_id,
             ctx_slot,
             lexical: false,
+            prev_for_reg,
         });
+        let mut steps = 1usize;
         if let Some(scope) = state.scopes.get_mut(scope_idx) {
             let wm = reg.saturating_add(1);
             if wm > scope.local_watermark {
@@ -1038,32 +1111,33 @@ impl Compiler {
                     let mut map = fx_map_with_capacity(count + 4);
                     for (i, local) in state.locals.iter().enumerate().skip(scope.local_start) {
                         map.insert(local.name.clone(), i);
+                        steps += 1;
                     }
                     scope.local_map = Some(map);
                 }
             }
         }
+        self.bump_steps(steps);
         Ok(reg)
     }
 
     pub(super) fn set_local_tdz(&mut self, reg: u16, is_tdz: bool) {
-        if let Some(state) = self.funcs.last_mut() {
-            for local in state.locals.iter_mut().rev() {
-                if local.reg == reg {
-                    local.is_tdz = is_tdz;
-                    if is_tdz {
-                        local.lexical = true;
-                    }
-                    break;
-                }
+        self.bump_steps(1);
+        if let Some(state) = self.funcs.last_mut()
+            && let Some(local) = state.local_for_reg_mut(reg)
+        {
+            local.is_tdz = is_tdz;
+            if is_tdz {
+                local.lexical = true;
             }
         }
     }
 
     /// Returns the `(depth, slot)` context location of the current-frame local in `reg`.
     pub(super) fn local_ctx_loc(&self, reg: u16) -> Option<(u16, u16)> {
+        self.bump_steps(1);
         let state = self.funcs.last()?;
-        let local = state.locals.iter().rev().find(|l| l.reg == reg)?;
+        let local = state.local_for_reg(reg)?;
         let slot = local.ctx_slot?;
         let depth = u16::try_from(state.ctx_scopes_above(local.depth)).ok()?;
         Some((depth, slot))
@@ -1136,20 +1210,19 @@ impl Compiler {
     }
 
     pub(super) fn set_local_strict_only_const(&mut self, reg: u16, value: bool) {
-        if let Some(state) = self.funcs.last_mut() {
-            for local in state.locals.iter_mut().rev() {
-                if local.reg == reg {
-                    local.is_strict_only_const = value;
-                    break;
-                }
-            }
+        self.bump_steps(1);
+        if let Some(state) = self.funcs.last_mut()
+            && let Some(local) = state.local_for_reg_mut(reg)
+        {
+            local.is_strict_only_const = value;
         }
     }
 
     pub(super) fn is_local_strict_only_const(&self, frame_idx: usize, reg: u16) -> bool {
+        self.bump_steps(1);
         self.funcs
             .get(frame_idx)
-            .and_then(|state| state.locals.iter().rev().find(|l| l.reg == reg))
+            .and_then(|state| state.local_for_reg(reg))
             .is_some_and(|l| l.is_strict_only_const)
     }
 
@@ -1210,13 +1283,15 @@ impl Compiler {
         }
         let frame_idx = self.funcs.len() - 1;
         let mut captures: Vec<LazyCapture> = Vec::new();
+        let mut seen_captures: FxHashSet<&str> = FxHashSet::default();
         let bindings = super_ctx.iter().map(|(name, _)| name).chain(
             private_names
                 .iter()
                 .filter_map(|p| p.brand_binding.as_ref()),
         );
         for name in bindings {
-            if captures.iter().any(|c| c.name == *name) {
+            self.bump_steps(1);
+            if !seen_captures.insert(name.as_str()) {
                 continue;
             }
             if let Some(b) = self.resolve_ctx_from(frame_idx.checked_sub(1), 0, name) {
@@ -1237,16 +1312,10 @@ impl Compiler {
                     let (init_reg, _) = self.resolve_local_at(ctor_idx, "__ecmar_super_init")?;
                     let (this_reg, _) = self.resolve_local_at(ctor_idx, "__ecmar_derived_this")?;
                     let init_ctx = self.funcs[ctor_idx]
-                        .locals
-                        .iter()
-                        .rev()
-                        .find(|l| l.reg == init_reg)
+                        .local_for_reg(init_reg)
                         .and_then(|l| l.ctx_slot);
                     let this_ctx = self.funcs[ctor_idx]
-                        .locals
-                        .iter()
-                        .rev()
-                        .find(|l| l.reg == this_reg)
+                        .local_for_reg(this_reg)
                         .and_then(|l| l.ctx_slot);
                     Some((init_reg, init_ctx, this_reg, this_ctx))
                 })
@@ -1459,9 +1528,10 @@ impl Compiler {
     }
 
     pub(super) fn is_local_tdz(&self, frame_idx: usize, reg: u16) -> bool {
+        self.bump_steps(1);
         self.funcs
             .get(frame_idx)
-            .and_then(|state| state.locals.iter().rev().find(|l| l.reg == reg))
+            .and_then(|state| state.local_for_reg(reg))
             .is_some_and(|l| l.is_tdz)
     }
 
@@ -1907,16 +1977,64 @@ impl Compiler {
         }
         let scope = state.scopes.last()?;
         if let Some(map) = &scope.local_map {
+            self.bump_steps(1);
             let &pos = map.get(name)?;
             let local = state.locals.get(pos)?;
             return Some((local.reg, local.is_const));
         }
         for local in state.locals.get(scope.local_start..)?.iter().rev() {
+            self.bump_steps(1);
             if local.name == name {
                 return Some((local.reg, local.is_const));
             }
         }
         None
+    }
+
+    pub(super) fn lookup_local_in_root_scope(&self, name: &str) -> Option<u16> {
+        let state = self.funcs.last()?;
+        let scope = state.scopes.first()?;
+        if let Some(map) = &scope.local_map {
+            self.bump_steps(1);
+            let &pos = map.get(name)?;
+            return state.locals.get(pos).map(|l| l.reg);
+        }
+        let end = state
+            .scopes
+            .get(1)
+            .map_or(state.locals.len(), |s| s.local_start);
+        for local in state.locals.get(..end)?.iter() {
+            self.bump_steps(1);
+            if local.name == name {
+                return Some(local.reg);
+            }
+        }
+        None
+    }
+
+    pub(super) fn is_local_at_depth_zero(&self, frame_idx: usize, name: &str) -> bool {
+        let Some(state) = self.funcs.get(frame_idx) else {
+            return false;
+        };
+        let mut end = state.locals.len();
+        for (depth, scope) in state.scopes.iter().enumerate().rev() {
+            let start = scope.local_start;
+            if let Some(map) = &scope.local_map {
+                self.bump_steps(1);
+                if map.contains_key(name) {
+                    return depth == 0;
+                }
+            } else {
+                for pos in (start..end).rev() {
+                    self.bump_steps(1);
+                    if state.locals.get(pos).is_some_and(|l| l.name == name) {
+                        return depth == 0;
+                    }
+                }
+            }
+            end = start;
+        }
+        false
     }
 
     /// Finds the innermost visible local named `name` in frame `frame_idx`.
@@ -1933,11 +2051,13 @@ impl Compiler {
             }
             let start = scope.local_start;
             if let Some(map) = &scope.local_map {
+                self.bump_steps(1);
                 if let Some(&pos) = map.get(name) {
                     return Some(pos);
                 }
             } else {
                 for pos in (start..end).rev() {
+                    self.bump_steps(1);
                     if let Some(local) = state.locals.get(pos)
                         && local.name == name
                     {
@@ -3043,11 +3163,12 @@ fn collect_stmt_lex_names<'a>(stmt: &'a Stmt, include_funcs: bool, out: &mut Has
     }
 }
 
-fn record_annex_b_fn(
-    func: &crate::ast::FuncDecl,
+fn record_annex_b_fn<'a>(
+    func: &'a crate::ast::FuncDecl,
     param_names: &HashSet<&str>,
     outer_lex: &HashSet<&str>,
     ptrs: &mut HashSet<usize>,
+    seen_names: &mut FxHashSet<&'a str>,
     names: &mut Vec<String>,
 ) {
     if func.is_async || func.is_generator {
@@ -3060,7 +3181,7 @@ fn record_annex_b_fn(
         return;
     }
     ptrs.insert(func as *const crate::ast::FuncDecl as usize);
-    if !names.iter().any(|n| n == name) {
+    if seen_names.insert(name) {
         names.push(name.to_owned());
     }
 }
@@ -3071,6 +3192,7 @@ fn walk_annex_b_stmts<'a>(
     param_names: &HashSet<&str>,
     outer_lex: &HashSet<&'a str>,
     ptrs: &mut HashSet<usize>,
+    seen_names: &mut FxHashSet<&'a str>,
     names: &mut Vec<String>,
 ) {
     let mut inner_lex = outer_lex.clone();
@@ -3079,10 +3201,10 @@ fn walk_annex_b_stmts<'a>(
     }
     for s in stmts {
         if is_block && let Stmt::Function(func) = s {
-            record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+            record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
             continue;
         }
-        walk_annex_b_stmt(s, param_names, &inner_lex, ptrs, names);
+        walk_annex_b_stmt(s, param_names, &inner_lex, ptrs, seen_names, names);
     }
 }
 
@@ -3091,11 +3213,12 @@ fn walk_annex_b_stmt<'a>(
     param_names: &HashSet<&str>,
     outer_lex: &HashSet<&'a str>,
     ptrs: &mut HashSet<usize>,
+    seen_names: &mut FxHashSet<&'a str>,
     names: &mut Vec<String>,
 ) {
     match stmt {
         Stmt::Block(stmts) => {
-            walk_annex_b_stmts(stmts, true, param_names, outer_lex, ptrs, names);
+            walk_annex_b_stmts(stmts, true, param_names, outer_lex, ptrs, seen_names, names);
         }
         Stmt::If {
             then_branch,
@@ -3104,16 +3227,20 @@ fn walk_annex_b_stmt<'a>(
         } => {
             match then_branch.as_ref() {
                 Stmt::Function(func) => {
-                    record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+                    record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
                 }
-                other => walk_annex_b_stmt(other, param_names, outer_lex, ptrs, names),
+                other => {
+                    walk_annex_b_stmt(other, param_names, outer_lex, ptrs, seen_names, names);
+                }
             }
             if let Some(els) = else_branch {
                 match els.as_ref() {
                     Stmt::Function(func) => {
-                        record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+                        record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
                     }
-                    other => walk_annex_b_stmt(other, param_names, outer_lex, ptrs, names),
+                    other => {
+                        walk_annex_b_stmt(other, param_names, outer_lex, ptrs, seen_names, names);
+                    }
                 }
             }
         }
@@ -3127,9 +3254,9 @@ fn walk_annex_b_stmt<'a>(
             for case in cases {
                 for s in &case.body {
                     if let Stmt::Function(func) = s {
-                        record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+                        record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
                     } else {
-                        walk_annex_b_stmt(s, param_names, &switch_lex, ptrs, names);
+                        walk_annex_b_stmt(s, param_names, &switch_lex, ptrs, seen_names, names);
                     }
                 }
             }
@@ -3142,9 +3269,9 @@ fn walk_annex_b_stmt<'a>(
                 for (pat, _) in decls {
                     collect_pattern_bound_names_ref(pat, &mut child_lex);
                 }
-                walk_annex_b_stmt(body, param_names, &child_lex, ptrs, names);
+                walk_annex_b_stmt(body, param_names, &child_lex, ptrs, seen_names, names);
             } else {
-                walk_annex_b_stmt(body, param_names, outer_lex, ptrs, names);
+                walk_annex_b_stmt(body, param_names, outer_lex, ptrs, seen_names, names);
             }
         }
         Stmt::ForIn {
@@ -3162,31 +3289,55 @@ fn walk_annex_b_stmt<'a>(
             if kind.is_some_and(is_lexical_var_kind) {
                 let mut child_lex = outer_lex.clone();
                 collect_pattern_bound_names_ref(pattern, &mut child_lex);
-                walk_annex_b_stmt(body, param_names, &child_lex, ptrs, names);
+                walk_annex_b_stmt(body, param_names, &child_lex, ptrs, seen_names, names);
             } else {
-                walk_annex_b_stmt(body, param_names, outer_lex, ptrs, names);
+                walk_annex_b_stmt(body, param_names, outer_lex, ptrs, seen_names, names);
             }
         }
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::With { body, .. } => {
-            walk_annex_b_stmt(body, param_names, outer_lex, ptrs, names);
+            walk_annex_b_stmt(body, param_names, outer_lex, ptrs, seen_names, names);
         }
         Stmt::Labeled { body, .. } => match body.as_ref() {
             Stmt::Function(func) => {
-                record_annex_b_fn(func, param_names, outer_lex, ptrs, names);
+                record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
             }
-            other => walk_annex_b_stmt(other, param_names, outer_lex, ptrs, names),
+            other => walk_annex_b_stmt(other, param_names, outer_lex, ptrs, seen_names, names),
         },
         Stmt::Try(try_stmt) => {
-            walk_annex_b_stmts(&try_stmt.block, true, param_names, outer_lex, ptrs, names);
+            walk_annex_b_stmts(
+                &try_stmt.block,
+                true,
+                param_names,
+                outer_lex,
+                ptrs,
+                seen_names,
+                names,
+            );
             if let Some(catch_body) = &try_stmt.catch_body {
                 // Annex B.3.5: simple `catch (f)` does NOT block hoisting of `function f() {}`
                 // inside the catch block. Destructured catch params are desugared by the parser
                 // into a leading `let` statement inside `catch_body`, so `walk_annex_b_stmts`
                 // automatically adds them to `inner_lex`.
-                walk_annex_b_stmts(catch_body, true, param_names, outer_lex, ptrs, names);
+                walk_annex_b_stmts(
+                    catch_body,
+                    true,
+                    param_names,
+                    outer_lex,
+                    ptrs,
+                    seen_names,
+                    names,
+                );
             }
             if let Some(finally_body) = &try_stmt.finally_body {
-                walk_annex_b_stmts(finally_body, true, param_names, outer_lex, ptrs, names);
+                walk_annex_b_stmts(
+                    finally_body,
+                    true,
+                    param_names,
+                    outer_lex,
+                    ptrs,
+                    seen_names,
+                    names,
+                );
             }
         }
         _ => {}
@@ -3201,7 +3352,16 @@ pub(super) fn collect_annex_b_hoisted_fns(
 ) -> (HashSet<usize>, Vec<String>) {
     let outer_lex = HashSet::new();
     let mut ptrs = HashSet::new();
+    let mut seen_names = FxHashSet::default();
     let mut names = Vec::new();
-    walk_annex_b_stmts(stmts, false, param_names, &outer_lex, &mut ptrs, &mut names);
+    walk_annex_b_stmts(
+        stmts,
+        false,
+        param_names,
+        &outer_lex,
+        &mut ptrs,
+        &mut seen_names,
+        &mut names,
+    );
     (ptrs, names)
 }

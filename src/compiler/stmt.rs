@@ -1271,13 +1271,7 @@ impl Compiler {
                 return false;
             }
         }
-        self.funcs.first().and_then(|f| {
-            f.locals
-                .iter()
-                .rev()
-                .find(|l| l.name == name)
-                .map(|l| l.depth)
-        }) == Some(0)
+        self.is_local_at_depth_zero(0, name)
     }
 
     pub(super) fn sync_module_export_if_needed(
@@ -1947,14 +1941,7 @@ impl Compiler {
                     r
                 }
             };
-            if is_annex_b
-                && let Some(outer_reg) = self.funcs.last().and_then(|s| {
-                    s.locals
-                        .iter()
-                        .find(|l| l.depth == 0 && l.name == name)
-                        .map(|l| l.reg)
-                })
-            {
+            if is_annex_b && let Some(outer_reg) = self.lookup_local_in_root_scope(&name) {
                 self.emit_load_local(block_reg)?;
                 self.cur_mut()?.emit(OpCode::Move {
                     dst: outer_reg,
@@ -2340,8 +2327,11 @@ impl Compiler {
         {
             let parent_idx = self.funcs.len() - 1;
             let mut captures: Vec<LazyCapture> = Vec::new();
+            let mut seen_captures: crate::fxhash::FxHashSet<&str> =
+                crate::fxhash::FxHashSet::default();
             for name in candidate_names {
-                if captures.iter().any(|c| c.name == name) {
+                self.bump_steps(1);
+                if !seen_captures.insert(name) {
                     continue;
                 }
                 if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
@@ -2945,6 +2935,7 @@ impl Compiler {
             private_scopes: Vec::new(),
             capture_hints: std::collections::HashMap::new(),
             precompiled: None,
+            work_steps: std::cell::Cell::new(0),
         };
         let mut plan = CapturePlan::default();
         for _ in 0..MAX_CAPTURE_PASSES {

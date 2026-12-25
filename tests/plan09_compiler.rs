@@ -4,6 +4,8 @@
 
 use std::time::Instant;
 
+use ecmar::compiler::Compiler;
+use ecmar::parser::Parser;
 use ecmar::{EcmaResult, Realm, VmConfig};
 
 fn interp_config() -> VmConfig {
@@ -65,6 +67,88 @@ fn build_many_nested_fns_script(m: usize) -> String {
     s
 }
 
+fn build_many_vars_script(n: usize) -> String {
+    let mut s = String::with_capacity(n * 24 + 128);
+    s.push_str("(function() {\n");
+    for i in 0..n {
+        s.push_str(&format!("var v{i} = {i};\n"));
+    }
+    s.push_str(&format!(
+        "return v0 + v{} + v{};\n}})()",
+        n / 2,
+        n.saturating_sub(1)
+    ));
+    s
+}
+
+fn build_many_params_script(n: usize) -> String {
+    let mut s = String::with_capacity(n * 8 + 128);
+    s.push_str("(function f(");
+    for i in 0..n {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("p{i}"));
+    }
+    s.push_str(&format!(
+        ") {{\nreturn (p0 || 0) + (p{} || 0) + (p{} || 0);\n}})(1, 2, 3)",
+        n / 2,
+        n.saturating_sub(1)
+    ));
+    s
+}
+
+fn build_many_annex_b_fns_script(n: usize) -> String {
+    let mut s = String::with_capacity(n * 40 + 128);
+    s.push_str("(function() {\n");
+    for i in 0..n {
+        s.push_str(&format!("{{ function f{i}() {{ return {i}; }} }}\n"));
+    }
+    s.push_str(&format!(
+        "return f0() + f{}() + f{}();\n}})()",
+        n / 2,
+        n.saturating_sub(1)
+    ));
+    s
+}
+
+fn build_many_class_fields_script(n: usize) -> String {
+    let mut s = String::with_capacity(n * 32 + 160);
+    s.push_str("(function() {\nclass C {\n");
+    for i in 0..n {
+        s.push_str(&format!("p{i} = {i};\n#s{i} = {i};\n"));
+    }
+    s.push_str(&format!(
+        "sum() {{ return this.p0 + this.p{} + this.#s{}; }}\n}}\nreturn new C().sum();\n}})()",
+        n / 2,
+        n.saturating_sub(1)
+    ));
+    s
+}
+
+fn total_work_steps(code: &str) -> Result<usize, String> {
+    let (_, parse_steps) = Parser::parse_source_step_count_for_test(code)
+        .map_err(|e| format!("parse step count failed: {e:?}"))?;
+    let compile_steps = Compiler::compile_source_step_count_for_test(code)
+        .map_err(|e| format!("compile step count failed: {e:?}"))?;
+    Ok(parse_steps.saturating_add(compile_steps))
+}
+
+fn assert_linear_scaling(label: &str, small: &str, large: &str) -> Result<(), String> {
+    let small_steps = total_work_steps(small)?;
+    let large_steps = total_work_steps(large)?;
+    if small_steps == 0 {
+        return Err(format!("{label}: expected non-zero small step count"));
+    }
+    let ratio = large_steps as f64 / small_steps as f64;
+    if ratio > 2.5 {
+        return Err(format!(
+            "{label} scaling looks superlinear: small={small_steps}, large={large_steps}, ratio={ratio:.2}"
+        ));
+    }
+    Ok(())
+}
+
 fn timed_eval_number(code: &str) -> Result<(f64, std::time::Duration), String> {
     let mut realm =
         Realm::with_config(interp_config()).map_err(|e| format!("realm init failed: {e:?}"))?;
@@ -81,27 +165,75 @@ fn timed_eval_number(code: &str) -> Result<(f64, std::time::Duration), String> {
 
 #[test]
 fn check3_many_lets_linear_scaling() -> Result<(), String> {
-    let small = build_many_lets_script(1_000);
-    let large = build_many_lets_script(5_000);
+    let small = build_many_lets_script(2_000);
+    let large = build_many_lets_script(4_000);
 
-    let (small_val, small_dur) = timed_eval_number(&small)?;
-    let (large_val, large_dur) = timed_eval_number(&large)?;
+    assert_linear_scaling("many-lets", &small, &large)?;
 
-    if (small_val - (0.0 + 500.0 + 999.0)).abs() > f64::EPSILON {
+    let (small_val, _) = timed_eval_number(&small)?;
+    let (large_val, _) = timed_eval_number(&large)?;
+
+    if (small_val - (0.0 + 1_000.0 + 1_999.0)).abs() > f64::EPSILON {
         return Err(format!("unexpected small sum: {small_val}"));
     }
-    if (large_val - (0.0 + 2_500.0 + 4_999.0)).abs() > f64::EPSILON {
+    if (large_val - (0.0 + 2_000.0 + 3_999.0)).abs() > f64::EPSILON {
         return Err(format!("unexpected large sum: {large_val}"));
     }
+    Ok(())
+}
 
-    // 5x input should stay well below quadratic (25x). Allow headroom for CI jitter.
-    let small_us = small_dur.as_micros().max(1) as f64;
-    let large_us = large_dur.as_micros().max(1) as f64;
-    let ratio = large_us / small_us;
-    if ratio > 18.0 {
-        return Err(format!(
-            "let-scope scaling looks superlinear: small={small_dur:?}, large={large_dur:?}, ratio={ratio:.2}"
-        ));
+#[test]
+fn check3_many_vars_linear_scaling() -> Result<(), String> {
+    let small = build_many_vars_script(2_000);
+    let large = build_many_vars_script(4_000);
+
+    assert_linear_scaling("many-vars", &small, &large)?;
+
+    let (large_val, _) = timed_eval_number(&large)?;
+    if (large_val - (0.0 + 2_000.0 + 3_999.0)).abs() > f64::EPSILON {
+        return Err(format!("unexpected large var sum: {large_val}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn check3_many_params_linear_scaling() -> Result<(), String> {
+    let small = build_many_params_script(2_000);
+    let large = build_many_params_script(4_000);
+
+    assert_linear_scaling("many-params", &small, &large)?;
+
+    let (large_val, _) = timed_eval_number(&large)?;
+    if (large_val - 1.0).abs() > f64::EPSILON {
+        return Err(format!("unexpected large param sum: {large_val}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn check3_many_annex_b_fns_linear_scaling() -> Result<(), String> {
+    let small = build_many_annex_b_fns_script(2_000);
+    let large = build_many_annex_b_fns_script(4_000);
+
+    assert_linear_scaling("many-annex-b-fns", &small, &large)?;
+
+    let (large_val, _) = timed_eval_number(&large)?;
+    if (large_val - (0.0 + 2_000.0 + 3_999.0)).abs() > f64::EPSILON {
+        return Err(format!("unexpected large annex-b sum: {large_val}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn check3_many_class_fields_linear_scaling() -> Result<(), String> {
+    let small = build_many_class_fields_script(1_000);
+    let large = build_many_class_fields_script(2_000);
+
+    assert_linear_scaling("many-class-fields", &small, &large)?;
+
+    let (large_val, _) = timed_eval_number(&large)?;
+    if (large_val - (0.0 + 1_000.0 + 1_999.0)).abs() > f64::EPSILON {
+        return Err(format!("unexpected large class-fields sum: {large_val}"));
     }
     Ok(())
 }
