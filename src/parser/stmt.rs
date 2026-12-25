@@ -830,7 +830,7 @@ impl<'a> Parser<'a> {
     pub(super) fn eat_semi(&mut self) -> EcmaResult<()> {
         if self.eat(&TokenKind::Semi)
             || matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
-            || self.current_line() != self.prev_line()
+            || self.has_newline_before_current()
         {
             self.take_lex_error()?;
             Ok(())
@@ -843,18 +843,54 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn current_line(&mut self) -> u32 {
+    pub(super) fn has_newline_before_current(&mut self) -> bool {
         self.ensure_window(1);
-        self.window.front().map_or(0, |t| t.span.line)
+        self.window
+            .front()
+            .is_some_and(Token::had_line_terminator_before)
     }
 
-    pub(super) fn prev_line(&self) -> u32 {
-        self.last_tok.span.line
-    }
-
-    pub(super) fn peek_line_at(&mut self, offset: usize) -> u32 {
+    pub(super) fn has_newline_before_at(&mut self, offset: usize) -> bool {
         self.ensure_window(offset + 1);
-        self.window.get(offset).map_or(0, |t| t.span.line)
+        self.window
+            .get(offset)
+            .is_some_and(Token::had_line_terminator_before)
+    }
+
+    /// Parses dynamic function parameter text alone as `FormalParameters` up to EOF.
+    pub(crate) fn parse_dynamic_function_params(
+        params_src: &str,
+        is_async: bool,
+        is_generator: bool,
+    ) -> EcmaResult<()> {
+        let wrapped = format!("({params_src}\n)");
+        let mut p = Parser::from_lexer(Lexer::new(&wrapped));
+        p.in_async = is_async;
+        p.in_async_params = is_async;
+        p.in_generator = is_generator;
+        p.in_function = true;
+        p.in_new_target = true;
+        p.parse_params()?;
+        p.expect(&TokenKind::Eof)?;
+        Ok(())
+    }
+
+    /// Parses dynamic function body text alone as `FunctionBody` up to EOF.
+    pub(crate) fn parse_dynamic_function_body(
+        body_src: &str,
+        is_async: bool,
+        is_generator: bool,
+    ) -> EcmaResult<()> {
+        let wrapped = format!("{{\n{body_src}\n}}");
+        let mut p = Parser::from_lexer(Lexer::new(&wrapped));
+        p.in_async = is_async;
+        p.in_async_params = false;
+        p.in_generator = is_generator;
+        p.in_function = true;
+        p.in_new_target = true;
+        p.parse_function_body()?;
+        p.expect(&TokenKind::Eof)?;
+        Ok(())
     }
 
     pub(super) fn is_unescaped_ident(&mut self, offset: usize, name: &str) -> bool {
@@ -883,7 +919,7 @@ impl<'a> Parser<'a> {
 
     fn is_using_decl_ahead(&mut self) -> bool {
         self.is_unescaped_ident(0, "using")
-            && self.peek_line_at(1) == self.current_line()
+            && !self.has_newline_before_at(1)
             && self.is_using_binding_start(1)
     }
 
@@ -891,9 +927,9 @@ impl<'a> Parser<'a> {
         self.in_async
             && matches!(self.peek(), TokenKind::Await)
             && !self.current_has_escape()
-            && self.peek_line_at(1) == self.current_line()
+            && !self.has_newline_before_at(1)
             && self.is_unescaped_ident(1, "using")
-            && self.peek_line_at(2) == self.current_line()
+            && !self.has_newline_before_at(2)
             && self.is_using_binding_start(2)
     }
 
@@ -929,7 +965,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), TokenKind::Let) {
             if self.is_strict
                 || matches!(self.peek_at(1), TokenKind::LBracket)
-                || (self.peek_line_at(1) == self.current_line() && self.is_let_binding_start(1))
+                || (!self.has_newline_before_at(1) && self.is_let_binding_start(1))
             {
                 return Err(EcmaError::SyntaxError(
                     "Lexical declaration cannot appear in a single-statement context".into(),
@@ -948,7 +984,7 @@ impl<'a> Parser<'a> {
             ));
         } else if matches!(self.peek(), TokenKind::Async)
             && matches!(self.peek_at(1), TokenKind::Function)
-            && self.peek_line_at(1) == self.current_line()
+            && !self.has_newline_before_at(1)
         {
             return Err(EcmaError::SyntaxError(
                 "Async function declaration cannot appear in a single-statement context".into(),
@@ -987,7 +1023,7 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.peek(), TokenKind::Async)
             && matches!(self.peek_at(1), TokenKind::Function)
-            && self.peek_line_at(1) == self.current_line()
+            && !self.has_newline_before_at(1)
         {
             self.advance();
             return Ok(Stmt::Function(Box::new(self.parse_func_decl(true, true)?)));
@@ -1035,7 +1071,7 @@ impl<'a> Parser<'a> {
             TokenKind::Break => {
                 self.advance();
                 let label = if matches!(self.peek(), TokenKind::Ident(_))
-                    && self.current_line() == self.prev_line()
+                    && !self.has_newline_before_current()
                 {
                     let name = self.expect_ident()?;
                     self.validate_ident_ref(&name)?;
@@ -1063,7 +1099,7 @@ impl<'a> Parser<'a> {
             TokenKind::Continue => {
                 self.advance();
                 let label = if matches!(self.peek(), TokenKind::Ident(_))
-                    && self.current_line() == self.prev_line()
+                    && !self.has_newline_before_current()
                 {
                     let name = self.expect_ident()?;
                     self.validate_ident_ref(&name)?;
@@ -1615,7 +1651,7 @@ impl<'a> Parser<'a> {
                     };
                     if !self.eat(&TokenKind::Semi)
                         && !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
-                        && self.current_line() == self.prev_line()
+                        && !self.has_newline_before_current()
                     {
                         return Err(EcmaError::SyntaxError(format!(
                             "Expected ';' or newline after class field, got {:?}",
@@ -1707,7 +1743,7 @@ impl<'a> Parser<'a> {
         if matches!(
             self.peek(),
             TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-        ) || self.current_line() != self.prev_line()
+        ) || self.has_newline_before_current()
         {
             self.eat_semi()?;
             return Ok(Stmt::Return(None));
@@ -1719,7 +1755,7 @@ impl<'a> Parser<'a> {
 
     fn parse_throw(&mut self) -> EcmaResult<Stmt> {
         self.advance();
-        if self.current_line() != self.prev_line() {
+        if self.has_newline_before_current() {
             return Err(EcmaError::SyntaxError("Illegal newline after throw".into()));
         }
         let expr = self.parse_expr()?;
@@ -1779,6 +1815,12 @@ impl<'a> Parser<'a> {
     fn parse_for(&mut self) -> EcmaResult<Stmt> {
         self.advance();
         let is_await = self.eat(&TokenKind::Await);
+        if is_await && !self.in_async {
+            return Err(EcmaError::SyntaxError(
+                "for await..of is only valid in async functions and the top level bodies of modules"
+                    .into(),
+            ));
+        }
         self.expect(&TokenKind::LParen)?;
         if self.eat(&TokenKind::Semi) {
             return self.parse_for_tail(None);
@@ -2246,7 +2288,7 @@ impl<'a> Parser<'a> {
             self.is_unescaped_ident(1, "from") && matches!(self.peek_at(2), TokenKind::String(_));
         if self.is_unescaped_ident(0, "defer")
             && matches!(self.peek_at(1), TokenKind::Star)
-            && self.peek_line_at(1) == self.current_line()
+            && !self.has_newline_before_at(1)
         {
             deferred = true;
             self.advance();
@@ -2331,7 +2373,7 @@ impl<'a> Parser<'a> {
                 crate::ast::Expr::Function(Box::new(self.parse_func_decl(false, false)?))
             } else if matches!(self.peek(), TokenKind::Async)
                 && matches!(self.peek_at(1), TokenKind::Function)
-                && self.peek_line_at(1) == self.current_line()
+                && !self.has_newline_before_at(1)
             {
                 self.advance();
                 crate::ast::Expr::Function(Box::new(self.parse_func_decl(true, false)?))

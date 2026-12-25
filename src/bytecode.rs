@@ -31,8 +31,8 @@ pub enum Constant {
 pub struct TemplateSite {
     /// Globally unique monotonic site identifier.
     pub site_id: u64,
-    /// Cooked string segments.
-    pub cooked: Vec<String>,
+    /// Cooked string segments (`None` for invalid escape sequences in tagged templates).
+    pub cooked: Vec<Option<String>>,
     /// Raw string segments.
     pub raw: Vec<String>,
 }
@@ -1233,6 +1233,8 @@ pub struct FunctionProto {
     pub eval_param_names: Vec<String>,
     /// Class or object-literal environment visible to direct `eval` inside this function.
     pub eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
+    /// Exact source text for dynamic functions (`CreateDynamicFunction` `toString`).
+    pub source_text: Option<Box<str>>,
 }
 
 pub(crate) static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCode>>> =
@@ -1278,6 +1280,7 @@ impl Default for FunctionProto {
             eval_in_class_field_init: false,
             eval_param_names: Vec::new(),
             eval_class_env: None,
+            source_text: None,
         }
     }
 }
@@ -1545,6 +1548,7 @@ impl FunctionProto {
             eval_in_class_field_init: self.eval_in_class_field_init,
             eval_param_names: Vec::new(),
             eval_class_env: None,
+            source_text: self.source_text.clone(),
         }
     }
 

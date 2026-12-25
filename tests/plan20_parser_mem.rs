@@ -27,7 +27,7 @@ fn lexer_borrows_unescaped_tokens_and_owns_escaped() -> EcmaResult<()> {
     assert!(matches!(
         t.kind,
         TokenKind::TemplateNoSub {
-            cooked: Cow::Borrowed("tpl"),
+            cooked: Some(Cow::Borrowed("tpl")),
             raw: Cow::Borrowed("tpl"),
         }
     ));
@@ -36,7 +36,7 @@ fn lexer_borrows_unescaped_tokens_and_owns_escaped() -> EcmaResult<()> {
     assert!(matches!(
         &t.kind,
         TokenKind::TemplateNoSub {
-            cooked: Cow::Owned(c),
+            cooked: Some(Cow::Owned(c)),
             raw: Cow::Owned(r),
         } if c == "a\nb" && r == r"a\nb"
     ));

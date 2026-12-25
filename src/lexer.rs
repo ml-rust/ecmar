@@ -10,6 +10,8 @@ pub const FLAG_HAS_ESCAPE: u8 = 1 << 0;
 pub const FLAG_HAS_LEGACY_OCTAL: u8 = 1 << 1;
 /// Token flag: string literal contained an unpaired UTF-16 surrogate escape.
 pub const FLAG_HAS_LONE_SURROGATE: u8 = 1 << 2;
+/// Token flag: a LineTerminator occurred in trivia immediately before this token.
+pub const FLAG_LINE_TERMINATOR_BEFORE: u8 = 1 << 3;
 
 /// Source location metadata attached to each token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -32,29 +34,29 @@ pub enum TokenKind<'a> {
     String(Cow<'a, str>),
     /// Template literal without interpolation: `` `hello` ``.
     TemplateNoSub {
-        /// Unescaped string value.
-        cooked: Cow<'a, str>,
+        /// Unescaped string value (`None` if an invalid escape sequence appeared).
+        cooked: Option<Cow<'a, str>>,
         /// Raw source text with escape sequences preserved.
         raw: Cow<'a, str>,
     },
     /// Opening chunk of an interpolated template literal: `` `hello ${ ``.
     TemplateHead {
-        /// Unescaped string value.
-        cooked: Cow<'a, str>,
+        /// Unescaped string value (`None` if an invalid escape sequence appeared).
+        cooked: Option<Cow<'a, str>>,
         /// Raw source text with escape sequences preserved.
         raw: Cow<'a, str>,
     },
     /// Middle chunk of an interpolated template literal: `` } mid ${ ``.
     TemplateMiddle {
-        /// Unescaped string value.
-        cooked: Cow<'a, str>,
+        /// Unescaped string value (`None` if an invalid escape sequence appeared).
+        cooked: Option<Cow<'a, str>>,
         /// Raw source text with escape sequences preserved.
         raw: Cow<'a, str>,
     },
     /// Closing chunk of an interpolated template literal: `` } tail` ``.
     TemplateTail {
-        /// Unescaped string value.
-        cooked: Cow<'a, str>,
+        /// Unescaped string value (`None` if an invalid escape sequence appeared).
+        cooked: Option<Cow<'a, str>>,
         /// Raw source text with escape sequences preserved.
         raw: Cow<'a, str>,
     },
@@ -315,6 +317,12 @@ impl<'a> Token<'a> {
     #[inline]
     pub fn has_lone_surrogate(&self) -> bool {
         (self.flags & FLAG_HAS_LONE_SURROGATE) != 0
+    }
+
+    /// Returns `true` if a LineTerminator occurred in trivia immediately before this token.
+    #[inline]
+    pub fn had_line_terminator_before(&self) -> bool {
+        (self.flags & FLAG_LINE_TERMINATOR_BEFORE) != 0
     }
 }
 
@@ -629,7 +637,13 @@ impl<'a> Lexer<'a> {
 
     /// Scans and returns the next token on demand without buffering the full stream.
     pub fn next_token(&mut self) -> EcmaResult<Token<'a>> {
+        let line_before = self.line;
         self.skip_trivia()?;
+        let nl_flag = if self.line != line_before {
+            FLAG_LINE_TERMINATOR_BEFORE
+        } else {
+            0
+        };
         let span = self.span();
         let byte_pos = self.pos;
         let Some(b) = self.peek_byte() else {
@@ -637,7 +651,7 @@ impl<'a> Lexer<'a> {
                 kind: TokenKind::Eof,
                 span,
                 byte_pos,
-                flags: 0,
+                flags: nl_flag,
             });
         };
         self.line_start = false;
@@ -653,7 +667,7 @@ impl<'a> Lexer<'a> {
                     kind,
                     span,
                     byte_pos,
-                    flags: 0,
+                    flags: nl_flag,
                 });
             }
             *depth -= 1;
@@ -664,7 +678,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 byte_pos,
-                flags: 0,
+                flags: nl_flag,
             });
         }
 
@@ -679,7 +693,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 byte_pos,
-                flags: 0,
+                flags: nl_flag,
             });
         }
 
@@ -691,7 +705,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 byte_pos,
-                flags: 0,
+                flags: nl_flag,
             });
         }
 
@@ -703,7 +717,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 byte_pos,
-                flags,
+                flags: flags | nl_flag,
             });
         }
 
@@ -714,7 +728,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 byte_pos,
-                flags: 0,
+                flags: nl_flag,
             });
         }
 
@@ -728,7 +742,7 @@ impl<'a> Lexer<'a> {
                 kind,
                 span,
                 byte_pos,
-                flags: 0,
+                flags: nl_flag,
             });
         }
 
@@ -738,9 +752,9 @@ impl<'a> Lexer<'a> {
             let (kind, has_legacy_octal) = self.read_number_or_bigint()?;
             self.update_token_state(&kind);
             let flags = if has_legacy_octal {
-                FLAG_HAS_LEGACY_OCTAL
+                FLAG_HAS_LEGACY_OCTAL | nl_flag
             } else {
-                0
+                nl_flag
             };
             return Ok(Token {
                 kind,
@@ -761,7 +775,11 @@ impl<'a> Lexer<'a> {
         if is_ident || (b == b'\\' && self.peek_byte_at(1) == Some(b'u')) {
             let (kind, has_escape) = self.read_ident_or_keyword()?;
             self.update_token_state(&kind);
-            let flags = if has_escape { FLAG_HAS_ESCAPE } else { 0 };
+            let flags = if has_escape {
+                FLAG_HAS_ESCAPE | nl_flag
+            } else {
+                nl_flag
+            };
             return Ok(Token {
                 kind,
                 span,
@@ -776,7 +794,7 @@ impl<'a> Lexer<'a> {
             kind,
             span,
             byte_pos,
-            flags: 0,
+            flags: nl_flag,
         })
     }
 
@@ -1272,23 +1290,26 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         let mut cooked_buf: Option<String> = None;
         let mut cooked_u16: Option<Vec<u16>> = None;
+        let mut cooked_invalid = false;
         let mut raw_buf: Option<String> = None;
         while let Some(&b) = self.bytes.get(self.pos) {
             if b == b'`' {
                 let end = self.pos;
                 self.pos += 1;
                 self.col += 1;
-                let cooked = if let Some(units) = cooked_u16 {
-                    Cow::Owned(if crate::heap::has_lone_surrogate_u16(&units) {
+                let cooked = if cooked_invalid {
+                    None
+                } else if let Some(units) = cooked_u16 {
+                    Some(Cow::Owned(if crate::heap::has_lone_surrogate_u16(&units) {
                         crate::heap::encode_utf16_key(&units)
                     } else {
                         String::from_utf16_lossy(&units)
-                    })
+                    }))
                 } else {
-                    match cooked_buf {
+                    Some(match cooked_buf {
                         Some(s) => Cow::Owned(s),
                         None => Cow::Borrowed(&self.src[start..end]),
-                    }
+                    })
                 };
                 let raw = match raw_buf {
                     Some(s) => Cow::Owned(s),
@@ -1304,17 +1325,19 @@ impl<'a> Lexer<'a> {
                 let end = self.pos;
                 self.pos += 2;
                 self.col += 2;
-                let cooked = if let Some(units) = cooked_u16 {
-                    Cow::Owned(if crate::heap::has_lone_surrogate_u16(&units) {
+                let cooked = if cooked_invalid {
+                    None
+                } else if let Some(units) = cooked_u16 {
+                    Some(Cow::Owned(if crate::heap::has_lone_surrogate_u16(&units) {
                         crate::heap::encode_utf16_key(&units)
                     } else {
                         String::from_utf16_lossy(&units)
-                    })
+                    }))
                 } else {
-                    match cooked_buf {
+                    Some(match cooked_buf {
                         Some(s) => Cow::Owned(s),
                         None => Cow::Borrowed(&self.src[start..end]),
-                    }
+                    })
                 };
                 let raw = match raw_buf {
                     Some(s) => Cow::Owned(s),
@@ -1333,41 +1356,108 @@ impl<'a> Lexer<'a> {
                 let r_buf = raw_buf.get_or_insert_with(|| String::from(&self.src[start..before]));
                 self.pos += 1;
                 self.col += 1;
-                if let Some(esc) = self.peek() {
-                    if matches!(esc, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                        self.advance();
-                        r_buf.push('\\');
-                        if esc == '\r' {
-                            if self.peek_byte() == Some(b'\n') {
-                                self.advance();
-                            }
-                            r_buf.push('\n');
-                        } else {
-                            r_buf.push(esc);
+                let Some(esc) = self.peek() else {
+                    return Err(EcmaError::SyntaxError(
+                        "Unterminated template literal".into(),
+                    ));
+                };
+                if matches!(esc, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    self.advance();
+                    r_buf.push('\\');
+                    if esc == '\r' {
+                        if self.peek_byte() == Some(b'\n') {
+                            self.advance();
                         }
-                        continue;
+                        r_buf.push('\n');
+                    } else {
+                        r_buf.push(esc);
                     }
-                    let is_invalid_decimal_esc = matches!(esc, '1'..='9')
-                        || (esc == '0' && self.peek_byte_at(1).is_some_and(|n| n.is_ascii_digit()));
-                    if is_invalid_decimal_esc {
-                        return Err(EcmaError::SyntaxError(
-                            "Octal escape sequences are not allowed in template strings".into(),
-                        ));
-                    }
+                    continue;
+                }
+                let is_invalid_decimal_esc = matches!(esc, '1'..='9')
+                    || (esc == '0' && self.peek_byte_at(1).is_some_and(|n| n.is_ascii_digit()));
+                if is_invalid_decimal_esc {
+                    cooked_invalid = true;
+                    r_buf.push('\\');
+                    r_buf.push(esc);
+                    self.advance();
+                    continue;
                 }
                 r_buf.push('\\');
                 let esc_start = self.pos;
+                let saved_line = self.line;
+                let saved_col = self.col;
                 self.last_lone_surrogate = false;
                 self.last_lone_surrogate_unit = None;
-                let (decoded, _) = self.read_escape()?;
-                if let Some(unit) = self.last_lone_surrogate_unit {
-                    let buf = cooked_u16.get_or_insert_with(|| c_buf.encode_utf16().collect());
-                    buf.push(unit);
-                } else if let Some(buf) = cooked_u16.as_mut() {
-                    let mut tmp = [0u16; 2];
-                    buf.extend_from_slice(decoded.encode_utf16(&mut tmp));
-                } else {
-                    c_buf.push(decoded);
+                let esc_res = self.read_escape();
+                match esc_res {
+                    Ok((decoded, _)) => {
+                        if !cooked_invalid {
+                            if let Some(unit) = self.last_lone_surrogate_unit {
+                                let buf =
+                                    cooked_u16.get_or_insert_with(|| c_buf.encode_utf16().collect());
+                                buf.push(unit);
+                            } else if let Some(buf) = cooked_u16.as_mut() {
+                                let mut tmp = [0u16; 2];
+                                buf.extend_from_slice(decoded.encode_utf16(&mut tmp));
+                            } else {
+                                c_buf.push(decoded);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Invalid escape inside a template literal: mark cooked as `None`
+                        // (allowed in tagged templates; rejected for untagged templates in parser).
+                        cooked_invalid = true;
+                        self.pos = esc_start;
+                        self.line = saved_line;
+                        self.col = saved_col;
+                        if let Some(first) = self.peek() {
+                            if first == 'u' {
+                                self.advance();
+                                if self.peek() == Some('{') {
+                                    self.advance();
+                                    while let Some(c) = self.peek() {
+                                        if c == '`'
+                                            || (c == '$' && self.peek_byte_at(1) == Some(b'{'))
+                                        {
+                                            break;
+                                        }
+                                        self.advance();
+                                        if c == '}' {
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    for _ in 0..4 {
+                                        let Some(c) = self.peek() else {
+                                            break;
+                                        };
+                                        if c == '`'
+                                            || (c == '$' && self.peek_byte_at(1) == Some(b'{'))
+                                        {
+                                            break;
+                                        }
+                                        self.advance();
+                                    }
+                                }
+                            } else if first == 'x' {
+                                self.advance();
+                                for _ in 0..2 {
+                                    let Some(c) = self.peek() else {
+                                        break;
+                                    };
+                                    if c == '`' || (c == '$' && self.peek_byte_at(1) == Some(b'{'))
+                                    {
+                                        break;
+                                    }
+                                    self.advance();
+                                }
+                            } else {
+                                self.advance();
+                            }
+                        }
+                    }
                 }
                 let esc_slice = &self.src[esc_start..self.pos];
                 if esc_slice.contains('\r') {

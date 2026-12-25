@@ -395,6 +395,16 @@ pub(crate) fn create_dynamic_function(
         let body_str = to_js_string(vm, args[last])?;
         (param_parts.join(","), body_str)
     };
+    let (is_async, is_generator) = match kind {
+        DynamicFnKind::Normal => (false, false),
+        DynamicFnKind::Generator => (false, true),
+        DynamicFnKind::Async => (true, false),
+        DynamicFnKind::AsyncGenerator => (true, true),
+    };
+    // ES2024 §20.2.1.1.1 CreateDynamicFunction: parse parameters and body independently
+    // so delimiter-injection inputs like `Function("/*", "*/){")` throw SyntaxError.
+    crate::parser::Parser::parse_dynamic_function_params(&params, is_async, is_generator)?;
+    crate::parser::Parser::parse_dynamic_function_body(&body, is_async, is_generator)?;
     if body_has_use_strict(&body) {
         validate_strict_params(&params)?;
     }
@@ -405,8 +415,14 @@ pub(crate) fn create_dynamic_function(
         DynamicFnKind::AsyncGenerator => "async function*",
     };
     let source = format!("({prefix}({params}\n) {{\n{body}\n}})");
+    let to_string_src = format!("{prefix} anonymous({params}\n) {{\n{body}\n}}");
     let func = vm.eval_source_with_kind(&source, crate::vm::ScriptCacheKind::NewFunction)?;
     if let Some(fh) = func.as_handle() {
+        if let Some(pid) = vm.heap.func(fh).map(|f| f.proto_id())
+            && let Some(proto) = vm.protos.get_mut(pid as usize)
+        {
+            proto.source_text = Some(to_string_src.into_boxed_str());
+        }
         let bag = vm.resolve_prop_target(fh)?;
         let name_val = vm.heap.alloc_string("anonymous")?;
         let name_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));

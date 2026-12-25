@@ -2843,8 +2843,14 @@ impl Vm {
         let res = (|| -> EcmaResult<JsValue> {
             let mut cooked_elems = Vec::with_capacity(site.cooked.len());
             for s in site.cooked {
-                let v = self.heap.alloc_string(s)?;
-                self.push_root(v);
+                let v = match s {
+                    Some(s) => {
+                        let v = self.heap.alloc_string(s)?;
+                        self.push_root(v);
+                        v
+                    }
+                    None => JsValue::undefined(),
+                };
                 cooked_elems.push(v);
             }
             let cooked_h = self.heap.alloc_array(cooked_elems)?;

@@ -316,10 +316,6 @@ impl<'a> Parser<'a> {
         Ok(Expr::Assign { op, target, value })
     }
 
-    fn is_optional_chain(expr: &Expr) -> bool {
-        matches!(expr, Expr::OptionalChain(_))
-    }
-
     /// Reject trailing commas immediately after rest elements (`[...x,]`, `{...x,}`)
     /// in destructuring assignment target token slices while ignoring default
     /// value initializers and computed property keys.
@@ -400,11 +396,20 @@ impl<'a> Parser<'a> {
 
     fn validate_assign_target_inner(&self, expr: &Expr, in_pattern: bool) -> EcmaResult<()> {
         match expr {
-            _ if Self::is_optional_chain(expr) => {
-                return Err(EcmaError::SyntaxError(
-                    "Invalid left-hand side in assignment".into(),
-                ));
+            Expr::Ident(name) => {
+                if self.is_strict && (name == "eval" || name == "arguments") {
+                    return Err(EcmaError::SyntaxError(format!(
+                        "Unexpected '{name}' in strict mode"
+                    )));
+                }
+                Ok(())
             }
+            Expr::Member {
+                optional: false, ..
+            }
+            | Expr::Index {
+                optional: false, ..
+            } => Ok(()),
             Expr::Array(elems) => {
                 let len = elems.len();
                 for (i, elem) in elems.iter().enumerate() {
@@ -419,7 +424,7 @@ impl<'a> Parser<'a> {
                         self.validate_assign_target_inner(e, true)?;
                     }
                 }
-                return Ok(());
+                Ok(())
             }
             Expr::Object(props) => {
                 let len = props.len();
@@ -435,43 +440,33 @@ impl<'a> Parser<'a> {
                         self.validate_assign_target_inner(value, true)?;
                     }
                 }
-                return Ok(());
+                Ok(())
             }
-            Expr::Assign { target, .. } => {
-                return self.validate_assign_target_inner(target, in_pattern);
+            Expr::Assign { target, .. } if in_pattern => {
+                self.validate_assign_target_inner(target, in_pattern)
             }
-            Expr::Call { .. } | Expr::New { .. } if in_pattern => {
-                return Err(EcmaError::SyntaxError(
-                    "Invalid left-hand side in assignment".into(),
-                ));
+            Expr::Call {
+                optional: false,
+                args,
+                ..
+            } if !in_pattern
+                && !matches!(args.first(), Some(CallArg::Value(Expr::TemplateObject(_)))) =>
+            {
+                Ok(())
             }
-            Expr::Conditional { .. } | Expr::Yield { .. } => {
-                return Err(EcmaError::SyntaxError(
-                    "Invalid left-hand side in assignment".into(),
-                ));
-            }
-            _ => {}
-        }
-        if !self.is_strict {
-            return Ok(());
-        }
-        match expr {
-            Expr::Ident(name) if name == "eval" || name == "arguments" => Err(
-                EcmaError::SyntaxError(format!("Unexpected '{name}' in strict mode")),
-            ),
-            _ => Ok(()),
+            _ => Err(EcmaError::SyntaxError(
+                "Invalid left-hand side in assignment".into(),
+            )),
         }
     }
 
     #[inline(never)]
     fn try_parse_arrow(&mut self) -> EcmaResult<Option<Expr>> {
         let (is_async, is_single_ident, _is_paren_arrow) =
-            if matches!(self.peek(), TokenKind::Async)
-                && self.peek_line_at(1) == self.current_line()
-            {
+            if matches!(self.peek(), TokenKind::Async) && !self.has_newline_before_at(1) {
                 if Parser::is_contextual_ident(self.peek_at(1))
                     && matches!(self.peek_at(2), TokenKind::Arrow)
-                    && self.peek_line_at(2) == self.peek_line_at(1)
+                    && !self.has_newline_before_at(2)
                 {
                     (true, true, false)
                 } else if matches!(self.peek_at(1), TokenKind::LParen) && self.is_paren_arrow(1) {
@@ -481,7 +476,7 @@ impl<'a> Parser<'a> {
                 }
             } else if Parser::is_contextual_ident(self.peek())
                 && matches!(self.peek_at(1), TokenKind::Arrow)
-                && self.peek_line_at(1) == self.current_line()
+                && !self.has_newline_before_at(1)
             {
                 (false, true, false)
             } else if matches!(self.peek(), TokenKind::LParen) && self.is_paren_arrow(0) {
@@ -718,7 +713,7 @@ impl<'a> Parser<'a> {
 
     fn parse_yield_expr(&mut self) -> EcmaResult<Expr> {
         self.advance();
-        let same_line = self.current_line() == self.prev_line();
+        let same_line = !self.has_newline_before_current();
         let delegate = same_line && self.eat(&TokenKind::Star);
         let arg = if !same_line
             || matches!(
@@ -872,7 +867,7 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> EcmaResult<Expr> {
         let expr = self.parse_left_hand_expr()?;
-        if self.current_line() == self.prev_line()
+        if !self.has_newline_before_current()
             && matches!(self.peek(), TokenKind::PlusPlus | TokenKind::MinusMinus)
         {
             return self.finish_postfix(expr);
@@ -882,7 +877,7 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn finish_postfix(&mut self, mut expr: Expr) -> EcmaResult<Expr> {
-        if self.current_line() == self.prev_line() {
+        if !self.has_newline_before_current() {
             if self.eat(&TokenKind::PlusPlus) {
                 self.validate_assign_target(&expr)?;
                 expr = Expr::Update {
@@ -976,7 +971,8 @@ impl<'a> Parser<'a> {
                             "Invalid tagged template on optional chain".into(),
                         ));
                     }
-                    let (cooked, raw) = (cooked.as_ref().to_owned(), raw.as_ref().to_owned());
+                    let cooked = cooked.as_deref().map(str::to_owned);
+                    let raw = raw.as_ref().to_owned();
                     self.advance();
                     let args =
                         Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
@@ -992,7 +988,8 @@ impl<'a> Parser<'a> {
                             "Invalid tagged template on optional chain".into(),
                         ));
                     }
-                    let (cooked, raw) = (cooked.as_ref().to_owned(), raw.as_ref().to_owned());
+                    let cooked = cooked.as_deref().map(str::to_owned);
+                    let raw = raw.as_ref().to_owned();
                     let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
                     let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
                     expr = Expr::Call {
@@ -1269,7 +1266,11 @@ impl<'a> Parser<'a> {
                 })))
             }
             TokenKind::TemplateNoSub { cooked, .. } => {
-                let cooked = cooked.as_ref().to_owned();
+                let Some(cooked) = cooked.as_deref().map(str::to_owned) else {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid escape sequence in template literal".into(),
+                    ));
+                };
                 self.advance();
                 Ok(Expr::Template(Box::new(crate::ast::TemplateLit {
                     parts: vec![cooked],
@@ -1277,8 +1278,22 @@ impl<'a> Parser<'a> {
                 })))
             }
             TokenKind::TemplateHead { cooked, raw } => {
-                let (cooked, raw) = (cooked.as_ref().to_owned(), raw.as_ref().to_owned());
-                let (parts, _, exprs) = self.parse_template_parts(cooked, raw)?;
+                let Some(cooked) = cooked.as_deref().map(str::to_owned) else {
+                    return Err(EcmaError::SyntaxError(
+                        "Invalid escape sequence in template literal".into(),
+                    ));
+                };
+                let raw = raw.as_ref().to_owned();
+                let (raw_cooked, _, exprs) = self.parse_template_parts(Some(cooked), raw)?;
+                let mut parts = Vec::with_capacity(raw_cooked.len());
+                for p in raw_cooked {
+                    let Some(s) = p else {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid escape sequence in template literal".into(),
+                        ));
+                    };
+                    parts.push(s);
+                }
                 Ok(Expr::Template(Box::new(crate::ast::TemplateLit {
                     parts,
                     exprs,
@@ -1399,9 +1414,7 @@ impl<'a> Parser<'a> {
                 self.parse_func_decl(false, false)?,
             ))),
             TokenKind::Async => {
-                if matches!(self.peek_at(1), TokenKind::Function)
-                    && self.peek_line_at(1) == self.current_line()
-                {
+                if matches!(self.peek_at(1), TokenKind::Function) && !self.has_newline_before_at(1) {
                     self.advance();
                     Ok(Expr::Function(Box::new(self.parse_func_decl(true, false)?)))
                 } else {
@@ -1418,9 +1431,9 @@ impl<'a> Parser<'a> {
 
     fn parse_template_parts(
         &mut self,
-        head_cooked: String,
+        head_cooked: Option<String>,
         head_raw: String,
-    ) -> EcmaResult<(Vec<String>, Vec<String>, Vec<Expr>)> {
+    ) -> EcmaResult<(Vec<Option<String>>, Vec<String>, Vec<Expr>)> {
         self.advance();
         let mut parts = vec![head_cooked];
         let mut raw_parts = vec![head_raw];
@@ -1429,11 +1442,11 @@ impl<'a> Parser<'a> {
             exprs.push(self.with_allow_in(true, |p| p.parse_expr())?);
             match self.advance() {
                 TokenKind::TemplateMiddle { cooked, raw } => {
-                    parts.push(cooked.as_ref().to_owned());
+                    parts.push(cooked.as_deref().map(str::to_owned));
                     raw_parts.push(raw.as_ref().to_owned());
                 }
                 TokenKind::TemplateTail { cooked, raw } => {
-                    parts.push(cooked.as_ref().to_owned());
+                    parts.push(cooked.as_deref().map(str::to_owned));
                     raw_parts.push(raw.as_ref().to_owned());
                     break;
                 }
@@ -1448,7 +1461,7 @@ impl<'a> Parser<'a> {
     }
 
     fn build_tagged_template_args(
-        parts: Vec<String>,
+        parts: Vec<Option<String>>,
         raw_parts: Vec<String>,
         exprs: Vec<Expr>,
     ) -> Vec<CallArg> {
@@ -1544,7 +1557,7 @@ impl<'a> Parser<'a> {
         let cur_has_escape = self.current_has_escape();
         let is_async = matches!(self.peek(), TokenKind::Async)
             && !cur_has_escape
-            && self.peek_line_at(1) == self.current_line()
+            && !self.has_newline_before_at(1)
             && !is_non_modifier_next(self.peek_at(1));
         if is_async {
             self.advance();

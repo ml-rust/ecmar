@@ -734,8 +734,8 @@ pub struct TemplateLit {
 pub struct TemplateObjectLit {
     /// Globally unique monotonic site identifier.
     pub site_id: u64,
-    /// Cooked string segments.
-    pub cooked: Vec<String>,
+    /// Cooked string segments (`None` for invalid escape sequences in tagged templates).
+    pub cooked: Vec<Option<String>>,
     /// Raw string segments.
     pub raw: Vec<String>,
 }

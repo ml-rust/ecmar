@@ -850,23 +850,32 @@ fn fn_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
     };
     let text = match h.kind() {
         HeapKind::Function => {
-            let name = match vm.heap.func(h) {
-                Some(f) => {
-                    let (props, proto_id) = (f.props(), f.proto_id());
-                    let own_name = props
-                        .and_then(|p| vm.heap.get_own_property(p, "name", &vm.shapes))
-                        .and_then(|v| vm.heap.as_str(v))
-                        .map(std::borrow::Cow::into_owned);
-                    own_name.unwrap_or_else(|| {
-                        vm.protos
-                            .get(proto_id as usize)
-                            .and_then(|p| p.name.clone())
-                            .unwrap_or_default()
-                    })
-                }
-                _ => String::new(),
-            };
-            format_native_fn(&name)
+            if let Some(src) = vm
+                .heap
+                .func(h)
+                .and_then(|f| vm.protos.get(f.proto_id() as usize))
+                .and_then(|p| p.source_text.as_deref())
+            {
+                src.to_string()
+            } else {
+                let name = match vm.heap.func(h) {
+                    Some(f) => {
+                        let (props, proto_id) = (f.props(), f.proto_id());
+                        let own_name = props
+                            .and_then(|p| vm.heap.get_own_property(p, "name", &vm.shapes))
+                            .and_then(|v| vm.heap.as_str(v))
+                            .map(std::borrow::Cow::into_owned);
+                        own_name.unwrap_or_else(|| {
+                            vm.protos
+                                .get(proto_id as usize)
+                                .and_then(|p| p.name.clone())
+                                .unwrap_or_default()
+                        })
+                    }
+                    _ => String::new(),
+                };
+                format_native_fn(&name)
+            }
         }
         HeapKind::NativeFn => {
             let name = match vm.heap.native_fn(h) {
