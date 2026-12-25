@@ -2832,7 +2832,10 @@ impl Heap {
             .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, payload_idx as u64);
         self.side_bytes = self.side_bytes.saturating_add(side_cost);
         if self.current_realm != crate::vm::RealmId::ROOT
-            && !matches!(kind, HeapKind::Symbol | HeapKind::NativeFn | HeapKind::Proxy)
+            && !matches!(
+                kind,
+                HeapKind::Symbol | HeapKind::NativeFn | HeapKind::Proxy
+            )
         {
             self.record_cell_realm(cell);
         }

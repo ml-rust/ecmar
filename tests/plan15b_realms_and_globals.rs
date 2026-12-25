@@ -25,6 +25,7 @@ const MODES: &[Mode] = &[
 ];
 
 fn run_script(source: &str, mode: Mode) -> EcmaResult<Vec<String>> {
+    #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
     let mut cfg = VmConfig::default();
     match mode {
         Mode::Interp => {}

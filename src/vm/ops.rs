@@ -2536,9 +2536,7 @@ impl Vm {
                     return res;
                 }
                 if let Some(gt_realm) = self.realm_of_global_this(h)
-                    && let Some(&val) = self
-                        .realm_state(gt_realm)
-                        .and_then(|s| s.globals.get(name))
+                    && let Some(&val) = self.realm_state(gt_realm).and_then(|s| s.globals.get(name))
                 {
                     let writable = !matches!(name, "NaN" | "Infinity" | "undefined");
                     return OwnPropLookup::Data {
@@ -3478,9 +3476,13 @@ impl Vm {
                         let desc = crate::property::PropertyDescriptor::data(
                             crate::property::PropertyAttributes::new(true, false, true),
                         );
-                        let _ = self
-                            .heap
-                            .define_property_key(handle, key, val, desc, &mut self.shapes)?;
+                        let _ = self.heap.define_property_key(
+                            handle,
+                            key,
+                            val,
+                            desc,
+                            &mut self.shapes,
+                        )?;
                         if self.heap.obj(handle).is_some_and(|o| o.is_prototype()) {
                             self.on_proto_mutated(handle);
                         }

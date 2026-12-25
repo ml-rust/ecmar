@@ -1084,7 +1084,9 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
         }
         HeapKind::ArrayBuffer => vm.effective_builtin_proto(
             h,
-            vm.cur_realm.array_buffer_proto.or(vm.cur_realm.object_proto),
+            vm.cur_realm
+                .array_buffer_proto
+                .or(vm.cur_realm.object_proto),
         ),
         HeapKind::SharedArrayBuffer => vm.effective_builtin_proto(
             h,
@@ -1136,9 +1138,7 @@ pub(crate) fn get_proto_handle(vm: &Vm, h: Handle) -> Option<Handle> {
                 if vm.native_null_protos.contains(&id.0) {
                     None
                 } else {
-                    let nr = vm
-                        .realm_state(vm.native_realm(id))
-                        .unwrap_or(&vm.cur_realm);
+                    let nr = vm.realm_state(vm.native_realm(id)).unwrap_or(&vm.cur_realm);
                     vm.native_protos
                         .get(&id.0)
                         .copied()
