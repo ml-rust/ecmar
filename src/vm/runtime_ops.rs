@@ -508,13 +508,7 @@ impl Vm {
             }
             return Ok(JsValue::from_handle(self.heap.alloc_array(vals)?));
         }
-        let keys = if let Some(h) = o.as_handle()
-            && h.kind() == HeapKind::Proxy
-        {
-            crate::builtins::proxy_enumerable_own_keys(self, h)?
-        } else {
-            self.for_in_keys(o)?
-        };
+        let keys = self.for_in_keys(o)?;
         let mut vals = self.heap.take_reusable_array_vec(keys.len());
         for k in keys {
             vals.push(self.heap.alloc_string_from_key(&k)?);

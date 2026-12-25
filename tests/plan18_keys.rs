@@ -617,3 +617,243 @@ fn mega_prop_cross_realm_isolation() -> EcmaResult<()> {
     }
     Ok(())
 }
+
+fn six_modes() -> [(&'static str, VmConfig); 6] {
+    [
+        (
+            "HOT=4096",
+            VmConfig {
+                hot_threshold: 4096,
+                ..VmConfig::default()
+            },
+        ),
+        (
+            "HOT=50 SYNC=1",
+            VmConfig {
+                hot_threshold: 50,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+        ),
+        (
+            "HOT=8 SYNC=1",
+            VmConfig {
+                hot_threshold: 8,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+        ),
+        (
+            "NOBASE=1 HOT=50 SYNC=1",
+            VmConfig {
+                baseline_threshold: 0,
+                hot_threshold: 50,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+        ),
+        (
+            "NOJIT=1",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: u32::MAX,
+                jit_loop_free_threshold: u32::MAX,
+                max_jit_code_bytes: 0,
+                ..VmConfig::default()
+            },
+        ),
+        (
+            "BASE=1",
+            VmConfig {
+                baseline_threshold: 1,
+                hot_threshold: u32::MAX,
+                jit_loop_free_threshold: u32::MAX,
+                ..VmConfig::default()
+            },
+        ),
+    ]
+}
+
+fn assert_eval_str_6(src: &str, expected: &str) -> EcmaResult<()> {
+    for (name, cfg) in six_modes() {
+        let mut realm = Realm::with_config(cfg)?;
+        let val = realm.eval(src)?;
+        let got = realm.format_value(val);
+        assert_eq!(got, expected, "mode={name} for:\n{src}");
+    }
+    Ok(())
+}
+
+#[test]
+fn plan18b_4a_non_canonical_array_index_keys() -> EcmaResult<()> {
+    assert_eval_str_6(
+        r#"
+        function run() {
+            var a = [1, 2, 3];
+            a["01"] = 9;
+            var ta = new Uint8Array([10, 20, 30]);
+            ta["01"] = 99;
+            ta["extra"] = 7;
+            var s = "abc";
+            return JSON.stringify([
+                Object.keys(a),
+                a[1],
+                a["01"],
+                "01" in a,
+                a.hasOwnProperty("01"),
+                a.propertyIsEnumerable("01"),
+                a.propertyIsEnumerable("1"),
+                Object.getOwnPropertyDescriptor(a, "01").value,
+                Object.keys(ta),
+                s.propertyIsEnumerable("01"),
+                s.propertyIsEnumerable("1"),
+                Object.getOwnPropertyDescriptor(s, "01") === undefined,
+                Object.getOwnPropertyNames(a),
+            ]);
+        }
+        var out;
+        for (var i = 0; i < 60; i++) out = run();
+        out;
+        "#,
+        r#"[["0","1","2","01"],2,9,true,true,true,true,9,["0","1","2","01","extra"],false,true,true,["0","1","2","length","01"]]"#,
+    )
+}
+
+#[test]
+fn plan18b_4b_array_get_own_property_names_dedup_and_order() -> EcmaResult<()> {
+    assert_eval_str_6(
+        r#"
+        function run() {
+            var frozen = [1, 2, 3];
+            Object.freeze(frozen);
+
+            var acc = [1, 2, 3];
+            Object.defineProperty(acc, "b", { get() { return 1; }, configurable: true });
+
+            var accIdx = [1, 2, 3];
+            Object.defineProperty(accIdx, "0", { get() { return 1; }, configurable: true, enumerable: true });
+
+            var holey = [1];
+            Object.defineProperty(holey, "10", { get() { return 10; }, configurable: true, enumerable: true });
+            holey["01"] = 5;
+            Object.defineProperty(holey, "2", { get() { return 2; }, configurable: true, enumerable: false });
+
+            var neg = [1, 2, 3];
+            neg["-1"] = 4;
+
+            var maxIdx = [1];
+            maxIdx["4294967295"] = 4;
+
+            var obj01 = {};
+            obj01["01"] = 1;
+            obj01["1"] = 2;
+
+            var ta = new Uint8Array([1, 2]);
+            Object.defineProperty(ta, "z", { value: 3, enumerable: false });
+
+            return JSON.stringify([
+                Object.getOwnPropertyNames(frozen),
+                Object.keys(frozen),
+                Object.getOwnPropertyNames(acc),
+                Object.getOwnPropertyNames(accIdx),
+                Object.keys(accIdx),
+                Object.getOwnPropertyNames(holey),
+                Object.keys(holey),
+                Object.keys(neg),
+                [maxIdx.length, Object.keys(maxIdx)],
+                Object.keys(obj01),
+                Object.getOwnPropertyNames(ta),
+                Object.getOwnPropertyNames(frozen).length === Reflect.ownKeys(frozen).length,
+            ]);
+        }
+        var out;
+        for (var i = 0; i < 60; i++) out = run();
+        out;
+        "#,
+        r#"[["0","1","2","length"],["0","1","2"],["0","1","2","length","b"],["0","1","2","length"],["0","1","2"],["0","2","10","length","01"],["0","10","01"],["0","1","2","-1"],[1,["0","4294967295"]],["1","01"],["0","1","z"],true]"#,
+    )
+}
+
+#[test]
+fn plan18b_4c_set_prototype_of_frozen_function_red45() -> EcmaResult<()> {
+    assert_eval_str_6(
+        r#"
+        var PR2 = { v: 8, b: 'pb' };
+        var o5 = function() {};
+        var origProto = Object.getPrototypeOf(o5);
+        var errs = [];
+        function run(n) {
+            for (var i = 0; i < n; i++) {
+                if (i == 330) Object.setPrototypeOf(o5, null && 0 || PR2);
+                if (i == 122) Object.freeze(o5);
+            }
+            return 'ok';
+        }
+        for (var z = 0; z < 3; z++) {
+            try { errs.push(run(420)); } catch (e) { errs.push(e.name); }
+        }
+        var sameProtoOk = Object.setPrototypeOf(o5, origProto) === o5;
+        var nativeFn = Object.keys;
+        Object.freeze(nativeFn);
+        var nativeOrig = Object.getPrototypeOf(nativeFn);
+        var nativeSameOk = Object.setPrototypeOf(nativeFn, nativeOrig) === nativeFn;
+        var nativeErr = 'ok';
+        try { Object.setPrototypeOf(nativeFn, PR2); } catch (e) { nativeErr = e.name; }
+        var objFrozen = Object.freeze({});
+        var objErr = 'ok';
+        try { Object.setPrototypeOf(objFrozen, PR2); } catch (e) { objErr = e.name; }
+        JSON.stringify([errs, sameProtoOk, Object.getPrototypeOf(o5) === origProto, nativeSameOk, nativeErr, objErr]);
+        "#,
+        r#"[["TypeError","TypeError","TypeError"],true,true,true,"TypeError","TypeError"]"#,
+    )
+}
+
+#[test]
+fn plan18b_4d_for_in_proxy_after_set_prototype_of_red5_red55() -> EcmaResult<()> {
+    assert_eval_str_6(
+        r#"
+        function add(a, b) {
+            var z = String(b);
+            var h = a | 0;
+            for (var i = 0; i < z.length; i++) h = (h * 31 + z.charCodeAt(i)) | 0;
+            return h;
+        }
+        function runCase(setAt) {
+            var PR2 = { v: 8, b: 'pb' };
+            var o4 = new Proxy({ a: 9 }, {
+                get(x, k, r) {
+                    return typeof k == 'string' && k.length > 3 ? 'px' : Reflect.get(x, k, r);
+                }
+            });
+            var t = 0;
+            var expected = 0;
+            for (var i = 0; i < 420; i++) {
+                if (i == setAt) Object.setPrototypeOf(o4, PR2);
+                if (i % 16 == 0) {
+                    for (var q in o4) t = add(t, q);
+                    var keys = i >= setAt ? ['a', 'v', 'b'] : ['a'];
+                    for (var j = 0; j < keys.length; j++) expected = add(expected, keys[j]);
+                }
+            }
+            return t === expected;
+        }
+        var shadowTarget = {};
+        Object.defineProperty(shadowTarget, 'v', { value: 1, enumerable: false, configurable: true });
+        shadowTarget.a = 2;
+        var shadowProxy = new Proxy(shadowTarget, {});
+        Object.setPrototypeOf(shadowProxy, { v: 8, b: 9 });
+        var shadowKeys = [];
+        for (var k in shadowProxy) shadowKeys.push(k);
+
+        var trapProto = { fromTrap: 1 };
+        var trapProxy = new Proxy({ own: 1 }, {
+            getPrototypeOf() { return trapProto; }
+        });
+        var trapKeys = [];
+        for (var k in trapProxy) trapKeys.push(k);
+
+        JSON.stringify([runCase(70), runCase(169), shadowKeys, trapKeys]);
+        "#,
+        r#"[true,true,["a","b"],["own","fromTrap"]]"#,
+    )
+}

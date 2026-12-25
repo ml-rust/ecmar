@@ -5907,9 +5907,9 @@ impl Vm {
                     for k in self.own_keys(JsValue::from_handle(bag)) {
                         if !k.starts_with(SYMBOL_KEY_PREFIX)
                             && k != "length"
-                            && !k
-                                .parse::<usize>()
-                                .is_ok_and(|i| i < a.len() && !a[i].is_empty())
+                            && !parse_array_index(&k).is_some_and(|i| {
+                                (i as usize) < a.len() && !a[i as usize].is_empty()
+                            })
                         {
                             keys.push(k);
                         }
@@ -5935,7 +5935,7 @@ impl Vm {
                 {
                     for k in self.own_keys(JsValue::from_handle(bag)) {
                         if !k.starts_with(SYMBOL_KEY_PREFIX)
-                            && !k.parse::<usize>().is_ok_and(|i| i < cur_len)
+                            && !parse_array_index(&k).is_some_and(|i| (i as usize) < cur_len)
                         {
                             keys.push(k);
                         }

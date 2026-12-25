@@ -676,17 +676,14 @@ fn obj_proto_property_is_enumerable(
             {
                 true
             } else {
-                key.parse::<usize>()
-                    .ok()
+                array_index_of(&key)
                     .zip(vm.heap.array(h).map(|a| a.len()))
-                    .is_some_and(|(idx, len)| idx < len)
+                    .is_some_and(|(idx, len)| (idx as usize) < len)
             }
         }
-        HeapKind::String => key
-            .parse::<usize>()
-            .ok()
+        HeapKind::String => array_index_of(&key)
             .zip(vm.heap.get_string(h).map(|s| s.chars().count()))
-            .is_some_and(|(idx, len)| idx < len),
+            .is_some_and(|(idx, len)| (idx as usize) < len),
         HeapKind::TypedArray => {
             if let Some(num_idx) = canonical_numeric_index_string(vm, &key) {
                 is_valid_integer_index(vm, h, num_idx).is_some()
@@ -3184,39 +3181,58 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
                 .filter(|(_, v)| !v.is_empty())
                 .map(|(i, _)| i.to_string())
                 .collect();
-            keys.push("length".into());
-            if vm.get_regexp_match(h).is_some() {
-                keys.push("index".into());
-                keys.push("input".into());
-                keys.push("groups".into());
-            }
+            let mut non_index_keys: Vec<String> = Vec::new();
             if let Some(bag) = existing_prop_bag(vm, h)
                 && let Some(o) = vm.heap.obj(bag)
             {
+                let mut extra_indices: Vec<(u32, String)> = Vec::new();
+                let mut push_key = |k: crate::atom::PropertyKey| {
+                    let name = vm.shapes.key_name(k);
+                    if k.is_private() || k.is_symbol() || name.starts_with('\0') || name == "length"
+                    {
+                        return;
+                    }
+                    if let Some(idx) = array_index_of(&name) {
+                        let i = idx as usize;
+                        let in_dense = i < a.len() && !a[i].is_empty();
+                        if !in_dense && !extra_indices.iter().any(|(existing, _)| *existing == idx)
+                        {
+                            extra_indices.push((idx, name.into_owned()));
+                        }
+                    } else if !non_index_keys.iter().any(|existing| existing == &*name) {
+                        non_index_keys.push(name.into_owned());
+                    }
+                };
                 if let Some(dict) = o.dict() {
                     for (k, _, _) in &dict.entries {
-                        let name = vm.shapes.key_name(*k);
-                        if !k.is_private()
-                            && !k.is_symbol()
-                            && !name.starts_with('\0')
-                            && name != "length"
-                        {
-                            keys.push(name.into_owned());
-                        }
+                        push_key(*k);
                     }
                 } else {
                     for k in vm.shapes.keys(o.shape()) {
-                        let name = vm.shapes.key_name(*k);
-                        if !k.is_private()
-                            && !k.is_symbol()
-                            && !name.starts_with('\0')
-                            && name != "length"
-                        {
-                            keys.push(name.into_owned());
-                        }
+                        push_key(*k);
+                    }
+                }
+                if !extra_indices.is_empty() {
+                    let mut all_indices: Vec<(u32, String)> = a
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| !v.is_empty())
+                        .map(|(i, _)| (i as u32, i.to_string()))
+                        .collect();
+                    all_indices.extend(extra_indices);
+                    all_indices.sort_unstable_by_key(|(idx, _)| *idx);
+                    keys = all_indices.into_iter().map(|(_, k)| k).collect();
+                }
+            }
+            keys.push("length".into());
+            if vm.get_regexp_match(h).is_some() {
+                for name in ["index", "input", "groups"] {
+                    if !non_index_keys.iter().any(|existing| existing == name) {
+                        keys.push(name.into());
                     }
                 }
             }
+            keys.extend(non_index_keys);
             keys
         }
         Some(CellRef::String(_)) => {
@@ -3231,25 +3247,41 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
         Some(CellRef::TypedArray(_)) => {
             let len = typed_array_current_length(vm, h).unwrap_or(0);
             let mut keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+            let mut non_index_keys: Vec<String> = Vec::new();
             if let Some(bag) = existing_prop_bag(vm, h)
                 && let Some(o) = vm.heap.obj(bag)
             {
+                let mut extra_indices: Vec<(u32, String)> = Vec::new();
+                let mut push_key = |k: crate::atom::PropertyKey| {
+                    let name = vm.shapes.key_name(k);
+                    if k.is_private() || k.is_symbol() || name.starts_with('\0') {
+                        return;
+                    }
+                    if let Some(idx) = array_index_of(&name) {
+                        if (idx as usize) >= len
+                            && !extra_indices.iter().any(|(existing, _)| *existing == idx)
+                        {
+                            extra_indices.push((idx, name.into_owned()));
+                        }
+                    } else if !non_index_keys.iter().any(|existing| existing == &*name) {
+                        non_index_keys.push(name.into_owned());
+                    }
+                };
                 if let Some(dict) = o.dict() {
                     for (k, _, _) in &dict.entries {
-                        let name = vm.shapes.key_name(*k);
-                        if !k.is_private() && !k.is_symbol() && !name.starts_with('\0') {
-                            keys.push(name.into_owned());
-                        }
+                        push_key(*k);
                     }
                 } else {
                     for k in vm.shapes.keys(o.shape()) {
-                        let name = vm.shapes.key_name(*k);
-                        if !k.is_private() && !k.is_symbol() && !name.starts_with('\0') {
-                            keys.push(name.into_owned());
-                        }
+                        push_key(*k);
                     }
                 }
+                if !extra_indices.is_empty() {
+                    extra_indices.sort_unstable_by_key(|(idx, _)| *idx);
+                    keys.extend(extra_indices.into_iter().map(|(_, k)| k));
+                }
             }
+            keys.extend(non_index_keys);
             keys
         }
         Some(CellRef::RegExp(_)) => {
@@ -3467,10 +3499,10 @@ fn get_own_descriptor_for(
             {
                 return Ok(Some(found));
             }
-            if let Ok(idx) = key.parse::<usize>()
+            if let Some(idx) = array_index_of(key)
                 && let Some(a) = vm.heap.array(target_h)
             {
-                let Some(&elem) = a.get(idx) else {
+                let Some(&elem) = a.get(idx as usize) else {
                     return Ok(None);
                 };
                 if elem.is_empty() {
@@ -3677,8 +3709,8 @@ fn get_own_descriptor_for(
                     PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
                 )));
             }
-            if let Ok(idx) = key.parse::<usize>()
-                && let Some(ch) = s.chars().nth(idx)
+            if let Some(idx) = array_index_of(key)
+                && let Some(ch) = s.chars().nth(idx as usize)
             {
                 let val = vm.heap.alloc_string(ch.to_string())?;
                 return Ok(Some((
@@ -4791,8 +4823,14 @@ fn obj_set_prototype_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
 fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> EcmaResult<()> {
     let current = match vm.heap.cell(th) {
         Some(CellRef::Object(o)) => Some((o.proto(), o.frozen() || !o.extensible())),
-        Some(CellRef::Function(_)) => Some((get_proto_handle(vm, th), false)),
-        Some(CellRef::NativeFn(id)) => Some((vm.native_protos.get(&id.0).copied(), false)),
+        Some(CellRef::Function(_)) => {
+            let non_ext = existing_prop_bag(vm, th).is_some_and(|bag| !vm.heap.is_extensible(bag));
+            Some((get_proto_handle(vm, th), non_ext))
+        }
+        Some(CellRef::NativeFn(_)) => {
+            let non_ext = existing_prop_bag(vm, th).is_some_and(|bag| !vm.heap.is_extensible(bag));
+            Some((get_proto_handle(vm, th), non_ext))
+        }
         Some(
             CellRef::Array(_)
             | CellRef::ArrayBuffer(_)
@@ -4806,14 +4844,11 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
             | CellRef::WeakMap(_)
             | CellRef::WeakSet(_)
             | CellRef::WeakRef(_)
-            | CellRef::FinalizationRegistry(_),
+            | CellRef::FinalizationRegistry(_)
+            | CellRef::Generator(_)
+            | CellRef::Iterator(_),
         ) => {
-            let non_ext = vm.array_props_len > 0
-                && matches!(
-                    vm.array_props.get(&th),
-                    Some(crate::vm::ArrayPropBag::Obj(bag))
-                        if vm.heap.obj(*bag).is_some_and(|o| o.frozen() || !o.extensible())
-                );
+            let non_ext = existing_prop_bag(vm, th).is_some_and(|bag| !vm.heap.is_extensible(bag));
             Some((get_proto_handle(vm, th), non_ext))
         }
         _ => None,
