@@ -2,7 +2,7 @@
 
 use ecmar::{EcmaError, EcmaResult, Realm, VmConfig};
 
-const CORRECT_JS: &str = include_str!("../.agents/prep/11-repro/correct.js");
+const CORRECT_JS: &str = include_str!("fixtures/plan11_correct.js");
 
 const CORRECT_JS_EXPECTED: &str = "\
 base:111,false,2
