@@ -1505,6 +1505,7 @@ pub(crate) struct LastRegExpMatch {
     pub(crate) groups: [Option<(usize, usize)>; 10],
     pub(crate) last_paren: Option<(usize, usize)>,
     pub(crate) pending_regex: Option<(std::sync::Arc<regexr::Regex>, usize)>,
+    pub(crate) utf16_offsets: bool,
 }
 
 /// Byte-span pair for a regex capture group (`None` if unmatched).
@@ -4636,6 +4637,27 @@ impl Vm {
             groups,
             last_paren,
             pending_regex: None,
+            utf16_offsets: false,
+        });
+    }
+
+    /// Records the most recent successful `RegExp` match with UTF-16 code-unit offsets.
+    pub(crate) fn record_regexp_match_utf16(
+        &mut self,
+        input: Handle,
+        start: usize,
+        end: usize,
+        groups: [Option<(usize, usize)>; 10],
+        last_paren: Option<(usize, usize)>,
+    ) {
+        self.cur_realm.last_regexp_match = Some(LastRegExpMatch {
+            input,
+            start,
+            end,
+            groups,
+            last_paren,
+            pending_regex: None,
+            utf16_offsets: true,
         });
     }
 
@@ -4653,6 +4675,7 @@ impl Vm {
             groups: [None; 10],
             last_paren: None,
             pending_regex: Some((regex, start_byte)),
+            utf16_offsets: false,
         });
     }
 

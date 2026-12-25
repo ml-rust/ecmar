@@ -2346,6 +2346,238 @@ fn escape_tail_len(chars: &[char], start: usize, kind: char, unicode: bool) -> u
     }
 }
 
+/// Encodes a single UTF-16 code unit into a unique valid Rust `char`.
+/// Non-surrogate BMP code units map to themselves; surrogates `0xD800..=0xDFFF`
+/// map bijectively into Plane 16 (`0x10_0000..=0x10_07FF`).
+#[inline]
+pub(super) const fn utf16_unit_to_pua_char(unit: u16) -> char {
+    if unit >= 0xD800 && unit <= 0xDFFF {
+        match char::from_u32(0x10_0000 + (unit as u32 - 0xD800)) {
+            Some(c) => c,
+            None => '\u{FFFD}',
+        }
+    } else {
+        match char::from_u32(unit as u32) {
+            Some(c) => c,
+            None => '\u{FFFD}',
+        }
+    }
+}
+
+/// Decodes a `char` produced by [`utf16_unit_to_pua_char`] back to UTF-16 code unit(s).
+#[inline]
+pub(super) fn push_pua_char_to_utf16(ch: char, out: &mut Vec<u16>) {
+    let cp = ch as u32;
+    if (0x10_0000..=0x10_07FF).contains(&cp) {
+        out.push((0xD800 + (cp - 0x10_0000)) as u16);
+    } else {
+        let mut buf = [0u16; 2];
+        out.extend_from_slice(ch.encode_utf16(&mut buf));
+    }
+}
+
+/// Encodes a flat UTF-8 string into Plane-16 UTF-16 code-unit representation
+/// if and only if it contains at least one astral character (`> U+FFFF`).
+pub(super) fn encode_str_to_pua_if_astral(s: &str) -> Option<String> {
+    if !s.chars().any(|c| (c as u32) > 0xFFFF) {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut buf = [0u16; 2];
+    for ch in s.chars() {
+        if (ch as u32) <= 0xFFFF {
+            out.push(ch);
+        } else {
+            for &mut u in ch.encode_utf16(&mut buf) {
+                out.push(utf16_unit_to_pua_char(u));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// ECMAScript §22.2.2.8.2 non-Unicode `Canonicalize(ch)` for BMP code points.
+/// Notably, non-ASCII characters whose uppercase is ASCII (e.g. U+017F `ſ` -> `S`,
+/// U+212A `K` -> `K`) do NOT fold to ASCII.
+fn non_u_canonicalize(ch: char) -> char {
+    let cp = ch as u32;
+    if cp > 0xFFFF {
+        return ch;
+    }
+    let mut upper_iter = ch.to_uppercase();
+    let Some(upper) = upper_iter.next() else {
+        return ch;
+    };
+    if upper_iter.next().is_some() || (upper as u32) > 0xFFFF {
+        return ch;
+    }
+    if cp >= 0x80 && (upper as u32) < 0x80 {
+        return ch;
+    }
+    upper
+}
+
+static NON_U_CASE_FOLDS: LazyLock<FxHashMap<char, Box<[char]>>> = LazyLock::new(|| {
+    let mut groups: FxHashMap<char, Vec<char>> = FxHashMap::default();
+    for cp in 0x0080u32..=0xFFFFu32 {
+        if (0xD800..=0xDFFF).contains(&cp) {
+            continue;
+        }
+        if let Some(ch) = char::from_u32(cp) {
+            let canon = non_u_canonicalize(ch);
+            groups.entry(canon).or_default().push(ch);
+        }
+    }
+    let mut map: FxHashMap<char, Box<[char]>> = FxHashMap::default();
+    for (_, group) in groups {
+        if group.len() > 1 {
+            let boxed: Box<[char]> = group.into_boxed_slice();
+            for &ch in boxed.iter() {
+                map.insert(ch, boxed.clone());
+            }
+        }
+    }
+    map
+});
+
+fn push_escaped_class_char(out: &mut String, ch: char) {
+    match ch {
+        '\\' | ']' | '[' | '-' | '^' => {
+            out.push('\\');
+            out.push(ch);
+        }
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if (c as u32) > 0x7F => {
+            let _ = write!(out, "\\u{{{:X}}}", c as u32);
+        }
+        c => out.push(c),
+    }
+}
+
+fn push_non_u_folded_char(out: &mut String, ch: char, in_class: bool) {
+    if ch.is_ascii_alphabetic() {
+        let lo = ch.to_ascii_lowercase();
+        let hi = ch.to_ascii_uppercase();
+        if in_class {
+            out.push(lo);
+            out.push(hi);
+        } else {
+            out.push('[');
+            out.push(lo);
+            out.push(hi);
+            out.push(']');
+        }
+        return;
+    }
+    if (ch as u32) >= 0x80
+        && let Some(eq) = NON_U_CASE_FOLDS.get(&ch)
+    {
+        if !in_class {
+            out.push('[');
+        }
+        for &c in eq.iter() {
+            let _ = write!(out, "\\u{{{:X}}}", c as u32);
+        }
+        if !in_class {
+            out.push(']');
+        }
+        return;
+    }
+    if in_class {
+        push_escaped_class_char(out, ch);
+    } else if (ch as u32) > 0xFFFF {
+        let _ = write!(out, "\\u{{{:X}}}", ch as u32);
+    } else {
+        out.push(ch);
+    }
+}
+
+/// Appends the non-`u` case-folded partners of characters in `lo..=hi` that lie outside `lo..=hi`.
+fn push_non_u_folded_range_extras(out: &mut String, lo: char, hi: char) {
+    if lo > hi {
+        return;
+    }
+    let mut extras: Vec<char> = Vec::new();
+    let lo_cp = lo as u32;
+    let hi_cp = (hi as u32).min(0xFFFF);
+    for cp in lo_cp..=hi_cp {
+        if (0xD800..=0xDFFF).contains(&cp) {
+            continue;
+        }
+        let Some(c) = char::from_u32(cp) else {
+            continue;
+        };
+        if c.is_ascii_alphabetic() {
+            let partner = if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            };
+            if partner < lo || partner > hi {
+                extras.push(partner);
+            }
+        } else if cp >= 0x80
+            && let Some(eq) = NON_U_CASE_FOLDS.get(&c)
+        {
+            for &partner in eq.iter() {
+                if partner < lo || partner > hi {
+                    extras.push(partner);
+                }
+            }
+        }
+    }
+    if extras.is_empty() {
+        return;
+    }
+    extras.sort_unstable();
+    extras.dedup();
+    let mut idx = 0;
+    while idx < extras.len() {
+        let start = extras[idx];
+        let mut end = start;
+        while idx + 1 < extras.len() && (extras[idx + 1] as u32) == (end as u32) + 1 {
+            idx += 1;
+            end = extras[idx];
+        }
+        if start == end {
+            push_escaped_class_char(out, start);
+        } else if (end as u32) == (start as u32) + 1 {
+            push_escaped_class_char(out, start);
+            push_escaped_class_char(out, end);
+        } else {
+            push_escaped_class_char(out, start);
+            out.push('-');
+            push_escaped_class_char(out, end);
+        }
+        idx += 1;
+    }
+}
+
+fn try_parse_u16_hex_escape(chars: &[char], i: usize) -> Option<(u16, usize)> {
+    if i + 1 >= chars.len() || chars[i] != '\\' {
+        return None;
+    }
+    match chars[i + 1] {
+        'x' if i + 3 < chars.len() => {
+            let mut val = 0u16;
+            for &c in &chars[i + 2..i + 4] {
+                val = (val << 4) | (c.to_digit(16)? as u16);
+            }
+            Some((val, 4))
+        }
+        'u' if i + 5 < chars.len() => {
+            let mut val = 0u16;
+            for &c in &chars[i + 2..i + 6] {
+                val = (val << 4) | (c.to_digit(16)? as u16);
+            }
+            Some((val, 6))
+        }
+        _ => None,
+    }
+}
+
 fn translate_js_pattern(
     source: &str,
     has_u_or_v: bool,
@@ -2361,6 +2593,9 @@ fn translate_js_pattern(
     let mut after_shorthand = false;
     let mut expecting_range_end = false;
     let mut after_range = false;
+    let mut range_start_char: Option<char> = None;
+    let mut last_class_char: Option<char> = None;
+    let mut pending_range_extras: Option<(char, char)> = None;
     let mut can_quantify = false;
     let mut ignore_case = initial_ignore_case;
     let mut dot_all = initial_dot_all;
@@ -2379,6 +2614,8 @@ fn translate_js_pattern(
                     after_shorthand = true;
                     expecting_range_end = false;
                     after_range = false;
+                    last_class_char = None;
+                    range_start_char = None;
                 }
                 '\\' if has_u_or_v && try_normalize_braced_u_escape(&chars, i).is_some() => {
                     if let Some((rep, len)) = try_normalize_braced_u_escape(&chars, i) {
@@ -2389,8 +2626,10 @@ fn translate_js_pattern(
                     after_shorthand = false;
                     after_range = expecting_range_end;
                     expecting_range_end = false;
+                    last_class_char = None;
+                    range_start_char = None;
                 }
-                '\\' if try_surrogate_pair_u_escape(&chars, i).is_some() => {
+                '\\' if has_u_or_v && try_surrogate_pair_u_escape(&chars, i).is_some() => {
                     if let Some(paired) = try_surrogate_pair_u_escape(&chars, i) {
                         out.push_str(&format!("\\u{{{:X}}}", paired as u32));
                     }
@@ -2398,10 +2637,21 @@ fn translate_js_pattern(
                     after_shorthand = false;
                     after_range = expecting_range_end;
                     expecting_range_end = false;
+                    last_class_char = None;
+                    range_start_char = None;
                     i += 12;
                 }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
-                    out.push_str("\\u{FFFD}");
+                    if has_u_or_v {
+                        out.push_str("\\u{FFFD}");
+                    } else if let Some((unit, _)) = try_parse_u16_hex_escape(&chars, i) {
+                        let mapped = utf16_unit_to_pua_char(unit);
+                        let _ = write!(out, "\\u{{{:X}}}", mapped as u32);
+                        if expecting_range_end && let Some(lo) = range_start_char.take() {
+                            pending_range_extras = Some((lo, mapped));
+                        }
+                        last_class_char = (!expecting_range_end).then_some(mapped);
+                    }
                     at_class_start = false;
                     after_shorthand = false;
                     after_range = expecting_range_end;
@@ -2410,7 +2660,56 @@ fn translate_js_pattern(
                 }
                 '\\' if try_octal_class_escape(&chars, i).is_some() => {
                     if let Some((byte, len)) = try_octal_class_escape(&chars, i) {
-                        out.push_str(&format!("\\x{byte:02x}"));
+                        let c = byte as char;
+                        if !has_u_or_v && ignore_case && !expecting_range_end {
+                            out.push_str(&format!("\\x{byte:02x}"));
+                            if c.is_ascii_alphabetic() {
+                                let p = if c.is_ascii_lowercase() {
+                                    c.to_ascii_uppercase()
+                                } else {
+                                    c.to_ascii_lowercase()
+                                };
+                                out.push(p);
+                            }
+                        } else {
+                            out.push_str(&format!("\\x{byte:02x}"));
+                        }
+                        if expecting_range_end {
+                            if !has_u_or_v
+                                && ignore_case
+                                && let Some(lo) = range_start_char.take()
+                            {
+                                pending_range_extras = Some((lo, c));
+                            }
+                            last_class_char = None;
+                        } else {
+                            last_class_char = Some(c);
+                        }
+                        i += len;
+                    }
+                    at_class_start = false;
+                    after_shorthand = false;
+                    after_range = expecting_range_end;
+                    expecting_range_end = false;
+                }
+                '\\' if !has_u_or_v && try_parse_u16_hex_escape(&chars, i).is_some() => {
+                    if let Some((unit, len)) = try_parse_u16_hex_escape(&chars, i) {
+                        let c = utf16_unit_to_pua_char(unit);
+                        if ignore_case && !expecting_range_end && chars.get(i + len) != Some(&'-') {
+                            push_non_u_folded_char(&mut out, c, true);
+                        } else if (c as u32) > 0x7F {
+                            let _ = write!(out, "\\u{{{:X}}}", c as u32);
+                        } else {
+                            out.extend(&chars[i..i + len]);
+                        }
+                        if expecting_range_end {
+                            if ignore_case && let Some(lo) = range_start_char.take() {
+                                pending_range_extras = Some((lo, c));
+                            }
+                            last_class_char = None;
+                        } else {
+                            last_class_char = Some(c);
+                        }
                         i += len;
                     }
                     at_class_start = false;
@@ -2450,6 +2749,8 @@ fn translate_js_pattern(
                                 at_class_start = false;
                                 after_range = expecting_range_end;
                                 expecting_range_end = false;
+                                last_class_char = None;
+                                range_start_char = None;
                                 i += 3;
                                 continue;
                             } else if ctrl.is_ascii_digit() || ctrl == '_' {
@@ -2459,6 +2760,8 @@ fn translate_js_pattern(
                                 at_class_start = false;
                                 after_range = expecting_range_end;
                                 expecting_range_end = false;
+                                last_class_char = None;
+                                range_start_char = None;
                                 i += 3;
                                 continue;
                             }
@@ -2498,7 +2801,11 @@ fn translate_js_pattern(
                                 | '0'
                         )
                     {
-                        out.push(next);
+                        if ignore_case && !expecting_range_end && chars.get(i + 2) != Some(&'-') {
+                            push_non_u_folded_char(&mut out, next, true);
+                        } else {
+                            out.push(next);
+                        }
                         after_shorthand = false;
                     } else {
                         out.push('\\');
@@ -2508,6 +2815,8 @@ fn translate_js_pattern(
                     at_class_start = false;
                     after_range = !after_shorthand && expecting_range_end;
                     expecting_range_end = false;
+                    last_class_char = None;
+                    range_start_char = None;
                     i += 2;
                     // Copy the rest too, so the whole escape counts as one class atom.
                     let tail = escape_tail_len(&chars, i, next, has_u_or_v);
@@ -2524,6 +2833,8 @@ fn translate_js_pattern(
                         out.push_str("\\-");
                         expecting_range_end = false;
                         after_range = true;
+                        range_start_char = None;
+                        last_class_char = None;
                     } else if at_class_start
                         || after_shorthand
                         || after_range
@@ -2532,10 +2843,14 @@ fn translate_js_pattern(
                     {
                         out.push_str("\\-");
                         after_range = false;
+                        range_start_char = None;
+                        last_class_char = None;
                     } else {
                         out.push('-');
                         expecting_range_end = true;
                         after_range = false;
+                        range_start_char = last_class_char;
+                        last_class_char = None;
                     }
                     at_class_start = false;
                     after_shorthand = false;
@@ -2548,20 +2863,49 @@ fn translate_js_pattern(
                     after_shorthand = false;
                     after_range = expecting_range_end;
                     expecting_range_end = false;
+                    last_class_char = Some('[');
+                    range_start_char = None;
                     i += 1;
                 }
                 ']' => {
+                    if let Some((lo, hi)) = pending_range_extras.take() {
+                        push_non_u_folded_range_extras(&mut out, lo, hi);
+                    }
                     in_class = false;
                     at_class_start = false;
                     after_shorthand = false;
                     expecting_range_end = false;
                     after_range = false;
+                    last_class_char = None;
+                    range_start_char = None;
                     can_quantify = true;
                     out.push(']');
                     i += 1;
                 }
                 _ => {
-                    out.push(ch);
+                    if let Some((lo, hi)) = pending_range_extras.take() {
+                        push_non_u_folded_range_extras(&mut out, lo, hi);
+                    }
+                    if !has_u_or_v && ignore_case {
+                        if expecting_range_end {
+                            out.push(ch);
+                            if let Some(lo) = range_start_char.take() {
+                                pending_range_extras = Some((lo, ch));
+                            }
+                            last_class_char = None;
+                        } else if chars.get(i + 1) == Some(&'-')
+                            && chars.get(i + 2).is_some_and(|&c| c != ']')
+                        {
+                            out.push(ch);
+                            last_class_char = Some(ch);
+                        } else {
+                            push_non_u_folded_char(&mut out, ch, true);
+                            last_class_char = Some(ch);
+                        }
+                    } else {
+                        out.push(ch);
+                        last_class_char = (!expecting_range_end).then_some(ch);
+                    }
                     at_class_start = false;
                     after_shorthand = false;
                     after_range = expecting_range_end;
@@ -2585,7 +2929,7 @@ fn translate_js_pattern(
                     }
                     can_quantify = true;
                 }
-                '\\' if try_surrogate_pair_u_escape(&chars, i).is_some() => {
+                '\\' if has_u_or_v && try_surrogate_pair_u_escape(&chars, i).is_some() => {
                     if let Some(paired) = try_surrogate_pair_u_escape(&chars, i) {
                         out.push_str(&format!("\\u{{{:X}}}", paired as u32));
                     }
@@ -2593,8 +2937,27 @@ fn translate_js_pattern(
                     can_quantify = true;
                 }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
-                    out.push_str("\\u{FFFD}");
+                    if has_u_or_v {
+                        out.push_str("\\u{FFFD}");
+                    } else if let Some((unit, _)) = try_parse_u16_hex_escape(&chars, i) {
+                        let mapped = utf16_unit_to_pua_char(unit);
+                        let _ = write!(out, "\\u{{{:X}}}", mapped as u32);
+                    }
                     i += 6;
+                    can_quantify = true;
+                }
+                '\\' if !has_u_or_v && try_parse_u16_hex_escape(&chars, i).is_some() => {
+                    if let Some((unit, len)) = try_parse_u16_hex_escape(&chars, i) {
+                        let c = utf16_unit_to_pua_char(unit);
+                        if ignore_case {
+                            push_non_u_folded_char(&mut out, c, false);
+                        } else if (c as u32) > 0x7F {
+                            let _ = write!(out, "\\u{{{:X}}}", c as u32);
+                        } else {
+                            out.extend(&chars[i..i + len]);
+                        }
+                        i += len;
+                    }
                     can_quantify = true;
                 }
                 '\\' if i + 1 < chars.len() => {
@@ -2618,6 +2981,8 @@ fn translate_js_pattern(
                         if has_u_or_v {
                             out.push('\\');
                             out.push(next);
+                        } else if ignore_case {
+                            push_non_u_folded_char(&mut out, next, false);
                         } else {
                             out.push(next);
                         }
@@ -2625,6 +2990,8 @@ fn translate_js_pattern(
                     } else if next == 'Z' {
                         if has_u_or_v {
                             out.push_str(r"(?=(?:\r\n|[\r\n\u{2028}\u{2029}])?\z)");
+                        } else if ignore_case {
+                            push_non_u_folded_char(&mut out, 'Z', false);
                         } else {
                             out.push('Z');
                         }
@@ -2690,14 +3057,26 @@ fn translate_js_pattern(
                         }
                     } else if !has_u_or_v && next == 'x' && !has_ascii_hex_digits(&chars, i + 2, 2)
                     {
-                        out.push('x');
+                        if ignore_case {
+                            out.push_str("[xX]");
+                        } else {
+                            out.push('x');
+                        }
                         i += 2;
                     } else if !has_u_or_v && next == 'u' && !has_ascii_hex_digits(&chars, i + 2, 4)
                     {
-                        out.push('u');
+                        if ignore_case {
+                            out.push_str("[uU]");
+                        } else {
+                            out.push('u');
+                        }
                         i += 2;
                     } else if !has_u_or_v && next == 'k' && chars.get(i + 2) != Some(&'<') {
-                        out.push('k');
+                        if ignore_case {
+                            out.push_str("[kK]");
+                        } else {
+                            out.push('k');
+                        }
                         i += 2;
                     } else if !has_u_or_v
                         && !matches!(
@@ -2735,7 +3114,11 @@ fn translate_js_pattern(
                                 | '0'..='9'
                         )
                     {
-                        out.push(next);
+                        if ignore_case {
+                            push_non_u_folded_char(&mut out, next, false);
+                        } else {
+                            out.push(next);
+                        }
                         i += 2;
                     } else {
                         out.push('\\');
@@ -2821,19 +3204,51 @@ fn translate_js_pattern(
                                     }
                                     if j < chars.len() && chars[j] == ':' {
                                         let mut in_remove = false;
+                                        let mut add_flags = String::new();
+                                        let mut rem_flags = String::new();
                                         for &c in &chars[i..j] {
                                             if c == '-' {
                                                 in_remove = true;
                                             } else if c == 'i' {
                                                 ignore_case = !in_remove;
+                                                if has_u_or_v {
+                                                    if in_remove {
+                                                        rem_flags.push('i');
+                                                    } else {
+                                                        add_flags.push('i');
+                                                    }
+                                                }
                                             } else if c == 's' {
                                                 dot_all = !in_remove;
+                                                if in_remove {
+                                                    rem_flags.push('s');
+                                                } else {
+                                                    add_flags.push('s');
+                                                }
                                             } else if c == 'm' {
                                                 multiline = !in_remove;
+                                                if in_remove {
+                                                    rem_flags.push('m');
+                                                } else {
+                                                    add_flags.push('m');
+                                                }
+                                            } else if in_remove {
+                                                rem_flags.push(c);
+                                            } else {
+                                                add_flags.push(c);
                                             }
                                         }
-                                        for &c in &chars[i..=j] {
-                                            out.push(c);
+                                        if has_u_or_v {
+                                            for &c in &chars[i..=j] {
+                                                out.push(c);
+                                            }
+                                        } else {
+                                            out.push_str(&add_flags);
+                                            if !rem_flags.is_empty() {
+                                                out.push('-');
+                                                out.push_str(&rem_flags);
+                                            }
+                                            out.push(':');
                                         }
                                         i = j + 1;
                                     }
@@ -2853,20 +3268,17 @@ fn translate_js_pattern(
                     i += 1;
                 }
                 '.' => {
-                    match (dot_all, has_u_or_v) {
-                        (true, true) => out.push_str(r"[\u{0000}-\u{10FFFF}]"),
-                        (true, false) => out.push_str(r"[\u{0000}-\u{FFFF}]"),
-                        (false, true) => out.push_str(r"[^\r\n\u{2028}\u{2029}]"),
-                        (false, false) => {
-                            out.push_str(r"[^\r\n\u{2028}\u{2029}\u{10000}-\u{10FFFF}]");
-                        }
+                    if dot_all {
+                        out.push_str(r"[\u{0000}-\u{10FFFF}]");
+                    } else {
+                        out.push_str(r"[^\r\n\u{2028}\u{2029}]");
                     }
                     can_quantify = true;
                     i += 1;
                 }
                 '^' => {
                     if multiline {
-                        out.push('^');
+                        out.push_str(r"(?:\A|(?<=[\r\n\u{2028}\u{2029}]))");
                     } else {
                         out.push_str(r"\A");
                     }
@@ -2875,7 +3287,7 @@ fn translate_js_pattern(
                 }
                 '$' => {
                     if multiline {
-                        out.push('$');
+                        out.push_str(r"(?:\z|(?=[\r\n\u{2028}\u{2029}]))");
                     } else {
                         out.push_str(r"\z");
                     }
@@ -2923,6 +3335,9 @@ fn translate_js_pattern(
                         after_shorthand = false;
                         expecting_range_end = false;
                         after_range = false;
+                        last_class_char = None;
+                        range_start_char = None;
+                        pending_range_extras = None;
                         can_quantify = false;
                         out.push_str("[^");
                         i += 2;
@@ -2932,13 +3347,20 @@ fn translate_js_pattern(
                         after_shorthand = false;
                         expecting_range_end = false;
                         after_range = false;
+                        last_class_char = None;
+                        range_start_char = None;
+                        pending_range_extras = None;
                         can_quantify = false;
                         out.push('[');
                         i += 1;
                     }
                 }
                 _ => {
-                    out.push(ch);
+                    if !has_u_or_v && ignore_case {
+                        push_non_u_folded_char(&mut out, ch, false);
+                    } else {
+                        out.push(ch);
+                    }
                     can_quantify = true;
                     i += 1;
                 }
@@ -6987,11 +7409,12 @@ fn build_effective_pattern(
     has_u_or_v: bool,
 ) -> String {
     let translated = translate_js_pattern(source, has_u_or_v, ignore_case, multiline, dot_all);
-    if !ignore_case && !multiline && !dot_all {
+    let emit_i = ignore_case && has_u_or_v;
+    if !emit_i && !multiline && !dot_all {
         return translated;
     }
     let mut prefix = String::from("(?");
-    if ignore_case {
+    if emit_i {
         prefix.push('i');
     }
     if multiline {
@@ -7003,6 +7426,143 @@ fn build_effective_pattern(
     prefix.push(')');
     prefix.push_str(&translated);
     prefix
+}
+
+const TAIL_REGEX_CACHE_LIMIT: usize = 2048;
+
+static TAIL_REGEX_CACHE: LazyLock<Mutex<FxHashMap<(String, bool), Option<Arc<regexr::Regex>>>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+const ML_CARET_PATTERN: &str = r"(?:\A|(?<=[\r\n\u{2028}\u{2029}]))";
+const ML_CARET_TAIL: &str = r"(?<=[\r\n\u{2028}\u{2029}])";
+
+/// Analyzes left-context assertions in a translated `regexr` pattern.
+/// Returns `(has_abs_start, has_multiline_caret, has_other_left_context)`.
+fn analyze_left_context(pattern: &str) -> (bool, bool, bool) {
+    let mut has_abs_start = false;
+    let mut has_ml_caret = false;
+    let mut has_other_left = false;
+    let bytes = pattern.as_bytes();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_class && pattern[i..].starts_with(ML_CARET_PATTERN) {
+            has_ml_caret = true;
+            i += ML_CARET_PATTERN.len();
+            continue;
+        }
+        if !in_class && (pattern[i..].starts_with("(?<=") || pattern[i..].starts_with("(?<!")) {
+            has_other_left = true;
+            i += 4;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if !in_class {
+                if next == b'A' {
+                    has_abs_start = true;
+                } else if next == b'b' || next == b'B' {
+                    has_other_left = true;
+                }
+            }
+            let ch = pattern[i + 1..].chars().next().unwrap_or(next as char);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        match b {
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'^' if !in_class => has_ml_caret = true,
+            _ => {}
+        }
+        let ch = pattern[i..].chars().next().unwrap_or(b as char);
+        i += ch.len_utf8();
+    }
+    (has_abs_start, has_ml_caret, has_other_left)
+}
+
+/// Replaces every unescaped `\A` outside character classes with an unsatisfiable atom
+/// `[^\u{0000}-\u{10FFFF}]`, and when `replace_ml_caret` is true also replaces every
+/// multiline `^` (`ML_CARET_PATTERN` or raw `^`) with `(?<=[\r\n\u{2028}\u{2029}])`.
+/// Preserves capture group numbering. Returns `None` if nothing was replaced.
+fn replace_start_anchors_for_tail(pattern: &str, replace_ml_caret: bool) -> Option<String> {
+    if !pattern.contains(r"\A") && !(replace_ml_caret && pattern.contains('^')) {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len() + 32);
+    let mut in_class = false;
+    let mut i = 0;
+    let mut replaced = false;
+    while i < bytes.len() {
+        if !in_class && pattern[i..].starts_with(ML_CARET_PATTERN) {
+            if replace_ml_caret {
+                out.push_str(ML_CARET_TAIL);
+                replaced = true;
+            } else {
+                out.push_str(ML_CARET_PATTERN);
+            }
+            i += ML_CARET_PATTERN.len();
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if !in_class && next == b'A' {
+                out.push_str(r"[^\u{0000}-\u{10FFFF}]");
+                replaced = true;
+                i += 2;
+                continue;
+            }
+            out.push('\\');
+            let ch = pattern[i + 1..].chars().next().unwrap_or(next as char);
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if !in_class && replace_ml_caret && b == b'^' {
+            out.push_str(ML_CARET_TAIL);
+            replaced = true;
+            i += 1;
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+        } else if b == b']' && in_class {
+            in_class = false;
+        }
+        let ch = pattern[i..].chars().next().unwrap_or(b as char);
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    replaced.then_some(out)
+}
+
+fn get_or_compile_tail_regex(pattern: &str, replace_ml_caret: bool) -> Option<Arc<regexr::Regex>> {
+    if !pattern.contains(r"\A") && !(replace_ml_caret && pattern.contains('^')) {
+        return None;
+    }
+    let key = (pattern.to_owned(), replace_ml_caret);
+    {
+        let map = TAIL_REGEX_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = map.get(&key) {
+            return cached.clone();
+        }
+    }
+    let compiled = replace_start_anchors_for_tail(pattern, replace_ml_caret)
+        .and_then(|tail_pat| compile_regex_with_limits(&tail_pat).ok())
+        .map(Arc::new);
+    let mut map = TAIL_REGEX_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= TAIL_REGEX_CACHE_LIMIT {
+        map.clear();
+    }
+    map.insert(key, compiled.clone());
+    compiled
 }
 
 pub(super) fn utf16_offset_to_byte_floor(s: &str, target_u16: usize) -> usize {
@@ -7093,6 +7653,28 @@ pub(super) fn find_from_offset(
             .map(|opt| opt.map(|m| (m.start(), m.end())))
             .map_err(|_| ());
     }
+    let (has_abs_start, has_ml_caret, has_other_left) = analyze_left_context(regex.as_str());
+    if !has_other_left {
+        let prev_is_lt = has_ml_caret
+            && input[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'));
+        let replace_ml = has_ml_caret && !prev_is_lt;
+        let tail = if has_abs_start || replace_ml {
+            get_or_compile_tail_regex(regex.as_str(), replace_ml)
+        } else {
+            None
+        };
+        let target = tail.as_deref().unwrap_or(regex);
+        return target
+            .try_find(&input[start..])
+            .map(|opt| opt.map(|m| (start + m.start(), start + m.end())))
+            .map_err(|_| ());
+    }
+    if has_abs_start && let Some(tail) = get_or_compile_tail_regex(regex.as_str(), false) {
+        return find_from_offset(&tail, input, start, sticky);
+    }
     match left_context_kind(regex.as_str()) {
         LeftContextKind::None => regex
             .try_find(&input[start..])
@@ -7129,6 +7711,33 @@ pub(super) fn captures_from_offset<'t>(
             .try_captures(input)
             .map(|opt| opt.map(|c| (c, 0)))
             .map_err(|_| ());
+    }
+    let (has_abs_start, has_ml_caret, has_other_left) = analyze_left_context(regex.as_str());
+    if !has_other_left {
+        let prev_is_lt = has_ml_caret
+            && input[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'));
+        let replace_ml = has_ml_caret && !prev_is_lt;
+        let tail = if has_abs_start || replace_ml {
+            get_or_compile_tail_regex(regex.as_str(), replace_ml)
+        } else {
+            None
+        };
+        if let Some(tail_re) = tail {
+            // Safety note: `tail_re` is cached for the process lifetime, and `Captures<'t>`
+            // borrows only `input: &'t str`.
+            let found = tail_re.try_captures(&input[start..]).map_err(|_| ())?;
+            return Ok(found.map(|c| (c, start)));
+        }
+        return regex
+            .try_captures(&input[start..])
+            .map(|opt| opt.map(|c| (c, start)))
+            .map_err(|_| ());
+    }
+    if has_abs_start && let Some(tail) = get_or_compile_tail_regex(regex.as_str(), false) {
+        return captures_from_offset(&tail, input, start, sticky);
     }
     match left_context_kind(regex.as_str()) {
         LeftContextKind::None => regex
@@ -7205,8 +7814,21 @@ fn exec_to_array(
     h: Handle,
     s_val: JsValue,
 ) -> EcmaResult<(JsValue, bool)> {
+    let unicode = match vm.heap.regexp(h) {
+        Some(re) => re.flags.contains('u') || re.flags.contains('v'),
+        None => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
+    };
+    let encoded = crate::builtins::regexp_fast::encode_subject_if_needed(vm, s_val, unicode);
     let mut spans = vm.cur_realm.regexp_fast.take_spans();
-    if !crate::builtins::regexp_fast::builtin_exec(vm, this, h, s_val, &mut spans, true)? {
+    if !crate::builtins::regexp_fast::builtin_exec_encoded(
+        vm,
+        this,
+        h,
+        s_val,
+        encoded.as_deref(),
+        &mut spans,
+        true,
+    )? {
         vm.cur_realm.regexp_fast.put_spans(spans);
         return Ok((JsValue::null(), false));
     }
@@ -7218,38 +7840,61 @@ fn exec_to_array(
     let mut items = vm.heap.take_reusable_array_vec(spans.len());
     for span in &spans {
         items.push(match *span {
-            Some((a, b)) => crate::builtins::string::alloc_substring(vm, s_val, a, b)?,
+            Some((a, b)) => match encoded.as_deref() {
+                Some(enc) => crate::builtins::regexp_fast::alloc_pua_substring(vm, enc, a, b)?,
+                None => crate::builtins::string::alloc_substring(vm, s_val, a, b)?,
+            },
             None => JsValue::undefined(),
         });
     }
-    let sh = s_val
-        .as_handle()
-        .filter(|h| h.kind() == crate::value::HeapKind::String)
-        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let ascii = vm
-        .heap
-        .js_string(sh)
-        .is_some_and(crate::heap::JsString::is_ascii);
-    let subject = vm
-        .heap
-        .get_string_lossy(sh)
-        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let index = crate::builtins::string::byte_to_utf16_offset(&subject, ascii, start);
-    // UTF-16 offsets of every span, for the `d` flag.
-    let offsets: Vec<Option<(usize, usize)>> = if has_indices {
-        spans
-            .iter()
-            .map(|span| {
-                span.map(|(a, b)| {
-                    (
-                        crate::builtins::string::byte_to_utf16_offset(&subject, ascii, a),
-                        crate::builtins::string::byte_to_utf16_offset(&subject, ascii, b),
-                    )
+    let (index, offsets) = if let Some(enc) = encoded.as_deref() {
+        let index = crate::builtins::regexp_fast::pua_byte_to_utf16(enc, start, unicode);
+        let offsets = if has_indices {
+            spans
+                .iter()
+                .map(|span| {
+                    span.map(|(a, b)| {
+                        (
+                            crate::builtins::regexp_fast::pua_byte_to_utf16(enc, a, unicode),
+                            crate::builtins::regexp_fast::pua_byte_to_utf16(enc, b, unicode),
+                        )
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (index, offsets)
     } else {
-        Vec::new()
+        let sh = s_val
+            .as_handle()
+            .filter(|h| h.kind() == crate::value::HeapKind::String)
+            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+        let ascii = vm
+            .heap
+            .js_string(sh)
+            .is_some_and(crate::heap::JsString::is_ascii);
+        let subject = vm
+            .heap
+            .get_string_lossy(sh)
+            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+        let index = crate::builtins::string::byte_to_utf16_offset(&subject, ascii, start);
+        let offsets: Vec<Option<(usize, usize)>> = if has_indices {
+            spans
+                .iter()
+                .map(|span| {
+                    span.map(|(a, b)| {
+                        (
+                            crate::builtins::string::byte_to_utf16_offset(&subject, ascii, a),
+                            crate::builtins::string::byte_to_utf16_offset(&subject, ascii, b),
+                        )
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (index, offsets)
     };
     vm.cur_realm.regexp_fast.put_spans(spans);
     let groups = match &info.groups {
@@ -7695,20 +8340,55 @@ fn require_regexp_ctor_this(vm: &Vm, this: JsValue, prop: &str) -> EcmaResult<()
     Ok(())
 }
 
-fn regexp_static_last_match(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    require_regexp_ctor_this(vm, this, "lastMatch")?;
-    ensure_regexp_match_materialized(vm);
-    let s = vm
-        .cur_realm
-        .last_regexp_match
-        .as_ref()
-        .and_then(|m| {
+fn alloc_static_slice(
+    vm: &mut Vm,
+    input_h: Handle,
+    start: Option<usize>,
+    end: Option<usize>,
+    utf16_offsets: bool,
+) -> EcmaResult<JsValue> {
+    if utf16_offsets
+        || vm
+            .heap
+            .js_string(input_h)
+            .is_some_and(crate::heap::JsString::is_utf16)
+    {
+        let units = vm.heap.collect_utf16_units(input_h);
+        let a = start.unwrap_or(0).min(units.len());
+        let b = end.unwrap_or(units.len()).min(units.len());
+        return if a <= b {
             vm.heap
-                .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(m.start..m.end).map(str::to_owned))
+                .alloc_utf16_string(&units[a..b])
+                .map(JsValue::from_handle)
+        } else {
+            vm.heap.alloc_string("")
+        };
+    }
+    let s = vm
+        .heap
+        .as_str(JsValue::from_handle(input_h))
+        .and_then(|input| match (start, end) {
+            (Some(a), Some(b)) => input.get(a..b).map(str::to_owned),
+            (None, Some(b)) => input.get(..b).map(str::to_owned),
+            (Some(a), None) => input.get(a..).map(str::to_owned),
+            (None, None) => Some(input.into_owned()),
         })
         .unwrap_or_default();
     vm.heap.alloc_string(s)
+}
+
+fn regexp_static_last_match(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    require_regexp_ctor_this(vm, this, "lastMatch")?;
+    ensure_regexp_match_materialized(vm);
+    let Some((input_h, start, end, utf16)) = vm
+        .cur_realm
+        .last_regexp_match
+        .as_ref()
+        .map(|m| (m.input, m.start, m.end, m.utf16_offsets))
+    else {
+        return vm.heap.alloc_string("");
+    };
+    alloc_static_slice(vm, input_h, Some(start), Some(end), utf16)
 }
 
 fn regexp_static_left_context(
@@ -7718,17 +8398,15 @@ fn regexp_static_left_context(
 ) -> EcmaResult<JsValue> {
     require_regexp_ctor_this(vm, this, "leftContext")?;
     ensure_regexp_match_materialized(vm);
-    let s = vm
+    let Some((input_h, start, utf16)) = vm
         .cur_realm
         .last_regexp_match
         .as_ref()
-        .and_then(|m| {
-            vm.heap
-                .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(..m.start).map(str::to_owned))
-        })
-        .unwrap_or_default();
-    vm.heap.alloc_string(s)
+        .map(|m| (m.input, m.start, m.utf16_offsets))
+    else {
+        return vm.heap.alloc_string("");
+    };
+    alloc_static_slice(vm, input_h, None, Some(start), utf16)
 }
 
 fn regexp_static_right_context(
@@ -7738,17 +8416,15 @@ fn regexp_static_right_context(
 ) -> EcmaResult<JsValue> {
     require_regexp_ctor_this(vm, this, "rightContext")?;
     ensure_regexp_match_materialized(vm);
-    let s = vm
+    let Some((input_h, end, utf16)) = vm
         .cur_realm
         .last_regexp_match
         .as_ref()
-        .and_then(|m| {
-            vm.heap
-                .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(m.end..).map(str::to_owned))
-        })
-        .unwrap_or_default();
-    vm.heap.alloc_string(s)
+        .map(|m| (m.input, m.end, m.utf16_offsets))
+    else {
+        return vm.heap.alloc_string("");
+    };
+    alloc_static_slice(vm, input_h, Some(end), None, utf16)
 }
 
 fn regexp_static_input(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -7787,6 +8463,7 @@ fn regexp_static_set_input(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
             groups: [None; 10],
             last_paren: None,
             pending_regex: None,
+            utf16_offsets: false,
         });
     }
     Ok(JsValue::undefined())
@@ -7795,18 +8472,15 @@ fn regexp_static_set_input(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
 fn regexp_static_last_paren(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     require_regexp_ctor_this(vm, this, "lastParen")?;
     ensure_regexp_match_materialized(vm);
-    let s = vm
+    let Some((input_h, a, b, utf16)) = vm
         .cur_realm
         .last_regexp_match
         .as_ref()
-        .and_then(|m| {
-            let (a, b) = m.last_paren?;
-            vm.heap
-                .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(a..b).map(str::to_owned))
-        })
-        .unwrap_or_default();
-    vm.heap.alloc_string(s)
+        .and_then(|m| m.last_paren.map(|(a, b)| (m.input, a, b, m.utf16_offsets)))
+    else {
+        return vm.heap.alloc_string("");
+    };
+    alloc_static_slice(vm, input_h, Some(a), Some(b), utf16)
 }
 
 fn regexp_static_group<const N: usize>(
@@ -7826,18 +8500,16 @@ fn regexp_static_group<const N: usize>(
         )));
     }
     ensure_regexp_match_materialized(vm);
-    let s = vm
-        .cur_realm
-        .last_regexp_match
-        .as_ref()
-        .and_then(|m| {
-            let (a, b) = m.groups.get(N - 1).copied().flatten()?;
-            vm.heap
-                .as_str(JsValue::from_handle(m.input))
-                .and_then(|input| input.get(a..b).map(str::to_owned))
-        })
-        .unwrap_or_default();
-    vm.heap.alloc_string(s)
+    let Some((input_h, a, b, utf16)) = vm.cur_realm.last_regexp_match.as_ref().and_then(|m| {
+        m.groups
+            .get(N - 1)
+            .copied()
+            .flatten()
+            .map(|(a, b)| (m.input, a, b, m.utf16_offsets))
+    }) else {
+        return vm.heap.alloc_string("");
+    };
+    alloc_static_slice(vm, input_h, Some(a), Some(b), utf16)
 }
 
 #[cfg(test)]

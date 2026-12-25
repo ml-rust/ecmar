@@ -441,3 +441,67 @@ fn fast_matchers_unicode_and_ignore_case_equivalence() -> EcmaResult<()> {
         "_x|\u{017f}x|_x|_x|x_|_\n_|true|true|false|true|true|1|true|true|false|true|false|\u{017f}x|x|x|a\n|a\\s|false|true|true|true|true|4|true|3|false|false|true|true|true|true|false|_\u{00a0}_😀|-\u{017f}|\u{017f}|\u{212a}|B|z",
     )
 }
+
+#[test]
+fn plan18b_item3_small_repro_all_24_cases() -> EcmaResult<()> {
+    let src = r#"
+        function j(v){return JSON.stringify(v,function(k,x){return x===undefined?'U':x})}
+        var out = [];
+        out.push('01 ' + j("ab12".replace(/^\w|\d$/g,"_")));
+        out.push('02 ' + j("/a/b/".replace(/^\/|\/$/g,"")));
+        out.push('03 ' + j('"abc"'.replace(/^"|"$/g,"")));
+        out.push('04 ' + j("'abc'".replace(/^['"]+|['"]+$/g,"")));
+        out.push('05 ' + j("--a-b--".replace(/^-+|-+$/g,"")));
+        out.push('06 ' + j("  a b \u00a0".replace(/^\s+|\s+$/g,"")));
+        out.push('07 ' + j(" \ufeff a b \u00a0".replace(/^[\s\uFEFF\xA0]+|[\s\uFEFF\xA0]+$/g,"")));
+        var r08 = /^a|b/g; r08.lastIndex = 1;
+        out.push('08 ' + j(r08.exec("cb")));
+        out.push('09 ' + j("foo bar baz".replace(/^foo|baz/g,"X")));
+        out.push('10 ' + j("a1b".match(/^\w|\w$/g)));
+        out.push('11 ' + j(/^.+/.exec("1- \ud83d\ude00K-A")));
+        out.push('12 ' + j(/^.+|(x).+$/i.exec("1- \ud83d\ude00K-A")));
+        out.push('13 ' + j([/[\u00A0a]/.test("\u00a0"),/^[\u00A0 ]+$/.test("\u00a0 "),/[\xA0a]+$/.exec("b\u00a0"),"x\u00a0".replace(/[\u00a0]/g,"&nbsp;"),"\u00a0a\u00a0".replace(/[\u00a0\u3000]/g,"_")]));
+        out.push('14 ' + j([/[A-Z]/i.test("\u017f"),/k/i.test("\u212a"),/s/i.test("\u017f"),/[a-z]/iu.test("\u017f"),/\w/iu.test("\u212a")]));
+        out.push('15 ' + j(["a\ud83db".replace(/a/,"x").length,"a\ud83db".replace(/a/,"x").charCodeAt(1)]));
+        out.push('16 ' + j(["\ud83d\ude00".replace(/./g,"x"),/^.$/.test("\ud83d\ude00"),"\ud83d\ude00".match(/[^a]/g).length]));
+        out.push('17 ' + j("abc".replace(/^.*|\d*$/g,"X")));
+        out.push('18 ' + j("<".replace(/^\w+?|.*$/g,"X")));
+        out.push('19 ' + j("a\nb".replace(/^a|^b/gm,"X")+"xx".replace(/^x|(x)$/g,"[$1]")));
+        out.push('20 ' + j(["/a/b/".split(/^\/|\/$/),"a-b".split(/^a|-/)]));
+        /(q)/.exec("q");"zab".replace(/(a)b/,"");
+        out.push('21 ' + j([RegExp.$1,RegExp.lastMatch,RegExp.leftContext]));
+        out.push('22 ' + j(["FooBar".match(/[a-z]+/i),"\u00c9".match(/\u00e9/i),/^(?:foo|bar)$/i.test("BAR"),/foo|bar/iy.test("xfoo")]));
+        out.push('23 ' + j(["<SCRIPT>".match(/<(script|style|link)/i),"a-Bc-d".replace(/-([a-z])/gi,function(a,b){return b.toUpperCase()}),"-\u017f".replace(/-([a-z])/gi,"!")]));
+        var r24 = /^[\x20\t\r\n\f]+|((?:^|[^\\])(?:\\.)*)[\x20\t\r\n\f]+$/g;
+        out.push('24 ' + j(["  a\\  ".replace(r24,"$1")," a \\\\ ".replace(r24,"$1"),"\\ ".replace(r24,"$1")," \n".replace(r24,"$1")]));
+        out.join('\n');
+    "#;
+    let expected = [
+        "01 \"_b1_\"",
+        "02 \"a/b\"",
+        "03 \"abc\"",
+        "04 \"abc\"",
+        "05 \"a-b\"",
+        "06 \"a b\"",
+        "07 \"a b\"",
+        "08 [\"b\"]",
+        "09 \"X bar X\"",
+        "10 [\"a\",\"b\"]",
+        "11 [\"1- \u{1F600}K-A\"]",
+        "12 [\"1- \u{1F600}K-A\",\"U\"]",
+        "13 [true,true,[\"\u{00A0}\"],\"x&nbsp;\",\"_a_\"]",
+        "14 [false,false,false,true,true]",
+        "15 [3,55357]",
+        "16 [\"xx\",false,2]",
+        "17 \"XX\"",
+        "18 \"XX\"",
+        "19 \"X\\nX[][x]\"",
+        "20 [[\"\",\"a/b\",\"\"],[\"\",\"\",\"b\"]]",
+        "21 [\"a\",\"ab\",\"z\"]",
+        "22 [[\"FooBar\"],[\"\u{00C9}\"],true,false]",
+        "23 [[\"<SCRIPT\",\"SCRIPT\"],\"aBcD\",\"-\u{017F}\"]",
+        "24 [\"a\\\\ \",\"a \\\\\\\\\",\"\\\\ \",\"\"]",
+    ]
+    .join("\n");
+    assert_eval_str(src, &expected)
+}
