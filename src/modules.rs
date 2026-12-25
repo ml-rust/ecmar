@@ -2624,8 +2624,14 @@ impl Vm {
                 };
 
                 if import_type.as_deref() == Some("json") {
-                    let parsed = crate::builtins::parse_json_str(self, &source)
-                        .map_err(|e| (EvalPhase::Parse, e))?;
+                    let parsed = crate::builtins::parse_json_str(self, &source).map_err(|e| {
+                        let phase = if is_root {
+                            EvalPhase::Parse
+                        } else {
+                            EvalPhase::Resolution
+                        };
+                        (phase, e)
+                    })?;
                     let _ = self
                         .heap
                         .set_property(ns_handle, "default", parsed, &mut self.shapes)
@@ -3405,6 +3411,7 @@ impl Vm {
         else {
             return Ok(());
         };
+        self.run_post_eval_star_reexports(module_key)?;
         let prev_url = self.cur_realm.current_module_url.replace(resolved);
         let run_res = self.run_script_with_context(entry_pid, mod_ctx, has_template);
         self.cur_realm.current_module_url = prev_url;
@@ -3424,6 +3431,7 @@ impl Vm {
         else {
             return Ok(());
         };
+        self.run_post_eval_star_reexports(module_key)?;
         let prev_url = self.cur_realm.current_module_url.replace(resolved);
         let run_res = self.run_script_with_context(entry_pid, mod_ctx, has_template);
         self.cur_realm.current_module_url = prev_url;
