@@ -4892,35 +4892,31 @@ impl Vm {
         for call_ic in &main.call_ics {
             match call_ic.target {
                 crate::ic::CallTarget::JsProto { proto_id } => {
-                    if !callees.contains_key(&proto_id) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = callees.entry(proto_id) {
                         self.ensure_proto_ics_fresh(proto_id);
                         if let Some(cp) = self.protos.get(proto_id as usize) {
-                            callees.insert(
-                                proto_id,
-                                (
-                                    cp.snapshot_for_bg_jit(),
-                                    self.proto_gen(proto_id),
-                                    Self::proto_live_ics_base(cp),
-                                    cp.live_proto_ics.len(),
-                                ),
-                            );
+                            e.insert((
+                                cp.snapshot_for_bg_jit(),
+                                self.proto_gen(proto_id),
+                                Self::proto_live_ics_base(cp),
+                                cp.live_proto_ics.len(),
+                            ));
                         }
                     }
                 }
                 crate::ic::CallTarget::PolyJs { targets, len } => {
                     for &proto_id in &targets[..usize::from(len)] {
-                        if !callees.contains_key(&proto_id) {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            callees.entry(proto_id)
+                        {
                             self.ensure_proto_ics_fresh(proto_id);
                             if let Some(cp) = self.protos.get(proto_id as usize) {
-                                callees.insert(
-                                    proto_id,
-                                    (
-                                        cp.snapshot_for_bg_jit(),
-                                        self.proto_gen(proto_id),
-                                        Self::proto_live_ics_base(cp),
-                                        cp.live_proto_ics.len(),
-                                    ),
-                                );
+                                e.insert((
+                                    cp.snapshot_for_bg_jit(),
+                                    self.proto_gen(proto_id),
+                                    Self::proto_live_ics_base(cp),
+                                    cp.live_proto_ics.len(),
+                                ));
                             }
                         }
                     }

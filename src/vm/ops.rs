@@ -7360,16 +7360,28 @@ mod proto_ic_tests {
         assert_eq!(r1.as_number(), Some(77.0));
         let _reclaimed = realm.collect_garbage();
         let vm = realm.vm();
-        let has_stale_entry = vm.protos.iter().any(|p| {
-            p.ics_slice().iter().any(|ic| {
-                ic.proto_entry().is_some_and(|e| {
-                    e.holder_handle.index() != 0 && !vm.heap.is_live(e.holder_handle)
+        // Uncompiled protos lazily clear stale weak IC handles on next entry via `ic_gc_epoch`.
+        let has_live_epoch_stale_entry = vm.protos.iter().any(|p| {
+            p.ic_gc_epoch == vm.full_gc_ic_epoch
+                && p.ics_slice().iter().any(|ic| {
+                    ic.proto_entry().is_some_and(|e| {
+                        e.holder_handle.index() != 0 && !vm.heap.is_live(e.holder_handle)
+                    })
                 })
-            })
         });
-        assert!(!has_stale_entry);
+        assert!(!has_live_epoch_stale_entry);
         let r2 = realm.eval("makeAndRead()")?;
         assert_eq!(r2.as_number(), Some(77.0));
+        let vm = realm.vm();
+        let has_stale_after_use = vm.protos.iter().any(|p| {
+            p.name.as_deref() == Some("makeAndRead")
+                && p.ics_slice().iter().any(|ic| {
+                    ic.proto_entry().is_some_and(|e| {
+                        e.holder_handle.index() != 0 && !vm.heap.is_live(e.holder_handle)
+                    })
+                })
+        });
+        assert!(!has_stale_after_use);
         Ok(())
     }
 
