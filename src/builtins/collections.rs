@@ -329,7 +329,8 @@ fn own_data_value(vm: &Vm, h: Handle, key: PropertyKey, name: &str) -> Option<Js
 pub(crate) fn is_plain_native_promise(vm: &Vm, source: Handle) -> bool {
     if source.kind() != HeapKind::Promise
         || vm.array_props.contains_key(&source)
-        || vm.instance_protos.contains_key(&source)
+        || vm.effective_builtin_proto(source, vm.cur_realm.promise_proto)
+            != vm.cur_realm.promise_proto
     {
         return false;
     }
@@ -353,14 +354,16 @@ pub(crate) fn then_is_unobservable(vm: &Vm, source: Handle, then_fn: JsValue) ->
 /// iterator is unobservable: `@@iterator` resolves to the intrinsic method and the `next`
 /// of its iterator prototype is intrinsic. The check reads two prototype slots.
 pub(crate) fn has_default_iteration(vm: &Vm, source: Handle) -> bool {
-    if vm.array_props.contains_key(&source) || vm.instance_protos.contains_key(&source) {
-        return false;
-    }
-    let bit = match source.kind() {
-        HeapKind::Map => Vm::ITER_INTACT_MAP,
-        HeapKind::Set => Vm::ITER_INTACT_SET,
+    let (bit, default_proto) = match source.kind() {
+        HeapKind::Map => (Vm::ITER_INTACT_MAP, vm.cur_realm.map_proto),
+        HeapKind::Set => (Vm::ITER_INTACT_SET, vm.cur_realm.set_proto),
         _ => return false,
     };
+    if vm.array_props.contains_key(&source)
+        || vm.effective_builtin_proto(source, default_proto) != default_proto
+    {
+        return false;
+    }
     vm.cur_realm.iteration_intact & bit != 0
 }
 
@@ -412,7 +415,8 @@ fn array_iter_is_default(vm: &Vm, arr_h: Handle) -> bool {
     if (vm.cur_realm.iteration_intact & Vm::ITER_INTACT_ARRAY) == 0 {
         return false;
     }
-    !(vm.array_props.contains_key(&arr_h) || vm.instance_protos.contains_key(&arr_h))
+    !vm.array_props.contains_key(&arr_h)
+        && vm.effective_builtin_proto(arr_h, vm.cur_realm.array_proto) == vm.cur_realm.array_proto
 }
 
 #[inline]
@@ -476,7 +480,8 @@ fn promise_resolve(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     {
         if is_builtin_promise_ctor(vm, this)
             && !vm.array_props.contains_key(&val_h)
-            && !vm.instance_protos.contains_key(&val_h)
+            && vm.effective_builtin_proto(val_h, vm.cur_realm.promise_proto)
+                == vm.cur_realm.promise_proto
             && promise_proto_defaults(vm, this).0
         {
             return Ok(val);
@@ -1002,7 +1007,8 @@ fn promise_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             && let Some(p_h) = next_value.as_handle()
             && p_h.kind() == HeapKind::Promise
             && !vm.array_props.contains_key(&p_h)
-            && !vm.instance_protos.contains_key(&p_h)
+            && vm.effective_builtin_proto(p_h, vm.cur_realm.promise_proto)
+                == vm.cur_realm.promise_proto
         {
             Some(p_h)
         } else {

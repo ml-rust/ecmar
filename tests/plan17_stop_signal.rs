@@ -245,7 +245,7 @@ fn endless_loops_stop_in_all_modes() {
         ),
         (
             "recursion",
-            Some("function f(n){return n<=1?n:f(n-1)+f(n-2);} f(10);"),
+            Some("function f(n){return n<=1?n:f(n-1)+f(n-2);} f(15);"),
             "f(100)",
         ),
     ];

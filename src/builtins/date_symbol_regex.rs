@@ -951,9 +951,7 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             "RegExp.prototype.compile called on incompatible receiver".into(),
         ));
     };
-    if let Some(&proto) = vm.instance_protos.get(&h)
-        && proto != vm.cur_realm.regexp_proto
-    {
+    if vm.effective_builtin_proto(h, vm.cur_realm.regexp_proto) != vm.cur_realm.regexp_proto {
         return Err(EcmaError::TypeError(
             "RegExp.prototype.compile cannot be called on a RegExp subclass".into(),
         ));
@@ -2256,36 +2254,17 @@ const JS_UI_NON_WORD_CLASS: &str = "[^a-zA-Z0-9_\\u{017F}\\u{212A}]";
 const JS_UI_WORD_BOUNDARY: &str = "(?:(?<=[a-zA-Z0-9_\\u{017F}\\u{212A}])(?![a-zA-Z0-9_\\u{017F}\\u{212A}])|(?<![a-zA-Z0-9_\\u{017F}\\u{212A}])(?=[a-zA-Z0-9_\\u{017F}\\u{212A}]))";
 const JS_UI_NON_WORD_BOUNDARY: &str = "(?:(?<=[a-zA-Z0-9_\\u{017F}\\u{212A}])(?=[a-zA-Z0-9_\\u{017F}\\u{212A}])|(?<![a-zA-Z0-9_\\u{017F}\\u{212A}])(?![a-zA-Z0-9_\\u{017F}\\u{212A}]))";
 
-/// Replaces literal surrogate-pair class sequences `[\ud800-\udbff][\udc00-\udfff]`
-/// (case-insensitive hex) with the equivalent Unicode scalar range `[\u{10000}-\u{10FFFF}]`.
-fn rewrite_surrogate_pair_classes(source: &str) -> Cow<'_, str> {
-    const NEEDLE_LEN: usize = 30;
-    const HI: &[u8] = b"[\\ud800-\\udbff][\\udc00-\\udfff]";
-    if source.len() < NEEDLE_LEN {
-        return Cow::Borrowed(source);
+/// Returns `true` if `chars[i..]` starts with the literal surrogate-pair class sequence
+/// `[\ud800-\udbff][\udc00-\udfff]` (case-insensitive ASCII).
+fn starts_with_surrogate_pair_class(chars: &[char], i: usize) -> bool {
+    const NEEDLE: &[u8] = b"[\\ud800-\\udbff][\\udc00-\\udfff]";
+    if i + NEEDLE.len() > chars.len() {
+        return false;
     }
-    let bytes = source.as_bytes();
-    let mut out: Option<String> = None;
-    let mut i = 0;
-    let mut last = 0;
-    while i + NEEDLE_LEN <= bytes.len() {
-        if bytes[i] == b'[' && bytes[i..i + NEEDLE_LEN].eq_ignore_ascii_case(HI) {
-            let buf = out.get_or_insert_with(|| String::with_capacity(source.len()));
-            buf.push_str(&source[last..i]);
-            buf.push_str("[\\u{10000}-\\u{10FFFF}]");
-            i += NEEDLE_LEN;
-            last = i;
-        } else {
-            i += 1;
-        }
-    }
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&source[last..]);
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(source),
-    }
+    chars[i..i + NEEDLE.len()]
+        .iter()
+        .zip(NEEDLE.iter())
+        .all(|(&c, &b)| c.is_ascii() && (c as u8).eq_ignore_ascii_case(&b))
 }
 
 fn has_ascii_hex_digits(chars: &[char], start: usize, count: usize) -> bool {
@@ -2302,7 +2281,6 @@ fn translate_js_pattern(
     initial_multiline: bool,
     initial_dot_all: bool,
 ) -> String {
-    let source = rewrite_surrogate_pair_classes(source);
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len() + 8);
     let mut i = 0;
@@ -2834,7 +2812,11 @@ fn translate_js_pattern(
                     i += 1;
                 }
                 '[' => {
-                    if i + 1 < chars.len() && chars[i + 1] == ']' {
+                    if starts_with_surrogate_pair_class(&chars, i) {
+                        out.push_str("[\\u{10000}-\\u{10FFFF}]");
+                        i += 30;
+                        can_quantify = true;
+                    } else if i + 1 < chars.len() && chars[i + 1] == ']' {
                         out.push_str("(?:[^\u{0000}-\u{10ffff}])");
                         i += 2;
                         can_quantify = true;
