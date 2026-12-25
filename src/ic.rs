@@ -1403,14 +1403,14 @@ impl CallIc {
                 target_proto_id: prev_pid,
             } if prev_bits == callee_bits && prev_pid == target_proto_id => false,
             CallTarget::BoundFn {
+                callee_bits: prev_bits,
                 target_proto_id: prev_pid,
-                ..
             } if prev_pid == target_proto_id => {
                 self.target = CallTarget::BoundFn {
                     callee_bits,
                     target_proto_id,
                 };
-                false
+                prev_bits != callee_bits
             }
             CallTarget::Polymorphic => false,
             _ => {

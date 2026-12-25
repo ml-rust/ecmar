@@ -5485,6 +5485,7 @@ impl Vm {
             return;
         };
         let mut ext_delta = 0usize;
+        let mut force_mark_young = false;
         let (transitioned, mark_young) = match update {
             CallIcUpdate::JsProto(pid) => (ic.record_js_proto(pid), false),
             CallIcUpdate::Builtin(bid) => (ic.record_builtin(bid), false),
@@ -5500,6 +5501,7 @@ impl Vm {
                 let changed = ic.record_bound_fn(info.callee_bits, info.target_proto_id);
                 if matches!(ic.target, crate::ic::CallTarget::BoundFn { .. }) {
                     ext_delta = proto.set_bound_call_ic(call_ic_idx, info);
+                    force_mark_young = true;
                     (changed, true)
                 } else {
                     proto.clear_bound_call_ic(call_ic_idx);
@@ -5516,9 +5518,9 @@ impl Vm {
         };
         if transitioned {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-            if mark_young {
-                self.mark_proto_ic_young(proto_id);
-            }
+        }
+        if force_mark_young || (transitioned && mark_young) {
+            self.mark_proto_ic_young(proto_id);
         }
         if ext_delta != 0 {
             self.add_proto_external_bytes(proto_id as usize, ext_delta);
@@ -7248,6 +7250,14 @@ impl Vm {
         }
     }
 
+    /// Pushes an execution frame onto the call stack, ensuring its prototype's
+    /// weak inline-cache handles are fresh with respect to the latest full GC.
+    #[inline]
+    pub(crate) fn push_raw_frame(&mut self, frame: Frame) -> usize {
+        self.ensure_proto_ics_fresh(frame.proto_id);
+        self.frames.push(frame)
+    }
+
     /// Pushes `frame` onto the call stack and allocates `frame.reg_count` `undefined` slots
     /// on [`Vm::reg_stack`].
     #[inline]
@@ -7270,7 +7280,7 @@ impl Vm {
         }
         self.reg_top = new_top;
         frame.reg_base = base;
-        Ok(self.frames.push(frame))
+        Ok(self.push_raw_frame(frame))
     }
 
     /// Pushes a saved frame with its extras and locals, initializing its registers from `regs`.
@@ -7299,6 +7309,7 @@ impl Vm {
         self.reg_top = new_top;
         saved.frame.reg_base = base;
         saved.frame.reg_count = regs.len();
+        self.ensure_proto_ics_fresh(saved.frame.proto_id);
         Ok(self.frames.push_saved(saved))
     }
 
@@ -8555,7 +8566,6 @@ impl Vm {
         }
         self.instance_protos.retain(|h, _| self.heap.is_live(*h));
         self.symbol_cells.retain(|_, h| self.heap.is_live(*h));
-        let mut cleared_proto_ic = false;
         #[cfg(feature = "jit")]
         let jit_active = self.jit_code_active();
         let mut ic_young = std::mem::take(&mut self.ic_young_protos);
@@ -8610,6 +8620,7 @@ impl Vm {
                     continue;
                 }
             }
+            let mut cleared_proto_ic = false;
             for ic_idx in 0..proto.ic_count() {
                 let (clear_proto_or_setter, clear_tr) = {
                     let Some(crate::ic::IcSlot::Full(ic)) = proto.ic_slot_mut(ic_idx) else {
@@ -8755,10 +8766,12 @@ impl Vm {
                     }
                 }
             }
-            if cleared_instanceof_ic || cleared_dict_ic || cleared_construct_ic {
-                cleared_proto_ic = true;
-            }
-            if cleared_call_ic || cleared_instanceof_ic || cleared_dict_ic || cleared_construct_ic {
+            if cleared_proto_ic
+                || cleared_call_ic
+                || cleared_instanceof_ic
+                || cleared_dict_ic
+                || cleared_construct_ic
+            {
                 proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
                 #[cfg(feature = "jit")]
                 {
@@ -8790,7 +8803,6 @@ impl Vm {
         ic_young.clear();
         self.ic_young_protos = ic_young;
         self.clear_minor_root_dirty();
-        let _ = cleared_proto_ic;
         // Sweep weak `proto_cells`: bump and drop dead prototypes so reused handle slots
         // can never match stale caches or compiled guards.
         let mut bumped_dead_cell = false;
@@ -12370,5 +12382,34 @@ mod tests {
              GlobalIcSlot={global_ic_slot} FunctionProto={function_proto}"
         );
         assert!(ic_slot <= 16, "IcSlot must be <= 16 bytes, got {ic_slot}");
+    }
+
+    #[test]
+    fn eval_module_shared_refreshes_proto_ic_gc_epoch() -> EcmaResult<()> {
+        let mut vm = Vm::new(VmConfig::default());
+        let src: Arc<str> = Arc::from("export const v = 42; export function getV() { return v; }");
+        let _ = vm.eval_module_shared("file:///ic_epoch_a.mjs", Arc::clone(&src))?;
+        let proto_count_before = vm.protos.len();
+        assert!(proto_count_before > 0);
+        let epoch_before = vm.full_gc_ic_epoch;
+
+        let _ = vm.collect_garbage();
+        assert!(vm.full_gc_ic_epoch > epoch_before);
+        let epoch_after_gc = vm.full_gc_ic_epoch;
+
+        let ns = vm.eval_module_shared("file:///ic_epoch_b.mjs", src)?;
+        let get_v = vm.get_property(ns, "getV")?;
+        let result = vm.call_value(get_v, JsValue::undefined(), &[])?;
+        assert_eq!(result.as_int(), Some(42));
+
+        let Some(handle) = get_v.as_handle() else {
+            return Err(EcmaError::TypeError("expected function handle".to_owned()));
+        };
+        let fn_proto_id = match vm.heap.cell(handle) {
+            Some(crate::heap::CellRef::Function(c)) => c.proto_id(),
+            _ => return Err(EcmaError::TypeError("expected function".to_owned())),
+        };
+        assert_eq!(vm.protos[fn_proto_id as usize].ic_gc_epoch, epoch_after_gc);
+        Ok(())
     }
 }

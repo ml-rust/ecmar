@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 jit = ["ecmar/jit"]
+ic-check = ["ecmar/ic-check"]
 
 [dependencies]
 ecmar = { path = "../..", default-features = false }

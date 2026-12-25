@@ -2744,7 +2744,7 @@ impl Vm {
         }
         self.reg_top = new_top;
         frame.reg_base = base;
-        let frame_idx = self.frames.push(frame);
+        let frame_idx = self.push_raw_frame(frame);
         let reg_stack = &mut self.reg_stack;
         let frames = &mut self.frames;
         let needs_async_extras = async_promise.is_some();
@@ -4949,6 +4949,8 @@ impl Vm {
                 }
             }
         }
+        let has_ic_handles =
+            main.has_ic_handles || callees.values().any(|(cp, _, _, _)| cp.has_ic_handles);
         let job_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let job = crate::jit::bg::BgCompileJob {
             realm_id: self.realm_id,
@@ -4970,6 +4972,9 @@ impl Vm {
                 .string_proto_cell()
                 .map(crate::vm::ValidityCellGuard::capture),
             ic_epoch,
+            full_gc_ic_epoch: self.full_gc_ic_epoch,
+            gc_runs: self.heap.gc_runs(),
+            has_ic_handles,
             object_proto_clean: self.is_virtual_alloc_proto_clean(),
             has_fuel_limit: self.fuel != u64::MAX,
             requeued,
@@ -5085,7 +5090,7 @@ impl Vm {
                 }
                 continue;
             }
-            let Some((param_count, reg_count, live_base)) = self
+            let Some((param_count, reg_count, live_base, current_ic_epoch)) = self
                 .protos
                 .get(pid as usize)
                 .filter(|p| !p.is_dead())
@@ -5094,6 +5099,7 @@ impl Vm {
                         p.param_count as usize,
                         p.reg_count as usize,
                         Self::proto_live_ics_base(p),
+                        p.ic_epoch,
                     )
                 })
             else {
@@ -5101,6 +5107,15 @@ impl Vm {
                 self.stats.jit_bg_discarded += 1;
                 continue;
             };
+            if res.has_ic_handles
+                && (res.full_gc_ic_epoch != self.full_gc_ic_epoch
+                    || res.gc_runs != self.heap.gc_runs()
+                    || current_ic_epoch != res.ic_epoch)
+            {
+                self.stats.jit_bg_discard_cell_changed += 1;
+                self.stats.jit_bg_discarded += 1;
+                continue;
+            }
             if live_base != res.main_live_proto_ics_base {
                 self.stats.jit_bg_discard_ic_base_moved += 1;
                 self.stats.jit_bg_discarded += 1;
@@ -7424,7 +7439,7 @@ impl Vm {
             None => {
                 let mut frame = Frame::new(proto_id, reg_base, reg_count, this_val);
                 frame.ip = resume_pc as usize;
-                self.frames.push(frame)
+                self.push_raw_frame(frame)
             }
         };
         let res = self.run_frame_loop(frame_idx).map(|exit| match exit {
@@ -8181,7 +8196,7 @@ impl Vm {
                     for inlined_proto_id in protos {
                         let mut inlined = Frame::new(inlined_proto_id, self.reg_top, 0, this_val);
                         inlined.flags = crate::vm::FRAME_JIT;
-                        self.frames.push(inlined);
+                        self.push_raw_frame(inlined);
                     }
                 }
                 let handled = self.handle_exception(frame_idx, &err);
@@ -8451,7 +8466,7 @@ impl Vm {
         frame.argc = argc as u16;
         frame.set_context(fn_context);
         let context_bits = fn_context.map_or(0, |c| JsValue::from_handle(c).to_bits());
-        self.frames.push(frame);
+        self.push_raw_frame(frame);
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
@@ -8582,7 +8597,7 @@ impl Vm {
         }
         self.reg_top = fast.base;
         let res = self.call_value(cb_fn, fast.this_arg, args);
-        self.frames.push(fast.frame);
+        self.push_raw_frame(fast.frame);
         self.reg_top = prev_top;
         fast.last_gc_runs = u64::MAX;
         res
@@ -11853,6 +11868,9 @@ mod jit_deopt_tests {
             compile_ns: 0,
             evicted: true,
             requeued: false,
+            full_gc_ic_epoch: 1,
+            gc_runs: 0,
+            has_ic_handles: false,
         };
         realm
             .vm()
@@ -11887,6 +11905,9 @@ mod jit_deopt_tests {
                 object_proto_clean: true,
                 has_fuel_limit: false,
                 requeued: false,
+                full_gc_ic_epoch: 1,
+                gc_runs: 0,
+                has_ic_handles: false,
             };
         let cancelled = Arc::new(AtomicBool::new(true));
         assert!(!crate::jit::bg::enqueue(make_job(
@@ -12443,6 +12464,9 @@ mod code_cache_limit_tests {
             compile_ns: 0,
             evicted: false,
             requeued: false,
+            full_gc_ic_epoch: 1,
+            gc_runs: 0,
+            has_ic_handles: false,
         };
         realm
             .vm()
@@ -13143,6 +13167,9 @@ mod code_cache_limit_tests {
             compile_ns: 0,
             evicted: false,
             requeued: false,
+            full_gc_ic_epoch: 1,
+            gc_runs: 0,
+            has_ic_handles: false,
         };
         vm.bg_completed
             .lock()
@@ -13184,6 +13211,9 @@ mod code_cache_limit_tests {
             compile_ns: 0,
             evicted: false,
             requeued: true,
+            full_gc_ic_epoch: 1,
+            gc_runs: 0,
+            has_ic_handles: false,
         };
         vm.bg_completed
             .lock()

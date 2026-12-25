@@ -1365,7 +1365,7 @@ impl Vm {
         frame.callee = JsValue::from_handle(handle);
         frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
         frame.set_context(context);
-        let frame_idx = self.frames.push(frame);
+        let frame_idx = self.push_raw_frame(frame);
         if let Some(prev) = prev_realm
             && let Some(e) = self.frames.extras_or_alloc(frame_idx)
         {

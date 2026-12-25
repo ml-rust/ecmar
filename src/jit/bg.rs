@@ -90,6 +90,12 @@ pub struct BgCompileJob {
     pub string_proto_guard: Option<ValidityCellGuard>,
     /// `main.ic_epoch` when the snapshot was captured.
     pub ic_epoch: u32,
+    /// Owning VM's `full_gc_ic_epoch` when the snapshot was captured.
+    pub full_gc_ic_epoch: u32,
+    /// Owning VM's `heap.gc_runs()` when the snapshot was captured.
+    pub gc_runs: u64,
+    /// `true` if `main` or any snapshotted callee held weak IC handles.
+    pub has_ic_handles: bool,
     /// Whether `Object.prototype` was clean when the snapshot was captured.
     pub object_proto_clean: bool,
     /// Whether the owning VM enforces a finite fuel limit.
@@ -116,6 +122,12 @@ pub struct BgCompileResult {
     pub proto_gen: u32,
     /// `main.ic_epoch` at snapshot time.
     pub ic_epoch: u32,
+    /// Owning VM's `full_gc_ic_epoch` at snapshot time.
+    pub full_gc_ic_epoch: u32,
+    /// Owning VM's `heap.gc_runs()` at snapshot time.
+    pub gc_runs: u64,
+    /// `true` if `main` or any snapshotted callee held weak IC handles.
+    pub has_ic_handles: bool,
     /// Target VM's `main.live_proto_ics.as_ptr() as usize` at snapshot time.
     pub main_live_proto_ics_base: usize,
     /// Target VM's `(proto_id, proto_gen, live_proto_ics_base)` for every snapshotted callee.
@@ -218,6 +230,9 @@ impl BgCompilePool {
                 optimize: evicted_job.optimize,
                 proto_gen: evicted_job.proto_gen,
                 ic_epoch: evicted_job.ic_epoch,
+                full_gc_ic_epoch: evicted_job.full_gc_ic_epoch,
+                gc_runs: evicted_job.gc_runs,
+                has_ic_handles: evicted_job.has_ic_handles,
                 main_live_proto_ics_base: evicted_job.main_live_proto_ics_base,
                 callee_live_bases: Vec::new(),
                 compiled: None,
@@ -361,6 +376,9 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             optimize: job.optimize,
             proto_gen: job.proto_gen,
             ic_epoch: job.ic_epoch,
+            full_gc_ic_epoch: job.full_gc_ic_epoch,
+            gc_runs: job.gc_runs,
+            has_ic_handles: job.has_ic_handles,
             main_live_proto_ics_base: job.main_live_proto_ics_base,
             callee_live_bases,
             compiled,
