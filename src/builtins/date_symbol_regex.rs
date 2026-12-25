@@ -2288,6 +2288,10 @@ fn rewrite_surrogate_pair_classes(source: &str) -> Cow<'_, str> {
     }
 }
 
+fn has_ascii_hex_digits(chars: &[char], start: usize, count: usize) -> bool {
+    start + count <= chars.len() && chars[start..start + count].iter().all(char::is_ascii_hexdigit)
+}
+
 fn translate_js_pattern(
     source: &str,
     has_u_or_v: bool,
@@ -2384,6 +2388,63 @@ fn translate_js_pattern(
                     } else if next == 'w' && has_u_or_v && ignore_case {
                         out.push_str(JS_UI_WORD_CLASS_BODY);
                         after_shorthand = true;
+                    } else if !has_u_or_v && next == 'c' {
+                        if let Some(&ctrl) = chars.get(i + 2) {
+                            if ctrl.is_ascii_alphabetic() {
+                                out.push_str("\\c");
+                                out.push(ctrl);
+                                after_shorthand = false;
+                                at_class_start = false;
+                                after_range = expecting_range_end;
+                                expecting_range_end = false;
+                                i += 3;
+                                continue;
+                            } else if ctrl.is_ascii_digit() || ctrl == '_' {
+                                let byte = (ctrl as u8) & 0x1F;
+                                out.push_str(&format!("\\x{byte:02x}"));
+                                after_shorthand = false;
+                                at_class_start = false;
+                                after_range = expecting_range_end;
+                                expecting_range_end = false;
+                                i += 3;
+                                continue;
+                            }
+                        }
+                        out.push_str("\\\\c");
+                        after_shorthand = false;
+                    } else if !has_u_or_v && next == 'x' && !has_ascii_hex_digits(&chars, i + 2, 2) {
+                        out.push('x');
+                        after_shorthand = false;
+                    } else if !has_u_or_v && next == 'u' && !has_ascii_hex_digits(&chars, i + 2, 4) {
+                        out.push('u');
+                        after_shorthand = false;
+                    } else if !has_u_or_v
+                        && !matches!(
+                            next,
+                            '^' | '-'
+                                | ']'
+                                | '['
+                                | '\\'
+                                | 'b'
+                                | 'f'
+                                | 'n'
+                                | 'r'
+                                | 't'
+                                | 'v'
+                                | 'd'
+                                | 'D'
+                                | 's'
+                                | 'S'
+                                | 'w'
+                                | 'W'
+                                | 'c'
+                                | 'x'
+                                | 'u'
+                                | '0'
+                        )
+                    {
+                        out.push(next);
+                        after_shorthand = false;
                     } else {
                         out.push('\\');
                         out.push(next);
@@ -2527,7 +2588,8 @@ fn translate_js_pattern(
                     } else if next == 'B' && has_u_or_v && ignore_case {
                         out.push_str(JS_UI_NON_WORD_BOUNDARY);
                         i += 2;
-                    } else if matches!(next, 'p' | 'P' | 'u')
+                    } else if has_u_or_v
+                        && matches!(next, 'p' | 'P' | 'u')
                         && i + 2 < chars.len()
                         && chars[i + 2] == '{'
                     {
@@ -2536,8 +2598,7 @@ fn translate_js_pattern(
                             j += 1;
                         }
                         if j < chars.len() {
-                            let is_lu = has_u_or_v
-                                && ignore_case
+                            let is_lu = ignore_case
                                 && matches!(next, 'p' | 'P')
                                 && chars[i + 3..j].iter().eq(['L', 'u'].iter());
                             if is_lu {
@@ -2557,6 +2618,64 @@ fn translate_js_pattern(
                             out.push(next);
                             i += 2;
                         }
+                    } else if !has_u_or_v && next == 'c' {
+                        if let Some(&ctrl) = chars.get(i + 2)
+                            && ctrl.is_ascii_alphabetic()
+                        {
+                            out.push_str("\\c");
+                            out.push(ctrl);
+                            i += 3;
+                        } else {
+                            out.push_str("\\\\c");
+                            i += 2;
+                        }
+                    } else if !has_u_or_v && next == 'x' && !has_ascii_hex_digits(&chars, i + 2, 2) {
+                        out.push('x');
+                        i += 2;
+                    } else if !has_u_or_v && next == 'u' && !has_ascii_hex_digits(&chars, i + 2, 4) {
+                        out.push('u');
+                        i += 2;
+                    } else if !has_u_or_v && next == 'k' && chars.get(i + 2) != Some(&'<') {
+                        out.push('k');
+                        i += 2;
+                    } else if !has_u_or_v
+                        && !matches!(
+                            next,
+                            '^' | '$'
+                                | '\\'
+                                | '.'
+                                | '*'
+                                | '+'
+                                | '?'
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '|'
+                                | 'b'
+                                | 'B'
+                                | 'f'
+                                | 'n'
+                                | 'r'
+                                | 't'
+                                | 'v'
+                                | 'd'
+                                | 'D'
+                                | 's'
+                                | 'S'
+                                | 'w'
+                                | 'W'
+                                | 'c'
+                                | 'x'
+                                | 'u'
+                                | 'k'
+                                | '0'..='9'
+                        )
+                    {
+                        out.push(next);
+                        i += 2;
                     } else {
                         out.push('\\');
                         out.push(next);
@@ -5404,6 +5523,20 @@ fn validate_unicode_restrictions(pattern: &str, unicode_sets: bool) -> EcmaResul
                                 "Invalid RegExp: invalid escape sequence '\\{next}'"
                             )));
                         }
+                    } else {
+                        return Err(EcmaError::SyntaxError(format!(
+                            "Invalid RegExp: invalid escape sequence '\\{next}'"
+                        )));
+                    }
+                    if next == 'c' && !chars.get(i + 2).is_some_and(char::is_ascii_alphabetic) {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid control escape".into(),
+                        ));
+                    }
+                    if next == 'x' && !has_ascii_hex_digits(&chars, i + 2, 2) {
+                        return Err(EcmaError::SyntaxError(
+                            "Invalid RegExp: invalid hexadecimal escape".into(),
+                        ));
                     }
                     if next == '0' && chars.get(i + 2).is_some_and(char::is_ascii_digit) {
                         return Err(EcmaError::SyntaxError(
