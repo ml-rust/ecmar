@@ -1899,7 +1899,7 @@ impl Vm {
         specifier: &str,
         referrer: &str,
         import_type: Option<&str>,
-        prefer_pending: bool,
+        _prefer_pending: bool,
     ) -> Result<(String, Handle), (EvalPhase, EcmaError)> {
         let resolved = {
             let Some(loader) = self.module_loader.as_ref() else {

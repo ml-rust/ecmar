@@ -189,7 +189,7 @@ impl Realm {
     /// Starts loading and evaluating an ES module whose entry source is already available.
     ///
     /// Static dependencies are requested through [`ModuleLoader::request`], allowing any
-    /// dependency to return [`ModuleSource::Pending`]. Returns a Promise that settles once
+    /// dependency to return [`crate::ModuleSource::Pending`]. Returns a Promise that settles once
     /// the reachable static graph finishes loading and evaluating.
     pub fn start_module(&mut self, url: &str, source: &str) -> EcmaResult<JsValue> {
         self.vm.start_module(url, source)
