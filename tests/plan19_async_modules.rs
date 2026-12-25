@@ -770,16 +770,16 @@ fn build_thirty_module_graph() -> HashMap<String, String> {
     deps[28].push(29);
 
     let mut sources = HashMap::new();
-    for i in 0..30 {
+    for (i, mod_deps) in deps.iter().enumerate() {
         let mut src = String::new();
-        for &d in &deps[i] {
+        for &d in mod_deps {
             src.push_str(&format!("import {{ val as d{d} }} from 'm{d}.js';\n"));
         }
         src.push_str(&format!("order.push({i});\n"));
         src.push_str(&format!("export const val = {i};\n"));
         src.push_str("export function sum() {\n");
         src.push_str(&format!("  return {i}"));
-        for &d in &deps[i] {
+        for &d in mod_deps {
             src.push_str(&format!(" + (d{d} === undefined ? 0 : d{d})"));
         }
         src.push_str(";\n}\n");
