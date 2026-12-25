@@ -5144,20 +5144,20 @@ impl Vm {
             }
             let needs_tier_up = !no_room_this_epoch
                 && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
-                !entry.disabled
-                    && !entry.bg_pending
-                    && entry.compiled.is_some()
-                    && !entry.optimized
-                    && entry.fast_execs >= osr_tier_up_threshold
-            });
+                    !entry.disabled
+                        && !entry.bg_pending
+                        && entry.compiled.is_some()
+                        && !entry.optimized
+                        && entry.fast_execs >= osr_tier_up_threshold
+                });
             let needs_recompile = !no_room_this_epoch
                 && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
-                !entry.disabled
-                    && !entry.bg_pending
-                    && entry.compiled.is_some()
-                    && entry.compiled_ic_epoch != proto_ic_epoch
-                    && entry.recompile_count < max_recompiles
-            });
+                    !entry.disabled
+                        && !entry.bg_pending
+                        && entry.compiled.is_some()
+                        && entry.compiled_ic_epoch != proto_ic_epoch
+                        && entry.recompile_count < max_recompiles
+                });
             let baseline_enabled =
                 self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
             let needs_baseline_respec = !no_room_this_epoch
@@ -5615,20 +5615,20 @@ impl Vm {
             }
             let needs_tier_up = !no_room_this_epoch
                 && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
-                !entry.disabled
-                    && !entry.bg_pending
-                    && entry.compiled.is_some()
-                    && !entry.optimized
-                    && entry.fast_execs >= osr_tier_up_threshold
-            });
+                    !entry.disabled
+                        && !entry.bg_pending
+                        && entry.compiled.is_some()
+                        && !entry.optimized
+                        && entry.fast_execs >= osr_tier_up_threshold
+                });
             let needs_recompile = !no_room_this_epoch
                 && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
-                !entry.disabled
-                    && !entry.bg_pending
-                    && entry.compiled.is_some()
-                    && entry.compiled_ic_epoch != proto_ic_epoch
-                    && entry.recompile_count < max_recompiles
-            });
+                    !entry.disabled
+                        && !entry.bg_pending
+                        && entry.compiled.is_some()
+                        && entry.compiled_ic_epoch != proto_ic_epoch
+                        && entry.recompile_count < max_recompiles
+                });
             let baseline_enabled =
                 self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
             let needs_baseline_respec = !no_room_this_epoch
