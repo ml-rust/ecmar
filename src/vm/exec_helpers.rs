@@ -1154,17 +1154,7 @@ impl Vm {
                 {
                     return None;
                 }
-                match func {
-                    Some(f) if f.has_null_proto() => None,
-                    Some(f) => f
-                        .proto()
-                        .or(self.cur_realm.function_proto)
-                        .or(self.cur_realm.object_proto),
-                    _ => self
-                        .cur_realm
-                        .function_proto
-                        .or(self.cur_realm.object_proto),
-                }
+                self.callable_proto(start)
             }
             _ => return None,
         };
@@ -1240,13 +1230,7 @@ impl Vm {
                     {
                         return None;
                     }
-                    cur = if f.has_null_proto() {
-                        None
-                    } else {
-                        f.proto()
-                            .or(self.cur_realm.function_proto)
-                            .or(self.cur_realm.object_proto)
-                    };
+                    cur = self.callable_proto(h);
                 }
                 _ => break,
             }
@@ -1339,17 +1323,7 @@ impl Vm {
                 {
                     return true;
                 }
-                match func {
-                    Some(f) if f.has_null_proto() => None,
-                    Some(f) => f
-                        .proto()
-                        .or(self.cur_realm.function_proto)
-                        .or(self.cur_realm.object_proto),
-                    _ => self
-                        .cur_realm
-                        .function_proto
-                        .or(self.cur_realm.object_proto),
-                }
+                self.callable_proto(handle)
             }
             HeapKind::String => self.cur_realm.string_proto,
             HeapKind::Promise => self.cur_realm.promise_proto,
@@ -1473,16 +1447,8 @@ impl Vm {
                     {
                         return true;
                     }
-                    self.native_protos
-                        .get(&nid)
-                        .copied()
-                        .or(self.cur_realm.function_proto)
-                        .or(self.cur_realm.object_proto)
-                } else {
-                    self.cur_realm
-                        .function_proto
-                        .or(self.cur_realm.object_proto)
                 }
+                self.callable_proto(handle)
             }
         };
         let mut cur = proto;
@@ -1513,13 +1479,7 @@ impl Vm {
                     {
                         return true;
                     }
-                    cur = if f.has_null_proto() {
-                        None
-                    } else {
-                        f.proto()
-                            .or(self.cur_realm.function_proto)
-                            .or(self.cur_realm.object_proto)
-                    };
+                    cur = self.callable_proto(h);
                 }
                 Some(CellRef::NativeFn(id)) => {
                     let nid = id.0;
@@ -1528,15 +1488,7 @@ impl Vm {
                     {
                         return true;
                     }
-                    cur = if self.native_null_protos.contains(&nid) {
-                        None
-                    } else {
-                        self.native_protos
-                            .get(&nid)
-                            .copied()
-                            .or(self.cur_realm.function_proto)
-                            .or(self.cur_realm.object_proto)
-                    };
+                    cur = self.callable_proto(h);
                 }
                 _ => break,
             }
@@ -2031,6 +1983,12 @@ impl Vm {
         } else {
             None
         };
+        // See `fn_default_proto`.
+        let proto = if self.current_realm == RealmId::ROOT {
+            None
+        } else {
+            self.cur_realm.fn_proto_for(is_async, is_generator)
+        };
         let handle = self.heap.alloc(HeapObject::Function(JsClosure {
             proto_id: child_id,
             context,
@@ -2042,7 +2000,7 @@ impl Vm {
             prototype: None,
             props: None,
             super_ctor: None,
-            proto: None,
+            proto,
             bound_this,
             bound_new_target,
             captured_with_stack,
@@ -7884,7 +7842,7 @@ impl Vm {
         ctx.realm_index = self.current_realm.index();
         ctx.string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
         ctx.symbol_proto_idx = self.cur_realm.symbol_proto.map_or(0, Handle::index);
-        ctx.function_proto_idx = self.cur_realm.function_proto.map_or(0, Handle::index);
+        ctx.function_proto_idx = self.fn_default_proto(false, false).map_or(0, Handle::index);
         ctx.obj_has_own_prop_bits = self.current_obj_has_own_prop_bits();
         ctx.object_proto_clean = u32::from(self.is_virtual_alloc_proto_clean());
         self.jit_ctx = Some(ctx);
@@ -7921,7 +7879,7 @@ impl Vm {
             .map_or(0, |h| u64::from(h.index()));
         let string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
         let symbol_proto_idx = self.cur_realm.symbol_proto.map_or(0, Handle::index);
-        let function_proto_idx = self.cur_realm.function_proto.map_or(0, Handle::index);
+        let function_proto_idx = self.fn_default_proto(false, false).map_or(0, Handle::index);
         let obj_has_own_prop_bits = self.current_obj_has_own_prop_bits();
         let object_proto_clean = u32::from(self.is_virtual_alloc_proto_clean());
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
@@ -8018,7 +7976,7 @@ impl Vm {
                     .map_or(0, |h| u64::from(h.index())),
                 self.cur_realm.string_proto.map_or(0, Handle::index),
                 self.cur_realm.symbol_proto.map_or(0, Handle::index),
-                self.cur_realm.function_proto.map_or(0, Handle::index),
+                self.fn_default_proto(false, false).map_or(0, Handle::index),
                 self.current_obj_has_own_prop_bits(),
                 u32::from(self.is_virtual_alloc_proto_clean()),
                 self.cur_realm.global_this.to_bits(),
@@ -8949,7 +8907,7 @@ impl Vm {
             string_proto_ver_ptr,
             string_proto_idx: self.cur_realm.string_proto.map_or(0, Handle::index),
             symbol_proto_idx: self.cur_realm.symbol_proto.map_or(0, Handle::index),
-            function_proto_idx: self.cur_realm.function_proto.map_or(0, Handle::index),
+            function_proto_idx: self.fn_default_proto(false, false).map_or(0, Handle::index),
             array_props_len_ptr,
             iteration_intact_ptr: std::ptr::addr_of!(self.cur_realm.iteration_intact),
             fast_array_iters_ptr: self.cur_realm.fast_array_iters.as_mut_ptr(),
