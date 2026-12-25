@@ -1922,7 +1922,9 @@ fn is_regexp_value(vm: &mut Vm, target: JsValue) -> EcmaResult<bool> {
             return Ok(vm.is_truthy(matcher));
         }
     }
-    Ok(target.as_handle().is_some_and(|h| vm.heap.regexp(h).is_some()))
+    Ok(target
+        .as_handle()
+        .is_some_and(|h| vm.heap.regexp(h).is_some()))
 }
 
 fn check_regexp_global_flags(vm: &mut Vm, target: JsValue, method_name: &str) -> EcmaResult<()> {

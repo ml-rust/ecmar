@@ -5132,9 +5132,9 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
         && let Some(prop_key) = cached_prop_key
         && Some(h) != vm.cur_realm.global_this.as_handle()
     {
-        return Ok(JsValue::from_bool(
-            prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some()),
-        ));
+        return Ok(JsValue::from_bool(prop_key.is_some_and(|k| {
+            vm.heap.get_own_property_key(h, k, &vm.shapes).is_some()
+        })));
     }
     let mut buf = [0u8; 64];
     let (prop_key, key) = match cached_prop_key {

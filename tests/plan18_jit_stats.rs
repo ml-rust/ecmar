@@ -4,16 +4,16 @@
 mod jit_stats_tests {
     use ecmar::{KeyKind, KeyedAccessOp, Realm, ReplaceReason, VmConfig};
 
-    fn new_jit_realm() -> Realm {
-        let mut cfg = VmConfig::default();
-        cfg.sync_jit = true;
+    fn new_jit_realm() -> Option<Realm> {
+        let cfg = VmConfig {
+            sync_jit: true,
+            ..VmConfig::default()
+        };
         let res = Realm::with_config(cfg);
         assert!(res.is_ok(), "realm init failed: {res:?}");
-        let Ok(mut realm) = res else {
-            unreachable!()
-        };
+        let mut realm = res.ok()?;
         realm.set_jit_stats_enabled(true);
-        realm
+        Some(realm)
     }
 
     #[test]
@@ -30,7 +30,9 @@ mod jit_stats_tests {
 
     #[test]
     fn tracks_compiled_lifecycle_and_under_10_runs_share() {
-        let mut realm = new_jit_realm();
+        let Some(mut realm) = new_jit_realm() else {
+            return;
+        };
         let eval_res = realm.eval(
             r#"
             function coldHelper(x) {
@@ -85,7 +87,9 @@ mod jit_stats_tests {
 
     #[test]
     fn tracks_keyed_accesses_prop_misses_and_builtins() {
-        let mut realm = new_jit_realm();
+        let Some(mut realm) = new_jit_realm() else {
+            return;
+        };
         let eval_res = realm.eval(
             r#"
             var sym = Symbol("k");
@@ -132,7 +136,9 @@ mod jit_stats_tests {
 
     #[test]
     fn concrete_call_exit_counters_have_no_other_bucket() {
-        let mut realm = new_jit_realm();
+        let Some(mut realm) = new_jit_realm() else {
+            return;
+        };
         let eval_res = realm.eval(
             r#"
             function withTry(x) {

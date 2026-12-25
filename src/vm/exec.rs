@@ -1096,8 +1096,7 @@ impl Vm {
         let Some((layout, call_flags)) = self.call_layout(proto_id) else {
             return Err(EcmaError::TypeError("Missing function prototype".into()));
         };
-        if (call_flags
-            & (crate::bytecode::CALL_FLAG_LAZY | crate::bytecode::CALL_FLAG_CLASS_CTOR))
+        if (call_flags & (crate::bytecode::CALL_FLAG_LAZY | crate::bytecode::CALL_FLAG_CLASS_CTOR))
             != 0
         {
             return self.call_js_function(handle, this_val, args, JsValue::undefined());

@@ -292,14 +292,13 @@ fn parse_class_escape_char(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
 
 fn parse_class_escape_byte(bytes: &[u8], pos: usize) -> Option<(u8, usize)> {
     let (ch, next) = parse_class_escape_char(bytes, pos)?;
-    u8::try_from(ch).ok().filter(|&b| b < 0x80).map(|b| (b, next))
+    u8::try_from(ch)
+        .ok()
+        .filter(|&b| b < 0x80)
+        .map(|b| (b, next))
 }
 
-fn parse_bracket_class(
-    source: &str,
-    pos: usize,
-    ignore_case: bool,
-) -> Option<(FastClass, usize)> {
+fn parse_bracket_class(source: &str, pos: usize, ignore_case: bool) -> Option<(FastClass, usize)> {
     let bytes = source.as_bytes();
     if bytes.get(pos) != Some(&b'[') {
         return None;
@@ -376,8 +375,7 @@ fn parse_bracket_class(
             let ch = source[p..].chars().next()?;
             (ch, p + ch.len_utf8())
         };
-        if bytes.get(after_lo) == Some(&b'-')
-            && bytes.get(after_lo + 1).is_some_and(|&n| n != b']')
+        if bytes.get(after_lo) == Some(&b'-') && bytes.get(after_lo + 1).is_some_and(|&n| n != b']')
         {
             if has_s {
                 return None;
@@ -524,10 +522,7 @@ fn parse_literal_alt(source: &str, ignore_case: bool, multiline: bool) -> Option
     })
 }
 
-fn parse_ascii_byte_plus_class_capture(
-    source: &str,
-    ignore_case: bool,
-) -> Option<FastMatcher> {
+fn parse_ascii_byte_plus_class_capture(source: &str, ignore_case: bool) -> Option<FastMatcher> {
     let bytes = source.as_bytes();
     let (prefix, after_prefix) = match *bytes.first()? {
         b'\\' => parse_class_escape_byte(bytes, 0)?,
@@ -592,8 +587,11 @@ impl FastMatcher {
                         && start_min == 1
                         && bytes.get(alt_pos..alt_pos + ESCAPED_END_PREFIX.len())
                             == Some(ESCAPED_END_PREFIX)
-                        && let Some((end_class, p)) =
-                            parse_fast_class(source, alt_pos + ESCAPED_END_PREFIX.len(), ignore_case)
+                        && let Some((end_class, p)) = parse_fast_class(
+                            source,
+                            alt_pos + ESCAPED_END_PREFIX.len(),
+                            ignore_case,
+                        )
                         && let Some((end_min, p)) = parse_quant(bytes, p)
                         && end_min == 1
                         && p + 1 == bytes.len()

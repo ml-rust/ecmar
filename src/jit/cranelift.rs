@@ -6658,11 +6658,10 @@ fn emit_mega_prop_get(
     builder.ins().brif(hit_ok, load_blk, &[], slow_block, &[]);
 
     builder.switch_to_block(load_blk);
-    let is_inline = builder.ins().icmp_imm_s(
-        IntCC::UnsignedLessThan,
-        slot_idx,
-        INLINE_PROP_SLOTS as i64,
-    );
+    let is_inline =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, slot_idx, INLINE_PROP_SLOTS as i64);
     let inline_blk = builder.create_block();
     let ov_check_blk = builder.create_block();
     let ov_hdr_blk = builder.create_block();
@@ -6813,11 +6812,10 @@ fn emit_mega_prop_set(
     builder.ins().brif(hit_ok, store_blk, &[], slow_block, &[]);
 
     builder.switch_to_block(store_blk);
-    let is_inline = builder.ins().icmp_imm_s(
-        IntCC::UnsignedLessThan,
-        slot_idx,
-        INLINE_PROP_SLOTS as i64,
-    );
+    let is_inline =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, slot_idx, INLINE_PROP_SLOTS as i64);
     let inline_blk = builder.create_block();
     let ov_check_blk = builder.create_block();
     let ov_hdr_blk = builder.create_block();
@@ -10045,13 +10043,9 @@ fn emit_direct_call_sequence_ext(
     let release_extras_blk = builder.create_block();
     builder.set_cold_block(release_extras_blk);
     let after_release_blk = builder.create_block();
-    builder.ins().brif(
-        no_extras,
-        after_release_blk,
-        &[],
-        release_extras_blk,
-        &[],
-    );
+    builder
+        .ins()
+        .brif(no_extras, after_release_blk, &[], release_extras_blk, &[]);
     builder.switch_to_block(release_extras_blk);
     let rel_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, release_frame_extras));
     builder.ins().call_indirect(
@@ -14272,10 +14266,9 @@ fn emit_get_index(
         );
         let (_key_cell, key_hdr) =
             emit_arena_kind_hdr(builder, state, key_v, STRING_HANDLE_PREFIX, mega_miss_blk);
-        let atom_plus_one =
-            builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), key_hdr, 8);
+        let atom_plus_one = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), key_hdr, 8);
         let mega_val = emit_mega_prop_get(
             builder,
             state,
@@ -15033,10 +15026,9 @@ fn emit_set_index(
             emit_arena_object_hdr(builder, state, obj_v, mega_miss_blk, forbidden);
         let (_key_cell, key_hdr) =
             emit_arena_kind_hdr(builder, state, key_v, STRING_HANDLE_PREFIX, mega_miss_blk);
-        let atom_plus_one =
-            builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), key_hdr, 8);
+        let atom_plus_one = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), key_hdr, 8);
         emit_mega_prop_set(
             builder,
             state,

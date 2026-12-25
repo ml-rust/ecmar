@@ -37,8 +37,7 @@ pub fn compile_baseline_for_proto_checked(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let Some(bytes) =
-            super::arm64::compile_baseline_arm64_bytes(proto, proto_id, extra_boxed)
+        let Some(bytes) = super::arm64::compile_baseline_arm64_bytes(proto, proto_id, extra_boxed)
         else {
             return CompileOutcome::Unsupported;
         };

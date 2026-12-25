@@ -34,11 +34,6 @@ pub(crate) use script_cache::{
     ModuleDepOrder, ModuleImportMeta, ModuleReexportMeta, ModuleStaticMeta, ScriptCache,
     ScriptCacheKind, ScriptDeclMeta,
 };
-#[cfg(feature = "jit")]
-pub(crate) use state::{
-    GcReason, MEGA_FLAG_OWN_DATA, MEGA_FLAG_WRITABLE, MEGA_PROP_CACHE_MASK, MEGA_PROP_HASH_MUL,
-    MegaPropEntry,
-};
 pub(crate) use state::lookup_regexp_results_cache_slice;
 pub(crate) use state::{
     ArrayPropBag, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch, NativeCallable,
@@ -50,6 +45,11 @@ pub use state::{
     JitDetailStatsSnapshot, JitTierKind, KeyKind, KeyedAccessOp, MAX_CONSOLE_ENTRIES,
     MemoryBreakdown, Microtask, MinorGcProfile, OptFnCodeSize, OwnPropertySnapshot, PropAccessKind,
     PropMissStat, RealmId, ReplaceReason, StopHandle, UncompiledCallStat, Vm, VmConfig, VmStats,
+};
+#[cfg(feature = "jit")]
+pub(crate) use state::{
+    GcReason, MEGA_FLAG_OWN_DATA, MEGA_FLAG_WRITABLE, MEGA_PROP_CACHE_MASK, MEGA_PROP_HASH_MUL,
+    MegaPropEntry,
 };
 pub use validity::{
     VALIDITY_CELL_BYTES, ValidityCell, ValidityCellGuard, invalid_cell_version_ptr,

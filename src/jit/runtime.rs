@@ -1717,11 +1717,7 @@ pub extern "C" fn jit_set_prop(
             let res = vm.set_prop_ic_keyed(obj, name, Some(key), val, proto_id, ic_idx as u16);
             vm.jit_prop_exit_kind = prev_kind;
             if vm.jit_stats_enabled {
-                vm.record_jit_prop_miss(
-                    proto_id,
-                    ic_idx as u16,
-                    crate::vm::PropAccessKind::Set,
-                );
+                vm.record_jit_prop_miss(proto_id, ic_idx as u16, crate::vm::PropAccessKind::Set);
             }
             res?;
             if let Some(h) = obj.as_handle()
@@ -1753,11 +1749,7 @@ pub extern "C" fn jit_define_own_prop(
             let key = vm.const_key(proto_id, name_idx as u16);
             vm.define_own_prop_ic_keyed(obj, name, Some(key), val, proto_id, ic_idx as u16)?;
             if vm.jit_stats_enabled {
-                vm.record_jit_prop_miss(
-                    proto_id,
-                    ic_idx as u16,
-                    crate::vm::PropAccessKind::Define,
-                );
+                vm.record_jit_prop_miss(proto_id, ic_idx as u16, crate::vm::PropAccessKind::Define);
             }
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
@@ -2036,10 +2028,8 @@ pub(crate) extern "C" fn jit_call_host_method(
         let vm = &mut *vm_ptr;
         vm.stats.jit_exit_call_native += 1;
         if vm.jit_stats_enabled {
-            let bname = vm.describe_native_callable(
-                JsValue::undefined(),
-                crate::heap::NativeFnId(native_id),
-            );
+            let bname = vm
+                .describe_native_callable(JsValue::undefined(), crate::heap::NativeFnId(native_id));
             vm.record_jit_builtin_exit((*ctx).proto_id, bname);
         }
         vm.fuel = (*ctx).fuel;
@@ -2469,10 +2459,7 @@ pub(crate) extern "C" fn jit_call(
                             ) {
                                 vm.stats.jit_exit_call_cold_ic += 1;
                             } else {
-                                let flags = vm
-                                    .protos
-                                    .get(pid as usize)
-                                    .map_or(0, |p| p.call_flags);
+                                let flags = vm.protos.get(pid as usize).map_or(0, |p| p.call_flags);
                                 if (flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0 {
                                     vm.stats.jit_exit_call_class_ctor += 1;
                                 } else if (flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) != 0

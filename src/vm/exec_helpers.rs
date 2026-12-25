@@ -5692,7 +5692,7 @@ impl Vm {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
             }
             if self.jit_stats_enabled {
-                self.record_jit_osr_run(proto_id, target, Some(&boxed));
+                self.record_jit_osr_run(proto_id, target, Some(boxed));
             }
             (compiled, is_unopt)
         } else {

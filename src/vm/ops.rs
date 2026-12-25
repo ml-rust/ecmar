@@ -2847,11 +2847,7 @@ impl Vm {
 
     /// Looks up a single own property on ANY `HeapKind` by [`PropertyKey`] without
     /// walking its prototype chain or converting keys to `&str`.
-    pub(crate) fn own_property_of_handle_key(
-        &self,
-        h: Handle,
-        key: PropertyKey,
-    ) -> OwnPropLookup {
+    pub(crate) fn own_property_of_handle_key(&self, h: Handle, key: PropertyKey) -> OwnPropLookup {
         let str_name = match key {
             PropertyKey::String(a) | PropertyKey::Symbol(a) | PropertyKey::Private(a) => {
                 Some(self.shapes.atoms.str(a))
@@ -3185,7 +3181,6 @@ impl Vm {
             }
         }
     }
-
 
     fn create_data_property_on_proxy(
         &mut self,
@@ -3809,8 +3804,7 @@ impl Vm {
                     && matches!(name, "index" | "input" | "groups");
                 if !is_regexp_match_own
                     && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
-                    && let SetPropLookup::Setter(setter_opt) =
-                        self.lookup_for_set(handle, prop_key)
+                    && let SetPropLookup::Setter(setter_opt) = self.lookup_for_set(handle, prop_key)
                 {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -3928,7 +3922,8 @@ impl Vm {
                     && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
                     && let Some(proto_h) =
                         self.effective_builtin_proto(handle, self.cur_realm.regexp_proto)
-                    && let SetPropLookup::Setter(setter_opt) = self.lookup_for_set(proto_h, prop_key)
+                    && let SetPropLookup::Setter(setter_opt) =
+                        self.lookup_for_set(proto_h, prop_key)
                 {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -4623,7 +4618,9 @@ impl Vm {
                 self.intern_string_handle_key(kh)
             } else {
                 let mut key_buf = [0u8; 64];
-                let owned = self.primitive_property_key_cow(key, &mut key_buf).into_owned();
+                let owned = self
+                    .primitive_property_key_cow(key, &mut key_buf)
+                    .into_owned();
                 self.shapes.atoms.key(&owned)
             };
             if let Some(ok) = self.check_proto_typed_array_numeric_set_key(handle, prop_key) {
@@ -4924,7 +4921,7 @@ impl Vm {
                         != self.cur_realm.array_proto
                         && let Some(ok) = self.check_proto_typed_array_numeric_set_key(
                             handle,
-                            PropertyKey::Index(idx as u32),
+                            PropertyKey::Index(idx),
                         )
                     {
                         if !ok && self.is_current_frame_strict() {
@@ -4941,8 +4938,7 @@ impl Vm {
                     && matches!(name.as_ref(), "index" | "input" | "groups");
                 if !is_regexp_match_own
                     && let Some(prop_key) = self.shapes.atoms.lookup_key(&name)
-                    && let SetPropLookup::Setter(setter_opt) =
-                        self.lookup_for_set(handle, prop_key)
+                    && let SetPropLookup::Setter(setter_opt) = self.lookup_for_set(handle, prop_key)
                 {
                     if let Some(setter) = setter_opt {
                         let _ = self.call_value(setter, obj, &[val])?;
@@ -5069,9 +5065,7 @@ impl Vm {
                                 && o.shape().is_plain()
                                 && !o.is_dict()
                     );
-                if !skip_setter
-                    && let Some(prop_key) = self.shapes.atoms.lookup_key(name)
-                {
+                if !skip_setter && let Some(prop_key) = self.shapes.atoms.lookup_key(name) {
                     if let Some(ok) = self.check_proto_typed_array_numeric_set_key(handle, prop_key)
                     {
                         if !ok && self.is_current_frame_strict() {

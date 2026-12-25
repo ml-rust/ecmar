@@ -621,7 +621,7 @@ impl JitDetailStatsSnapshot {
         }
         let mut top_uncompiled: Vec<(&(u32, u32), &UncompiledCallStat)> =
             self.uncompiled_calls.iter().collect();
-        top_uncompiled.sort_unstable_by(|a, b| b.1.count.cmp(&a.1.count));
+        top_uncompiled.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.count));
         for ((caller, callee), st) in top_uncompiled.into_iter().take(10) {
             let _ = writeln!(
                 out,
@@ -649,7 +649,7 @@ impl JitDetailStatsSnapshot {
         }
         let mut top_prop: Vec<(&(u32, PropAccessKind), &PropMissStat)> =
             self.prop_misses.iter().collect();
-        top_prop.sort_unstable_by(|a, b| b.1.count.cmp(&a.1.count));
+        top_prop.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.count));
         for ((proto_id, kind), st) in top_prop.into_iter().take(10) {
             let _ = writeln!(
                 out,
@@ -698,6 +698,7 @@ pub(crate) struct JitDetailStats {
     next_compile_id: u64,
     snapshot: JitDetailStatsSnapshot,
     active_proto_compile: FxHashMap<u32, usize>,
+    #[allow(clippy::type_complexity)]
     active_osr_compile: FxHashMap<(u32, u32, Option<Box<[u16]>>), usize>,
 }
 
@@ -742,6 +743,7 @@ impl JitDetailStats {
         self.active_proto_compile.insert(proto_id, idx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_osr_install(
         &mut self,
         proto_id: u32,
@@ -5582,9 +5584,7 @@ impl Vm {
                 super::ops::SetPropLookup::Setter(setter_opt) => {
                     if let Some(setter) = setter_opt {
                         let this_val = self.cur_realm.global_this;
-                        self.with_temp_roots(&[val], |vm| {
-                            vm.call_value(setter, this_val, &[val])
-                        })?;
+                        self.with_temp_roots(&[val], |vm| vm.call_value(setter, this_val, &[val]))?;
                         self.bump_global_epoch();
                         return Ok(());
                     }
@@ -8838,8 +8838,7 @@ impl Vm {
 
     /// Formats the detailed `JITSTATS=1` summary report, if enabled.
     pub fn format_jit_detail_stats(&self) -> Option<String> {
-        self.jit_detail_stats_snapshot()
-            .map(|s| s.format_summary())
+        self.jit_detail_stats_snapshot().map(|s| s.format_summary())
     }
 
     #[cfg(feature = "jit")]
@@ -8995,19 +8994,13 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    pub(crate) fn record_jit_unsupported_op(
-        &mut self,
-        proto_id: u32,
-        op: crate::bytecode::OpCode,
-    ) {
+    pub(crate) fn record_jit_unsupported_op(&mut self, proto_id: u32, op: crate::bytecode::OpCode) {
         if !self.jit_stats_enabled {
             return;
         }
         let name = self.proto_display_name(proto_id);
         let dbg = format!("{op:?}");
-        let end = dbg
-            .find(|c: char| c == ' ' || c == '{' || c == '(')
-            .unwrap_or(dbg.len());
+        let end = dbg.find([' ', '{', '(']).unwrap_or(dbg.len());
         let op_name = dbg[..end].to_owned();
         let detail = self.jit_detail_mut();
         detail.note_proto_name(proto_id, &name);
@@ -9095,7 +9088,11 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    pub(crate) fn describe_native_callable(&self, callee: JsValue, id: crate::NativeFnId) -> String {
+    pub(crate) fn describe_native_callable(
+        &self,
+        callee: JsValue,
+        id: crate::NativeFnId,
+    ) -> String {
         let _ = callee;
         match self.natives.get(id.0 as usize) {
             Some(NativeCallable::Builtin(_, Some(bid))) => format!("{bid:?}"),
@@ -10189,10 +10186,7 @@ impl Vm {
     /// Interns and returns the [`PropertyKey`] of a `HeapKind::String` handle,
     /// consulting the string cell's cached `Atom` first.
     #[inline]
-    pub(crate) fn intern_string_handle_key(
-        &mut self,
-        handle: Handle,
-    ) -> crate::atom::PropertyKey {
+    pub(crate) fn intern_string_handle_key(&mut self, handle: Handle) -> crate::atom::PropertyKey {
         if let Some(atom) = self.heap.string_cached_atom(handle) {
             return crate::atom::PropertyKey::String(atom);
         }

@@ -818,6 +818,7 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaRe
 }
 
 /// Extracts `(regex, global, last_index, handle)` when `val` is a `RegExp`, compiling it lazily.
+#[allow(clippy::type_complexity)]
 pub(crate) fn extract_regexp(
     vm: &Vm,
     val: JsValue,
