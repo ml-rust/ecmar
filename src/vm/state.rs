@@ -505,9 +505,9 @@ pub struct VmStats {
     pub script_cache_hits: u64,
     /// Number of script/indirect-eval/`new Function` cache misses.
     pub script_cache_misses: u64,
-    /// Total bytes retained by cached scripts (metadata + proto external + JIT native code).
+    /// Total bytes retained by cached scripts (metadata + bytecode/proto external; excludes JIT native code).
     pub script_cache_bytes: u64,
-    /// Number of cached script entries evicted due to cap, GC pressure, or code-cache reclaim.
+    /// Number of cached script entries evicted due to script cache cap or heap pressure.
     pub script_cache_evictions: u64,
 }
 
@@ -5062,7 +5062,7 @@ impl Vm {
             .unwrap_or_else(|| ScriptCache::cap_for_heap(self.heap.max_heap_bytes()))
     }
 
-    /// Returns total bytes attributed to cached scripts (metadata + proto external + JIT code).
+    /// Returns total bytes attributed to cached scripts (metadata + bytecode/proto external).
     pub(crate) fn script_cache_total_bytes(&self) -> usize {
         let mut total = self.script_cache.metadata_bytes();
         for pid_u32 in self.script_cache.pinned_proto_ids() {
@@ -5074,15 +5074,7 @@ impl Vm {
     #[inline]
     fn proto_bytes_for_script_cache(&self, pid_u32: u32) -> usize {
         let pid = pid_u32 as usize;
-        #[allow(unused_mut)]
-        let mut bytes = self.proto_external_bytes.get(pid).copied().unwrap_or(0);
-        #[cfg(feature = "jit")]
-        if let Some(Some(entry)) = self.jit_table.get(pid)
-            && let Some(compiled) = entry.compiled.as_ref()
-        {
-            bytes = bytes.saturating_add(compiled.mapped_size());
-        }
-        bytes
+        self.proto_external_bytes.get(pid).copied().unwrap_or(0)
     }
 
     /// Evicts unused cached scripts (one-shot first, then oldest `last_used`) until
@@ -8597,14 +8589,14 @@ impl Vm {
 
         let jit_active = self.jit_code_active();
 
-        // Step 3: if still full or at/above 3/4, evict unused cached scripts and cold (!used)
-        // entries slab-by-slab (fewest used bytes first) until at or below 1/2 or none remain.
+        // Step 3: if still full or at/above 3/4, evict cold (!used) entries slab-by-slab
+        // (fewest used bytes first) until at or below 1/2 or none remain.
+        // Never evict script cache entries, source text, or bytecode on native code pressure.
         if max_bytes > 0
             && (self.code_cache_full
                 || self.code_arena.allocated_bytes().saturating_mul(4)
                     >= max_bytes.saturating_mul(3))
         {
-            self.evict_script_cache_with_liveness(None, true);
             enum ColdRef {
                 WholeFn(usize),
                 OsrUnboxed((u32, u32)),
