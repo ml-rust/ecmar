@@ -4816,6 +4816,7 @@ impl Vm {
                                     &mut self.jit_retired_code,
                                 );
                                 entry.tier = new_tier;
+                                entry.last_used_epoch = self.code_age_epoch;
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -4831,6 +4832,11 @@ impl Vm {
                             entry.compiled_ic_epoch = res.ic_epoch;
                         } else {
                             let disabled = installed.is_none();
+                            let last_used_epoch = if installed.is_some() {
+                                self.code_age_epoch
+                            } else {
+                                0
+                            };
                             *slot = Some(JitTableEntry {
                                 compiled: installed,
                                 tier: new_tier,
@@ -4842,6 +4848,7 @@ impl Vm {
                                 fast_execs: 0,
                                 bg_pending: false,
                                 used: true,
+                                last_used_epoch,
                             });
                         }
                     }
@@ -4864,6 +4871,7 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                entry.last_used_epoch = self.code_age_epoch;
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -4881,6 +4889,11 @@ impl Vm {
                             < MAX_OSR_CACHE_ENTRIES
                         {
                             let disabled = installed.is_none();
+                            let last_used_epoch = if installed.is_some() {
+                                self.code_age_epoch
+                            } else {
+                                0
+                            };
                             self.osr_boxed_cache.insert(
                                 okey,
                                 OsrCacheEntry {
@@ -4893,6 +4906,7 @@ impl Vm {
                                     fast_execs: 0,
                                     bg_pending: false,
                                     used: true,
+                                    last_used_epoch,
                                 },
                             );
                         }
@@ -4908,6 +4922,7 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                entry.last_used_epoch = self.code_age_epoch;
                             }
                             if res.optimize {
                                 entry.optimized = true;
@@ -4925,6 +4940,11 @@ impl Vm {
                             < MAX_OSR_CACHE_ENTRIES
                         {
                             let disabled = installed.is_none();
+                            let last_used_epoch = if installed.is_some() {
+                                self.code_age_epoch
+                            } else {
+                                0
+                            };
                             self.osr_unboxed_cache.insert(
                                 okey,
                                 OsrCacheEntry {
@@ -4937,6 +4957,7 @@ impl Vm {
                                     fast_execs: 0,
                                     bg_pending: false,
                                     used: true,
+                                    last_used_epoch,
                                 },
                             );
                         }
@@ -5057,6 +5078,7 @@ impl Vm {
                                 );
                                 entry.compiled_ic_epoch = proto_ic_epoch;
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                entry.last_used_epoch = self.code_age_epoch;
                             }
                         }
                         crate::jit::CompileOutcome::NoRoom => {
@@ -5128,6 +5150,7 @@ impl Vm {
                                 fast_execs: 0,
                                 bg_pending: false,
                                 used: true,
+                                last_used_epoch: self.code_age_epoch,
                             },
                         );
                     }
@@ -5201,6 +5224,7 @@ impl Vm {
                             }
                         };
                         let disabled = compiled.is_none();
+                        let last_used_epoch = if !disabled { self.code_age_epoch } else { 0 };
                         self.osr_boxed_cache.insert(
                             key.clone(),
                             OsrCacheEntry {
@@ -5213,6 +5237,7 @@ impl Vm {
                                 fast_execs: 0,
                                 bg_pending: false,
                                 used: true,
+                                last_used_epoch,
                             },
                         );
                     }
@@ -5288,6 +5313,7 @@ impl Vm {
                                     );
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.optimized = true;
+                                    entry.last_used_epoch = self.code_age_epoch;
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -5375,6 +5401,7 @@ impl Vm {
                                     );
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                    entry.last_used_epoch = self.code_age_epoch;
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -5478,6 +5505,7 @@ impl Vm {
                                 );
                                 entry.compiled_ic_epoch = proto_ic_epoch;
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                entry.last_used_epoch = self.code_age_epoch;
                             }
                         }
                         crate::jit::CompileOutcome::NoRoom => {
@@ -5548,6 +5576,7 @@ impl Vm {
                                 fast_execs: 0,
                                 bg_pending: false,
                                 used: true,
+                                last_used_epoch: self.code_age_epoch,
                             },
                         );
                     }
@@ -5621,6 +5650,7 @@ impl Vm {
                             }
                         };
                         let disabled = compiled.is_none();
+                        let last_used_epoch = if !disabled { self.code_age_epoch } else { 0 };
                         self.osr_unboxed_cache.insert(
                             key,
                             OsrCacheEntry {
@@ -5633,6 +5663,7 @@ impl Vm {
                                 fast_execs: 0,
                                 bg_pending: false,
                                 used: true,
+                                last_used_epoch,
                             },
                         );
                     }
@@ -5707,6 +5738,7 @@ impl Vm {
                                     );
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.optimized = true;
+                                    entry.last_used_epoch = self.code_age_epoch;
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -5794,6 +5826,7 @@ impl Vm {
                                     );
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.recompile_count = entry.recompile_count.saturating_add(1);
+                                    entry.last_used_epoch = self.code_age_epoch;
                                 }
                             }
                             crate::jit::CompileOutcome::NoRoom => {
@@ -6282,6 +6315,7 @@ impl Vm {
                 fast_execs: 0,
                 bg_pending: false,
                 used: true,
+                last_used_epoch: self.code_age_epoch,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -6458,6 +6492,7 @@ impl Vm {
                     };
                     entry.optimized = optimize;
                     entry.recompile_count = entry.recompile_count.saturating_add(1);
+                    entry.last_used_epoch = self.code_age_epoch;
                 } else {
                     entry.optimized = true;
                     entry.recompile_count = max_recompiles;
@@ -6544,6 +6579,7 @@ impl Vm {
         if self.jit_table.len() <= idx {
             self.jit_table.resize_with(idx + 1, || None);
         }
+        let last_used_epoch = if compiled_ok { self.code_age_epoch } else { 0 };
         if let Some(slot) = self.jit_table.get_mut(idx) {
             *slot = Some(JitTableEntry {
                 compiled,
@@ -6560,6 +6596,7 @@ impl Vm {
                 fast_execs: 0,
                 bg_pending: false,
                 used: true,
+                last_used_epoch,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -11414,6 +11451,7 @@ mod code_cache_limit_tests {
             fast_execs: 0,
             bg_pending: false,
             used: false,
+            last_used_epoch: 0,
         });
         entry.bg_pending = true;
         realm.vm_mut().pending_bg_jobs.insert(key.clone());
@@ -12038,6 +12076,7 @@ mod code_cache_limit_tests {
                 fast_execs: 1_000_000,
                 bg_pending: false,
                 used: true,
+                last_used_epoch: vm.code_age_epoch,
             });
             let before = vm.stats.jit_compile_failures;
             for _ in 0..1000 {
@@ -12094,6 +12133,7 @@ mod code_cache_limit_tests {
             fast_execs: 0,
             bg_pending: true,
             used: true,
+            last_used_epoch: 0,
         });
         vm.pending_bg_jobs.insert(key.clone());
         vm.bg_pending_estimates.insert(key.clone(), 1024);

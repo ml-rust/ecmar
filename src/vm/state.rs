@@ -1298,6 +1298,9 @@ pub struct Vm {
     /// `heap.full_gc_runs()` value recorded after the most recent `reclaim_code` pass.
     #[cfg(feature = "jit")]
     pub(crate) code_reclaim_ran_for_full_gc: Option<u64>,
+    /// Monotonic age epoch incremented at each `reclaim_code` clean-up and full GC.
+    #[cfg(feature = "jit")]
+    pub(crate) code_age_epoch: u64,
     /// Monotonic millisecond clock hook used for timer-triggered code cache clean-up retries.
     #[cfg(feature = "jit")]
     pub(crate) jit_clock_fn: fn() -> u64,
@@ -1454,6 +1457,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) bg_pending: bool,
     /// `true` if entered since the last `reclaim_code` clean-up.
     pub(crate) used: bool,
+    /// `Vm::code_age_epoch` at which this entry was installed or last observed in use.
+    pub(crate) last_used_epoch: u64,
 }
 
 /// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
@@ -1484,6 +1489,8 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) bg_pending: bool,
     /// `true` if entered since the last `reclaim_code` clean-up.
     pub(crate) used: bool,
+    /// `Vm::code_age_epoch` at which this entry was installed or last observed in use.
+    pub(crate) last_used_epoch: u64,
 }
 
 impl std::fmt::Debug for Vm {
@@ -1642,6 +1649,8 @@ impl Vm {
             reclaiming_code: false,
             #[cfg(feature = "jit")]
             code_reclaim_ran_for_full_gc: None,
+            #[cfg(feature = "jit")]
+            code_age_epoch: 1,
             #[cfg(feature = "jit")]
             jit_clock_fn: default_jit_clock_ms,
             #[cfg(feature = "jit")]
@@ -8433,6 +8442,11 @@ impl Vm {
         self.reclaim_dead_natives(&live_natives);
         self.finish_gc_sweep(pending_finalizers, false);
         let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        #[cfg(feature = "jit")]
+        if !self.reclaiming_code {
+            self.record_jit_code_usage_epoch();
+            self.code_age_epoch = self.code_age_epoch.saturating_add(1);
+        }
         self.stats.gc_full_count = self.stats.gc_full_count.saturating_add(1);
         self.stats.gc_full_time_ns = self.stats.gc_full_time_ns.saturating_add(elapsed_ns);
         self.stats.gc_last_full_live_bytes = self.heap.live_bytes();
@@ -8542,6 +8556,27 @@ impl Vm {
         })
     }
 
+    /// Copies `used` into `last_used_epoch` for every currently compiled JIT/OSR entry.
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_code_usage_epoch(&mut self) {
+        let epoch = self.code_age_epoch;
+        for entry in self.jit_table.iter_mut().flatten() {
+            if entry.compiled.is_some() && entry.used {
+                entry.last_used_epoch = epoch;
+            }
+        }
+        for entry in self.osr_unboxed_cache.values_mut() {
+            if entry.compiled.is_some() && entry.used {
+                entry.last_used_epoch = epoch;
+            }
+        }
+        for entry in self.osr_boxed_cache.values_mut() {
+            if entry.compiled.is_some() && entry.used {
+                entry.last_used_epoch = epoch;
+            }
+        }
+    }
+
     /// Reclaims dead and cold executable JIT code when the code cache is full or above 3/4.
     ///
     /// Never runs recursively during its own full GC. Triggered either on the first clean-up
@@ -8587,75 +8622,77 @@ impl Vm {
         self.clear_retired_jit_if_idle_raw();
         self.code_arena.release_unused_slab();
 
+        // Record the current age epoch for every entry seen in use before clearing `used`.
+        self.record_jit_code_usage_epoch();
+
         let jit_active = self.jit_code_active();
 
-        // Step 3: if still full or at/above 3/4, evict cold (!used) entries slab-by-slab
-        // (fewest used bytes first) until at or below 1/2 or none remain.
+        // Step 3: if still above 1/2 of the limit, evict slabs ordered by
+        // (newest entry age, live bytes) ascending until projected use is at or below 1/2.
         // Never evict script cache entries, source text, or bytecode on native code pressure.
-        if max_bytes > 0
-            && (self.code_cache_full
-                || self.code_arena.allocated_bytes().saturating_mul(4)
-                    >= max_bytes.saturating_mul(3))
-        {
-            enum ColdRef {
+        if max_bytes > 0 && self.code_arena.allocated_bytes().saturating_mul(2) > max_bytes {
+            enum EvictTarget {
                 WholeFn(usize),
                 OsrUnboxed((u32, u32)),
                 OsrBoxed((u32, u32, Box<[u16]>)),
             }
 
-            let mut slabs: FxHashMap<usize, (usize, Vec<ColdRef>)> = FxHashMap::default();
+            let mut slabs: FxHashMap<usize, (u64, usize, Vec<EvictTarget>)> = FxHashMap::default();
             for (pid, slot) in self.jit_table.iter().enumerate() {
                 if let Some(entry) = slot.as_ref()
                     && let Some(compiled) = entry.compiled.as_ref()
                 {
                     let slot_entry = slabs
                         .entry(compiled.slab_id())
-                        .or_insert_with(|| (0, Vec::new()));
-                    if entry.used {
-                        slot_entry.0 = slot_entry.0.saturating_add(compiled.mapped_size());
-                    } else {
-                        slot_entry.1.push(ColdRef::WholeFn(pid));
-                    }
+                        .or_insert_with(|| (0, 0, Vec::new()));
+                    slot_entry.0 = slot_entry.0.max(entry.last_used_epoch);
+                    slot_entry.1 = slot_entry.1.saturating_add(compiled.mapped_size());
+                    slot_entry.2.push(EvictTarget::WholeFn(pid));
                 }
             }
             for (key, entry) in &self.osr_unboxed_cache {
                 if let Some(compiled) = entry.compiled.as_ref() {
                     let slot_entry = slabs
                         .entry(compiled.slab_id())
-                        .or_insert_with(|| (0, Vec::new()));
-                    if entry.used {
-                        slot_entry.0 = slot_entry.0.saturating_add(compiled.mapped_size());
-                    } else {
-                        slot_entry.1.push(ColdRef::OsrUnboxed(*key));
-                    }
+                        .or_insert_with(|| (0, 0, Vec::new()));
+                    slot_entry.0 = slot_entry.0.max(entry.last_used_epoch);
+                    slot_entry.1 = slot_entry.1.saturating_add(compiled.mapped_size());
+                    slot_entry.2.push(EvictTarget::OsrUnboxed(*key));
                 }
             }
             for (key, entry) in &self.osr_boxed_cache {
                 if let Some(compiled) = entry.compiled.as_ref() {
                     let slot_entry = slabs
                         .entry(compiled.slab_id())
-                        .or_insert_with(|| (0, Vec::new()));
-                    if entry.used {
-                        slot_entry.0 = slot_entry.0.saturating_add(compiled.mapped_size());
-                    } else {
-                        slot_entry.1.push(ColdRef::OsrBoxed(key.clone()));
-                    }
+                        .or_insert_with(|| (0, 0, Vec::new()));
+                    slot_entry.0 = slot_entry.0.max(entry.last_used_epoch);
+                    slot_entry.1 = slot_entry.1.saturating_add(compiled.mapped_size());
+                    slot_entry.2.push(EvictTarget::OsrBoxed(key.clone()));
                 }
             }
 
-            let mut ordered: Vec<(usize, Vec<ColdRef>)> = slabs
+            let current_age = self.code_age_epoch;
+            let mut ordered: Vec<(u64, usize, Vec<EvictTarget>)> = slabs
                 .into_values()
-                .filter(|(_, cold)| !cold.is_empty())
+                .filter(|(newest_age, _, entries)| !entries.is_empty() && *newest_age < current_age)
                 .collect();
-            ordered.sort_by_key(|(used_bytes, _)| *used_bytes);
+            ordered.sort_by_key(|(newest_age, live_bytes, _)| (*newest_age, *live_bytes));
 
-            for (_, cold_entries) in ordered {
-                if self.code_arena.allocated_bytes().saturating_mul(2) <= max_bytes {
+            let mut evicted_live_bytes: usize = 0;
+            for (_, slab_live_bytes, slab_entries) in ordered {
+                let projected_bytes = if jit_active {
+                    self.code_arena
+                        .allocated_bytes()
+                        .saturating_sub(evicted_live_bytes)
+                } else {
+                    self.code_arena.allocated_bytes()
+                };
+                if projected_bytes.saturating_mul(2) <= max_bytes {
                     break;
                 }
-                for item in cold_entries {
+                for item in slab_entries {
                     match item {
-                        ColdRef::WholeFn(pid) => {
+                        EvictTarget::WholeFn(pid) => {
                             let mut evicted = false;
                             if let Some(Some(entry)) = self.jit_table.get_mut(pid)
                                 && entry.compiled.is_some()
@@ -8682,7 +8719,7 @@ impl Vm {
                                     self.stats.jit_code_evicted_fns.saturating_add(1);
                             }
                         }
-                        ColdRef::OsrUnboxed(key) => {
+                        EvictTarget::OsrUnboxed(key) => {
                             let mut remove_empty = false;
                             let mut evicted = false;
                             if let Some(entry) = self.osr_unboxed_cache.get_mut(&key)
@@ -8711,7 +8748,7 @@ impl Vm {
                                     self.stats.jit_code_evicted_fns.saturating_add(1);
                             }
                         }
-                        ColdRef::OsrBoxed(key) => {
+                        EvictTarget::OsrBoxed(key) => {
                             let mut remove_empty = false;
                             let mut evicted = false;
                             if let Some(entry) = self.osr_boxed_cache.get_mut(&key)
@@ -8742,6 +8779,7 @@ impl Vm {
                         }
                     }
                 }
+                evicted_live_bytes = evicted_live_bytes.saturating_add(slab_live_bytes);
                 self.code_arena.release_unused_slab();
             }
         }
@@ -8761,6 +8799,7 @@ impl Vm {
         for entry in self.osr_boxed_cache.values_mut() {
             entry.used = false;
         }
+        self.code_age_epoch = self.code_age_epoch.saturating_add(1);
 
         // Step 5: reset hotness for uncompiled functions that crossed a threshold while full.
         if self.code_cache_full {
