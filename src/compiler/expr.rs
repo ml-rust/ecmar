@@ -3000,7 +3000,7 @@ impl Compiler {
                     self.emit_store_super_this(dst)?;
                     if let Some((fields, priv_methods)) = self.cur()?.pending_instance_inits.clone()
                     {
-                        self.emit_instance_inits(&fields, &priv_methods)?;
+                        self.emit_instance_inits(&fields, &priv_methods, true)?;
                     }
                     self.emit_load_this(dst)?;
                     return Ok(());

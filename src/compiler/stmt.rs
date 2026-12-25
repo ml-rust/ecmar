@@ -965,6 +965,16 @@ fn copy_annex_b_fn_ptrs_stmt(
         _ => {}
     }
 }
+
+/// Marks an `InitPrivate` name so that a member left by another evaluation is replaced.
+fn private_init_name(name: String, replace: bool) -> String {
+    if replace {
+        format!("\0new:{name}")
+    } else {
+        name
+    }
+}
+
 impl Compiler {
     pub(super) fn compile_stmt(&mut self, stmt: &Stmt) -> EcmaResult<()> {
         match stmt {
@@ -2132,18 +2142,60 @@ impl Compiler {
         Ok(())
     }
 
+    /// Throws a `TypeError` if `obj` already has private member `name` of this class.
+    fn emit_reject_private_reinit(&mut self, obj: u16, name: &str) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let has_reg = c.alloc_temp()?;
+            c.emit_has_private(has_reg, obj, name)?;
+            let j_ok = c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: has_reg,
+                target: 0,
+            });
+            let msg_idx = c
+                .cur_mut()?
+                .add_string_const("Cannot initialize private member twice")?;
+            c.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+            let ok_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_ok, ok_pc);
+            Ok(())
+        })
+    }
+
+    /// Marks `obj` as initialized by the running evaluation of this class.
+    fn emit_private_brand_init(
+        &mut self,
+        obj: u16,
+        is_static: bool,
+        replace: bool,
+    ) -> EcmaResult<()> {
+        if let Some((brand_binding, brand_slot)) = self.cur_private_brand_init(is_static) {
+            self.with_saved_regs(|c| {
+                let val = c.alloc_temp()?;
+                c.emit_read_ident(&brand_binding, val)?;
+                let name = private_init_name(brand_slot, replace);
+                let name_idx = c.cur_mut()?.add_string_const(&name)?;
+                c.cur_mut()?
+                    .emit(OpCode::InitPrivate { obj, name_idx, val });
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_instance_inits(
         &mut self,
         fields: &[ClassField],
         private_methods: &[ClassMethod],
+        after_super: bool,
     ) -> EcmaResult<()> {
-        self.emit_instance_inits_inner(fields, private_methods, true)
+        self.emit_instance_inits_inner(fields, private_methods, after_super, true)
     }
 
     fn emit_instance_inits_inner(
         &mut self,
         fields: &[ClassField],
         private_methods: &[ClassMethod],
+        after_super: bool,
         emit_brand: bool,
     ) -> EcmaResult<()> {
         let super_ctx = self.cur()?.super_ctx.clone();
@@ -2152,45 +2204,29 @@ impl Compiler {
             c.emit_load_this(this_reg)?;
             let is_static_init = fields.first().is_some_and(|f| f.is_static)
                 || private_methods.first().is_some_and(|m| m.is_static);
-            // ECMA-262 PrivateMethodOrAccessorAdd: throw TypeError if this object
-            // already has this class's private methods/accessors installed.
-            if let Some(first_pm) = private_methods.first() {
-                let check_name = c.resolve_private_name(&first_pm.name);
-                let has_reg = c.alloc_temp()?;
-                let check_idx = c.cur_mut()?.add_string_const(&check_name)?;
-                let ic_idx = c.cur_mut()?.add_ic()?;
-                c.cur_mut()?.emit(OpCode::HasPrivate {
-                    dst: has_reg,
-                    obj: this_reg,
-                    name_idx: check_idx,
-                    ic_idx,
-                });
-                let j_ok = c.cur_mut()?.emit(OpCode::JumpIfFalse {
-                    cond: has_reg,
-                    target: 0,
-                });
-                let msg_idx = c
-                    .cur_mut()?
-                    .add_string_const("Cannot initialize private member twice")?;
-                c.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
-                let ok_pc = c.cur()?.code.len() as u32;
-                c.cur_mut()?.patch_jump(j_ok, ok_pc);
+            // ECMA-262 PrivateMethodOrAccessorAdd / PrivateFieldAdd: throw TypeError if
+            // this object already has this class's private members. Only `super()` can
+            // return such an object; otherwise `this` is always fresh.
+            //
+            // `InitPrivate` rejects duplicates by itself, but evaluations of a branded
+            // class share their slots. There the brand decides, and members left by
+            // another evaluation are replaced.
+            //
+            // Members are installed in order, so checking the first one is enough: once
+            // it is installed, any other run of these initializers stops there. A field
+            // is checked, and the brand set, only after its initializer has run, because
+            // that initializer can construct the class on the same object.
+            let replace = after_super && c.cur_private_brand_init(is_static_init).is_some();
+            let mut unchecked_field = replace && private_methods.is_empty();
+            if replace && let Some(first) = private_methods.first() {
+                c.emit_reject_private_reinit(this_reg, &first.name)?;
             }
-            if emit_brand
-                && let Some((brand_binding, brand_slot)) = c.cur_private_brand_init(is_static_init)
-            {
-                let breg = c.alloc_temp()?;
-                c.emit_read_ident(&brand_binding, breg)?;
-                let b_idx = c.cur_mut()?.add_string_const(&brand_slot)?;
-                c.cur_mut()?.emit(OpCode::InitPrivate {
-                    obj: this_reg,
-                    name_idx: b_idx,
-                    val: breg,
-                });
+            if emit_brand && !unchecked_field {
+                c.emit_private_brand_init(this_reg, is_static_init, replace)?;
             }
             // ECMA-262 InitializeInstanceElements: install private methods before
             // evaluating instance field initializers (which may call `this.#method()`).
-            for pm in private_methods {
+            for (i, pm) in private_methods.iter().enumerate() {
                 let mreg = c.alloc_temp()?;
                 if let [Stmt::Expr(Expr::Ident(binding))] = &*pm.func.body
                     && binding.starts_with("\0pm_bind_")
@@ -2205,6 +2241,9 @@ impl Compiler {
                     MethodKind::Setter => format!("\0set:{mangled}"),
                     MethodKind::Normal => format!("\0meth:{mangled}"),
                 };
+                // The second half of an accessor pair must keep the first one.
+                let is_first = private_methods[..i].iter().all(|m| m.name != pm.name);
+                let encoded_name = private_init_name(encoded_name, replace && is_first);
                 let name_idx = c.cur_mut()?.add_string_const(&encoded_name)?;
                 c.cur_mut()?.emit(OpCode::InitPrivate {
                     obj: this_reg,
@@ -2258,8 +2297,12 @@ impl Compiler {
                         val: val_reg,
                     });
                 } else if field.is_private {
-                    let mangled = c.resolve_private_name(&field.name);
-                    let name_idx = c.cur_mut()?.add_string_const(&mangled)?;
+                    if std::mem::take(&mut unchecked_field) {
+                        c.emit_reject_private_reinit(this_reg, &field.name)?;
+                        c.emit_private_brand_init(this_reg, is_static_init, replace)?;
+                    }
+                    let name = private_init_name(c.resolve_private_name(&field.name), replace);
+                    let name_idx = c.cur_mut()?.add_string_const(&name)?;
                     c.cur_mut()?.emit(OpCode::InitPrivate {
                         obj: this_reg,
                         name_idx,
@@ -2807,7 +2850,7 @@ impl Compiler {
             if !private_methods.is_empty() {
                 let pm_vec: Vec<ClassMethod> =
                     private_methods.iter().map(|&pm| pm.clone()).collect();
-                self.emit_instance_inits_inner(&[], &pm_vec, true)?;
+                self.emit_instance_inits_inner(&[], &pm_vec, false, true)?;
                 brand_emitted = true;
             }
             let mut field_idx = 0usize;
@@ -2818,6 +2861,7 @@ impl Compiler {
                         self.emit_instance_inits_inner(
                             std::slice::from_ref(field),
                             &[],
+                            false,
                             !brand_emitted,
                         )?;
                         brand_emitted = true;
@@ -2842,7 +2886,7 @@ impl Compiler {
                 if is_derived_ctor {
                     self.cur_mut()?.pending_instance_inits = Some((fields_vec, pm_vec));
                 } else {
-                    self.emit_instance_inits(&fields_vec, &pm_vec)?;
+                    self.emit_instance_inits(&fields_vec, &pm_vec, false)?;
                 }
             }
 
