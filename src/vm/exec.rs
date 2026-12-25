@@ -4476,7 +4476,9 @@ impl Vm {
                     self.read_reg(frame_idx, options)
                 };
                 let promise = self.heap.alloc_promise()?;
-                let outcome: EcmaResult<Handle> = (|| {
+                let root_mark = self.save_roots();
+                self.push_root(JsValue::from_handle(promise));
+                let outcome: EcmaResult<(String, Option<String>)> = (|| {
                     let spec = self.to_js_string(spec_val)?;
                     let mut import_type: Option<String> = None;
                     if !opts_val.is_undefined() {
@@ -4533,26 +4535,33 @@ impl Vm {
                         }
                     }
                     let referrer = self.current_module_url_for_frame(frame_idx);
-                    if phase == 1 {
-                        self.eval_module_specifier(&spec, &referrer, import_type.as_deref())?;
-                        Err(EcmaError::SyntaxError(
-                            "Source phase import is not available for Source Text Modules".into(),
-                        ))
-                    } else if phase == 2 {
-                        self.defer_module_specifier(&spec, &referrer, import_type.as_deref())
-                    } else {
-                        self.eval_module_specifier(&spec, &referrer, import_type.as_deref())
-                    }
+                    let Some(loader) = self.module_loader.as_ref() else {
+                        return Err(EcmaError::TypeError(format!(
+                            "No ModuleLoader registered to resolve '{spec}'"
+                        )));
+                    };
+                    let resolved = loader.resolve(&spec, &referrer)?;
+                    Ok((resolved, import_type))
                 })();
-                match outcome {
-                    Ok(ns_handle) => {
-                        self.fulfill_promise(promise, JsValue::from_handle(ns_handle));
+                let import_res = match outcome {
+                    Ok((resolved, import_type)) => {
+                        self.start_dynamic_import(promise, resolved, import_type, phase)
                     }
-                    Err(err) => {
-                        let reason = self.error_to_js_value(&err)?;
-                        self.reject_promise(promise, reason);
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = import_res {
+                    if matches!(err, EcmaError::Timeout) {
+                        self.restore_roots(root_mark);
+                        return Err(err);
                     }
+                    let reason = self
+                        .pending_exception
+                        .take()
+                        .or_else(|| self.error_to_js_value(&err).ok())
+                        .unwrap_or_else(JsValue::undefined);
+                    self.queue_settle_promise(promise, reason, false);
                 }
+                self.restore_roots(root_mark);
                 self.write_reg(frame_idx, dst, JsValue::from_handle(promise));
             }
             OpCode::DefineObjectProto { obj, proto } => {

@@ -62,7 +62,7 @@ pub use heap::{
     format_retaining_path,
 };
 pub use ic::{IcEntry, IcSlot, IcState, IcStats, PropertyIc};
-pub use modules::ModuleLoader;
+pub use modules::{ModuleLoader, ModuleSource};
 pub use property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 pub use runtime::Realm;
 pub use shape::{Shape, ShapeId, ShapeTable, SlotAttrs};

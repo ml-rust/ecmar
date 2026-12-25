@@ -1275,6 +1275,9 @@ pub struct Vm {
     pub(crate) next_async_id: u64,
     /// Optional host-provided ES module loader.
     pub(crate) module_loader: Option<Box<dyn ModuleLoader>>,
+    /// Cancelled `(resolved, import_type)` module requests whose late `finish_module_load`
+    /// calls are ignored as no-ops.
+    pub(crate) cancelled_module_requests: FxHashSet<(String, Option<String>)>,
     /// Unhandled promise rejections recorded when a promise rejects without a rejection handler.
     pub(crate) unhandled_rejections: Vec<(Handle, String)>,
     /// Reusable scratch buffer for GC root values.
@@ -1648,6 +1651,7 @@ impl Vm {
             async_continuations: FxHashMap::default(),
             next_async_id: 1,
             module_loader: None,
+            cancelled_module_requests: FxHashSet::default(),
             unhandled_rejections: Vec::new(),
             gc_roots_scratch: Vec::new(),
             fast_hosts: Vec::new(),
@@ -3389,8 +3393,14 @@ impl Vm {
         let Some(slot) = self.realms.get_mut(id.index as usize) else {
             return false;
         };
+        let cancelled = slot
+            .state
+            .as_mut()
+            .map(|state| state.pending_modules.cancel_all())
+            .unwrap_or_default();
         slot.dropped = true;
         slot.data = None;
+        self.cancelled_module_requests.extend(cancelled);
         true
     }
 

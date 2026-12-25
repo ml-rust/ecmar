@@ -186,6 +186,28 @@ impl Realm {
         self.vm.eval_module_with_phase(url, source)
     }
 
+    /// Starts loading and evaluating an ES module whose entry source is already available.
+    ///
+    /// Static dependencies are requested through [`ModuleLoader::request`], allowing any
+    /// dependency to return [`ModuleSource::Pending`]. Returns a Promise that settles once
+    /// the reachable static graph finishes loading and evaluating.
+    pub fn start_module(&mut self, url: &str, source: &str) -> EcmaResult<JsValue> {
+        self.vm.start_module(url, source)
+    }
+
+    /// Completes a previously pending [`ModuleLoader::request`] for `(resolved, import_type)`.
+    ///
+    /// Call this outside a running turn. Returns `Ok(())` and does nothing if the request
+    /// was cancelled by realm teardown or module eviction.
+    pub fn finish_module_load(
+        &mut self,
+        resolved: &str,
+        import_type: Option<&str>,
+        result: EcmaResult<String>,
+    ) -> EcmaResult<()> {
+        self.vm.finish_module_load(resolved, import_type, result)
+    }
+
     /// Detaches an `ArrayBuffer`, clearing its backing store and marking it dirty.
     pub fn detach_array_buffer(&mut self, value: JsValue) -> EcmaResult<()> {
         self.vm.detach_array_buffer(value)
