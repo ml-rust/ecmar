@@ -3441,6 +3441,9 @@ impl Vm {
             }
         })();
         if let Some(prev) = prev_realm {
+            if let Err(err) = &body_res {
+                self.materialize_pending_error_in_current_realm(err);
+            }
             self.switch_realm(prev);
         }
         self.restore_roots(root_mark);

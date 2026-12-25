@@ -1971,6 +1971,9 @@ pub(crate) extern "C" fn jit_call_host_method(
                 )),
             };
             if let Some(prev) = prev_realm {
+                if let Err(err) = &r {
+                    vm.materialize_pending_error_in_current_realm(err);
+                }
                 vm.switch_realm(prev);
             }
             if let Some(slot_back) = vm.natives.get_mut(id) {
@@ -2227,6 +2230,9 @@ fn call_compiled(
         closure.context,
     );
     if let Some(prev) = prev_realm {
+        if let Some(Err(err)) = &res {
+            vm.materialize_pending_error_in_current_realm(err);
+        }
         vm.switch_realm(prev);
     }
     if res.is_none() {

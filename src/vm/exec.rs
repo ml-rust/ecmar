@@ -322,6 +322,9 @@ impl Vm {
                     let r = f(self, this_val, args);
                     self.direct_eval_call = false;
                     if let Some(prev) = prev_realm {
+                        if let Err(err) = &r {
+                            self.materialize_pending_error_in_current_realm(err);
+                        }
                         self.switch_realm(prev);
                     }
                     return r;
@@ -340,6 +343,9 @@ impl Vm {
                     let r = ctor(self, this_val, args);
                     self.restore_roots(root_mark);
                     if let Some(prev) = prev_realm {
+                        if let Err(err) = &r {
+                            self.materialize_pending_error_in_current_realm(err);
+                        }
                         self.switch_realm(prev);
                     }
                     return r;
@@ -548,6 +554,9 @@ impl Vm {
                     }
                 };
                 if let Some(prev) = prev_realm {
+                    if let Err(err) = &res {
+                        self.materialize_pending_error_in_current_realm(err);
+                    }
                     self.switch_realm(prev);
                 }
                 if let Some(slot_back) = self.natives.get_mut(id) {
@@ -863,6 +872,9 @@ impl Vm {
             )
         {
             if let Some(prev) = prev_realm {
+                if let Err(err) = &res {
+                    self.materialize_pending_error_in_current_realm(err);
+                }
                 self.switch_realm(prev);
             }
             return res.map(JsCallStart::Done);
@@ -999,21 +1011,12 @@ impl Vm {
         let async_promise = self.frames.extras(frame_idx).and_then(|e| e.async_promise);
         let res = self.run_frame_loop(frame_idx);
         if let Err(err) = &res
-            && self.pending_exception.is_none()
             && self
                 .frames
                 .extras(frame_idx)
                 .is_some_and(|e| e.caller_realm.is_some())
-            && matches!(
-                err,
-                EcmaError::TypeError(_)
-                    | EcmaError::ReferenceError(_)
-                    | EcmaError::RangeError(_)
-                    | EcmaError::SyntaxError(_)
-            )
-            && let Ok(val) = self.error_to_js_value(err)
         {
-            self.pending_exception = Some(val);
+            self.materialize_pending_error_in_current_realm(err);
         }
         let _ = self.pop_frame();
 
@@ -1102,6 +1105,9 @@ impl Vm {
         };
         let res = self.run_frame_loop(frame_idx);
         if let Some(prev) = prev_realm {
+            if let Err(err) = &res {
+                self.materialize_pending_error_in_current_realm(err);
+            }
             self.switch_realm(prev);
         }
         let saved_regs = if matches!(res, Ok(FrameExit::SuspendedYield { .. })) {
@@ -2619,18 +2625,8 @@ impl Vm {
                 .frames
                 .extras(frame_idx)
                 .is_some_and(|e| e.caller_realm.is_some());
-            if switches_realm
-                && self.pending_exception.is_none()
-                && matches!(
-                    err,
-                    EcmaError::TypeError(_)
-                        | EcmaError::ReferenceError(_)
-                        | EcmaError::RangeError(_)
-                        | EcmaError::SyntaxError(_)
-                )
-            {
-                let err_val = self.error_to_js_value(err)?;
-                self.pending_exception = Some(err_val);
+            if switches_realm {
+                self.materialize_pending_error_in_current_realm(err);
             }
             let _ = self.pop_frame();
             frame_idx -= 1;
@@ -2696,6 +2692,23 @@ impl Vm {
         })();
         self.restore_roots(mark);
         res
+    }
+
+    /// Materializes a catchable error object in the active realm before switching back to a caller.
+    #[inline]
+    pub(crate) fn materialize_pending_error_in_current_realm(&mut self, err: &EcmaError) {
+        if self.pending_exception.is_none()
+            && matches!(
+                err,
+                EcmaError::TypeError(_)
+                    | EcmaError::ReferenceError(_)
+                    | EcmaError::RangeError(_)
+                    | EcmaError::SyntaxError(_)
+            )
+            && let Ok(val) = self.error_to_js_value(err)
+        {
+            self.pending_exception = Some(val);
+        }
     }
 
     pub(crate) fn error_to_js_value(&mut self, err: &EcmaError) -> EcmaResult<JsValue> {
