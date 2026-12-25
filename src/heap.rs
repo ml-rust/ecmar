@@ -2766,6 +2766,18 @@ impl Heap {
                 || self.arena_pressure())
     }
 
+    /// Fast inline guard for JIT trampolines: `true` when a GC safepoint may
+    /// collect or enforce `max_heap_bytes`.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn needs_gc_safepoint(&self) -> bool {
+        self.max_heap_bytes > 0
+            && (self.nursery_full()
+                || self.full_trigger_bytes() >= self.next_full_trigger
+                || self.arena_pressure()
+                || self.over_limit())
+    }
+
     /// Turns stress mode on or off: every safepoint collects.
     #[cfg(test)]
     pub(crate) fn set_gc_stress(&mut self, on: bool) {

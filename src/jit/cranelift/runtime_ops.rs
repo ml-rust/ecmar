@@ -3461,16 +3461,29 @@ pub(super) fn emit(
         }
         OpCode::ToString { dst, src } => emit_to_string(builder, state, pc, dst, src),
         OpCode::ConcatN { dst, base, count } => emit_concat_n(builder, state, pc, dst, base, count),
-        OpCode::ArrayPush { arr, val } => emit_runtime_op(
-            builder,
-            state,
-            pc,
-            R::ArrayPush,
-            0,
-            Some(arr),
-            Some(val),
-            None,
-        ),
+        OpCode::ArrayPush { arr, val } => {
+            let arr_v = state.read_reg(builder, arr, pc)?;
+            let val_v = state.read_reg(builder, val, pc)?;
+            let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
+            let done_blk = builder.create_block();
+            let _ = super::emit_inline_array_push_fast(builder, state, arr_v, val_v, slow_blk);
+            builder.ins().jump(done_blk, &[]);
+            builder.switch_to_block(slow_blk);
+            let _ = emit_runtime_op(
+                builder,
+                state,
+                pc,
+                R::ArrayPush,
+                0,
+                Some(arr),
+                Some(val),
+                None,
+            )?;
+            builder.ins().jump(done_blk, &[]);
+            builder.switch_to_block(done_blk);
+            Some(false)
+        }
         OpCode::ArraySpread { arr, src } => emit_runtime_op(
             builder,
             state,

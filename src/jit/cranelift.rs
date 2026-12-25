@@ -6081,6 +6081,73 @@ fn emit_array_tag_and_data_ptr(
     (is_arr, data_ptr)
 }
 
+/// Inline fast path for pushing `val_v` onto a dense inline `HeapKind::Array`
+/// (`FAST_META_INLINE_ARRAY`, `ARRAY_FLAG_INLINE | EXTENSIBLE`, not frozen or
+/// dict-mode) that still has free inline capacity (`len < cap`).
+///
+/// Branches to `slow_blk` on any guard miss. Returns the new array length (`i32`)
+/// in the continuation block after updating the length word and running the write barrier.
+fn emit_inline_array_push_fast(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    arr_v: Value,
+    val_v: Value,
+    slow_blk: Block,
+) -> Value {
+    let (cell_off, hdr) = emit_arena_kind_hdr(builder, state, arr_v, ARRAY_HANDLE_PREFIX, slow_blk);
+    let flags_mem = MemFlagsData::trusted();
+    let shape = builder.ins().load(types::I32, flags_mem, hdr, 0);
+    let inline_tag = builder
+        .ins()
+        .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+    let shape_ok = builder.ins().icmp(IntCC::Equal, shape, inline_tag);
+
+    let flag_mask = crate::heap::ARRAY_FLAG_INLINE
+        .with(crate::gc::CellFlags::EXTENSIBLE)
+        .with(crate::gc::CellFlags::FROZEN)
+        .with(crate::gc::CellFlags::DICT_MODE)
+        .bits();
+    let flag_want = crate::heap::ARRAY_FLAG_INLINE
+        .with(crate::gc::CellFlags::EXTENSIBLE)
+        .bits();
+    let cell_flags = builder.ins().load(types::I8, flags_mem, hdr, 7);
+    let mask_v = builder.ins().iconst(types::I8, i64::from(flag_mask));
+    let want_v = builder.ins().iconst(types::I8, i64::from(flag_want));
+    let masked = builder.ins().band(cell_flags, mask_v);
+    let flags_ok = builder.ins().icmp(IntCC::Equal, masked, want_v);
+
+    // Inline array size classes are 0..=3 with word counts [4, 6, 8, 10],
+    // giving inline element capacities [2, 4, 6, 8] = (size_class << 1) + 2.
+    let sc = builder.ins().load(types::I8, flags_mem, hdr, 6);
+    let class_ok = builder
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, sc, 3);
+
+    let hdr_ok = builder.ins().band(shape_ok, flags_ok);
+    let hdr_ok = builder.ins().band(hdr_ok, class_ok);
+    let cap_blk = builder.create_block();
+    builder.ins().brif(hdr_ok, cap_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(cap_blk);
+    let sc_i32 = builder.ins().uextend(types::I32, sc);
+    let sc_x2 = builder.ins().ishl_imm_s(sc_i32, 1);
+    let cap = builder.ins().iadd_imm_s(sc_x2, 2);
+    let len = builder.ins().load(types::I32, flags_mem, hdr, 12);
+    let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+    let store_blk = builder.create_block();
+    builder.ins().brif(has_cap, store_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(store_blk);
+    let idx_ptr = builder.ins().uextend(state.ptr_ty, len);
+    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 3);
+    let slot_addr = builder.ins().iadd(hdr, byte_off);
+    builder.ins().store(flags_mem, val_v, slot_addr, 16);
+    let new_len = builder.ins().iadd_imm_s(len, 1);
+    builder.ins().store(flags_mem, new_len, hdr, 12);
+    emit_arena_write_barrier(builder, state, cell_off, hdr, val_v);
+    new_len
+}
+
 fn emit_new_array(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -16351,9 +16418,21 @@ fn emit_call(
                         .load(types::I64, MemFlagsData::trusted(), ap_ptr, 0);
                     let no_props = builder.ins().icmp_imm_s(IntCC::Equal, ap_len, 0);
                     let ok = builder.ins().band(is_arr, no_props);
-                    let call_blk = builder.create_block();
-                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
-                    builder.switch_to_block(call_blk);
+                    let inline_blk = builder.create_block();
+                    let helper_blk = builder.create_block();
+                    builder.set_cold_block(helper_blk);
+                    builder.ins().brif(ok, inline_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(inline_blk);
+                    let new_len =
+                        emit_inline_array_push_fast(builder, state, this_v, arg0_v, helper_blk);
+                    let new_len_u64 = builder.ins().uextend(types::I64, new_len);
+                    let tag_int = builder.ins().iconst(types::I64, TAG_INT);
+                    let ret_inline = builder.ins().bor(tag_int, new_len_u64);
+                    builder.def_var(state.tmp_i64, ret_inline);
+                    builder.ins().jump(done_blk, &[]);
+
+                    builder.switch_to_block(helper_blk);
                     let fn_ptr =
                         state.load_helper_fn(builder, offset_of!(JitHelpers, array_push_one));
                     let call_inst = builder.ins().call_indirect(
