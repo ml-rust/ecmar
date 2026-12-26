@@ -1829,6 +1829,8 @@ pub struct Vm {
     pub(crate) native_realms: Vec<RealmId>,
     /// FIFO Promise microtask queue.
     pub(crate) microtasks: VecDeque<Microtask>,
+    /// Prefix of `microtasks` already traced by a prior GC (skipped on minor GC).
+    pub(crate) microtasks_scanned_prefix: usize,
     /// Captured console messages.
     pub console: Vec<ConsoleEntry>,
     /// Execution telemetry.
@@ -1954,6 +1956,8 @@ pub struct Vm {
     pub(crate) async_continuations: FxHashMap<u64, AsyncContinuation>,
     /// Monotonic counter for allocating `async_continuations` identifiers.
     pub(crate) next_async_id: u64,
+    /// Exclusive upper bound of `async_continuations` IDs already traced by a prior GC.
+    pub(crate) async_scanned_before_id: u64,
     /// Optional host-provided ES module loader.
     pub(crate) module_loader: Option<Box<dyn ModuleLoader>>,
     /// Cancelled `(resolved, import_type)` module requests whose late `finish_module_load`
@@ -2332,6 +2336,7 @@ impl Vm {
             free_natives: Vec::new(),
             native_realms: Vec::new(),
             microtasks: VecDeque::new(),
+            microtasks_scanned_prefix: 0,
             console: Vec::new(),
             stats: VmStats::default(),
             fuel: config.fuel,
@@ -2401,6 +2406,7 @@ impl Vm {
             direct_eval_call: false,
             async_continuations: FxHashMap::default(),
             next_async_id: 1,
+            async_scanned_before_id: 1,
             module_loader: None,
             cancelled_module_requests: FxHashSet::default(),
             unhandled_rejections: Vec::new(),
@@ -2989,6 +2995,8 @@ impl Vm {
         self.dirty_private_bags.clear();
         #[cfg(feature = "jit")]
         self.dirty_const_str_protos.clear();
+        self.microtasks_scanned_prefix = self.microtasks.len();
+        self.async_scanned_before_id = self.next_async_id;
     }
 
     /// Returns tracked off-heap function data bytes (counted in the full-GC trigger only).
@@ -7617,7 +7625,13 @@ impl Vm {
             f("reg_stack", v);
         }
         self.frames.visit_roots(&mut f);
-        for task in &self.microtasks {
+        let microtasks_iter = if include_proto_caches {
+            let start = self.microtasks_scanned_prefix.min(self.microtasks.len());
+            self.microtasks.range(start..)
+        } else {
+            self.microtasks.range(..)
+        };
+        for task in microtasks_iter {
             match task {
                 Microtask::RunReaction {
                     result_promise,
@@ -7695,10 +7709,30 @@ impl Vm {
             }
         }
         if include_proto_caches {
-            // Minor GC: keep suspended async frames rooted so young refs inside them
-            // are traced without write barriers on `async_continuations`.
-            for cont in self.async_continuations.values() {
-                Self::visit_async_continuation_roots(cont, &mut f);
+            // Minor GC: suspended async continuations are immutable after insertion
+            // with monotonic `next_async_id` keys. Entries with id < watermark were
+            // already promoted to Old by a prior GC.
+            let start = self.async_scanned_before_id;
+            let end = self.next_async_id;
+            if end < start {
+                // Counter wrapped: scan all entries.
+                for cont in self.async_continuations.values() {
+                    Self::visit_async_continuation_roots(cont, &mut f);
+                }
+            } else if end != start {
+                if end - start < self.async_continuations.len() as u64 {
+                    for id in start..end {
+                        if let Some(cont) = self.async_continuations.get(&id) {
+                            Self::visit_async_continuation_roots(cont, &mut f);
+                        }
+                    }
+                } else {
+                    for (&id, cont) in &self.async_continuations {
+                        if id >= start {
+                            Self::visit_async_continuation_roots(cont, &mut f);
+                        }
+                    }
+                }
             }
         }
         if include_proto_caches {

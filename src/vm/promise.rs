@@ -338,6 +338,7 @@ impl Vm {
             let Some(task) = self.microtasks.pop_front() else {
                 break;
             };
+            self.microtasks_scanned_prefix = self.microtasks_scanned_prefix.saturating_sub(1);
             match task {
                 Microtask::RunReaction {
                     result_promise,

@@ -15,7 +15,8 @@
 
 mod formatters;
 pub(crate) use formatters::{
-    compare_locale, format_bigint_locale, format_date_locale, format_number_locale,
+    compare_default_strings, compare_locale, format_bigint_locale, format_date_locale,
+    format_number_locale,
 };
 mod locale;
 mod segmenter;

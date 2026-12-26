@@ -1437,7 +1437,22 @@ fn str_to_locale_upper(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 fn str_locale_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this_str = require_string_this(vm, this)?;
     let that = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let locales = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    let options = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     let this_h = string_handle(this_str)?;
+    if locales.is_undefined()
+        && options.is_undefined()
+        && let Some(that_h) = that.as_handle()
+        && that_h.kind() == HeapKind::String
+        && let (Some((a, a_ascii)), Some((b, b_ascii))) = (
+            vm.heap.get_string_info(this_h),
+            vm.heap.get_string_info(that_h),
+        )
+    {
+        return Ok(JsValue::from_int(
+            crate::builtins::intl::compare_default_strings(&a, a_ascii, &b, b_ascii),
+        ));
+    }
     let (that_units, that_is_ascii) = to_utf16_units_checked(vm, that)?;
     let this_lone = vm.heap.string_has_lone_surrogate(this_h);
     let that_lone = !that_is_ascii && crate::heap::has_lone_surrogate_u16(&that_units);
@@ -1452,8 +1467,6 @@ fn str_locale_compare(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     }
     let that_str = String::from_utf16_lossy(&that_units);
     let s = receiver_str_info(vm, this_str)?.0.into_owned();
-    let locales = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let options = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     crate::builtins::intl::compare_locale(vm, &s, &that_str, locales, options)
 }
 
