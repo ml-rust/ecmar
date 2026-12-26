@@ -8097,6 +8097,48 @@ impl Vm {
             f("reg_stack", v);
         }
         self.frames.visit_roots(&mut f);
+        #[cfg(feature = "jit")]
+        for frame in self.frames.iter() {
+            if let Some(proto) = self.protos.get(frame.proto_id as usize)
+                && proto.has_ic_handles
+            {
+                for call_ic in &proto.call_ics {
+                    match call_ic.target {
+                        crate::ic::CallTarget::HostMethod { callee_bits, .. }
+                        | crate::ic::CallTarget::FastHost { callee_bits, .. }
+                        | crate::ic::CallTarget::BoundFn { callee_bits, .. } => {
+                            let v = JsValue::from_bits(callee_bits);
+                            if v.as_handle().is_some() {
+                                f("active_jit_frame_ic", v);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (_, bic) in &proto.bound_call_ics {
+                    for bits in [bic.callee_bits, bic.target_bits, bic.bound_this_bits] {
+                        let v = JsValue::from_bits(bits);
+                        if v.as_handle().is_some() {
+                            f("active_jit_frame_ic", v);
+                        }
+                    }
+                    for &bits in &bic.bound_args[..bic.bound_argc.min(4) as usize] {
+                        let v = JsValue::from_bits(bits);
+                        if v.as_handle().is_some() {
+                            f("active_jit_frame_ic", v);
+                        }
+                    }
+                }
+                for (_, ic) in &proto.construct_ics {
+                    for bits in [ic.callee_bits, ic.prototype_bits] {
+                        let v = JsValue::from_bits(bits);
+                        if v.as_handle().is_some() {
+                            f("active_jit_frame_ic", v);
+                        }
+                    }
+                }
+            }
+        }
         let microtasks_iter = if include_proto_caches {
             let start = self.microtasks_scanned_prefix.min(self.microtasks.len());
             self.microtasks.range(start..)
@@ -9568,6 +9610,18 @@ impl Vm {
                     if let Some(target) = self.jit_direct_targets.get_mut(pid) {
                         *target = crate::jit::runtime::DirectCallTarget::default();
                     }
+                    let pid_u32 = pid as u32;
+                    let retired = &mut self.jit_retired_code;
+                    self.osr_unboxed_cache.retain(|&(p, _), entry| {
+                        if p == pid_u32 {
+                            if jit_active && let Some(c) = &entry.compiled {
+                                retired.push(std::sync::Arc::clone(c));
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
             }
             #[cfg(not(feature = "jit"))]

@@ -19450,54 +19450,10 @@ fn emit_call(
         let slow_blk = builder.create_block();
         builder.set_cold_block(slow_blk);
         let done_blk = builder.create_block();
-        let hit_blk = builder.create_block();
-        let dyn_check_blk = builder.create_block();
         let dyn_hit_blk = builder.create_block();
 
-        let expected_callee_v = builder.ins().iconst(types::I64, info.callee_bits as i64);
-        let callee_eq = builder
-            .ins()
-            .icmp(IntCC::Equal, callee_v, expected_callee_v);
-        builder
-            .ins()
-            .brif(callee_eq, hit_blk, &[], dyn_check_blk, &[]);
-
-        builder.switch_to_block(hit_blk);
-        let target_v = builder.ins().iconst(types::I64, info.target_bits as i64);
-        let bound_this_v = builder
-            .ins()
-            .iconst(types::I64, info.bound_this_bits as i64);
-        #[cfg(feature = "ic-check")]
-        emit_ic_check_bound_call(
-            builder,
-            state,
-            callee_v,
-            target_v,
-            bound_this_v,
-            call_ic_idx,
-            0,
-        );
-        let mut combined_args = Vec::with_capacity(usize::from(info.bound_argc) + arg_vals.len());
-        for &b in &info.bound_args[..usize::from(info.bound_argc)] {
-            combined_args.push(builder.ins().iconst(types::I64, b as i64));
-        }
-        combined_args.extend_from_slice(&arg_vals);
-        emit_direct_call_sequence(
-            builder,
-            state,
-            pc,
-            target_v,
-            bound_this_v,
-            &combined_args,
-            Some(info.target_proto_id),
-            true,
-            slow_blk,
-            done_blk,
-        )?;
-
-        // Secondary hit: refreshed `ctx.last_bound_call` handles recreated bound wrappers
-        // targeting the same JS `FunctionProto` without poisoning the IC or recompiling.
-        builder.switch_to_block(dyn_check_blk);
+        // Check `ctx.last_bound_call` (cleared on every minor and full GC in `finish_gc_sweep`)
+        // instead of baking raw weak `callee_bits`/`target_bits` immediates into machine code.
         let lb_base = offset_of!(JitContext, last_bound_call);
         let lb_callee = builder.ins().load(
             types::I64,
