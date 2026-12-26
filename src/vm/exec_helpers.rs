@@ -5557,6 +5557,10 @@ impl Vm {
                         let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = slot.as_mut() {
                             let failed = installed.is_none();
+                            // First install or initial upgrade to Tier-2 must not consume the
+                            // IC-driven Tier-2 recompile budget (which is 1 for large functions).
+                            let is_first_install =
+                                entry.compiled.is_none() || (res.optimize && !entry.optimized);
                             if let Some(new_fn) = installed {
                                 let new_bytes = new_fn.code_size();
                                 let replace_reason = if res.optimize {
@@ -5590,7 +5594,7 @@ impl Vm {
                                 if entry.compiled.is_none() {
                                     entry.disabled = true;
                                 }
-                            } else {
+                            } else if !is_first_install {
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
                             }
                             entry.compiled_ic_epoch = res.ic_epoch;
@@ -5654,6 +5658,8 @@ impl Vm {
                         let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = self.osr_boxed_cache.get_mut(&okey) {
                             let failed = installed.is_none();
+                            let is_first_install =
+                                entry.compiled.is_none() || (res.optimize && !entry.optimized);
                             if let Some(new_fn) = installed {
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
@@ -5672,7 +5678,7 @@ impl Vm {
                                 if entry.compiled.is_none() {
                                     entry.disabled = true;
                                 }
-                            } else {
+                            } else if !is_first_install {
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
                             }
                             entry.compiled_ic_epoch = res.ic_epoch;
@@ -5710,6 +5716,8 @@ impl Vm {
                         let jit_active = self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                         if let Some(entry) = self.osr_unboxed_cache.get_mut(&okey) {
                             let failed = installed.is_none();
+                            let is_first_install =
+                                entry.compiled.is_none() || (res.optimize && !entry.optimized);
                             if let Some(new_fn) = installed {
                                 Self::replace_jit_compiled(
                                     &mut entry.compiled,
@@ -5728,7 +5736,7 @@ impl Vm {
                                 if entry.compiled.is_none() {
                                     entry.disabled = true;
                                 }
-                            } else {
+                            } else if !is_first_install {
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
                             }
                             entry.compiled_ic_epoch = res.ic_epoch;
@@ -7565,6 +7573,8 @@ impl Vm {
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
                 if let Some(new_fn) = recompiled {
                     let new_bytes = new_fn.code_size();
+                    let is_first_install =
+                        entry.compiled.is_none() || (optimize && !entry.optimized);
                     Self::replace_jit_compiled(
                         &mut entry.compiled,
                         Some(new_fn),
@@ -7577,7 +7587,9 @@ impl Vm {
                         JitCodeTier::CraneliftFast
                     };
                     entry.optimized = optimize;
-                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                    if !is_first_install {
+                        entry.recompile_count = entry.recompile_count.saturating_add(1);
+                    }
                     entry.last_used_epoch = self.code_age_epoch;
                     entry.no_room_cleanup_epoch = None;
                     if self.jit_stats_enabled {
