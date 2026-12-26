@@ -5129,6 +5129,7 @@ impl Vm {
     fn collect_direct_callee_protos(
         proto: &crate::bytecode::FunctionProto,
         live_proto_ics: &[crate::ic::LiveProtoIc],
+        heap: &crate::heap::Heap,
         depth: u8,
         out: &mut Vec<(u32, u8)>,
     ) {
@@ -5160,6 +5161,27 @@ impl Vm {
                 {
                     if let Some(s_pid) = entry.setter_proto_id {
                         out.push((s_pid, next_depth));
+                    }
+                }
+            }
+        }
+        for op in proto.code.iter() {
+            if let crate::bytecode::OpCode::GetSuperPropIc { ic_idx, .. } = *op
+                && let Some(full) = proto
+                    .ics_slice()
+                    .get(ic_idx as usize)
+                    .and_then(|s| s.as_full())
+            {
+                for entry in full.proto_entries()[..full.proto_count()].iter().flatten() {
+                    if entry.getter.is_none()
+                        && entry.is_cell_valid()
+                        && let Some(val) =
+                            heap.get_object_slot(entry.holder_handle, entry.holder_slot)
+                        && let Some(fh) = val.as_handle()
+                        && fh.kind() == crate::value::HeapKind::Function
+                        && let Some(f) = heap.func(fh)
+                    {
+                        out.push((f.proto_id(), next_depth));
                     }
                 }
             }
@@ -5230,7 +5252,13 @@ impl Vm {
         let main_live_proto_ics_len = main_proto.live_proto_ics.len();
         let main = main_proto.snapshot_for_bg_jit();
         let mut worklist: Vec<(u32, u8)> = Vec::new();
-        Self::collect_direct_callee_protos(&main, &main_proto.live_proto_ics, 0, &mut worklist);
+        Self::collect_direct_callee_protos(
+            &main,
+            &main_proto.live_proto_ics,
+            &self.heap,
+            0,
+            &mut worklist,
+        );
         let mut callees: crate::fxhash::FxHashMap<
             u32,
             (crate::bytecode::FunctionProto, u32, usize, usize),
@@ -5251,7 +5279,13 @@ impl Vm {
             let live_base = Self::proto_live_ics_base(cp);
             let live_len = cp.live_proto_ics.len();
             if depth < MAX_BG_CALLEE_DEPTH {
-                Self::collect_direct_callee_protos(&snap, &cp.live_proto_ics, depth, &mut worklist);
+                Self::collect_direct_callee_protos(
+                    &snap,
+                    &cp.live_proto_ics,
+                    &self.heap,
+                    depth,
+                    &mut worklist,
+                );
             }
             callees.insert(pid, (snap, self.proto_gen(pid), live_base, live_len));
         }

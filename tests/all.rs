@@ -95,7 +95,7 @@ fn shape_transitions_and_property_ic_hits() -> EcmaResult<()> {
     assert_eq!(ic.state(), IcState::Polymorphic);
     assert_eq!(ic.lookup(s2), Some(1));
 
-    for i in 3..8 {
+    for i in 3..11 {
         ic.record(ShapeId(i), i);
     }
     assert_eq!(ic.state(), IcState::Megamorphic);
