@@ -63,7 +63,9 @@ pub use heap::{
 };
 pub use ic::{IcEntry, IcSlot, IcState, IcStats, PropertyIc};
 pub use modules::{ModuleLoader, ModuleSource};
-pub use property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
+pub use property::{
+    HostCollection, HostData, PropertyAttributes, PropertyDescriptor, PropertyKind,
+};
 pub use runtime::Realm;
 pub use shape::{Shape, ShapeId, ShapeTable, SlotAttrs};
 pub use value::{Handle, HeapKind, JsValue};

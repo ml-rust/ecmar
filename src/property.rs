@@ -155,3 +155,109 @@ pub trait HostData: 'static {
     /// Traces any embedded [`JsValue`] handles so the GC marks them reachable.
     fn trace(&self, _visitor: &mut dyn FnMut(JsValue)) {}
 }
+
+/// Web IDL legacy platform object interface for indexed and/or named host collections
+/// (for example `NodeList`, `HTMLCollection`, `NamedNodeMap`, `DOMStringMap`, `Storage`).
+///
+/// Attach an implementation to an ordinary object via [`crate::Heap::set_host_collection`],
+/// [`crate::Vm::set_host_collection`], or [`crate::Realm::set_host_collection`].
+/// Prototype methods and own expando properties continue to work normally.
+pub trait HostCollection: HostData {
+    /// Returns `true` if this collection supports indexed properties (`0..length`).
+    fn supports_indexed(&self) -> bool {
+        true
+    }
+
+    /// Returns the current indexed length of the collection.
+    fn length(
+        &self,
+        vm: &mut crate::vm::Vm,
+        this: crate::value::Handle,
+    ) -> crate::error::EcmaResult<u32>;
+
+    /// Reads the indexed property at `index`, returning `Ok(None)` if out of bounds.
+    fn get_index(
+        &self,
+        vm: &mut crate::vm::Vm,
+        this: crate::value::Handle,
+        index: u32,
+    ) -> crate::error::EcmaResult<Option<crate::value::JsValue>>;
+
+    /// Writes the indexed property at `index`.
+    ///
+    /// Returns `Ok(None)` when the collection does not support indexed assignment,
+    /// `Ok(Some(true))` on success, or `Ok(Some(false))` when the write is rejected.
+    fn set_index(
+        &self,
+        _vm: &mut crate::vm::Vm,
+        _this: crate::value::Handle,
+        _index: u32,
+        _value: crate::value::JsValue,
+    ) -> crate::error::EcmaResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// Deletes the indexed property at `index`.
+    ///
+    /// Returns `Ok(None)` when the collection does not support indexed deletion,
+    /// `Ok(Some(true))` on success, or `Ok(Some(false))` when deletion is rejected.
+    fn delete_index(
+        &self,
+        _vm: &mut crate::vm::Vm,
+        _this: crate::value::Handle,
+        _index: u32,
+    ) -> crate::error::EcmaResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// Returns `true` if this collection supports named properties.
+    fn supports_named(&self) -> bool {
+        false
+    }
+
+    /// Returns the supported named property keys in enumeration order.
+    fn supported_names(
+        &self,
+        _vm: &mut crate::vm::Vm,
+        _this: crate::value::Handle,
+    ) -> crate::error::EcmaResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Reads the named property `name`, returning `Ok(None)` if absent.
+    fn get_named(
+        &self,
+        _vm: &mut crate::vm::Vm,
+        _this: crate::value::Handle,
+        _name: &str,
+    ) -> crate::error::EcmaResult<Option<crate::value::JsValue>> {
+        Ok(None)
+    }
+
+    /// Writes the named property `name`.
+    ///
+    /// Returns `Ok(None)` when the collection does not support named assignment,
+    /// `Ok(Some(true))` on success, or `Ok(Some(false))` when the write is rejected.
+    fn set_named(
+        &self,
+        _vm: &mut crate::vm::Vm,
+        _this: crate::value::Handle,
+        _name: &str,
+        _value: crate::value::JsValue,
+    ) -> crate::error::EcmaResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// Deletes the named property `name`.
+    ///
+    /// Returns `Ok(None)` when the collection does not support named deletion,
+    /// `Ok(Some(true))` on success, or `Ok(Some(false))` when deletion is rejected.
+    fn delete_named(
+        &self,
+        _vm: &mut crate::vm::Vm,
+        _this: crate::value::Handle,
+        _name: &str,
+    ) -> crate::error::EcmaResult<Option<bool>> {
+        Ok(None)
+    }
+}

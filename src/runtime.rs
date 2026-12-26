@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::builtins::install_builtins;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::modules::ModuleLoader;
-use crate::property::{HostData, PropertyAttributes};
+use crate::property::{HostCollection, HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
 use crate::vm::{
@@ -455,6 +455,22 @@ impl Realm {
     /// Returns a typed mutable reference to the [`HostData`] attached to `obj`.
     pub fn host_data_mut<T: HostData>(&mut self, obj: Handle) -> Option<&mut T> {
         self.vm.host_data_mut::<T>(obj)
+    }
+
+    /// Attaches a [`HostCollection`] to an ordinary object and converts it to
+    /// dictionary mode so normal shape inline caches do not bypass collection hooks.
+    pub fn set_host_collection(
+        &mut self,
+        obj: Handle,
+        coll: std::rc::Rc<dyn HostCollection>,
+    ) -> EcmaResult<()> {
+        self.vm.set_host_collection(obj, coll)
+    }
+
+    /// Returns a cloned [`Rc`](std::rc::Rc) handle to the [`HostCollection`] attached to `obj`.
+    #[inline]
+    pub fn host_collection_rc(&self, obj: Handle) -> Option<std::rc::Rc<dyn HostCollection>> {
+        self.vm.host_collection_rc(obj)
     }
 
     /// Enqueues a standalone callback onto the FIFO microtask queue.

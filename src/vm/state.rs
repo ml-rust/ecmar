@@ -12,7 +12,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::heap::{CellRef, DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject};
 use crate::modules::ModuleLoader;
 use crate::parser::Parser;
-use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
+use crate::property::{HostCollection, HostData, PropertyAttributes, PropertyDescriptor};
 use crate::shape::{ShapeId, ShapeTable};
 use crate::value::{Handle, HeapKind, JsValue};
 
@@ -7160,6 +7160,24 @@ impl Vm {
     /// Returns a typed mutable reference to the [`HostData`] attached to `obj`.
     pub fn host_data_mut<T: HostData>(&mut self, obj: Handle) -> Option<&mut T> {
         self.heap.host_data_mut::<T>(obj)
+    }
+
+    /// Attaches a [`HostCollection`] to an ordinary object and converts it to
+    /// dictionary mode so normal shape inline caches do not bypass collection hooks.
+    pub fn set_host_collection(
+        &mut self,
+        obj: Handle,
+        coll: std::rc::Rc<dyn HostCollection>,
+    ) -> EcmaResult<()> {
+        self.heap
+            .convert_to_dict_for_host_collection(obj, &self.shapes);
+        self.heap.set_host_collection(obj, coll)
+    }
+
+    /// Returns a cloned [`Rc`](std::rc::Rc) handle to the [`HostCollection`] attached to `obj`.
+    #[inline]
+    pub fn host_collection_rc(&self, obj: Handle) -> Option<std::rc::Rc<dyn HostCollection>> {
+        self.heap.host_collection_rc(obj)
     }
 
     /// Enqueues a standalone callback onto the FIFO microtask queue.

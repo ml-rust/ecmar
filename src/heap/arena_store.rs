@@ -53,7 +53,7 @@ use super::{
 use crate::fxhash::FxHashMap;
 use crate::gc::header::{HEADER_WORDS, encode_word1};
 use crate::gc::{Arena, CellFlags, CellInit, Gc, GcError, GcHost, Tracer};
-use crate::property::{AccessorPair, HostData};
+use crate::property::{AccessorPair, HostCollection, HostData};
 use crate::value::{Handle, HeapKind, JsValue};
 
 /// Internal GC cell kind for out-of-line object property slot storage.
@@ -534,6 +534,8 @@ pub struct SideTables {
 
     /// Sparse embedder host data attached to ordinary objects (keyed by cell offset).
     pub host_data: FxHashMap<u32, Box<dyn HostData>>,
+    /// Sparse embedder host collections attached to ordinary objects (keyed by cell offset).
+    pub(crate) host_collections: FxHashMap<u32, std::rc::Rc<dyn HostCollection>>,
     /// Embedder internal slots, one per arena word, indexed by cell offset.
     /// `None` until the first use. A freed cell's slot reads 0.
     pub embedder_slots: Option<Box<[u64]>>,
@@ -819,6 +821,9 @@ impl SideTables {
     pub fn clear_sparse_for(&mut self, cell_offset: u32) {
         if !self.host_data.is_empty() {
             self.host_data.remove(&cell_offset);
+        }
+        if !self.host_collections.is_empty() {
+            self.host_collections.remove(&cell_offset);
         }
         if !self.dict_props.is_empty()
             && let Some(dict) = self.dict_props.remove(&cell_offset)

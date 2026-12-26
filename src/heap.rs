@@ -44,7 +44,7 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::gc::{CellFlags, CellInit, Collection, Gc, GcConfig};
 use crate::property::{
-    AccessorPair, HostData, PropertyAttributes, PropertyDescriptor, PropertyKind,
+    AccessorPair, HostCollection, HostData, PropertyAttributes, PropertyDescriptor, PropertyKind,
 };
 use crate::shape::{ShapeId, ShapeTable, SlotAttrs};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -5382,14 +5382,90 @@ impl Heap {
         Ok(())
     }
 
+    /// Attaches a [`HostCollection`] to an ordinary object and switches it to
+    /// dictionary mode so normal shape inline caches do not bypass collection hooks.
+    pub fn set_host_collection(
+        &mut self,
+        handle: Handle,
+        coll: std::rc::Rc<dyn HostCollection>,
+    ) -> EcmaResult<()> {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return Err(EcmaError::TypeError(
+                "Cannot attach host collection to non-object".into(),
+            ));
+        }
+        self.tables.host_collections.insert(cell, coll);
+        arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, true);
+        if !self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            let shape = self.gc.shape(cell);
+            if shape == 0 {
+                let dict = Box::new(DictProperties {
+                    version: 1,
+                    entries_ptr: 0,
+                    entries: Vec::new(),
+                    index: FxHashMap::default(),
+                });
+                let dict_cost = arena_store::dict_side_cost(0);
+                self.tables.dict_props.insert(cell, dict);
+                self.side_bytes = self.side_bytes.saturating_add(dict_cost);
+                self.tables.accessors.remove(&cell);
+                self.gc.set_storage(cell, 0);
+                self.gc.write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, 0);
+                arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::DICT_MODE, true);
+            }
+        }
+        self.gc.barrier(cell);
+        Ok(())
+    }
+
+    /// Converts an object cell to dictionary mode using `shapes` before attaching a
+    /// [`HostCollection`] when the object may already hold shape-mode properties.
+    pub(crate) fn convert_to_dict_for_host_collection(
+        &mut self,
+        handle: Handle,
+        shapes: &ShapeTable,
+    ) {
+        let cell = handle.index();
+        if self.is_object_cell(cell) {
+            self.convert_cell_to_dict(cell, shapes);
+        }
+    }
+
+    /// Returns a cloned [`Rc`](std::rc::Rc) handle to the [`HostCollection`] attached to `handle`.
+    #[inline]
+    pub fn host_collection_rc(&self, handle: Handle) -> Option<std::rc::Rc<dyn HostCollection>> {
+        if self.tables.host_collections.is_empty() {
+            return None;
+        }
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
+            return None;
+        }
+        self.tables.host_collections.get(&cell).cloned()
+    }
+
+    /// Returns `true` if `handle` is an ordinary object with an attached [`HostCollection`].
+    #[inline]
+    pub fn is_host_collection(&self, handle: Handle) -> bool {
+        if self.tables.host_collections.is_empty() {
+            return false;
+        }
+        let cell = handle.index();
+        self.is_object_cell(cell) && self.tables.host_collections.contains_key(&cell)
+    }
+
     /// Returns a typed reference to the object's or function's attached [`HostData`].
     pub fn host_data<T: HostData>(&self, handle: Handle) -> Option<&T> {
         let cell = handle.index();
         if !self.supports_host_data(cell) {
             return None;
         }
+        if let Some(hd) = self.tables.host_data.get(&cell) {
+            return hd.as_any().downcast_ref::<T>();
+        }
         self.tables
-            .host_data
+            .host_collections
             .get(&cell)?
             .as_any()
             .downcast_ref::<T>()

@@ -1690,6 +1690,20 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 reorder_function_intrinsic_keys(&mut keys);
                 keys
             }
+            HeapKind::Object if vm.heap.is_host_collection(h) => {
+                let raw_keys = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
+                let mut out = Vec::with_capacity(raw_keys.len());
+                for k in raw_keys {
+                    if vm
+                        .host_collection_own_descriptor_checked(h, &k)?
+                        .is_some_and(|(_, d)| d.attrs.enumerable)
+                    {
+                        out.push(k);
+                    }
+                }
+                sort_ordinary_string_keys(&mut out);
+                out
+            }
             _ => {
                 let mut keys = vm.own_keys(target);
                 append_lazy_regexp_match_keys(vm, h, &mut keys);
@@ -1768,17 +1782,32 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             if matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn) {
                 reorder_function_intrinsic_keys(&mut keys);
             }
-            vals.reserve(keys.len());
-            for k in keys {
-                if h.kind() == HeapKind::Object
-                    && !vm
-                        .heap
-                        .get_property_descriptor(h, &k, &vm.shapes)
+            if h.kind() == HeapKind::Object && vm.heap.is_host_collection(h) {
+                let raw_keys = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
+                let mut sorted = raw_keys;
+                sort_ordinary_string_keys(&mut sorted);
+                vals.reserve(sorted.len());
+                for k in sorted {
+                    if vm
+                        .host_collection_own_descriptor_checked(h, &k)?
                         .is_some_and(|(_, d)| d.attrs.enumerable)
-                {
-                    continue;
+                    {
+                        vals.push(vm.get_property(target, &k)?);
+                    }
                 }
-                vals.push(vm.get_property(target, &k)?);
+            } else {
+                vals.reserve(keys.len());
+                for k in keys {
+                    if h.kind() == HeapKind::Object
+                        && !vm
+                            .heap
+                            .get_property_descriptor(h, &k, &vm.shapes)
+                            .is_some_and(|(_, d)| d.attrs.enumerable)
+                    {
+                        continue;
+                    }
+                    vals.push(vm.get_property(target, &k)?);
+                }
             }
         }
     }
@@ -1861,23 +1890,43 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             if matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn) {
                 reorder_function_intrinsic_keys(&mut keys);
             }
-            pairs.reserve(keys.len());
-            for k in keys {
-                if h.kind() == HeapKind::Object
-                    && !vm
-                        .heap
-                        .get_property_descriptor(h, &k, &vm.shapes)
+            if h.kind() == HeapKind::Object && vm.heap.is_host_collection(h) {
+                let mut sorted = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
+                sort_ordinary_string_keys(&mut sorted);
+                pairs.reserve(sorted.len());
+                for k in sorted {
+                    if vm
+                        .host_collection_own_descriptor_checked(h, &k)?
                         .is_some_and(|(_, d)| d.attrs.enumerable)
-                {
-                    continue;
+                    {
+                        let v = vm.get_property(target, &k)?;
+                        let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
+                        let mut pair_vec = vm.heap.take_reusable_array_vec(2);
+                        pair_vec.push(kv);
+                        pair_vec.push(v);
+                        let pair = vm.heap.alloc_array(pair_vec)?;
+                        pairs.push(JsValue::from_handle(pair));
+                    }
                 }
-                let v = vm.get_property(target, &k)?;
-                let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
-                let mut pair_vec = vm.heap.take_reusable_array_vec(2);
-                pair_vec.push(kv);
-                pair_vec.push(v);
-                let pair = vm.heap.alloc_array(pair_vec)?;
-                pairs.push(JsValue::from_handle(pair));
+            } else {
+                pairs.reserve(keys.len());
+                for k in keys {
+                    if h.kind() == HeapKind::Object
+                        && !vm
+                            .heap
+                            .get_property_descriptor(h, &k, &vm.shapes)
+                            .is_some_and(|(_, d)| d.attrs.enumerable)
+                    {
+                        continue;
+                    }
+                    let v = vm.get_property(target, &k)?;
+                    let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
+                    let mut pair_vec = vm.heap.take_reusable_array_vec(2);
+                    pair_vec.push(kv);
+                    pair_vec.push(v);
+                    let pair = vm.heap.alloc_array(pair_vec)?;
+                    pairs.push(JsValue::from_handle(pair));
+                }
             }
         }
     }
@@ -2977,6 +3026,22 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     }
     let target_h = resolve_define_target(vm, target, "Object.defineProperty")?;
     if let Some(target_h) = target_h {
+        if let Some(coll) = vm.heap.host_collection_rc(target_h)
+            && coll.supports_indexed()
+            && let Some(idx) = parse_array_index_str(&key)
+        {
+            if let Some(dh) = desc.as_handle()
+                && vm.heap.get_own_property(dh, "get", &vm.shapes).is_none()
+                && vm.heap.get_own_property(dh, "set", &vm.shapes).is_none()
+                && let Some(v) = vm.heap.get_own_property(dh, "value", &vm.shapes)
+                && coll.set_index(vm, target_h, idx, v)? == Some(true)
+            {
+                return Ok(target);
+            }
+            return Err(EcmaError::TypeError(format!(
+                "Cannot define indexed property '{key}' on host collection"
+            )));
+        }
         let arr_idx = unwrap_proxy_target(vm, target)
             .filter(|h| h.kind() == HeapKind::Array)
             .and_then(|arr_h| parse_array_index_str(&key).map(|idx| (arr_h, idx)));
@@ -3478,6 +3543,9 @@ fn get_own_descriptor_for(
     }
     match target_h.kind() {
         HeapKind::Object => {
+            if vm.heap.is_host_collection(target_h) {
+                return vm.host_collection_own_descriptor_checked(target_h, key);
+            }
             if let Some(found) = vm.heap.get_property_descriptor(target_h, key, &vm.shapes) {
                 return Ok(Some(found));
             }
@@ -3977,6 +4045,12 @@ fn obj_get_own_property_names(
             .into_iter()
             .filter(|k| !Vm::is_symbol_key(k))
             .collect()
+    } else if let Some(h) = target.as_handle()
+        && vm.heap.is_host_collection(h)
+    {
+        let mut k = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
+        sort_ordinary_string_keys(&mut k);
+        k
     } else {
         all_own_string_keys(vm, target)
     };
@@ -4558,6 +4632,9 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             | HeapKind::RegExp
             | HeapKind::Function
             | HeapKind::NativeFn => {
+                if th.kind() == HeapKind::Object && vm.host_collection_prevents_extensions(th) {
+                    return Err(EcmaError::TypeError("Cannot seal host collection".into()));
+                }
                 let bag = vm.resolve_prop_target(th)?;
                 if th.kind() == HeapKind::RegExp
                     && vm
@@ -4622,6 +4699,11 @@ fn obj_prevent_extensions(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
             | HeapKind::FinalizationRegistry
             | HeapKind::Generator
             | HeapKind::Iterator => {
+                if th.kind() == HeapKind::Object && vm.host_collection_prevents_extensions(th) {
+                    return Err(EcmaError::TypeError(
+                        "Cannot prevent extensions on host collection".into(),
+                    ));
+                }
                 let bag = vm.resolve_prop_target(th)?;
                 vm.heap.prevent_extensions(bag);
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
@@ -5114,6 +5196,9 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 }
             }
             HeapKind::Object | HeapKind::RegExp | HeapKind::Function | HeapKind::NativeFn => {
+                if th.kind() == HeapKind::Object && vm.host_collection_prevents_extensions(th) {
+                    return Err(EcmaError::TypeError("Cannot freeze host collection".into()));
+                }
                 let bag = vm.resolve_prop_target(th)?;
                 if th.kind() == HeapKind::RegExp
                     && vm

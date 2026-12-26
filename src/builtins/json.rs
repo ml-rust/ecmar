@@ -832,19 +832,34 @@ fn stringify_value(
                         }
                         enum_keys
                     }
+                    _ if h.kind() == HeapKind::Object && vm.heap.is_host_collection(h) => {
+                        let raw_keys = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
+                        let mut enum_keys = Vec::with_capacity(raw_keys.len());
+                        for k in raw_keys {
+                            if vm
+                                .host_collection_own_descriptor_checked(h, &k)?
+                                .is_some_and(|(_, d)| d.attrs.enumerable)
+                            {
+                                enum_keys.push(k);
+                            }
+                        }
+                        sort_property_keys(&mut enum_keys);
+                        enum_keys
+                    }
                     _ => {
                         let mut k = vm.own_keys(val);
                         sort_property_keys(&mut k);
                         k
                     }
                 };
+                let is_host_coll = h.kind() == HeapKind::Object && vm.heap.is_host_collection(h);
                 out.push('{');
                 let child_indent = indent.repeat(depth + 1);
                 let cur_indent = indent.repeat(depth);
                 let mut first = true;
                 for k in keys {
-                    if is_proxy || matches!(replacer, Replacer::AllowList(_)) {
-                        // Proxy keys are already filtered for enumerability via [[GetOwnProperty]];
+                    if is_proxy || is_host_coll || matches!(replacer, Replacer::AllowList(_)) {
+                        // Proxy/host-collection keys are already filtered for enumerability via [[GetOwnProperty]];
                         // PropertyList keys are always read via [[Get]] (ES2026 §25.5.2.3).
                     } else if let Some((_, desc)) =
                         vm.heap.get_property_descriptor(h, &k, &vm.shapes)

@@ -488,6 +488,13 @@ fn visit_host_data<V: CellEdgeVisitor>(tables: &SideTables, cell: u32, visitor: 
             visit_js_value(visitor, EdgeDesc::HostData("host_data"), val);
         });
     }
+    if !tables.host_collections.is_empty()
+        && let Some(coll) = tables.host_collections.get(&cell)
+    {
+        coll.trace(&mut |val| {
+            visit_js_value(visitor, EdgeDesc::HostData("host_collection"), val);
+        });
+    }
 }
 
 /// Visits every outgoing edge of the cell at `cell`, shared by both GC tracing and

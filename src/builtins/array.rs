@@ -1662,7 +1662,7 @@ fn has_array_like_index_checked(vm: &mut Vm, this: JsValue, idx: usize) -> EcmaR
             return crate::builtins::proxy::proxy_has(vm, proxy_h, key_val);
         }
     }
-    Ok(vm.has_property(this, Vm::number_to_value(idx as f64)))
+    vm.has_property_checked(this, Vm::number_to_value(idx as f64))
 }
 
 #[inline]

@@ -1295,6 +1295,8 @@ struct HelperSigs {
     materialize_iter: SigRef,
     collection_iter_next: SigRef,
     concat_n: SigRef,
+    host_collection_get_index: SigRef,
+    host_collection_length: SigRef,
     #[cfg(feature = "ic-check")]
     ic_check_prop_hit: SigRef,
     #[cfg(feature = "ic-check")]
@@ -1533,6 +1535,9 @@ impl HelperSigs {
             )),
             concat_n: builder
                 .import_signature(mk(&[ptr_ty, ptr_ty, types::I32, types::I32], types::I64)),
+            host_collection_get_index: builder
+                .import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
+            host_collection_length: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             context_op: builder.import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I32)),
             make_closure: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             load_new_target: builder.import_signature(mk(&[ptr_ty], types::I64)),
@@ -12666,6 +12671,38 @@ fn emit_get_prop(
         builder.ins().jump(done_block, &[]);
 
         builder.switch_to_block(ta_miss);
+        let hc_miss = builder.create_block();
+        let (_hc_off, hc_hdr) =
+            emit_arena_kind_hdr(builder, state, obj_v, OBJECT_HANDLE_PREFIX, hc_miss);
+        let hc_flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), hc_hdr, 7);
+        let hc_bit = builder.ins().band_imm_s(
+            hc_flags,
+            i64::from(crate::gc::header::CellFlags::HAS_HOST_DATA.bits()),
+        );
+        let is_hc = builder.ins().icmp_imm_s(IntCC::NotEqual, hc_bit, 0);
+        let hc_hit = builder.create_block();
+        builder.set_cold_block(hc_hit);
+        builder.ins().brif(is_hc, hc_hit, &[], hc_miss, &[]);
+
+        builder.switch_to_block(hc_hit);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let hc_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, host_collection_length));
+        let hc_inst = builder.ins().call_indirect(
+            state.sigs.host_collection_length,
+            hc_fn,
+            &[state.ctx_ptr, obj_v],
+        );
+        let hc_val = *builder.inst_results(hc_inst).first()?;
+        state.reload_fuel(builder);
+        state.check_helper_error_flushed(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.def_var(state.tmp_i64, hc_val);
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(hc_miss);
         if ic_entries.is_empty() && !has_any_proto {
             builder.ins().jump(slow_block, &[]);
         }
@@ -16315,6 +16352,46 @@ fn emit_get_index(
         builder.def_var(state.tmp_i64, mega_val);
         builder.ins().jump(done_block, &[]);
         builder.switch_to_block(mega_miss_blk);
+
+        let hc_miss_blk = builder.create_block();
+        let (_hc_off, hc_hdr) =
+            emit_arena_kind_hdr(builder, state, obj_v, OBJECT_HANDLE_PREFIX, hc_miss_blk);
+        let hc_flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), hc_hdr, 7);
+        let hc_bit = builder.ins().band_imm_s(
+            hc_flags,
+            i64::from(crate::gc::header::CellFlags::HAS_HOST_DATA.bits()),
+        );
+        let is_hc = builder.ins().icmp_imm_s(IntCC::NotEqual, hc_bit, 0);
+        let key_is_int = state.is_int(builder, key_v);
+        let key_i32 = builder.ins().ireduce(types::I32, key_v);
+        let key_non_neg = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, key_i32, 0);
+        let hc_ok = builder.ins().band(is_hc, key_is_int);
+        let hc_ok = builder.ins().band(hc_ok, key_non_neg);
+        let hc_hit_blk = builder.create_block();
+        builder.ins().brif(hc_ok, hc_hit_blk, &[], hc_miss_blk, &[]);
+
+        builder.switch_to_block(hc_hit_blk);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let hc_fn =
+            state.load_helper_fn(builder, offset_of!(JitHelpers, host_collection_get_index));
+        let hc_inst = builder.ins().call_indirect(
+            state.sigs.host_collection_get_index,
+            hc_fn,
+            &[state.ctx_ptr, obj_v, key_i32],
+        );
+        let hc_val = *builder.inst_results(hc_inst).first()?;
+        state.reload_fuel(builder);
+        state.check_helper_error_flushed(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.def_var(state.tmp_i64, hc_val);
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(hc_miss_blk);
     }
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);

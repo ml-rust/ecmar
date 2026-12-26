@@ -624,6 +624,13 @@ impl Vm {
                     }
                     self.has_property_str_unified(obj, &key_str)
                 }
+                _ if self.heap.is_host_collection(h) => {
+                    let key_owned = key_str.into_owned();
+                    self.host_collection_has_prop_checked(h, &key_owned)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false)
+                }
                 _ => self.has_property_str_unified(obj, &key_str),
             };
         }

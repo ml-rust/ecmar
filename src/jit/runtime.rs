@@ -558,6 +558,10 @@ pub struct JitHelpers {
         extern "C" fn(*mut JitContext, u32, u64, *mut u32, *mut u64, u32) -> u32,
     /// Coerces and concatenates `count` values at `args_ptr` into a single inline, flat, or UTF-16 string.
     pub concat_n: extern "C" fn(*mut JitContext, *const u64, u32, u32) -> u64,
+    /// Reads an indexed element directly from a `HostCollection` without stringifying `idx`.
+    pub host_collection_get_index: extern "C" fn(*mut JitContext, u64, u32) -> u64,
+    /// Reads `.length` directly from a `HostCollection` when no own expando `"length"` exists.
+    pub host_collection_length: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Verifies a JIT/Baseline property IC hit against the uncached lookup.
     #[cfg(feature = "ic-check")]
     pub ic_check_prop_hit: extern "C" fn(*mut JitContext, u64, u32, u32, u32, u64, u32),
@@ -647,6 +651,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     materialize_iter: jit_materialize_iter,
     collection_iter_next: jit_collection_iter_next,
     concat_n: jit_concat_n,
+    host_collection_get_index: jit_host_collection_get_index,
+    host_collection_length: jit_host_collection_length,
     #[cfg(feature = "ic-check")]
     ic_check_prop_hit: jit_ic_check_prop_hit,
     #[cfg(feature = "ic-check")]
@@ -2271,6 +2277,65 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                 }
                 Ok(val.to_bits())
             })
+        },
+    )
+}
+
+/// Reads an indexed property directly from a `HostCollection` without stringifying `idx`
+/// or checking `Proxy`. Falls back to `Vm::get_index` when absent or unsupported.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_host_collection_get_index(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    idx: u32,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_host_collection_get_index");
+    with_ctx_vm(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, _proto_id| {
+            let obj = JsValue::from_bits(obj_bits);
+            if let Some(h) = obj.as_handle()
+                && let Some(coll) = vm.heap.host_collection_rc(h)
+                && coll.supports_indexed()
+                && let Some(val) = coll.get_index(vm, h, idx)?
+            {
+                return Ok(val.to_bits());
+            }
+            let key = if idx <= i32::MAX as u32 {
+                JsValue::from_int(idx as i32)
+            } else {
+                JsValue::from_f64(f64::from(idx))
+            };
+            Ok(vm.get_index(obj, key)?.to_bits())
+        },
+    )
+}
+
+/// Reads `.length` directly from a `HostCollection` when the object has no own expando
+/// `"length"` property. Falls back to `Vm::get_property(obj, "length")`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_host_collection_length(ctx: *mut JitContext, obj_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_host_collection_length");
+    with_ctx_vm(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, _proto_id| {
+            let obj = JsValue::from_bits(obj_bits);
+            if let Some(h) = obj.as_handle()
+                && let Some(coll) = vm.heap.host_collection_rc(h)
+                && coll.supports_indexed()
+                && vm.heap.get_own_property(h, "length", &vm.shapes).is_none()
+            {
+                let len = coll.length(vm, h)?;
+                let val = if len <= i32::MAX as u32 {
+                    JsValue::from_int(len as i32)
+                } else {
+                    JsValue::from_f64(f64::from(len))
+                };
+                return Ok(val.to_bits());
+            }
+            Ok(vm.get_property(obj, "length")?.to_bits())
         },
     )
 }
