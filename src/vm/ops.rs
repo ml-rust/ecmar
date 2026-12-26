@@ -5,6 +5,7 @@ use crate::error::{EcmaError, EcmaResult};
 use crate::heap::CellRef;
 use crate::property::{PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::value::{Handle, HeapKind, JsValue};
+use crate::vm::RealmId;
 use crate::vm::state::{ArrayPropBag, NativeCallable, SYMBOL_KEY_PREFIX, Vm, format_u64_stack};
 
 /// Hidden key in `array_props` storing logical length for sparse arrays.
@@ -2420,10 +2421,6 @@ impl Vm {
                 self.get_function_proto_property_keyed(walk_proto, obj, name, key)
             }
             HeapKind::NativeFn => {
-                let mut next_proto = self
-                    .cur_realm
-                    .function_proto
-                    .or(self.cur_realm.object_proto);
                 if let Some(id) = self.heap.native_fn(handle) {
                     let nid = id.0;
                     if name == "prototype" {
@@ -2486,16 +2483,11 @@ impl Vm {
                         };
                         return Ok(JsValue::from_int(len));
                     }
-                    if self.native_null_protos.contains(&nid) {
-                        next_proto = None;
-                    } else if let Some(cp) = self.native_protos.get(&nid).copied() {
-                        next_proto = Some(cp);
-                    }
                 }
                 if name == "prototype" {
                     return Ok(JsValue::undefined());
                 }
-                self.get_function_proto_property_keyed(next_proto, obj, name, key)
+                self.get_function_proto_property_keyed(self.callable_proto(handle), obj, name, key)
             }
         }
     }
@@ -2586,23 +2578,15 @@ impl Vm {
         Ok(val.unwrap_or_else(JsValue::undefined))
     }
 
+    /// Returns the default `[[Prototype]]` of a function without an explicit one.
+    ///
+    /// Only root realm functions leave it out: `make_closure` stores it in the others, so
+    /// that the running realm does not matter here or in JIT code.
     #[inline]
-    fn fn_default_proto(&self, is_async: bool, is_generator: bool) -> Option<Handle> {
-        if is_async && is_generator {
-            self.cur_realm
-                .async_generator_fn_proto
-                .or(self.cur_realm.function_proto)
-        } else if is_generator {
-            self.cur_realm
-                .generator_fn_proto
-                .or(self.cur_realm.function_proto)
-        } else if is_async {
-            self.cur_realm
-                .async_fn_proto
-                .or(self.cur_realm.function_proto)
-        } else {
-            self.cur_realm.function_proto
-        }
+    pub(crate) fn fn_default_proto(&self, is_async: bool, is_generator: bool) -> Option<Handle> {
+        self.realm_state(RealmId::ROOT)
+            .unwrap_or(&self.cur_realm)
+            .fn_proto_for(is_async, is_generator)
     }
 
     /// Looks up an own property on an ordinary `Object` cell without walking its prototype.
@@ -4377,12 +4361,7 @@ impl Vm {
                             return Ok(());
                         }
                     }
-                    let native_proto = self
-                        .native_protos
-                        .get(&nid)
-                        .copied()
-                        .or(self.cur_realm.function_proto)
-                        .or(self.cur_realm.object_proto);
+                    let native_proto = self.callable_proto(handle);
                     let setter_opt =
                         match bag_opt.and_then(|b| self.find_own_accessor_setter(b, name)) {
                             Some(found) => found,

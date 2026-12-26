@@ -6247,27 +6247,39 @@ impl Vm {
         }
     }
 
+    /// Returns the `[[Prototype]]` of the function or native function `h`. The default comes
+    /// from the realm of `h`, not from the running one.
+    pub(crate) fn callable_proto(&self, h: Handle) -> Option<Handle> {
+        if let Some(f) = self.heap.func(h) {
+            if f.has_null_proto() {
+                return None;
+            }
+            return f
+                .proto()
+                .or_else(|| self.fn_default_proto(f.is_async(), f.is_generator()));
+        }
+        let id = self.heap.native_fn(h)?;
+        if self.native_null_protos.contains(&id.0) {
+            return None;
+        }
+        self.native_protos.get(&id.0).copied().or_else(|| {
+            let realm = self
+                .realm_state(self.native_realm(id))
+                .unwrap_or(&self.cur_realm);
+            // `Function.prototype` itself inherits from `Object.prototype`.
+            realm
+                .function_proto
+                .filter(|&p| p != h)
+                .or(realm.object_proto)
+        })
+    }
+
     /// Returns the direct `[[Prototype]]` handle of `h`, or `None` if null or unknown.
     #[inline]
     pub(crate) fn direct_proto_of(&self, h: Handle) -> Option<Handle> {
         match h.kind() {
             HeapKind::Object => self.heap.obj(h)?.proto(),
-            HeapKind::Function => self
-                .heap
-                .func(h)
-                .and_then(|f| f.proto())
-                .or(self.cur_realm.function_proto),
-            HeapKind::NativeFn => {
-                let nid = self.heap.native_fn(h)?.0;
-                if self.native_null_protos.contains(&nid) {
-                    None
-                } else {
-                    self.native_protos
-                        .get(&nid)
-                        .copied()
-                        .or(self.cur_realm.function_proto)
-                }
-            }
+            HeapKind::Function | HeapKind::NativeFn => self.callable_proto(h),
             HeapKind::Array => self.effective_builtin_proto(h, self.cur_realm.array_proto),
             HeapKind::Map => self.effective_builtin_proto(h, self.cur_realm.map_proto),
             HeapKind::Set => self.effective_builtin_proto(h, self.cur_realm.set_proto),

@@ -120,7 +120,8 @@ pub struct JitContext {
     pub string_proto_idx: u32,
     /// Handle index of active realm's `Symbol.prototype` (`0` when unset).
     pub symbol_proto_idx: u32,
-    /// Handle index of active realm's `Function.prototype` (`0` when unset).
+    /// Handle index of the root realm's `Function.prototype` (`0` when unset), the default
+    /// prototype of functions without an explicit one.
     pub function_proto_idx: u32,
     /// Pointer to `Vm::array_props_len`.
     pub array_props_len_ptr: *const u64,
