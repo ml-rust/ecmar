@@ -2077,6 +2077,7 @@ pub extern "C" fn jit_get_prop(
                     if h.kind() == HeapKind::Object
                         && let crate::atom::PropertyKey::String(atom) = key
                         && vm.realm_of_global_this(h).is_none()
+                        && !vm.heap.is_host_collection_override(h)
                         && let Some(o) = vm.heap.obj(h)
                         && !o.is_dict()
                     {

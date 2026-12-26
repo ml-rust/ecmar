@@ -1654,6 +1654,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     }
     if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Object
+        && !vm.heap.is_host_collection(h)
         && let Some(shape) = vm.heap.obj(h).filter(|o| !o.is_dict()).map(|o| o.shape())
     {
         let keys = vm.shapes.enum_keys_arc(shape);
@@ -2094,6 +2095,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             }
         };
         if target_is_plain
+            && !vm.heap.is_host_collection(src_h)
             && let Some((src_shape, src_len)) = match vm.heap.obj(src_h) {
                 Some(sobj) if !sobj.is_dict() && sobj.shape().is_plain_public() => {
                     Some((sobj.shape(), sobj.slot_len() as usize))
@@ -3030,7 +3032,8 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
             && coll.supports_indexed()
             && let Some(idx) = parse_array_index_str(&key)
         {
-            if let Some(dh) = desc.as_handle()
+            if coll.indexed_writable()
+                && let Some(dh) = desc.as_handle()
                 && vm.heap.get_own_property(dh, "get", &vm.shapes).is_none()
                 && vm.heap.get_own_property(dh, "set", &vm.shapes).is_none()
                 && let Some(v) = vm.heap.get_own_property(dh, "value", &vm.shapes)
@@ -5305,7 +5308,8 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
             Some(Some(k)) => k,
             _ => vm.intern_string_handle_key(kh),
         };
-        let is_non_dict = vm.heap.obj(h).is_some_and(|o| !o.is_dict());
+        let is_non_dict =
+            !vm.heap.is_host_collection(h) && vm.heap.obj(h).is_some_and(|o| !o.is_dict());
         if is_non_dict
             && let crate::atom::PropertyKey::String(_atom) = prop_key
             && let Some(o) = vm.heap.obj(h)

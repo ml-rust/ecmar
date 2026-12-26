@@ -275,6 +275,12 @@ pub fn promote_inline_array(gc: &mut Gc, tables: &mut SideTables, cell: u32) -> 
     idx
 }
 
+/// Header flag on `HeapKind::Object` cells marking a [`HostCollection`] with
+/// Web IDL `[LegacyOverrideBuiltIns]`, where supported named properties win over
+/// own expando properties and inherited prototype properties.
+/// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on `Object` cells.
+pub const OBJ_FLAG_HOST_COLLECTION_OVERRIDE: CellFlags = CellFlags::HAS_ELEMENTS;
+
 /// Header flag on `HeapKind::TypedArray` cells indicating the backing buffer is writable
 /// (not detached, not resizable, no `on_before_read`, not immutable).
 /// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on typed array cells.

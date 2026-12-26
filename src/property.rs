@@ -168,6 +168,11 @@ pub trait HostCollection: HostData {
         true
     }
 
+    /// Returns `true` if indexed properties report `writable: true` and accept assignment.
+    fn indexed_writable(&self) -> bool {
+        false
+    }
+
     /// Returns the current indexed length of the collection.
     fn length(
         &self,
@@ -212,6 +217,35 @@ pub trait HostCollection: HostData {
 
     /// Returns `true` if this collection supports named properties.
     fn supports_named(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if named properties may be present on this collection.
+    ///
+    /// Indexed-only collections (for example `NodeList`) override this to `false` so
+    /// non-index property accesses bypass named lookup completely and use normal
+    /// shape/prototype inline caches.
+    fn has_named_properties(&self) -> bool {
+        true
+    }
+
+    /// Returns `true` if named properties report `writable: true` and accept assignment.
+    fn named_writable(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if named properties report `enumerable: true`.
+    ///
+    /// Collections with Web IDL `[LegacyUnenumerableNamedProperties]` (for example
+    /// `HTMLCollection`, `NamedNodeMap`, and forms) override this to `false`.
+    fn named_enumerable(&self) -> bool {
+        true
+    }
+
+    /// Returns `true` for Web IDL `[LegacyOverrideBuiltIns]` collections (for example
+    /// forms, `document`, and `DOMStringMap`), where supported named properties win
+    /// over own expando properties and inherited prototype properties.
+    fn override_builtins(&self) -> bool {
         false
     }
 

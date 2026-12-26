@@ -7571,7 +7571,8 @@ fn emit_mega_has_own_prop(
         .brif(pre_ok, check_obj_blk, &[], slow_blk, &[]);
 
     builder.switch_to_block(check_obj_blk);
-    let forbidden = crate::gc::header::CellFlags::DICT_MODE.bits();
+    let forbidden = crate::gc::header::CellFlags::DICT_MODE.bits()
+        | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
     let (_obj_cell, _obj_hdr, obj_shape) =
         emit_arena_object_hdr(builder, state, obj_v, slow_blk, forbidden);
     let (_key_cell, key_hdr) =
@@ -9099,7 +9100,9 @@ fn emit_inlined_pure_callee_inner(
                             state,
                             obj_v,
                             own_miss,
-                            crate::gc::header::CellFlags::DICT_MODE.bits(),
+                            crate::gc::header::CellFlags::DICT_MODE.bits()
+                                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE
+                                    .bits(),
                         );
                         let actual_len = builder.ins().load(
                             types::I32,
@@ -9227,7 +9230,9 @@ fn emit_inlined_pure_callee_inner(
                                         state,
                                         obj_v,
                                         slow_blk,
-                                        crate::gc::header::CellFlags::DICT_MODE.bits(),
+                                        crate::gc::header::CellFlags::DICT_MODE.bits()
+                                            | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE
+                                                .bits(),
                                     );
                                     (hdr, shape)
                                 };
@@ -9654,7 +9659,9 @@ fn emit_inlined_pure_callee_inner(
                                 state,
                                 obj_v,
                                 slow_blk,
-                                crate::gc::header::CellFlags::DICT_MODE.bits(),
+                                crate::gc::header::CellFlags::DICT_MODE.bits()
+                                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE
+                                        .bits(),
                             );
                             let r_shape_ok = builder.ins().icmp_imm_s(
                                 IntCC::Equal,
@@ -9977,7 +9984,8 @@ fn emit_inlined_pure_callee_inner(
                     let val_v = read_local(builder, val);
                     let forbidden = crate::gc::header::CellFlags::DICT_MODE.bits()
                         | crate::gc::header::CellFlags::IS_PROTOTYPE.bits()
-                        | crate::gc::header::CellFlags::FROZEN.bits();
+                        | crate::gc::header::CellFlags::FROZEN.bits()
+                        | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
                     if let Some(fact) = lookup_fact(&callee_facts, obj_v, obj)
                         && let Some(entry) = entries.iter().find(|e| e.shape == fact.shape)
                     {
@@ -12385,7 +12393,8 @@ fn emit_get_prop(
             state,
             obj_v,
             miss_block,
-            crate::gc::header::CellFlags::DICT_MODE.bits(),
+            crate::gc::header::CellFlags::DICT_MODE.bits()
+                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
         );
         let actual_len = builder.ins().load(
             types::I32,
@@ -12523,7 +12532,8 @@ fn emit_get_prop(
                 state,
                 obj_v,
                 slow_block,
-                crate::gc::header::CellFlags::DICT_MODE.bits(),
+                crate::gc::header::CellFlags::DICT_MODE.bits()
+                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
             );
             let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
             let hit_val =
@@ -12756,7 +12766,8 @@ fn emit_get_prop(
             state,
             obj_v,
             own_miss_block,
-            crate::gc::header::CellFlags::DICT_MODE.bits(),
+            crate::gc::header::CellFlags::DICT_MODE.bits()
+                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
         );
         let actual_len = builder.ins().load(
             types::I32,
@@ -12846,7 +12857,8 @@ fn emit_get_prop(
             state,
             obj_v,
             slow_block,
-            crate::gc::header::CellFlags::DICT_MODE.bits(),
+            crate::gc::header::CellFlags::DICT_MODE.bits()
+                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
         );
         let recv_proto = builder
             .ins()
@@ -13426,7 +13438,8 @@ fn emit_get_prop(
                     state,
                     obj_v,
                     slow_block,
-                    crate::gc::header::CellFlags::DICT_MODE.bits(),
+                    crate::gc::header::CellFlags::DICT_MODE.bits()
+                        | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
                 );
                 mono_recv_fact = Some(KnownObjFact {
                     shape: entry.receiver_shape,
@@ -14049,7 +14062,8 @@ fn emit_get_prop(
                 state,
                 obj_v,
                 slow_block,
-                crate::gc::header::CellFlags::DICT_MODE.bits(),
+                crate::gc::header::CellFlags::DICT_MODE.bits()
+                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
             );
             let r_shape_ok =
                 builder
@@ -14132,7 +14146,8 @@ fn emit_get_prop(
             state,
             obj_v,
             mega_miss_blk,
-            crate::gc::header::CellFlags::DICT_MODE.bits(),
+            crate::gc::header::CellFlags::DICT_MODE.bits()
+                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
         );
         let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
         let mega_val =
@@ -14584,7 +14599,8 @@ fn emit_set_prop(
             miss_block,
             crate::gc::header::CellFlags::DICT_MODE.bits()
                 | crate::gc::header::CellFlags::IS_PROTOTYPE.bits()
-                | crate::gc::header::CellFlags::FROZEN.bits(),
+                | crate::gc::header::CellFlags::FROZEN.bits()
+                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
         );
         let actual_len = builder.ins().load(
             types::I32,
@@ -14665,7 +14681,8 @@ fn emit_set_prop(
             own_miss_block,
             crate::gc::header::CellFlags::DICT_MODE.bits()
                 | crate::gc::header::CellFlags::IS_PROTOTYPE.bits()
-                | crate::gc::header::CellFlags::FROZEN.bits(),
+                | crate::gc::header::CellFlags::FROZEN.bits()
+                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
         );
         let actual_len = builder.ins().load(
             types::I32,
@@ -14882,7 +14899,8 @@ fn emit_set_prop(
             state,
             obj_v,
             slow_block,
-            crate::gc::header::CellFlags::DICT_MODE.bits(),
+            crate::gc::header::CellFlags::DICT_MODE.bits()
+                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
         );
         let recv_proto = builder
             .ins()
@@ -16375,7 +16393,8 @@ fn emit_get_index(
             state,
             obj_v,
             mega_miss_blk,
-            crate::gc::header::CellFlags::DICT_MODE.bits(),
+            crate::gc::header::CellFlags::DICT_MODE.bits()
+                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
         );
         let (_key_cell, key_hdr) =
             emit_arena_kind_hdr(builder, state, key_v, STRING_HANDLE_PREFIX, mega_miss_blk);
@@ -17263,6 +17282,7 @@ fn emit_set_index(
         let forbidden = crate::gc::header::CellFlags::DICT_MODE
             .with(crate::gc::header::CellFlags::FROZEN)
             .with(crate::gc::header::CellFlags::IS_PROTOTYPE)
+            .with(crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE)
             .bits();
         let (obj_cell, obj_hdr, obj_shape) =
             emit_arena_object_hdr(builder, state, obj_v, mega_miss_blk, forbidden);

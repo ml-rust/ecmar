@@ -49,7 +49,7 @@ use crate::property::{
 use crate::shape::{ShapeId, ShapeTable, SlotAttrs};
 use crate::value::{Handle, HeapKind, JsValue};
 
-mod arena_store;
+pub(crate) mod arena_store;
 /// Arena words of an ordinary object cell, read by JIT inline allocation.
 #[cfg(feature = "jit")]
 pub(crate) const OBJ_CELL_WORDS: u32 = arena_store::OBJ_CELL_WORDS;
@@ -5382,8 +5382,8 @@ impl Heap {
         Ok(())
     }
 
-    /// Attaches a [`HostCollection`] to an ordinary object and switches it to
-    /// dictionary mode so normal shape inline caches do not bypass collection hooks.
+    /// Attaches a [`HostCollection`] to an ordinary object while keeping it in
+    /// normal shape mode so non-overridden own and prototype inline caches stay fast.
     pub fn set_host_collection(
         &mut self,
         handle: Handle,
@@ -5395,41 +5395,17 @@ impl Heap {
                 "Cannot attach host collection to non-object".into(),
             ));
         }
+        let override_builtins = coll.override_builtins();
         self.tables.host_collections.insert(cell, coll);
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, true);
-        if !self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
-            let shape = self.gc.shape(cell);
-            if shape == 0 {
-                let dict = Box::new(DictProperties {
-                    version: 1,
-                    entries_ptr: 0,
-                    entries: Vec::new(),
-                    index: FxHashMap::default(),
-                });
-                let dict_cost = arena_store::dict_side_cost(0);
-                self.tables.dict_props.insert(cell, dict);
-                self.side_bytes = self.side_bytes.saturating_add(dict_cost);
-                self.tables.accessors.remove(&cell);
-                self.gc.set_storage(cell, 0);
-                self.gc.write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, 0);
-                arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::DICT_MODE, true);
-            }
-        }
+        arena_store::set_cell_flag(
+            &mut self.gc,
+            cell,
+            arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE,
+            override_builtins,
+        );
         self.gc.barrier(cell);
         Ok(())
-    }
-
-    /// Converts an object cell to dictionary mode using `shapes` before attaching a
-    /// [`HostCollection`] when the object may already hold shape-mode properties.
-    pub(crate) fn convert_to_dict_for_host_collection(
-        &mut self,
-        handle: Handle,
-        shapes: &ShapeTable,
-    ) {
-        let cell = handle.index();
-        if self.is_object_cell(cell) {
-            self.convert_cell_to_dict(cell, shapes);
-        }
     }
 
     /// Returns a cloned [`Rc`](std::rc::Rc) handle to the [`HostCollection`] attached to `handle`.
@@ -5453,6 +5429,17 @@ impl Heap {
         }
         let cell = handle.index();
         self.is_object_cell(cell) && self.tables.host_collections.contains_key(&cell)
+    }
+
+    /// Returns `true` if `handle` is a [`HostCollection`] with `[LegacyOverrideBuiltIns]`.
+    #[inline]
+    pub fn is_host_collection_override(&self, handle: Handle) -> bool {
+        let cell = handle.index();
+        self.is_object_cell(cell)
+            && self
+                .gc
+                .flags(cell)
+                .contains(arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE)
     }
 
     /// Returns a typed reference to the object's or function's attached [`HostData`].

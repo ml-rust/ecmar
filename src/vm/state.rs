@@ -7167,15 +7167,13 @@ impl Vm {
         self.heap.host_data_mut::<T>(obj)
     }
 
-    /// Attaches a [`HostCollection`] to an ordinary object and converts it to
-    /// dictionary mode so normal shape inline caches do not bypass collection hooks.
+    /// Attaches a [`HostCollection`] to an ordinary object while keeping it in
+    /// normal shape mode so non-overridden own and prototype inline caches stay fast.
     pub fn set_host_collection(
         &mut self,
         obj: Handle,
         coll: std::rc::Rc<dyn HostCollection>,
     ) -> EcmaResult<()> {
-        self.heap
-            .convert_to_dict_for_host_collection(obj, &self.shapes);
         self.heap.set_host_collection(obj, coll)
     }
 

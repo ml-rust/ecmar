@@ -238,23 +238,24 @@ impl Vm {
         let (Some(dh), Some(sh)) = (d.as_handle(), s.as_handle()) else {
             return Ok(());
         };
-        let plain_pair = if dh != sh {
-            match (self.heap.obj(sh), self.heap.obj(dh)) {
-                (Some(src_o), Some(dst_o))
-                    if !src_o.is_dict()
-                        && src_o.shape().is_plain_public()
-                        && !dst_o.frozen()
-                        && dst_o.extensible()
-                        && !dst_o.is_dict()
-                        && dst_o.shape().is_plain() =>
-                {
-                    Some((src_o.shape(), src_o.slot_len()))
+        let plain_pair =
+            if dh != sh && !self.heap.is_host_collection(sh) && !self.heap.is_host_collection(dh) {
+                match (self.heap.obj(sh), self.heap.obj(dh)) {
+                    (Some(src_o), Some(dst_o))
+                        if !src_o.is_dict()
+                            && src_o.shape().is_plain_public()
+                            && !dst_o.frozen()
+                            && dst_o.extensible()
+                            && !dst_o.is_dict()
+                            && dst_o.shape().is_plain() =>
+                    {
+                        Some((src_o.shape(), src_o.slot_len()))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let Some((src_shape, src_slot_len)) = plain_pair.filter(|&(_, len)| len as usize <= 8)
         else {
             return self.copy_data_properties(dh, s, &[]);
@@ -494,6 +495,7 @@ impl Vm {
     pub(super) fn op_object_keys(&mut self, o: JsValue) -> EcmaResult<JsValue> {
         if let Some(h) = o.as_handle()
             && h.kind() == HeapKind::Object
+            && !self.heap.is_host_collection(h)
             && let Some((shape, proto)) = self
                 .heap
                 .obj(h)
@@ -532,6 +534,7 @@ impl Vm {
         let ver = self.cur_realm.for_in_proto_ver;
         if let Some(obj_h) = obj.as_handle()
             && obj_h.kind() == HeapKind::Object
+            && !self.heap.is_host_collection(obj_h)
             && let Some((shape, proto)) = self
                 .heap
                 .obj(obj_h)
@@ -625,11 +628,13 @@ impl Vm {
                     self.has_property_str_unified(obj, &key_str)
                 }
                 _ if self.heap.is_host_collection(h) => {
-                    let key_owned = key_str.into_owned();
-                    self.host_collection_has_prop_checked(h, &key_owned)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false)
+                    let small = crate::vm::ops::SmallKeyName::from_str(key_str.as_ref());
+                    drop(key_str);
+                    match self.host_collection_has_prop_checked(h, small.as_str()) {
+                        Ok(Some(has)) => has,
+                        Ok(None) => self.has_property_str_unified(obj, small.as_str()),
+                        Err(_) => false,
+                    }
                 }
                 _ => self.has_property_str_unified(obj, &key_str),
             };

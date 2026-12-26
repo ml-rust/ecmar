@@ -292,6 +292,7 @@ mod x86_64_impl {
     const ARENA_FLAG_FROZEN: u32 = 1 << 1;
     const ARENA_FLAG_IS_PROTOTYPE: u32 = 1 << 2;
     const ARENA_FLAG_DICT_MODE: u32 = 1 << 3;
+    const ARENA_FLAG_HOST_COLLECTION_OVERRIDE: u32 = 1 << 5;
 
     const OFF_MATH_FLOOR: i32 = offset_of!(JitHelpers, math_floor) as i32;
     const OFF_MATH_SIN: i32 = offset_of!(JitHelpers, math_sin) as i32;
@@ -609,7 +610,10 @@ mod x86_64_impl {
         emit_guard_handle_prefix_into(a, OBJECT_HANDLE_PREFIX, &mut miss);
         emit_arena_hdr_into(a, &mut miss);
         a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
-        a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+        a.mov_ri32(
+            Reg::R10,
+            ARENA_FLAG_DICT_MODE | ARENA_FLAG_HOST_COLLECTION_OVERRIDE,
+        );
         a.and_rr32(Reg::R9, Reg::R10);
         miss.push(a.jcc_rel32(Cond::Ne));
         a.ret();
