@@ -7767,7 +7767,6 @@ impl Vm {
         let run_limit = if let Some(e) = jit_entry
             && !e.disabled
             && !e.optimized
-            && e.tier == JitCodeTier::Baseline
             && (self.sync_jit || !e.bg_pending)
         {
             let threshold =
@@ -7834,10 +7833,8 @@ impl Vm {
             if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
                 entry.fast_execs = entry.fast_execs.saturating_add(direct_runs);
                 fast_execs = entry.fast_execs;
-                check_promote = !entry.disabled
-                    && !entry.optimized
-                    && entry.tier == JitCodeTier::Baseline
-                    && (self.sync_jit || !entry.bg_pending);
+                check_promote =
+                    !entry.disabled && !entry.optimized && (self.sync_jit || !entry.bg_pending);
             }
             if direct_runs > 0
                 && self.jit_stats_enabled
@@ -7858,10 +7855,7 @@ impl Vm {
                     .get(idx)
                     .and_then(Option::as_ref)
                     .is_some_and(|e| {
-                        !e.disabled
-                            && !e.optimized
-                            && e.tier == JitCodeTier::Baseline
-                            && (self.sync_jit || !e.bg_pending)
+                        !e.disabled && !e.optimized && (self.sync_jit || !e.bg_pending)
                     });
                 if still_eligible {
                     self.update_direct_call_target(pid);
@@ -7889,10 +7883,8 @@ impl Vm {
             if let Some(Some(entry)) = self.jit_table.get_mut(pid) {
                 entry.fast_execs = entry.fast_execs.saturating_add(direct_runs);
                 fast_execs = entry.fast_execs;
-                check_promote = !entry.disabled
-                    && !entry.optimized
-                    && entry.tier == JitCodeTier::Baseline
-                    && (self.sync_jit || !entry.bg_pending);
+                check_promote =
+                    !entry.disabled && !entry.optimized && (self.sync_jit || !entry.bg_pending);
             }
             if check_promote {
                 let (has_loop, code_len) = self
