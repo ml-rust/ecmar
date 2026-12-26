@@ -282,6 +282,7 @@ mod x86_64_impl {
     const OFF_REG_COUNT: i32 = offset_of!(JitContext, reg_count) as i32;
     const OFF_ARENA_BASE: i32 = offset_of!(JitContext, arena_base) as i32;
     const OFF_ARENA_MASK: i32 = offset_of!(JitContext, arena_mask) as i32;
+    const OFF_MEGA_PROP_CACHE_PTR: i32 = offset_of!(JitContext, mega_prop_cache_ptr) as i32;
 
     const ARENA_HDR_SHAPE: i32 = 0;
     const ARENA_HDR_STATE: i32 = 5;
@@ -414,6 +415,7 @@ mod x86_64_impl {
         _mem: ExecMem,
         single_op: usize,
         get_prop: usize,
+        get_prop_mega: usize,
         set_prop: usize,
         define_own_prop: usize,
         get_index: usize,
@@ -445,6 +447,7 @@ mod x86_64_impl {
 
             let single_op = emit_shared_single_op(&mut a);
             let get_prop = emit_shared_stub_with_error_check(&mut a, OFF_GET_PROP, false);
+            let get_prop_mega = emit_shared_get_prop_mega(&mut a, get_prop);
             let set_prop = emit_shared_stub_with_error_check(&mut a, OFF_SET_PROP, true);
             let define_own_prop =
                 emit_shared_stub_with_error_check(&mut a, OFF_DEFINE_OWN_PROP, true);
@@ -470,6 +473,7 @@ mod x86_64_impl {
                 _mem: mem,
                 single_op: base + single_op,
                 get_prop: base + get_prop,
+                get_prop_mega: base + get_prop_mega,
                 set_prop: base + set_prop,
                 define_own_prop: base + define_own_prop,
                 get_index: base + get_index,
@@ -638,6 +642,115 @@ mod x86_64_impl {
         pos
     }
 
+    /// Shared `get_prop` stub that probes `JitContext::mega_prop_cache_ptr` for an own
+    /// inline data property on a non-dict, non-host-collection-override `HeapKind::Object`
+    /// before tail-jumping to the slow `get_prop` stub.
+    /// Inputs: `rsi = obj_bits`, `edx = name_idx`, `ecx = ic_idx`, `r8d = atom_plus_one`, `ebp = pc`.
+    /// Preserves `rsi`, `rdx`, `rcx`, `rbp` on the miss path.
+    fn emit_shared_get_prop_mega(a: &mut X64Asm, fallback_stub_pos: usize) -> usize {
+        const _: () = assert!(crate::vm::MEGA_PROP_CACHE_MASK == (1 << 12) - 1);
+        let pos = a.pos();
+        let mut miss = Vec::new();
+
+        a.mov_rm(Reg::R10, CTX, OFF_MEGA_PROP_CACHE_PTR);
+        a.test_rr(Reg::R10, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::E));
+
+        // Guard `obj_bits` (`rsi`) is a `HeapKind::Object` handle.
+        a.mov_rr(Reg::Rax, Reg::Rsi);
+        a.shr_ri8(Reg::Rax, 32);
+        a.cmp_ri32(Reg::Rax, OBJECT_HANDLE_PREFIX as i32);
+        miss.push(a.jcc_rel32(Cond::Ne));
+
+        // Resolve arena header into `r11` without clobbering `rsi`/`rdx`/`rcx`/`rbp`.
+        a.mov_rm(Reg::R11, CTX, OFF_ARENA_BASE);
+        a.test_rr(Reg::R11, Reg::R11);
+        miss.push(a.jcc_rel32(Cond::E));
+        a.mov_rr(Reg::Rax, Reg::Rsi);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::E));
+        a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
+        a.and_rr32(Reg::R9, Reg::Rax);
+        a.shl_ri8(Reg::R9, 3);
+        a.add_rr(Reg::R11, Reg::R9);
+
+        // Reject dict-mode and host-collection-override objects.
+        a.movzx_rm8(Reg::R9, Reg::R11, ARENA_HDR_FLAGS);
+        a.mov_ri32(
+            Reg::Rax,
+            ARENA_FLAG_DICT_MODE | ARENA_FLAG_HOST_COLLECTION_OVERRIDE,
+        );
+        a.and_rr32(Reg::R9, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::Ne));
+
+        // Load `shape_id` into `eax`; skip shape 0 (matches Cranelift `emit_mega_prop_get`).
+        a.mov_rm32(Reg::Rax, Reg::R11, ARENA_HDR_SHAPE);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::E));
+
+        // Hash `((shape_id.wrapping_mul(MEGA_PROP_HASH_MUL)) ^ atom_plus_one) & 0xfff`, scaled by 32.
+        a.mov_ri32(Reg::R9, crate::vm::MEGA_PROP_HASH_MUL);
+        a.imul_rr32(Reg::R9, Reg::Rax);
+        a.xor_rr32(Reg::R9, Reg::R8);
+        a.shl_ri8(Reg::R9, 64 - 12);
+        a.shr_ri8(Reg::R9, 64 - 12 - 5);
+        a.add_rr(Reg::R10, Reg::R9);
+
+        // Check exact `(shape_id, atom_plus_one)` match.
+        a.mov_rm32(
+            Reg::R9,
+            Reg::R10,
+            offset_of!(crate::vm::MegaPropEntry, shape_id) as i32,
+        );
+        a.cmp_rr32(Reg::R9, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::Ne));
+        a.mov_rm32(
+            Reg::R9,
+            Reg::R10,
+            offset_of!(crate::vm::MegaPropEntry, atom_plus_one) as i32,
+        );
+        a.cmp_rr32(Reg::R9, Reg::R8);
+        miss.push(a.jcc_rel32(Cond::Ne));
+
+        // Require `FLAG_OWN_DATA` and `slot_idx < INLINE_PROP_SLOTS` and `slot_idx < slot_len`.
+        a.mov_rm32(
+            Reg::Rax,
+            Reg::R10,
+            offset_of!(crate::vm::MegaPropEntry, slot_and_flags) as i32,
+        );
+        a.mov_rr(Reg::R9, Reg::Rax);
+        a.shr_ri8(Reg::R9, crate::vm::MegaPropEntry::FLAGS_SHIFT as u8);
+        a.mov_ri32(Reg::R10, crate::vm::MegaPropEntry::FLAG_OWN_DATA);
+        a.and_rr32(Reg::R9, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::E));
+
+        a.mov_ri32(Reg::R10, crate::vm::MegaPropEntry::SLOT_MASK);
+        a.and_rr32(Reg::Rax, Reg::R10);
+        a.cmp_ri32(Reg::Rax, INLINE_PROP_SLOTS as i32);
+        miss.push(a.jcc_rel32(Cond::Ae));
+
+        a.mov_rm32(Reg::R9, Reg::R11, ARENA_OBJ_SLOT_LEN);
+        a.cmp_rr32(Reg::R9, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::Be));
+
+        // Hit: load inline slot, bump `ic_hits`, set `ZF=1` (OK), and return.
+        a.shl_ri8(Reg::Rax, 3);
+        a.add_rr(Reg::R11, Reg::Rax);
+        a.mov_rm(Reg::Rax, Reg::R11, ARENA_OBJ_INLINE_SLOTS);
+        emit_inc_ctx_u64(a, OFF_IC_HITS);
+        a.xor_rr32(Reg::R9, Reg::R9);
+        a.ret();
+
+        // Miss: tail-jump to the shared `get_prop` stub with `rsi`/`rdx`/`rcx`/`rbp` intact.
+        let miss_pos = a.pos();
+        for p in miss {
+            a.patch_rel32(p, miss_pos);
+        }
+        let j_fb = a.jmp_rel32();
+        a.patch_rel32(j_fb, fallback_stub_pos);
+        pos
+    }
+
     struct BaselineEmitter {
         a: X64Asm,
         exit_ok_patches: Vec<usize>,
@@ -646,6 +759,7 @@ mod x86_64_impl {
         exit_fuel_patches: Vec<usize>,
         single_op_patches: Vec<usize>,
         get_prop_patches: Vec<usize>,
+        get_prop_mega_patches: Vec<usize>,
         set_prop_patches: Vec<usize>,
         define_own_prop_patches: Vec<usize>,
         get_index_patches: Vec<usize>,
@@ -678,6 +792,7 @@ mod x86_64_impl {
                 exit_fuel_patches: Vec::new(),
                 single_op_patches: Vec::new(),
                 get_prop_patches: Vec::new(),
+                get_prop_mega_patches: Vec::new(),
                 set_prop_patches: Vec::new(),
                 define_own_prop_patches: Vec::new(),
                 get_index_patches: Vec::new(),
@@ -768,6 +883,7 @@ mod x86_64_impl {
 
             // Shared error-unwind landing pad for all trampolines in this function.
             let has_err_tramp = !self.get_prop_patches.is_empty()
+                || !self.get_prop_mega_patches.is_empty()
                 || !self.set_prop_patches.is_empty()
                 || !self.define_own_prop_patches.is_empty()
                 || !self.get_index_patches.is_empty()
@@ -825,6 +941,8 @@ mod x86_64_impl {
 
             let p = std::mem::take(&mut self.get_prop_patches);
             self.emit_stub_trampoline_err(p, stubs.get_prop, err_unwind_pos);
+            let p = std::mem::take(&mut self.get_prop_mega_patches);
+            self.emit_stub_trampoline_err(p, stubs.get_prop_mega, err_unwind_pos);
             let p = std::mem::take(&mut self.set_prop_patches);
             self.emit_stub_trampoline_err(p, stubs.set_prop, err_unwind_pos);
             let p = std::mem::take(&mut self.define_own_prop_patches);
@@ -902,13 +1020,20 @@ mod x86_64_impl {
             obj: u16,
             name_idx: u16,
             ic_idx: u16,
+            atom_plus_one: Option<u32>,
         ) {
             self.a.mov_rm(Reg::Rsi, REGS, reg_off(obj));
             self.a.mov_ri32(Reg::Rdx, u32::from(name_idx));
             self.a.mov_ri32(Reg::Rcx, u32::from(ic_idx));
             self.a.mov_ri32(Reg::Rbp, pc);
-            let call_off = self.a.call_rel32();
-            self.get_prop_patches.push(call_off);
+            if let Some(atom_p1) = atom_plus_one {
+                self.a.mov_ri32(Reg::R8, atom_p1);
+                let call_off = self.a.call_rel32();
+                self.get_prop_mega_patches.push(call_off);
+            } else {
+                let call_off = self.a.call_rel32();
+                self.get_prop_patches.push(call_off);
+            }
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
@@ -1452,7 +1577,20 @@ mod x86_64_impl {
             for p in miss {
                 self.a.patch_rel32(p, slow_pos);
             }
-            self.emit_call_get_prop_stub(pc, dst, obj, name_idx, ic_idx);
+            let atom_plus_one = if !cfg!(feature = "ic-check") {
+                proto
+                    .const_keys
+                    .get(usize::from(name_idx))
+                    .and_then(|k| match k {
+                        Some(crate::atom::PropertyKey::String(atom)) if atom.0 < u32::MAX => {
+                            Some(atom.0 + 1)
+                        }
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            self.emit_call_get_prop_stub(pc, dst, obj, name_idx, ic_idx, atom_plus_one);
 
             if let Some(j) = j_done {
                 let done_pos = self.a.pos();

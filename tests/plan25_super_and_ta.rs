@@ -174,3 +174,92 @@ fn typed_array_u32_f64_store_inline_all_kinds() {
     let actual = eval_formatted(script, cfg, true);
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn super_fused_private_fields_reassignment_getter_and_set_proto() {
+    let script = r#"
+        class A {
+            #s = 1;
+            constructor(s) { this.#s = s; }
+            area() { return this.#s; }
+        }
+        class B extends A {
+            area() { return super.area() + 1; }
+        }
+        class C extends A {
+            area() { return super.area() + 2; }
+        }
+        class D extends B {
+            #f = 6;
+            area() { return super.area() + this.#f; }
+        }
+
+        function runOne(arr) {
+            let s = 0;
+            for (let r = 0; r < 60; r++) {
+                for (let j = 0; j < arr.length; j++) {
+                    s = (s + arr[j].area()) | 0;
+                }
+            }
+            return s;
+        }
+
+        function runThree(arr) {
+            let s = 0;
+            for (let r = 0; r < 60; r++) {
+                for (let j = 0; j < arr.length; j++) {
+                    s = (s + arr[j].area()) | 0;
+                }
+            }
+            return s;
+        }
+
+        const b = [];
+        const d = [];
+        for (let i = 0; i < 60; i++) {
+            b.push(new B(i % 25));
+            d.push(i % 3 === 0 ? new B(i % 25) : i % 3 === 1 ? new C(i % 25) : new D(i % 25));
+        }
+
+        const base1 = runOne(b);
+        const base3 = runThree(d);
+
+        // 1. Prototype method reassignment (same holder shape & validity cell)
+        A.prototype.area = function () { return 100; };
+        const reassigned1 = runOne(b);
+        const reassigned3 = runThree(d);
+
+        // 2. Replace data method with accessor getter
+        Object.defineProperty(A.prototype, "area", {
+            configurable: true,
+            get() { return () => 7; },
+        });
+        const getter1 = runOne(b);
+        const getter3 = runThree(d);
+
+        // 3. setPrototypeOf on B.prototype
+        const altProto = { area() { return 1000; } };
+        Object.setPrototypeOf(B.prototype, altProto);
+        const setProto1 = runOne(b);
+        const setProto3 = runThree(d);
+
+        [base1, base3, reassigned1, reassigned3, getter1, getter3, setProto1, setProto3].join(",");
+    "#;
+
+    let expected = eval_formatted(script, VmConfig::default(), false);
+    for cfg in [
+        VmConfig::default(),
+        VmConfig {
+            sync_jit: true,
+            ..VmConfig::default()
+        },
+        VmConfig {
+            sync_jit: true,
+            baseline_threshold: 0,
+            ..VmConfig::default()
+        },
+    ] {
+        let actual = eval_formatted(script, cfg, true);
+        assert_eq!(actual, expected);
+    }
+}
