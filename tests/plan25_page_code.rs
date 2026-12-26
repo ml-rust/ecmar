@@ -157,7 +157,7 @@ fn megamorphic_12_shapes_hits_mega_prop_cache() {
 
 #[test]
 fn page_code_workload_matches_expected_checksum() {
-    let raw = include_str!("../.agents/prep/25-repro/page-code.js");
+    let raw = include_str!("fixtures/page-code.js");
     let script = raw.replace("console.log('checksum', checksum);", "checksum;");
     assert!(
         script.contains("checksum;"),
