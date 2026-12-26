@@ -212,7 +212,12 @@ mod x86_64_impl {
     use std::sync::LazyLock;
 
     use crate::bytecode::{Constant, FunctionProto, OpCode};
-    use crate::heap::{FAST_META_ARRAY, FAST_META_TA_F32, FAST_META_TA_I32, INLINE_PROP_SLOTS};
+    use crate::heap::{
+        FAST_META_ARRAY, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16,
+        FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32,
+        FN_BOUND_THIS_OFFSET, FN_FLAG_DIRECT, FN_STATE_BOUND_THIS, FN_STATE_OFFSET,
+        FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS,
+    };
     use crate::ic::{BuiltinId, CallTarget, IcState};
     use crate::ic::{GlobalIcSlot, GlobalLexCell};
     use crate::jit::CodeArena;
@@ -223,11 +228,11 @@ mod x86_64_impl {
     };
     use crate::jit::exec_mem::ExecMem;
     use crate::jit::runtime::{
-        CONTEXT_OP_POP, CONTEXT_OP_PUSH, JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK,
-        SINGLE_OP_RETURN,
+        CONTEXT_OP_POP, CONTEXT_OP_PUSH, DirectCallTarget, JitContext, JitFrame, JitHelpers,
+        SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
     };
-    use crate::value::JsValue;
-    use crate::vm::{GlobalIcEntry, RuntimeOp};
+    use crate::value::{Handle, HeapKind, JsValue};
+    use crate::vm::{FRAME_JIT, FrameStackRaw, GlobalIcEntry, NO_CONTEXT, RuntimeOp};
 
     const MAX_BASELINE_CODE_LEN: usize = 8192;
 
@@ -243,6 +248,7 @@ mod x86_64_impl {
     const STRING_HANDLE_PREFIX: u64 = 0xfffd_0000;
     const OBJECT_HANDLE_PREFIX: u64 = 0xfffd_0001;
     const ARRAY_HANDLE_PREFIX: u64 = 0xfffd_0002;
+    const FUNCTION_HANDLE_PREFIX: u64 = 0xfffd_0003;
     const SYMBOL_HANDLE_PREFIX: u64 = 0xfffd_0008;
     const TYPED_ARRAY_HANDLE_PREFIX: u64 = 0xfffd_000a;
     const BIGINT_HANDLE_PREFIX: u64 = 0xfffd_0012;
@@ -285,6 +291,42 @@ mod x86_64_impl {
     const OFF_ARENA_BASE: i32 = offset_of!(JitContext, arena_base) as i32;
     const OFF_ARENA_MASK: i32 = offset_of!(JitContext, arena_mask) as i32;
     const OFF_MEGA_PROP_CACHE_PTR: i32 = offset_of!(JitContext, mega_prop_cache_ptr) as i32;
+    const OFF_DIRECT_TARGETS_PTR: i32 = offset_of!(JitContext, direct_targets_ptr) as i32;
+    const OFF_DIRECT_TARGETS_LEN: i32 = offset_of!(JitContext, direct_targets_len) as i32;
+    const OFF_FRAME_STACK: i32 = offset_of!(JitContext, frame_stack) as i32;
+    const OFF_REG_STACK_BASE_PTR: i32 = offset_of!(JitContext, reg_stack_base_ptr) as i32;
+    const OFF_REG_TOP_PTR: i32 = offset_of!(JitContext, reg_top_ptr) as i32;
+    const OFF_REG_STACK_CAP: i32 = offset_of!(JitContext, reg_stack_cap) as i32;
+    const OFF_NATIVE_STACK_LIMIT: i32 = offset_of!(JitContext, native_stack_limit) as i32;
+    const OFF_GLOBAL_THIS_BITS: i32 = offset_of!(JitContext, global_this_bits) as i32;
+    const OFF_FRAME_IDX: i32 = offset_of!(JitContext, frame_idx) as i32;
+    const OFF_REG_BASE: i32 = offset_of!(JitContext, reg_base) as i32;
+
+    const SIZE_DIRECT_TARGET: u32 = std::mem::size_of::<DirectCallTarget>() as u32;
+    const OFF_DT_FN_PTR: i32 = offset_of!(DirectCallTarget, fn_ptr) as i32;
+    const OFF_DT_REG_COUNT: i32 = offset_of!(DirectCallTarget, reg_count) as i32;
+    const OFF_DT_IS_STRICT: i32 = offset_of!(DirectCallTarget, is_strict) as i32;
+    const OFF_DT_HAS_REST: i32 = offset_of!(DirectCallTarget, has_rest) as i32;
+    const OFF_DT_USES_NEW_TARGET: i32 = offset_of!(DirectCallTarget, uses_new_target) as i32;
+    const OFF_DT_RUNS: i32 = offset_of!(DirectCallTarget, runs) as i32;
+    const OFF_DT_GLOBAL_ICS_PTR: i32 = offset_of!(DirectCallTarget, global_ics_ptr) as i32;
+    const OFF_DT_GLOBAL_ICS_LEN: i32 = offset_of!(DirectCallTarget, global_ics_len) as i32;
+
+    const SIZE_JIT_FRAME: u32 = std::mem::size_of::<JitFrame>() as u32;
+    const OFF_JF_PROTO_ID: i32 = offset_of!(JitFrame, proto_id) as i32;
+    const OFF_JF_FLAGS: i32 = offset_of!(JitFrame, flags) as i32;
+    const OFF_JF_ARGC: i32 = offset_of!(JitFrame, argc) as i32;
+    const OFF_JF_IP: i32 = offset_of!(JitFrame, ip) as i32;
+    const OFF_JF_REG_BASE: i32 = offset_of!(JitFrame, reg_base) as i32;
+    const OFF_JF_REG_COUNT: i32 = offset_of!(JitFrame, reg_count) as i32;
+    const OFF_JF_THIS_VAL: i32 = offset_of!(JitFrame, this_val) as i32;
+    const OFF_JF_CALLEE: i32 = offset_of!(JitFrame, callee) as i32;
+    const OFF_JF_EXTRAS: i32 = offset_of!(JitFrame, extras) as i32;
+    const OFF_JF_CONTEXT: i32 = offset_of!(JitFrame, context) as i32;
+
+    const OFF_FS_PTR: i32 = offset_of!(FrameStackRaw, ptr) as i32;
+    const OFF_FS_LEN: i32 = offset_of!(FrameStackRaw, len) as i32;
+    const OFF_FS_CAP: i32 = offset_of!(FrameStackRaw, cap) as i32;
 
     const ARENA_HDR_SHAPE: i32 = 0;
     const ARENA_HDR_STATE: i32 = 5;
@@ -326,6 +368,8 @@ mod x86_64_impl {
     const OFF_CALL: i32 = offset_of!(JitHelpers, call) as i32;
     const OFF_CALL_HOST_METHOD: i32 = offset_of!(JitHelpers, call_host_method) as i32;
     const OFF_CALL_FAST_HOST: i32 = offset_of!(JitHelpers, call_fast_host) as i32;
+    const OFF_RELEASE_FRAME_EXTRAS: i32 = offset_of!(JitHelpers, release_frame_extras) as i32;
+    const OFF_RESUME_CHILD_IN_PLACE: i32 = offset_of!(JitHelpers, resume_child_in_place) as i32;
     const OFF_TYPEOF_VAL: i32 = offset_of!(JitHelpers, typeof_val) as i32;
     const OFF_NEW_OBJECT: i32 = offset_of!(JitHelpers, new_object) as i32;
     const OFF_NEW_ARRAY: i32 = offset_of!(JitHelpers, new_array) as i32;
@@ -386,6 +430,79 @@ mod x86_64_impl {
         a.code.extend_from_slice(&[0x41, 0xFF, 0xE2]);
     }
 
+    #[inline]
+    fn emit_rex_pair(a: &mut X64Asm, w: bool, reg: Reg, rm: Reg) {
+        let rex =
+            0x40 | (u8::from(w) << 3) | (((reg as u8) >> 3) & 1) << 2 | (((rm as u8) >> 3) & 1);
+        if rex != 0x40 {
+            a.code.push(rex);
+        }
+    }
+
+    #[inline]
+    fn emit_mem_disp32_raw(a: &mut X64Asm, reg_field: u8, base: Reg, disp: i32) {
+        a.code
+            .push(0x80 | ((reg_field & 7) << 3) | ((base as u8) & 7));
+        if ((base as u8) & 7) == 4 {
+            a.code.push(0x24);
+        }
+        a.code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    /// `movsx dst_32, byte ptr [base + disp32]` (sign-extends byte to 32-bit, zero-extends to 64-bit).
+    #[inline]
+    fn emit_movsx_rm8(a: &mut X64Asm, dst: Reg, base: Reg, disp: i32) {
+        emit_rex_pair(a, false, dst, base);
+        a.code.extend_from_slice(&[0x0F, 0xBE]);
+        emit_mem_disp32_raw(a, dst as u8, base, disp);
+    }
+
+    /// `movzx dst_32, word ptr [base + disp32]` (zero-extends u16 to 64-bit).
+    #[inline]
+    fn emit_movzx_rm16(a: &mut X64Asm, dst: Reg, base: Reg, disp: i32) {
+        emit_rex_pair(a, false, dst, base);
+        a.code.extend_from_slice(&[0x0F, 0xB7]);
+        emit_mem_disp32_raw(a, dst as u8, base, disp);
+    }
+
+    /// `movsx dst_32, word ptr [base + disp32]` (sign-extends i16 to 32-bit, zero-extends to 64-bit).
+    #[inline]
+    fn emit_movsx_rm16(a: &mut X64Asm, dst: Reg, base: Reg, disp: i32) {
+        emit_rex_pair(a, false, dst, base);
+        a.code.extend_from_slice(&[0x0F, 0xBF]);
+        emit_mem_disp32_raw(a, dst as u8, base, disp);
+    }
+
+    /// `movsd dst_xmm, [base + disp32]` (scalar `f64` load).
+    #[inline]
+    fn emit_movsd_xm(a: &mut X64Asm, dst: Xmm, base: Reg, disp: i32) {
+        a.code.push(0xF2);
+        let rex = 0x40 | (((base as u8) >> 3) & 1);
+        if rex != 0x40 {
+            a.code.push(rex);
+        }
+        a.code.extend_from_slice(&[0x0F, 0x10]);
+        emit_mem_disp32_raw(a, dst as u8, base, disp);
+    }
+
+    /// `imul dst_64, src_64`.
+    #[inline]
+    fn emit_imul_rr64(a: &mut X64Asm, dst: Reg, src: Reg) {
+        emit_rex_pair(a, true, dst, src);
+        a.code.extend_from_slice(&[0x0F, 0xAF]);
+        a.code
+            .push(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
+    }
+
+    /// `mov word ptr [base + disp32], src_16`.
+    #[inline]
+    fn emit_mov_mr16(a: &mut X64Asm, base: Reg, disp: i32, src: Reg) {
+        a.code.push(0x66);
+        emit_rex_pair(a, false, src, base);
+        a.code.push(0x89);
+        emit_mem_disp32_raw(a, src as u8, base, disp);
+    }
+
     /// Guards `(Rax >> 32) == prefix`. Clobbers `R9`, `R10`.
     fn emit_guard_handle_prefix_into(a: &mut X64Asm, prefix: u64, miss: &mut Vec<usize>) {
         a.mov_rr(Reg::R9, Reg::Rax);
@@ -428,6 +545,7 @@ mod x86_64_impl {
         get_index: usize,
         set_index: usize,
         call: usize,
+        direct_call: usize,
         new_obj: usize,
         new_arr: usize,
         add_slow: usize,
@@ -450,7 +568,7 @@ mod x86_64_impl {
         }
 
         fn build() -> Option<Self> {
-            let mut a = X64Asm::with_capacity(2048);
+            let mut a = X64Asm::with_capacity(4096);
 
             let single_op = emit_shared_single_op(&mut a);
             let get_prop = emit_shared_stub_with_error_check(&mut a, OFF_GET_PROP, false);
@@ -461,6 +579,7 @@ mod x86_64_impl {
             let get_index = emit_shared_stub_with_error_check(&mut a, OFF_GET_INDEX, false);
             let set_index = emit_shared_stub_with_error_check(&mut a, OFF_SET_INDEX, true);
             let call = emit_shared_stub_with_error_check(&mut a, OFF_CALL, false);
+            let direct_call = emit_shared_direct_call(&mut a, call);
             let new_obj = emit_shared_stub_with_error_check(&mut a, OFF_NEW_OBJECT, false);
             let new_arr = emit_shared_stub_with_error_check(&mut a, OFF_NEW_ARRAY, false);
             let add_slow = emit_shared_stub_with_error_check(&mut a, OFF_ADD_SLOW, false);
@@ -486,6 +605,7 @@ mod x86_64_impl {
                 get_index: base + get_index,
                 set_index: base + set_index,
                 call: base + call,
+                direct_call: base + direct_call,
                 new_obj: base + new_obj,
                 new_arr: base + new_arr,
                 add_slow: base + add_slow,
@@ -545,6 +665,435 @@ mod x86_64_impl {
         // `lea` does not modify RFLAGS, preserving ZF for the caller's branch.
         a.lea_rm(Reg::Rsp, Reg::Rsp, 8);
         a.ret();
+        pos
+    }
+
+    /// Shared direct native-to-native call stub for `CallTarget::JsProto` / `PolyJs`.
+    ///
+    /// Entry contract (matches `stubs.call`):
+    /// - `CTX` (`rbx`) = `*mut JitContext`, `rsp % 16 == 8`
+    /// - `rsi` = `callee_bits`, `rdx` = `this_bits`, `rcx` = `args_ptr`,
+    ///   `r8d` = `argc` (`<= 8`), `r9d` = `call_ic_idx`, `ebp` = `pc`.
+    ///
+    /// Return contract: `rax` = result bits, `ZF = 1` (OK) / `ZF = 0` (error with `RESUME_PC = ebp`),
+    /// cached pointers (`REGS`, `FAST_META`, `INLINE_SLOTS`, `FUEL`) reloaded.
+    /// On any guard miss, tail-jumps straight to `fallback_call_stub_pos` with all inputs untouched.
+    fn emit_shared_direct_call(a: &mut X64Asm, fallback_call_stub_pos: usize) -> usize {
+        let pos = a.pos();
+        let mut miss = Vec::new();
+
+        // 1. Guard callee is a Function handle.
+        a.mov_rr(Reg::Rax, Reg::Rsi);
+        a.shr_ri8(Reg::Rax, 32);
+        a.mov_ri32(Reg::R10, FUNCTION_HANDLE_PREFIX as u32);
+        a.cmp_rr(Reg::Rax, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::Ne));
+
+        // 2. Resolve arena header `rdi = fn_hdr`.
+        a.mov_rm(Reg::Rdi, CTX, OFF_ARENA_BASE);
+        a.test_rr(Reg::Rdi, Reg::Rdi);
+        miss.push(a.jcc_rel32(Cond::E));
+        a.mov_ri32(Reg::R10, u32::MAX);
+        a.mov_rr(Reg::Rax, Reg::Rsi);
+        a.and_rr(Reg::Rax, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::E));
+        a.mov_rm32(Reg::R10, CTX, OFF_ARENA_MASK);
+        a.and_rr(Reg::Rax, Reg::R10);
+        a.shl_ri8(Reg::Rax, 3);
+        a.add_rr(Reg::Rdi, Reg::Rax);
+
+        // 3. Guard `FN_FLAG_DIRECT` is set.
+        a.movzx_rm8(Reg::Rax, Reg::Rdi, ARENA_HDR_FLAGS);
+        a.mov_ri32(Reg::R10, u32::from(FN_FLAG_DIRECT.bits()));
+        a.test_rr32(Reg::Rax, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::E));
+
+        // 4. Guard `fn_realm_idx == ctx.realm_index`.
+        a.mov_rm32(Reg::Rax, Reg::Rdi, FN_STATE_OFFSET);
+        a.shr_ri8(Reg::Rax, FN_STATE_REALM_SHIFT as u8);
+        a.mov_rm32(Reg::R10, CTX, OFF_REALM_INDEX);
+        a.cmp_rr32(Reg::Rax, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::Ne));
+
+        // 5. Guard `actual_proto_id < direct_targets_len` and load `r10 = target_ptr`.
+        a.mov_rm32(Reg::Rax, Reg::Rdi, ARENA_HDR_SHAPE);
+        a.mov_rm(Reg::R10, CTX, OFF_DIRECT_TARGETS_LEN);
+        a.cmp_rr(Reg::Rax, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::Ae));
+        a.mov_rm(Reg::R10, CTX, OFF_DIRECT_TARGETS_PTR);
+        a.test_rr(Reg::R10, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::E));
+        a.mov_ri32(Reg::R11, SIZE_DIRECT_TARGET);
+        emit_imul_rr64(a, Reg::Rax, Reg::R11);
+        a.add_rr(Reg::R10, Reg::Rax);
+
+        // 6. Guard `fn_ptr != 0`, `has_rest == 0` (also excludes unescaped args), `uses_new_target == 0`.
+        a.mov_rm(Reg::Rax, Reg::R10, OFF_DT_FN_PTR);
+        a.test_rr(Reg::Rax, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::E));
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_HAS_REST);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::Ne));
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_USES_NEW_TARGET);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::Ne));
+
+        // 7. Guard `is_strict || valid_this` (null/undefined/object/function/array).
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_IS_STRICT);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        let j_this_ok_strict = a.jcc_rel32(Cond::Ne);
+        a.mov_ri64(Reg::R11, TAG_UNDEFINED);
+        a.cmp_rr(Reg::Rdx, Reg::R11);
+        let j_this_ok_undef = a.jcc_rel32(Cond::E);
+        a.mov_ri64(Reg::R11, TAG_NULL);
+        a.cmp_rr(Reg::Rdx, Reg::R11);
+        let j_this_ok_null = a.jcc_rel32(Cond::E);
+        a.mov_rr(Reg::Rax, Reg::Rdx);
+        a.shr_ri8(Reg::Rax, 32);
+        a.mov_ri32(Reg::R11, OBJECT_HANDLE_PREFIX as u32);
+        a.cmp_rr32(Reg::Rax, Reg::R11);
+        let j_this_ok_obj = a.jcc_rel32(Cond::E);
+        a.mov_ri32(Reg::R11, FUNCTION_HANDLE_PREFIX as u32);
+        a.cmp_rr32(Reg::Rax, Reg::R11);
+        let j_this_ok_fn = a.jcc_rel32(Cond::E);
+        a.mov_ri32(Reg::R11, ARRAY_HANDLE_PREFIX as u32);
+        a.cmp_rr32(Reg::Rax, Reg::R11);
+        miss.push(a.jcc_rel32(Cond::Ne));
+        let this_ok_pos = a.pos();
+        a.patch_rel32(j_this_ok_strict, this_ok_pos);
+        a.patch_rel32(j_this_ok_undef, this_ok_pos);
+        a.patch_rel32(j_this_ok_null, this_ok_pos);
+        a.patch_rel32(j_this_ok_obj, this_ok_pos);
+        a.patch_rel32(j_this_ok_fn, this_ok_pos);
+
+        // 8. Guard `frame_stack != null`, `frames.len < frames.cap`, and `rsp >= native_stack_limit`.
+        a.mov_rm(Reg::R11, CTX, OFF_FRAME_STACK);
+        a.test_rr(Reg::R11, Reg::R11);
+        miss.push(a.jcc_rel32(Cond::E));
+        a.mov_rm(Reg::Rax, Reg::R11, OFF_FS_LEN);
+        a.mov_rm(Reg::R11, Reg::R11, OFF_FS_CAP);
+        a.cmp_rr(Reg::Rax, Reg::R11);
+        miss.push(a.jcc_rel32(Cond::Ae));
+        a.mov_rm(Reg::Rax, CTX, OFF_NATIVE_STACK_LIMIT);
+        a.cmp_rr(Reg::Rsp, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::B));
+
+        // 9. Guard `argc <= target_reg_count` and `caller_top + target_reg_count <= reg_stack_cap` (no wrap).
+        a.mov_rm(Reg::R11, CTX, OFF_REG_TOP_PTR);
+        a.mov_rm(Reg::R11, Reg::R11, 0);
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_REG_COUNT);
+        a.cmp_rr32(Reg::R8, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::A));
+        a.add_rr(Reg::Rax, Reg::R11);
+        miss.push(a.jcc_rel32(Cond::B));
+        a.mov_rm(Reg::R11, CTX, OFF_REG_STACK_CAP);
+        a.cmp_rr(Reg::Rax, Reg::R11);
+        miss.push(a.jcc_rel32(Cond::A));
+
+        // 10. Guard `FUEL != 0`.
+        a.test_rr(FUEL, FUEL);
+        miss.push(a.jcc_rel32(Cond::E));
+
+        // All guards passed; allocate 16-byte-aligned scratch frame (entry rsp%16==8, sub 136 -> rsp%16==0).
+        a.sub_ri64(Reg::Rsp, 136);
+
+        // Save caller context fields in [rsp + 0..128].
+        a.mov_rm(Reg::R11, CTX, OFF_FRAME_STACK);
+        a.mov_mr(Reg::Rsp, 112, Reg::R11);
+        a.mov_rm(Reg::Rax, Reg::R11, OFF_FS_LEN);
+        a.mov_mr(Reg::Rsp, 0, Reg::Rax);
+        a.mov_ri32(Reg::R11, SIZE_JIT_FRAME);
+        emit_imul_rr64(a, Reg::Rax, Reg::R11);
+        a.mov_mr(Reg::Rsp, 80, Reg::Rax);
+
+        a.mov_rm(Reg::R11, CTX, OFF_REG_TOP_PTR);
+        a.mov_mr(Reg::Rsp, 120, Reg::R11);
+        a.mov_rm(Reg::Rax, Reg::R11, 0);
+        a.mov_mr(Reg::Rsp, 8, Reg::Rax);
+
+        a.mov_rm32(Reg::Rax, CTX, OFF_PROTO_ID);
+        a.mov_mr(Reg::Rsp, 16, Reg::Rax);
+        a.mov_rm(Reg::Rax, CTX, OFF_REG_COUNT);
+        a.mov_mr(Reg::Rsp, 24, Reg::Rax);
+        a.mov_rm(Reg::Rax, CTX, OFF_FRAME_IDX);
+        a.mov_mr(Reg::Rsp, 32, Reg::Rax);
+        a.mov_rm(Reg::Rax, CTX, OFF_CONTEXT_BITS);
+        a.mov_mr(Reg::Rsp, 40, Reg::Rax);
+        a.mov_rm(Reg::Rax, CTX, OFF_THIS_BITS);
+        a.mov_mr(Reg::Rsp, 48, Reg::Rax);
+        a.mov_rm(Reg::Rax, CTX, OFF_REG_BASE);
+        a.mov_mr(Reg::Rsp, 56, Reg::Rax);
+        a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_PTR);
+        a.mov_mr(Reg::Rsp, 64, Reg::Rax);
+        a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_LEN);
+        a.mov_mr(Reg::Rsp, 72, Reg::Rax);
+        a.mov_mr(Reg::Rsp, 88, Reg::Rbp);
+
+        a.mov_rm(Reg::Rax, Reg::R10, OFF_DT_FN_PTR);
+        a.mov_mr(Reg::Rsp, 96, Reg::Rax);
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_REG_COUNT);
+        a.mov_mr(Reg::Rsp, 104, Reg::Rax);
+
+        // Coerce `this` (`rdx`) for sloppy mode null/undefined, then apply `FN_STATE_BOUND_THIS`.
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_IS_STRICT);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        let j_no_coerce = a.jcc_rel32(Cond::Ne);
+        a.mov_ri64(Reg::R11, TAG_UNDEFINED);
+        a.cmp_rr(Reg::Rdx, Reg::R11);
+        let j_do_coerce1 = a.jcc_rel32(Cond::E);
+        a.mov_ri64(Reg::R11, TAG_NULL);
+        a.cmp_rr(Reg::Rdx, Reg::R11);
+        let j_no_coerce2 = a.jcc_rel32(Cond::Ne);
+        let coerce_pos = a.pos();
+        a.patch_rel32(j_do_coerce1, coerce_pos);
+        a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_THIS_BITS);
+        a.mov_ri64(Reg::R11, TAG_UNDEFINED);
+        a.cmp_rr(Reg::Rax, Reg::R11);
+        let j_no_coerce3 = a.jcc_rel32(Cond::E);
+        a.mov_rr(Reg::Rdx, Reg::Rax);
+        let after_coerce_pos = a.pos();
+        a.patch_rel32(j_no_coerce, after_coerce_pos);
+        a.patch_rel32(j_no_coerce2, after_coerce_pos);
+        a.patch_rel32(j_no_coerce3, after_coerce_pos);
+
+        a.mov_rm32(Reg::Rax, Reg::Rdi, FN_STATE_OFFSET);
+        a.mov_ri32(Reg::R11, FN_STATE_BOUND_THIS);
+        a.test_rr32(Reg::Rax, Reg::R11);
+        let j_no_bound = a.jcc_rel32(Cond::E);
+        a.mov_rm(Reg::Rdx, Reg::Rdi, FN_BOUND_THIS_OFFSET);
+        let after_bound_pos = a.pos();
+        a.patch_rel32(j_no_bound, after_bound_pos);
+
+        // Compute `frame_context` (r9d) and `child_context_bits` (rbp).
+        let ctx_tag = JsValue::from_handle(Handle::new(HeapKind::Context, 0)).to_bits();
+        a.mov_rm32(Reg::Rax, Reg::Rdi, ARENA_HDR_STORAGE);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        let j_no_ctx = a.jcc_rel32(Cond::E);
+        a.mov_rr(Reg::R9, Reg::Rax);
+        a.mov_ri64(Reg::R11, ctx_tag);
+        a.or_rr(Reg::Rax, Reg::R11);
+        a.mov_rr(Reg::Rbp, Reg::Rax);
+        let j_ctx_done = a.jmp_rel32();
+        let no_ctx_pos = a.pos();
+        a.patch_rel32(j_no_ctx, no_ctx_pos);
+        a.mov_ri32(Reg::R9, NO_CONTEXT);
+        a.xor_rr32(Reg::Rbp, Reg::Rbp);
+        let ctx_done_pos = a.pos();
+        a.patch_rel32(j_ctx_done, ctx_done_pos);
+
+        // Write `JitFrame` at `frame_stack.ptr + jf_off` using `r11`.
+        a.mov_rm(Reg::R11, Reg::Rsp, 112);
+        a.mov_rm(Reg::R11, Reg::R11, OFF_FS_PTR);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 80);
+        a.add_rr(Reg::R11, Reg::Rax);
+        a.mov_rm32(Reg::Rax, Reg::Rdi, ARENA_HDR_SHAPE);
+        a.mov_mr32(Reg::R11, OFF_JF_PROTO_ID, Reg::Rax);
+        a.mov_ri32(Reg::Rax, u32::from(FRAME_JIT));
+        emit_mov_mr16(a, Reg::R11, OFF_JF_FLAGS, Reg::Rax);
+        emit_mov_mr16(a, Reg::R11, OFF_JF_ARGC, Reg::R8);
+        a.xor_rr32(Reg::Rax, Reg::Rax);
+        a.mov_mr(Reg::R11, OFF_JF_IP, Reg::Rax);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 8);
+        a.mov_mr(Reg::R11, OFF_JF_REG_BASE, Reg::Rax);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 104);
+        a.mov_mr(Reg::R11, OFF_JF_REG_COUNT, Reg::Rax);
+        a.mov_mr(Reg::R11, OFF_JF_THIS_VAL, Reg::Rdx);
+        a.mov_mr(Reg::R11, OFF_JF_CALLEE, Reg::Rsi);
+        a.mov_ri32(Reg::Rax, u32::MAX);
+        a.mov_mr32(Reg::R11, OFF_JF_EXTRAS, Reg::Rax);
+        a.mov_mr32(Reg::R11, OFF_JF_CONTEXT, Reg::R9);
+
+        // Bump `frame_stack.len` and `*reg_top_ptr` and `target.runs`.
+        a.mov_rm(Reg::R11, Reg::Rsp, 112);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 0);
+        a.add_ri64(Reg::Rax, 1);
+        a.mov_mr(Reg::R11, OFF_FS_LEN, Reg::Rax);
+
+        a.mov_rm(Reg::R11, Reg::Rsp, 120);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 8);
+        a.mov_rm(Reg::R9, Reg::Rsp, 104);
+        a.add_rr(Reg::Rax, Reg::R9);
+        a.mov_mr(Reg::R11, 0, Reg::Rax);
+
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_RUNS);
+        a.add_ri32(Reg::Rax, 1);
+        a.mov_mr32(Reg::R10, OFF_DT_RUNS, Reg::Rax);
+
+        // Decrement fuel and update callee fields in `ctx`.
+        a.sub_ri64(FUEL, 1);
+        a.mov_mr(CTX, OFF_FUEL, FUEL);
+        a.mov_ri64(Reg::Rax, u64::MAX);
+        a.mov_mr(CTX, OFF_FRAME_IDX, Reg::Rax);
+        a.mov_mr(CTX, OFF_CONTEXT_BITS, Reg::Rbp);
+        a.mov_mr(CTX, OFF_THIS_BITS, Reg::Rdx);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 8);
+        a.mov_mr(CTX, OFF_REG_BASE, Reg::Rax);
+        a.mov_rm(Reg::R9, Reg::R10, OFF_DT_GLOBAL_ICS_PTR);
+        a.mov_mr(CTX, OFF_GLOBAL_ICS_PTR, Reg::R9);
+        a.mov_rm(Reg::R9, Reg::R10, OFF_DT_GLOBAL_ICS_LEN);
+        a.mov_mr(CTX, OFF_GLOBAL_ICS_LEN, Reg::R9);
+
+        // Compute `callee_regs_ptr` (rdi) = `reg_stack_base_ptr + caller_top * 8`.
+        a.mov_rm(Reg::Rdi, CTX, OFF_REG_STACK_BASE_PTR);
+        a.shl_ri8(Reg::Rax, 3);
+        a.add_rr(Reg::Rdi, Reg::Rax);
+        a.mov_mr(CTX, OFF_REGS_PTR, Reg::Rdi);
+
+        // Copy `argc` (`r8`) qwords from `args_ptr` (`rcx`) to `callee_regs_ptr` (`rdi`).
+        a.xor_rr32(Reg::R9, Reg::R9);
+        let copy_hdr = a.pos();
+        a.cmp_rr(Reg::R9, Reg::R8);
+        let j_copy_done = a.jcc_rel32(Cond::Ae);
+        a.mov_rm(Reg::Rax, Reg::Rcx, 0);
+        a.mov_mr(Reg::Rdi, 0, Reg::Rax);
+        a.add_ri64(Reg::Rcx, 8);
+        a.add_ri64(Reg::Rdi, 8);
+        a.add_ri64(Reg::R9, 1);
+        let j_copy_loop = a.jmp_rel32();
+        a.patch_rel32(j_copy_loop, copy_hdr);
+        let copy_done_pos = a.pos();
+        a.patch_rel32(j_copy_done, copy_done_pos);
+
+        // Fill remaining `[argc..target_reg_count]` slots with `TAG_UNDEFINED`.
+        a.mov_rm(Reg::R8, Reg::Rsp, 104);
+        a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
+        let fill_hdr = a.pos();
+        a.cmp_rr(Reg::R9, Reg::R8);
+        let j_fill_done = a.jcc_rel32(Cond::Ae);
+        a.mov_mr(Reg::Rdi, 0, Reg::Rax);
+        a.add_ri64(Reg::Rdi, 8);
+        a.add_ri64(Reg::R9, 1);
+        let j_fill_loop = a.jmp_rel32();
+        a.patch_rel32(j_fill_loop, fill_hdr);
+        let fill_done_pos = a.pos();
+        a.patch_rel32(j_fill_done, fill_done_pos);
+
+        // Call callee entry `fn_ptr(ctx)`.
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 96);
+        a.call_r(Reg::Rax);
+
+        // Check `status == JIT_STATUS_OK_INT`.
+        a.cmp_ri32(Reg::Rax, JIT_STATUS_OK_INT);
+        let j_resume = a.jcc_rel32(Cond::Ne);
+
+        // OK fast path: release frame extras if allocated.
+        a.mov_rm(Reg::R11, Reg::Rsp, 112);
+        a.mov_rm(Reg::R11, Reg::R11, OFF_FS_PTR);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 80);
+        a.add_rr(Reg::R11, Reg::Rcx);
+        a.mov_rm32(Reg::Rcx, Reg::R11, OFF_JF_EXTRAS);
+        a.cmp_ri32(Reg::Rcx, u32::MAX as i32);
+        let j_no_extras = a.jcc_rel32(Cond::E);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rsi, Reg::Rsp, 0);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, OFF_RELEASE_FRAME_EXTRAS);
+        a.call_r(Reg::Rax);
+        let no_extras_pos = a.pos();
+        a.patch_rel32(j_no_extras, no_extras_pos);
+
+        // Pop frame and restore caller `ctx` fields.
+        a.mov_rm(Reg::R11, Reg::Rsp, 112);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 0);
+        a.mov_mr(Reg::R11, OFF_FS_LEN, Reg::Rcx);
+        a.mov_rm(Reg::R11, Reg::Rsp, 120);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 8);
+        a.mov_mr(Reg::R11, 0, Reg::Rcx);
+
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 16);
+        a.mov_mr32(CTX, OFF_PROTO_ID, Reg::Rcx);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 24);
+        a.mov_mr(CTX, OFF_REG_COUNT, Reg::Rcx);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 32);
+        a.mov_mr(CTX, OFF_FRAME_IDX, Reg::Rcx);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 40);
+        a.mov_mr(CTX, OFF_CONTEXT_BITS, Reg::Rcx);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 48);
+        a.mov_mr(CTX, OFF_THIS_BITS, Reg::Rcx);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 56);
+        a.mov_mr(CTX, OFF_REG_BASE, Reg::Rcx);
+        a.mov_rm(Reg::Rdx, Reg::Rsp, 64);
+        a.mov_mr(CTX, OFF_GLOBAL_ICS_PTR, Reg::Rdx);
+        a.mov_rm(Reg::Rdx, Reg::Rsp, 72);
+        a.mov_mr(CTX, OFF_GLOBAL_ICS_LEN, Reg::Rdx);
+
+        // Recompute `ctx.regs_ptr` from live `reg_stack_base_ptr` + `caller_reg_base * 8`.
+        a.mov_rm(Reg::Rdx, CTX, OFF_REG_STACK_BASE_PTR);
+        a.shl_ri8(Reg::Rcx, 3);
+        a.add_rr(Reg::Rdx, Reg::Rcx);
+        a.mov_mr(CTX, OFF_REGS_PTR, Reg::Rdx);
+
+        reload_cached_ptrs(a);
+        a.mov_rm(Reg::Rax, CTX, OFF_OUT_BITS);
+        a.mov_rm(Reg::Rbp, Reg::Rsp, 88);
+        a.xor_rr32(Reg::Rcx, Reg::Rcx); // ZF = 1 (OK)
+        a.lea_rm(Reg::Rsp, Reg::Rsp, 136);
+        a.ret();
+
+        // Non-OK slow path: capture child identity, restore caller ctx, call `resume_child_in_place`.
+        let resume_pos = a.pos();
+        a.patch_rel32(j_resume, resume_pos);
+        a.mov_rr(Reg::Rsi, Reg::Rax); // status
+        a.mov_rm32(Reg::Rdx, CTX, OFF_PROTO_ID); // child_proto_id
+        a.mov_rm(Reg::Rcx, CTX, OFF_REG_BASE); // child_reg_base
+        a.mov_rm32(Reg::R8, CTX, OFF_REG_COUNT); // child_reg_count
+        a.mov_rm(Reg::R9, CTX, OFF_THIS_BITS); // child_this_bits
+
+        a.mov_rm(Reg::R11, Reg::Rsp, 16);
+        a.mov_mr32(CTX, OFF_PROTO_ID, Reg::R11);
+        a.mov_rm(Reg::R11, Reg::Rsp, 24);
+        a.mov_mr(CTX, OFF_REG_COUNT, Reg::R11);
+        a.mov_rm(Reg::R11, Reg::Rsp, 32);
+        a.mov_mr(CTX, OFF_FRAME_IDX, Reg::R11);
+        a.mov_rm(Reg::R11, Reg::Rsp, 40);
+        a.mov_mr(CTX, OFF_CONTEXT_BITS, Reg::R11);
+        a.mov_rm(Reg::R11, Reg::Rsp, 48);
+        a.mov_mr(CTX, OFF_THIS_BITS, Reg::R11);
+        a.mov_rm(Reg::R11, Reg::Rsp, 56);
+        a.mov_mr(CTX, OFF_REG_BASE, Reg::R11);
+        a.mov_rm(Reg::R11, Reg::Rsp, 64);
+        a.mov_mr(CTX, OFF_GLOBAL_ICS_PTR, Reg::R11);
+        a.mov_rm(Reg::R11, Reg::Rsp, 72);
+        a.mov_mr(CTX, OFF_GLOBAL_ICS_LEN, Reg::R11);
+
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, OFF_RESUME_CHILD_IN_PLACE);
+        a.call_r(Reg::Rax);
+
+        // Pop frame and recompute `ctx.regs_ptr` after resume helper.
+        a.mov_rm(Reg::R11, Reg::Rsp, 112);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 0);
+        a.mov_mr(Reg::R11, OFF_FS_LEN, Reg::Rcx);
+        a.mov_rm(Reg::R11, Reg::Rsp, 120);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 8);
+        a.mov_mr(Reg::R11, 0, Reg::Rcx);
+
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 56);
+        a.mov_rm(Reg::Rdx, CTX, OFF_REG_STACK_BASE_PTR);
+        a.shl_ri8(Reg::Rcx, 3);
+        a.add_rr(Reg::Rdx, Reg::Rcx);
+        a.mov_mr(CTX, OFF_REGS_PTR, Reg::Rdx);
+
+        reload_cached_ptrs(a);
+        a.mov_rm(Reg::Rbp, Reg::Rsp, 88);
+        a.mov_rm32(Reg::Rcx, CTX, OFF_HAS_ERROR);
+        a.test_rr32(Reg::Rcx, Reg::Rcx);
+        let j_res_ok = a.jcc_rel32(Cond::E);
+        a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rbp);
+        let res_ok_pos = a.pos();
+        a.patch_rel32(j_res_ok, res_ok_pos);
+        a.lea_rm(Reg::Rsp, Reg::Rsp, 136);
+        a.ret();
+
+        // Guard miss: tail-jump to `stubs.call` with all caller inputs untouched.
+        let miss_pos = a.pos();
+        for p in miss {
+            a.patch_rel32(p, miss_pos);
+        }
+        let j_fb = a.jmp_rel32();
+        a.patch_rel32(j_fb, fallback_call_stub_pos);
         pos
     }
 
@@ -772,6 +1321,7 @@ mod x86_64_impl {
         get_index_patches: Vec<usize>,
         set_index_patches: Vec<usize>,
         call_patches: Vec<usize>,
+        direct_call_patches: Vec<usize>,
         new_obj_patches: Vec<usize>,
         new_arr_patches: Vec<usize>,
         write_barrier_patches: Vec<usize>,
@@ -805,6 +1355,7 @@ mod x86_64_impl {
                 get_index_patches: Vec::new(),
                 set_index_patches: Vec::new(),
                 call_patches: Vec::new(),
+                direct_call_patches: Vec::new(),
                 new_obj_patches: Vec::new(),
                 new_arr_patches: Vec::new(),
                 write_barrier_patches: Vec::new(),
@@ -896,6 +1447,7 @@ mod x86_64_impl {
                 || !self.get_index_patches.is_empty()
                 || !self.set_index_patches.is_empty()
                 || !self.call_patches.is_empty()
+                || !self.direct_call_patches.is_empty()
                 || !self.new_obj_patches.is_empty()
                 || !self.new_arr_patches.is_empty()
                 || !self.add_slow_patches.is_empty()
@@ -960,6 +1512,8 @@ mod x86_64_impl {
             self.emit_stub_trampoline_err(p, stubs.set_index, err_unwind_pos);
             let p = std::mem::take(&mut self.call_patches);
             self.emit_stub_trampoline_err(p, stubs.call, err_unwind_pos);
+            let p = std::mem::take(&mut self.direct_call_patches);
+            self.emit_stub_trampoline_err(p, stubs.direct_call, err_unwind_pos);
             let p = std::mem::take(&mut self.new_obj_patches);
             self.emit_stub_trampoline_err(p, stubs.new_obj, err_unwind_pos);
             let p = std::mem::take(&mut self.new_arr_patches);
@@ -1731,7 +2285,22 @@ mod x86_64_impl {
             let emit_arr = (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
             let emit_f32 = (fb & crate::bytecode::IDX_FB_TA_F32) != 0;
             let emit_i32 = (fb & crate::bytecode::IDX_FB_TA_I32) != 0;
-            let emit_ta = emit_f32 || emit_i32;
+            let emit_f64 = (fb & crate::bytecode::IDX_FB_TA_F64) != 0;
+            let emit_u8 = (fb & crate::bytecode::IDX_FB_TA_U8) != 0;
+            let emit_u8c = (fb & crate::bytecode::IDX_FB_TA_U8C) != 0;
+            let emit_i8 = (fb & crate::bytecode::IDX_FB_TA_I8) != 0;
+            let emit_i16 = (fb & crate::bytecode::IDX_FB_TA_I16) != 0;
+            let emit_u16 = (fb & crate::bytecode::IDX_FB_TA_U16) != 0;
+            let emit_u32 = (fb & crate::bytecode::IDX_FB_TA_U32) != 0;
+            let emit_ta = emit_f32
+                || emit_i32
+                || emit_f64
+                || emit_u8
+                || emit_u8c
+                || emit_i8
+                || emit_i16
+                || emit_u16
+                || emit_u32;
             if !emit_arr && !emit_ta {
                 self.emit_call_get_index_stub(pc, dst, obj, key);
                 return;
@@ -1750,7 +2319,6 @@ mod x86_64_impl {
                 self.emit_arena_hdr(&mut miss);
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
-                self.a.mov_ri64(Reg::R9, TAG_MASK);
                 miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
 
                 self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
@@ -1782,9 +2350,9 @@ mod x86_64_impl {
                 done_jumps.push(self.a.jmp_rel32());
 
                 if emit_ta {
-                    let ta_pos = self.a.pos();
+                    let next_pos = self.a.pos();
                     for p in not_array {
-                        self.a.patch_rel32(p, ta_pos);
+                        self.a.patch_rel32(p, next_pos);
                     }
                 }
             }
@@ -1795,62 +2363,112 @@ mod x86_64_impl {
                 self.emit_arena_hdr(&mut miss);
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
-                self.a.mov_ri64(Reg::R9, TAG_MASK);
                 miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
 
-                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
+                // Shared bounds check and `data_ptr` load before shape dispatch.
+                self.a.mov_rr(Reg::R9, Reg::Rcx);
+                self.a.mov_ri32(Reg::R10, u32::MAX);
+                self.a.and_rr(Reg::R9, Reg::R10);
+                self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
+                self.a.cmp_rr32(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ae));
 
+                self.a.mov_rm32(Reg::R11, Reg::Rdx, ARENA_HDR_SHAPE);
+                self.a.mov_rm(Reg::Rdx, Reg::Rdx, ARENA_HDR_DATA_PTR);
+                self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                miss.push(self.a.jcc_rel32(Cond::E));
+
+                let mut kinds: Vec<(u32, u8, u8)> = Vec::with_capacity(9);
+                // kind code: 0=f32, 1=i32, 2=f64, 3=u8/u8c, 4=i8, 5=u16, 6=i16, 7=u32
                 if emit_f32 {
-                    self.a.cmp_ri32(Reg::R9, FAST_META_TA_F32 as i32);
-                    let j_not_f32 = self.a.jcc_rel32(Cond::Ne);
-                    if !emit_i32 {
-                        miss.push(j_not_f32);
-                    }
-
-                    self.a.mov_rr(Reg::R9, Reg::Rcx);
-                    self.a.mov_ri32(Reg::R10, u32::MAX);
-                    self.a.and_rr(Reg::R9, Reg::R10);
-                    self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
-                    self.a.cmp_rr32(Reg::R9, Reg::R10);
-                    miss.push(self.a.jcc_rel32(Cond::Ae));
-
-                    self.a.mov_rm(Reg::Rdx, Reg::Rdx, ARENA_HDR_DATA_PTR);
-                    self.a.test_rr(Reg::Rdx, Reg::Rdx);
-                    miss.push(self.a.jcc_rel32(Cond::E));
-
-                    self.a.shl_ri8(Reg::R9, 2);
-                    self.a.add_rr(Reg::Rdx, Reg::R9);
-                    self.a.movss_xm(Xmm::Xmm0, Reg::Rdx, 0);
-                    self.a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0);
-                    self.emit_store_xmm_f64(dst, Xmm::Xmm0);
-                    done_jumps.push(self.a.jmp_rel32());
-
-                    if emit_i32 {
-                        let i32_pos = self.a.pos();
-                        self.a.patch_rel32(j_not_f32, i32_pos);
-                    }
+                    kinds.push((FAST_META_TA_F32, 2, 0));
+                }
+                if emit_i32 {
+                    kinds.push((FAST_META_TA_I32, 2, 1));
+                }
+                if emit_f64 {
+                    kinds.push((FAST_META_TA_F64, 3, 2));
+                }
+                if emit_u8 {
+                    kinds.push((FAST_META_TA_U8, 0, 3));
+                }
+                if emit_u8c {
+                    kinds.push((FAST_META_TA_U8C, 0, 3));
+                }
+                if emit_i8 {
+                    kinds.push((FAST_META_TA_I8, 0, 4));
+                }
+                if emit_u16 {
+                    kinds.push((FAST_META_TA_U16, 1, 5));
+                }
+                if emit_i16 {
+                    kinds.push((FAST_META_TA_I16, 1, 6));
+                }
+                if emit_u32 {
+                    kinds.push((FAST_META_TA_U32, 2, 7));
                 }
 
-                if emit_i32 {
-                    self.a.cmp_ri32(Reg::R9, FAST_META_TA_I32 as i32);
-                    miss.push(self.a.jcc_rel32(Cond::Ne));
+                for (idx, (shape, shift, kind)) in kinds.iter().copied().enumerate() {
+                    let is_last = idx + 1 == kinds.len();
+                    self.a.cmp_ri32(Reg::R11, shape as i32);
+                    let j_next = self.a.jcc_rel32(Cond::Ne);
+                    if is_last {
+                        miss.push(j_next);
+                    }
 
-                    self.a.mov_rr(Reg::R9, Reg::Rcx);
-                    self.a.mov_ri32(Reg::R10, u32::MAX);
-                    self.a.and_rr(Reg::R9, Reg::R10);
-                    self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
-                    self.a.cmp_rr32(Reg::R9, Reg::R10);
-                    miss.push(self.a.jcc_rel32(Cond::Ae));
-
-                    self.a.mov_rm(Reg::Rdx, Reg::Rdx, ARENA_HDR_DATA_PTR);
-                    self.a.test_rr(Reg::Rdx, Reg::Rdx);
-                    miss.push(self.a.jcc_rel32(Cond::E));
-
-                    self.a.shl_ri8(Reg::R9, 2);
+                    if shift != 0 {
+                        self.a.shl_ri8(Reg::R9, shift);
+                    }
                     self.a.add_rr(Reg::Rdx, Reg::R9);
-                    self.a.mov_rm32(Reg::Rax, Reg::Rdx, 0);
-                    self.emit_store_smi_rax(dst);
+                    match kind {
+                        0 => {
+                            self.a.movss_xm(Xmm::Xmm0, Reg::Rdx, 0);
+                            self.a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0);
+                            self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+                        }
+                        1 => {
+                            self.a.mov_rm32(Reg::Rax, Reg::Rdx, 0);
+                            self.emit_store_smi_rax(dst);
+                        }
+                        2 => {
+                            emit_movsd_xm(&mut self.a, Xmm::Xmm0, Reg::Rdx, 0);
+                            self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+                        }
+                        3 => {
+                            self.a.movzx_rm8(Reg::Rax, Reg::Rdx, 0);
+                            self.emit_store_smi_rax(dst);
+                        }
+                        4 => {
+                            emit_movsx_rm8(&mut self.a, Reg::Rax, Reg::Rdx, 0);
+                            self.emit_store_smi_rax(dst);
+                        }
+                        5 => {
+                            emit_movzx_rm16(&mut self.a, Reg::Rax, Reg::Rdx, 0);
+                            self.emit_store_smi_rax(dst);
+                        }
+                        6 => {
+                            emit_movsx_rm16(&mut self.a, Reg::Rax, Reg::Rdx, 0);
+                            self.emit_store_smi_rax(dst);
+                        }
+                        7 => {
+                            self.a.mov_rm32(Reg::Rax, Reg::Rdx, 0);
+                            self.a.test_rr32(Reg::Rax, Reg::Rax);
+                            let j_u32_f64 = self.a.jcc_rel32(Cond::S);
+                            self.emit_store_smi_rax(dst);
+                            done_jumps.push(self.a.jmp_rel32());
+                            let f64_pos = self.a.pos();
+                            self.a.patch_rel32(j_u32_f64, f64_pos);
+                            self.a.cvtsi2sd_xr64(Xmm::Xmm0, Reg::Rax);
+                            self.emit_store_xmm_f64(dst, Xmm::Xmm0);
+                        }
+                        _ => {}
+                    }
                     done_jumps.push(self.a.jmp_rel32());
+
+                    if !is_last {
+                        let next_pos = self.a.pos();
+                        self.a.patch_rel32(j_next, next_pos);
+                    }
                 }
             }
 
@@ -1905,7 +2523,6 @@ mod x86_64_impl {
                 miss.push(self.a.jcc_rel32(Cond::E));
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
-                self.a.mov_ri64(Reg::R9, TAG_MASK);
                 miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
 
                 self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
@@ -1958,7 +2575,6 @@ mod x86_64_impl {
                 miss.push(self.a.jcc_rel32(Cond::E));
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
-                self.a.mov_ri64(Reg::R9, TAG_MASK);
                 miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
 
                 self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
@@ -2013,7 +2629,6 @@ mod x86_64_impl {
                     self.a.add_rr(Reg::R11, Reg::R9);
 
                     self.a.mov_rm(Reg::Rax, REGS, reg_off(val));
-                    self.a.mov_ri64(Reg::R9, TAG_MASK);
                     miss.push(self.emit_guard_smi(Reg::Rax, Reg::Rcx, Reg::R9));
                     self.a.mov_mr32(Reg::R11, 0, Reg::Rax);
                     done_jumps.push(self.a.jmp_rel32());
@@ -2241,7 +2856,14 @@ mod x86_64_impl {
             self.a.mov_ri32(Reg::R9, u32::from(call_ic_idx));
             self.a.mov_ri32(Reg::Rbp, pc);
             let call_off = self.a.call_rel32();
-            self.call_patches.push(call_off);
+            if matches!(
+                call_target,
+                Some(CallTarget::JsProto { .. } | CallTarget::PolyJs { .. })
+            ) {
+                self.direct_call_patches.push(call_off);
+            } else {
+                self.call_patches.push(call_off);
+            }
             let j_stub_done = j_after_host.map(|_| self.a.jmp_rel32());
 
             if let Some(ja) = j_after_host {
@@ -2390,7 +3012,6 @@ mod x86_64_impl {
         ) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
             emit_op(&mut self.a);
@@ -2431,7 +3052,6 @@ mod x86_64_impl {
         fn emit_ushr(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
             self.a.shr_cl32(Reg::Rax);
@@ -2484,7 +3104,6 @@ mod x86_64_impl {
 
         fn emit_bit_not(&mut self, pc: u32, dst: u16, src: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(src));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             self.a.not_r32(Reg::Rax);
             self.emit_store_smi_rax(dst);
@@ -2517,7 +3136,6 @@ mod x86_64_impl {
         fn emit_mod(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
             // `a % 0` produces NaN -> slow path.
@@ -3134,7 +3752,6 @@ mod x86_64_impl {
 
         fn emit_neg(&mut self, pc: u32, dst: u16, src: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(src));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let not_int = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             // `-0` must yield `-0.0` (f64) and `-i32::MIN` overflows i32.
             self.a.test_rr32(Reg::Rax, Reg::Rax);
@@ -3179,7 +3796,6 @@ mod x86_64_impl {
         fn emit_mul(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(a_reg));
             self.a.mov_rm(Reg::Rcx, REGS, reg_off(b_reg));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             let s2 = self.emit_guard_smi(Reg::Rcx, Reg::Rdx, Reg::R9);
             // Save combined sign bits so `0 * -k` / `-k * 0` takes the slow path for `-0.0`.
@@ -3221,7 +3837,6 @@ mod x86_64_impl {
 
         fn emit_inc_local(&mut self, pc: u32, dst: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(dst));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             self.a.add_ri32(Reg::Rax, 1);
             let ovf = self.a.jcc_rel32(Cond::O);
@@ -3238,7 +3853,6 @@ mod x86_64_impl {
         }
         fn emit_dec_local(&mut self, pc: u32, dst: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(dst));
-            self.a.mov_ri64(Reg::R9, TAG_MASK);
             let s1 = self.emit_guard_smi(Reg::Rax, Reg::Rdx, Reg::R9);
             self.a.sub_ri32(Reg::Rax, 1);
             let ovf = self.a.jcc_rel32(Cond::O);

@@ -4067,69 +4067,14 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                 } else if let (Some(ha), Some(bi)) = (va.as_handle(), vb.as_int())
                     && ha.kind() == crate::value::HeapKind::String
                 {
-                    let mut num_buf = [0u8; 12];
-                    let num_len = crate::vm::fmt_i32_to_stack(bi, &mut num_buf);
-                    let inline_buf = vm.heap.flatten_string_info(ha).and_then(|(sa, _)| {
-                        let total = sa.len() + num_len;
-                        if total <= crate::heap::INLINE_STR_MAX_BYTES {
-                            let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-                            out[..sa.len()].copy_from_slice(sa.as_bytes());
-                            out[sa.len()..total].copy_from_slice(&num_buf[..num_len]);
-                            Some((out, total, sa.is_ascii()))
-                        } else {
-                            None
+                    let h = match vm.heap.alloc_str_plus_i32(ha, bi) {
+                        Err(EcmaError::OutOfMemory) => {
+                            vm.collect_garbage();
+                            vm.heap.alloc_str_plus_i32(ha, bi)?
                         }
-                    });
-                    if let Some((out, total, is_ascii)) = inline_buf {
-                        let h = if is_ascii {
-                            match vm.heap.alloc_inline_ascii(&out[..total]) {
-                                Err(EcmaError::OutOfMemory) => {
-                                    vm.collect_garbage();
-                                    vm.heap.alloc_inline_ascii(&out[..total])?
-                                }
-                                other => other?,
-                            }
-                        } else {
-                            let s = std::str::from_utf8(&out[..total]).unwrap_or("");
-                            match vm.heap.alloc_str(s) {
-                                Err(EcmaError::OutOfMemory) => {
-                                    vm.collect_garbage();
-                                    vm.heap.alloc_str(s)?
-                                }
-                                other => other?,
-                            }
-                        };
-                        JsValue::from_handle(h)
-                    } else if let Some((sa, _)) = vm.heap.flatten_string_info(ha) {
-                        use std::fmt::Write;
-                        let mut buf = String::with_capacity(sa.len() + 12);
-                        buf.push_str(sa);
-                        let _ = write!(&mut buf, "{bi}");
-                        match vm.heap.alloc_string(buf) {
-                            Err(EcmaError::OutOfMemory) => {
-                                vm.collect_garbage();
-                                let sa = vm.heap.flatten_string_info(ha).map_or("", |(s, _)| s);
-                                let mut retry = String::with_capacity(sa.len() + 12);
-                                retry.push_str(sa);
-                                let _ = write!(&mut retry, "{bi}");
-                                vm.heap.alloc_string(retry)?
-                            }
-                            other => other?,
-                        }
-                    } else {
-                        let mut units =
-                            Vec::with_capacity(vm.heap.str_utf16_len(ha).unwrap_or(0) + num_len);
-                        vm.heap.append_utf16_to(ha, &mut units);
-                        units.extend(num_buf[..num_len].iter().map(|&b| u16::from(b)));
-                        let h = match vm.heap.alloc_utf16_string_vec(units.clone()) {
-                            Err(EcmaError::OutOfMemory) => {
-                                vm.collect_garbage();
-                                vm.heap.alloc_utf16_string_vec(units)?
-                            }
-                            other => other?,
-                        };
-                        JsValue::from_handle(h)
-                    }
+                        other => other?,
+                    };
+                    JsValue::from_handle(h)
                 } else if let (Some(ai), Some(hb)) = (va.as_int(), vb.as_handle())
                     && hb.kind() == crate::value::HeapKind::String
                 {

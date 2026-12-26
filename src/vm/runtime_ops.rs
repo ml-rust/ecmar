@@ -506,10 +506,7 @@ impl Vm {
             let keys = self.shapes.enum_keys_arc(shape);
             let mut vals = self.heap.take_reusable_array_vec(keys.len());
             for &k in keys.iter() {
-                vals.push(JsValue::from_handle(
-                    self.heap
-                        .alloc_str_from_property_key(k, &self.shapes.atoms)?,
-                ));
+                vals.push(self.get_or_alloc_atom_str(k)?);
             }
             return Ok(JsValue::from_handle(self.heap.alloc_array(vals)?));
         }

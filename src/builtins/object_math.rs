@@ -1666,9 +1666,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         let keys = vm.shapes.enum_keys_arc(shape);
         let mut vals = vm.heap.take_reusable_array_vec(keys.len());
         for &key in keys.iter() {
-            vals.push(JsValue::from_handle(
-                vm.heap.alloc_str_from_property_key(key, &vm.shapes.atoms)?,
-            ));
+            vals.push(vm.get_or_alloc_atom_str(key)?);
         }
         let arr = vm.heap.alloc_array(vals)?;
         return Ok(JsValue::from_handle(arr));

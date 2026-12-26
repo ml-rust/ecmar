@@ -79,10 +79,10 @@ pub use view::{
 };
 
 /// Minimum combined byte length before concatenation allocates a lazy [`JsString::Cons`] rope node.
-pub const CONS_MIN_BYTES: usize = 32;
+pub const CONS_MIN_BYTES: usize = INLINE_STR_MAX_BYTES + 1;
 
 /// Maximum UTF-8 byte length stored inline inside [`JsString::Inline`] without a heap allocation.
-pub const INLINE_STR_MAX_BYTES: usize = 22;
+pub const INLINE_STR_MAX_BYTES: usize = 30;
 
 /// Minimum slice byte length before substring operations allocate a zero-copy [`JsString::Sliced`] view.
 pub const SLICE_MIN_BYTES: usize = 4;
@@ -98,13 +98,16 @@ mod inline_str {
     use super::INLINE_STR_MAX_BYTES;
 
     /// Validated inline UTF-8 byte buffer (`len <= INLINE_STR_MAX_BYTES`).
+    /// Packs `is_ascii` into bit 7 of `len_and_ascii` so `size_of::<InlineStr>() == 32`.
     #[derive(Debug)]
     pub struct InlineStr {
         buf: [u8; INLINE_STR_MAX_BYTES],
-        len: u8,
+        len_and_ascii: u8,
         utf16_len: u8,
-        is_ascii: bool,
     }
+
+    const ASCII_FLAG: u8 = 0x80;
+    const LEN_MASK: u8 = 0x7F;
 
     impl InlineStr {
         /// Constructs an `InlineStr` from a valid UTF-8 `&str`, returning `None` if it exceeds
@@ -125,9 +128,8 @@ mod inline_str {
             };
             Some(Self {
                 buf,
-                len: len as u8,
+                len_and_ascii: (len as u8) | if is_ascii { ASCII_FLAG } else { 0 },
                 utf16_len,
-                is_ascii,
             })
         }
 
@@ -144,9 +146,8 @@ mod inline_str {
             buf[a.len()..total].copy_from_slice(b.as_bytes());
             Some(Self {
                 buf,
-                len: total as u8,
+                len_and_ascii: (total as u8) | if is_ascii { ASCII_FLAG } else { 0 },
                 utf16_len,
-                is_ascii,
             })
         }
 
@@ -161,22 +162,21 @@ mod inline_str {
             buf[..len].copy_from_slice(bytes);
             Some(Self {
                 buf,
-                len: len as u8,
+                len_and_ascii: (len as u8) | ASCII_FLAG,
                 utf16_len: len as u8,
-                is_ascii: true,
             })
         }
 
         /// Returns the UTF-8 byte length of the inline string.
         #[inline]
         pub const fn len(&self) -> usize {
-            self.len as usize
+            (self.len_and_ascii & LEN_MASK) as usize
         }
 
         /// Returns `true` when the inline string is empty.
         #[inline]
         pub const fn is_empty(&self) -> bool {
-            self.len == 0
+            (self.len_and_ascii & LEN_MASK) == 0
         }
 
         /// Returns the cached UTF-16 code unit length of the inline string.
@@ -188,24 +188,24 @@ mod inline_str {
         /// Returns `true` when every byte is ASCII (`< 0x80`).
         #[inline]
         pub const fn is_ascii(&self) -> bool {
-            self.is_ascii
+            (self.len_and_ascii & ASCII_FLAG) != 0
         }
 
         /// Returns the valid UTF-8 byte slice backing the inline string.
         #[inline]
         pub fn as_bytes(&self) -> &[u8] {
-            &self.buf[..self.len as usize]
+            &self.buf[..self.len()]
         }
 
         /// Returns the inline string as `&str` without re-validating UTF-8.
         #[inline]
         #[allow(unsafe_code)]
         pub fn as_str(&self) -> &str {
-            // SAFETY: `buf`, `len`, and `is_ascii` are private fields constructed exclusively by
+            // SAFETY: `buf` and `len_and_ascii` are private fields constructed exclusively by
             // `InlineStr::new` (from `&str`), `InlineStr::from_pair` (concatenation of two `&str`s),
             // and `InlineStr::from_ascii_bytes` (checked `bytes.is_ascii()`), with
-            // `len <= INLINE_STR_MAX_BYTES`. Therefore `buf[..len as usize]` is always valid UTF-8.
-            unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
+            // `len <= INLINE_STR_MAX_BYTES`. Therefore `buf[..self.len()]` is always valid UTF-8.
+            unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len()]) }
         }
     }
 }
@@ -278,7 +278,7 @@ pub fn decode_utf16_key(s: &str) -> Option<Vec<u16>> {
 /// String storage representation supporting O(1) concatenation ropes and zero-copy slices.
 #[derive(Debug)]
 pub enum JsString {
-    /// Small string stored inline inside the heap slot (`<= 22` UTF-8 bytes, zero Rust heap alloc/Drop).
+    /// Small string stored inline inside the heap slot (`<= 30` UTF-8 bytes, zero Rust heap alloc/Drop).
     Inline(InlineStr),
     /// Contiguous UTF-8 string owned directly as a `String` (zero extra allocation and no atomic refcount).
     Flat {
@@ -2145,6 +2145,12 @@ pub struct Heap {
     pub(crate) global_value_epoch: u64,
     /// Arena cell indices of marked realm `globalThis` objects.
     global_cells: Vec<u32>,
+    /// Cached `entries.as_ptr()` of realm 0 `globalThis`'s `DictProperties`.
+    #[cfg(feature = "jit")]
+    pub(crate) root_global_dict_ptr: *mut u8,
+    /// Cached `entries.len()` of realm 0 `globalThis`'s `DictProperties`.
+    #[cfg(feature = "jit")]
+    pub(crate) root_global_dict_len: u32,
     /// Cached `word1.proto` cell indices for built-in instances allocated in the current realm.
     /// Updated from `RealmState` whenever a prototype is created or the active realm switches.
     default_protos: DefaultProtos,
@@ -2182,6 +2188,10 @@ impl Heap {
             global_struct_epoch: 1,
             global_value_epoch: 1,
             global_cells: Vec::new(),
+            #[cfg(feature = "jit")]
+            root_global_dict_ptr: std::ptr::null_mut(),
+            #[cfg(feature = "jit")]
+            root_global_dict_len: 0,
             default_protos: DefaultProtos::default(),
             #[cfg(test)]
             fail_check_budget_after: std::cell::Cell::new(None),
@@ -2195,6 +2205,26 @@ impl Heap {
         if !self.global_cells.contains(&cell) {
             self.global_cells.push(cell);
         }
+        #[cfg(feature = "jit")]
+        self.refresh_root_global_dict_cache();
+    }
+
+    /// Refreshes the cached `(ptr, len)` for realm 0 `globalThis`'s `DictProperties::entries`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn refresh_root_global_dict_cache(&mut self) {
+        if let Some(cell) = self.global_cells.first().copied()
+            && self.gc.is_allocated(cell)
+            && self.gc.kind(cell) == HeapKind::Object as u8
+            && self.gc.flags(cell).contains(CellFlags::DICT_MODE)
+            && let Some(dict) = self.tables.dict_props.get(&cell)
+        {
+            self.root_global_dict_ptr = dict.entries.as_ptr().cast_mut().cast::<u8>();
+            self.root_global_dict_len = dict.entries.len() as u32;
+            return;
+        }
+        self.root_global_dict_ptr = std::ptr::null_mut();
+        self.root_global_dict_len = 0;
     }
 
     /// Returns `true` if `cell` is a marked realm global object.
@@ -2215,6 +2245,8 @@ impl Heap {
     pub(crate) fn bump_global_struct_epoch(&mut self) {
         self.global_struct_epoch = self.global_struct_epoch.wrapping_add(1).max(1);
         self.bump_global_value_epoch();
+        #[cfg(feature = "jit")]
+        self.refresh_root_global_dict_cache();
     }
 
     /// Bumps `global_struct_epoch` (and `global_value_epoch`) if `cell` is a global object.
@@ -3562,17 +3594,11 @@ impl Heap {
         {
             return self.alloc_js_string(JsString::Inline(inline));
         }
-        if total_bytes < CONS_MIN_BYTES {
-            if l_lone || r_lone {
-                let mut units = Vec::with_capacity(total_u16);
-                self.append_utf16_to(left, &mut units);
-                self.append_utf16_to(right, &mut units);
-                return self.alloc_utf16_string_vec(units);
-            }
-            let mut buf = String::with_capacity(total_bytes);
-            self.append_string_to(left, &mut buf);
-            self.append_string_to(right, &mut buf);
-            return self.alloc_js_string(JsString::from_flat(buf));
+        if total_bytes < CONS_MIN_BYTES && (l_lone || r_lone) {
+            let mut units = Vec::with_capacity(total_u16);
+            self.append_utf16_to(left, &mut units);
+            self.append_utf16_to(right, &mut units);
+            return self.alloc_utf16_string_vec(units);
         }
         self.alloc_js_string(JsString::Cons {
             left,
@@ -3581,6 +3607,48 @@ impl Heap {
             utf16_len,
             is_ascii: l_ascii && r_ascii,
         })
+    }
+
+    /// Concatenates a string handle `a` with the decimal representation of `n`,
+    /// writing directly into an inline stack buffer without allocating a Rust `String`
+    /// when the result fits in [`INLINE_STR_MAX_BYTES`].
+    pub fn alloc_str_plus_i32(&mut self, a: Handle, n: i32) -> EcmaResult<Handle> {
+        let mut int_buf = [0u8; 12];
+        let mut pos = int_buf.len();
+        let neg = n < 0;
+        let mut mag = n.unsigned_abs();
+        if mag == 0 {
+            pos -= 1;
+            int_buf[pos] = b'0';
+        } else {
+            while mag > 0 {
+                pos -= 1;
+                int_buf[pos] = b'0' + (mag % 10) as u8;
+                mag /= 10;
+            }
+            if neg {
+                pos -= 1;
+                int_buf[pos] = b'-';
+            }
+        }
+        let int_bytes = &int_buf[pos..];
+        let (a_bytes, a_u16, a_ascii) = match self.js_string(a) {
+            Some(s) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
+            None => return Err(EcmaError::TypeError("Expected string operand".into())),
+        };
+        if a_bytes == 0 {
+            return self.alloc_inline_ascii(int_bytes);
+        }
+        if a_bytes.saturating_add(int_bytes.len()) <= INLINE_STR_MAX_BYTES
+            && let Some(a_str) = self.js_string(a).and_then(JsString::as_flat_str)
+            && let Ok(int_str) = std::str::from_utf8(int_bytes)
+            && let Some(inline) =
+                InlineStr::from_pair(a_str, int_str, a_ascii, (a_u16 + int_bytes.len()) as u8)
+        {
+            return self.alloc_js_string(JsString::Inline(inline));
+        }
+        let int_h = self.alloc_inline_ascii(int_bytes)?;
+        self.alloc_cons_string(a, int_h)
     }
 
     /// Allocates a substring of `handle` over `[byte_start..byte_end]`, creating a zero-copy
@@ -6101,6 +6169,8 @@ impl Heap {
             self.global_cells.retain(|&cell| {
                 self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8
             });
+            #[cfg(feature = "jit")]
+            self.refresh_root_global_dict_cache();
         }
         let freed_side = self.drain_freed_side_bytes();
         debug_assert!(
@@ -6180,6 +6250,8 @@ impl Heap {
             self.global_cells.retain(|&cell| {
                 self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8
             });
+            #[cfg(feature = "jit")]
+            self.refresh_root_global_dict_cache();
         }
         let freed_side = self.drain_freed_side_bytes();
         debug_assert!(

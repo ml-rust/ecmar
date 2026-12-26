@@ -1821,6 +1821,8 @@ struct IrState<'a> {
     has_fuel_limit: bool,
     optimize: bool,
     is_large_fn: bool,
+    compact_loop_free: bool,
+    inline_budget: Cell<u32>,
     args_slot: Option<StackSlot>,
     lit_vals_slot: Option<StackSlot>,
     fuel_var: Variable,
@@ -1856,6 +1858,17 @@ enum DeoptRegVal {
 }
 
 impl<'a> IrState<'a> {
+    fn try_spend_inline_budget(&self, ops: usize) -> bool {
+        let cost = ops as u32;
+        let rem = self.inline_budget.get();
+        if cost <= rem {
+            self.inline_budget.set(rem - cost);
+            true
+        } else {
+            false
+        }
+    }
+
     fn record_deopt_site(&self, frames: Vec<DeoptFrame>) -> u32 {
         let mut sites = self.deopt_sites.borrow_mut();
         let id = sites.len() as u32;
@@ -3995,6 +4008,11 @@ fn build_ir<'a>(
     }
 
     let is_large_fn = reg_count > 64 || proto.code.len() > 512;
+    let has_loop = proto
+        .code
+        .iter()
+        .any(|op| matches!(op, OpCode::LoopBack { .. }));
+    let compact_loop_free = !has_loop && proto.code.len() >= 32;
     let use_mem_regs = is_large_fn || !optimize;
     let val_vars: Vec<Option<Variable>> = if !optimize {
         Vec::new()
@@ -4461,6 +4479,8 @@ fn build_ir<'a>(
         has_fuel_limit,
         optimize,
         is_large_fn,
+        compact_loop_free,
+        inline_budget: Cell::new(if is_large_fn { 0 } else { 96 }),
         args_slot,
         lit_vals_slot,
         fuel_var,
@@ -5170,7 +5190,23 @@ fn emit_op(
             Some(false)
         }
         OpCode::LoadThis { dst } => emit_load_this(builder, state, pc, dst),
-        OpCode::NewObject { dst } => runtime_ops::emit_new_object(builder, state, pc, dst),
+        OpCode::NewObject { dst } => {
+            if state.compact_loop_free {
+                state.emit_flush_regs(builder, state.live_mask(pc));
+                let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_object));
+                let inst =
+                    builder
+                        .ins()
+                        .call_indirect(state.sigs.new_object, fn_ptr, &[state.ctx_ptr]);
+                let res = *builder.inst_results(inst).first()?;
+                state.reload_fast_meta(builder);
+                state.check_helper_error_flushed(builder, pc + 1);
+                state.write_reg(builder, dst, res, pc + 1)?;
+                Some(false)
+            } else {
+                runtime_ops::emit_new_object(builder, state, pc, dst)
+            }
+        }
         OpCode::NewArray { dst, start, count } => {
             emit_new_array(builder, state, pc, dst, start, count)
         }
@@ -5688,7 +5724,25 @@ fn emit_op(
         OpCode::MakeClosure {
             dst,
             proto_id: child_id,
-        } => runtime_ops::emit_make_closure(builder, state, pc, dst, child_id),
+        } => {
+            if state.compact_loop_free {
+                state.emit_flush_regs(builder, state.live_mask(pc));
+                let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, make_closure));
+                let id_v = builder.ins().iconst(types::I32, i64::from(child_id));
+                let inst = builder.ins().call_indirect(
+                    state.sigs.make_closure,
+                    fn_ptr,
+                    &[state.ctx_ptr, id_v],
+                );
+                let res = *builder.inst_results(inst).first()?;
+                state.reload_fast_meta(builder);
+                state.check_helper_error_flushed(builder, pc + 1);
+                state.write_reg(builder, dst, res, pc + 1)?;
+                Some(false)
+            } else {
+                runtime_ops::emit_make_closure(builder, state, pc, dst, child_id)
+            }
+        }
         OpCode::LoadNewTarget { dst } => {
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, load_new_target));
             let inst =
@@ -12778,6 +12832,8 @@ fn emit_direct_call_sequence_ext(
     Some(())
 }
 
+const MAX_INLINE_POLY_ARMS: usize = 2;
+
 fn emit_get_prop(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -12803,8 +12859,9 @@ fn emit_get_prop(
     let ic_entries = if state.is_large_fn && !state.optimize {
         &raw_ic_entries[..raw_ic_entries.len().min(1)]
     } else {
-        raw_ic_entries
+        &raw_ic_entries[..raw_ic_entries.len().min(MAX_INLINE_POLY_ARMS)]
     };
+    let ic_own_truncated = raw_ic_entries.len() > ic_entries.len();
     let mut poly_proto_entries: Vec<crate::ic::ProtoIcEntry> = Vec::new();
     if let Some(ic) = ic.and_then(|s| s.as_full()) {
         let count = ic.proto_count();
@@ -12853,6 +12910,9 @@ fn emit_get_prop(
             };
             if eligible {
                 poly_proto_entries.push(e);
+                if poly_proto_entries.len() >= MAX_INLINE_POLY_ARMS {
+                    break;
+                }
             }
         }
     }
@@ -13495,7 +13555,28 @@ fn emit_get_prop(
 
             builder.switch_to_block(next_check);
         }
-        builder.ins().jump(own_miss_block, &[]);
+        if ic_own_truncated
+            && let Some(Some(crate::atom::PropertyKey::String(atom))) =
+                state.proto.const_keys.get(name_idx as usize)
+            && atom.0 < u32::MAX
+        {
+            let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
+            let mega_val = emit_mega_prop_get(
+                builder,
+                state,
+                hdr_ptr,
+                actual_shape,
+                atom_v,
+                own_miss_block,
+            );
+            #[cfg(feature = "ic-check")]
+            emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, mega_val, 0);
+            state.bump_ic_hit(builder);
+            builder.def_var(state.tmp_i64, mega_val);
+            builder.ins().jump(done_block, &[]);
+        } else {
+            builder.ins().jump(own_miss_block, &[]);
+        }
     }
 
     if use_poly_proto && has_poly_proto {
@@ -15188,8 +15269,9 @@ fn emit_set_prop(
     let ic_entries = if state.is_large_fn && !state.optimize {
         &raw_ic_entries[..raw_ic_entries.len().min(1)]
     } else {
-        raw_ic_entries
+        &raw_ic_entries[..raw_ic_entries.len().min(MAX_INLINE_POLY_ARMS)]
     };
+    let ic_own_truncated = raw_ic_entries.len() > ic_entries.len();
     let helper_off = if define_own {
         offset_of!(JitHelpers, define_own_prop)
     } else {
@@ -15202,6 +15284,9 @@ fn emit_set_prop(
                 && e.is_cell_valid()
             {
                 poly_transition_entries.push(e.clone());
+                if poly_transition_entries.len() >= MAX_INLINE_POLY_ARMS {
+                    break;
+                }
             }
         }
     }
@@ -15214,6 +15299,9 @@ fn emit_set_prop(
                 && e.is_cell_valid()
             {
                 poly_setter_entries.push(e.clone());
+                if poly_setter_entries.len() >= MAX_INLINE_POLY_ARMS {
+                    break;
+                }
             }
         }
     }
@@ -15407,6 +15495,29 @@ fn emit_set_prop(
             builder.ins().jump(done_block, &[]);
 
             builder.switch_to_block(next_check);
+        }
+
+        if ic_own_truncated
+            && !define_own
+            && let Some(Some(crate::atom::PropertyKey::String(atom))) =
+                state.proto.const_keys.get(name_idx as usize)
+            && atom.0 < u32::MAX
+        {
+            let mega_miss_blk = builder.create_block();
+            let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
+            emit_mega_prop_set(
+                builder,
+                state,
+                obj_v,
+                cell_off,
+                hdr_ptr,
+                actual_shape,
+                atom_v,
+                val_v,
+                mega_miss_blk,
+                done_block,
+            );
+            builder.switch_to_block(mega_miss_blk);
         }
 
         if has_transitions {
@@ -16741,7 +16852,7 @@ fn emit_get_index(
         .copied()
         .unwrap_or(0);
     let fb = state.effective_index_fb(pc);
-    let emit_arr = (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
+    let emit_arr = (fb & crate::bytecode::IDX_FB_ARRAY) != 0 || fb == 0;
     let mut enabled_tas: Vec<TaKindDesc> = TA_KIND_DESCS
         .iter()
         .copied()
@@ -17955,7 +18066,7 @@ fn emit_set_index(
         Some(v) => v,
         None => state.read_reg(builder, val, pc)?,
     };
-    {
+    if true {
         let mega_miss_blk = builder.create_block();
         builder.set_cold_block(mega_miss_blk);
         let forbidden = crate::gc::header::CellFlags::DICT_MODE
@@ -19315,8 +19426,10 @@ fn emit_call(
         && let Some(target_proto_id) = expected_proto_id
         && let Some(callee_view) = (state.lookup_callee)(target_proto_id)
         && is_pure_inline_callee_with_lookup(callee_view.proto, state.lookup_callee)
+        && state.try_spend_inline_budget(callee_view.proto.code.len())
     {
         let slow_blk = builder.create_block();
+        builder.set_cold_block(slow_blk);
         let done_blk = builder.create_block();
         let body_blk = builder.create_block();
 
@@ -19749,7 +19862,7 @@ fn emit_call(
             let poly_inline_ok = builder.ins().band(is_direct, same_realm);
             let this_fact = state.get_shape_fact(this_v);
             let mut shared_direct_blk: Option<Block> = None;
-            for &target_pid in &targets[..usize::from(len).min(4)] {
+            for &target_pid in &targets[..usize::from(len).min(MAX_INLINE_POLY_ARMS)] {
                 let hit_blk = builder.create_block();
                 let next_blk = builder.create_block();
                 let pid_eq =
@@ -19761,6 +19874,7 @@ fn emit_call(
                 if !(state.is_large_fn && !state.optimize)
                     && let Some(callee_view) = (state.lookup_callee)(target_pid)
                     && is_pure_inline_callee_with_lookup(callee_view.proto, state.lookup_callee)
+                    && state.try_spend_inline_budget(callee_view.proto.code.len())
                 {
                     let inline_blk = builder.create_block();
                     builder

@@ -1915,6 +1915,9 @@ pub struct Vm {
     pub(crate) ascii_char_bits: Option<Box<[u64; 128]>>,
     /// GC-rooted heap-constant (`String` and `BigInt`) handle cache indexed by `[proto_id][const_idx]`.
     pub(crate) proto_str_cache: Vec<Vec<Option<Handle>>>,
+    /// Per-atom cached heap string values (`JsValue::empty()` when unpopulated).
+    /// Traced on minor GC and cleared on full GC so dead property keys are never retained.
+    pub(crate) atom_str_cache: Vec<JsValue>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
     pub(crate) temp_roots: Vec<JsValue>,
     /// Type-indexed opaque host state attached to this VM by embedders.
@@ -2409,6 +2412,7 @@ impl Vm {
             #[cfg(feature = "jit")]
             ascii_char_bits: None,
             proto_str_cache: Vec::new(),
+            atom_str_cache: Vec::new(),
             temp_roots: Vec::new(),
             host_states: HashMap::new(),
             symbol_registry: FxHashMap::default(),
@@ -2858,6 +2862,35 @@ impl Vm {
             return;
         }
         proto.clear_heap_handle_ics(epoch);
+    }
+
+    /// Returns a cached heap string value for `key`, allocating and storing it on cache miss.
+    #[inline]
+    pub(crate) fn get_or_alloc_atom_str(
+        &mut self,
+        key: crate::atom::PropertyKey,
+    ) -> EcmaResult<JsValue> {
+        if let crate::atom::PropertyKey::String(atom) = key {
+            let idx = atom.0 as usize;
+            if let Some(&cached) = self.atom_str_cache.get(idx)
+                && !cached.is_empty()
+            {
+                return Ok(cached);
+            }
+            let h = self
+                .heap
+                .alloc_str_from_property_key(key, &self.shapes.atoms)?;
+            let v = JsValue::from_handle(h);
+            if self.atom_str_cache.len() <= idx {
+                self.atom_str_cache.resize(idx + 1, JsValue::empty());
+            }
+            self.atom_str_cache[idx] = v;
+            return Ok(v);
+        }
+        Ok(JsValue::from_handle(
+            self.heap
+                .alloc_str_from_property_key(key, &self.shapes.atoms)?,
+        ))
     }
 
     /// Marks `proto_id` as having a `proto_str_cache` row written since the last GC.
@@ -6305,33 +6338,14 @@ impl Vm {
     /// or `(null, 0)` if not in realm 0 or not in dictionary mode.
     #[cfg(feature = "jit")]
     pub(crate) fn global_dict_entries_raw(&mut self) -> (*mut u8, u32) {
-        if self.current_realm.index() != 0 {
-            return (std::ptr::null_mut(), 0);
+        if self.current_realm.index() == 0 {
+            (
+                self.heap.root_global_dict_ptr,
+                self.heap.root_global_dict_len,
+            )
+        } else {
+            (std::ptr::null_mut(), 0)
         }
-        let Some(gt) = self.cur_realm.global_this.as_handle() else {
-            return (std::ptr::null_mut(), 0);
-        };
-        let cell = gt.index();
-        let w0 = self.heap.arena().read(cell, 0);
-        let kind = ((w0 >> crate::gc::header::KIND_SHIFT) & 0xFF) as u8;
-        if kind != crate::value::HeapKind::Object as u8 {
-            return (std::ptr::null_mut(), 0);
-        }
-        let flags =
-            crate::gc::CellFlags::from_bits(((w0 >> crate::gc::header::FLAGS_SHIFT) & 0xFF) as u8);
-        if !flags.contains(crate::gc::CellFlags::DICT_MODE) {
-            return (std::ptr::null_mut(), 0);
-        }
-        self.heap
-            .side_tables()
-            .dict_props
-            .get(&cell)
-            .map_or((std::ptr::null_mut(), 0), |dict| {
-                (
-                    dict.entries.as_ptr().cast_mut().cast::<u8>(),
-                    dict.entries.len() as u32,
-                )
-            })
     }
 
     /// Ensures realm 0's `globalThis` is in the sticky-mark remembered set before minor GC
@@ -8211,6 +8225,11 @@ impl Vm {
                     for s in row.iter().copied().flatten() {
                         f("proto_str_cache", JsValue::from_handle(s));
                     }
+                }
+            }
+            for &v in &self.atom_str_cache {
+                if !v.is_empty() {
+                    f("atom_str_cache", v);
                 }
             }
             #[cfg(feature = "jit")]
@@ -10443,6 +10462,7 @@ impl Vm {
         self.record_gc_reason(reason);
         let start = std::time::Instant::now();
         self.sync_and_clear_fast_array_iters();
+        self.atom_str_cache.clear();
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
         self.gather_gc_roots(&mut roots, false);
         let mut live_protos = vec![false; self.protos.len()];
