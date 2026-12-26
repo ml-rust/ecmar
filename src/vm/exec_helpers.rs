@@ -7897,8 +7897,8 @@ impl Vm {
         let arena_mask = self.heap.arena_mask();
         let arena_base = self.heap.arena_base_mut();
         let vm_ptr = std::ptr::from_mut(self);
-        let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
-        let global_struct_epoch_ptr = std::ptr::addr_of!(self.global_struct_epoch);
+        let global_epoch_ptr = std::ptr::addr_of!(self.heap.global_value_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(self.heap.global_struct_epoch);
         let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = self
@@ -7965,8 +7965,8 @@ impl Vm {
             .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
         self.sync_fn_call_apply_bits();
         let realm_index = self.current_realm.index();
-        let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
-        let global_struct_epoch_ptr = std::ptr::addr_of!(self.global_struct_epoch);
+        let global_epoch_ptr = std::ptr::addr_of!(self.heap.global_value_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(self.heap.global_struct_epoch);
         let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
         let iteration_intact_ptr = std::ptr::addr_of!(self.cur_realm.iteration_intact);
@@ -8050,7 +8050,7 @@ impl Vm {
         let vm_ptr_addr = std::ptr::from_ref(self) as usize;
         let realm_index = self.current_realm.index();
         let gc_runs = self.heap.gc_runs();
-        let global_epoch = self.cur_realm.global_epoch;
+        let global_epoch = self.heap.global_value_epoch;
         let scalar_repl_ver = self.cur_realm.scalar_repl_cell.version();
         let max_call_depth = self.max_call_depth;
         let need_vm_init = self.jit_cache_vm_ptr != vm_ptr_addr
@@ -8071,8 +8071,8 @@ impl Vm {
                 .map_or_else(crate::vm::invalid_cell_version_ptr, |c| c.version_ptr());
             self.sync_fn_call_apply_bits();
             Some((
-                std::ptr::addr_of!(self.cur_realm.global_epoch),
-                std::ptr::addr_of!(self.global_struct_epoch),
+                std::ptr::addr_of!(self.heap.global_value_epoch),
+                std::ptr::addr_of!(self.heap.global_struct_epoch),
                 self.cur_realm.scalar_repl_cell.version_ptr(),
                 std::ptr::addr_of!(self.cur_realm.for_in_proto_ver),
                 string_proto_ver_ptr,
@@ -8978,8 +8978,8 @@ impl Vm {
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
-        let global_struct_epoch_ptr = std::ptr::addr_of!(self.global_struct_epoch);
+        let global_epoch_ptr = std::ptr::addr_of!(self.heap.global_value_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(self.heap.global_struct_epoch);
         let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = self

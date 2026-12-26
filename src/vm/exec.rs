@@ -217,6 +217,7 @@ impl Vm {
             self.cur_realm.global_this
         } else {
             let h = self.heap.alloc_object(self.cur_realm.object_proto)?;
+            self.heap.mark_global_object(h);
             let v = JsValue::from_handle(h);
             self.cur_realm.global_this = v;
             self.cur_realm.globals.insert("globalThis".to_owned(), v);
@@ -2220,7 +2221,7 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let p_idx = proto_id as usize;
         let n_idx = name_idx as usize;
-        let epoch = self.cur_realm.global_epoch;
+        let epoch = self.heap.global_value_epoch;
         let (name_small, const_len) = self
             .protos
             .get(p_idx)
@@ -2253,7 +2254,7 @@ impl Vm {
         let var_cell: Option<(*mut u64, u8)> = None;
         let is_plain = self.is_cacheable_plain_global(name_str);
         if var_cell.is_some() || is_plain {
-            let struct_epoch = self.global_struct_epoch;
+            let struct_epoch = self.heap.global_struct_epoch;
             if self.proto_global_ic.len() <= p_idx {
                 self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
             }
@@ -2466,7 +2467,7 @@ impl Vm {
                 OpCode::GetGlobal { dst, name_idx } => {
                     let p_idx = proto_id as usize;
                     let n_idx = name_idx as usize;
-                    let epoch = self.cur_realm.global_epoch;
+                    let epoch = self.heap.global_value_epoch;
                     let cached = self
                         .proto_global_ic
                         .get(p_idx)

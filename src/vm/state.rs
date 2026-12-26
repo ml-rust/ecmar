@@ -1815,9 +1815,6 @@ pub struct Vm {
     pub(crate) current_realm: RealmId,
     /// Monotonic counter feeding [`RealmState::global_epoch`] across all realms.
     pub(crate) next_global_epoch: u64,
-    /// Monotonic epoch bumped only on structural/GC events that can move, delete,
-    /// or reconfigure a `globalThis` property slot (never on plain value overwrites).
-    pub(crate) global_struct_epoch: u64,
     /// Active `new.target` during a `NativeCallable::HostCtor` / `BuiltinCtor` call.
     pub(crate) active_new_target: Option<JsValue>,
     /// Live count of allocated [`crate::vm::ValidityCell`] instances across VM and JIT code.
@@ -2348,7 +2345,6 @@ impl Vm {
             }],
             current_realm: RealmId::ROOT,
             next_global_epoch: 1,
-            global_struct_epoch: 1,
             active_new_target: None,
             validity_cell_live_count,
             accounted_validity_cell_bytes: initial_cell_bytes,
@@ -4341,6 +4337,7 @@ impl Vm {
             crate::builtins::install_builtins(self)?;
             if self.cur_realm.global_this.is_undefined() {
                 let h = self.heap.alloc_object(self.cur_realm.object_proto)?;
+                self.heap.mark_global_object(h);
                 let v = JsValue::from_handle(h);
                 self.cur_realm.global_this = v;
                 self.cur_realm.globals.insert("globalThis".to_owned(), v);
@@ -5737,6 +5734,9 @@ impl Vm {
     pub fn set_global(&mut self, name: impl Into<String>, value: JsValue) {
         let key = name.into();
         if key == "globalThis" {
+            if let Some(h) = value.as_handle() {
+                self.heap.mark_global_object(h);
+            }
             self.cur_realm.global_this = value;
         }
         self.cur_realm.global_consts.remove(&key);
@@ -6179,7 +6179,9 @@ impl Vm {
 
     /// Advances `global_epoch` without invalidating direct `globalThis` slot pointers.
     #[inline]
+    #[allow(dead_code)]
     fn bump_global_value_epoch(&mut self) {
+        self.heap.bump_global_value_epoch();
         self.next_global_epoch = self.next_global_epoch.wrapping_add(1).max(1);
         self.cur_realm.global_epoch = self.next_global_epoch;
     }
@@ -6187,23 +6189,23 @@ impl Vm {
     /// Advances `global_struct_epoch`, skipping `0` so zeroed IC slots always miss.
     #[inline]
     pub(crate) fn bump_global_struct_epoch(&mut self) {
-        self.global_struct_epoch = self.global_struct_epoch.wrapping_add(1).max(1);
-        self.bump_global_value_epoch();
+        self.heap.bump_global_struct_epoch();
+        self.next_global_epoch = self.next_global_epoch.wrapping_add(1).max(1);
+        self.cur_realm.global_epoch = self.next_global_epoch;
     }
 
     /// Advances `global_epoch` and `global_struct_epoch`, skipping `0` so zeroed IC slots always miss.
     #[inline]
     pub(crate) fn bump_global_epoch(&mut self) {
-        self.bump_global_value_epoch();
         self.bump_global_struct_epoch();
     }
 
     /// Returns a direct pointer to an existing own data property slot on realm 0's `globalThis`
     /// together with its writable flag (`1` = writable data property, `0` = read-only).
     ///
-    /// Returns `None` for non-root realms, lexical globals, missing/inherited properties,
-    /// and accessors. The returned pointer stays valid only while `self.global_struct_epoch`
-    /// is unchanged.
+    /// Returns `None` for non-root realms, dictionary-mode global objects, lexical globals,
+    /// missing/inherited properties, and accessors. The returned pointer stays valid only
+    /// while `self.heap.global_struct_epoch` is unchanged.
     #[cfg(feature = "jit")]
     pub(crate) fn global_var_cell_info(&mut self, name: &str) -> Option<(*mut u64, u8)> {
         if self.current_realm.index() != 0 {
@@ -6227,22 +6229,7 @@ impl Vm {
         let flags =
             crate::gc::CellFlags::from_bits(((w0 >> crate::gc::header::FLAGS_SHIFT) & 0xFF) as u8);
         if flags.contains(crate::gc::CellFlags::DICT_MODE) {
-            let dict = self.heap.side_tables().dict_props.get(&cell)?;
-            let idx = dict.get_index(key)?;
-            let (_, _, desc_opt) = dict.entries.get(idx)?;
-            let is_writable = match desc_opt {
-                Some(desc) => match desc.kind {
-                    crate::property::PropertyKind::Data => {
-                        desc.attrs.writable && !self.cur_realm.global_consts.contains(name)
-                    }
-                    crate::property::PropertyKind::Accessor { .. } => return None,
-                },
-                None => !self.cur_realm.global_consts.contains(name),
-            };
-            let entry_ptr = dict.entries.as_ptr().wrapping_add(idx) as *const u8;
-            let val_ptr =
-                entry_ptr.wrapping_add(crate::heap::DictProperties::ENTRY_VALUE_OFFSET) as *mut u64;
-            return Some((val_ptr, u8::from(is_writable)));
+            return None;
         }
         let shape = (w0 >> crate::gc::header::SHAPE_SHIFT) as u32;
         let slot = self.shapes.lookup_key(crate::shape::ShapeId(shape), key)?;
@@ -12252,9 +12239,13 @@ impl Vm {
         else {
             return;
         };
-        if !self.is_cacheable_plain_global(name) {
+        if self
+            .global_lex_tables
+            .get(self.current_realm.index() as usize)
+            .is_some_and(|t| t.slots.contains_key(name))
+        {
             self.ic_check_abort(
-                "MISMATCH_NON_CACHEABLE_GLOBAL",
+                "MISMATCH_LEXICAL_SHADOW",
                 site,
                 op,
                 cache_kind,
@@ -12281,6 +12272,17 @@ impl Vm {
                 self.ic_check_abort("MISMATCH", site, op, cache_kind, name, hit_val, gt_val);
             }
             return;
+        }
+        if !self.is_cacheable_plain_global(name) {
+            self.ic_check_abort(
+                "MISMATCH_NON_CACHEABLE_GLOBAL",
+                site,
+                op,
+                cache_kind,
+                name,
+                hit_val,
+                JsValue::undefined(),
+            );
         }
         let Some(expected) = self.cur_realm.globals.get(name).copied() else {
             self.ic_check_abort(
@@ -12766,7 +12768,7 @@ mod tests {
 
         // Define a reader function so we can invoke the same proto_id repeatedly.
         vm.eval_source("function readG() { return g_val; }")?;
-        let epoch_before_first_call = vm.cur_realm.global_epoch;
+        let epoch_before_first_call = vm.heap.global_value_epoch;
         let first = vm.eval_source("readG()")?;
         assert_eq!(first.as_int(), Some(10));
 
@@ -12776,39 +12778,39 @@ mod tests {
             .iter()
             .flat_map(|row| row.iter())
             .flat_map(|s| [s.e0, s.e1])
-            .any(|e| e.epoch == vm.cur_realm.global_epoch && e.value.as_int() == Some(10));
+            .any(|e| e.epoch == vm.heap.global_value_epoch && e.value.as_int() == Some(10));
         assert!(has_current_entry);
-        assert!(vm.cur_realm.global_epoch >= epoch_before_first_call);
+        assert!(vm.heap.global_value_epoch >= epoch_before_first_call);
 
         // Second read keeps the same epoch and hits the cached value.
-        let epoch_before_hit = vm.cur_realm.global_epoch;
+        let epoch_before_hit = vm.heap.global_value_epoch;
         let second = vm.eval_source("readG()")?;
         assert_eq!(second.as_int(), Some(10));
-        assert_eq!(vm.cur_realm.global_epoch, epoch_before_hit);
+        assert_eq!(vm.heap.global_value_epoch, epoch_before_hit);
 
         // Host overwrite via set_global invalidates the epoch.
         vm.set_global("g_val", JsValue::from_int(42));
-        assert_ne!(vm.cur_realm.global_epoch, epoch_before_hit);
+        assert_ne!(vm.heap.global_value_epoch, epoch_before_hit);
         let third = vm.eval_source("readG()")?;
         assert_eq!(third.as_int(), Some(42));
 
         // JS assignment via SetGlobal invalidates the epoch.
-        let epoch_before_js_write = vm.cur_realm.global_epoch;
+        let epoch_before_js_write = vm.heap.global_value_epoch;
         vm.eval_source("g_val = 99;")?;
-        assert_ne!(vm.cur_realm.global_epoch, epoch_before_js_write);
+        assert_ne!(vm.heap.global_value_epoch, epoch_before_js_write);
         let fourth = vm.eval_source("readG()")?;
         assert_eq!(fourth.as_int(), Some(99));
 
         // GC invalidates the epoch so stale handles cannot be reused.
-        let epoch_before_gc = vm.cur_realm.global_epoch;
+        let epoch_before_gc = vm.heap.global_value_epoch;
         let _ = vm.collect_garbage();
-        assert_ne!(vm.cur_realm.global_epoch, epoch_before_gc);
+        assert_ne!(vm.heap.global_value_epoch, epoch_before_gc);
         let stale_match = vm
             .proto_global_ic
             .iter()
             .flat_map(|row| row.iter())
             .flat_map(|s| [s.e0, s.e1])
-            .any(|e| e.epoch == vm.cur_realm.global_epoch);
+            .any(|e| e.epoch == vm.heap.global_value_epoch);
         assert!(!stale_match);
         let fifth = vm.eval_source("readG()")?;
         assert_eq!(fifth.as_int(), Some(99));

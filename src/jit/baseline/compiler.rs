@@ -334,6 +334,8 @@ mod x86_64_impl {
     const OFF_IC_CHECK_PROP_HIT: i32 = offset_of!(JitHelpers, ic_check_prop_hit) as i32;
     #[cfg(feature = "ic-check")]
     const OFF_IC_CHECK_GLOBAL_HIT: i32 = offset_of!(JitHelpers, ic_check_global_hit) as i32;
+    #[cfg(feature = "ic-check")]
+    const OFF_IC_CHECK_GLOBAL_VAR_PTR: i32 = offset_of!(JitHelpers, ic_check_global_var_ptr) as i32;
 
     const OFF_GIC_E0_EPOCH: i32 =
         (offset_of!(GlobalIcSlot, e0) + offset_of!(GlobalIcEntry, epoch)) as i32;
@@ -1306,6 +1308,21 @@ mod x86_64_impl {
         }
 
         #[cfg(feature = "ic-check")]
+        fn emit_ic_check_global_var_ptr(&mut self, name_idx: u16, is_write: u32) {
+            self.a.mov_mr(Reg::Rsp, 8, Reg::Rcx);
+            self.a.mov_rr(Reg::Rdi, CTX);
+            self.a.mov_rr(Reg::Rsi, Reg::Rcx);
+            self.a.mov_rm32(Reg::Rdx, CTX, OFF_PROTO_ID);
+            self.a.mov_ri32(Reg::Rcx, u32::from(name_idx));
+            self.a.mov_ri32(Reg::R8, is_write);
+            self.a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+            self.a
+                .mov_rm(Reg::Rax, Reg::Rax, OFF_IC_CHECK_GLOBAL_VAR_PTR);
+            self.a.call_r(Reg::Rax);
+            self.a.mov_rm(Reg::Rcx, Reg::Rsp, 8);
+        }
+
+        #[cfg(feature = "ic-check")]
         fn emit_ic_check_prop_hit(&mut self, obj: u16, name_idx: u16, ic_idx: u16, kind_code: u32) {
             self.a.mov_mr(Reg::Rsp, 8, Reg::Rax);
             self.a.mov_rr(Reg::R9, Reg::Rax);
@@ -1372,6 +1389,8 @@ mod x86_64_impl {
                 .mov_rm(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_STRUCT_EPOCH);
             self.a.cmp_rr(Reg::R8, Reg::Rdx);
             let j_var_miss_epoch = self.a.jcc_rel32(Cond::Ne);
+            #[cfg(feature = "ic-check")]
+            self.emit_ic_check_global_var_ptr(name_idx, 0);
             self.a.mov_rm(Reg::Rax, Reg::Rcx, 0);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
             #[cfg(feature = "ic-check")]
@@ -1502,6 +1521,8 @@ mod x86_64_impl {
                 .mov_rm(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_STRUCT_EPOCH);
             self.a.cmp_rr(Reg::R8, Reg::Rdx);
             let s_var_epoch = self.a.jcc_rel32(Cond::Ne);
+            #[cfg(feature = "ic-check")]
+            self.emit_ic_check_global_var_ptr(name_idx, 1);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
             self.a.mov_mr(Reg::Rcx, 0, Reg::Rdx);
             let j_done = self.a.jmp_rel32();

@@ -2138,6 +2138,13 @@ pub struct Heap {
     /// Tracked `(backing_buffer, cell)` entries for `TypedArray` arena cells so
     /// buffer detach/resize can sync inline headers in O(# live TypedArrays).
     ta_cells: Vec<(Handle, u32)>,
+    /// Monotonic epoch bumped on structural changes to any marked global object
+    /// (storage move/grow/free, dict conversion, shape/attr/accessor/proto/extensibility/delete).
+    pub(crate) global_struct_epoch: u64,
+    /// Monotonic epoch bumped on any value write or structural change to a marked global object.
+    pub(crate) global_value_epoch: u64,
+    /// Arena cell indices of marked realm `globalThis` objects.
+    global_cells: Vec<u32>,
     /// Cached `word1.proto` cell indices for built-in instances allocated in the current realm.
     /// Updated from `RealmState` whenever a prototype is created or the active realm switches.
     default_protos: DefaultProtos,
@@ -2172,9 +2179,57 @@ impl Heap {
             full_gc_runs: 0,
             minor_gc_runs: 0,
             ta_cells: Vec::new(),
+            global_struct_epoch: 1,
+            global_value_epoch: 1,
+            global_cells: Vec::new(),
             default_protos: DefaultProtos::default(),
             #[cfg(test)]
             fail_check_budget_after: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Records `handle`'s arena cell index as a realm global object so mutations
+    /// to its property storage or values advance the global epoch counters.
+    pub(crate) fn mark_global_object(&mut self, handle: Handle) {
+        let cell = handle.index();
+        if !self.global_cells.contains(&cell) {
+            self.global_cells.push(cell);
+        }
+    }
+
+    /// Returns `true` if `cell` is a marked realm global object.
+    #[inline]
+    pub(crate) fn is_global_cell(&self, cell: u32) -> bool {
+        self.global_cells.first().copied() == Some(cell)
+            || (self.global_cells.len() > 1 && self.global_cells[1..].contains(&cell))
+    }
+
+    /// Advances `global_value_epoch`, skipping `0` so zeroed IC slots always miss.
+    #[inline]
+    pub(crate) fn bump_global_value_epoch(&mut self) {
+        self.global_value_epoch = self.global_value_epoch.wrapping_add(1).max(1);
+    }
+
+    /// Advances `global_struct_epoch` and `global_value_epoch`, skipping `0`.
+    #[inline]
+    pub(crate) fn bump_global_struct_epoch(&mut self) {
+        self.global_struct_epoch = self.global_struct_epoch.wrapping_add(1).max(1);
+        self.bump_global_value_epoch();
+    }
+
+    /// Bumps `global_struct_epoch` (and `global_value_epoch`) if `cell` is a global object.
+    #[inline]
+    pub(crate) fn note_global_struct_change(&mut self, cell: u32) {
+        if self.is_global_cell(cell) {
+            self.bump_global_struct_epoch();
+        }
+    }
+
+    /// Bumps `global_value_epoch` if `cell` is a global object.
+    #[inline]
+    pub(crate) fn note_global_value_change(&mut self, cell: u32) {
+        if self.is_global_cell(cell) {
+            self.bump_global_value_epoch();
         }
     }
 
@@ -2375,8 +2430,9 @@ impl Heap {
     /// Updates a cell's `Header::proto` field with the GC write barrier.
     #[inline]
     pub(crate) fn set_cell_proto(&mut self, handle: Handle, proto: Option<Handle>) {
-        self.gc
-            .set_proto(handle.index(), proto.map_or(0, Handle::index));
+        let cell = handle.index();
+        self.gc.set_proto(cell, proto.map_or(0, Handle::index));
+        self.note_global_struct_change(cell);
     }
 
     /// Restores an array cell's shape word from `FAST_META_SLOW` back to `FAST_META_ARRAY`
@@ -2458,6 +2514,7 @@ impl Heap {
         self.gc
             .write_raw(dst_cell, arena_store::OBJ_SLOT_LEN_OFFSET, slot_len as u64);
         self.gc.barrier(dst_cell);
+        self.note_global_struct_change(dst_cell);
     }
 
     /// Returns a mutable pointer to the GC arena base for JIT code.
@@ -2490,7 +2547,11 @@ impl Heap {
         if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Object as u8 {
             return false;
         }
-        arena_store::write_obj_slot_in_place(&mut self.gc, cell, slot, val)
+        let ok = arena_store::write_obj_slot_in_place(&mut self.gc, cell, slot, val);
+        if ok {
+            self.note_global_value_change(cell);
+        }
+        ok
     }
 
     /// Stubbed for Item 8 JIT cutover.
@@ -4571,9 +4632,16 @@ impl Heap {
                     entry.1 = value;
                 }
                 self.gc.barrier(cell);
+                self.note_global_value_change(cell);
             } else {
+                let old_storage = self.gc.storage(cell);
                 arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, value)
                     .map_err(|_| EcmaError::OutOfMemory)?;
+                if self.gc.storage(cell) != old_storage {
+                    self.note_global_struct_change(cell);
+                } else {
+                    self.note_global_value_change(cell);
+                }
             }
             return Ok(slot);
         }
@@ -4585,6 +4653,7 @@ impl Heap {
             let dict = self.tables.dict_props.entry(cell).or_default();
             let (idx, _) = dict.insert(key, value, None);
             self.gc.barrier(cell);
+            self.note_global_struct_change(cell);
             return Ok(idx as u32);
         }
         if slot_count >= self.dict_threshold(handle) {
@@ -4603,6 +4672,7 @@ impl Heap {
         arena_store::write_obj_slot(&mut self.gc, &mut self.tables, cell, slot, value)
             .map_err(|_| EcmaError::OutOfMemory)?;
         self.gc.set_shape(cell, new_shape.0);
+        self.note_global_struct_change(cell);
         Ok(slot)
     }
 
@@ -4666,6 +4736,7 @@ impl Heap {
         self.gc.write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, 0);
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::DICT_MODE, true);
         self.gc.barrier(cell);
+        self.note_global_struct_change(cell);
     }
 
     /// Converts `handle` to dictionary mode and inserts `key`.
@@ -4735,6 +4806,7 @@ impl Heap {
             .write_value(cell, arena_store::OBJ_INLINE_OFFSET + slot, val.to_bits());
         self.gc
             .write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, (slot + 1) as u64);
+        self.note_global_struct_change(cell);
         true
     }
 
@@ -4783,6 +4855,7 @@ impl Heap {
             return false;
         }
         self.gc.set_shape(cell, new_shape.0);
+        self.note_global_struct_change(cell);
         true
     }
 
@@ -4918,6 +4991,7 @@ impl Heap {
             let dict = self.tables.dict_props.entry(cell).or_default();
             let (idx, _) = dict.insert(key, stored_val, stored_desc);
             self.gc.barrier(cell);
+            self.note_global_struct_change(cell);
             return Ok(idx as u32);
         }
         if existing_slot.is_none() && slot_count >= self.dict_threshold(handle) {
@@ -4947,6 +5021,7 @@ impl Heap {
             .put_accessor(&mut self.gc, cell, slot, desc_accessor_pair(&desc));
         self.gc.set_shape(cell, new_shape.0);
         self.gc.barrier(cell);
+        self.note_global_struct_change(cell);
         Ok(slot)
     }
 
@@ -5083,6 +5158,7 @@ impl Heap {
         };
         if done {
             self.gc.barrier(cell);
+            self.note_global_struct_change(cell);
         }
         done
     }
@@ -5102,6 +5178,7 @@ impl Heap {
         let cell = handle.index();
         if self.is_object_cell(cell) {
             arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::EXTENSIBLE, false);
+            self.note_global_struct_change(cell);
         }
     }
 
@@ -5228,6 +5305,7 @@ impl Heap {
                 && dict.remove(key).is_some()
             {
                 self.shrink_accounting(VALUE_BYTES);
+                self.note_global_struct_change(cell);
             }
             return Ok(true);
         }
@@ -5309,6 +5387,7 @@ impl Heap {
             self.tables.accessors.insert(cell, Box::new(new_pairs));
         }
         self.gc.barrier(cell);
+        self.note_global_struct_change(cell);
         Ok(true)
     }
 
@@ -5365,6 +5444,7 @@ impl Heap {
         } else if let Some(s) = new_shape {
             self.gc.set_shape(cell, s.0);
         }
+        self.note_global_struct_change(cell);
         Ok(())
     }
 
@@ -5539,6 +5619,7 @@ impl Heap {
                 .or_default()
                 .insert(key, stored_val, Some(desc));
             self.gc.barrier(cell);
+            self.note_global_struct_change(cell);
             return Ok(());
         }
         if existing.is_none() && slot_count >= self.dict_threshold(handle) {
@@ -5573,6 +5654,7 @@ impl Heap {
         );
         self.gc.set_shape(cell, new_shape.0);
         self.gc.barrier(cell);
+        self.note_global_struct_change(cell);
         Ok(())
     }
 
@@ -5766,6 +5848,7 @@ impl Heap {
         };
         if wrote {
             self.gc.barrier(cell);
+            self.note_global_value_change(cell);
         }
         wrote
     }
@@ -6014,6 +6097,11 @@ impl Heap {
                 self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::TypedArray as u8
             });
         }
+        if !self.global_cells.is_empty() {
+            self.global_cells.retain(|&cell| {
+                self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8
+            });
+        }
         let freed_side = self.drain_freed_side_bytes();
         debug_assert!(
             weak_reclaimed <= self.side_bytes,
@@ -6086,6 +6174,11 @@ impl Heap {
         if !self.ta_cells.is_empty() {
             self.ta_cells.retain(|&(_, cell)| {
                 self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::TypedArray as u8
+            });
+        }
+        if !self.global_cells.is_empty() {
+            self.global_cells.retain(|&cell| {
+                self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8
             });
         }
         let freed_side = self.drain_freed_side_bytes();

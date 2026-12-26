@@ -44,6 +44,7 @@ impl Realm {
         install_builtins(&mut vm)?;
         if vm.cur_realm.global_this.is_undefined() {
             let g = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+            vm.heap.mark_global_object(g);
             let gv = JsValue::from_handle(g);
             vm.cur_realm.global_this = gv;
             vm.cur_realm.globals.insert("globalThis".into(), gv);

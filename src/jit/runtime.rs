@@ -108,9 +108,9 @@ pub struct JitContext {
     pub inline_slots_ptr: *mut u64,
     /// Base pointer to the heap's parallel `slot_gen` table for inline write barriers.
     pub slot_gen_ptr: *mut u8,
-    /// Pointer to `Vm::global_epoch`.
+    /// Pointer to `Heap::global_value_epoch`.
     pub global_epoch_ptr: *const u64,
-    /// Pointer to `Vm::global_struct_epoch`.
+    /// Pointer to `Heap::global_struct_epoch`.
     pub global_struct_epoch_ptr: *const u64,
     /// Pointer to `Vm::scalar_repl_cell`'s `u32` version word.
     pub scalar_repl_ver_ptr: *const u32,
@@ -578,6 +578,9 @@ pub struct JitHelpers {
     /// Verifies a JIT/Baseline global IC hit against the uncached lookup.
     #[cfg(feature = "ic-check")]
     pub ic_check_global_hit: extern "C" fn(*mut JitContext, u32, u32, u64, u32),
+    /// Verifies a JIT or Baseline direct `globalThis` `var_cell_ptr` read/write.
+    #[cfg(feature = "ic-check")]
+    pub ic_check_global_var_ptr: extern "C" fn(*mut JitContext, *mut u64, u32, u32, u32),
     /// Verifies a JIT host-call IC hit against the callee function's native id.
     #[cfg(feature = "ic-check")]
     pub ic_check_host_call: extern "C" fn(*mut JitContext, u64, u32, u32, u32, u32),
@@ -667,6 +670,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     ic_check_prop_hit: jit_ic_check_prop_hit,
     #[cfg(feature = "ic-check")]
     ic_check_global_hit: jit_ic_check_global_hit,
+    #[cfg(feature = "ic-check")]
+    ic_check_global_var_ptr: jit_ic_check_global_var_ptr,
     #[cfg(feature = "ic-check")]
     ic_check_host_call: jit_ic_check_host_call,
     #[cfg(feature = "ic-check")]
@@ -761,6 +766,52 @@ pub(crate) extern "C" fn jit_ic_check_global_hit(
         "GetGlobal",
         kind,
     );
+}
+
+/// Verifies a JIT or Baseline direct `globalThis` `var_cell_ptr` read or write
+/// against a freshly computed `Vm::global_var_cell_info(name)`.
+#[cfg(feature = "ic-check")]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_ic_check_global_var_ptr(
+    ctx: *mut JitContext,
+    cached_ptr: *mut u64,
+    proto_id: u32,
+    name_idx: u32,
+    is_write: u32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` and `vm` remain valid and exclusively borrowed for this synchronous call.
+    let (vm_ptr, ctx_proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
+    if vm_ptr.is_null() {
+        return;
+    }
+    let effective_proto_id = if proto_id == u32::MAX {
+        ctx_proto_id
+    } else {
+        proto_id
+    };
+    // SAFETY: `vm_ptr` is valid for the duration of the JIT frame.
+    let vm = unsafe { &mut *vm_ptr };
+    let name_arc = vm.read_const_str_arc(effective_proto_id, name_idx as u16);
+    let name = name_arc.as_deref().unwrap_or("");
+    let computed = vm.global_var_cell_info(name);
+    let ok = matches!(
+        computed,
+        Some((computed_ptr, computed_writable))
+            if computed_ptr == cached_ptr && (is_write == 0 || computed_writable != 0)
+    );
+    if !ok {
+        eprintln!(
+            "[ic-check] global var_cell_ptr mismatch proto={effective_proto_id} name={name:?} \
+             is_write={is_write} cached_ptr={cached_ptr:p} computed={computed:?} \
+             realm={} struct_epoch={}",
+            vm.current_realm.index(),
+            vm.heap.global_struct_epoch,
+        );
+        std::process::abort();
+    }
 }
 
 /// Verifies a JIT host-call IC hit against the callee's native function identity.
@@ -1912,13 +1963,23 @@ fn with_ctx_vm_rooted<R>(
     let inline_slots_ptr = vm.heap.inline_slots_raw();
     let slot_gen_ptr = vm.heap.slot_gen_raw();
     let (gic_ptr, gic_len) = vm.global_ic_raw(proto_id);
+    if let Some(target) = vm.jit_direct_targets.get_mut(proto_id as usize) {
+        target.global_ics_ptr = gic_ptr;
+        target.global_ics_len = gic_len;
+    }
+    let (glex_ptr, glex_len) = vm
+        .global_lex_tables
+        .get_mut(vm.current_realm.index() as usize)
+        .map_or((std::ptr::null_mut(), 0u32), |t| {
+            (t.cells.as_mut_ptr(), t.cells.len() as u32)
+        });
     let dt_ptr = vm.jit_direct_targets.as_ptr();
     let dt_len = vm.jit_direct_targets.len();
     let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
     let rs_cap = vm.reg_stack.len();
     // SAFETY: `ctx` remains valid and exclusively accessed for this trampoline call.
-    // Refresh `regs_ptr` and direct-call/register-stack base pointers in case a nested
-    // call reallocated `vm.reg_stack` or `vm.jit_direct_targets`.
+    // Refresh `regs_ptr` and direct-call/register-stack/global-IC/global-lex base pointers
+    // in case a nested call reallocated any VM-owned backing buffer.
     unsafe {
         (*ctx).fast_meta_ptr = fm_ptr;
         (*ctx).fast_meta_len = fm_len;
@@ -1926,6 +1987,8 @@ fn with_ctx_vm_rooted<R>(
         (*ctx).slot_gen_ptr = slot_gen_ptr;
         (*ctx).global_ics_ptr = gic_ptr;
         (*ctx).global_ics_len = gic_len;
+        (*ctx).global_lex_ptr = glex_ptr;
+        (*ctx).global_lex_len = glex_len;
         (*ctx).direct_targets_ptr = dt_ptr;
         (*ctx).direct_targets_len = dt_len;
         (*ctx).reg_stack_base_ptr = rs_base;
@@ -2002,7 +2065,7 @@ pub extern "C" fn jit_get_global(
         |vm, _frame_idx, proto_id| {
             let p_idx = proto_id as usize;
             let n_idx = name_idx as usize;
-            let epoch = vm.cur_realm.global_epoch;
+            let epoch = vm.heap.global_value_epoch;
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
             let val = vm.get_global_value(name, allow_missing_for_typeof != 0)?;
@@ -2036,7 +2099,7 @@ pub extern "C" fn jit_get_global(
                 };
                 let is_plain = vm.is_cacheable_plain_global(name);
                 if var_cell.is_some() || is_plain {
-                    let struct_epoch = vm.global_struct_epoch;
+                    let struct_epoch = vm.heap.global_struct_epoch;
                     if vm.proto_global_ic.len() <= p_idx {
                         vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                     }
@@ -2128,7 +2191,7 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                     }
                 }
             } else if let Some((cell_ptr, writable)) = vm.global_var_cell_info(name) {
-                let struct_epoch = vm.global_struct_epoch;
+                let struct_epoch = vm.heap.global_struct_epoch;
                 if vm.proto_global_ic.len() <= p_idx {
                     vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                 }

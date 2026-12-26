@@ -1302,6 +1302,8 @@ struct HelperSigs {
     #[cfg(feature = "ic-check")]
     ic_check_global_hit: SigRef,
     #[cfg(feature = "ic-check")]
+    ic_check_global_var_ptr: SigRef,
+    #[cfg(feature = "ic-check")]
     ic_check_host_call: SigRef,
     #[cfg(feature = "ic-check")]
     ic_check_bound_call: SigRef,
@@ -1557,6 +1559,14 @@ impl HelperSigs {
                 types::I32,
                 types::I32,
                 types::I64,
+                types::I32,
+            ])),
+            #[cfg(feature = "ic-check")]
+            ic_check_global_var_ptr: builder.import_signature(mk_void(&[
+                ptr_ty,
+                ptr_ty,
+                types::I32,
+                types::I32,
                 types::I32,
             ])),
             #[cfg(feature = "ic-check")]
@@ -6459,6 +6469,27 @@ fn emit_ic_check_global_hit(
 }
 
 #[cfg(feature = "ic-check")]
+fn emit_ic_check_global_var_ptr(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    var_cell_ptr: Value,
+    name_idx: u16,
+    is_write: u32,
+) {
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, ic_check_global_var_ptr));
+    let proto_v = builder
+        .ins()
+        .iconst(types::I32, i64::from(state.caller_proto_id));
+    let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+    let write_v = builder.ins().iconst(types::I32, i64::from(is_write));
+    builder.ins().call_indirect(
+        state.sigs.ic_check_global_var_ptr,
+        fn_ptr,
+        &[state.ctx_ptr, var_cell_ptr, proto_v, name_v, write_v],
+    );
+}
+
+#[cfg(feature = "ic-check")]
 #[allow(clippy::too_many_arguments)]
 fn emit_ic_check_prop_hit(
     builder: &mut FunctionBuilder<'_>,
@@ -6705,6 +6736,8 @@ fn emit_get_global(
         .brif(var_ok, var_hit_block, &[], check_epoch_block, &[]);
 
     builder.switch_to_block(var_hit_block);
+    #[cfg(feature = "ic-check")]
+    emit_ic_check_global_var_ptr(builder, state, var_cell_ptr, name_idx, 0);
     let var_val = builder
         .ins()
         .load(types::I64, MemFlagsData::trusted(), var_cell_ptr, 0);
@@ -6974,6 +7007,8 @@ fn emit_set_global(
         .brif(var_ok, var_store_block, &[], slow_block, &[]);
 
     builder.switch_to_block(var_store_block);
+    #[cfg(feature = "ic-check")]
+    emit_ic_check_global_var_ptr(builder, state, var_cell_ptr, name_idx, 1);
     builder
         .ins()
         .store(MemFlagsData::trusted(), val, var_cell_ptr, 0);
@@ -21797,8 +21832,8 @@ mod tests {
         let inline_slots_ptr = vm.heap.inline_slots_raw();
         let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(vm.cur_realm.global_epoch);
-        let global_struct_epoch_ptr = std::ptr::addr_of!(vm.global_struct_epoch);
+        let global_epoch_ptr = std::ptr::addr_of!(vm.heap.global_value_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(vm.heap.global_struct_epoch);
         let scalar_repl_ver_ptr = vm.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(vm.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = vm
@@ -22271,8 +22306,8 @@ mod tests {
         let inline_slots_ptr = vm.heap.inline_slots_raw();
         let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
-        let global_epoch_ptr = std::ptr::addr_of!(vm.cur_realm.global_epoch);
-        let global_struct_epoch_ptr = std::ptr::addr_of!(vm.global_struct_epoch);
+        let global_epoch_ptr = std::ptr::addr_of!(vm.heap.global_value_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(vm.heap.global_struct_epoch);
         let scalar_repl_ver_ptr = vm.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(vm.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = vm
