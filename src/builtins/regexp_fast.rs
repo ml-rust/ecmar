@@ -629,8 +629,11 @@ impl FastMatcher {
         parse_literal_alt(source, ignore_case, multiline)
     }
 
-    /// Builds a specialized matcher directly from an already-parsed `regexr` AST.
+    /// Builds a specialized matcher directly from a Unicode JS pattern and its parsed AST.
+    /// Ranges cover the full ECMAScript code-point space `0..=0x10FFFF`, including surrogates
+    /// `0xD800..=0xDFFF`.
     pub(crate) fn from_ast(
+        source: &str,
         ast: &regexr::parser::Ast,
         ignore_case: bool,
         multiline: bool,
@@ -641,6 +644,24 @@ impl FastMatcher {
         if ignore_case || multiline || sticky || !unicode {
             return None;
         }
+        if let Some((ranges, negated)) = parse_anchored_unicode_class_plus(source) {
+            return Some(Self::AnchoredCodepointClassPlus {
+                ranges: Arc::from(ranges),
+                negated,
+            });
+        }
+        let inner_src = source.strip_prefix('^')?.strip_suffix("+$")?;
+        let add_surrogates = if let Some(prop) = inner_src
+            .strip_prefix(r"\p{")
+            .or_else(|| inner_src.strip_prefix(r"\P{"))
+            .and_then(|s| s.strip_suffix('}'))
+        {
+            unicode_prop_matches_surrogates(prop)
+        } else if matches!(inner_src, r"\s" | r"\S" | r"\d" | r"\D" | r"\w" | r"\W") {
+            false
+        } else {
+            return None;
+        };
         let mut expr = &ast.expr;
         while let Expr::Group(g) = expr {
             match g.kind {
@@ -674,7 +695,7 @@ impl FastMatcher {
         let Expr::Class(cls) = inner else {
             return None;
         };
-        if cls.ranges.is_empty() {
+        if cls.ranges.is_empty() && !add_surrogates {
             return None;
         }
         let mut raw: Vec<(u32, u32)> = cls
@@ -682,19 +703,10 @@ impl FastMatcher {
             .iter()
             .map(|r| (r.start as u32, r.end as u32))
             .collect();
-        raw.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
-        for (lo, hi) in raw {
-            if let Some(last) = merged.last_mut()
-                && lo <= last.1.saturating_add(1)
-            {
-                if hi > last.1 {
-                    last.1 = hi;
-                }
-                continue;
-            }
-            merged.push((lo, hi));
+        if add_surrogates {
+            raw.push((0xD800, 0xDFFF));
         }
+        let merged = merge_u32_ranges(raw);
         Some(Self::AnchoredCodepointClassPlus {
             ranges: Arc::from(merged),
             negated: cls.negated,
@@ -1633,6 +1645,238 @@ fn expand_replacement_utf16(
     push_utf16_slice(out, &template_u16[done..], max_len)
 }
 
+fn merge_u32_ranges(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    raw.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+    for (lo, hi) in raw {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            if hi > last.1 {
+                last.1 = hi;
+            }
+            continue;
+        }
+        merged.push((lo, hi));
+    }
+    merged
+}
+
+fn unicode_prop_matches_surrogates(expr: &str) -> bool {
+    matches!(
+        expr,
+        "Cs" | "Surrogate"
+            | "C"
+            | "Other"
+            | "Any"
+            | "General_Category=Cs"
+            | "General_Category=Surrogate"
+            | "General_Category=C"
+            | "General_Category=Other"
+            | "gc=Cs"
+            | "gc=Surrogate"
+            | "gc=C"
+            | "gc=Other"
+    )
+}
+
+fn parse_u32_hex_digits(chars: &[char], start: usize, count: usize) -> Option<u32> {
+    let mut val = 0u32;
+    for k in 0..count {
+        let d = chars.get(start + k)?.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn parse_class_escape_code_point(chars: &[char], pos: usize) -> Option<(u32, usize)> {
+    if chars.get(pos)? != &'\\' {
+        return None;
+    }
+    let next = *chars.get(pos + 1)?;
+    match next {
+        '0' => Some((0x00, pos + 2)),
+        'n' => Some((0x0A, pos + 2)),
+        'r' => Some((0x0D, pos + 2)),
+        't' => Some((0x09, pos + 2)),
+        'f' => Some((0x0C, pos + 2)),
+        'v' => Some((0x0B, pos + 2)),
+        'b' => Some((0x08, pos + 2)),
+        'x' => Some((parse_u32_hex_digits(chars, pos + 2, 2)?, pos + 4)),
+        'u' => {
+            if chars.get(pos + 2) == Some(&'{') {
+                let mut j = pos + 3;
+                let mut cp = 0u32;
+                let mut digits = 0usize;
+                while j < chars.len() && chars[j] != '}' {
+                    let d = chars[j].to_digit(16)?;
+                    cp = cp.checked_mul(16)?.checked_add(d)?;
+                    if cp > 0x10FFFF {
+                        return None;
+                    }
+                    digits += 1;
+                    j += 1;
+                }
+                if digits == 0 || chars.get(j) != Some(&'}') {
+                    return None;
+                }
+                Some((cp, j + 1))
+            } else {
+                let mut cp = parse_u32_hex_digits(chars, pos + 2, 4)?;
+                let mut end = pos + 6;
+                if (0xD800..=0xDBFF).contains(&cp)
+                    && chars.get(end) == Some(&'\\')
+                    && chars.get(end + 1) == Some(&'u')
+                    && chars.get(end + 2) != Some(&'{')
+                    && let Some(lo) = parse_u32_hex_digits(chars, end + 2, 4)
+                    && (0xDC00..=0xDFFF).contains(&lo)
+                {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    end += 6;
+                }
+                Some((cp, end))
+            }
+        }
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P' | 'q' | 'c' => None,
+        other => Some((other as u32, pos + 2)),
+    }
+}
+
+fn parse_anchored_unicode_class_plus(source: &str) -> Option<(Vec<(u32, u32)>, bool)> {
+    let body = source.strip_prefix('^')?.strip_suffix("+$")?;
+    if let Some(expr) = body.strip_prefix(r"\p{").and_then(|s| s.strip_suffix('}')) {
+        return match expr {
+            "Any" => Some((Vec::new(), true)),
+            "Cs"
+            | "Surrogate"
+            | "General_Category=Cs"
+            | "General_Category=Surrogate"
+            | "gc=Cs"
+            | "gc=Surrogate" => Some((vec![(0xD800, 0xDFFF)], false)),
+            _ => None,
+        };
+    }
+    if let Some(expr) = body.strip_prefix(r"\P{").and_then(|s| s.strip_suffix('}')) {
+        return match expr {
+            "Any" => Some((Vec::new(), false)),
+            "Cs"
+            | "Surrogate"
+            | "General_Category=Cs"
+            | "General_Category=Surrogate"
+            | "gc=Cs"
+            | "gc=Surrogate" => Some((vec![(0xD800, 0xDFFF)], true)),
+            _ => None,
+        };
+    }
+    let inner = body.strip_prefix('[')?.strip_suffix(']')?;
+    let chars: Vec<char> = inner.chars().collect();
+    let mut pos = 0usize;
+    let negated = if chars.first() == Some(&'^') {
+        pos = 1;
+        true
+    } else {
+        false
+    };
+    if pos == chars.len() {
+        return Some((Vec::new(), negated));
+    }
+    let mut raw: Vec<(u32, u32)> = Vec::new();
+    let (mut has_s, mut has_big_s) = (false, false);
+    let (mut has_w, mut has_big_w) = (false, false);
+    let (mut has_d, mut has_big_d) = (false, false);
+    let mut has_non_shorthand = false;
+    while pos < chars.len() {
+        let ch = chars[pos];
+        if ch == '[' {
+            return None;
+        }
+        if ch == '\\' {
+            match chars.get(pos + 1)? {
+                's' => {
+                    has_s = true;
+                    pos += 2;
+                    continue;
+                }
+                'S' => {
+                    has_big_s = true;
+                    pos += 2;
+                    continue;
+                }
+                'w' => {
+                    has_w = true;
+                    pos += 2;
+                    continue;
+                }
+                'W' => {
+                    has_big_w = true;
+                    pos += 2;
+                    continue;
+                }
+                'd' => {
+                    has_d = true;
+                    pos += 2;
+                    continue;
+                }
+                'D' => {
+                    has_big_d = true;
+                    pos += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        has_non_shorthand = true;
+        let (lo, next) = if ch == '\\' {
+            parse_class_escape_code_point(&chars, pos)?
+        } else {
+            (ch as u32, pos + 1)
+        };
+        if chars.get(next) == Some(&'-') && next + 1 < chars.len() {
+            let (hi, after) = if chars[next + 1] == '\\' {
+                parse_class_escape_code_point(&chars, next + 1)?
+            } else {
+                (chars[next + 1] as u32, next + 2)
+            };
+            if lo > hi {
+                return None;
+            }
+            raw.push((lo, hi));
+            pos = after;
+        } else {
+            raw.push((lo, lo));
+            pos = next;
+        }
+    }
+    let is_universal = (has_s && has_big_s) || (has_w && has_big_w) || (has_d && has_big_d);
+    if is_universal {
+        return Some((Vec::new(), !negated));
+    }
+    if has_s || has_big_s || has_w || has_big_w || has_d || has_big_d || !has_non_shorthand {
+        return None;
+    }
+    Some((merge_u32_ranges(raw), negated))
+}
+
+fn match_utf16_fast_anchored_class_plus(
+    vm: &Vm,
+    subject: Handle,
+    encoded: &str,
+    start: usize,
+    ranges: &[(u32, u32)],
+    negated: bool,
+    spans: &mut Vec<Span>,
+) -> Option<bool> {
+    if start != 0 {
+        return Some(false);
+    }
+    let units = vm.heap.js_string(subject)?.as_utf16_slice()?;
+    let matched = match_utf16_anchored_class_plus(units, ranges, negated);
+    if matched {
+        spans.push(Some((0, encoded.len())));
+    }
+    Some(matched)
+}
+
 /// `RegExpBuiltinExec` on a flat subject: reads and writes `lastIndex`, records the legacy
 /// statics, and leaves the match in `spans`. Without `captures` the spans are unspecified
 /// and only the result is meaningful.
@@ -1815,16 +2059,25 @@ pub(crate) fn builtin_exec_encoded(
         None => {
             let anchored = pat.anchored()?;
             let found = if let Some(enc) = encoded {
-                match_into(
-                    &pat.shared,
-                    anchored.as_deref(),
-                    enc,
-                    start,
-                    pat.sticky,
-                    captures,
-                    true,
-                    spans,
-                )
+                if let Some(FastMatcher::AnchoredCodepointClassPlus { ranges, negated }) =
+                    pat.shared.fast.as_ref()
+                    && let Some(matched) = match_utf16_fast_anchored_class_plus(
+                        vm, subject, enc, start, ranges, *negated, spans,
+                    )
+                {
+                    Ok(matched)
+                } else {
+                    match_into(
+                        &pat.shared,
+                        anchored.as_deref(),
+                        enc,
+                        start,
+                        pat.sticky,
+                        captures,
+                        true,
+                        spans,
+                    )
+                }
             } else {
                 let s = text(vm, s_val)?;
                 match_into(
@@ -1939,16 +2192,25 @@ fn collect(
         vm.check_stop_signal()?;
         let before = spans.len();
         let matched = if let Some(enc) = encoded {
-            match_into(
-                &pat.shared,
-                anchored.as_deref(),
-                enc,
-                pos,
-                pat.sticky,
-                true,
-                true,
-                spans,
-            )?
+            if let Some(FastMatcher::AnchoredCodepointClassPlus { ranges, negated }) =
+                pat.shared.fast.as_ref()
+                && let Some(hit) = match_utf16_fast_anchored_class_plus(
+                    vm, subject, enc, pos, ranges, *negated, spans,
+                )
+            {
+                hit
+            } else {
+                match_into(
+                    &pat.shared,
+                    anchored.as_deref(),
+                    enc,
+                    pos,
+                    pat.sticky,
+                    true,
+                    true,
+                    spans,
+                )?
+            }
         } else {
             let s = text(vm, s_val)?;
             match_into(
@@ -2547,16 +2809,26 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let index = if let Some(enc) = encoded.as_deref() {
-        let idx = if match_into(
-            &pat.shared,
-            None,
-            enc,
-            0,
-            pat.sticky,
-            true,
-            true,
-            &mut spans,
-        )? {
+        let matched = if let Some(subject) = s_val.as_handle()
+            && let Some(FastMatcher::AnchoredCodepointClassPlus { ranges, negated }) =
+                pat.shared.fast.as_ref()
+            && let Some(hit) = match_utf16_fast_anchored_class_plus(
+                vm, subject, enc, 0, ranges, *negated, &mut spans,
+            ) {
+            hit
+        } else {
+            match_into(
+                &pat.shared,
+                None,
+                enc,
+                0,
+                pat.sticky,
+                true,
+                true,
+                &mut spans,
+            )?
+        };
+        let idx = if matched {
             let at = spans.first().copied().flatten().map_or(0, |m| m.0);
             pua_byte_to_utf16(enc, at, pat.unicode) as f64
         } else {
@@ -2616,7 +2888,16 @@ pub(crate) fn split(
         vm.check_stop_signal()?;
         spans.clear();
         let (matched, next) = if let Some(enc) = encoded.as_deref() {
-            let matched = match_into(&pat.shared, None, enc, q, false, true, true, &mut spans)?;
+            let matched = if let Some(subject) = s_val.as_handle()
+                && let Some(FastMatcher::AnchoredCodepointClassPlus { ranges, negated }) =
+                    pat.shared.fast.as_ref()
+                && let Some(hit) = match_utf16_fast_anchored_class_plus(
+                    vm, subject, enc, q, ranges, *negated, &mut spans,
+                ) {
+                hit
+            } else {
+                match_into(&pat.shared, None, enc, q, false, true, true, &mut spans)?
+            };
             let next = spans
                 .first()
                 .copied()

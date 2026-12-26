@@ -668,6 +668,7 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
                 )
                 .or_else(|| {
                     crate::builtins::regexp_fast::FastMatcher::from_ast(
+                        source,
                         &ast,
                         ignore_case,
                         multiline,
@@ -6568,7 +6569,7 @@ fn v_known_property_ranges(expr: &str) -> Option<Vec<(u32, u32)>> {
             (0xFF41, 0xFF46),
         ]),
         "ASCII" => Some(vec![(0x00, 0x7F)]),
-        "Any" => Some(vec![(0x00, 0xD7FF), (0xE000, 0x10FFFF)]),
+        "Any" => Some(vec![(0x00, 0x10FFFF)]),
         "Emoji_Modifier" | "EMod" => Some(vec![(0x1F3FB, 0x1F3FF)]),
         _ => None,
     }
@@ -6626,6 +6627,19 @@ fn v_emit_ranges_body(ranges: &[(u32, u32)], out: &mut String) {
     for &(lo, hi) in ranges {
         if lo <= 0xD7FF && hi >= 0xE000 {
             v_emit_ranges_body(&[(lo, 0xD7FF), (0xE000, hi)], out);
+            continue;
+        }
+        let lo = if (0xD800..=0xDFFF).contains(&lo) {
+            0xE000
+        } else {
+            lo
+        };
+        let hi = if (0xD800..=0xDFFF).contains(&hi) {
+            0xD7FF
+        } else {
+            hi
+        };
+        if lo > hi {
             continue;
         }
         let Some(c_lo) = char::from_u32(lo) else {
@@ -6794,7 +6808,9 @@ impl VCharSetExpr {
 
     fn emit(&self, out: &mut String) {
         match self {
-            Self::Ranges(r) if r.is_empty() => {
+            Self::Ranges(r)
+                if r.is_empty() || r.iter().all(|&(lo, hi)| lo >= 0xD800 && hi <= 0xDFFF) =>
+            {
                 out.push_str(r"(?:[^\u{0000}-\u{10FFFF}])");
             }
             Self::Ranges(r) => {
@@ -6977,7 +6993,7 @@ fn v_parse_hex_digits(chars: &[char], start: usize, count: usize) -> Option<u32>
     Some(val)
 }
 
-fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
+fn v_parse_escape_code_point(chars: &[char], i: &mut usize) -> EcmaResult<u32> {
     // chars[*i] == '\\'
     *i += 1;
     let Some(&ch) = chars.get(*i) else {
@@ -6987,13 +7003,13 @@ fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
     };
     *i += 1;
     match ch {
-        'n' => Ok('\n'),
-        'r' => Ok('\r'),
-        't' => Ok('\t'),
-        'f' => Ok('\x0C'),
-        'v' => Ok('\x0B'),
-        'b' => Ok('\x08'),
-        '0' => Ok('\0'),
+        'n' => Ok(0x0A),
+        'r' => Ok(0x0D),
+        't' => Ok(0x09),
+        'f' => Ok(0x0C),
+        'v' => Ok(0x0B),
+        'b' => Ok(0x08),
+        '0' => Ok(0x00),
         'x' => {
             let Some(cp) = v_parse_hex_digits(chars, *i, 2) else {
                 return Err(EcmaError::SyntaxError(
@@ -7001,9 +7017,7 @@ fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
                 ));
             };
             *i += 2;
-            char::from_u32(cp).ok_or_else(|| {
-                EcmaError::SyntaxError("Invalid RegExp: invalid code point in \\x escape".into())
-            })
+            Ok(cp)
         }
         'u' => {
             if chars.get(*i) == Some(&'{') {
@@ -7037,9 +7051,7 @@ fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
                     }
                 }
                 *i += 1; // consume '}'
-                char::from_u32(cp).ok_or_else(|| {
-                    EcmaError::SyntaxError("Invalid RegExp: surrogate code point in \\u{}".into())
-                })
+                Ok(cp)
             } else {
                 let Some(mut cp) = v_parse_hex_digits(chars, *i, 4) else {
                     return Err(EcmaError::SyntaxError(
@@ -7057,11 +7069,7 @@ fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
                     *i += 6;
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                 }
-                char::from_u32(cp).ok_or_else(|| {
-                    EcmaError::SyntaxError(
-                        "Invalid RegExp: invalid code point in \\u escape".into(),
-                    )
-                })
+                Ok(cp)
             }
         }
         'c' => {
@@ -7076,11 +7084,16 @@ fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
                 ));
             }
             *i += 1;
-            char::from_u32((ctrl as u32) % 32)
-                .ok_or_else(|| EcmaError::SyntaxError("Invalid RegExp: invalid \\c escape".into()))
+            Ok((ctrl as u32) % 32)
         }
-        other => Ok(other),
+        other => Ok(other as u32),
     }
+}
+
+fn v_parse_escape_char(chars: &[char], i: &mut usize) -> EcmaResult<char> {
+    let cp = v_parse_escape_code_point(chars, i)?;
+    char::from_u32(cp)
+        .ok_or_else(|| EcmaError::SyntaxError("Invalid RegExp: surrogate code point in \\u".into()))
 }
 
 fn v_parse_string_disjunction(
@@ -7246,26 +7259,24 @@ fn v_parse_class_operand(
             _ => {}
         }
     }
-    let first = if ch == '\\' {
-        v_parse_escape_char(chars, i)?
+    let lo = if ch == '\\' {
+        v_parse_escape_code_point(chars, i)?
     } else {
         *i += 1;
-        ch
+        ch as u32
     };
     if chars.get(*i) == Some(&'-') && chars.get(*i + 1) != Some(&'-') {
         *i += 1;
-        let second = if chars.get(*i) == Some(&'\\') {
-            v_parse_escape_char(chars, i)?
+        let hi = if chars.get(*i) == Some(&'\\') {
+            v_parse_escape_code_point(chars, i)?
         } else if let Some(&c2) = chars.get(*i) {
             *i += 1;
-            c2
+            c2 as u32
         } else {
             return Err(EcmaError::SyntaxError(
                 "Invalid RegExp: invalid character class range".into(),
             ));
         };
-        let lo = first as u32;
-        let hi = second as u32;
         if lo > hi {
             return Err(EcmaError::SyntaxError(
                 "Invalid RegExp: range out of order in character class".into(),
@@ -7279,9 +7290,9 @@ fn v_parse_class_operand(
         return Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(ranges)));
     }
     let ranges = if ignore_case {
-        v_expand_case_fold_ranges(&[(first as u32, first as u32)])
+        v_expand_case_fold_ranges(&[(lo, lo)])
     } else {
-        vec![(first as u32, first as u32)]
+        vec![(lo, lo)]
     };
     Ok(VUnicodeClassSet::from_chars(VCharSetExpr::Ranges(ranges)))
 }
