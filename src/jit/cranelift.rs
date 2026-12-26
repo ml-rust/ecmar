@@ -6553,6 +6553,8 @@ fn emit_get_global(
     let check_lex_block = builder.create_block();
     let lex_probe_block = builder.create_block();
     let lex_hit_block = builder.create_block();
+    let check_var_block = builder.create_block();
+    let var_hit_block = builder.create_block();
     let check_epoch_block = builder.create_block();
     let check_e1_block = builder.create_block();
     let hit0_block = builder.create_block();
@@ -6596,7 +6598,7 @@ fn emit_get_global(
         .icmp_imm_s(IntCC::NotEqual, lex_slot, i64::from(u32::MAX as i32));
     builder
         .ins()
-        .brif(is_lex, lex_probe_block, &[], check_epoch_block, &[]);
+        .brif(is_lex, lex_probe_block, &[], check_var_block, &[]);
 
     builder.switch_to_block(lex_probe_block);
     let realm_idx = builder.ins().load(
@@ -6656,6 +6658,59 @@ fn emit_get_global(
         offset_of!(crate::ic::GlobalLexCell, value_bits) as i32,
     );
     builder.def_var(state.tmp_i64, lex_val);
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(check_var_block);
+    let var_cell_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
+    );
+    let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
+    let var_realm_idx = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, realm_index) as i32,
+    );
+    let var_realm_ok = builder.ins().icmp_imm_s(IntCC::Equal, var_realm_idx, 0);
+    let struct_epoch_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_struct_epoch_ptr) as i32,
+    );
+    let cur_struct_epoch =
+        builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), struct_epoch_ptr, 0);
+    let var_struct_epoch = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_struct_epoch) as i32,
+    );
+    let struct_epoch_nz = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, cur_struct_epoch, 0);
+    let struct_epoch_eq = builder
+        .ins()
+        .icmp(IntCC::Equal, var_struct_epoch, cur_struct_epoch);
+    let var_ok = builder.ins().band(var_ptr_ok, var_realm_ok);
+    let var_ok = builder.ins().band(var_ok, struct_epoch_nz);
+    let var_ok = builder.ins().band(var_ok, struct_epoch_eq);
+    builder
+        .ins()
+        .brif(var_ok, var_hit_block, &[], check_epoch_block, &[]);
+
+    builder.switch_to_block(var_hit_block);
+    let var_val = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), var_cell_ptr, 0);
+    #[cfg(feature = "ic-check")]
+    emit_ic_check_global_hit(builder, state, name_idx, var_val);
+    builder.def_var(state.tmp_i64, var_val);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(check_epoch_block);
@@ -6754,8 +6809,11 @@ fn emit_set_global(
     let slow_block = builder.create_block();
     builder.set_cold_block(slow_block);
     let check_lex_block = builder.create_block();
+    let lex_probe_block = builder.create_block();
     let lex_cell_check = builder.create_block();
     let lex_store_block = builder.create_block();
+    let check_var_block = builder.create_block();
+    let var_store_block = builder.create_block();
     let done_block = builder.create_block();
 
     let ics_len = builder.ins().load(
@@ -6793,6 +6851,11 @@ fn emit_set_global(
     let is_lex = builder
         .ins()
         .icmp_imm_s(IntCC::NotEqual, lex_slot, i64::from(u32::MAX as i32));
+    builder
+        .ins()
+        .brif(is_lex, lex_probe_block, &[], check_var_block, &[]);
+
+    builder.switch_to_block(lex_probe_block);
     let realm_idx = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
@@ -6816,8 +6879,7 @@ fn emit_set_global(
     let lex_in_bounds = builder
         .ins()
         .icmp(IntCC::UnsignedLessThan, lex_slot, lex_len);
-    let lex_ok = builder.ins().band(is_lex, is_realm0);
-    let lex_ok = builder.ins().band(lex_ok, lex_ptr_ok);
+    let lex_ok = builder.ins().band(is_realm0, lex_ptr_ok);
     let lex_ok = builder.ins().band(lex_ok, lex_in_bounds);
     builder
         .ins()
@@ -6857,6 +6919,64 @@ fn emit_set_global(
         cell_ptr,
         offset_of!(crate::ic::GlobalLexCell, value_bits) as i32,
     );
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(check_var_block);
+    let var_cell_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
+    );
+    let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
+    let var_realm_idx = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, realm_index) as i32,
+    );
+    let var_realm_ok = builder.ins().icmp_imm_s(IntCC::Equal, var_realm_idx, 0);
+    let var_writable = builder.ins().load(
+        types::I8,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_writable) as i32,
+    );
+    let var_writable_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_writable, 0);
+    let struct_epoch_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_struct_epoch_ptr) as i32,
+    );
+    let cur_struct_epoch =
+        builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), struct_epoch_ptr, 0);
+    let var_struct_epoch = builder.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_struct_epoch) as i32,
+    );
+    let struct_epoch_nz = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, cur_struct_epoch, 0);
+    let struct_epoch_eq = builder
+        .ins()
+        .icmp(IntCC::Equal, var_struct_epoch, cur_struct_epoch);
+    let var_ok = builder.ins().band(var_ptr_ok, var_realm_ok);
+    let var_ok = builder.ins().band(var_ok, var_writable_ok);
+    let var_ok = builder.ins().band(var_ok, struct_epoch_nz);
+    let var_ok = builder.ins().band(var_ok, struct_epoch_eq);
+    builder
+        .ins()
+        .brif(var_ok, var_store_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(var_store_block);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), val, var_cell_ptr, 0);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
@@ -21678,6 +21798,7 @@ mod tests {
         let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(vm.cur_realm.global_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(vm.global_struct_epoch);
         let scalar_repl_ver_ptr = vm.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(vm.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = vm
@@ -21714,6 +21835,7 @@ mod tests {
             inline_slots_ptr,
             slot_gen_ptr,
             global_epoch_ptr,
+            global_struct_epoch_ptr,
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,
@@ -22150,6 +22272,7 @@ mod tests {
         let slot_gen_ptr = vm.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = vm.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(vm.cur_realm.global_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(vm.global_struct_epoch);
         let scalar_repl_ver_ptr = vm.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(vm.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = vm
@@ -22192,6 +22315,7 @@ mod tests {
             inline_slots_ptr,
             slot_gen_ptr,
             global_epoch_ptr,
+            global_struct_epoch_ptr,
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,

@@ -1815,6 +1815,9 @@ pub struct Vm {
     pub(crate) current_realm: RealmId,
     /// Monotonic counter feeding [`RealmState::global_epoch`] across all realms.
     pub(crate) next_global_epoch: u64,
+    /// Monotonic epoch bumped only on structural/GC events that can move, delete,
+    /// or reconfigure a `globalThis` property slot (never on plain value overwrites).
+    pub(crate) global_struct_epoch: u64,
     /// Active `new.target` during a `NativeCallable::HostCtor` / `BuiltinCtor` call.
     pub(crate) active_new_target: Option<JsValue>,
     /// Live count of allocated [`crate::vm::ValidityCell`] instances across VM and JIT code.
@@ -2345,6 +2348,7 @@ impl Vm {
             }],
             current_realm: RealmId::ROOT,
             next_global_epoch: 1,
+            global_struct_epoch: 1,
             active_new_target: None,
             validity_cell_live_count,
             accounted_validity_cell_bytes: initial_cell_bytes,
@@ -4105,6 +4109,7 @@ impl Vm {
         let old_state = std::mem::replace(&mut self.cur_realm, new_state);
         self.realms[old.index as usize].state = Some(old_state);
         self.current_realm = target;
+        self.bump_global_struct_epoch();
         self.sync_heap_default_protos();
         #[cfg(feature = "jit")]
         self.sync_jit_ctx_realm();
@@ -4289,6 +4294,7 @@ impl Vm {
 
     /// Creates a new isolated realm sharing this VM's heap, shapes, and caches.
     pub fn create_realm(&mut self) -> EcmaResult<RealmId> {
+        self.bump_global_struct_epoch();
         let epoch = self.alloc_global_epoch();
         let new_state = Box::new(crate::vm::RealmState::new(
             epoch,
@@ -5714,6 +5720,12 @@ impl Vm {
 
     /// Reads a global binding by name.
     pub fn get_global(&self, name: &str) -> Option<JsValue> {
+        if self.cur_realm.globals.contains_key(name)
+            && let Some(gt) = self.cur_realm.global_this.as_handle()
+            && let Some(gt_val) = self.heap.get_own_property(gt, name, &self.shapes)
+        {
+            return Some(gt_val);
+        }
         self.cur_realm.globals.get(name).copied()
     }
 
@@ -5977,14 +5989,19 @@ impl Vm {
         }
         self.ensure_lazy_global(name)?;
         if let Some(v) = self.cur_realm.globals.get(name).copied() {
-            if !self.cur_realm.global_non_plain.is_empty()
-                && self.cur_realm.global_non_plain.contains(name)
-                && let Some(gt) = self.cur_realm.global_this.as_handle()
-                && let Some((_, desc)) = self.heap.get_property_descriptor(gt, name, &self.shapes)
-                && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
-            {
-                let name_owned = name.to_owned();
-                return self.get_property(self.cur_realm.global_this, &name_owned);
+            if let Some(gt) = self.cur_realm.global_this.as_handle() {
+                if !self.cur_realm.global_non_plain.is_empty()
+                    && self.cur_realm.global_non_plain.contains(name)
+                    && let Some((_, desc)) =
+                        self.heap.get_property_descriptor(gt, name, &self.shapes)
+                    && matches!(desc.kind, crate::property::PropertyKind::Accessor { .. })
+                {
+                    let name_owned = name.to_owned();
+                    return self.get_property(self.cur_realm.global_this, &name_owned);
+                }
+                if let Some(gt_val) = self.heap.get_own_property(gt, name, &self.shapes) {
+                    return Ok(gt_val);
+                }
             }
             return Ok(v);
         }
@@ -6051,7 +6068,7 @@ impl Vm {
                 let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
                 self.heap.refresh_fast_meta(gt);
             }
-            self.bump_global_epoch();
+            self.bump_global_value_epoch();
             return Ok(());
         }
 
@@ -6089,7 +6106,7 @@ impl Vm {
                     }
                     let _ = self.heap.set_property(gt, name, val, &mut self.shapes);
                     self.heap.refresh_fast_meta(gt);
-                    self.bump_global_epoch();
+                    self.bump_global_value_epoch();
                     return Ok(());
                 }
             }
@@ -6160,11 +6177,132 @@ impl Vm {
         Ok(())
     }
 
-    /// Advances `global_epoch`, skipping `0` so zeroed IC slots always miss.
+    /// Advances `global_epoch` without invalidating direct `globalThis` slot pointers.
     #[inline]
-    pub(crate) fn bump_global_epoch(&mut self) {
+    fn bump_global_value_epoch(&mut self) {
         self.next_global_epoch = self.next_global_epoch.wrapping_add(1).max(1);
         self.cur_realm.global_epoch = self.next_global_epoch;
+    }
+
+    /// Advances `global_struct_epoch`, skipping `0` so zeroed IC slots always miss.
+    #[inline]
+    pub(crate) fn bump_global_struct_epoch(&mut self) {
+        self.global_struct_epoch = self.global_struct_epoch.wrapping_add(1).max(1);
+    }
+
+    /// Advances `global_epoch` and `global_struct_epoch`, skipping `0` so zeroed IC slots always miss.
+    #[inline]
+    pub(crate) fn bump_global_epoch(&mut self) {
+        self.bump_global_value_epoch();
+        self.bump_global_struct_epoch();
+    }
+
+    /// Returns a direct pointer to an existing own data property slot on realm 0's `globalThis`
+    /// together with its writable flag (`1` = writable data property, `0` = read-only).
+    ///
+    /// Returns `None` for non-root realms, lexical globals, missing/inherited properties,
+    /// and accessors. The returned pointer stays valid only while `self.global_struct_epoch`
+    /// is unchanged.
+    #[cfg(feature = "jit")]
+    pub(crate) fn global_var_cell_info(&mut self, name: &str) -> Option<(*mut u64, u8)> {
+        if self.current_realm.index() != 0 {
+            return None;
+        }
+        if self
+            .global_lex_tables
+            .first()
+            .is_some_and(|t| t.slots.contains_key(name))
+        {
+            return None;
+        }
+        let gt = self.cur_realm.global_this.as_handle()?;
+        let cell = gt.index();
+        let key = self.shapes.atoms.lookup_key(name)?;
+        let w0 = self.heap.arena().read(cell, 0);
+        let kind = ((w0 >> crate::gc::header::KIND_SHIFT) & 0xFF) as u8;
+        if kind != crate::value::HeapKind::Object as u8 {
+            return None;
+        }
+        let flags =
+            crate::gc::CellFlags::from_bits(((w0 >> crate::gc::header::FLAGS_SHIFT) & 0xFF) as u8);
+        if flags.contains(crate::gc::CellFlags::DICT_MODE) {
+            let dict = self.heap.side_tables().dict_props.get(&cell)?;
+            let idx = dict.get_index(key)?;
+            let (_, _, desc_opt) = dict.entries.get(idx)?;
+            let is_writable = match desc_opt {
+                Some(desc) => match desc.kind {
+                    crate::property::PropertyKind::Data => {
+                        desc.attrs.writable && !self.cur_realm.global_consts.contains(name)
+                    }
+                    crate::property::PropertyKind::Accessor { .. } => return None,
+                },
+                None => !self.cur_realm.global_consts.contains(name),
+            };
+            let entry_ptr = dict.entries.as_ptr().wrapping_add(idx) as *const u8;
+            let val_ptr =
+                entry_ptr.wrapping_add(crate::heap::DictProperties::ENTRY_VALUE_OFFSET) as *mut u64;
+            return Some((val_ptr, u8::from(is_writable)));
+        }
+        let shape = (w0 >> crate::gc::header::SHAPE_SHIFT) as u32;
+        let slot = self.shapes.lookup_key(crate::shape::ShapeId(shape), key)?;
+        if self.heap.get_accessor(cell, slot).is_some() {
+            return None;
+        }
+        let (_, desc) = self.heap.get_property_descriptor(gt, name, &self.shapes)?;
+        let is_writable = match desc.kind {
+            crate::property::PropertyKind::Data => {
+                desc.attrs.writable && !self.cur_realm.global_consts.contains(name)
+            }
+            crate::property::PropertyKind::Accessor { .. } => return None,
+        };
+        let slot_len =
+            self.heap
+                .arena()
+                .read(cell, crate::heap::arena_store::OBJ_SLOT_LEN_OFFSET) as u32;
+        if slot >= slot_len {
+            return None;
+        }
+        let mask = self.heap.arena_mask() as usize;
+        if (slot as usize) < crate::heap::INLINE_PROP_SLOTS {
+            let word_off =
+                (cell + crate::heap::arena_store::OBJ_INLINE_OFFSET + slot) as usize & mask;
+            let base = self.heap.arena_base_mut();
+            return Some((base.wrapping_add(word_off), u8::from(is_writable)));
+        }
+        let w1 = self.heap.arena().read(cell, 1);
+        let storage = (w1 >> crate::gc::header::STORAGE_SHIFT) as u32;
+        if storage == 0 {
+            return None;
+        }
+        let ov_idx = slot - crate::heap::INLINE_PROP_SLOTS as u32;
+        let ov_len = self
+            .heap
+            .arena()
+            .read(storage, crate::heap::arena_store::SLOTS_LEN_OFFSET) as u32;
+        if ov_idx >= ov_len {
+            return None;
+        }
+        let word_off =
+            (storage + crate::heap::arena_store::SLOTS_DATA_OFFSET + ov_idx) as usize & mask;
+        let base = self.heap.arena_base_mut();
+        Some((base.wrapping_add(word_off), u8::from(is_writable)))
+    }
+
+    /// Ensures realm 0's `globalThis` is in the sticky-mark remembered set before minor GC
+    /// so young handles written directly into its slots by JIT `SetGlobal` are always traced.
+    #[inline]
+    fn remember_root_global_this(&mut self) {
+        let gt_opt = if self.current_realm.index() == 0 {
+            self.cur_realm.global_this.as_handle()
+        } else {
+            self.realms
+                .first()
+                .and_then(|s| s.state.as_ref())
+                .and_then(|s| s.global_this.as_handle())
+        };
+        if let Some(gt) = gt_opt {
+            self.heap.write_barrier(gt.index() as usize);
+        }
     }
 
     /// Returns the total approximate bytes held by live [`crate::vm::ValidityCell`] instances.
@@ -10226,6 +10364,7 @@ impl Vm {
     /// Collects all GC roots and runs a full major mark-sweep collection, attributing the
     /// cycle to `reason` in [`VmStats`].
     pub(crate) fn collect_garbage_with_reason(&mut self, reason: GcReason) -> usize {
+        self.bump_global_struct_epoch();
         self.record_gc_reason(reason);
         let start = std::time::Instant::now();
         self.sync_and_clear_fast_array_iters();
@@ -10523,6 +10662,8 @@ impl Vm {
     /// attributing the cycle to `reason` in [`VmStats`].
     pub(crate) fn collect_garbage_auto_with_reason(&mut self, reason: GcReason) -> usize {
         if self.heap.can_minor_collect() {
+            self.bump_global_struct_epoch();
+            self.remember_root_global_this();
             self.record_gc_reason(reason);
             let start = std::time::Instant::now();
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
@@ -10577,6 +10718,8 @@ impl Vm {
         });
         let total_roots = roots.len();
         let t1 = std::time::Instant::now();
+        self.bump_global_struct_epoch();
+        self.remember_root_global_this();
         self.sync_and_clear_fast_array_iters();
         let reclaimed = self.heap.collect_minor_garbage(
             &roots,

@@ -7898,6 +7898,7 @@ impl Vm {
         let arena_base = self.heap.arena_base_mut();
         let vm_ptr = std::ptr::from_mut(self);
         let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(self.global_struct_epoch);
         let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = self
@@ -7925,6 +7926,7 @@ impl Vm {
             fn_call_bits,
             fn_apply_bits,
             global_epoch_ptr,
+            global_struct_epoch_ptr,
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,
@@ -7964,6 +7966,7 @@ impl Vm {
         self.sync_fn_call_apply_bits();
         let realm_index = self.current_realm.index();
         let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(self.global_struct_epoch);
         let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
         let iteration_intact_ptr = std::ptr::addr_of!(self.cur_realm.iteration_intact);
@@ -7991,6 +7994,7 @@ impl Vm {
             ctx.global_lex_len = global_lex_len;
             ctx.realm_index = realm_index;
             ctx.global_epoch_ptr = global_epoch_ptr;
+            ctx.global_struct_epoch_ptr = global_struct_epoch_ptr;
             ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
             ctx.for_in_ver_ptr = for_in_ver_ptr;
             ctx.string_proto_ver_ptr = string_proto_ver_ptr;
@@ -8068,6 +8072,7 @@ impl Vm {
             self.sync_fn_call_apply_bits();
             Some((
                 std::ptr::addr_of!(self.cur_realm.global_epoch),
+                std::ptr::addr_of!(self.global_struct_epoch),
                 self.cur_realm.scalar_repl_cell.version_ptr(),
                 std::ptr::addr_of!(self.cur_realm.for_in_proto_ver),
                 string_proto_ver_ptr,
@@ -8134,6 +8139,7 @@ impl Vm {
         }
         if let Some((
             global_epoch_ptr,
+            global_struct_epoch_ptr,
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,
@@ -8158,6 +8164,7 @@ impl Vm {
             ctx.realm_index = realm_index;
             ctx.mega_prop_cache_ptr = mega_prop_cache_ptr;
             ctx.global_epoch_ptr = global_epoch_ptr;
+            ctx.global_struct_epoch_ptr = global_struct_epoch_ptr;
             ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
             ctx.for_in_ver_ptr = for_in_ver_ptr;
             ctx.string_proto_ver_ptr = string_proto_ver_ptr;
@@ -8972,6 +8979,7 @@ impl Vm {
         let slot_gen_ptr = self.heap.slot_gen_raw();
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let global_epoch_ptr = std::ptr::addr_of!(self.cur_realm.global_epoch);
+        let global_struct_epoch_ptr = std::ptr::addr_of!(self.global_struct_epoch);
         let scalar_repl_ver_ptr = self.cur_realm.scalar_repl_cell.version_ptr();
         let for_in_ver_ptr = std::ptr::addr_of!(self.cur_realm.for_in_proto_ver);
         let string_proto_ver_ptr = self
@@ -9014,6 +9022,7 @@ impl Vm {
             inline_slots_ptr,
             slot_gen_ptr,
             global_epoch_ptr,
+            global_struct_epoch_ptr,
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,

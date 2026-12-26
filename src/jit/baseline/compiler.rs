@@ -259,6 +259,7 @@ mod x86_64_impl {
     const OFF_FAST_META_PTR: i32 = offset_of!(JitContext, fast_meta_ptr) as i32;
     const OFF_INLINE_SLOTS_PTR: i32 = offset_of!(JitContext, inline_slots_ptr) as i32;
     const OFF_GLOBAL_EPOCH_PTR: i32 = offset_of!(JitContext, global_epoch_ptr) as i32;
+    const OFF_GLOBAL_STRUCT_EPOCH_PTR: i32 = offset_of!(JitContext, global_struct_epoch_ptr) as i32;
     const OFF_ARRAY_PROPS_LEN_PTR: i32 = offset_of!(JitContext, array_props_len_ptr) as i32;
     const OFF_OBJECT_PROTO_CLEAN: i32 = offset_of!(JitContext, object_proto_clean) as i32;
     const OFF_TYPEOF_BITS: i32 = offset_of!(JitContext, typeof_bits) as i32;
@@ -343,6 +344,9 @@ mod x86_64_impl {
         (offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, value)) as i32;
     const SIZE_GLOBAL_IC: usize = std::mem::size_of::<GlobalIcSlot>();
     const OFF_GIC_LEX_SLOT: i32 = offset_of!(GlobalIcSlot, lex_slot) as i32;
+    const OFF_GIC_VAR_WRITABLE: i32 = offset_of!(GlobalIcSlot, var_writable) as i32;
+    const OFF_GIC_VAR_CELL_PTR: i32 = offset_of!(GlobalIcSlot, var_cell_ptr) as i32;
+    const OFF_GIC_VAR_STRUCT_EPOCH: i32 = offset_of!(GlobalIcSlot, var_struct_epoch) as i32;
     const OFF_LEX_VALUE: i32 = offset_of!(GlobalLexCell, value_bits) as i32;
     const OFF_LEX_INITIALIZED: i32 = offset_of!(GlobalLexCell, initialized) as i32;
     const OFF_LEX_IS_CONST: i32 = offset_of!(GlobalLexCell, is_const) as i32;
@@ -1227,6 +1231,33 @@ mod x86_64_impl {
 
             let global_this_pos = self.a.pos();
             self.a.patch_rel32(j_global_this, global_this_pos);
+            // Direct globalThis slot fast path guarded by global_struct_epoch (realm 0 only).
+            self.a
+                .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_VAR_CELL_PTR);
+            self.a.test_rr(Reg::Rcx, Reg::Rcx);
+            let j_var_miss_null = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm32(Reg::R9, CTX, OFF_REALM_INDEX);
+            self.a.test_rr32(Reg::R9, Reg::R9);
+            let j_var_miss_realm = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_rm(Reg::Rdx, CTX, OFF_GLOBAL_STRUCT_EPOCH_PTR);
+            self.a.mov_rm(Reg::Rdx, Reg::Rdx, 0);
+            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+            let j_var_miss_zero = self.a.jcc_rel32(Cond::E);
+            self.a
+                .mov_rm(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_STRUCT_EPOCH);
+            self.a.cmp_rr(Reg::R8, Reg::Rdx);
+            let j_var_miss_epoch = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_rm(Reg::Rax, Reg::Rcx, 0);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            #[cfg(feature = "ic-check")]
+            self.emit_ic_check_global_hit(name_idx);
+            let j_done_var = self.a.jmp_rel32();
+
+            let check_epoch_pos = self.a.pos();
+            self.a.patch_rel32(j_var_miss_null, check_epoch_pos);
+            self.a.patch_rel32(j_var_miss_realm, check_epoch_pos);
+            self.a.patch_rel32(j_var_miss_zero, check_epoch_pos);
+            self.a.patch_rel32(j_var_miss_epoch, check_epoch_pos);
             self.a.mov_rm(Reg::Rdx, CTX, OFF_GLOBAL_EPOCH_PTR);
             self.a.mov_rm(Reg::Rdx, Reg::Rdx, 0);
             self.a.test_rr(Reg::Rdx, Reg::Rdx);
@@ -1286,6 +1317,7 @@ mod x86_64_impl {
             self.a.patch_rel32(j_done, done_pos);
             self.a.patch_rel32(j_done1, done_pos);
             self.a.patch_rel32(j_done_lex, done_pos);
+            self.a.patch_rel32(j_done_var, done_pos);
         }
 
         fn emit_set_global(&mut self, pc: u32, name_idx: u16, src: u16) {
@@ -1299,7 +1331,7 @@ mod x86_64_impl {
             self.a
                 .mov_rm32(Reg::R8, Reg::Rax, byte_off + OFF_GIC_LEX_SLOT);
             self.a.cmp_ri32(Reg::R8, -1i32);
-            let s_not_lex = self.a.jcc_rel32(Cond::E);
+            let j_var_check = self.a.jcc_rel32(Cond::E);
 
             // GlobalLexCell inline fast path (realm 0 only).
             self.a.mov_rm32(Reg::R9, CTX, OFF_REALM_INDEX);
@@ -1321,16 +1353,46 @@ mod x86_64_impl {
             let s_const = self.a.jcc_rel32(Cond::Ne);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
             self.a.mov_mr(Reg::Rcx, OFF_LEX_VALUE, Reg::Rdx);
+            let j_done_lex = self.a.jmp_rel32();
+
+            // Direct globalThis slot fast path guarded by global_struct_epoch (realm 0, writable).
+            let var_check_pos = self.a.pos();
+            self.a.patch_rel32(j_var_check, var_check_pos);
+            self.a
+                .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_VAR_CELL_PTR);
+            self.a.test_rr(Reg::Rcx, Reg::Rcx);
+            let s_var_null = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm32(Reg::R9, CTX, OFF_REALM_INDEX);
+            self.a.test_rr32(Reg::R9, Reg::R9);
+            let s_var_realm = self.a.jcc_rel32(Cond::Ne);
+            self.a
+                .movzx_rm8(Reg::R9, Reg::Rax, byte_off + OFF_GIC_VAR_WRITABLE);
+            self.a.test_rr32(Reg::R9, Reg::R9);
+            let s_var_ro = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm(Reg::Rdx, CTX, OFF_GLOBAL_STRUCT_EPOCH_PTR);
+            self.a.mov_rm(Reg::Rdx, Reg::Rdx, 0);
+            self.a.test_rr(Reg::Rdx, Reg::Rdx);
+            let s_var_zero = self.a.jcc_rel32(Cond::E);
+            self.a
+                .mov_rm(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_STRUCT_EPOCH);
+            self.a.cmp_rr(Reg::R8, Reg::Rdx);
+            let s_var_epoch = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
+            self.a.mov_mr(Reg::Rcx, 0, Reg::Rdx);
             let j_done = self.a.jmp_rel32();
 
             let slow_pos = self.a.pos();
             self.a.patch_rel32(s1, slow_pos);
-            self.a.patch_rel32(s_not_lex, slow_pos);
             self.a.patch_rel32(s_realm, slow_pos);
             self.a.patch_rel32(s_null, slow_pos);
             self.a.patch_rel32(s_oob, slow_pos);
             self.a.patch_rel32(s_tdz, slow_pos);
             self.a.patch_rel32(s_const, slow_pos);
+            self.a.patch_rel32(s_var_null, slow_pos);
+            self.a.patch_rel32(s_var_realm, slow_pos);
+            self.a.patch_rel32(s_var_ro, slow_pos);
+            self.a.patch_rel32(s_var_zero, slow_pos);
+            self.a.patch_rel32(s_var_epoch, slow_pos);
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
             self.a.mov_rr(Reg::Rdi, CTX);
@@ -1343,6 +1405,7 @@ mod x86_64_impl {
 
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
+            self.a.patch_rel32(j_done_lex, done_pos);
         }
 
         fn emit_get_prop_ic(

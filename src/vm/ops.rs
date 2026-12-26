@@ -7604,7 +7604,8 @@ impl Vm {
                 }
                 let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;
                 if deleted {
-                    if is_global_this && self.cur_realm.globals.remove(&k).is_some() {
+                    if is_global_this {
+                        self.cur_realm.globals.remove(&k);
                         self.bump_global_epoch();
                     }
                     if self.heap.obj(h).is_some_and(|o| o.is_prototype()) {

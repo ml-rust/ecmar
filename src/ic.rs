@@ -1460,7 +1460,8 @@ impl GlobalLexCell {
 const _: () = assert!(std::mem::size_of::<GlobalLexCell>() == 16);
 
 /// Two-entry MRU slot in the epoch-gated `GetGlobal` inline cache so scripts
-/// shared across two realms do not thrash a single entry per bytecode site.
+/// shared across two realms do not thrash a single entry per bytecode site,
+/// plus direct `globalThis` data-property slot caching guarded by `global_struct_epoch`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalIcSlot {
@@ -1472,12 +1473,19 @@ pub struct GlobalIcSlot {
     pub lex_slot: u32,
     /// `1` if the lexical global at `lex_slot` is a `const` binding, `0` otherwise.
     pub lex_is_const: u8,
-    /// Padding to keep `GlobalIcSlot` 40 bytes (8-byte aligned).
-    pub _pad: [u8; 3],
+    /// `1` if `var_cell_ptr` points to a writable own data property, `0` if read-only.
+    pub var_writable: u8,
+    /// Padding to keep `GlobalIcSlot` 56 bytes (8-byte aligned).
+    pub _pad: [u8; 2],
+    /// Direct pointer to the `u64` value slot on `globalThis` (`null` if none).
+    pub var_cell_ptr: *mut u64,
+    /// `Vm::global_struct_epoch` under which `var_cell_ptr` is valid (`0` = invalid).
+    pub var_struct_epoch: u64,
 }
 
 impl GlobalIcSlot {
-    /// Empty slot with both epochs set to `0`, values set to `undefined`, and `lex_slot = u32::MAX`.
+    /// Empty slot with epochs set to `0`, values set to `undefined`, `lex_slot = u32::MAX`,
+    /// and no cached `globalThis` slot pointer.
     pub const EMPTY: Self = Self {
         e0: GlobalIcEntry {
             epoch: 0,
@@ -1489,8 +1497,11 @@ impl GlobalIcSlot {
         },
         lex_slot: u32::MAX,
         lex_is_const: 0,
-        _pad: [0; 3],
+        var_writable: 0,
+        _pad: [0; 2],
+        var_cell_ptr: std::ptr::null_mut(),
+        var_struct_epoch: 0,
     };
 }
 
-const _: () = assert!(std::mem::size_of::<GlobalIcSlot>() == 40);
+const _: () = assert!(std::mem::size_of::<GlobalIcSlot>() == 56);

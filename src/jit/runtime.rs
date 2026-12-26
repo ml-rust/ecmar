@@ -110,6 +110,8 @@ pub struct JitContext {
     pub slot_gen_ptr: *mut u8,
     /// Pointer to `Vm::global_epoch`.
     pub global_epoch_ptr: *const u64,
+    /// Pointer to `Vm::global_struct_epoch`.
+    pub global_struct_epoch_ptr: *const u64,
     /// Pointer to `Vm::scalar_repl_cell`'s `u32` version word.
     pub scalar_repl_ver_ptr: *const u32,
     /// Pointer to `Vm::for_in_proto_ver`.
@@ -293,6 +295,7 @@ impl JitContext {
         fn_call_bits: u64,
         fn_apply_bits: u64,
         global_epoch_ptr: *const u64,
+        global_struct_epoch_ptr: *const u64,
         scalar_repl_ver_ptr: *const u32,
         for_in_ver_ptr: *const u32,
         string_proto_ver_ptr: *const u32,
@@ -328,6 +331,7 @@ impl JitContext {
             inline_slots_ptr: std::ptr::null_mut(),
             slot_gen_ptr: std::ptr::null_mut(),
             global_epoch_ptr,
+            global_struct_epoch_ptr,
             scalar_repl_ver_ptr,
             for_in_ver_ptr,
             string_proto_ver_ptr,
@@ -2018,33 +2022,65 @@ pub extern "C" fn jit_get_global(
                         if let Some(slot) = row.get_mut(n_idx) {
                             slot.lex_slot = lex_slot;
                             slot.lex_is_const = u8::from(lex_is_const);
+                            slot.var_cell_ptr = std::ptr::null_mut();
+                            slot.var_struct_epoch = 0;
+                            slot.var_writable = 0;
                         }
                     }
                 }
-            } else if vm.is_cacheable_plain_global(name) {
-                if vm.proto_global_ic.len() <= p_idx {
-                    vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
-                }
-                let const_len = vm
-                    .protos
-                    .get(p_idx)
-                    .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
-                if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
-                    if row.len() < const_len {
-                        row.resize(const_len, GlobalIcSlot::EMPTY);
+            } else {
+                let var_cell = if vm.current_realm.index() == 0 {
+                    vm.global_var_cell_info(name)
+                } else {
+                    None
+                };
+                let is_plain = vm.is_cacheable_plain_global(name);
+                if var_cell.is_some() || is_plain {
+                    let struct_epoch = vm.global_struct_epoch;
+                    if vm.proto_global_ic.len() <= p_idx {
+                        vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                     }
-                    if let Some(slot) = row.get_mut(n_idx) {
-                        slot.lex_slot = u32::MAX;
-                        slot.lex_is_const = 0;
-                        if slot.e0.epoch == epoch {
-                            slot.e0.value = val;
-                        } else if slot.e1.epoch == epoch {
-                            slot.e1.value = val;
-                        } else {
-                            slot.e1 = slot.e0;
-                            slot.e0 = GlobalIcEntry { epoch, value: val };
+                    let const_len = vm
+                        .protos
+                        .get(p_idx)
+                        .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+                    if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
+                        if row.len() < const_len {
+                            row.resize(const_len, GlobalIcSlot::EMPTY);
+                        }
+                        if let Some(slot) = row.get_mut(n_idx) {
+                            slot.lex_slot = u32::MAX;
+                            slot.lex_is_const = 0;
+                            if let Some((cell_ptr, writable)) = var_cell {
+                                slot.var_cell_ptr = cell_ptr;
+                                slot.var_struct_epoch = struct_epoch;
+                                slot.var_writable = writable;
+                            } else if vm.current_realm.index() == 0 {
+                                slot.var_cell_ptr = std::ptr::null_mut();
+                                slot.var_struct_epoch = 0;
+                                slot.var_writable = 0;
+                            }
+                            if is_plain {
+                                if slot.e0.epoch == epoch {
+                                    slot.e0.value = val;
+                                } else if slot.e1.epoch == epoch {
+                                    slot.e1.value = val;
+                                } else {
+                                    slot.e1 = slot.e0;
+                                    slot.e0 = GlobalIcEntry { epoch, value: val };
+                                }
+                            }
                         }
                     }
+                } else if vm.current_realm.index() == 0
+                    && let Some(slot) = vm
+                        .proto_global_ic
+                        .get_mut(p_idx)
+                        .and_then(|r| r.get_mut(n_idx))
+                {
+                    slot.var_cell_ptr = std::ptr::null_mut();
+                    slot.var_struct_epoch = 0;
+                    slot.var_writable = 0;
                 }
             }
             Ok(val.to_bits())
@@ -2064,26 +2100,58 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
             .get(proto_id as usize)
             .is_some_and(|p| p.is_strict);
         vm.set_global_value(name, val, is_strict, frame_idx == 0)?;
-        if vm.current_realm.index() == 0
-            && let Some((lex_slot, lex_is_const)) = vm.lookup_global_lex_slot(name)
-        {
+        if vm.current_realm.index() == 0 {
             let p_idx = proto_id as usize;
             let n_idx = name_idx as usize;
-            if vm.proto_global_ic.len() <= p_idx {
-                vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
-            }
-            let const_len = vm
-                .protos
-                .get(p_idx)
-                .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
-            if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
-                if row.len() < const_len {
-                    row.resize(const_len, GlobalIcSlot::EMPTY);
+            if let Some((lex_slot, lex_is_const)) = vm.lookup_global_lex_slot(name) {
+                if vm.proto_global_ic.len() <= p_idx {
+                    vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                 }
-                if let Some(slot) = row.get_mut(n_idx) {
-                    slot.lex_slot = lex_slot;
-                    slot.lex_is_const = u8::from(lex_is_const);
+                let const_len = vm
+                    .protos
+                    .get(p_idx)
+                    .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+                if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
+                    if row.len() < const_len {
+                        row.resize(const_len, GlobalIcSlot::EMPTY);
+                    }
+                    if let Some(slot) = row.get_mut(n_idx) {
+                        slot.lex_slot = lex_slot;
+                        slot.lex_is_const = u8::from(lex_is_const);
+                        slot.var_cell_ptr = std::ptr::null_mut();
+                        slot.var_struct_epoch = 0;
+                        slot.var_writable = 0;
+                    }
                 }
+            } else if let Some((cell_ptr, writable)) = vm.global_var_cell_info(name) {
+                let struct_epoch = vm.global_struct_epoch;
+                if vm.proto_global_ic.len() <= p_idx {
+                    vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
+                }
+                let const_len = vm
+                    .protos
+                    .get(p_idx)
+                    .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+                if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
+                    if row.len() < const_len {
+                        row.resize(const_len, GlobalIcSlot::EMPTY);
+                    }
+                    if let Some(slot) = row.get_mut(n_idx) {
+                        slot.lex_slot = u32::MAX;
+                        slot.lex_is_const = 0;
+                        slot.var_cell_ptr = cell_ptr;
+                        slot.var_struct_epoch = struct_epoch;
+                        slot.var_writable = writable;
+                    }
+                }
+            } else if let Some(slot) = vm
+                .proto_global_ic
+                .get_mut(p_idx)
+                .and_then(|r| r.get_mut(n_idx))
+            {
+                slot.var_cell_ptr = std::ptr::null_mut();
+                slot.var_struct_epoch = 0;
+                slot.var_writable = 0;
             }
         }
         Ok(0)

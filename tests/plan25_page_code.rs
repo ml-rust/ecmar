@@ -319,3 +319,137 @@ out;
             .collect::<Vec<_>>()
     );
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn global_var_cell_direct_read_write_no_epoch_invalidation() {
+    let mut decls = String::new();
+    for i in 0..72 {
+        decls.push_str(&format!("var gv{i} = {i};\n"));
+    }
+    decls.push_str("function helperAdd(a, b) { return a + b; }\n");
+    decls.push_str("var counter = 0;\n");
+
+    let run_body = |iters: usize| -> String {
+        format!(
+            r#"{decls}
+var sum = 0;
+function hotLoop(n) {{
+    for (var i = 0; i < n; i++) {{
+        counter++;
+        sum += helperAdd(gv5, gv42) + gv71;
+    }}
+    return counter + sum;
+}}
+hotLoop({iters});
+"#
+        )
+    };
+
+    let expected = eval_formatted(&run_body(5000), VmConfig::default(), false);
+    let measure = |iters: usize| -> (String, u64, u64) {
+        let script = run_body(iters);
+        let cfg = VmConfig {
+            sync_jit: true,
+            ..VmConfig::default()
+        };
+        let mut realm = Realm::with_config(cfg).expect("realm creation failed");
+        realm.set_jit_stats_enabled(true);
+        let val = realm.eval(&script).expect("global var script eval failed");
+        let out = realm.format_value(val);
+        let snap = realm
+            .jit_detail_stats_snapshot()
+            .expect("missing jit detail stats snapshot");
+        let gets = snap
+            .runtime_helper_calls
+            .get("jit_get_global")
+            .copied()
+            .unwrap_or(0);
+        let sets = snap
+            .runtime_helper_calls
+            .get("jit_set_global")
+            .copied()
+            .unwrap_or(0);
+        (out, gets, sets)
+    };
+
+    let (_warm_out, warm_gets, warm_sets) = measure(500);
+    let (long_out, long_gets, long_sets) = measure(5000);
+    assert_eq!(long_out, expected);
+
+    let inc_gets = long_gets.saturating_sub(warm_gets);
+    let inc_sets = long_sets.saturating_sub(warm_sets);
+    assert!(
+        inc_gets < 50 && inc_sets < 50,
+        "expected direct globalThis slot hits after warmup; warm=({warm_gets},{warm_sets}), long=({long_gets},{long_sets}), inc=({inc_gets},{inc_sets})"
+    );
+
+    // Reconfiguring a cached global to a setter, read-only data property, or deleting it
+    // must immediately invalidate the direct cell cache.
+    let inval_script = format!(
+        r#"{decls}
+var setterHits = 0;
+globalThis.target = 1;
+function writeTarget(v) {{
+    "use strict";
+    target = v;
+}}
+function readTarget() {{
+    "use strict";
+    return target;
+}}
+for (var i = 0; i < 400; i++) {{
+    writeTarget(i);
+    if (readTarget() !== i) throw new Error("read mismatch");
+}}
+
+var backing = 0;
+Object.defineProperty(globalThis, "target", {{
+    configurable: true,
+    get: function () {{ return backing + 1000; }},
+    set: function (v) {{ setterHits++; backing = v; }}
+}});
+writeTarget(7);
+if (setterHits !== 1 || backing !== 7 || readTarget() !== 1007) {{
+    throw new Error("setter invalidation failed: " + setterHits + "," + backing + "," + readTarget());
+}}
+
+Object.defineProperty(globalThis, "target", {{
+    configurable: true,
+    writable: false,
+    value: 99
+}});
+var roErr = "";
+try {{
+    writeTarget(123);
+}} catch (e) {{
+    roErr = e.name;
+}}
+if (roErr !== "TypeError" || readTarget() !== 99) {{
+    throw new Error("readonly invalidation failed: " + roErr + "," + readTarget());
+}}
+
+delete globalThis.target;
+var delErr = "";
+try {{
+    readTarget();
+}} catch (e) {{
+    delErr = e.name;
+}}
+if (delErr !== "ReferenceError") {{
+    throw new Error("delete invalidation failed: " + delErr);
+}}
+"ok";
+"#
+    );
+    let expected_inval = eval_formatted(&inval_script, VmConfig::default(), false);
+    let cfg = VmConfig {
+        sync_jit: true,
+        ..VmConfig::default()
+    };
+    let mut realm = Realm::with_config(cfg).expect("realm creation failed");
+    let val = realm
+        .eval(&inval_script)
+        .expect("global var invalidation script eval failed");
+    assert_eq!(realm.format_value(val), expected_inval);
+}
