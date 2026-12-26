@@ -4853,7 +4853,7 @@ impl Vm {
             .jit_table
             .get(proto_id as usize)
             .and_then(Option::as_ref)
-            .map_or((true, true, false, false, false), |e| {
+            .map_or((true, true, false, false, true), |e| {
                 let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
                 let evicted = self.is_eviction_blocked(e.evicted_in_cleanup_epoch);
                 let unblocked = !e.disabled && !evicted && !no_room;
@@ -4879,7 +4879,10 @@ impl Vm {
             let j2_rem = post_can_compile && post_allow_t2 && eff_jit < u32::MAX;
             if let Some(t) = next_milestone(current_hotness, t1_rem, bl_rem, j2_rem, true) {
                 t.saturating_sub(current_hotness).max(1)
-            } else if post_bg_deferred && j2_rem && current_hotness >= eff_jit {
+            } else if post_bg_deferred
+                && ((j2_rem && current_hotness >= eff_jit)
+                    || (bl_rem && current_hotness >= eff_baseline))
+            {
                 // Background compile queue was full (MAX_BG_IN_FLIGHT_PER_REALM); retry shortly.
                 16
             } else {
