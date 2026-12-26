@@ -656,7 +656,7 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
         let shared = match existing {
             Some(shared) => shared,
             None => {
-                let effective = prepare_and_validate_regex(source, &parsed)?;
+                let (effective, ast) = prepare_and_validate_regex(source, &parsed)?;
                 let fast = crate::builtins::regexp_fast::FastMatcher::compile(
                     source,
                     ignore_case,
@@ -665,7 +665,16 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
                     sticky,
                     parsed.unicode,
                     parsed.unicode_sets,
-                );
+                )
+                .or_else(|| {
+                    crate::builtins::regexp_fast::FastMatcher::from_ast(
+                        &ast,
+                        ignore_case,
+                        multiline,
+                        sticky,
+                        parsed.unicode || parsed.unicode_sets,
+                    )
+                });
                 let candidate = Arc::new(SharedCompiledRegex {
                     effective,
                     compiled: OnceLock::new(),
@@ -765,7 +774,10 @@ fn compile_regex_with_limits(effective: &str) -> EcmaResult<regexr::Regex> {
 
 /// Runs syntax validation and preprocessing, then parses and translates to HIR without
 /// building NFA/DFA/JIT state.
-fn prepare_and_validate_regex(source: &str, parsed: &ParsedFlags) -> EcmaResult<String> {
+fn prepare_and_validate_regex(
+    source: &str,
+    parsed: &ParsedFlags,
+) -> EcmaResult<(String, regexr::parser::Ast)> {
     let has_u_or_v = parsed.unicode || parsed.unicode_sets;
     validate_inline_modifiers(source)?;
     validate_duplicate_named_groups(source, has_u_or_v)?;
@@ -797,7 +809,7 @@ fn prepare_and_validate_regex(source: &str, parsed: &ParsedFlags) -> EcmaResult<
         .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))?;
     let _hir = regexr::hir::translate_with_limit(&ast, REGEX_SIZE_LIMIT)
         .map_err(|err| EcmaError::SyntaxError(format!("Invalid RegExp: {err}")))?;
-    Ok(effective)
+    Ok((effective, ast))
 }
 
 /// Compiles an already-validated effective pattern into a `regexr::Regex`.

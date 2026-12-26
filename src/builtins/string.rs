@@ -302,13 +302,30 @@ fn str_from_char_code(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
 }
 
 fn str_from_code_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let mut units: Vec<u16> = Vec::with_capacity(args.len());
-    for &v in args {
-        let n = vm.to_number_checked(v)?;
-        if !n.is_finite() || n.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&n) {
-            return Err(EcmaError::RangeError(format!("Invalid code point {n}")));
+    let mut out = Some(String::with_capacity(args.len()));
+    let mut units: Vec<u16> = Vec::new();
+    for (idx, &v) in args.iter().enumerate() {
+        let cp = if let Some(i) = v.as_int() {
+            if !(0..=0x10_FFFF).contains(&i) {
+                return Err(EcmaError::RangeError(format!("Invalid code point {i}")));
+            }
+            i as u32
+        } else {
+            let n = vm.to_number_checked(v)?;
+            if !n.is_finite() || n.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&n) {
+                return Err(EcmaError::RangeError(format!("Invalid code point {n}")));
+            }
+            n as u32
+        };
+        if let Some(s) = out.as_mut() {
+            if let Some(ch) = char::from_u32(cp) {
+                s.push(ch);
+                continue;
+            }
+            let prev = out.take().unwrap_or_default();
+            units.reserve(prev.len() + (args.len() - idx));
+            units.extend(prev.encode_utf16());
         }
-        let cp = n as u32;
         if cp <= 0xFFFF {
             units.push(cp as u16);
         } else {
@@ -317,9 +334,13 @@ fn str_from_code_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
             units.push(((v & 0x3FF) + 0xDC00) as u16);
         }
     }
-    vm.heap
-        .alloc_utf16_string_vec(units)
-        .map(JsValue::from_handle)
+    match out {
+        Some(s) => vm.heap.alloc_string(s),
+        None => vm
+            .heap
+            .alloc_utf16_string_vec(units)
+            .map(JsValue::from_handle),
+    }
 }
 
 const MAX_SAFE_LENGTH: f64 = 9_007_199_254_740_991.0;

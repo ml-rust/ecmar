@@ -218,6 +218,12 @@ pub(crate) enum FastMatcher {
         class: Box<[u64; 2]>,
         ignore_case: bool,
     },
+    /// `^<CodepointClass>+$` (non-multiline, non-sticky, `u`/`v` mode) matched directly by
+    /// scalar-value range lookup without compiling a huge UTF-8 DFA.
+    AnchoredCodepointClassPlus {
+        ranges: Arc<[(u32, u32)]>,
+        negated: bool,
+    },
 }
 
 fn parse_quant(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
@@ -623,6 +629,78 @@ impl FastMatcher {
         parse_literal_alt(source, ignore_case, multiline)
     }
 
+    /// Builds a specialized matcher directly from an already-parsed `regexr` AST.
+    pub(crate) fn from_ast(
+        ast: &regexr::parser::Ast,
+        ignore_case: bool,
+        multiline: bool,
+        sticky: bool,
+        unicode: bool,
+    ) -> Option<Self> {
+        use regexr::parser::{Anchor, Expr, GroupKind};
+        if ignore_case || multiline || sticky || !unicode {
+            return None;
+        }
+        let mut expr = &ast.expr;
+        while let Expr::Group(g) = expr {
+            match g.kind {
+                GroupKind::NonCapturing => expr = &g.expr,
+                GroupKind::Flagged(f) if !f.case_insensitive && !f.multi_line => expr = &g.expr,
+                _ => return None,
+            }
+        }
+        let Expr::Concat(parts) = expr else {
+            return None;
+        };
+        let [
+            Expr::Anchor(Anchor::StartOfString | Anchor::StartOfInput),
+            Expr::Repeat(rep),
+            Expr::Anchor(Anchor::EndOfString | Anchor::EndOfInput),
+        ] = parts.as_slice()
+        else {
+            return None;
+        };
+        if rep.min != 1 || rep.max.is_some() || !rep.greedy {
+            return None;
+        }
+        let mut inner = &rep.expr;
+        while let Expr::Group(g) = inner {
+            if matches!(g.kind, GroupKind::NonCapturing) {
+                inner = &g.expr;
+            } else {
+                return None;
+            }
+        }
+        let Expr::Class(cls) = inner else {
+            return None;
+        };
+        if cls.ranges.is_empty() {
+            return None;
+        }
+        let mut raw: Vec<(u32, u32)> = cls
+            .ranges
+            .iter()
+            .map(|r| (r.start as u32, r.end as u32))
+            .collect();
+        raw.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+        for (lo, hi) in raw {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+                continue;
+            }
+            merged.push((lo, hi));
+        }
+        Some(Self::AnchoredCodepointClassPlus {
+            ranges: Arc::from(merged),
+            negated: cls.negated,
+        })
+    }
+
     #[inline]
     pub(crate) fn match_into(
         &self,
@@ -829,6 +907,52 @@ impl FastMatcher {
                 }
                 FastMatch::NoMatch
             }
+            Self::AnchoredCodepointClassPlus { ranges, negated } => {
+                if start != 0 || input.is_empty() {
+                    return FastMatch::NoMatch;
+                }
+                // 1-element cache: sorted inputs stay inside the same range or gap.
+                let mut last = (u32::MAX, 0u32);
+                for c in input.chars() {
+                    let cp = c as u32;
+                    if !(cp >= last.0 && cp <= last.1) {
+                        let found = ranges.binary_search_by(|&(lo, hi)| {
+                            if cp < lo {
+                                std::cmp::Ordering::Greater
+                            } else if cp > hi {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        });
+                        if *negated {
+                            match found {
+                                Ok(_) => return FastMatch::NoMatch,
+                                Err(idx) => {
+                                    let lo = if idx == 0 {
+                                        0
+                                    } else {
+                                        ranges[idx - 1].1.saturating_add(1)
+                                    };
+                                    let hi = if idx == ranges.len() {
+                                        u32::MAX
+                                    } else {
+                                        ranges[idx].0.saturating_sub(1)
+                                    };
+                                    last = (lo, hi);
+                                }
+                            }
+                        } else {
+                            match found {
+                                Ok(idx) => last = ranges[idx],
+                                Err(_) => return FastMatch::NoMatch,
+                            }
+                        }
+                    }
+                }
+                spans.push(Some((0, input.len())));
+                FastMatch::Matched
+            }
         }
     }
 }
@@ -968,9 +1092,12 @@ fn match_into(
     start: usize,
     sticky: bool,
     captures: bool,
+    encoded: bool,
     spans: &mut Vec<Span>,
 ) -> EcmaResult<bool> {
-    if let Some(fast) = shared.fast.as_ref() {
+    if let Some(fast) = shared.fast.as_ref()
+        && !(encoded && matches!(fast, FastMatcher::AnchoredCodepointClassPlus { .. }))
+    {
         match fast.match_into(input, start, sticky, captures, spans) {
             FastMatch::Matched => return Ok(true),
             FastMatch::NoMatch => return Ok(false),
@@ -1039,7 +1166,18 @@ fn record_statics_encoded(
     let (Some(h), Some(&Some((raw_start, raw_end)))) = (s_val.as_handle(), caps.first()) else {
         return;
     };
-    let to_u16 = |b: usize| pua_byte_to_utf16(encoded, b, unicode);
+    let full_u16_len = vm.heap.str_utf16_len(h);
+    let to_u16 = |b: usize| {
+        if b == 0 {
+            0
+        } else if b >= encoded.len()
+            && let Some(len) = full_u16_len
+        {
+            len
+        } else {
+            pua_byte_to_utf16(encoded, b, unicode)
+        }
+    };
     let mut groups = [None; 10];
     for (slot, span) in groups.iter_mut().zip(caps.iter().skip(1)) {
         *slot = span.map(|(a, b)| (to_u16(a), to_u16(b)));
@@ -1168,18 +1306,41 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 
 fn pick_surrogate_marker(units: &[u16], pattern_source: &str) -> char {
     let pat_bytes = pattern_source.as_bytes();
-    for &ch in SURROGATE_MARKERS {
-        let code = ch as u16;
-        if units.contains(&code) || pattern_source.contains(ch) {
+    let mut eligible = 0u64;
+    for (idx, &ch) in SURROGATE_MARKERS.iter().enumerate() {
+        if pattern_source.contains(ch) {
             continue;
         }
-        let hex = u16_hex_lower(code);
+        let hex = u16_hex_lower(ch as u16);
         if contains_ascii_ci(pat_bytes, &hex) {
             continue;
         }
-        return ch;
+        eligible |= 1u64 << idx;
     }
-    '\u{FDD0}'
+    if eligible == 0 {
+        return '\u{FDD0}';
+    }
+    let mut seen = 0u64;
+    for &u in units {
+        if (0xFDD0..=0xFDEF).contains(&u) {
+            seen |= 1u64 << (u - 0xFDD0);
+        } else if u == 0xFFFE {
+            seen |= 1u64 << 32;
+        } else if u == 0xFFFF {
+            seen |= 1u64 << 33;
+        } else {
+            continue;
+        }
+        if (eligible & !seen) == 0 {
+            return '\u{FDD0}';
+        }
+    }
+    let remaining = eligible & !seen;
+    if remaining != 0 {
+        SURROGATE_MARKERS[remaining.trailing_zeros() as usize]
+    } else {
+        '\u{FDD0}'
+    }
 }
 
 pub(crate) fn encode_subject_if_needed(
@@ -1257,6 +1418,9 @@ fn pua_char_utf16_len(ch: char, unicode: bool) -> usize {
 }
 
 pub(crate) fn pua_utf16_to_byte(enc: &str, target_u16: usize, unicode: bool) -> usize {
+    if target_u16 == 0 {
+        return 0;
+    }
     let mut u16_pos = 0usize;
     for (byte_idx, ch) in enc.char_indices() {
         let w = pua_char_utf16_len(ch, unicode);
@@ -1269,6 +1433,9 @@ pub(crate) fn pua_utf16_to_byte(enc: &str, target_u16: usize, unicode: bool) -> 
 }
 
 pub(crate) fn pua_byte_to_utf16(enc: &str, byte_idx: usize, unicode: bool) -> usize {
+    if byte_idx == 0 {
+        return 0;
+    }
     let clamped = byte_idx.min(enc.len());
     enc[..clamped]
         .chars()
@@ -1469,6 +1636,68 @@ fn expand_replacement_utf16(
 /// `RegExpBuiltinExec` on a flat subject: reads and writes `lastIndex`, records the legacy
 /// statics, and leaves the match in `spans`. Without `captures` the spans are unspecified
 /// and only the result is meaningful.
+fn match_utf16_anchored_class_plus(units: &[u16], ranges: &[(u32, u32)], negated: bool) -> bool {
+    if units.is_empty() {
+        return false;
+    }
+    let mut last_lo = u32::MAX;
+    let mut last_hi = 0u32;
+    let mut i = 0usize;
+    while i < units.len() {
+        let u = units[i];
+        let cp = if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let hi = u32::from(u - 0xD800);
+            let lo = u32::from(units[i + 1] - 0xDC00);
+            i += 2;
+            0x10000 + (hi << 10) + lo
+        } else {
+            i += 1;
+            u32::from(u)
+        };
+        if cp >= last_lo && cp <= last_hi {
+            continue;
+        }
+        let res = ranges.binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+        if negated {
+            match res {
+                Ok(_) => return false,
+                Err(idx) => {
+                    last_lo = if idx == 0 {
+                        0
+                    } else {
+                        ranges[idx - 1].1.saturating_add(1)
+                    };
+                    last_hi = if idx == ranges.len() {
+                        u32::MAX
+                    } else {
+                        ranges[idx].0.saturating_sub(1)
+                    };
+                }
+            }
+        } else {
+            match res {
+                Ok(idx) => {
+                    last_lo = ranges[idx].0;
+                    last_hi = ranges[idx].1;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn builtin_exec(
     vm: &mut Vm,
     this: JsValue,
@@ -1477,6 +1706,48 @@ pub(crate) fn builtin_exec(
     spans: &mut Vec<Span>,
     captures: bool,
 ) -> EcmaResult<bool> {
+    if !captures
+        && let Some(subject) = s_val.as_handle()
+        && let Some((raw_li, ranges, negated)) = vm.heap.regexp(rx).and_then(|re| {
+            if re.global || re.sticky {
+                return None;
+            }
+            match re.shared.fast.as_ref() {
+                Some(FastMatcher::AnchoredCodepointClassPlus { ranges, negated }) => {
+                    Some((re.last_index, Arc::clone(ranges), *negated))
+                }
+                _ => None,
+            }
+        })
+        && vm
+            .heap
+            .js_string(subject)
+            .and_then(|s| s.as_utf16_slice())
+            .is_some()
+    {
+        let _ = get_regexp_last_index(vm, this, rx, raw_li)?;
+        if let Some(units) = vm.heap.js_string(subject).and_then(|s| s.as_utf16_slice()) {
+            let u_len = units.len();
+            if u_len > MAX_INPUT_BYTES {
+                return Err(EcmaError::RangeError(
+                    "RegExp input exceeds maximum allowed length".into(),
+                ));
+            }
+            let matched = match_utf16_anchored_class_plus(units, &ranges, negated);
+            if matched {
+                vm.cur_realm.last_regexp_match = Some(crate::vm::LastRegExpMatch {
+                    input: subject,
+                    start: 0,
+                    end: u_len,
+                    groups: [None; 10],
+                    last_paren: None,
+                    pending_regex: None,
+                    utf16_offsets: true,
+                });
+            }
+            return Ok(matched);
+        }
+    }
     let encoded = vm.heap.regexp(rx).and_then(|re| {
         let unicode = re.flags.contains('u') || re.flags.contains('v');
         encode_subject_if_needed(vm, s_val, unicode, &re.source)
@@ -1506,8 +1777,13 @@ pub(crate) fn builtin_exec_encoded(
         .as_handle()
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     let units = vm.heap.str_utf16_len(subject).unwrap_or(0);
-    let (s, ascii) = text_and_ascii(vm, s_val)?;
-    if s.len() > MAX_INPUT_BYTES {
+    let (len, ascii) = if let Some(enc) = encoded {
+        (enc.len(), false)
+    } else {
+        let (s, ascii) = text_and_ascii(vm, s_val)?;
+        (s.len(), ascii)
+    };
+    if len > MAX_INPUT_BYTES {
         return Err(EcmaError::RangeError(
             "RegExp input exceeds maximum allowed length".into(),
         ));
@@ -1523,9 +1799,9 @@ pub(crate) fn builtin_exec_encoded(
     } else if ascii {
         last_index
     } else if pat.unicode {
-        utf16_offset_to_byte_floor(&s, last_index)
+        utf16_offset_to_byte_floor(&text(vm, s_val)?, last_index)
     } else {
-        utf16_offset_to_byte_ceil(&s, last_index)
+        utf16_offset_to_byte_ceil(&text(vm, s_val)?, last_index)
     };
     let cached = if stateful || encoded.is_some() {
         None
@@ -1546,6 +1822,7 @@ pub(crate) fn builtin_exec_encoded(
                     start,
                     pat.sticky,
                     captures,
+                    true,
                     spans,
                 )
             } else {
@@ -1557,6 +1834,7 @@ pub(crate) fn builtin_exec_encoded(
                     start,
                     pat.sticky,
                     captures,
+                    false,
                     spans,
                 )
             };
@@ -1668,6 +1946,7 @@ fn collect(
                 pos,
                 pat.sticky,
                 true,
+                true,
                 spans,
             )?
         } else {
@@ -1679,6 +1958,7 @@ fn collect(
                 pos,
                 pat.sticky,
                 true,
+                false,
                 spans,
             )?
         };
@@ -2267,7 +2547,16 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
     let index = if let Some(enc) = encoded.as_deref() {
-        let idx = if match_into(&pat.shared, None, enc, 0, pat.sticky, true, &mut spans)? {
+        let idx = if match_into(
+            &pat.shared,
+            None,
+            enc,
+            0,
+            pat.sticky,
+            true,
+            true,
+            &mut spans,
+        )? {
             let at = spans.first().copied().flatten().map_or(0, |m| m.0);
             pua_byte_to_utf16(enc, at, pat.unicode) as f64
         } else {
@@ -2277,7 +2566,16 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
         idx
     } else {
         let (s, ascii) = text_and_ascii(vm, s_val)?;
-        let idx = if match_into(&pat.shared, None, &s, 0, pat.sticky, true, &mut spans)? {
+        let idx = if match_into(
+            &pat.shared,
+            None,
+            &s,
+            0,
+            pat.sticky,
+            true,
+            false,
+            &mut spans,
+        )? {
             let at = spans.first().copied().flatten().map_or(0, |m| m.0);
             byte_to_utf16_offset(&s, ascii, at) as f64
         } else {
@@ -2318,7 +2616,7 @@ pub(crate) fn split(
         vm.check_stop_signal()?;
         spans.clear();
         let (matched, next) = if let Some(enc) = encoded.as_deref() {
-            let matched = match_into(&pat.shared, None, enc, q, false, true, &mut spans)?;
+            let matched = match_into(&pat.shared, None, enc, q, false, true, true, &mut spans)?;
             let next = spans
                 .first()
                 .copied()
@@ -2327,7 +2625,7 @@ pub(crate) fn split(
             (matched, next)
         } else {
             let s = text(vm, s_val)?;
-            let matched = match_into(&pat.shared, None, &s, q, false, true, &mut spans)?;
+            let matched = match_into(&pat.shared, None, &s, q, false, true, false, &mut spans)?;
             let next = spans
                 .first()
                 .copied()
@@ -2364,7 +2662,7 @@ pub(crate) fn split(
     let empty_subject_matches = size == 0 && {
         spans.clear();
         if let Some(enc) = encoded.as_deref() {
-            let matched = match_into(&pat.shared, None, enc, 0, false, true, &mut spans)?;
+            let matched = match_into(&pat.shared, None, enc, 0, false, true, true, &mut spans)?;
             record_statics_encoded(vm, s_val, enc, pat.unicode, &spans);
             matched
         } else {
@@ -2375,6 +2673,7 @@ pub(crate) fn split(
                 0,
                 false,
                 true,
+                false,
                 &mut spans,
             )?;
             record_statics(vm, s_val, &spans);

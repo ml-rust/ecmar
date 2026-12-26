@@ -223,22 +223,54 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     build_summary(&interp_results, Some(cfg.test262_commit.clone()), false);
                 print_summary(&interp_summary, None, max_failures);
 
-                let passing: Vec<CaseKey> = interp_results
+                let to_run_jit: Vec<CaseKey> = interp_results
                     .iter()
-                    .filter(|r| r.status == CaseStatus::Pass)
+                    .filter(|r| matches!(r.status, CaseStatus::Pass | CaseStatus::Timeout))
                     .map(|r| r.key.clone())
                     .collect();
                 let mut jit_opts = opts;
                 jit_opts.jit = true;
-                let jit_results = run_results(&dir, passing, &jit_opts)?;
+                let jit_results = run_results(&dir, to_run_jit, &jit_opts)?;
                 let jit_summary =
                     build_summary(&jit_results, Some(cfg.test262_commit.clone()), true);
                 print_summary(&jit_summary, None, max_failures);
 
-                let divergences: Vec<&CaseResult> = jit_results
+                let interp_by_key: std::collections::HashMap<&CaseKey, CaseStatus> = interp_results
                     .iter()
-                    .filter(|r| r.status != CaseStatus::Pass)
+                    .map(|r| (&r.key, r.status))
                     .collect();
+                let mut divergences: Vec<&CaseResult> = Vec::new();
+                let mut both_timeouts: Vec<&CaseResult> = Vec::new();
+                for r in &jit_results {
+                    let interp_status = interp_by_key.get(&r.key).copied();
+                    match (interp_status, r.status) {
+                        (Some(CaseStatus::Pass), status) if status != CaseStatus::Pass => {
+                            divergences.push(r);
+                        }
+                        (Some(CaseStatus::Timeout), CaseStatus::Timeout) => {
+                            both_timeouts.push(r);
+                        }
+                        (Some(CaseStatus::Timeout), status) if status != CaseStatus::Pass => {
+                            divergences.push(r);
+                        }
+                        _ => {}
+                    }
+                }
+                if !both_timeouts.is_empty() {
+                    eprintln!(
+                        "Timed out in both interp and JIT ({}):",
+                        both_timeouts.len()
+                    );
+                    for t in both_timeouts.iter().take(max_failures) {
+                        eprintln!(
+                            "  {} [{}]: {} ({})",
+                            t.key.path,
+                            t.key.mode.as_str(),
+                            t.status.as_str(),
+                            t.detail.as_deref().unwrap_or("")
+                        );
+                    }
+                }
                 if !divergences.is_empty() {
                     eprintln!("JIT divergences ({}):", divergences.len());
                     for d in divergences.iter().take(max_failures) {
