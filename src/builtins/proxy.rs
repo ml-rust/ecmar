@@ -1616,6 +1616,12 @@ fn set_data_on_receiver(
                 .heap
                 .define_property_key(recv_h, prop, value, desc, &mut vm.shapes)
                 .is_ok();
+            if ok
+                && vm.heap.obj(recv_h).is_some_and(|o| o.has_host_data())
+                && let Some(idx) = vm.mapped_arg_index_from_prop_key(prop)
+            {
+                let _ = vm.write_mapped_arg(recv_h, idx, value);
+            }
             return Ok(JsValue::from_bool(ok));
         }
         if !crate::builtins::is_extensible_value(vm, receiver)? {
@@ -1739,7 +1745,7 @@ pub(crate) fn reflect_set_value(
         }
         enum SetAction {
             Return(JsValue),
-            WriteSlot(Handle, u32),
+            WriteSlot(Handle, u32, Option<PropertyKey>),
             CallSetter(JsValue),
             ForwardProxy(Handle),
             Slow,
@@ -1768,7 +1774,7 @@ pub(crate) fn reflect_set_value(
                         match receiver.as_handle() {
                             Some(recv_h) if recv_h.kind() == HeapKind::Object => {
                                 match lookup_writable_own_slot(vm, recv_h, shape_key) {
-                                    Ok(Some(slot)) => SetAction::WriteSlot(recv_h, slot),
+                                    Ok(Some(slot)) => SetAction::WriteSlot(recv_h, slot, shape_key),
                                     Err(()) => SetAction::Return(JsValue::from_bool(false)),
                                     Ok(None) => SetAction::Slow,
                                 }
@@ -1792,7 +1798,9 @@ pub(crate) fn reflect_set_value(
                                             && rt_h.kind() == HeapKind::Object
                                         {
                                             match lookup_writable_own_slot(vm, rt_h, shape_key) {
-                                                Ok(Some(slot)) => SetAction::WriteSlot(rt_h, slot),
+                                                Ok(Some(slot)) => {
+                                                    SetAction::WriteSlot(rt_h, slot, shape_key)
+                                                }
                                                 Err(()) => {
                                                     SetAction::Return(JsValue::from_bool(false))
                                                 }
@@ -1813,8 +1821,15 @@ pub(crate) fn reflect_set_value(
         };
         match action {
             SetAction::Return(v) => return Ok(v),
-            SetAction::WriteSlot(obj_h, slot) => {
+            SetAction::WriteSlot(obj_h, slot, shape_key) => {
                 let ok = vm.heap.set_object_slot_in_place(obj_h, slot, value);
+                if ok
+                    && let Some(pk) = shape_key
+                    && vm.heap.obj(obj_h).is_some_and(|o| o.has_host_data())
+                    && let Some(idx) = vm.mapped_arg_index_from_prop_key(pk)
+                {
+                    let _ = vm.write_mapped_arg(obj_h, idx, value);
+                }
                 return Ok(JsValue::from_bool(ok));
             }
             SetAction::CallSetter(s) => {

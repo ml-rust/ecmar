@@ -2699,7 +2699,7 @@ impl Vm {
 
     /// Writes `val` to the mapped parameter slot for `arguments[idx]`, if still mapped.
     #[inline]
-    fn write_mapped_arg(&mut self, args_h: Handle, idx: usize, val: JsValue) -> bool {
+    pub(crate) fn write_mapped_arg(&mut self, args_h: Handle, idx: usize, val: JsValue) -> bool {
         if !self.heap.obj(args_h).is_some_and(|o| o.has_host_data()) {
             return false;
         }
@@ -2731,7 +2731,7 @@ impl Vm {
 
     /// Resolves a `PropertyKey` to a mapped `arguments` index when `has_host_data` is set.
     #[inline]
-    fn mapped_arg_index_from_prop_key(&self, key: PropertyKey) -> Option<usize> {
+    pub(crate) fn mapped_arg_index_from_prop_key(&self, key: PropertyKey) -> Option<usize> {
         match key {
             PropertyKey::Index(i) => Some(i as usize),
             PropertyKey::String(a) => {

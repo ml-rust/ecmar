@@ -182,3 +182,118 @@ fn arguments_past_end_reads_object_prototype() -> EcmaResult<()> {
     }
     Ok(())
 }
+
+fn all_jit_modes() -> [(&'static str, VmConfig); 5] {
+    [
+        ("default", VmConfig::default()),
+        (
+            "nojit",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: u32::MAX,
+                jit_loop_free_threshold: u32::MAX,
+                max_jit_code_bytes: 0,
+                ..VmConfig::default()
+            },
+        ),
+        (
+            "base",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: 1,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+        ),
+        (
+            "sync",
+            VmConfig {
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+        ),
+        (
+            "nobase",
+            VmConfig {
+                hot_threshold: 1,
+                baseline_threshold: u32::MAX,
+                jit_loop_free_threshold: 1,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+        ),
+    ]
+}
+
+#[test]
+fn reflect_set_on_mapped_arguments() -> EcmaResult<()> {
+    let src = r#"
+        (function() {
+            function rep(f) {
+                var r;
+                for (var i = 0; i < 200; i++) r = f(1, 2, 3);
+                return r;
+            }
+            function basic(a) {
+                var ok1 = Reflect.set(arguments, '0', 5);
+                var after1 = a;
+                var other = {};
+                var ok2 = Reflect.set(arguments, '0', 6, other);
+                return [ok1, after1, ok2, a, arguments[0], other[0]].join(',');
+            }
+            function strictMode(a) {
+                'use strict';
+                var ok = Reflect.set(arguments, '0', 7);
+                return [ok, a, arguments[0]].join(',');
+            }
+            function deletedArg(a) {
+                delete arguments[0];
+                var ok = Reflect.set(arguments, '0', 5);
+                return [ok, a, arguments[0]].join(',');
+            }
+            function readonlyArg(a) {
+                Object.defineProperty(arguments, '0', { writable: false });
+                var ok = Reflect.set(arguments, '0', 5);
+                return [ok, a, arguments[0]].join(',');
+            }
+            function frozenArgs(a) {
+                Object.freeze(arguments);
+                var ok = Reflect.set(arguments, '0', 5);
+                return [ok, a, arguments[0]].join(',');
+            }
+            function accessorArg(a) {
+                Object.defineProperty(arguments, '0', { get() { return 99; } });
+                var ok = Reflect.set(arguments, '0', 5);
+                return [ok, a, arguments[0]].join(',');
+            }
+            function proxyReceiver(a) {
+                var ok = Reflect.set(arguments, '0', 8, new Proxy(arguments, {}));
+                return [ok, a, arguments[0]].join(',');
+            }
+            return [
+                rep(basic),
+                rep(strictMode),
+                rep(deletedArg),
+                rep(readonlyArg),
+                rep(frozenArgs),
+                rep(accessorArg),
+                rep(proxyReceiver),
+            ].join('|');
+        })()
+    "#;
+    let expected = [
+        "true,5,true,5,5,6",
+        "true,1,7",
+        "true,1,5",
+        "false,1,1",
+        "false,1,1",
+        "false,1,99",
+        "true,8,8",
+    ]
+    .join("|");
+    for (name, cfg) in all_jit_modes() {
+        let out = eval_with_config(src, cfg)?;
+        assert_eq!(out, expected, "mode={name}");
+    }
+    Ok(())
+}
