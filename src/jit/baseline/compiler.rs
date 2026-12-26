@@ -216,7 +216,7 @@ mod x86_64_impl {
         FAST_META_ARRAY, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16,
         FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32,
         FN_BOUND_THIS_OFFSET, FN_FLAG_DIRECT, FN_STATE_BOUND_THIS, FN_STATE_OFFSET,
-        FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS, STR_FLAG_ASCII, STR_FLAG_PACKED_ASCII,
+        FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS,
     };
     use crate::ic::{BuiltinId, CallTarget, IcState};
     use crate::ic::{GlobalIcSlot, GlobalLexCell};
@@ -290,7 +290,6 @@ mod x86_64_impl {
     const OFF_REG_COUNT: i32 = offset_of!(JitContext, reg_count) as i32;
     const OFF_ARENA_BASE: i32 = offset_of!(JitContext, arena_base) as i32;
     const OFF_ARENA_MASK: i32 = offset_of!(JitContext, arena_mask) as i32;
-    const OFF_ASCII_CHARS_PTR: i32 = offset_of!(JitContext, ascii_chars_ptr) as i32;
     const OFF_MEGA_PROP_CACHE_PTR: i32 = offset_of!(JitContext, mega_prop_cache_ptr) as i32;
     const OFF_DIRECT_TARGETS_PTR: i32 = offset_of!(JitContext, direct_targets_ptr) as i32;
     const OFF_DIRECT_TARGETS_LEN: i32 = offset_of!(JitContext, direct_targets_len) as i32;
@@ -2314,8 +2313,7 @@ mod x86_64_impl {
                 || emit_i16
                 || emit_u16
                 || emit_u32;
-            let emit_str = (fb & crate::bytecode::IDX_FB_OTHER) != 0;
-            if !emit_arr && !emit_ta && !emit_str {
+            if !emit_arr && !emit_ta {
                 self.emit_call_get_index_stub(pc, dst, obj, key);
                 return;
             }
@@ -2328,11 +2326,7 @@ mod x86_64_impl {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
                 self.emit_guard_handle_prefix(
                     ARRAY_HANDLE_PREFIX,
-                    if emit_ta || emit_str {
-                        &mut not_array
-                    } else {
-                        &mut miss
-                    },
+                    if emit_ta { &mut not_array } else { &mut miss },
                 );
                 self.emit_arena_hdr(&mut miss);
 
@@ -2367,7 +2361,7 @@ mod x86_64_impl {
                 self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 done_jumps.push(self.a.jmp_rel32());
 
-                if emit_ta || emit_str {
+                if emit_ta {
                     let next_pos = self.a.pos();
                     for p in not_array {
                         self.a.patch_rel32(p, next_pos);
@@ -2375,13 +2369,9 @@ mod x86_64_impl {
                 }
             }
 
-            let mut not_ta = Vec::new();
             if emit_ta {
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                self.emit_guard_handle_prefix(
-                    TYPED_ARRAY_HANDLE_PREFIX,
-                    if emit_str { &mut not_ta } else { &mut miss },
-                );
+                self.emit_guard_handle_prefix(TYPED_ARRAY_HANDLE_PREFIX, &mut miss);
                 self.emit_arena_hdr(&mut miss);
 
                 self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
@@ -2492,62 +2482,6 @@ mod x86_64_impl {
                         self.a.patch_rel32(j_next, next_pos);
                     }
                 }
-            }
-
-            if emit_str {
-                if emit_ta {
-                    let next_pos = self.a.pos();
-                    for p in not_ta {
-                        self.a.patch_rel32(p, next_pos);
-                    }
-                }
-                self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                self.emit_guard_handle_prefix(STRING_HANDLE_PREFIX, &mut miss);
-                self.emit_arena_hdr(&mut miss);
-
-                self.a.mov_rm(Reg::Rcx, REGS, reg_off(key));
-                miss.push(self.emit_guard_smi(Reg::Rcx, Reg::R11, Reg::R9));
-
-                // Require STR_FLAG_ASCII in cell header flags byte (offset 7).
-                self.a.movzx_rm8(Reg::R9, Reg::Rdx, 7);
-                self.a.mov_ri32(Reg::R10, u32::from(STR_FLAG_ASCII.bits()));
-                self.a.test_rr32(Reg::R9, Reg::R10);
-                miss.push(self.a.jcc_rel32(Cond::E));
-
-                // STR_FLAG_PACKED_ASCII stores bytes inline at hdr + 24; otherwise load ptr.
-                self.a
-                    .mov_ri32(Reg::R10, u32::from(STR_FLAG_PACKED_ASCII.bits()));
-                self.a.test_rr32(Reg::R9, Reg::R10);
-                let j_packed = self.a.jcc_rel32(Cond::Ne);
-                self.a.mov_rm(Reg::R8, Reg::Rdx, 24);
-                let j_after_ptr = self.a.jmp_rel32();
-                let packed_pos = self.a.pos();
-                self.a.patch_rel32(j_packed, packed_pos);
-                self.a.lea_rm(Reg::R8, Reg::Rdx, 24);
-                let after_ptr_pos = self.a.pos();
-                self.a.patch_rel32(j_after_ptr, after_ptr_pos);
-                self.a.test_rr(Reg::R8, Reg::R8);
-                miss.push(self.a.jcc_rel32(Cond::E));
-
-                // Unsigned bounds check rejects negative Smi keys and out-of-range indices.
-                self.a.mov_rr(Reg::R9, Reg::Rcx);
-                self.a.mov_ri32(Reg::R10, u32::MAX);
-                self.a.and_rr(Reg::R9, Reg::R10);
-                self.a.mov_rm32(Reg::R10, Reg::Rdx, 12);
-                self.a.cmp_rr32(Reg::R9, Reg::R10);
-                miss.push(self.a.jcc_rel32(Cond::Ae));
-
-                self.a.mov_rm(Reg::Rdx, CTX, OFF_ASCII_CHARS_PTR);
-                self.a.test_rr(Reg::Rdx, Reg::Rdx);
-                miss.push(self.a.jcc_rel32(Cond::E));
-
-                self.a.add_rr(Reg::R8, Reg::R9);
-                self.a.movzx_rm8(Reg::Rax, Reg::R8, 0);
-                self.a.shl_ri8(Reg::Rax, 3);
-                self.a.add_rr(Reg::Rdx, Reg::Rax);
-                self.a.mov_rm(Reg::Rax, Reg::Rdx, 0);
-                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
-                done_jumps.push(self.a.jmp_rel32());
             }
 
             let slow_pos = self.a.pos();

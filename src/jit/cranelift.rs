@@ -8378,7 +8378,7 @@ fn emit_mega_has_own_prop(
     builder.ins().jump(hit_blk_ret, &[BlockArg::Value(false_v)]);
 }
 
-const MAX_INLINE_DEPTH: u8 = 3;
+const MAX_INLINE_DEPTH: u8 = 4;
 
 /// Returns `true` if `proto` is a small, forward-only leaf function eligible for
 /// speculative inline expansion inside a caller (no nested calls).
@@ -8528,7 +8528,7 @@ fn is_pure_inline_callee_inner<'a>(
                     })
                 })
             }
-            OpCode::GetPrivate { ic_idx, .. } => proto
+            OpCode::GetPrivate { ic_idx, .. } | OpCode::HasPrivate { ic_idx, .. } => proto
                 .ic_slot(ic_idx as usize)
                 .is_some_and(|ic| !ic.entries().is_empty()),
             OpCode::SetPrivate { ic_idx, .. } | OpCode::SetPropIc { ic_idx, .. } => {
@@ -10599,6 +10599,66 @@ fn emit_inlined_pure_callee_inner(
                     }
                 }
             }
+            OpCode::HasPrivate {
+                dst, obj, ic_idx, ..
+            } => {
+                let entries = callee
+                    .ic_slot(ic_idx as usize)
+                    .map(|ic| ic.entries())
+                    .unwrap_or(&[]);
+                if entries.is_empty() {
+                    builder.ins().jump(slow_blk, &[]);
+                    terminated = true;
+                } else {
+                    let obj_v = read_local(builder, obj);
+                    if let Some(fact) = lookup_fact(&callee_facts, obj_v, obj)
+                        && let Some(entry) = entries.iter().find(|e| e.shape == fact.shape)
+                    {
+                        let present = builder.ins().iconst(
+                            types::I64,
+                            crate::value::JsValue::from_bool(entry.slot != u32::MAX).to_bits()
+                                as i64,
+                        );
+                        state.bump_ic_hit(builder);
+                        write_local(builder, dst, present);
+                    } else {
+                        let (_cell_off, _hdr_ptr, actual_shape) = emit_arena_object_hdr(
+                            builder,
+                            state,
+                            obj_v,
+                            slow_blk,
+                            crate::gc::header::CellFlags::DICT_MODE.bits(),
+                        );
+                        let has_done = builder.create_block();
+                        builder.append_block_param(has_done, types::I64);
+                        for entry in entries {
+                            let shape_ok = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                actual_shape,
+                                i64::from(entry.shape.0 as i32),
+                            );
+                            let hit_b = builder.create_block();
+                            let next_b = builder.create_block();
+                            builder.ins().brif(shape_ok, hit_b, &[], next_b, &[]);
+                            builder.switch_to_block(hit_b);
+                            let present = builder.ins().iconst(
+                                types::I64,
+                                crate::value::JsValue::from_bool(entry.slot != u32::MAX).to_bits()
+                                    as i64,
+                            );
+                            state.bump_ic_hit(builder);
+                            builder
+                                .ins()
+                                .jump(has_done, &[cranelift_codegen::ir::BlockArg::Value(present)]);
+                            builder.switch_to_block(next_b);
+                        }
+                        builder.ins().jump(slow_blk, &[]);
+                        builder.switch_to_block(has_done);
+                        let val = builder.block_params(has_done)[0];
+                        write_local(builder, dst, val);
+                    }
+                }
+            }
             OpCode::SetPrivate {
                 obj, val, ic_idx, ..
             } => {
@@ -11358,8 +11418,13 @@ fn emit_direct_call_sequence_ext(
         .map(|v| v.proto);
     let callee_has_rest = known_callee.map(|p| p.has_rest);
     let callee_is_strict = known_callee.map(|p| p.is_strict);
-    let callee_uses_new_target =
-        known_callee.map(|p| (p.call_flags & crate::bytecode::CALL_FLAG_USES_NEW_TARGET) != 0);
+    let callee_uses_new_target = known_callee.and_then(|p| {
+        if (p.call_flags & crate::bytecode::CALL_FLAG_ARROW) != 0 || p.eval_allow_super_call {
+            None
+        } else {
+            Some((p.call_flags & crate::bytecode::CALL_FLAG_USES_NEW_TARGET) != 0)
+        }
+    });
     let callee_unescaped_args =
         known_callee.map(|p| (p.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0);
     let static_argc_fits = dyn_args.is_none()

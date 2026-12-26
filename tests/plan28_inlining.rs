@@ -42,7 +42,7 @@ function largeCaller(seed) {
     return sum | 0;
 }
 let out = 0;
-for (let k = 0; k < 80; k++) {
+for (let k = 0; k < 250; k++) {
     out = (out + largeCaller(k)) | 0;
 }
 out;
@@ -84,7 +84,7 @@ function caller(seed) {
     return acc | 0;
 }
 let out = 0;
-for (let k = 0; k < 80; k++) {
+for (let k = 0; k < 250; k++) {
     out = (out + caller(k)) | 0;
 }
 out;

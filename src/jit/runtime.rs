@@ -1664,28 +1664,52 @@ pub extern "C" fn jit_window_exit(ctx: *mut JitContext, mark: u32) -> i32 {
 }
 
 /// Installs the handler record of `OpCode::PushTry` on the active frame.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_push_try(
     ctx: *mut JitContext,
     catch_target: u32,
     catch_reg: u32,
     finally_target: u32,
 ) {
-    record_rt_call_ctx(ctx, "jit_push_try");
-    with_ctx_vm(ctx, (), |vm, frame_idx, _proto_id| {
-        let frame_idx = active_frame(vm, frame_idx);
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed
+    // for the duration of this synchronous trampoline call.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if vm_ptr.is_null() {
+            return;
+        }
+        let vm = &mut *vm_ptr;
+        if vm.jit_stats_enabled {
+            vm.record_jit_runtime_call("jit_push_try");
+        }
+        let frame_idx = active_frame(vm, (*ctx).frame_idx);
         vm.exec_push_try(frame_idx, catch_target, catch_reg as u16, finally_target);
-        Ok(())
-    });
+    }
 }
 
 /// Removes the innermost handler record (`OpCode::PopTry`).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_pop_try(ctx: *mut JitContext) {
-    record_rt_call_ctx(ctx, "jit_pop_try");
-    with_ctx_vm(ctx, (), |vm, frame_idx, _proto_id| {
-        let frame_idx = active_frame(vm, frame_idx);
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed
+    // for the duration of this synchronous trampoline call.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if vm_ptr.is_null() {
+            return;
+        }
+        let vm = &mut *vm_ptr;
+        if vm.jit_stats_enabled {
+            vm.record_jit_runtime_call("jit_pop_try");
+        }
+        let frame_idx = active_frame(vm, (*ctx).frame_idx);
         vm.exec_pop_try(frame_idx);
-        Ok(())
-    });
+    }
 }
 
 /// [`jit_call_spread`] kind: `f(...args)` and `o.m(...args)`.
