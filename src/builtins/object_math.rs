@@ -1778,7 +1778,6 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                         out.push(k);
                     }
                 }
-                sort_ordinary_string_keys(&mut out);
                 out
             }
             _ => {
@@ -1861,10 +1860,8 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             }
             if h.kind() == HeapKind::Object && vm.heap.is_host_collection(h) {
                 let raw_keys = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
-                let mut sorted = raw_keys;
-                sort_ordinary_string_keys(&mut sorted);
-                vals.reserve(sorted.len());
-                for k in sorted {
+                vals.reserve(raw_keys.len());
+                for k in raw_keys {
                     if vm
                         .host_collection_own_descriptor_checked(h, &k)?
                         .is_some_and(|(_, d)| d.attrs.enumerable)
@@ -1968,10 +1965,9 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 reorder_function_intrinsic_keys(&mut keys);
             }
             if h.kind() == HeapKind::Object && vm.heap.is_host_collection(h) {
-                let mut sorted = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
-                sort_ordinary_string_keys(&mut sorted);
-                pairs.reserve(sorted.len());
-                for k in sorted {
+                let raw_keys = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
+                pairs.reserve(raw_keys.len());
+                for k in raw_keys {
                     if vm
                         .host_collection_own_descriptor_checked(h, &k)?
                         .is_some_and(|(_, d)| d.attrs.enumerable)
@@ -3356,9 +3352,8 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
         return Ok(Vec::new());
     };
     if vm.heap.is_host_collection(h)
-        && let Some(mut keys) = vm.host_collection_own_keys_checked(h)?
+        && let Some(keys) = vm.host_collection_own_keys_checked(h)?
     {
-        sort_ordinary_string_keys(&mut keys);
         return Ok(keys);
     }
     Ok(match vm.heap.cell(h) {

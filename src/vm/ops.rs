@@ -1157,6 +1157,9 @@ impl Vm {
     ) -> Option<JsValue> {
         let handle = obj.as_handle()?;
         if handle.kind() == HeapKind::Object {
+            if self.heap.is_host_collection(handle) {
+                return None;
+            }
             let shape = match self.heap.obj(handle) {
                 Some(o) if !o.is_dict() => o.shape(),
                 _ => return None,
@@ -1223,7 +1226,7 @@ impl Vm {
         let Some(handle) = obj.as_handle() else {
             return false;
         };
-        if handle.kind() != HeapKind::Object {
+        if handle.kind() != HeapKind::Object || self.heap.is_host_collection(handle) {
             return false;
         }
         let (shape, obj_proto, is_prototype) = match self.heap.obj(handle) {
@@ -3653,6 +3656,7 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Object => {
+                let is_host_coll = self.heap.is_host_collection(handle);
                 let (
                     is_dict,
                     shape,
@@ -3663,7 +3667,8 @@ impl Vm {
                     pre_transition,
                 ) = match self.heap.obj(handle) {
                     Some(o) => {
-                        let pre = (!o.is_dict()
+                        let pre = (!is_host_coll
+                            && !o.is_dict()
                             && o.shape().is_plain()
                             && o.extensible()
                             && !o.frozen()
@@ -3681,7 +3686,8 @@ impl Vm {
                     }
                     _ => return Ok(()),
                 };
-                if !is_dict
+                if !is_host_coll
+                    && !is_dict
                     && !has_descriptors
                     && !frozen
                     && let Some(slot) = self
@@ -3735,7 +3741,8 @@ impl Vm {
                 let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
                     match self.heap.obj(handle) {
                         Some(o) => {
-                            let plain = !o.is_dict()
+                            let plain = !is_host_coll
+                                && !o.is_dict()
                                 && o.shape().is_plain()
                                 && o.extensible()
                                 && !o.frozen()
@@ -3879,6 +3886,7 @@ impl Vm {
                     let _ = self.write_mapped_arg(handle, idx as usize, val);
                     return Ok(());
                 }
+                let is_host_coll = self.heap.is_host_collection(handle);
                 let (
                     is_dict,
                     shape,
@@ -3889,7 +3897,8 @@ impl Vm {
                     pre_transition,
                 ) = match self.heap.obj(handle) {
                     Some(o) => {
-                        let pre = (!o.is_dict()
+                        let pre = (!is_host_coll
+                            && !o.is_dict()
                             && o.shape().is_plain()
                             && o.extensible()
                             && !o.frozen()
@@ -3907,7 +3916,8 @@ impl Vm {
                     }
                     _ => return Ok(()),
                 };
-                if !is_dict
+                if !is_host_coll
+                    && !is_dict
                     && !has_descriptors
                     && !frozen
                     && let Some(slot) = self
@@ -4089,7 +4099,8 @@ impl Vm {
                 let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
                     match self.heap.obj(handle) {
                         Some(o) => {
-                            let plain = !o.is_dict()
+                            let plain = !is_host_coll
+                                && !o.is_dict()
                                 && o.shape().is_plain()
                                 && o.extensible()
                                 && !o.frozen()
@@ -7464,7 +7475,7 @@ impl Vm {
                 }
             }
         }
-        if coll.supports_named() && coll.has_named_properties() {
+        if coll.supports_named() && (coll.named_writable() || coll.has_named_properties()) {
             let override_builtins = coll.override_builtins();
             let has_own = !override_builtins
                 && self
@@ -7486,9 +7497,7 @@ impl Vm {
             let should_try_named = override_builtins || !has_own;
             if should_try_named {
                 if !coll.named_writable() {
-                    if coll.get_named(self, handle, name)?.is_some()
-                        || (!override_builtins && proto_tag != 0)
-                    {
+                    if coll.get_named(self, handle, name)?.is_some() {
                         if strict {
                             return Err(EcmaError::TypeError(format!(
                                 "Cannot set named property '{name}' on host collection{}",
@@ -7509,11 +7518,7 @@ impl Vm {
                             }
                             return Ok(Some(false));
                         }
-                        None => {
-                            if !override_builtins && proto_tag != 0 {
-                                return Ok(Some(false));
-                            }
-                        }
+                        None => {}
                     }
                 }
             }

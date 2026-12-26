@@ -1567,3 +1567,162 @@ fn host_collection_named_reads_two_vms_same_thread() -> EcmaResult<()> {
     }
     Ok(())
 }
+
+const HOST_COLLECTION_KEYS_JS: &str = r#"
+var n = 0, bad = 0;
+function eq(k, g, e) {
+    n++;
+    if (g !== e) {
+        bad++;
+        console.log('BAD ' + k + ' got ' + String(g) + ' expected ' + String(e));
+    }
+}
+var P = {
+    item: function () { return 'proto item'; },
+    namedItem: function () { return 'proto namedItem'; },
+};
+Object.defineProperty(P, 'ro', { value: 'fixed', writable: false, configurable: true });
+Object.defineProperty(P, 'go', { get: function () { return 'getter'; }, configurable: true });
+
+// Web IDL key order: indices, supported names in collection order, own string expandos, symbols
+var h = __host(true, false, true, false, P);
+var o = h.o;
+var base = Object.getOwnPropertyNames(o).join();
+h.add('p1', 1);
+h.add('50', 2);
+h.add('b', 3);
+var pre = base ? base + ',' : '';
+eq('getOwnPropertyNames', Object.getOwnPropertyNames(o).join(), pre + 'p1,50,b');
+eq('Reflect.ownKeys', Reflect.ownKeys(o).join(), pre + 'p1,50,b');
+eq('Object.keys', Object.keys(o).join(), pre + 'p1,50,b');
+eq('Object.values', Object.values(o).join(), '0,1,2,3,4,5,6,7,8,9,1,2,3');
+eq('Object.entries', Object.entries(o).map(function (e) { return e[0]; }).join(), pre + 'p1,50,b');
+eq('getOwnPropertyDescriptors', Reflect.ownKeys(Object.getOwnPropertyDescriptors(o)).length, Reflect.ownKeys(o).length);
+var s = [];
+for (var k in o) {
+    if (Object.prototype.hasOwnProperty.call(o, k)) s.push(k);
+}
+eq('for in', s.join(), pre + 'p1,50,b');
+var log = [];
+Object.assign(new Proxy({}, { set: function (t, k, v) { log.push(k); return true; } }), o);
+eq('Object.assign', log.join(), pre + 'p1,50,b');
+o.zz = 1;
+eq('own property last', Reflect.ownKeys(o).join(), pre + 'p1,50,b,zz');
+var y = Symbol('y');
+o[y] = 1;
+eq('symbol last', Reflect.ownKeys(o).slice(-2).map(String).join(), 'zz,Symbol(y)');
+
+// Prototype property assignment matrix: writable x override_builtins x strict
+function rdItem(c) { var v; for (var i = 0; i < 3000; i++) v = c.item; return v; }
+function rdNamed(c) { var v; for (var i = 0; i < 3000; i++) v = c.namedItem; return v; }
+function wrItem(c, val) { for (var i = 0; i < 3000; i++) c.item = val; }
+function wrItemStrict(c, val) { 'use strict'; for (var i = 0; i < 3000; i++) c.item = val; }
+function wrNamed(c, val) { for (var i = 0; i < 3000; i++) c.namedItem = val; }
+function wrNamedStrict(c, val) { 'use strict'; for (var i = 0; i < 3000; i++) c.namedItem = val; }
+function wrRoStrict(c) { 'use strict'; c.ro = 'nope'; }
+function wrGoStrict(c) { 'use strict'; c.go = 'nope'; }
+
+var roConfigs = [
+    ['ro-normal', false, false],
+    ['ro-override', false, true],
+];
+for (var ci = 0; ci < roConfigs.length; ci++) {
+    var cfg = roConfigs[ci];
+    var label = cfg[0];
+    var c1 = __host(true, cfg[1], true, cfg[2], P).o;
+    eq(label + ' sloppy item before', typeof rdItem(c1), 'function');
+    wrItem(c1, 'own');
+    eq(label + ' sloppy own item', rdItem(c1), 'own');
+    delete c1.item;
+    eq(label + ' sloppy item after delete', typeof rdItem(c1), 'function');
+
+    eq(label + ' sloppy namedItem before', typeof rdNamed(c1), 'function');
+    wrNamed(c1, 'ownN');
+    eq(label + ' sloppy own namedItem', rdNamed(c1), 'ownN');
+    delete c1.namedItem;
+    eq(label + ' sloppy namedItem after delete', typeof rdNamed(c1), 'function');
+
+    var c2 = __host(true, cfg[1], true, cfg[2], P).o;
+    wrItemStrict(c2, 'sOwn');
+    eq(label + ' strict own item', rdItem(c2), 'sOwn');
+    wrNamedStrict(c2, 'sOwnN');
+    eq(label + ' strict own namedItem', rdNamed(c2), 'sOwnN');
+
+    // Read-only data property and getter-only accessor on prototype still refuse.
+    c2.ro = 'nope';
+    eq(label + ' sloppy ro unchanged', c2.ro, 'fixed');
+    var roThrew = false;
+    try { wrRoStrict(c2); } catch (e) { roThrew = e instanceof TypeError; }
+    eq(label + ' strict ro throws', roThrew, true);
+
+    c2.go = 'nope';
+    eq(label + ' sloppy go unchanged', c2.go, 'getter');
+    var goThrew = false;
+    try { wrGoStrict(c2); } catch (e) { goThrew = e instanceof TypeError; }
+    eq(label + ' strict go throws', goThrew, true);
+}
+// Writable collections: set_named stores named values (prototype wins when !override_builtins,
+// named wins when override_builtins; prototype getter-only accessor still refuses when !override_builtins).
+var rwNormH = __host(true, true, true, false, P);
+rwNormH.add('seed', 1);
+var rwNorm = rwNormH.o;
+wrItem(rwNorm, 'stored');
+eq('rw-normal proto wins over named', typeof rdItem(rwNorm), 'function');
+var rwGoThrew = false;
+try { wrGoStrict(rwNorm); } catch (e) { rwGoThrew = e instanceof TypeError; }
+eq('rw-normal strict go throws', rwGoThrew, true);
+var rwOvr = __host(true, true, true, true, P).o;
+wrItem(rwOvr, 'ovrVal');
+eq('rw-override named wins', rdItem(rwOvr), 'ovrVal');
+
+console.log('wrong ' + bad + ' of ' + n);
+"#;
+
+#[test]
+fn host_collection_keys_and_proto_assign_all_modes() -> EcmaResult<()> {
+    let modes: [(&str, VmConfig, bool); 4] = [
+        ("default", VmConfig::default(), true),
+        (
+            "HOT=50 SYNC=1",
+            VmConfig {
+                hot_threshold: 50,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+            true,
+        ),
+        (
+            "NOJIT=1",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: u32::MAX,
+                jit_loop_free_threshold: u32::MAX,
+                max_jit_code_bytes: 0,
+                ..VmConfig::default()
+            },
+            false,
+        ),
+        (
+            "BASE=1",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: 10,
+                jit_loop_free_threshold: u32::MAX,
+                ..VmConfig::default()
+            },
+            true,
+        ),
+    ];
+
+    for (label, config, jit_enabled) in modes {
+        let mut realm = Realm::with_config(config)?;
+        if !jit_enabled {
+            realm.set_jit_enabled(false);
+        }
+        register_host_ctor(&mut realm)?;
+        realm.eval(HOST_COLLECTION_KEYS_JS)?;
+        let out = console_lines(&realm);
+        assert_eq!(out, "wrong 0 of 37", "{label}: {out}");
+    }
+    Ok(())
+}

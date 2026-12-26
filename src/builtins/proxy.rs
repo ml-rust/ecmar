@@ -939,7 +939,7 @@ fn target_all_own_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                 out.push(k);
             }
         }
-        return Ok(sort_own_property_keys(out));
+        return Ok(out);
     }
     Ok(target_all_own_keys_ordinary(vm, target))
 }
