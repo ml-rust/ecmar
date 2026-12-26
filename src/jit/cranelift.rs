@@ -1297,6 +1297,7 @@ struct HelperSigs {
     concat_n: SigRef,
     host_collection_get_index: SigRef,
     host_collection_length: SigRef,
+    host_collection_get_named: SigRef,
     #[cfg(feature = "ic-check")]
     ic_check_prop_hit: SigRef,
     #[cfg(feature = "ic-check")]
@@ -1540,6 +1541,10 @@ impl HelperSigs {
             host_collection_get_index: builder
                 .import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
             host_collection_length: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
+            host_collection_get_named: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I32, types::I32],
+                types::I64,
+            )),
             context_op: builder.import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I32)),
             make_closure: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             load_new_target: builder.import_signature(mk(&[ptr_ty], types::I64)),
@@ -12962,6 +12967,124 @@ fn emit_get_prop(
             emit_ic_check_prop_hit(builder, state, obj_v, name_idx, ic_idx, hit_val, 0);
             state.bump_ic_hit(builder);
             builder.ins().jump(done_block, &[BlockArg::Value(hit_val)]);
+
+            builder.switch_to_block(slow_block);
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
+            let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
+            let inst = builder.ins().call_indirect(
+                state.sigs.get_prop,
+                fn_ptr,
+                &[state.ctx_ptr, obj_v, name_v, ic_v],
+            );
+            let slow_val = *builder.inst_results(inst).first()?;
+            state.reload_fuel(builder);
+            state.check_helper_error_flushed(builder, pc + 1);
+            state.reload_fast_meta(builder);
+            builder.ins().jump(done_block, &[BlockArg::Value(slow_val)]);
+
+            builder.switch_to_block(done_block);
+            state.clear_shape_facts();
+            let res = builder.block_params(done_block)[0];
+            state.write_reg(builder, dst, res, pc + 1)?;
+            return Some(false);
+        }
+        if let Some(hc_ic) =
+            crate::jit::runtime::lookup_hc_named_ic(state.proto.constants.as_ptr() as usize, ic_idx)
+        {
+            let slow_block = builder.create_block();
+            builder.set_cold_block(slow_block);
+            let done_block = builder.create_block();
+            let _res_param = builder.append_block_param(done_block, types::I64);
+
+            if !hc_ic.override_builtins
+                && let Some(guard) = &hc_ic.proto_cell
+            {
+                let cell_ptr = builder
+                    .ins()
+                    .iconst(state.ptr_ty, guard.version_ptr() as i64);
+                let cur_ver = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                let ver_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
+                let recv_blk = builder.create_block();
+                builder.ins().brif(ver_ok, recv_blk, &[], slow_block, &[]);
+                builder.switch_to_block(recv_blk);
+                state.record_validity_cell(guard);
+            }
+
+            let (_cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
+                builder,
+                state,
+                obj_v,
+                slow_block,
+                crate::gc::header::CellFlags::DICT_MODE.bits(),
+            );
+            let flags = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), hdr_ptr, 7);
+            let host_bit = builder.ins().band_imm_s(
+                flags,
+                i64::from(crate::gc::header::CellFlags::HAS_HOST_DATA.bits()),
+            );
+            let has_host = builder.ins().icmp_imm_s(IntCC::NotEqual, host_bit, 0);
+            let ovr_bit = builder.ins().band_imm_s(
+                flags,
+                i64::from(crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()),
+            );
+            let ovr_ok = if hc_ic.override_builtins {
+                builder.ins().icmp_imm_s(IntCC::NotEqual, ovr_bit, 0)
+            } else {
+                builder.ins().icmp_imm_s(IntCC::Equal, ovr_bit, 0)
+            };
+            let shape_ok =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, actual_shape, i64::from(hc_ic.shape));
+            let ok = builder.ins().band(has_host, ovr_ok);
+            let ok = builder.ins().band(ok, shape_ok);
+            let ok = if !hc_ic.override_builtins {
+                let actual_proto =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), hdr_ptr, 8);
+                let proto_ok = builder.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    actual_proto,
+                    i64::from(hc_ic.proto_idx),
+                );
+                builder.ins().band(ok, proto_ok)
+            } else {
+                ok
+            };
+
+            let hit_blk = builder.create_block();
+            builder.ins().brif(ok, hit_blk, &[], slow_block, &[]);
+
+            builder.switch_to_block(hit_blk);
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let hc_fn =
+                state.load_helper_fn(builder, offset_of!(JitHelpers, host_collection_get_named));
+            let proto_id_v = builder
+                .ins()
+                .iconst(types::I32, i64::from(state.caller_proto_id));
+            let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
+            let hc_inst = builder.ins().call_indirect(
+                state.sigs.host_collection_get_named,
+                hc_fn,
+                &[state.ctx_ptr, obj_v, proto_id_v, name_v],
+            );
+            let hc_val = *builder.inst_results(hc_inst).first()?;
+            state.reload_fuel(builder);
+            state.check_helper_error_flushed(builder, pc + 1);
+            state.reload_fast_meta(builder);
+            state.bump_ic_hit(builder);
+            builder.ins().jump(done_block, &[BlockArg::Value(hc_val)]);
 
             builder.switch_to_block(slow_block);
             state.emit_flush_regs(builder, state.live_mask(pc));

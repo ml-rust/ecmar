@@ -1572,8 +1572,10 @@ impl Vm {
                     && let Some(coll) = self.heap.host_collection_rc(handle)
                     && coll.supports_named()
                     && coll.has_named_properties()
-                    && !proto
-                        .is_some_and(|p| self.find_proto_chain_property(p, name, key, 64).0 != 0)
+                    && !match proto {
+                        Some(p) => self.find_proto_chain_property(p, name, key, 64)?.0 != 0,
+                        None => false,
+                    }
                 {
                     if let Some(v) = coll.get_named(self, handle, name)? {
                         return Ok(v);
@@ -2972,6 +2974,11 @@ impl Vm {
             {
                 self.ensure_lazy_global_in_realm(gt_realm, name)?;
             }
+            if self.heap.is_host_collection(h)
+                && let Some(v) = self.host_collection_get_prop_checked(receiver, h, name, key)?
+            {
+                return Ok(v);
+            }
             match self.own_property_of_handle(h, name, key) {
                 OwnPropLookup::Data { value, .. } => return Ok(value),
                 OwnPropLookup::Accessor {
@@ -3766,7 +3773,7 @@ impl Vm {
         };
         match handle.kind() {
             HeapKind::Object => {
-                if let Some(()) = self.host_collection_set_prop_checked(
+                if let Some(_ok) = self.host_collection_set_prop_checked(
                     handle,
                     name,
                     val,
@@ -4897,7 +4904,7 @@ impl Vm {
         {
             if self.heap.is_host_collection(handle) {
                 let name = self.copy_primitive_property_key_small(key);
-                if let Some(()) =
+                if let Some(_ok) =
                     self.host_collection_set_prop_checked(handle, name.as_str(), val, true)?
                 {
                     return Ok(());
@@ -5329,7 +5336,7 @@ impl Vm {
                 if self.heap.is_host_collection(handle) {
                     let name = self.copy_primitive_property_key_small(key);
                     let strict = self.is_current_frame_strict();
-                    if let Some(()) =
+                    if let Some(_ok) =
                         self.host_collection_set_prop_checked(handle, name.as_str(), val, strict)?
                     {
                         return Ok(());
@@ -6270,6 +6277,26 @@ impl Vm {
         }
     }
 
+    /// Effectful enumerable own string keys that also consults [`crate::HostCollection`] hooks.
+    pub(crate) fn own_keys_checked(&mut self, obj: JsValue) -> EcmaResult<Vec<String>> {
+        if let Some(handle) = obj.as_handle()
+            && self.heap.is_host_collection(handle)
+            && let Some(raw_keys) = self.host_collection_own_keys_checked(handle)?
+        {
+            let mut out = Vec::with_capacity(raw_keys.len());
+            for k in raw_keys {
+                if self
+                    .host_collection_own_descriptor_checked(handle, &k)?
+                    .is_some_and(|(_, d)| d.attrs.enumerable)
+                {
+                    out.push(k);
+                }
+            }
+            return Ok(out);
+        }
+        Ok(self.own_keys(obj))
+    }
+
     /// Collects all own property keys (array indices ascending, then string keys in insertion
     /// order, then symbol keys in insertion order) for an ordinary `Object` handle.
     fn collect_object_own_keys_ordered(&self, handle: Handle) -> Vec<String> {
@@ -6840,6 +6867,7 @@ impl Vm {
                 return Ok(JsValue::from_bool(has));
             }
         }
+        let mut hc_hit: Option<(Handle, SmallKeyName)> = None;
         let proxy_hit = {
             let mut buf = [0u8; 64];
             let (key, key_str) = match cached_key {
@@ -6864,6 +6892,10 @@ impl Vm {
                     break;
                 }
                 guard += 1;
+                if self.heap.is_host_collection(h) {
+                    hc_hit = Some((h, SmallKeyName::from_str(key_str.as_ref())));
+                    break;
+                }
                 if h.kind() == HeapKind::Object
                     && let Some(gt_realm) = self.realm_of_global_this(h)
                 {
@@ -6917,6 +6949,13 @@ impl Vm {
             }
             hit
         };
+        if let Some((hc_h, hc_key)) = hc_hit {
+            if let Some(has) = self.host_collection_has_prop_checked(hc_h, hc_key.as_str())? {
+                return Ok(JsValue::from_bool(has));
+            }
+            let has = self.has_property_checked(JsValue::from_handle(hc_h), raw_key)?;
+            return Ok(JsValue::from_bool(has));
+        }
         if let Some((ph, owned)) = proxy_hit {
             let key_val = match owned {
                 Some(k) => self.heap.alloc_string_from_key(&k)?,
@@ -7002,15 +7041,21 @@ impl Vm {
 
     /// Effectful `[[HasProperty]]` check that also consults [`crate::HostCollection`] hooks.
     pub(crate) fn has_property_checked(&mut self, obj: JsValue, key: JsValue) -> EcmaResult<bool> {
-        if let Some(h) = obj.as_handle()
-            && self.heap.is_host_collection(h)
+        let Some(h) = obj.as_handle() else {
+            return Ok(false);
+        };
+        let name = self.copy_primitive_property_key_small(key);
+        let name_str = name.as_str();
+        if self.heap.is_host_collection(h)
+            && let Some(has) = self.host_collection_has_prop_checked(h, name_str)?
         {
-            let name = self.copy_primitive_property_key_small(key);
-            if let Some(has) = self.host_collection_has_prop_checked(h, name.as_str())? {
-                return Ok(has);
-            }
+            return Ok(has);
         }
-        Ok(self.has_property(obj, key))
+        let shape_key = self.shapes.atoms.lookup_key(name_str);
+        match self.reflect_has_walk(h, name_str, shape_key, 64)? {
+            Ok(found) => Ok(found),
+            Err(proxy_h) => crate::builtins::proxy_has(self, proxy_h, key),
+        }
     }
 
     /// Returns `true` if `handle` is a host collection that forbids preventing extensions
@@ -7104,9 +7149,10 @@ impl Vm {
         }
         if !override_builtins && has_named {
             let prop_key = self.shapes.atoms.lookup_key(key);
-            let on_proto = self.direct_proto_of_handle(handle).is_some_and(|proto| {
-                self.find_proto_chain_property(proto, key, prop_key, 64).0 != 0
-            });
+            let on_proto = match self.direct_proto_of_handle(handle) {
+                Some(proto) => self.find_proto_chain_property(proto, key, prop_key, 64)?.0 != 0,
+                None => false,
+            };
             if !on_proto && let Some(v) = coll.get_named(self, handle, key)? {
                 return Ok(Some((
                     v,
@@ -7209,15 +7255,15 @@ impl Vm {
 
     /// Web IDL legacy platform object `[[Set]]` for a [`crate::HostCollection`].
     ///
-    /// Returns `Ok(Some(()))` when handled by the collection, or `Ok(None)` to fall
-    /// through to ordinary own expando assignment.
-    fn host_collection_set_prop_checked(
+    /// Returns `Ok(Some(ok))` when handled by the collection, or `Ok(None)` to fall
+    /// through to ordinary own expando assignment or prototype accessor setter.
+    pub(crate) fn host_collection_set_prop_checked(
         &mut self,
         handle: Handle,
         name: &str,
         val: JsValue,
         strict: bool,
-    ) -> EcmaResult<Option<()>> {
+    ) -> EcmaResult<Option<bool>> {
         if Self::is_symbol_key(name) {
             return Ok(None);
         }
@@ -7234,10 +7280,10 @@ impl Vm {
                         self.format_stack_suffix()
                     )));
                 }
-                return Ok(Some(()));
+                return Ok(Some(false));
             }
             match coll.set_index(self, handle, idx, val)? {
-                Some(true) => return Ok(Some(())),
+                Some(true) => return Ok(Some(true)),
                 Some(false) | None => {
                     if strict {
                         return Err(EcmaError::TypeError(format!(
@@ -7245,38 +7291,46 @@ impl Vm {
                             self.format_stack_suffix()
                         )));
                     }
-                    return Ok(Some(()));
+                    return Ok(Some(false));
                 }
             }
         }
         if coll.supports_named() && coll.has_named_properties() {
-            let should_try_named = if coll.override_builtins() {
-                true
-            } else {
-                let prop_key = self.shapes.atoms.lookup_key(name);
-                let has_own = self
+            let override_builtins = coll.override_builtins();
+            let has_own = !override_builtins
+                && self
                     .heap
                     .get_own_property(handle, name, &self.shapes)
                     .is_some();
-                let on_proto = self.direct_proto_of_handle(handle).is_some_and(|proto| {
-                    self.find_proto_chain_property(proto, name, prop_key, 64).0 != 0
-                });
-                !has_own && !on_proto
+            let proto_tag = if !override_builtins && !has_own {
+                let prop_key = self.shapes.atoms.lookup_key(name);
+                match self.direct_proto_of_handle(handle) {
+                    Some(proto) => self.find_proto_chain_property(proto, name, prop_key, 64)?.0,
+                    None => 0,
+                }
+            } else {
+                0
             };
+            if !override_builtins && !has_own && proto_tag == 2 {
+                return Ok(None);
+            }
+            let should_try_named = override_builtins || !has_own;
             if should_try_named {
                 if !coll.named_writable() {
-                    if coll.get_named(self, handle, name)?.is_some() {
+                    if coll.get_named(self, handle, name)?.is_some()
+                        || (!override_builtins && proto_tag != 0)
+                    {
                         if strict {
                             return Err(EcmaError::TypeError(format!(
                                 "Cannot set named property '{name}' on host collection{}",
                                 self.format_stack_suffix()
                             )));
                         }
-                        return Ok(Some(()));
+                        return Ok(Some(false));
                     }
                 } else {
                     match coll.set_named(self, handle, name, val)? {
-                        Some(true) => return Ok(Some(())),
+                        Some(true) => return Ok(Some(true)),
                         Some(false) => {
                             if strict {
                                 return Err(EcmaError::TypeError(format!(
@@ -7284,9 +7338,13 @@ impl Vm {
                                     self.format_stack_suffix()
                                 )));
                             }
-                            return Ok(Some(()));
+                            return Ok(Some(false));
                         }
-                        None => {}
+                        None => {
+                            if !override_builtins && proto_tag != 0 {
+                                return Ok(Some(false));
+                            }
+                        }
                     }
                 }
             }
@@ -7368,9 +7426,8 @@ impl Vm {
             return Ok(Some(true));
         }
         let prop_key = self.shapes.atoms.lookup_key(name);
-        if self
-            .direct_proto_of_handle(handle)
-            .is_some_and(|proto| self.find_proto_chain_property(proto, name, prop_key, 64).0 != 0)
+        if let Some(proto) = self.direct_proto_of_handle(handle)
+            && self.find_proto_chain_property(proto, name, prop_key, 64)?.0 != 0
         {
             return Ok(Some(true));
         }
@@ -7388,20 +7445,21 @@ impl Vm {
     ///
     /// Tag values: `0` = absent/stop/virtual-name, `1` = data `(value, writable)`,
     /// `2` = accessor `(getter, setter)`, `3` = proxy `(handle)`.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn find_proto_chain_property(
-        &self,
+        &mut self,
         start: Handle,
         name: &str,
         shape_key: Option<PropertyKey>,
         max_depth: usize,
-    ) -> (
+    ) -> EcmaResult<(
         u8,
         JsValue,
         bool,
         Option<JsValue>,
         Option<JsValue>,
         Option<Handle>,
-    ) {
+    )> {
         let mut cur = Some(start);
         let mut depth = 0usize;
         while let Some(h) = cur {
@@ -7409,25 +7467,37 @@ impl Vm {
                 break;
             }
             depth += 1;
+            if self.heap.is_host_collection(h) {
+                if let Some((value, desc)) = self.host_collection_own_descriptor_checked(h, name)? {
+                    return Ok(match desc.kind {
+                        PropertyKind::Data => (1, value, desc.attrs.writable, None, None, None),
+                        PropertyKind::Accessor { getter, setter } => {
+                            (2, JsValue::undefined(), false, getter, setter, None)
+                        }
+                    });
+                }
+                cur = self.direct_proto_of_handle(h);
+                continue;
+            }
             match self.own_property_of_handle(h, name, shape_key) {
                 OwnPropLookup::Proxy(ph) => {
-                    return (3, JsValue::undefined(), false, None, None, Some(ph));
+                    return Ok((3, JsValue::undefined(), false, None, None, Some(ph)));
                 }
                 OwnPropLookup::Data { value, writable } => {
-                    return (1, value, writable, None, None, None);
+                    return Ok((1, value, writable, None, None, None));
                 }
                 OwnPropLookup::Accessor { getter, setter } => {
-                    return (2, JsValue::undefined(), false, getter, setter, None);
+                    return Ok((2, JsValue::undefined(), false, getter, setter, None));
                 }
                 OwnPropLookup::StopAbsent | OwnPropLookup::VirtualName => {
-                    return (0, JsValue::undefined(), false, None, None, None);
+                    return Ok((0, JsValue::undefined(), false, None, None, None));
                 }
                 OwnPropLookup::Absent => {
                     cur = self.direct_proto_of_handle(h);
                 }
             }
         }
-        (0, JsValue::undefined(), false, None, None, None)
+        Ok((0, JsValue::undefined(), false, None, None, None))
     }
 
     /// Walks the prototype chain for `Reflect.has` using [`Self::own_property_of_handle`]
@@ -7448,6 +7518,11 @@ impl Vm {
                 break;
             }
             depth += 1;
+            if self.heap.is_host_collection(ch)
+                && let Some(has) = self.host_collection_has_prop_checked(ch, name)?
+            {
+                return Ok(Ok(has));
+            }
             if ch.kind() == HeapKind::Object
                 && Some(ch) == self.cur_realm.global_this.as_handle()
                 && self.cur_realm.globals.contains_key(name)

@@ -662,6 +662,12 @@ fn obj_proto_property_is_enumerable(
     let Some(h) = this.as_handle() else {
         return Ok(JsValue::from_bool(false));
     };
+    if vm.heap.is_host_collection(h) && !Vm::is_symbol_key(&key) {
+        let desc = vm.host_collection_own_descriptor_checked(h, &key)?;
+        return Ok(JsValue::from_bool(
+            desc.is_some_and(|(_, d)| d.attrs.enumerable),
+        ));
+    }
     let enumerable = match h.kind() {
         HeapKind::Object => vm
             .heap
@@ -1608,7 +1614,7 @@ fn console_emit(vm: &mut Vm, level: ConsoleLevel, args: &[JsValue]) -> EcmaResul
 
 #[inline]
 fn plain_object_fast_shape(vm: &Vm, h: Handle) -> Option<(crate::shape::ShapeId, usize)> {
-    if h.kind() != HeapKind::Object {
+    if h.kind() != HeapKind::Object || vm.heap.is_host_collection(h) {
         return None;
     }
     let o = vm.heap.obj(h)?;
@@ -1990,8 +1996,12 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     Ok(JsValue::from_handle(obj))
 }
 
-fn own_enumerable_keys_with_symbols(vm: &Vm, src_val: JsValue, src_h: Handle) -> Vec<String> {
-    let mut keys = vm.own_keys(src_val);
+fn own_enumerable_keys_with_symbols(
+    vm: &mut Vm,
+    src_val: JsValue,
+    src_h: Handle,
+) -> EcmaResult<Vec<String>> {
+    let mut keys = vm.own_keys_checked(src_val)?;
     if let Some(bag) = existing_prop_bag(vm, src_h)
         && let Some(o) = vm.heap.obj(bag)
     {
@@ -2014,7 +2024,7 @@ fn own_enumerable_keys_with_symbols(vm: &Vm, src_val: JsValue, src_h: Handle) ->
             }
         }
     }
-    keys
+    Ok(keys)
 }
 
 fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2144,7 +2154,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             }
             enum_keys
         } else {
-            own_enumerable_keys_with_symbols(vm, *src, src_h)
+            own_enumerable_keys_with_symbols(vm, *src, src_h)?
         };
         for k in keys {
             let v = vm.get_property(*src, &k)?;
@@ -3028,22 +3038,35 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     }
     let target_h = resolve_define_target(vm, target, "Object.defineProperty")?;
     if let Some(target_h) = target_h {
-        if let Some(coll) = vm.heap.host_collection_rc(target_h)
-            && coll.supports_indexed()
-            && let Some(idx) = parse_array_index_str(&key)
-        {
-            if coll.indexed_writable()
+        if let Some(coll) = vm.heap.host_collection_rc(target_h) {
+            if coll.supports_indexed()
+                && let Some(idx) = parse_array_index_str(&key)
+            {
+                if coll.indexed_writable()
+                    && let Some(dh) = desc.as_handle()
+                    && vm.heap.get_own_property(dh, "get", &vm.shapes).is_none()
+                    && vm.heap.get_own_property(dh, "set", &vm.shapes).is_none()
+                    && let Some(v) = vm.heap.get_own_property(dh, "value", &vm.shapes)
+                    && coll.set_index(vm, target_h, idx, v)? == Some(true)
+                {
+                    return Ok(target);
+                }
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot define indexed property '{key}' on host collection"
+                )));
+            }
+            if !Vm::is_symbol_key(&key)
+                && coll.supports_named()
+                && coll.has_named_properties()
+                && coll.named_writable()
                 && let Some(dh) = desc.as_handle()
                 && vm.heap.get_own_property(dh, "get", &vm.shapes).is_none()
                 && vm.heap.get_own_property(dh, "set", &vm.shapes).is_none()
                 && let Some(v) = vm.heap.get_own_property(dh, "value", &vm.shapes)
-                && coll.set_index(vm, target_h, idx, v)? == Some(true)
+                && coll.set_named(vm, target_h, &key, v)? == Some(true)
             {
                 return Ok(target);
             }
-            return Err(EcmaError::TypeError(format!(
-                "Cannot define indexed property '{key}' on host collection"
-            )));
         }
         let arr_idx = unwrap_proxy_target(vm, target)
             .filter(|h| h.kind() == HeapKind::Array)
@@ -3218,11 +3241,17 @@ fn reorder_function_intrinsic_keys(keys: &mut [String]) {
     });
 }
 
-fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
+fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> {
     let Some(h) = target.as_handle() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    match vm.heap.cell(h) {
+    if vm.heap.is_host_collection(h)
+        && let Some(mut keys) = vm.host_collection_own_keys_checked(h)?
+    {
+        sort_ordinary_string_keys(&mut keys);
+        return Ok(keys);
+    }
+    Ok(match vm.heap.cell(h) {
         Some(CellRef::Object(o)) => {
             let mut keys: Vec<String> = if let Some(dict) = o.dict() {
                 dict.entries
@@ -3532,7 +3561,7 @@ fn all_own_string_keys(vm: &Vm, target: JsValue) -> Vec<String> {
             }
         }
         _ => Vec::new(),
-    }
+    })
 }
 
 fn get_own_descriptor_for(
@@ -3888,7 +3917,7 @@ fn obj_get_own_property_descriptors(
     let out_data_desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, true));
     match target_h.kind() {
         HeapKind::Object => {
-            for key in all_own_string_keys(vm, target) {
+            for key in all_own_string_keys(vm, target)? {
                 if let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? {
                     let desc_obj = build_property_descriptor(vm, val, desc)?;
                     let _ = vm.heap.define_property(
@@ -3992,7 +4021,7 @@ fn obj_get_own_property_descriptors(
                     .define_property(out, "length", len_desc, out_data_desc, &mut vm.shapes)?;
         }
         HeapKind::RegExp => {
-            for key in all_own_string_keys(vm, target) {
+            for key in all_own_string_keys(vm, target)? {
                 if let Some((val, desc)) = get_own_descriptor_for(vm, target_h, &key, 0)? {
                     let desc_obj = build_property_descriptor(vm, val, desc)?;
                     let _ = vm.heap.define_property(
@@ -4048,14 +4077,8 @@ fn obj_get_own_property_names(
             .into_iter()
             .filter(|k| !Vm::is_symbol_key(k))
             .collect()
-    } else if let Some(h) = target.as_handle()
-        && vm.heap.is_host_collection(h)
-    {
-        let mut k = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
-        sort_ordinary_string_keys(&mut k);
-        k
     } else {
-        all_own_string_keys(vm, target)
+        all_own_string_keys(vm, target)?
     };
     let mut vals = Vec::with_capacity(keys.len());
     for k in keys {
@@ -5295,6 +5318,14 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
         };
         let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
         return Ok(JsValue::from_bool(!desc.is_undefined()));
+    }
+    if vm.heap.is_host_collection(h) {
+        let key_buf = vm.copy_primitive_property_key_small(prim_key);
+        let key_str = key_buf.as_str();
+        if !Vm::is_symbol_key(key_str) {
+            let desc = vm.host_collection_own_descriptor_checked(h, key_str)?;
+            return Ok(JsValue::from_bool(desc.is_some()));
+        }
     }
     let prim_str_handle = prim_key
         .as_handle()

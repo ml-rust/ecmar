@@ -1,0 +1,16 @@
+var bad=0,n=0;function t(k,g,e){n++;var v;try{v=JSON.stringify(g())}catch(x){v='THROW '+x.name}e=JSON.stringify(e);if(v!==e){bad++;console.log('BAD',k,'got',v,'expected',e)}}
+t('hasOwnProperty ds.a',()=>ds.hasOwnProperty('a'),true);t('Object.hasOwn ds.a',()=>Object.hasOwn(ds,'a'),true);t('hasOwn list 0',()=>[list.hasOwnProperty(0),list.hasOwnProperty('0'),Object.hasOwn(list,3),list.hasOwnProperty(10)],[true,true,true,false]);
+t('form hasOwn id',()=>form.hasOwnProperty('id'),true);t('named hasOwn a,id',()=>[named.hasOwnProperty('a'),named.hasOwnProperty('id')],[true,false]);
+t('propertyIsEnumerable',()=>[ds.propertyIsEnumerable('a'),form.propertyIsEnumerable('a'),list.propertyIsEnumerable(0)],[true,false,true]);
+t('assign ds',()=>Object.assign({},ds),{a:1,id:2});t('spread ds',()=>({...ds}),{a:1,id:2});t('rest ds',()=>{var {a,...r}=ds;return r},{id:2});
+t('entries ds',()=>Object.entries(ds),[['a',1],['id',2]]);t('values ds',()=>Object.values(ds),[1,2]);t('json ds',()=>ds,{a:1,id:2});t('descs ds',()=>Object.keys(Object.getOwnPropertyDescriptors(ds)),['a','id']);
+t('forin ds',()=>{var r=[];for(var k in ds)if(ds.hasOwnProperty(k))r.push(k);return r},['a','id']);t('forin list',()=>{var r=[];for(var k in list)r.push(k);return r.slice(0,3)},['0','1','2']);
+t('assign list',()=>Object.assign([],list),[0,1,2,3,4,5,6,7,8,9]);t('spread list',()=>({...list})[4],4);t('entries list',()=>Object.entries(list).length,10);t('assign to ds',()=>{Object.assign(ds,{q:1});var r=ds.q;delete ds.q;return [r,'q' in ds]},[1,false]);
+t('Reflect.ownKeys form',()=>Reflect.ownKeys(form).slice(-2),['a','id']);t('Reflect.has',()=>[Reflect.has(ds,'a'),Reflect.has(list,'3'),Reflect.has(list,'30')],[true,true,false]);t('Reflect.get/set/delete ds',()=>[Reflect.set(ds,'w',5),Reflect.get(ds,'w'),Reflect.deleteProperty(ds,'w'),Reflect.has(ds,'w')],[true,5,true,false]);
+t('inherit form',()=>{var o=Object.create(form);return [o.id,o.a,o[2],'a' in o]},[2,1,2,true]);t('defineProperty ds',()=>{Object.defineProperty(ds,'z',{value:3,configurable:true,enumerable:true,writable:true});var r=ds.z;var k=Object.keys(ds);delete ds.z;return [r,k]},[3,['a','id','z']]);
+t('store.m (prototype wins)',()=>{store.m=5;var r=typeof store.m;delete store.m;return r},'function');t('proxy target',()=>{var p=new Proxy(ds,{});return [p.a,Object.keys(p),'a' in p,Object.assign({},p)]},[1,['a','id'],true,{a:1,id:2}]);
+t('array methods',()=>[[].slice.call(list,2,4),[].concat.apply([],list).length,Array.prototype.includes.call(list,9),Array.prototype.at?.call(list,-1),Array.from(list,x=>x+1)[9]],[[2,3],10,true,9,10]);
+t('computed key hot',()=>{function f(o,k){return o[k]}var s=0;for(var i=0;i<20000;i++)s+=f(ds,i&1?'a':'id')+f(list,i%10);return s},120000);
+t('typeof/=== ',()=>{function f(o){return o}for(var i=0;i<9000;i++)f(form);return [f(form)===form,typeof form,form instanceof Object]},[true,'object',true]);
+t('optional/compound',()=>{ds.n=1;for(var i=0;i<9000;i++)ds.n+=1;var r=ds.n;delete ds.n;return r},9001);t('in hot',()=>{var c=0;for(var i=0;i<9000;i++){if('a' in ds)c++;if(i in list)c++}return c},9010);
+console.log('wrong',bad,'of',n);

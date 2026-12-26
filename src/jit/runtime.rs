@@ -572,6 +572,8 @@ pub struct JitHelpers {
     pub host_collection_get_index: extern "C" fn(*mut JitContext, u64, u32) -> u64,
     /// Reads `.length` directly from a `HostCollection` when no own expando `"length"` exists.
     pub host_collection_length: extern "C" fn(*mut JitContext, u64) -> u64,
+    /// Reads a named property directly from a `HostCollection`.
+    pub host_collection_get_named: extern "C" fn(*mut JitContext, u64, u32, u32) -> u64,
     /// Verifies a JIT/Baseline property IC hit against the uncached lookup.
     #[cfg(feature = "ic-check")]
     pub ic_check_prop_hit: extern "C" fn(*mut JitContext, u64, u32, u32, u32, u64, u32),
@@ -666,6 +668,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     concat_n: jit_concat_n,
     host_collection_get_index: jit_host_collection_get_index,
     host_collection_length: jit_host_collection_length,
+    host_collection_get_named: jit_host_collection_get_named,
     #[cfg(feature = "ic-check")]
     ic_check_prop_hit: jit_ic_check_prop_hit,
     #[cfg(feature = "ic-check")]
@@ -2258,10 +2261,12 @@ pub extern "C" fn jit_get_prop(
                 }
                 let val = res?;
                 if let Some(h) = obj.as_handle() {
+                    let is_host_coll =
+                        h.kind() == HeapKind::Object && vm.heap.is_host_collection(h);
                     if h.kind() == HeapKind::Object
                         && let crate::atom::PropertyKey::String(atom) = key
                         && vm.realm_of_global_this(h).is_none()
-                        && !vm.heap.is_host_collection_override(h)
+                        && !is_host_coll
                         && let Some(o) = vm.heap.obj(h)
                         && !o.is_dict()
                     {
@@ -2280,9 +2285,7 @@ pub extern "C" fn jit_get_prop(
                                 let Some(ph) = cur else {
                                     break;
                                 };
-                                if ph.kind() != HeapKind::Object
-                                    || vm.heap.is_host_collection_override(ph)
-                                {
+                                if ph.kind() != HeapKind::Object || vm.heap.is_host_collection(ph) {
                                     break;
                                 }
                                 let Some(po) = vm.heap.obj(ph) else {
@@ -2306,6 +2309,65 @@ pub extern "C" fn jit_get_prop(
                                 }
                                 cur = po.proto();
                             }
+                        }
+                    } else if is_host_coll
+                        && matches!(key, crate::atom::PropertyKey::String(_))
+                        && !name.is_empty()
+                        && name != "length"
+                        && name != "prototype"
+                        && crate::atom::parse_array_index(name).is_none()
+                        && let Some(proto_key) = vm
+                            .protos
+                            .get(proto_id as usize)
+                            .map(|p| p.constants.as_ptr() as usize)
+                    {
+                        let is_override = vm.heap.is_host_collection_override(h);
+                        let obj_info = vm.heap.obj(h).and_then(|o| {
+                            if o.is_dict() {
+                                None
+                            } else {
+                                Some((o.shape(), o.proto()))
+                            }
+                        });
+                        if let Some((shape, proto)) = obj_info
+                            && vm.shapes.lookup_key(shape, key).is_none()
+                        {
+                            if is_override {
+                                record_hc_named_ic(
+                                    proto_key,
+                                    ic_idx as u16,
+                                    HcNamedIc {
+                                        shape: shape.0,
+                                        proto_idx: proto.map_or(0, |p| p.index()),
+                                        override_builtins: true,
+                                        proto_cell: None,
+                                    },
+                                );
+                            } else {
+                                let shadowed = match proto {
+                                    Some(p) => {
+                                        vm.find_proto_chain_property(p, name, Some(key), 64)?.0 != 0
+                                    }
+                                    None => false,
+                                };
+                                if !shadowed {
+                                    let proto_cell = vm.validity_cell_guard_for(proto);
+                                    record_hc_named_ic(
+                                        proto_key,
+                                        ic_idx as u16,
+                                        HcNamedIc {
+                                            shape: shape.0,
+                                            proto_idx: proto.map_or(0, |p| p.index()),
+                                            override_builtins: false,
+                                            proto_cell,
+                                        },
+                                    );
+                                } else {
+                                    remove_hc_named_ic(proto_key, ic_idx as u16);
+                                }
+                            }
+                        } else {
+                            remove_hc_named_ic(proto_key, ic_idx as u16);
                         }
                     }
                     if matches!(h.kind(), HeapKind::Object | HeapKind::Array) {
@@ -2558,6 +2620,94 @@ pub(crate) extern "C" fn jit_host_collection_length(ctx: *mut JitContext, obj_bi
                 return Ok(val.to_bits());
             }
             Ok(vm.get_property(obj, "length")?.to_bits())
+        },
+    )
+}
+
+/// Cached guard state for a monomorphic `HostCollection` named-property read site.
+#[derive(Clone)]
+pub(crate) struct HcNamedIc {
+    pub shape: u32,
+    pub proto_idx: u32,
+    pub override_builtins: bool,
+    pub proto_cell: Option<crate::vm::ValidityCellGuard>,
+}
+
+thread_local! {
+    static HC_NAMED_ICS: std::cell::RefCell<crate::fxhash::FxHashMap<(usize, u16), HcNamedIc>> =
+        std::cell::RefCell::new(crate::fxhash::FxHashMap::default());
+}
+
+fn record_hc_named_ic(proto_key: usize, ic_idx: u16, entry: HcNamedIc) {
+    HC_NAMED_ICS.with(|m| {
+        m.borrow_mut().insert((proto_key, ic_idx), entry);
+    });
+}
+
+fn remove_hc_named_ic(proto_key: usize, ic_idx: u16) {
+    HC_NAMED_ICS.with(|m| {
+        m.borrow_mut().remove(&(proto_key, ic_idx));
+    });
+}
+
+pub(crate) fn lookup_hc_named_ic(proto_key: usize, ic_idx: u16) -> Option<HcNamedIc> {
+    HC_NAMED_ICS.with(|m| {
+        let map = m.borrow();
+        let entry = map.get(&(proto_key, ic_idx))?;
+        if let Some(g) = &entry.proto_cell
+            && !g.is_valid()
+        {
+            return None;
+        }
+        Some(entry.clone())
+    })
+}
+
+/// Reads a named property directly from a `HostCollection` without checking `Proxy`,
+/// recording a prototype IC, or walking the prototype chain.
+///
+/// Callers must guard that `obj_bits` is a `HeapKind::Object` with `HAS_HOST_DATA` set,
+/// no own expando for the key, and (when `!override_builtins`) no shadowing prototype property.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_host_collection_get_named(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    proto_id: u32,
+    name_idx: u32,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_host_collection_get_named");
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::undefined().to_bits(),
+        |vm, _frame_idx, _cur_proto_id| {
+            let obj = JsValue::from_bits(obj_bits);
+            let Some(h) = obj.as_handle() else {
+                return Ok(JsValue::undefined().to_bits());
+            };
+            let Some(coll) = vm.heap.host_collection_rc(h) else {
+                return Ok(JsValue::undefined().to_bits());
+            };
+            let mut stack_buf = [0u8; 64];
+            let name_arc: Option<std::sync::Arc<str>>;
+            let key_str: &str = match vm
+                .protos
+                .get(proto_id as usize)
+                .and_then(|p| p.constants.get(name_idx as usize))
+            {
+                Some(crate::bytecode::Constant::String(s)) => {
+                    let len = s.len();
+                    if len <= stack_buf.len() {
+                        stack_buf[..len].copy_from_slice(s.as_bytes());
+                        std::str::from_utf8(&stack_buf[..len]).unwrap_or("")
+                    } else {
+                        name_arc = Some(std::sync::Arc::clone(s));
+                        name_arc.as_deref().unwrap_or("")
+                    }
+                }
+                _ => "",
+            };
+            let val = coll.get_named(vm, h, key_str)?;
+            Ok(val.unwrap_or(JsValue::undefined()).to_bits())
         },
     )
 }

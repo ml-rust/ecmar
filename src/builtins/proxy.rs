@@ -424,12 +424,17 @@ fn has_only_configurable_properties(vm: &Vm, target: JsValue) -> bool {
         .is_some_and(|o| !o.is_dict() && !o.frozen() && o.shape().is_plain())
 }
 
-fn check_get_invariants(vm: &Vm, target: JsValue, key: JsValue, result: JsValue) -> EcmaResult<()> {
+fn check_get_invariants(
+    vm: &mut Vm,
+    target: JsValue,
+    key: JsValue,
+    result: JsValue,
+) -> EcmaResult<()> {
     if has_only_configurable_properties(vm, target) {
         return Ok(());
     }
-    let key_str = key_buf(vm, key);
-    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str()) else {
+    let key_str = vm.copy_primitive_property_key_small(key);
+    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str())? else {
         return Ok(());
     };
     if td.attrs.configurable {
@@ -454,12 +459,17 @@ fn check_get_invariants(vm: &Vm, target: JsValue, key: JsValue, result: JsValue)
     Ok(())
 }
 
-fn check_set_invariants(vm: &Vm, target: JsValue, key: JsValue, value: JsValue) -> EcmaResult<()> {
+fn check_set_invariants(
+    vm: &mut Vm,
+    target: JsValue,
+    key: JsValue,
+    value: JsValue,
+) -> EcmaResult<()> {
     if has_only_configurable_properties(vm, target) {
         return Ok(());
     }
-    let key_str = key_buf(vm, key);
-    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str()) else {
+    let key_str = vm.copy_primitive_property_key_small(key);
+    let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str())? else {
         return Ok(());
     };
     if td.attrs.configurable {
@@ -594,6 +604,22 @@ pub(crate) fn proxy_set_with_handle(
 
 /// Returns `(value, Option<PropertyDescriptor>)` for an own property on `target` if it exists.
 fn target_own_descriptor(
+    vm: &mut Vm,
+    target: JsValue,
+    key: &str,
+) -> EcmaResult<Option<(JsValue, Option<crate::property::PropertyDescriptor>)>> {
+    if let Some(h) = target.as_handle()
+        && vm.heap.is_host_collection(h)
+        && !Vm::is_symbol_key(key)
+    {
+        return Ok(vm
+            .host_collection_own_descriptor_checked(h, key)?
+            .map(|(v, d)| (v, Some(d))));
+    }
+    Ok(target_own_descriptor_ordinary(vm, target, key))
+}
+
+fn target_own_descriptor_ordinary(
     vm: &Vm,
     target: JsValue,
     key: &str,
@@ -713,8 +739,8 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResul
             let out = vm.call_value(trap, handler, &[target, key])?;
             let result = vm.is_truthy(out);
             if !result {
-                let key_str = key_buf(vm, key);
-                if let Some((_, desc_opt)) = target_own_descriptor(vm, target, key_str.as_str()) {
+                let key_str = vm.copy_primitive_property_key_small(key);
+                if let Some((_, desc_opt)) = target_own_descriptor(vm, target, key_str.as_str())? {
                     if is_non_configurable(&desc_opt) {
                         return Err(EcmaError::TypeError(
                             "'has' on proxy: trap returned falsish for property which exists in the proxy target as non-configurable".into(),
@@ -741,7 +767,7 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResul
                 return proxy_has(vm, proxy_h, key);
             }
         }
-        Ok(vm.has_property(target, key))
+        vm.has_property_checked(target, key)
     })
 }
 
@@ -758,8 +784,8 @@ pub(crate) fn proxy_delete_property(
             let out = vm.call_value(trap, handler, &[target, key])?;
             let result = vm.is_truthy(out);
             if result {
-                let key_str = vm.to_property_key(key);
-                if let Some((_, desc_opt)) = target_own_descriptor(vm, target, &key_str) {
+                let key_str = vm.to_property_key(key).into_owned();
+                if let Some((_, desc_opt)) = target_own_descriptor(vm, target, &key_str)? {
                     if is_non_configurable(&desc_opt) {
                         return Err(EcmaError::TypeError(
                             "'deleteProperty' on proxy: trap returned truish for property which is non-configurable in the proxy target".into(),
@@ -902,7 +928,23 @@ fn collect_obj_all_own_keys(vm: &Vm, h: Handle) -> Vec<String> {
         .collect()
 }
 
-fn target_all_own_keys(vm: &Vm, target: JsValue) -> Vec<String> {
+fn target_all_own_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> {
+    if let Some(h) = target.as_handle()
+        && vm.heap.is_host_collection(h)
+        && let Some(mut out) = vm.host_collection_own_keys_checked(h)?
+    {
+        let mut seen: std::collections::HashSet<String> = out.iter().cloned().collect();
+        for k in collect_obj_all_own_keys(vm, h) {
+            if Vm::is_symbol_key(&k) && seen.insert(k.clone()) {
+                out.push(k);
+            }
+        }
+        return Ok(sort_own_property_keys(out));
+    }
+    Ok(target_all_own_keys_ordinary(vm, target))
+}
+
+fn target_all_own_keys_ordinary(vm: &Vm, target: JsValue) -> Vec<String> {
     let Some(h) = target.as_handle() else {
         return Vec::new();
     };
@@ -993,7 +1035,7 @@ pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<Str
             {
                 proxy_own_keys(vm, th)
             } else {
-                Ok(target_all_own_keys(vm, target))
+                target_all_own_keys(vm, target)
             };
         };
         let trap_result_array = vm.call_value(trap, handler, &[target])?;
@@ -1038,12 +1080,12 @@ pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<Str
         {
             proxy_own_keys(vm, th)?
         } else {
-            target_all_own_keys(vm, target)
+            target_all_own_keys(vm, target)?
         };
         let mut target_configurable_keys = Vec::new();
         let mut target_nonconfigurable_keys = Vec::new();
         for key in target_keys {
-            let is_non_cfg = target_own_descriptor(vm, target, &key)
+            let is_non_cfg = target_own_descriptor(vm, target, &key)?
                 .is_some_and(|(_, desc_opt)| is_non_configurable(&desc_opt));
             if is_non_cfg {
                 target_nonconfigurable_keys.push(key);
@@ -1216,8 +1258,8 @@ pub(crate) fn proxy_get_own_descriptor(
                     "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined".into(),
                 ));
             }
-            let key_str = vm.to_property_key(key);
-            let target_desc = target_own_descriptor(vm, target, &key_str);
+            let key_str = vm.to_property_key(key).into_owned();
+            let target_desc = target_own_descriptor(vm, target, &key_str)?;
             if out.is_undefined() {
                 if let Some((_, desc_opt)) = target_desc {
                     if is_non_configurable(&desc_opt) {
@@ -1309,8 +1351,8 @@ pub(crate) fn proxy_define_property(
             let out = vm.call_value(trap, handler, &[target, key, desc])?;
             let result = vm.is_truthy(out);
             if result {
-                let key_str = vm.to_property_key(key);
-                let target_desc = target_own_descriptor(vm, target, &key_str);
+                let key_str = vm.to_property_key(key).into_owned();
+                let target_desc = target_own_descriptor(vm, target, &key_str)?;
                 let extensible_target = crate::builtins::is_extensible_value(vm, target)?;
                 let cfg_val = vm.get_property(desc, "configurable")?;
                 let setting_config_false = !cfg_val.is_undefined() && !vm.is_truthy(cfg_val);
@@ -1486,17 +1528,19 @@ enum PropLookup {
 /// Walks the prototype chain of `start` for `name`, whose interned key is `shape_key`.
 /// `shape_key` is `None` when the name was never interned, so no shape owns it.
 fn find_ordinary_property(
-    vm: &Vm,
+    vm: &mut Vm,
     start: Handle,
     name: &str,
     shape_key: Option<PropertyKey>,
-) -> PropLookup {
-    match vm.find_proto_chain_property(start, name, shape_key, MAX_PROTO_DEPTH) {
-        (1, value, writable, _, _, _) => PropLookup::Data { value, writable },
-        (2, _, _, getter, setter, _) => PropLookup::Accessor { getter, setter },
-        (3, _, _, _, _, Some(ph)) => PropLookup::Proxy(ph),
-        _ => PropLookup::NotFound,
-    }
+) -> EcmaResult<PropLookup> {
+    Ok(
+        match vm.find_proto_chain_property(start, name, shape_key, MAX_PROTO_DEPTH)? {
+            (1, value, writable, _, _, _) => PropLookup::Data { value, writable },
+            (2, _, _, getter, setter, _) => PropLookup::Accessor { getter, setter },
+            (3, _, _, _, _, Some(ph)) => PropLookup::Proxy(ph),
+            _ => PropLookup::NotFound,
+        },
+    )
 }
 
 fn is_in_proto_chain(vm: &Vm, start: Handle, target: Handle) -> bool {
@@ -1615,7 +1659,7 @@ fn set_data_on_receiver(
                 );
             return Ok(JsValue::from_bool(!non_writable));
         }
-        if let Some(existing) = target_own_descriptor(vm, receiver, name) {
+        if let Some(existing) = target_own_descriptor(vm, receiver, name)? {
             if let Some(desc) = existing.1
                 && (matches!(desc.kind, PropertyKind::Accessor { .. }) || !desc.attrs.writable)
             {
@@ -1648,9 +1692,9 @@ pub(crate) fn reflect_get_value(
         if h.kind() == HeapKind::Proxy {
             return proxy_get(vm, h, key, receiver);
         }
-        let name = key_buf(vm, key);
+        let name = vm.copy_primitive_property_key_small(key);
         let shape_key = vm.shapes.atoms.lookup_key(name.as_str());
-        match find_ordinary_property(vm, h, name.as_str(), shape_key) {
+        match find_ordinary_property(vm, h, name.as_str(), shape_key)? {
             PropLookup::Accessor {
                 getter: Some(g), ..
             } => return vm.call_value(g, receiver, &[]),
@@ -1685,6 +1729,14 @@ pub(crate) fn reflect_set_value(
             let ok = proxy_set(vm, h, key, value, receiver)?;
             return Ok(JsValue::from_bool(ok));
         }
+        if vm.heap.is_host_collection(h) {
+            let name_buf = vm.copy_primitive_property_key_small(key);
+            if let Some(ok) =
+                vm.host_collection_set_prop_checked(h, name_buf.as_str(), value, false)?
+            {
+                return Ok(JsValue::from_bool(ok));
+            }
+        }
         enum SetAction {
             Return(JsValue),
             WriteSlot(Handle, u32),
@@ -1693,7 +1745,7 @@ pub(crate) fn reflect_set_value(
             Slow,
         }
         let action = {
-            let name = key_buf(vm, key);
+            let name = vm.copy_primitive_property_key_small(key);
             let name_str = name.as_str();
             let shape_key = vm.shapes.atoms.lookup_key(name_str);
             if h.kind() == HeapKind::TypedArray
@@ -1701,7 +1753,7 @@ pub(crate) fn reflect_set_value(
             {
                 SetAction::Slow
             } else {
-                match find_ordinary_property(vm, h, name_str, shape_key) {
+                match find_ordinary_property(vm, h, name_str, shape_key)? {
                     PropLookup::Accessor {
                         setter: Some(s), ..
                     } => SetAction::CallSetter(s),
@@ -1791,7 +1843,7 @@ pub(crate) fn reflect_set_value(
             }
             return set_data_on_receiver(vm, &name, prop, key, value, receiver);
         }
-        match find_ordinary_property(vm, h, &name, Some(prop)) {
+        match find_ordinary_property(vm, h, &name, Some(prop))? {
             PropLookup::Accessor {
                 setter: Some(s), ..
             } => {
@@ -1832,23 +1884,7 @@ fn reflect_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let target = require_object_arg(args, "has")?;
     let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let key = to_proxy_key(vm, raw_key)?;
-    if let Some(h) = target.as_handle() {
-        let (name_str, shape_key) = {
-            let name = key_buf(vm, key);
-            let s = name.as_str();
-            let shape_key = vm.shapes.atoms.lookup_key(s);
-            (s.to_owned(), shape_key)
-        };
-        let res = vm.reflect_has_walk(h, &name_str, shape_key, MAX_PROTO_DEPTH)?;
-        return match res {
-            Ok(found) => Ok(JsValue::from_bool(found)),
-            Err(proxy_h) => {
-                let ok = proxy_has(vm, proxy_h, key)?;
-                Ok(JsValue::from_bool(ok))
-            }
-        };
-    }
-    Ok(JsValue::from_bool(vm.has_property(target, key)))
+    Ok(JsValue::from_bool(vm.has_property_checked(target, key)?))
 }
 
 fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<Vec<JsValue>> {
@@ -1967,7 +2003,7 @@ fn reflect_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     {
         proxy_own_keys(vm, h)?
     } else {
-        target_all_own_keys(vm, target)
+        target_all_own_keys(vm, target)?
     };
     let mut vals = Vec::with_capacity(keys.len());
     for k in keys {

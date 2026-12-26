@@ -6,7 +6,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ecmar::{EcmaResult, Handle, HostCollection, HostData, JsValue, Realm, Vm};
+use ecmar::{EcmaResult, Handle, HostCollection, HostData, JsValue, Realm, Vm, VmConfig};
 
 struct TestNodeList {
     items: RefCell<Vec<JsValue>>,
@@ -848,5 +848,502 @@ fn webidl_flags_override_builtins_symbols_and_private_fields() -> EcmaResult<()>
         .push(("m".to_string(), JsValue::from_int(777)));
     let late = realm.eval("named.m")?;
     assert_eq!(late.as_number(), Some(777.0));
+    Ok(())
+}
+
+const HOST_COLLECTION_RULES_JS: &str = include_str!("fixtures/host-collection-rules.js");
+
+struct RuleCollection {
+    indexed: bool,
+    has_named: bool,
+    writable: bool,
+    enumerable: bool,
+    override_builtins: bool,
+    named: RefCell<Vec<(String, JsValue)>>,
+}
+
+impl RuleCollection {
+    fn new(
+        indexed: bool,
+        has_named: bool,
+        writable: bool,
+        enumerable: bool,
+        override_builtins: bool,
+    ) -> Self {
+        let named = if has_named {
+            vec![
+                ("a".to_string(), JsValue::from_int(1)),
+                ("id".to_string(), JsValue::from_int(2)),
+            ]
+        } else {
+            Vec::new()
+        };
+        Self {
+            indexed,
+            has_named,
+            writable,
+            enumerable,
+            override_builtins,
+            named: RefCell::new(named),
+        }
+    }
+}
+
+impl HostData for RuleCollection {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl HostCollection for RuleCollection {
+    fn supports_indexed(&self) -> bool {
+        self.indexed
+    }
+
+    fn supports_named(&self) -> bool {
+        self.has_named
+    }
+
+    fn has_named_properties(&self) -> bool {
+        self.has_named
+    }
+
+    fn named_writable(&self) -> bool {
+        self.writable
+    }
+
+    fn named_enumerable(&self) -> bool {
+        self.enumerable
+    }
+
+    fn override_builtins(&self) -> bool {
+        self.override_builtins
+    }
+
+    fn length(&self, _vm: &mut Vm, _this: Handle) -> EcmaResult<u32> {
+        Ok(if self.indexed { 10 } else { 0 })
+    }
+
+    fn get_index(&self, _vm: &mut Vm, _this: Handle, index: u32) -> EcmaResult<Option<JsValue>> {
+        if self.indexed && index < 10 {
+            Ok(Some(JsValue::from_int(index as i32)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn supported_names(&self, _vm: &mut Vm, _this: Handle) -> EcmaResult<Vec<String>> {
+        Ok(self.named.borrow().iter().map(|(k, _)| k.clone()).collect())
+    }
+
+    fn get_named(&self, _vm: &mut Vm, _this: Handle, name: &str) -> EcmaResult<Option<JsValue>> {
+        Ok(self
+            .named
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| *v))
+    }
+
+    fn set_named(
+        &self,
+        _vm: &mut Vm,
+        _this: Handle,
+        name: &str,
+        value: JsValue,
+    ) -> EcmaResult<Option<bool>> {
+        if !self.writable {
+            return Ok(Some(false));
+        }
+        let mut entries = self.named.borrow_mut();
+        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == name) {
+            *slot = value;
+        } else {
+            entries.push((name.to_string(), value));
+        }
+        Ok(Some(true))
+    }
+
+    fn delete_named(&self, _vm: &mut Vm, _this: Handle, name: &str) -> EcmaResult<Option<bool>> {
+        if !self.writable {
+            return Ok(Some(false));
+        }
+        let mut entries = self.named.borrow_mut();
+        if let Some(pos) = entries.iter().position(|(k, _)| k == name) {
+            entries.remove(pos);
+            Ok(Some(true))
+        } else {
+            Ok(Some(true))
+        }
+    }
+}
+
+fn setup_rule_globals(realm: &mut Realm) -> EcmaResult<()> {
+    let specs: [(&str, bool, bool, bool, bool, bool); 5] = [
+        ("list", true, false, false, false, false),
+        ("named", true, true, false, false, false),
+        ("form", true, true, false, false, true),
+        ("ds", false, true, true, true, true),
+        ("store", false, true, true, true, false),
+    ];
+    let obj_proto = realm.eval("Object.prototype")?.as_handle();
+    {
+        let vm = realm.vm_mut();
+        for (name, indexed, has_named, writable, enumerable, override_builtins) in specs {
+            let proto = vm.heap.alloc_object(obj_proto)?;
+            let _ = vm
+                .heap
+                .set_property(proto, "id", JsValue::from_int(7), &mut vm.shapes)?;
+            let obj = vm.heap.alloc_object(Some(proto))?;
+            let coll: Rc<dyn HostCollection> = Rc::new(RuleCollection::new(
+                indexed,
+                has_named,
+                writable,
+                enumerable,
+                override_builtins,
+            ));
+            vm.set_host_collection(obj, coll)?;
+            vm.set_global(name, JsValue::from_handle(obj));
+        }
+        let plain_proto = vm.heap.alloc_object(obj_proto)?;
+        let _ = vm
+            .heap
+            .set_property(plain_proto, "id", JsValue::from_int(7), &mut vm.shapes)?;
+        let plain = vm.heap.alloc_object(Some(plain_proto))?;
+        vm.set_global("plain", JsValue::from_handle(plain));
+    }
+    realm.eval(
+        r#"
+        for (const g of [list, named, form, ds, store, plain]) {
+            Object.getPrototypeOf(g).m = function () { return 1; };
+        }
+        "#,
+    )?;
+    Ok(())
+}
+
+fn console_lines(realm: &Realm) -> String {
+    realm
+        .console_output()
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn host_collection_rules_matches_spec_and_proxy() -> EcmaResult<()> {
+    // 1. Real HostCollection globals in JIT (sync_jit) mode.
+    let mut jit_realm = Realm::with_config(VmConfig {
+        sync_jit: true,
+        ..VmConfig::default()
+    })?;
+    setup_rule_globals(&mut jit_realm)?;
+    jit_realm.eval(HOST_COLLECTION_RULES_JS)?;
+    let jit_out = console_lines(&jit_realm);
+    assert_eq!(jit_out, "wrong 0 of 31", "jit output: {jit_out}");
+
+    // 2. Real HostCollection globals in interpreter (NOJIT) mode.
+    let mut nojit_realm = Realm::with_config(VmConfig {
+        hot_threshold: u32::MAX,
+        baseline_threshold: u32::MAX,
+        jit_loop_free_threshold: u32::MAX,
+        max_jit_code_bytes: 0,
+        ..VmConfig::default()
+    })?;
+    nojit_realm.set_jit_enabled(false);
+    setup_rule_globals(&mut nojit_realm)?;
+    nojit_realm.eval(HOST_COLLECTION_RULES_JS)?;
+    let nojit_out = console_lines(&nojit_realm);
+    assert_eq!(nojit_out, "wrong 0 of 31", "nojit output: {nojit_out}");
+
+    // 3. Pure-JS Proxy reference implementing Web IDL legacy platform object rules.
+    let mut proxy_realm = Realm::new()?;
+    proxy_realm.eval(
+        r#"
+        function isArrayIndex(key) {
+            if (typeof key !== 'string') return false;
+            var n = key >>> 0;
+            return String(n) === key && n < 0xffffffff;
+        }
+        function makeWebIdlProxy(opts) {
+            var proto = { m: function () { return 1; }, id: 7 };
+            if (opts.indexed) {
+                Object.defineProperty(proto, 'length', {
+                    get: function () { return 10; },
+                    enumerable: false,
+                    configurable: true,
+                });
+            }
+            var target = Object.create(proto);
+            var map = Object.create(null);
+            if (opts.named) {
+                map.a = 1;
+                map.id = 2;
+            }
+            function isVisibleNamed(key) {
+                if (!opts.named || typeof key !== 'string' || isArrayIndex(key)) return false;
+                if (!(key in map)) return false;
+                if (!opts.override && (key in target)) return false;
+                return true;
+            }
+            return new Proxy(target, {
+                getOwnPropertyDescriptor: function (t, key) {
+                    if (typeof key === 'symbol') return Reflect.getOwnPropertyDescriptor(t, key);
+                    if (opts.indexed && isArrayIndex(key)) {
+                        var idx = Number(key);
+                        if (idx < 10) {
+                            return { value: idx, writable: false, enumerable: true, configurable: true };
+                        }
+                    }
+                    var own = Reflect.getOwnPropertyDescriptor(t, key);
+                    if (opts.override && isVisibleNamed(key)) {
+                        return {
+                            value: map[key],
+                            writable: opts.writable,
+                            enumerable: opts.enumerable,
+                            configurable: true,
+                        };
+                    }
+                    if (own) return own;
+                    if (isVisibleNamed(key)) {
+                        return {
+                            value: map[key],
+                            writable: opts.writable,
+                            enumerable: opts.enumerable,
+                            configurable: true,
+                        };
+                    }
+                    return undefined;
+                },
+                has: function (t, key) {
+                    if (typeof key !== 'symbol') {
+                        if (opts.indexed && isArrayIndex(key) && Number(key) < 10) return true;
+                        if (isVisibleNamed(key)) return true;
+                    }
+                    return Reflect.has(t, key);
+                },
+                get: function (t, key, receiver) {
+                    if (typeof key !== 'symbol') {
+                        if (opts.indexed && isArrayIndex(key)) {
+                            var idx = Number(key);
+                            if (idx < 10) return idx;
+                        }
+                        if (opts.override && isVisibleNamed(key)) return map[key];
+                        if (Reflect.has(t, key)) return Reflect.get(t, key, receiver);
+                        if (isVisibleNamed(key)) return map[key];
+                    }
+                    return Reflect.get(t, key, receiver);
+                },
+                set: function (t, key, value, receiver) {
+                    if (typeof key !== 'symbol' && opts.writable && opts.named && !isArrayIndex(key)) {
+                        if (opts.override || !(key in target)) {
+                            map[key] = value;
+                            return true;
+                        }
+                    }
+                    return Reflect.set(t, key, value, receiver);
+                },
+                deleteProperty: function (t, key) {
+                    if (typeof key !== 'symbol' && opts.writable && opts.named && !isArrayIndex(key)) {
+                        if (key in map) {
+                            delete map[key];
+                            return true;
+                        }
+                    }
+                    return Reflect.deleteProperty(t, key);
+                },
+                defineProperty: function (t, key, desc) {
+                    if (typeof key !== 'symbol' && opts.named && !isArrayIndex(key) && opts.writable && 'value' in desc) {
+                        map[key] = desc.value;
+                        return true;
+                    }
+                    return Reflect.defineProperty(t, key, desc);
+                },
+                ownKeys: function (t) {
+                    var keys = [];
+                    if (opts.indexed) {
+                        for (var i = 0; i < 10; i++) keys.push(String(i));
+                    }
+                    if (opts.named) {
+                        for (var k of Object.keys(map)) {
+                            if (opts.override || !(k in target)) {
+                                if (keys.indexOf(k) === -1) keys.push(k);
+                            }
+                        }
+                    }
+                    for (var rk of Reflect.ownKeys(t)) {
+                        if (keys.indexOf(rk) === -1) keys.push(rk);
+                    }
+                    return keys;
+                },
+            });
+        }
+        var list = makeWebIdlProxy({ indexed: true, named: false, writable: false, enumerable: false, override: false });
+        var named = makeWebIdlProxy({ indexed: true, named: true, writable: false, enumerable: false, override: false });
+        var form = makeWebIdlProxy({ indexed: true, named: true, writable: false, enumerable: false, override: true });
+        var ds = makeWebIdlProxy({ indexed: false, named: true, writable: true, enumerable: true, override: true });
+        var store = makeWebIdlProxy({ indexed: false, named: true, writable: true, enumerable: true, override: false });
+        var plain = Object.create({ m: function () { return 1; }, id: 7 });
+        "#,
+    )?;
+    proxy_realm.eval(HOST_COLLECTION_RULES_JS)?;
+    let proxy_out = console_lines(&proxy_realm);
+    assert_eq!(proxy_out, "wrong 0 of 31", "proxy output: {proxy_out}");
+    assert_eq!(jit_out, proxy_out);
+    assert_eq!(nojit_out, proxy_out);
+    Ok(())
+}
+
+#[test]
+fn host_collection_named_read_cache_attack() -> EcmaResult<()> {
+    for (mode, config) in [
+        ("default", VmConfig::default()),
+        (
+            "sync_jit",
+            VmConfig {
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+        ),
+    ] {
+        let mut realm = Realm::with_config(config)?;
+        let (named_rc, store_rc) = {
+            let vm = realm.vm_mut();
+            let named_proto = vm.heap.alloc_object(None)?;
+            let named = vm.heap.alloc_object(Some(named_proto))?;
+            let named_rc = Rc::new(RuleCollection::new(true, true, false, false, false));
+            let named_dyn: Rc<dyn HostCollection> = named_rc.clone();
+            vm.set_host_collection(named, named_dyn)?;
+
+            let store_proto = vm.heap.alloc_object(None)?;
+            let store = vm.heap.alloc_object(Some(store_proto))?;
+            let store_rc = Rc::new(RuleCollection::new(false, true, true, true, false));
+            let store_dyn: Rc<dyn HostCollection> = store_rc.clone();
+            vm.set_host_collection(store, store_dyn)?;
+
+            vm.set_global("named", JsValue::from_handle(named));
+            vm.set_global("store", JsValue::from_handle(store));
+            (named_rc, store_rc)
+        };
+
+        // Warm both readers so JIT compiles the fast host_collection_get_named path.
+        realm.eval(
+            r#"
+            function readNamed() { return named.a; }
+            function readStore() { return store.a; }
+            var sum = 0;
+            for (var i = 0; i < 5000; i++) sum += readNamed() + readStore();
+            if (sum !== 10000) throw new Error('warmup sum ' + sum);
+            "#,
+        )?;
+
+        // (d) Mutate underlying host map directly.
+        named_rc
+            .named
+            .borrow_mut()
+            .iter_mut()
+            .find(|(k, _)| k == "a")
+            .unwrap()
+            .1 = JsValue::from_int(11);
+        store_rc
+            .named
+            .borrow_mut()
+            .iter_mut()
+            .find(|(k, _)| k == "a")
+            .unwrap()
+            .1 = JsValue::from_int(22);
+        let after_host_mut = realm.eval(
+            r#"
+            var s = 0;
+            for (var i = 0; i < 2000; i++) s += readNamed() + readStore();
+            s;
+            "#,
+        )?;
+        assert_eq!(
+            after_host_mut.as_number(),
+            Some(66000.0),
+            "{mode}: host map mutation"
+        );
+
+        // (a) Add `a` to Object.getPrototypeOf(named) -> prototype shadows non-override host.
+        realm.eval("Object.getPrototypeOf(named).a = 42;")?;
+        let after_proto_add = realm.eval(
+            r#"
+            var v = 0;
+            for (var i = 0; i < 2000; i++) v = readNamed();
+            v;
+            "#,
+        )?;
+        assert_eq!(
+            after_proto_add.as_number(),
+            Some(42.0),
+            "{mode}: prototype add attack"
+        );
+
+        // (b) Define own expando `a` on named via Object.defineProperty -> own expando wins.
+        realm.eval(
+            "Object.defineProperty(named, 'a', { value: 77, configurable: true, enumerable: true, writable: true });",
+        )?;
+        let after_define = realm.eval(
+            r#"
+            var v = 0;
+            for (var i = 0; i < 2000; i++) v = readNamed();
+            v;
+            "#,
+        )?;
+        assert_eq!(
+            after_define.as_number(),
+            Some(77.0),
+            "{mode}: own expando defineProperty attack"
+        );
+
+        // (c) Object.setPrototypeOf(store, { a: 99 }) -> new prototype shadows non-override host.
+        realm.eval("Object.setPrototypeOf(store, { a: 99 });")?;
+        let after_set_proto = realm.eval(
+            r#"
+            var v = 0;
+            for (var i = 0; i < 2000; i++) v = readStore();
+            v;
+            "#,
+        )?;
+        assert_eq!(
+            after_set_proto.as_number(),
+            Some(99.0),
+            "{mode}: setPrototypeOf attack"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn host_collection_named_read_fast_path_runs() -> EcmaResult<()> {
+    let mut realm = Realm::with_config(ecmar::VmConfig {
+        sync_jit: true,
+        ..ecmar::VmConfig::default()
+    })?;
+    setup_rule_globals(&mut realm)?;
+    realm.eval(
+        r#"
+        function benchNamed(n) { var s = 0; for (var i = 0; i < n; i++) s += named.a; return s; }
+        function benchStore(n) { var s = 0; for (var i = 0; i < n; i++) s += store.a; return s; }
+        benchNamed(10000);
+        benchStore(10000);
+        "#,
+    )?;
+    let n = 500_000i32;
+    let t0 = std::time::Instant::now();
+    let r1 = realm.eval(&format!("benchNamed({n})"))?;
+    let d1 = t0.elapsed().as_nanos() as f64 / f64::from(n);
+    let t1 = std::time::Instant::now();
+    let r2 = realm.eval(&format!("benchStore({n})"))?;
+    let d2 = t1.elapsed().as_nanos() as f64 / f64::from(n);
+    assert_eq!(r1.as_number(), Some(f64::from(n)));
+    assert_eq!(r2.as_number(), Some(f64::from(n)));
+    eprintln!("named.a={d1:.1}ns store.a={d2:.1}ns");
     Ok(())
 }
