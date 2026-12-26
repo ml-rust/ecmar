@@ -703,11 +703,16 @@ impl SideTables {
                 // Fields live in the arena. Sparse entries are dropped below.
                 HeapKind::Object | HeapKind::Context => {}
                 HeapKind::Function => {
-                    maybe_sparse |= !self.fn_realms.is_empty();
+                    if !self.fn_realms.is_empty() {
+                        self.fn_realms.remove(&cell_offset);
+                    }
                 }
                 HeapKind::String => {
                     if let Some(s) = self.strings.free(payload_idx) {
-                        freed_bytes = freed_bytes.saturating_add(string_side_cost(&s));
+                        let cost = string_side_cost(&s);
+                        if cost != 0 {
+                            freed_bytes = freed_bytes.saturating_add(cost);
+                        }
                     }
                     maybe_sparse = false;
                 }
@@ -743,7 +748,9 @@ impl SideTables {
                     if self.native_fns.free(payload_idx).is_some() {
                         freed_bytes = freed_bytes.saturating_add(NATIVE_FN_SIDE_BYTES);
                     }
-                    maybe_sparse |= !self.native_fn_roots.is_empty();
+                    if !self.native_fn_roots.is_empty() {
+                        self.native_fn_roots.remove(&cell_offset);
+                    }
                 }
                 HeapKind::Promise => {
                     if let Some(p) = self.promises.free(payload_idx) {
@@ -798,7 +805,9 @@ impl SideTables {
                     if let Some(buf) = self.shared_array_buffers.free(payload_idx) {
                         freed_bytes = freed_bytes.saturating_add(buf.len());
                     }
-                    maybe_sparse |= !self.sab_max_byte_lengths.is_empty();
+                    if !self.sab_max_byte_lengths.is_empty() {
+                        self.sab_max_byte_lengths.remove(&cell_offset);
+                    }
                 }
                 HeapKind::TypedArray => {
                     if self.typed_arrays.free(payload_idx).is_some() {
@@ -827,7 +836,9 @@ impl SideTables {
                 }
             }
         }
-        self.freed_side_bytes = self.freed_side_bytes.saturating_add(freed_bytes);
+        if freed_bytes != 0 {
+            self.freed_side_bytes = self.freed_side_bytes.saturating_add(freed_bytes);
+        }
         if maybe_sparse {
             self.clear_sparse_for(cell_offset);
         }
