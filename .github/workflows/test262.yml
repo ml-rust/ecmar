@@ -1,6 +1,8 @@
 name: Test262 Conformance
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: "0 3 * * *"
@@ -38,6 +40,9 @@ jobs:
           key: test262-target-${{ runner.os }}-${{ hashFiles('tools/test262/Cargo.lock', 'tools/test262/Cargo.toml', 'Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             test262-target-${{ runner.os }}-
+
+      - name: Install legacy IANA tzdata links
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tzdata-legacy
 
       - name: Build Test262 runner
         run: cargo build --manifest-path tools/test262/Cargo.toml --release
