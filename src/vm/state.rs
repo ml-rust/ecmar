@@ -7710,6 +7710,11 @@ impl Vm {
                     crate::jit::runtime::DT_FLAG_UNESCAPED_ARGS
                 } else {
                     0
+                }
+                | if jit_entry.is_some_and(|e| e.tier == JitCodeTier::Baseline) {
+                    crate::jit::runtime::DT_FLAG_IS_BASELINE
+                } else {
+                    0
                 },
             uses_new_target: u32::from(has_new_target || has_super_call),
             runs: prev_runs,

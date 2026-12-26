@@ -12836,7 +12836,7 @@ fn emit_direct_call_sequence_ext(
     Some(())
 }
 
-const MAX_INLINE_POLY_ARMS: usize = 2;
+const MAX_INLINE_POLY_ARMS: usize = 4;
 
 fn emit_get_prop(
     builder: &mut FunctionBuilder<'_>,
@@ -19904,14 +19904,10 @@ fn emit_call(
     } else {
         None
     };
-    let is_uninit_non_call_apply =
-        matches!(call_target, Some(crate::ic::CallTarget::Uninitialized))
-            && state.optimize
-            && !matches!(method_name, Some("call" | "apply"));
     let is_native_or_bound_target = matches!(
         call_target,
         Some(crate::ic::CallTarget::NativeBuiltin { .. } | crate::ic::CallTarget::BoundFn { .. })
-    ) || is_uninit_non_call_apply;
+    );
     if is_native_or_bound_target {
         // Unhandled NativeBuiltin or BoundFn target: jump straight to `jit_call`
         // without emitting any dead JS direct-call / `fn.call` / `fn.apply` blocks.

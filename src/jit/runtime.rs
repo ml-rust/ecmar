@@ -15,6 +15,8 @@ use crate::vm::{BuiltinFn, GlobalIcEntry, IterStep, NativeCallable, RuntimeOp, V
 pub const DT_FLAG_HAS_REST: u32 = 1 << 0;
 /// `DirectCallTarget::has_rest` bit: callee uses unescaped `arguments` via frame-arg opcodes.
 pub const DT_FLAG_UNESCAPED_ARGS: u32 = 1 << 1;
+/// `DirectCallTarget::has_rest` bit: `fn_ptr` currently points to Baseline code (not Tier 2).
+pub const DT_FLAG_IS_BASELINE: u32 = 1 << 2;
 
 /// Fixed-layout (`#[repr(C)]`) direct native-to-native call target descriptor.
 #[repr(C)]

@@ -727,13 +727,25 @@ mod x86_64_impl {
         emit_imul_rr64(a, Reg::Rax, Reg::R11);
         a.add_rr(Reg::R10, Reg::Rax);
 
-        // 6. Guard `fn_ptr != 0`, `has_rest == 0` (also excludes unescaped args), `uses_new_target == 0`.
+        // 6. Guard `fn_ptr != 0`, no rest/unescaped args, and promote hot Baseline targets at runs >= 64.
         a.mov_rm(Reg::Rax, Reg::R10, OFF_DT_FN_PTR);
         a.test_rr(Reg::Rax, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::E));
         a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_HAS_REST);
-        a.test_rr32(Reg::Rax, Reg::Rax);
+        a.mov_ri32(
+            Reg::R11,
+            crate::jit::runtime::DT_FLAG_HAS_REST | crate::jit::runtime::DT_FLAG_UNESCAPED_ARGS,
+        );
+        a.test_rr32(Reg::Rax, Reg::R11);
         miss.push(a.jcc_rel32(Cond::Ne));
+        a.mov_ri32(Reg::R11, crate::jit::runtime::DT_FLAG_IS_BASELINE);
+        a.test_rr32(Reg::Rax, Reg::R11);
+        let j_not_baseline = a.jcc_rel32(Cond::E);
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_RUNS);
+        a.cmp_ri32(Reg::Rax, 64);
+        miss.push(a.jcc_rel32(Cond::Ae));
+        let not_baseline_pos = a.pos();
+        a.patch_rel32(j_not_baseline, not_baseline_pos);
         a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_USES_NEW_TARGET);
         a.test_rr32(Reg::Rax, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::Ne));
