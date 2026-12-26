@@ -42,8 +42,8 @@ pub(crate) use state::{
 };
 pub use state::{
     CompiledCodeKind, CompiledFnLifecycle, ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH,
-    FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec, GlobalIcEntry, HostFn, HostMethodFn,
-    JitDetailStatsSnapshot, JitTierKind, KeyKind, KeyedAccessOp, MAX_CONSOLE_ENTRIES,
+    FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec, GlobalIcEntry, HostDataFn, HostFn,
+    HostMethodFn, JitDetailStatsSnapshot, JitTierKind, KeyKind, KeyedAccessOp, MAX_CONSOLE_ENTRIES,
     MemoryBreakdown, Microtask, MinorGcProfile, OptFnCodeSize, OwnPropertySnapshot, PropAccessKind,
     PropMissStat, RealmId, ReplaceReason, StopHandle, UncompiledCallStat, Vm, VmConfig, VmStats,
 };

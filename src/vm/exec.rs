@@ -413,7 +413,7 @@ impl Vm {
                         new_target,
                     );
                 }
-                self.call_native_slow(id, callee_realm, this_val, args, new_target)
+                self.call_native_slow(id, handle, callee_realm, this_val, args, new_target)
             }
             HeapKind::Function => self.call_js_function(handle, this_val, args, new_target),
             HeapKind::Proxy => crate::builtins::proxy_apply(self, handle, this_val, args),
@@ -425,6 +425,7 @@ impl Vm {
     fn call_native_slow(
         &mut self,
         id: usize,
+        callee_handle: Handle,
         callee_realm: crate::vm::RealmId,
         this_val: JsValue,
         args: &[JsValue],
@@ -513,6 +514,7 @@ impl Vm {
             enum ReentrantHost {
                 Fn(super::state::HostFnRc),
                 Method(super::state::HostMethodFnRc),
+                WithData(super::state::HostDataFn),
                 Ctor {
                     ctor: super::state::HostMethodFnRc,
                     prototype: Handle,
@@ -525,6 +527,7 @@ impl Vm {
                 | NativeCallable::HostGetterFast { f, .. } => {
                     Some(ReentrantHost::Method(std::rc::Rc::clone(f)))
                 }
+                NativeCallable::HostWithData(f) => Some(ReentrantHost::WithData(*f)),
                 NativeCallable::HostCtor { ctor, prototype } => Some(ReentrantHost::Ctor {
                     ctor: std::rc::Rc::clone(ctor),
                     prototype: *prototype,
@@ -540,6 +543,7 @@ impl Vm {
                 let res = match host {
                     ReentrantHost::Fn(f) => f(self, args),
                     ReentrantHost::Method(f) => f(self, this_val, args),
+                    ReentrantHost::WithData(f) => f(self, callee_handle, this_val, args),
                     ReentrantHost::Ctor { ctor, prototype } => {
                         let root_mark = self.save_roots();
                         self.push_root(JsValue::from_handle(prototype));
@@ -579,6 +583,7 @@ impl Vm {
             NativeCallable::Builtin(f, _) => f(self, this_val, args),
             NativeCallable::Host(f) => f(self, args),
             NativeCallable::HostMethod(f) => f(self, this_val, args),
+            NativeCallable::HostWithData(f) => f(self, callee_handle, this_val, args),
             NativeCallable::HostMethodFast { f, .. } => f(self, this_val, args),
             NativeCallable::HostGetterFast { f, .. } => f(self, this_val, args),
             NativeCallable::Dead => Err(EcmaError::TypeError("Unknown native function".into())),

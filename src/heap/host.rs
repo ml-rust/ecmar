@@ -476,6 +476,11 @@ fn visit_object_sparse<V: CellEdgeVisitor>(tables: &SideTables, cell: u32, visit
             }
         }
     }
+    visit_host_data(tables, cell, visitor);
+}
+
+#[inline]
+fn visit_host_data<V: CellEdgeVisitor>(tables: &SideTables, cell: u32, visitor: &mut V) {
     if !tables.host_data.is_empty()
         && let Some(host_data) = tables.host_data.get(&cell)
     {
@@ -557,6 +562,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
                 }
             }
             fn_cell::visit_edges(arena, tables, cell, visitor);
+            visit_host_data(tables, cell, visitor);
         }
         HeapKind::String => {
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
@@ -575,6 +581,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
         HeapKind::NativeFn => {
             let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
             visit_native_fn(tables, native_tables, cell, payload_idx, visitor);
+            visit_host_data(tables, cell, visitor);
         }
         HeapKind::Promise => {
             visitor.edge(EdgeDesc::Internal("prototype"), proto);

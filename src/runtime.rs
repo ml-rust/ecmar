@@ -9,8 +9,8 @@ use crate::property::{HostData, PropertyAttributes};
 use crate::shape::ShapeTable;
 use crate::value::{Handle, JsValue};
 use crate::vm::{
-    ConsoleEntry, HostFn, HostMethodFn, JitDetailStatsSnapshot, OptFnCodeSize, RealmId, Vm,
-    VmConfig, VmStats,
+    ConsoleEntry, HostDataFn, HostFn, HostMethodFn, JitDetailStatsSnapshot, OptFnCodeSize, RealmId,
+    Vm, VmConfig, VmStats,
 };
 pub use crate::vm::{FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec};
 
@@ -311,6 +311,17 @@ impl Realm {
     /// Allocates a `this`-receiving host method callable.
     pub fn alloc_host_method(&mut self, f: HostMethodFn) -> EcmaResult<JsValue> {
         self.vm.alloc_host_method(f)
+    }
+
+    /// Allocates a re-entrant host function with attached [`HostData`], `name`, and `length`.
+    pub fn alloc_host_fn_with_data(
+        &mut self,
+        f: HostDataFn,
+        data: Box<dyn HostData>,
+        name: &str,
+        length: usize,
+    ) -> EcmaResult<JsValue> {
+        self.vm.alloc_host_fn_with_data(f, data, name, length)
     }
 
     /// Allocates a `this`-receiving host method callable with extra GC roots.

@@ -4502,6 +4502,18 @@ impl Heap {
         self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::Object as u8
     }
 
+    /// Returns `true` if `cell` is an allocated cell that may carry [`HostData`].
+    #[inline]
+    fn supports_host_data(&self, cell: u32) -> bool {
+        if !self.gc.is_allocated(cell) {
+            return false;
+        }
+        let kind = self.gc.kind(cell);
+        kind == HeapKind::Object as u8
+            || kind == HeapKind::Function as u8
+            || kind == HeapKind::NativeFn as u8
+    }
+
     /// Sets a named property on an ordinary object, transitioning its hidden class if needed.
     pub fn set_property(
         &mut self,
@@ -5356,10 +5368,10 @@ impl Heap {
         Ok(())
     }
 
-    /// Attaches opaque Rust [`HostData`] to an ordinary object.
+    /// Attaches opaque Rust [`HostData`] to an ordinary object or function.
     pub fn set_host_data(&mut self, handle: Handle, data: Box<dyn HostData>) -> EcmaResult<()> {
         let cell = handle.index();
-        if !self.is_object_cell(cell) {
+        if !self.supports_host_data(cell) {
             return Err(EcmaError::TypeError(
                 "Cannot attach host data to non-object".into(),
             ));
@@ -5370,10 +5382,10 @@ impl Heap {
         Ok(())
     }
 
-    /// Returns a typed reference to the object's attached [`HostData`].
+    /// Returns a typed reference to the object's or function's attached [`HostData`].
     pub fn host_data<T: HostData>(&self, handle: Handle) -> Option<&T> {
         let cell = handle.index();
-        if !self.is_object_cell(cell) {
+        if !self.supports_host_data(cell) {
             return None;
         }
         self.tables
@@ -5383,10 +5395,10 @@ impl Heap {
             .downcast_ref::<T>()
     }
 
-    /// Returns a typed mutable reference to the object's attached [`HostData`].
+    /// Returns a typed mutable reference to the object's or function's attached [`HostData`].
     pub fn host_data_mut<T: HostData>(&mut self, handle: Handle) -> Option<&mut T> {
         let cell = handle.index();
-        if !self.is_object_cell(cell) {
+        if !self.supports_host_data(cell) {
             return None;
         }
         self.gc.barrier(cell);
@@ -5397,10 +5409,10 @@ impl Heap {
             .downcast_mut::<T>()
     }
 
-    /// Removes and returns the object's attached [`HostData`], if any.
+    /// Removes and returns the object's or function's attached [`HostData`], if any.
     pub fn take_host_data(&mut self, handle: Handle) -> Option<Box<dyn HostData>> {
         let cell = handle.index();
-        if !self.is_object_cell(cell) {
+        if !self.supports_host_data(cell) {
             return None;
         }
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, false);

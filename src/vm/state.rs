@@ -1357,6 +1357,9 @@ pub type HostFn = Box<dyn Fn(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
 /// Host method or constructor callback receiving `this` explicitly.
 pub type HostMethodFn = Box<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
 
+/// Re-entrant host function pointer receiving the callee handle, `this`, and arguments.
+pub type HostDataFn = fn(&mut Vm, Handle, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+
 /// Shared, re-entrant host callback stored inside [`NativeCallable`].
 pub(crate) type HostFnRc = std::rc::Rc<dyn Fn(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
 
@@ -1421,6 +1424,7 @@ pub(crate) enum NativeCallable {
     Builtin(BuiltinFn, Option<crate::ic::BuiltinId>),
     Host(HostFnRc),
     HostMethod(HostMethodFnRc),
+    HostWithData(HostDataFn),
     HostMethodFast {
         f: HostMethodFnRc,
         fast_id: u32,
@@ -5637,6 +5641,35 @@ impl Vm {
     pub fn alloc_host_fn(&mut self, f: HostFn) -> EcmaResult<JsValue> {
         let id = self.alloc_native(NativeCallable::Host(std::rc::Rc::from(f)))?;
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
+        Ok(JsValue::from_handle(handle))
+    }
+
+    /// Allocates a re-entrant host function with attached [`HostData`], `name`, and `length`.
+    ///
+    /// The returned function has no `prototype` property and is not constructable (`new f()`
+    /// throws `TypeError`).
+    pub fn alloc_host_fn_with_data(
+        &mut self,
+        f: HostDataFn,
+        data: Box<dyn HostData>,
+        name: &str,
+        length: usize,
+    ) -> EcmaResult<JsValue> {
+        let id = self.alloc_native(NativeCallable::HostWithData(f))?;
+        let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
+        self.heap.set_host_data(handle, data)?;
+        let bag = self.resolve_prop_target(handle)?;
+        let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+        let name_val = self.heap.alloc_string(name)?;
+        self.heap
+            .define_property(bag, "name", name_val, desc, &mut self.shapes)?;
+        self.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_f64(length as f64),
+            desc,
+            &mut self.shapes,
+        )?;
         Ok(JsValue::from_handle(handle))
     }
 
@@ -9954,6 +9987,7 @@ impl Vm {
             Some(NativeCallable::Builtin(_, None)) => "Builtin".to_owned(),
             Some(NativeCallable::Host(_)) => "Host".to_owned(),
             Some(NativeCallable::HostMethod(_)) => "HostMethod".to_owned(),
+            Some(NativeCallable::HostWithData(_)) => "HostWithData".to_owned(),
             Some(NativeCallable::HostMethodFast { .. }) => "HostMethodFast".to_owned(),
             Some(NativeCallable::HostGetterFast { .. }) => "HostGetterFast".to_owned(),
             Some(NativeCallable::HostCtor { .. }) => "HostCtor".to_owned(),

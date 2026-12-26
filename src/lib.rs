@@ -69,7 +69,7 @@ pub use shape::{Shape, ShapeId, ShapeTable, SlotAttrs};
 pub use value::{Handle, HeapKind, JsValue};
 pub use vm::{
     CompiledCodeKind, CompiledFnLifecycle, ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH,
-    FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec, HostFn, HostMethodFn,
+    FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec, HostDataFn, HostFn, HostMethodFn,
     JitDetailStatsSnapshot, JitTierKind, KeyKind, KeyedAccessOp, MemoryBreakdown, Microtask,
     MinorGcProfile, OptFnCodeSize, OwnPropertySnapshot, PropAccessKind, PropMissStat, RealmId,
     ReplaceReason, StopHandle, UncompiledCallStat, Vm, VmConfig, VmStats,
