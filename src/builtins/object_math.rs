@@ -205,6 +205,40 @@ impl ArgumentsData {
     pub(crate) fn get(&self, idx: usize) -> Option<(JsValue, u16)> {
         self.param_map.get(idx).copied().flatten()
     }
+
+    /// Returns every index that is still mapped, with its context and slot.
+    fn links(&self) -> Vec<(usize, JsValue, u16)> {
+        self.param_map
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| entry.map(|(ctx_val, slot)| (idx, ctx_val, slot)))
+            .collect()
+    }
+}
+
+/// Ends the mapping of every index of an `arguments` object, keeping the current values.
+///
+/// Freezing makes each index read-only, which removes it from the `[[ParameterMap]]`
+/// (ES §10.4.4.2). This does nothing for other objects.
+fn unlink_all_arguments(vm: &mut Vm, h: Handle) -> EcmaResult<()> {
+    let Some(data) = vm.heap.host_data::<ArgumentsData>(h) else {
+        return Ok(());
+    };
+    for (idx, ctx_val, slot) in data.links() {
+        let key = idx.to_string();
+        if let Some(ctx_h) = ctx_val.as_handle()
+            && let Some(live) = vm.heap.context_slot(ctx_h, slot)
+            && let Some((_, desc)) = vm.heap.get_property_descriptor(h, &key, &vm.shapes)
+        {
+            let key = vm.shapes.atoms.key(&key);
+            vm.heap
+                .force_define_property_key(h, key, live, desc, &mut vm.shapes)?;
+        }
+        if let Some(data) = vm.heap.host_data_mut::<ArgumentsData>(h) {
+            data.unlink(idx);
+        }
+    }
+    Ok(())
 }
 
 impl crate::HostData for ArgumentsData {
@@ -5333,6 +5367,7 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         &mut vm.shapes,
                     )?;
                 }
+                unlink_all_arguments(vm, bag)?;
                 vm.heap.freeze_object(bag, &mut vm.shapes)?;
                 if vm.heap.is_prototype_cell(th) || vm.heap.is_prototype_cell(bag) {
                     vm.on_proto_mutated(th);

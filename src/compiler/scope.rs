@@ -63,7 +63,7 @@ pub(super) fn next_super_name() -> String {
     format!("__ecmar_super_{id}")
 }
 
-use crate::ast::{ClassField, ClassMethod, Expr, Program, Stmt};
+use crate::ast::{ClassField, ClassMethod, Expr, Pattern, Program, Stmt, VarKind};
 use crate::bytecode::{
     Constant, EvalClassEnv, EvalPrivateName, FunctionProto, LazyCapture, OpCode, TemplateSite,
 };
@@ -2446,14 +2446,30 @@ fn stmts_mutate_any(stmts: &[Stmt], names: &HashSet<&str>) -> bool {
     stmts.iter().any(|s| stmt_mutates_any(s, names))
 }
 
+/// Returns `true` if binding `pattern` writes a function-level variable in `names`.
+///
+/// `var` shares its binding with a parameter of the same name; `let` and `const` do not.
+fn var_binds_any(kind: Option<VarKind>, pattern: &Pattern, names: &HashSet<&str>) -> bool {
+    matches!(kind, None | Some(VarKind::Var))
+        && names.iter().any(|n| pattern_binds_name(pattern, n))
+}
+
 fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
         Stmt::Expr(e) | Stmt::Throw(e) => expr_mutates_any(e, names),
         Stmt::Return(opt) => opt.as_ref().is_some_and(|e| expr_mutates_any(e, names)),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_mutate_any(ss, names),
-        Stmt::VarDecl { init, .. } => init.as_deref().is_some_and(|e| expr_mutates_any(e, names)),
-        Stmt::Function(f) => stmts_mutate_any(&f.body, names),
+        Stmt::VarDecl {
+            kind,
+            pattern,
+            init,
+        } => init.as_deref().is_some_and(|e| {
+            var_binds_any(Some(*kind), pattern, names) || expr_mutates_any(e, names)
+        }),
+        Stmt::Function(f) => {
+            f.name.as_deref().is_some_and(|n| names.contains(n)) || stmts_mutate_any(&f.body, names)
+        }
         Stmt::Class(c) => {
             c.super_class
                 .as_deref()
@@ -2496,9 +2512,11 @@ fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
         }
         Stmt::For(f) => {
             let init_mut = match &f.init {
-                Some(crate::ast::ForInit::Vars(_, decls)) => decls
-                    .iter()
-                    .any(|(_, e)| e.as_ref().is_some_and(|expr| expr_mutates_any(expr, names))),
+                Some(crate::ast::ForInit::Vars(kind, decls)) => decls.iter().any(|(p, e)| {
+                    e.as_ref().is_some_and(|expr| {
+                        var_binds_any(Some(*kind), p, names) || expr_mutates_any(expr, names)
+                    })
+                }),
                 Some(crate::ast::ForInit::Expr(e)) => expr_mutates_any(e, names),
                 None => false,
             };
@@ -2510,12 +2528,12 @@ fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
                 || stmt_mutates_any(&f.body, names)
         }
         Stmt::ForOf(fo) => {
-            (fo.kind.is_none() && names.iter().any(|n| pattern_binds_name(&fo.pattern, n)))
+            var_binds_any(fo.kind, &fo.pattern, names)
                 || expr_mutates_any(&fo.iterable, names)
                 || stmt_mutates_any(&fo.body, names)
         }
         Stmt::ForIn(fi) => {
-            (fi.kind.is_none() && names.iter().any(|n| pattern_binds_name(&fi.pattern, n)))
+            var_binds_any(fi.kind, &fi.pattern, names)
                 || expr_mutates_any(&fi.object, names)
                 || stmt_mutates_any(&fi.body, names)
         }
