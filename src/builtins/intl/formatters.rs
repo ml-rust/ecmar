@@ -4819,16 +4819,16 @@ fn build_collator_data(vm: &mut Vm, locales: JsValue, opts: JsValue) -> EcmaResu
         .as_deref()
         .filter(|kf| matches!(*kf, "upper" | "lower" | "false"))
         .map(str::to_owned);
-    let case_first = match (opt_kf, loc_kf_valid) {
-        (Some(okf), Some(lkf)) if okf == lkf => okf,
+    let explicit_case_first = match (opt_kf, loc_kf_valid) {
+        (Some(okf), Some(lkf)) if okf == lkf => Some(okf),
         (Some(okf), _) => {
             loc.case_first = None;
-            okf
+            Some(okf)
         }
-        (None, Some(lkf)) => lkf,
+        (None, Some(lkf)) => Some(lkf),
         (None, None) => {
             loc.case_first = None;
-            "false".to_owned()
+            None
         }
     };
     let locale_tag = loc.to_tag();
@@ -4841,7 +4841,7 @@ fn build_collator_data(vm: &mut Vm, locales: JsValue, opts: JsValue) -> EcmaResu
     } else if collation != "default" {
         prefs.collation_type = collation_type_from_str(&collation);
     }
-    prefs.case_first = Some(match case_first.as_str() {
+    prefs.case_first = explicit_case_first.as_deref().map(|kf| match kf {
         "upper" => CollationCaseFirst::Upper,
         "lower" => CollationCaseFirst::Lower,
         _ => CollationCaseFirst::False,
@@ -4871,6 +4871,28 @@ fn build_collator_data(vm: &mut Vm, locales: JsValue, opts: JsValue) -> EcmaResu
         && matches!(collation.as_str(), "default" | "standard")
         && matches!(loc.language.as_str(), "" | "und" | "en");
     let collator = Arc::new(CachedCollator::new(prefs, options, ascii_fast_ok));
+    let case_first = match explicit_case_first {
+        Some(kf) => kf,
+        None => {
+            let probe_is_upper = if strength == Strength::Tertiary || case_level == CaseLevel::On {
+                collator
+                    .collator
+                    .as_ref()
+                    .is_some_and(|c| c.compare("A", "a") == Ordering::Less)
+            } else {
+                let mut probe_opts = options;
+                probe_opts.strength = Some(Strength::Tertiary);
+                probe_opts.case_level = Some(CaseLevel::Off);
+                try_new_icu_collator(prefs, probe_opts)
+                    .is_some_and(|c| c.compare("A", "a") == Ordering::Less)
+            };
+            if probe_is_upper {
+                "upper".to_owned()
+            } else {
+                "false".to_owned()
+            }
+        }
+    };
     Ok(CollatorData {
         locale: locale_tag,
         usage,

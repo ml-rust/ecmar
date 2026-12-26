@@ -167,3 +167,34 @@ fn locale_specific_collation_rules() {
     );
     assert_eq!(out, "true");
 }
+
+#[test]
+fn collator_danish_default_case_first() {
+    let out = eval(
+        r#"
+        [
+            new Intl.Collator("da").resolvedOptions().caseFirst === "upper",
+            new Intl.Collator("da").compare("A", "a") < 0,
+            new Intl.Collator("da", { caseFirst: "lower" }).resolvedOptions().caseFirst === "lower",
+            new Intl.Collator("da", { caseFirst: "false" }).resolvedOptions().caseFirst === "false",
+            new Intl.Collator("en").resolvedOptions().caseFirst === "false",
+            "A".localeCompare("a", "da") < 0,
+        ].every(Boolean)
+        "#,
+    );
+    assert_eq!(out, "true");
+}
+
+#[test]
+fn escape_utf16_surrogates() {
+    let out = eval(
+        r#"
+        [
+            escape("\ud83d") === "%uD83D",
+            escape("\ud83d\ude00") === "%uD83D%uDE00",
+            escape("a\u00e9") === "a%E9",
+        ].every(Boolean)
+        "#,
+    );
+    assert_eq!(out, "true");
+}

@@ -197,9 +197,9 @@ fn decode_uri_impl(vm: &mut Vm, input: &str, preserve_reserved: bool) -> EcmaRes
     String::from_utf8(out).map_err(|_| uri_error(vm, "URI malformed"))
 }
 
-fn escape_impl(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for cu in input.encode_utf16() {
+fn escape_utf16_units(capacity: usize, units: impl Iterator<Item = u16>) -> String {
+    let mut out = String::with_capacity(capacity);
+    for cu in units {
         if is_escape_unescaped(cu) {
             out.push((cu as u8) as char);
         } else if cu < 0x100 {
@@ -275,19 +275,19 @@ fn is_callable(val: JsValue) -> bool {
         .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn))
 }
 
-fn prim_to_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+fn check_not_symbol(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     if val
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::Symbol)
     {
         return Err(type_error(vm, "Cannot convert a Symbol value to a string"));
     }
-    Ok(vm.format_value(val))
+    Ok(val)
 }
 
-fn to_string_coerc(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+fn to_string_coerc_prim(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     if !is_js_object(val) {
-        return prim_to_string(vm, val);
+        return check_not_symbol(vm, val);
     }
     let to_prim = if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(tp_sym) = vm.get_property(sym_ctor, "toPrimitive")
@@ -312,14 +312,14 @@ fn to_string_coerc(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
         if is_js_object(res) {
             return Err(type_error(vm, "Cannot convert object to primitive value"));
         }
-        return prim_to_string(vm, res);
+        return check_not_symbol(vm, res);
     }
     for method_name in ["toString", "valueOf"] {
         let method = vm.get_property(val, method_name)?;
         if is_callable(method) {
             let res = vm.call_value(method, val, &[])?;
             if !is_js_object(res) {
-                return prim_to_string(vm, res);
+                return check_not_symbol(vm, res);
             }
         }
     }
@@ -328,7 +328,8 @@ fn to_string_coerc(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
 
 fn arg_to_string(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<String> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    to_string_coerc(vm, val)
+    let prim = to_string_coerc_prim(vm, val)?;
+    Ok(vm.format_value(prim))
 }
 
 fn check_no_lone_surrogate(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<String> {
@@ -449,8 +450,18 @@ fn global_decode_uri_component(
 }
 
 fn global_escape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args)?;
-    vm.heap.alloc_string(escape_impl(&input))
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let prim = to_string_coerc_prim(vm, val)?;
+    let out = if let Some(h) = prim.as_handle().filter(|h| h.kind() == HeapKind::String)
+        && vm.heap.string_has_lone_surrogate(h)
+    {
+        let units = vm.heap.collect_utf16_units(h);
+        escape_utf16_units(units.len(), units.into_iter())
+    } else {
+        let input = vm.format_value(prim);
+        escape_utf16_units(input.len(), input.encode_utf16())
+    };
+    vm.heap.alloc_string(out)
 }
 
 fn global_unescape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
