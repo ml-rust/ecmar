@@ -7627,9 +7627,33 @@ fn emit_mega_has_own_prop(
     builder.ins().jump(hit_blk_ret, &[BlockArg::Value(false_v)]);
 }
 
-/// Returns `true` if `proto` is a small, forward-only, side-effect-free leaf function
-/// eligible for speculative inline expansion inside a caller.
+const MAX_INLINE_DEPTH: u8 = 3;
+
+/// Returns `true` if `proto` is a small, forward-only leaf function eligible for
+/// speculative inline expansion inside a caller (no nested calls).
+#[cfg(test)]
 fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
+    is_pure_inline_callee_inner(proto, &|_| None, 0, &mut Vec::new()).0
+}
+
+/// Returns `true` if `proto` is eligible for speculative inline expansion, allowing
+/// nested inline calls up to [`MAX_INLINE_DEPTH`] via `lookup_callee`.
+fn is_pure_inline_callee_with_lookup<'a>(
+    proto: &FunctionProto,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> bool {
+    is_pure_inline_callee_inner(proto, lookup_callee, 0, &mut Vec::new()).0
+}
+
+/// Returns `(eligible, mutates_heap)` for `proto`.
+/// Once `mutates_heap` becomes `true` (after `SetPrivate`, `SetPropIc`, or a mutating nested
+/// call), only infallible tail ops are permitted so no deopt can occur after a heap store.
+fn is_pure_inline_callee_inner<'a>(
+    proto: &FunctionProto,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+    depth: u8,
+    visited: &mut Vec<u32>,
+) -> (bool, bool) {
     // Inlining a class constructor would skip its "without `new`" TypeError.
     if proto.is_generator
         || proto.is_async
@@ -7640,11 +7664,33 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
         || proto.code.len() > 80
         || proto.reg_count > 24
     {
-        return false;
+        return (false, false);
     }
     let len = proto.code.len();
+    let mut mutated = false;
     for (pc, op) in proto.code.iter().enumerate() {
         let pc_u32 = pc as u32;
+        if mutated {
+            let tail_ok = match *op {
+                OpCode::LoadUndef { .. }
+                | OpCode::LoadNull { .. }
+                | OpCode::LoadBool { .. }
+                | OpCode::LoadSmi { .. }
+                | OpCode::Move { .. }
+                | OpCode::Nop
+                | OpCode::Return { .. } => true,
+                OpCode::LoadThis { .. } => !proto.is_arrow,
+                OpCode::LoadConst { idx, .. } => {
+                    matches!(proto.constants.get(idx as usize), Some(Constant::Number(_)))
+                }
+                OpCode::Jump { target } => target > pc_u32 && (target as usize) < len,
+                _ => false,
+            };
+            if !tail_ok {
+                return (false, true);
+            }
+            continue;
+        }
         let ok = match *op {
             OpCode::LoadUndef { .. }
             | OpCode::LoadNull { .. }
@@ -7653,9 +7699,11 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
             | OpCode::Move { .. }
             | OpCode::Nop => true,
             OpCode::LoadThis { .. } => !proto.is_arrow,
+            OpCode::ThrowTypeError { .. } => true,
             OpCode::LoadConst { idx, .. } => {
                 matches!(proto.constants.get(idx as usize), Some(Constant::Number(_)))
             }
+            OpCode::LoadCtx { depth, .. } => depth <= 4,
             OpCode::Add { .. }
             | OpCode::Sub { .. }
             | OpCode::Mul { .. }
@@ -7717,23 +7765,83 @@ fn is_pure_inline_callee(proto: &FunctionProto) -> bool {
                 });
                 is_length || has_ic
             }
+            OpCode::GetSuperPropIc { ic_idx, .. } => {
+                proto.ic_slot(ic_idx as usize).is_some_and(|ic| {
+                    ic.proto_entry().is_some_and(|e| {
+                        e.getter.is_none()
+                            && e.receiver_kind == crate::value::HeapKind::Object
+                            && e.holder_slot
+                                .checked_mul(8)
+                                .and_then(|v| i32::try_from(v).ok())
+                                .is_some()
+                    })
+                })
+            }
             OpCode::GetPrivate { ic_idx, .. } => proto
                 .ic_slot(ic_idx as usize)
                 .is_some_and(|ic| !ic.entries().is_empty()),
+            OpCode::SetPrivate { ic_idx, .. } | OpCode::SetPropIc { ic_idx, .. } => {
+                let ok = proto
+                    .ic_slot(ic_idx as usize)
+                    .is_some_and(|ic| !ic.entries().is_empty());
+                if ok {
+                    mutated = true;
+                }
+                ok
+            }
+            OpCode::Call { call_ic_idx, .. } | OpCode::CallMethod { call_ic_idx, .. } => {
+                if depth >= MAX_INLINE_DEPTH {
+                    false
+                } else if let Some(crate::ic::CallTarget::JsProto { proto_id }) =
+                    proto.call_ics.get(call_ic_idx as usize).map(|ic| ic.target)
+                    && !visited.contains(&proto_id)
+                    && let Some(view) = lookup_callee(proto_id)
+                {
+                    visited.push(proto_id);
+                    let (nested_ok, nested_mut) =
+                        is_pure_inline_callee_inner(view.proto, lookup_callee, depth + 1, visited);
+                    visited.pop();
+                    if nested_ok && nested_mut {
+                        mutated = true;
+                    }
+                    nested_ok
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
         if !ok {
-            return false;
+            return (false, mutated);
         }
     }
-    true
+    (true, mutated)
 }
 
-/// Emits a guarded inline expansion of a pure leaf `callee` into fresh SSA variables.
+/// Emits a guarded inline expansion of a pure callee into fresh SSA variables.
 ///
 /// Any return stores the result into `state.tmp_i64` and jumps to `done_blk`.
 /// Any IC miss, unsupported tag, or overflow jumps directly to `slow_blk` before any
 /// caller state is modified.
+/// Loads the closure context arena offset (`fn_hdr + 12`) for an inlined getter/setter.
+fn emit_inline_callee_ctx_off(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    callee_bits: Value,
+    slow_blk: Block,
+) -> Value {
+    let (_, fn_hdr) = emit_arena_kind_hdr(
+        builder,
+        state,
+        callee_bits,
+        FUNCTION_HANDLE_PREFIX,
+        slow_blk,
+    );
+    builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), fn_hdr, 12)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inlined_pure_callee(
     builder: &mut FunctionBuilder<'_>,
@@ -7742,7 +7850,47 @@ fn emit_inlined_pure_callee(
     callee_proto_id: u32,
     call_pc: u32,
     this_v: Value,
+    this_fact: Option<KnownObjFact>,
+    callee_ctx_off: Option<Value>,
     arg_vals: &[Value],
+    slow_blk: Block,
+    done_blk: Block,
+) {
+    let deopt_prefix = [DeoptFrame {
+        proto_id: state.caller_proto_id,
+        resume_pc: call_pc,
+    }];
+    let mut visited = vec![callee_proto_id];
+    emit_inlined_pure_callee_inner(
+        builder,
+        state,
+        callee_view,
+        callee_proto_id,
+        this_v,
+        this_fact,
+        callee_ctx_off,
+        arg_vals,
+        0,
+        &mut visited,
+        &deopt_prefix,
+        slow_blk,
+        done_blk,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inlined_pure_callee_inner(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    callee_view: ProtoView<'_>,
+    callee_proto_id: u32,
+    this_v: Value,
+    this_fact: Option<KnownObjFact>,
+    callee_ctx_off: Option<Value>,
+    arg_vals: &[Value],
+    inline_depth: u8,
+    visited_protos: &mut Vec<u32>,
+    deopt_prefix: &[DeoptFrame],
     slow_blk: Block,
     done_blk: Block,
 ) {
@@ -7751,16 +7899,13 @@ fn emit_inlined_pure_callee(
         &mut state.embedded_proto_ids.borrow_mut(),
         callee_proto_id,
     );
-    let inlined_site_id = state.record_deopt_site(vec![
-        DeoptFrame {
-            proto_id: state.caller_proto_id,
-            resume_pc: call_pc,
-        },
-        DeoptFrame {
-            proto_id: callee_proto_id,
-            resume_pc: 0,
-        },
-    ]);
+    let mut frames = Vec::with_capacity(deopt_prefix.len() + 1);
+    frames.extend_from_slice(deopt_prefix);
+    frames.push(DeoptFrame {
+        proto_id: callee_proto_id,
+        resume_pc: 0,
+    });
+    let inlined_site_id = state.record_deopt_site(frames);
     let orig_slow_blk = slow_blk;
     let inlined_slow_blk = builder.create_block();
     builder.set_cold_block(inlined_slow_blk);
@@ -7774,6 +7919,43 @@ fn emit_inlined_pure_callee(
     for (i, &var) in vars.iter().enumerate() {
         let init = arg_vals.get(i).copied().unwrap_or(undef_v);
         builder.def_var(var, init);
+    }
+
+    // Track registers that definitely hold `this_v` across forward-only branch joins.
+    let mut sole_this_reg = vec![false; reg_count];
+    if this_fact.is_some() {
+        let mut seen_branch = false;
+        let all_mask = RegSet::fill_all(reg_count);
+        let mut uses = RegSet::new(reg_count);
+        let mut defs = RegSet::new(reg_count);
+        let mut ever_non_this_write = RegSet::new(reg_count);
+        for op in callee.code.iter() {
+            match *op {
+                OpCode::Jump { .. }
+                | OpCode::JumpIfFalse { .. }
+                | OpCode::JumpIfTrue { .. }
+                | OpCode::JumpIfNullish { .. }
+                | OpCode::JumpIfUndef { .. } => {
+                    seen_branch = true;
+                }
+                OpCode::LoadThis { dst } if !seen_branch => {
+                    if let Some(slot) = sole_this_reg.get_mut(dst as usize) {
+                        *slot = true;
+                    }
+                }
+                _ => {
+                    uses.clear();
+                    defs.clear();
+                    op_use_def(*op, &all_mask, &mut uses, &mut defs);
+                    ever_non_this_write.union_with(&defs);
+                }
+            }
+        }
+        for (r, s) in sole_this_reg.iter_mut().enumerate() {
+            if ever_non_this_write.contains(r) {
+                *s = false;
+            }
+        }
     }
 
     // Create a block for every jump target in the callee.
@@ -7998,6 +8180,25 @@ fn emit_inlined_pure_callee(
 
     let mut callee_facts: std::collections::HashMap<Value, KnownObjFact> =
         std::collections::HashMap::new();
+    if let Some(tf) = this_fact {
+        callee_facts.insert(this_v, tf);
+    }
+    let lookup_fact = |facts: &std::collections::HashMap<Value, KnownObjFact>,
+                       obj_v: Value,
+                       obj_reg: u16|
+     -> Option<KnownObjFact> {
+        facts.get(&obj_v).copied().or_else(|| {
+            if sole_this_reg
+                .get(obj_reg as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                this_fact
+            } else {
+                None
+            }
+        })
+    };
     let mut terminated = false;
     for (pc, op) in callee.code.iter().enumerate() {
         if let Some(blk) = target_blocks.get(pc).copied().flatten() {
@@ -8006,6 +8207,9 @@ fn emit_inlined_pure_callee(
             }
             builder.switch_to_block(blk);
             callee_facts.clear();
+            if let Some(tf) = this_fact {
+                callee_facts.insert(this_v, tf);
+            }
             terminated = false;
         }
         if terminated {
@@ -8043,6 +8247,65 @@ fn emit_inlined_pure_callee(
             }
             OpCode::LoadThis { dst } => {
                 write_local(builder, dst, this_v);
+            }
+            OpCode::ThrowTypeError { .. } => {
+                builder.ins().jump(slow_blk, &[]);
+                terminated = true;
+            }
+            OpCode::LoadCtx { dst, depth, slot } => {
+                if let Some(start_off) = callee_ctx_off
+                    && depth <= 4
+                {
+                    let arena_ok = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
+                    let mut cur_off = start_off;
+                    let cur_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cur_off, 0);
+                    let start_ok = builder.ins().band(arena_ok, cur_nz);
+                    let mut cur_blk = builder.create_block();
+                    builder.ins().brif(start_ok, cur_blk, &[], slow_blk, &[]);
+                    for _ in 0..depth {
+                        builder.switch_to_block(cur_blk);
+                        let hdr = emit_arena_hdr(builder, state, cur_off);
+                        let parent_off =
+                            builder
+                                .ins()
+                                .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+                        let parent_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, parent_off, 0);
+                        let next_blk = builder.create_block();
+                        builder.ins().brif(parent_ok, next_blk, &[], slow_blk, &[]);
+                        cur_off = parent_off;
+                        cur_blk = next_blk;
+                    }
+                    builder.switch_to_block(cur_blk);
+                    let ctx_hdr = emit_arena_hdr(builder, state, cur_off);
+                    let ctx_len =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), ctx_hdr, 12);
+                    let slot_ok = builder.ins().icmp_imm_s(
+                        IntCC::UnsignedGreaterThan,
+                        ctx_len,
+                        i64::from(slot),
+                    );
+                    let hit_blk = builder.create_block();
+                    builder.ins().brif(slot_ok, hit_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(hit_blk);
+                    let raw_val = builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        ctx_hdr,
+                        (16 + u32::from(slot) * 8) as i32,
+                    );
+                    let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, raw_val, TAG_EMPTY);
+                    let ok_blk = builder.create_block();
+                    builder.ins().brif(is_empty, slow_blk, &[], ok_blk, &[]);
+                    builder.switch_to_block(ok_blk);
+                    write_local(builder, dst, raw_val);
+                } else {
+                    builder.ins().jump(slow_blk, &[]);
+                    terminated = true;
+                }
             }
             OpCode::Move { dst, src } => {
                 let v = read_local(builder, src);
@@ -8723,7 +8986,7 @@ fn emit_inlined_pure_callee(
                         None
                     };
                     let fact_entry = if !entries.is_empty() {
-                        callee_facts.get(&obj_v).copied().and_then(|fact| {
+                        lookup_fact(&callee_facts, obj_v, obj).and_then(|fact| {
                             entries
                                 .iter()
                                 .find(|e| e.shape == fact.shape)
@@ -8875,13 +9138,22 @@ fn emit_inlined_pure_callee(
                         let holder_check = builder.create_block();
                         match entry.receiver_kind {
                             crate::value::HeapKind::Object => {
-                                let (_recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
-                                    builder,
-                                    state,
-                                    obj_v,
-                                    slow_blk,
-                                    crate::gc::header::CellFlags::DICT_MODE.bits(),
-                                );
+                                let (recv_hdr, recv_shape) = if let Some(fact) =
+                                    lookup_fact(&callee_facts, obj_v, obj)
+                                {
+                                    let fs =
+                                        builder.ins().iconst(types::I32, i64::from(fact.shape.0));
+                                    (fact.hdr_ptr, fs)
+                                } else {
+                                    let (_recv_off, hdr, shape) = emit_arena_object_hdr(
+                                        builder,
+                                        state,
+                                        obj_v,
+                                        slow_blk,
+                                        crate::gc::header::CellFlags::DICT_MODE.bits(),
+                                    );
+                                    (hdr, shape)
+                                };
                                 let want_shape = if let Some(lp) = live_ic_ptr {
                                     builder.ins().load(
                                         types::I32,
@@ -9439,23 +9711,32 @@ fn emit_inlined_pure_callee(
                     terminated = true;
                 } else {
                     let obj_v = read_local(builder, obj);
-                    if let Some(fact) = callee_facts.get(&obj_v).copied()
+                    if let Some(fact) = lookup_fact(&callee_facts, obj_v, obj)
                         && let Some(entry) = entries.iter().find(|e| e.shape == fact.shape)
                     {
-                        let slot = emit_arena_slot_addr(
-                            builder,
-                            state,
-                            fact.cell_idx,
-                            fact.hdr_ptr,
-                            entry.slot,
-                            slow_blk,
-                        );
-                        let val = builder.ins().load(
-                            types::I64,
-                            MemFlagsData::trusted(),
-                            slot.hdr,
-                            slot.off,
-                        );
+                        let val = if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                            builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                fact.hdr_ptr,
+                                (16 + entry.slot * 8) as i32,
+                            )
+                        } else {
+                            let slot = emit_arena_slot_addr(
+                                builder,
+                                state,
+                                fact.cell_idx,
+                                fact.hdr_ptr,
+                                entry.slot,
+                                slow_blk,
+                            );
+                            builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                slot.hdr,
+                                slot.off,
+                            )
+                        };
                         state.bump_ic_hit(builder);
                         write_local(builder, dst, val);
                     } else {
@@ -9510,6 +9791,540 @@ fn emit_inlined_pure_callee(
                         let val = builder.block_params(priv_done)[0];
                         write_local(builder, dst, val);
                     }
+                }
+            }
+            OpCode::SetPrivate {
+                obj, val, ic_idx, ..
+            } => {
+                let entries = callee
+                    .ic_slot(ic_idx as usize)
+                    .map(|ic| ic.entries())
+                    .unwrap_or(&[]);
+                if entries.is_empty() {
+                    builder.ins().jump(slow_blk, &[]);
+                    terminated = true;
+                } else {
+                    let obj_v = read_local(builder, obj);
+                    let val_v = read_local(builder, val);
+                    if let Some(fact) = lookup_fact(&callee_facts, obj_v, obj)
+                        && let Some(entry) = entries.iter().find(|e| e.shape == fact.shape)
+                    {
+                        if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                val_v,
+                                fact.hdr_ptr,
+                                (16 + entry.slot * 8) as i32,
+                            );
+                            emit_arena_write_barrier(
+                                builder,
+                                state,
+                                fact.cell_idx,
+                                fact.hdr_ptr,
+                                val_v,
+                            );
+                        } else {
+                            let slot = emit_arena_slot_addr(
+                                builder,
+                                state,
+                                fact.cell_idx,
+                                fact.hdr_ptr,
+                                entry.slot,
+                                slow_blk,
+                            );
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), val_v, slot.hdr, slot.off);
+                            emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, val_v);
+                        }
+                        state.bump_ic_hit(builder);
+                    } else {
+                        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
+                            builder,
+                            state,
+                            obj_v,
+                            slow_blk,
+                            crate::gc::header::CellFlags::DICT_MODE.bits(),
+                        );
+                        let slot_len = builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted(),
+                            hdr_ptr,
+                            (16 + INLINE_PROP_SLOTS * 8) as i32,
+                        );
+                        let set_done = builder.create_block();
+                        for entry in entries {
+                            let shape_ok = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                actual_shape,
+                                i64::from(entry.shape.0 as i32),
+                            );
+                            let in_range = builder.ins().icmp_imm_s(
+                                IntCC::UnsignedGreaterThan,
+                                slot_len,
+                                i64::from(entry.slot),
+                            );
+                            let hit = builder.ins().band(shape_ok, in_range);
+                            let hit_b = builder.create_block();
+                            let next_b = builder.create_block();
+                            builder.ins().brif(hit, hit_b, &[], next_b, &[]);
+                            builder.switch_to_block(hit_b);
+                            let slot = emit_arena_slot_addr(
+                                builder, state, cell_off, hdr_ptr, entry.slot, slow_blk,
+                            );
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), val_v, slot.hdr, slot.off);
+                            emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, val_v);
+                            state.bump_ic_hit(builder);
+                            builder.ins().jump(set_done, &[]);
+                            builder.switch_to_block(next_b);
+                        }
+                        builder.ins().jump(slow_blk, &[]);
+                        builder.switch_to_block(set_done);
+                    }
+                }
+            }
+            OpCode::SetPropIc {
+                obj, val, ic_idx, ..
+            } => {
+                let entries = callee
+                    .ic_slot(ic_idx as usize)
+                    .map(|ic| ic.entries())
+                    .unwrap_or(&[]);
+                if entries.is_empty() {
+                    builder.ins().jump(slow_blk, &[]);
+                    terminated = true;
+                } else {
+                    let obj_v = read_local(builder, obj);
+                    let val_v = read_local(builder, val);
+                    let forbidden = crate::gc::header::CellFlags::DICT_MODE.bits()
+                        | crate::gc::header::CellFlags::IS_PROTOTYPE.bits()
+                        | crate::gc::header::CellFlags::FROZEN.bits();
+                    if let Some(fact) = lookup_fact(&callee_facts, obj_v, obj)
+                        && let Some(entry) = entries.iter().find(|e| e.shape == fact.shape)
+                    {
+                        if !fact.not_proto_frozen {
+                            let flags = builder.ins().load(
+                                types::I8,
+                                MemFlagsData::trusted(),
+                                fact.hdr_ptr,
+                                7,
+                            );
+                            let extra_bits = builder.ins().band_imm_s(
+                                flags,
+                                i64::from(
+                                    crate::gc::header::CellFlags::IS_PROTOTYPE.bits()
+                                        | crate::gc::header::CellFlags::FROZEN.bits(),
+                                ),
+                            );
+                            let ok = builder.ins().icmp_imm_s(IntCC::Equal, extra_bits, 0);
+                            let store_b = builder.create_block();
+                            builder.ins().brif(ok, store_b, &[], slow_blk, &[]);
+                            builder.switch_to_block(store_b);
+                        }
+                        if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                val_v,
+                                fact.hdr_ptr,
+                                (16 + entry.slot * 8) as i32,
+                            );
+                            emit_arena_write_barrier(
+                                builder,
+                                state,
+                                fact.cell_idx,
+                                fact.hdr_ptr,
+                                val_v,
+                            );
+                        } else {
+                            let slot = emit_arena_slot_addr(
+                                builder,
+                                state,
+                                fact.cell_idx,
+                                fact.hdr_ptr,
+                                entry.slot,
+                                slow_blk,
+                            );
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), val_v, slot.hdr, slot.off);
+                            emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, val_v);
+                        }
+                        state.bump_ic_hit(builder);
+                    } else {
+                        let (cell_off, hdr_ptr, actual_shape) =
+                            emit_arena_object_hdr(builder, state, obj_v, slow_blk, forbidden);
+                        let slot_len = builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted(),
+                            hdr_ptr,
+                            (16 + INLINE_PROP_SLOTS * 8) as i32,
+                        );
+                        let set_done = builder.create_block();
+                        for entry in entries {
+                            let shape_ok = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                actual_shape,
+                                i64::from(entry.shape.0 as i32),
+                            );
+                            let in_range = builder.ins().icmp_imm_s(
+                                IntCC::UnsignedGreaterThan,
+                                slot_len,
+                                i64::from(entry.slot),
+                            );
+                            let hit = builder.ins().band(shape_ok, in_range);
+                            let hit_b = builder.create_block();
+                            let next_b = builder.create_block();
+                            builder.ins().brif(hit, hit_b, &[], next_b, &[]);
+                            builder.switch_to_block(hit_b);
+                            let slot = emit_arena_slot_addr(
+                                builder, state, cell_off, hdr_ptr, entry.slot, slow_blk,
+                            );
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), val_v, slot.hdr, slot.off);
+                            emit_arena_write_barrier(builder, state, slot.cell, slot.hdr, val_v);
+                            state.bump_ic_hit(builder);
+                            builder.ins().jump(set_done, &[]);
+                            builder.switch_to_block(next_b);
+                        }
+                        builder.ins().jump(slow_blk, &[]);
+                        builder.switch_to_block(set_done);
+                    }
+                }
+            }
+            OpCode::GetSuperPropIc {
+                dst, home, ic_idx, ..
+            } => {
+                let entry_opt = callee
+                    .ic_slot(ic_idx as usize)
+                    .and_then(|ic| ic.proto_entry())
+                    .filter(|e| {
+                        e.getter.is_none()
+                            && e.receiver_kind == crate::value::HeapKind::Object
+                            && e.holder_slot
+                                .checked_mul(8)
+                                .and_then(|v| i32::try_from(v).ok())
+                                .is_some()
+                    });
+                let live_ic_addr = callee_view.live_proto_ic_addr(ic_idx);
+                if let (Some(entry), Some(live_addr)) = (entry_opt, live_ic_addr) {
+                    let home_v = read_local(builder, home);
+                    let lp = builder.ins().iconst(state.ptr_ty, live_addr as i64);
+                    let cell_ptr = builder.ins().load(
+                        state.ptr_ty,
+                        MemFlagsData::trusted(),
+                        lp,
+                        offset_of!(crate::ic::LiveProtoIc, cell_ptr) as i32,
+                    );
+                    let cur_ver =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                    let want_ver = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        lp,
+                        offset_of!(crate::ic::LiveProtoIc, expected_version) as i32,
+                    );
+                    let ver_ok = builder.ins().icmp(IntCC::Equal, cur_ver, want_ver);
+                    let recv_check = builder.create_block();
+                    builder.ins().brif(ver_ok, recv_check, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(recv_check);
+                    let (_home_off, home_hdr, home_shape) = emit_arena_object_hdr(
+                        builder,
+                        state,
+                        home_v,
+                        slow_blk,
+                        crate::gc::header::CellFlags::DICT_MODE.bits(),
+                    );
+                    let want_shape = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        lp,
+                        offset_of!(crate::ic::LiveProtoIc, receiver_shape) as i32,
+                    );
+                    let shape_ok = builder.ins().icmp(IntCC::Equal, home_shape, want_shape);
+                    let home_proto =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), home_hdr, 8);
+                    let live_want = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        lp,
+                        offset_of!(crate::ic::LiveProtoIc, expected_proto_idx) as i32,
+                    );
+                    let is_none = builder.ins().icmp_imm_s(
+                        IntCC::Equal,
+                        live_want,
+                        i64::from(FAST_META_NO_PROTO),
+                    );
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let want_proto = builder.ins().select(is_none, zero, live_want);
+                    let proto_ok = builder.ins().icmp(IntCC::Equal, home_proto, want_proto);
+                    let home_ok = builder.ins().band(shape_ok, proto_ok);
+                    let getter_check = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(home_ok, getter_check, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(getter_check);
+                    let live_gpid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        lp,
+                        offset_of!(crate::ic::LiveProtoIc, getter_proto_id) as i32,
+                    );
+                    let not_getter = builder.ins().icmp_imm_s(
+                        IntCC::Equal,
+                        live_gpid,
+                        i64::from(u32::MAX as i32),
+                    );
+                    let holder_idx_check = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(not_getter, holder_idx_check, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(holder_idx_check);
+                    let holder_off_i32 = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        lp,
+                        offset_of!(crate::ic::LiveProtoIc, holder_idx) as i32,
+                    );
+                    let arena_ok = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
+                    let holder_ok_off =
+                        builder.ins().icmp_imm_s(IntCC::NotEqual, holder_off_i32, 0);
+                    let holder_addr_ok = builder.ins().band(arena_ok, holder_ok_off);
+                    let holder_load = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(holder_addr_ok, holder_load, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(holder_load);
+                    let holder_hdr = emit_arena_hdr(builder, state, holder_off_i32);
+                    let holder_flags =
+                        builder
+                            .ins()
+                            .load(types::I8, MemFlagsData::trusted(), holder_hdr, 7);
+                    let dict_bit = builder.ins().band_imm_s(
+                        holder_flags,
+                        i64::from(crate::gc::header::CellFlags::DICT_MODE.bits()),
+                    );
+                    let not_dict = builder.ins().icmp_imm_s(IntCC::Equal, dict_bit, 0);
+                    let holder_len = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        holder_hdr,
+                        (16 + INLINE_PROP_SLOTS * 8) as i32,
+                    );
+                    let slot_val = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        lp,
+                        offset_of!(crate::ic::LiveProtoIc, holder_slot) as i32,
+                    );
+                    let slot_ok = builder
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThan, slot_val, holder_len);
+                    let holder_ok = builder.ins().band(not_dict, slot_ok);
+                    let holder_hit = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(holder_ok, holder_hit, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(holder_hit);
+                    let slot = emit_arena_slot_addr(
+                        builder,
+                        state,
+                        holder_off_i32,
+                        holder_hdr,
+                        entry.holder_slot,
+                        slow_blk,
+                    );
+                    let loaded_val =
+                        builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+                    state.bump_ic_hit(builder);
+                    write_local(builder, dst, loaded_val);
+                } else {
+                    builder.ins().jump(slow_blk, &[]);
+                    terminated = true;
+                }
+            }
+            OpCode::Call {
+                dst,
+                callee: callee_reg,
+                base,
+                argc,
+                call_ic_idx,
+            }
+            | OpCode::CallMethod {
+                dst,
+                callee: callee_reg,
+                base,
+                argc,
+                call_ic_idx,
+                ..
+            } => {
+                let this_reg_opt = match *op {
+                    OpCode::CallMethod { this_reg, .. } => Some(this_reg),
+                    _ => None,
+                };
+                let target_pid_opt =
+                    callee
+                        .call_ics
+                        .get(call_ic_idx as usize)
+                        .and_then(|ic| match ic.target {
+                            crate::ic::CallTarget::JsProto { proto_id } => Some(proto_id),
+                            _ => None,
+                        });
+                if inline_depth < MAX_INLINE_DEPTH
+                    && let Some(target_pid) = target_pid_opt
+                    && !visited_protos.contains(&target_pid)
+                    && let Some(nested_view) = (state.lookup_callee)(target_pid)
+                    && {
+                        visited_protos.push(target_pid);
+                        let ok = is_pure_inline_callee_inner(
+                            nested_view.proto,
+                            state.lookup_callee,
+                            inline_depth + 1,
+                            visited_protos,
+                        )
+                        .0;
+                        visited_protos.pop();
+                        ok
+                    }
+                {
+                    let nested_callee_v = read_local(builder, callee_reg);
+                    let (_fn_off, fn_hdr) = emit_arena_kind_hdr(
+                        builder,
+                        state,
+                        nested_callee_v,
+                        FUNCTION_HANDLE_PREFIX,
+                        slow_blk,
+                    );
+                    let actual_pid =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
+                    let fn_flags =
+                        builder
+                            .ins()
+                            .load(types::I8, MemFlagsData::trusted(), fn_hdr, 7);
+                    let direct_bit = builder
+                        .ins()
+                        .band_imm_s(fn_flags, i64::from(crate::heap::FN_FLAG_DIRECT.bits()));
+                    let is_direct = builder.ins().icmp_imm_s(IntCC::NotEqual, direct_bit, 0);
+                    let pid_ok =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, actual_pid, i64::from(target_pid));
+                    let fn_state = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        fn_hdr,
+                        FN_STATE_OFFSET,
+                    );
+                    let fn_realm_idx = builder
+                        .ins()
+                        .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
+                    let ctx_realm_idx = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        state.ctx_ptr,
+                        offset_of!(JitContext, realm_index) as i32,
+                    );
+                    let same_realm = builder
+                        .ins()
+                        .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
+                    let fn_ok = builder.ins().band(is_direct, pid_ok);
+                    let fn_ok = builder.ins().band(fn_ok, same_realm);
+                    let nested_body_blk = builder.create_block();
+                    let nested_done_blk = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(fn_ok, nested_body_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(nested_body_blk);
+                    let nested_ctx_off =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), fn_hdr, 12);
+                    let (nested_this_raw, nested_this_fact) = if let Some(t_reg) = this_reg_opt {
+                        let tv = read_local(builder, t_reg);
+                        let tf = lookup_fact(&callee_facts, tv, t_reg);
+                        (tv, tf)
+                    } else {
+                        (builder.ins().iconst(types::I64, TAG_UNDEFINED), None)
+                    };
+                    let nested_effective_this = if nested_view.proto.is_strict {
+                        nested_this_raw
+                    } else {
+                        let is_undef =
+                            builder
+                                .ins()
+                                .icmp_imm_s(IntCC::Equal, nested_this_raw, TAG_UNDEFINED);
+                        let is_null =
+                            builder
+                                .ins()
+                                .icmp_imm_s(IntCC::Equal, nested_this_raw, TAG_NULL);
+                        let is_nullish = builder.ins().bor(is_undef, is_null);
+                        let global_this_bits = builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            state.ctx_ptr,
+                            offset_of!(JitContext, global_this_bits) as i32,
+                        );
+                        let has_global = builder.ins().icmp_imm_s(
+                            IntCC::NotEqual,
+                            global_this_bits,
+                            TAG_UNDEFINED,
+                        );
+                        let coerce_this = builder.ins().band(is_nullish, has_global);
+                        builder
+                            .ins()
+                            .select(coerce_this, global_this_bits, nested_this_raw)
+                    };
+                    let mut nested_args = Vec::with_capacity(usize::from(argc));
+                    for i in 0..argc {
+                        nested_args.push(read_local(builder, base + i));
+                    }
+                    let mut nested_prefix = Vec::with_capacity(deopt_prefix.len() + 1);
+                    nested_prefix.extend_from_slice(deopt_prefix);
+                    nested_prefix.push(DeoptFrame {
+                        proto_id: callee_proto_id,
+                        resume_pc: pc as u32,
+                    });
+                    visited_protos.push(target_pid);
+                    emit_inlined_pure_callee_inner(
+                        builder,
+                        state,
+                        nested_view,
+                        target_pid,
+                        nested_effective_this,
+                        nested_this_fact,
+                        Some(nested_ctx_off),
+                        &nested_args,
+                        inline_depth + 1,
+                        visited_protos,
+                        &nested_prefix,
+                        slow_blk,
+                        nested_done_blk,
+                    );
+                    visited_protos.pop();
+                    builder.switch_to_block(nested_done_blk);
+                    let nested_res = builder.use_var(state.tmp_i64);
+                    write_local(builder, dst, nested_res);
+                } else {
+                    builder.ins().jump(slow_blk, &[]);
+                    terminated = true;
                 }
             }
             OpCode::Return { src } => {
@@ -9908,11 +10723,8 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, native_stack_limit) as i32,
     );
-    let probe_slot = builder.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        8,
-        3,
-    ));
+    let probe_slot =
+        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
     let cur_sp = builder.ins().stack_addr(state.ptr_ty, probe_slot, 0);
     let stack_ok = builder
         .ins()
@@ -10156,6 +10968,27 @@ fn emit_direct_call_sequence_ext(
         builder.ins().jump(copy_hdr, &[]);
         builder.switch_to_block(copy_done);
         builder.ins().jump(fill_hdr, &[]);
+    } else if static_argc_fits
+        && let Some(kc) = known_callee
+        && usize::from(kc.reg_count).saturating_sub(arg_vals.len()) <= 4
+    {
+        for (i, &arg_v) in arg_vals.iter().enumerate() {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                arg_v,
+                callee_regs_ptr,
+                (i * 8) as i32,
+            );
+        }
+        for i in arg_vals.len()..usize::from(kc.reg_count) {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                undef_v,
+                callee_regs_ptr,
+                (i * 8) as i32,
+            );
+        }
+        builder.ins().jump(fill_done, &[]);
     } else if !arg_vals.is_empty() && static_argc_fits {
         for (i, &arg_v) in arg_vals.iter().enumerate() {
             builder.ins().store(
@@ -10857,27 +11690,33 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, reg_base) as i32,
     );
-    let caller_cur_args_base = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, cur_args_base) as i32,
-    );
-    let caller_cur_argc = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, cur_argc) as i32,
-    );
-    let (child_cur_args_base, child_cur_argc) = if let Some(uargs_flag) = is_unescaped_args {
-        (
-            builder
-                .ins()
-                .select(uargs_flag, frame_end, caller_cur_args_base),
-            builder.ins().select(uargs_flag, argc_v32, caller_cur_argc),
-        )
+    let save_cur_args = !(callee_has_rest == Some(false)
+        && callee_unescaped_args == Some(false)
+        && known_callee.is_some_and(|p| p.arguments_reg.is_none()));
+    let saved_cur_args = if save_cur_args {
+        let base = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, cur_args_base) as i32,
+        );
+        let argc = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, cur_argc) as i32,
+        );
+        let (child_base, child_argc) = if let Some(uargs_flag) = is_unescaped_args {
+            (
+                builder.ins().select(uargs_flag, frame_end, base),
+                builder.ins().select(uargs_flag, argc_v32, argc),
+            )
+        } else {
+            (base, argc)
+        };
+        Some((base, argc, child_base, child_argc))
     } else {
-        (caller_cur_args_base, caller_cur_argc)
+        None
     };
     let caller_gics_ptr = builder.ins().load(
         state.ptr_ty,
@@ -10890,12 +11729,6 @@ fn emit_direct_call_sequence_ext(
         MemFlagsData::trusted(),
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_len) as i32,
-    );
-    let caller_osr_budget = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, baseline_osr_budget) as i32,
     );
 
     // Flush shared live registers into the shared `JitContext`.
@@ -10928,18 +11761,20 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, context_bits) as i32,
     );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        child_cur_args_base,
-        state.ctx_ptr,
-        offset_of!(JitContext, cur_args_base) as i32,
-    );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        child_cur_argc,
-        state.ctx_ptr,
-        offset_of!(JitContext, cur_argc) as i32,
-    );
+    if let Some((_, _, child_cur_args_base, child_cur_argc)) = saved_cur_args {
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            child_cur_args_base,
+            state.ctx_ptr,
+            offset_of!(JitContext, cur_args_base) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            child_cur_argc,
+            state.ctx_ptr,
+            offset_of!(JitContext, cur_argc) as i32,
+        );
+    }
     builder.ins().store(
         MemFlagsData::trusted(),
         effective_this,
@@ -10969,13 +11804,6 @@ fn emit_direct_call_sequence_ext(
         target_gics_len,
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_len) as i32,
-    );
-    let no_osr_budget = builder.ins().iconst(types::I64, -1i64);
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        no_osr_budget,
-        state.ctx_ptr,
-        offset_of!(JitContext, baseline_osr_budget) as i32,
     );
 
     // Count direct calls on the already-hot `DirectCallTarget` cache line.
@@ -11089,18 +11917,20 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, reg_base) as i32,
     );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        caller_cur_args_base,
-        state.ctx_ptr,
-        offset_of!(JitContext, cur_args_base) as i32,
-    );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        caller_cur_argc,
-        state.ctx_ptr,
-        offset_of!(JitContext, cur_argc) as i32,
-    );
+    if let Some((caller_cur_args_base, caller_cur_argc, _, _)) = saved_cur_args {
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_cur_args_base,
+            state.ctx_ptr,
+            offset_of!(JitContext, cur_args_base) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_cur_argc,
+            state.ctx_ptr,
+            offset_of!(JitContext, cur_argc) as i32,
+        );
+    }
     builder.ins().store(
         MemFlagsData::trusted(),
         caller_gics_ptr,
@@ -11112,12 +11942,6 @@ fn emit_direct_call_sequence_ext(
         caller_gics_len,
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_len) as i32,
-    );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        caller_osr_budget,
-        state.ctx_ptr,
-        offset_of!(JitContext, baseline_osr_budget) as i32,
     );
     // Recompute `regs_ptr` from the live `reg_stack_base_ptr` in case the callee grew `reg_stack`.
     let new_rs_base = builder.ins().load(
@@ -11227,18 +12051,20 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, reg_base) as i32,
     );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        caller_cur_args_base,
-        state.ctx_ptr,
-        offset_of!(JitContext, cur_args_base) as i32,
-    );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        caller_cur_argc,
-        state.ctx_ptr,
-        offset_of!(JitContext, cur_argc) as i32,
-    );
+    if let Some((caller_cur_args_base, caller_cur_argc, _, _)) = saved_cur_args {
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_cur_args_base,
+            state.ctx_ptr,
+            offset_of!(JitContext, cur_args_base) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_cur_argc,
+            state.ctx_ptr,
+            offset_of!(JitContext, cur_argc) as i32,
+        );
+    }
     builder.ins().store(
         MemFlagsData::trusted(),
         caller_gics_ptr,
@@ -11250,12 +12076,6 @@ fn emit_direct_call_sequence_ext(
         caller_gics_len,
         state.ctx_ptr,
         offset_of!(JitContext, global_ics_len) as i32,
-    );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        caller_osr_budget,
-        state.ctx_ptr,
-        offset_of!(JitContext, baseline_osr_budget) as i32,
     );
     // Keep `frames.len` and `reg_top` elevated while `jit_resume_child_in_place` runs
     // so `resume_direct_child_bailout` sees the child's `FRAME_JIT` record on top.
@@ -11374,7 +12194,9 @@ fn emit_get_prop(
                     || (!(state.is_large_fn && !state.optimize)
                         && e.getter_proto_id
                             .and_then(|pid| (state.lookup_callee)(pid))
-                            .is_some_and(|v| is_pure_inline_callee(v.proto)))
+                            .is_some_and(|v| {
+                                is_pure_inline_callee_with_lookup(v.proto, state.lookup_callee)
+                            }))
                     || e.getter_proto_id.is_some()
             };
             if eligible {
@@ -11396,7 +12218,9 @@ fn emit_get_prop(
                     || !e
                         .getter_proto_id
                         .and_then(|pid| (state.lookup_callee)(pid))
-                        .is_some_and(|v| is_pure_inline_callee(v.proto)))
+                        .is_some_and(|v| {
+                            is_pure_inline_callee_with_lookup(v.proto, state.lookup_callee)
+                        }))
         })
     };
     let proto_ic = if use_poly_proto {
@@ -11902,7 +12726,7 @@ fn emit_get_prop(
             .brif(cell_ok, recv_check, &[], slow_block, &[]);
 
         builder.switch_to_block(recv_check);
-        let (_recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
+        let (recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
             builder,
             state,
             obj_v,
@@ -11953,12 +12777,16 @@ fn emit_get_prop(
                 state.bump_ic_hit(builder);
                 builder.def_var(state.tmp_i64, fast_ret);
                 builder.ins().jump(done_block, &[]);
-            } else if entry.getter.is_some()
+            } else if let Some(getter_val) = entry.getter
                 && !(state.is_large_fn && !state.optimize)
                 && let Some(g_pid) = entry.getter_proto_id
                 && let Some(getter_view) = (state.lookup_callee)(g_pid)
-                && is_pure_inline_callee(getter_view.proto)
+                && is_pure_inline_callee_with_lookup(getter_view.proto, state.lookup_callee)
             {
+                let callee_v = builder
+                    .ins()
+                    .iconst(types::I64, getter_val.to_bits() as i64);
+                let g_ctx_off = emit_inline_callee_ctx_off(builder, state, callee_v, slow_block);
                 state.bump_ic_hit(builder);
                 emit_inlined_pure_callee(
                     builder,
@@ -11967,6 +12795,13 @@ fn emit_get_prop(
                     g_pid,
                     pc,
                     obj_v,
+                    Some(KnownObjFact {
+                        shape: entry.receiver_shape,
+                        cell_idx: recv_off,
+                        hdr_ptr: recv_hdr,
+                        not_proto_frozen: false,
+                    }),
+                    Some(g_ctx_off),
                     &[],
                     slow_block,
                     done_block,
@@ -12119,7 +12954,7 @@ fn emit_get_prop(
                     && !(state.is_large_fn && !state.optimize)
                     && let Some(g_pid) = e.getter_proto_id
                     && let Some(view) = (state.lookup_callee)(g_pid)
-                    && is_pure_inline_callee(view.proto)
+                    && is_pure_inline_callee_with_lookup(view.proto, state.lookup_callee)
                 {
                     Some((g_pid, view))
                 } else {
@@ -12149,6 +12984,13 @@ fn emit_get_prop(
                 let g_ok_blk = builder.create_block();
                 builder.ins().brif(gpid_ok, g_ok_blk, &[], slow_block, &[]);
                 builder.switch_to_block(g_ok_blk);
+                let live_gbits = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    lp,
+                    offset_of!(crate::ic::LiveProtoIc, getter_bits) as i32,
+                );
+                let g_ctx_off = emit_inline_callee_ctx_off(builder, state, live_gbits, slow_block);
                 state.bump_ic_hit(builder);
                 emit_inlined_pure_callee(
                     builder,
@@ -12157,6 +12999,8 @@ fn emit_get_prop(
                     g_pid,
                     pc,
                     obj_v,
+                    None,
+                    Some(g_ctx_off),
                     &[],
                     slow_block,
                     done_block,
@@ -12459,15 +13303,22 @@ fn emit_get_prop(
             && entry.getter.is_none();
 
         // 2. Receiver shape/kind/proto guard.
+        let mut mono_recv_fact: Option<KnownObjFact> = None;
         match entry.receiver_kind {
             crate::value::HeapKind::Object => {
-                let (_recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
+                let (recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
                     builder,
                     state,
                     obj_v,
                     slow_block,
                     crate::gc::header::CellFlags::DICT_MODE.bits(),
                 );
+                mono_recv_fact = Some(KnownObjFact {
+                    shape: entry.receiver_shape,
+                    cell_idx: recv_off,
+                    hdr_ptr: recv_hdr,
+                    not_proto_frozen: false,
+                });
                 let want_shape = if let Some(lp) = live_ic_ptr {
                     builder.ins().load(
                         types::I32,
@@ -12778,7 +13629,7 @@ fn emit_get_prop(
             && !(state.is_large_fn && !state.optimize)
             && let Some(g_pid) = entry.getter_proto_id
             && let Some(getter_view) = (state.lookup_callee)(g_pid)
-            && is_pure_inline_callee(getter_view.proto)
+            && is_pure_inline_callee_with_lookup(getter_view.proto, state.lookup_callee)
         {
             if let Some(lp) = live_ic_ptr {
                 let live_gpid = builder.ins().load(
@@ -12796,6 +13647,19 @@ fn emit_get_prop(
                     .brif(gpid_ok, getter_ok_blk, &[], slow_block, &[]);
                 builder.switch_to_block(getter_ok_blk);
             }
+            let g_bits = if let Some(lp) = live_ic_ptr {
+                builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    lp,
+                    offset_of!(crate::ic::LiveProtoIc, getter_bits) as i32,
+                )
+            } else {
+                builder
+                    .ins()
+                    .iconst(types::I64, entry.getter.map_or(0, |v| v.to_bits() as i64))
+            };
+            let g_ctx_off = emit_inline_callee_ctx_off(builder, state, g_bits, slow_block);
             state.bump_ic_hit(builder);
             emit_inlined_pure_callee(
                 builder,
@@ -12804,6 +13668,8 @@ fn emit_get_prop(
                 g_pid,
                 pc,
                 obj_v,
+                mono_recv_fact,
+                Some(g_ctx_off),
                 &[],
                 slow_block,
                 done_block,
@@ -13861,7 +14727,7 @@ fn emit_set_prop(
             .brif(cell_ok, recv_check, &[], slow_block, &[]);
 
         builder.switch_to_block(recv_check);
-        let (_recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
+        let (recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
             builder,
             state,
             obj_v,
@@ -13887,21 +14753,51 @@ fn emit_set_prop(
             builder.ins().brif(match_ok, hit_blk, &[], next_blk, &[]);
 
             builder.switch_to_block(hit_blk);
-            let callee_v = builder
-                .ins()
-                .iconst(types::I64, entry.setter.to_bits() as i64);
-            emit_direct_call_sequence(
-                builder,
-                state,
-                pc,
-                callee_v,
-                obj_v,
-                &[val_v],
-                entry.setter_proto_id,
-                true,
-                slow_block,
-                done_block,
-            )?;
+            if !(state.is_large_fn && !state.optimize)
+                && let Some(s_pid) = entry.setter_proto_id
+                && let Some(setter_view) = (state.lookup_callee)(s_pid)
+                && is_pure_inline_callee_with_lookup(setter_view.proto, state.lookup_callee)
+            {
+                let callee_v = builder
+                    .ins()
+                    .iconst(types::I64, entry.setter.to_bits() as i64);
+                let s_ctx_off = emit_inline_callee_ctx_off(builder, state, callee_v, slow_block);
+                state.bump_ic_hit(builder);
+                emit_inlined_pure_callee(
+                    builder,
+                    state,
+                    setter_view,
+                    s_pid,
+                    pc,
+                    obj_v,
+                    Some(KnownObjFact {
+                        shape: entry.receiver_shape,
+                        cell_idx: recv_off,
+                        hdr_ptr: recv_hdr,
+                        not_proto_frozen: false,
+                    }),
+                    Some(s_ctx_off),
+                    &[val_v],
+                    slow_block,
+                    done_block,
+                );
+            } else {
+                let callee_v = builder
+                    .ins()
+                    .iconst(types::I64, entry.setter.to_bits() as i64);
+                emit_direct_call_sequence(
+                    builder,
+                    state,
+                    pc,
+                    callee_v,
+                    obj_v,
+                    &[val_v],
+                    entry.setter_proto_id,
+                    true,
+                    slow_block,
+                    done_block,
+                )?;
+            }
 
             builder.switch_to_block(next_blk);
         }
@@ -17428,7 +18324,7 @@ fn emit_call(
     if !(state.is_large_fn && !state.optimize)
         && let Some(target_proto_id) = expected_proto_id
         && let Some(callee_view) = (state.lookup_callee)(target_proto_id)
-        && is_pure_inline_callee(callee_view.proto)
+        && is_pure_inline_callee_with_lookup(callee_view.proto, state.lookup_callee)
     {
         let slow_blk = builder.create_block();
         let done_blk = builder.create_block();
@@ -17471,6 +18367,9 @@ fn emit_call(
         builder.ins().brif(fn_ok, body_blk, &[], slow_blk, &[]);
 
         builder.switch_to_block(body_blk);
+        let callee_ctx_off = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), fn_hdr, 12);
         let effective_this = if callee_view.proto.is_strict {
             this_v
         } else {
@@ -17492,6 +18391,7 @@ fn emit_call(
             let coerce_this = builder.ins().band(is_nullish, has_global);
             builder.ins().select(coerce_this, global_this_bits, this_v)
         };
+        let this_fact = state.get_shape_fact(this_v);
         emit_inlined_pure_callee(
             builder,
             state,
@@ -17499,6 +18399,8 @@ fn emit_call(
             target_proto_id,
             pc,
             effective_this,
+            this_fact,
+            Some(callee_ctx_off),
             &arg_vals,
             slow_blk,
             done_blk,
@@ -17831,6 +18733,31 @@ fn emit_call(
                 builder
                     .ins()
                     .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
+            let fn_flags = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), fn_hdr, 7);
+            let direct_bit = builder
+                .ins()
+                .band_imm_s(fn_flags, i64::from(crate::heap::FN_FLAG_DIRECT.bits()));
+            let is_direct = builder.ins().icmp_imm_s(IntCC::NotEqual, direct_bit, 0);
+            let fn_state =
+                builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), fn_hdr, FN_STATE_OFFSET);
+            let fn_realm_idx = builder
+                .ins()
+                .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
+            let ctx_realm_idx = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, realm_index) as i32,
+            );
+            let same_realm = builder
+                .ins()
+                .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
+            let poly_inline_ok = builder.ins().band(is_direct, same_realm);
+            let this_fact = state.get_shape_fact(this_v);
             for &target_pid in &targets[..usize::from(len)] {
                 let hit_blk = builder.create_block();
                 let next_blk = builder.create_block();
@@ -17840,18 +18767,69 @@ fn emit_call(
                         .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(target_pid));
                 builder.ins().brif(pid_eq, hit_blk, &[], next_blk, &[]);
                 builder.switch_to_block(hit_blk);
-                emit_direct_call_sequence(
-                    builder,
-                    state,
-                    pc,
-                    callee_v,
-                    this_v,
-                    &arg_vals,
-                    Some(target_pid),
-                    false,
-                    slow_blk,
-                    done_blk,
-                )?;
+                if !(state.is_large_fn && !state.optimize)
+                    && let Some(callee_view) = (state.lookup_callee)(target_pid)
+                    && is_pure_inline_callee_with_lookup(callee_view.proto, state.lookup_callee)
+                {
+                    let inline_blk = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(poly_inline_ok, inline_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(inline_blk);
+                    let callee_ctx_off =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), fn_hdr, 12);
+                    let effective_this = if callee_view.proto.is_strict {
+                        this_v
+                    } else {
+                        let is_undef =
+                            builder
+                                .ins()
+                                .icmp_imm_s(IntCC::Equal, this_v, TAG_UNDEFINED);
+                        let is_null = builder.ins().icmp_imm_s(IntCC::Equal, this_v, TAG_NULL);
+                        let is_nullish = builder.ins().bor(is_undef, is_null);
+                        let global_this_bits = builder.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            state.ctx_ptr,
+                            offset_of!(JitContext, global_this_bits) as i32,
+                        );
+                        let has_global = builder.ins().icmp_imm_s(
+                            IntCC::NotEqual,
+                            global_this_bits,
+                            TAG_UNDEFINED,
+                        );
+                        let coerce_this = builder.ins().band(is_nullish, has_global);
+                        builder.ins().select(coerce_this, global_this_bits, this_v)
+                    };
+                    emit_inlined_pure_callee(
+                        builder,
+                        state,
+                        callee_view,
+                        target_pid,
+                        pc,
+                        effective_this,
+                        this_fact,
+                        Some(callee_ctx_off),
+                        &arg_vals,
+                        slow_blk,
+                        done_blk,
+                    );
+                } else {
+                    emit_direct_call_sequence(
+                        builder,
+                        state,
+                        pc,
+                        callee_v,
+                        this_v,
+                        &arg_vals,
+                        Some(target_pid),
+                        false,
+                        slow_blk,
+                        done_blk,
+                    )?;
+                }
                 builder.switch_to_block(next_blk);
             }
             builder.ins().jump(slow_blk, &[]);
@@ -20128,6 +21106,7 @@ mod tests {
             reg_stack_base_ptr,
             reg_top_ptr,
             reg_stack_cap,
+            native_stack_limit: 0,
             global_this_bits,
             vm_frames_depth: vm.frames.len() as u32,
             context_bits: 0,
@@ -20603,6 +21582,7 @@ mod tests {
             reg_stack_base_ptr,
             reg_top_ptr,
             reg_stack_cap,
+            native_stack_limit: 0,
             global_this_bits,
             vm_frames_depth: vm.frames.len() as u32,
             context_bits: 0,

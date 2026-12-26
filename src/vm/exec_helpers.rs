@@ -5109,6 +5109,52 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    fn collect_direct_callee_protos(
+        proto: &crate::bytecode::FunctionProto,
+        live_proto_ics: &[crate::ic::LiveProtoIc],
+        depth: u8,
+        out: &mut Vec<(u32, u8)>,
+    ) {
+        let next_depth = depth + 1;
+        for call_ic in &proto.call_ics {
+            match call_ic.target {
+                crate::ic::CallTarget::JsProto { proto_id } => out.push((proto_id, next_depth)),
+                crate::ic::CallTarget::PolyJs { targets, len } => {
+                    for &proto_id in &targets[..usize::from(len)] {
+                        out.push((proto_id, next_depth));
+                    }
+                }
+                crate::ic::CallTarget::BoundFn {
+                    target_proto_id, ..
+                } => out.push((target_proto_id, next_depth)),
+                _ => {}
+            }
+        }
+        for slot in proto.ics_slice() {
+            if let Some(full) = slot.as_full() {
+                for entry in full.proto_entries()[..full.proto_count()].iter().flatten() {
+                    if let Some(g_pid) = entry.getter_proto_id {
+                        out.push((g_pid, next_depth));
+                    }
+                }
+                for entry in full.setter_entries()[..full.setter_count()]
+                    .iter()
+                    .flatten()
+                {
+                    if let Some(s_pid) = entry.setter_proto_id {
+                        out.push((s_pid, next_depth));
+                    }
+                }
+            }
+        }
+        for live in live_proto_ics {
+            if live.getter_proto_id != u32::MAX {
+                out.push((live.getter_proto_id, next_depth));
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
     fn enqueue_bg_compile_inner(
         &mut self,
         kind: crate::jit::bg::BgJobKind,
@@ -5160,66 +5206,35 @@ impl Vm {
         let Some(main_proto) = self.protos.get(main_pid as usize) else {
             return;
         };
+        const MAX_BG_CALLEE_DEPTH: u8 = 3;
+        const MAX_BG_CALLEE_SNAPSHOTS: usize = 16;
         let main_live_proto_ics_base = Self::proto_live_ics_base(main_proto);
         let main_live_proto_ics_len = main_proto.live_proto_ics.len();
         let main = main_proto.snapshot_for_bg_jit();
+        let mut worklist: Vec<(u32, u8)> = Vec::new();
+        Self::collect_direct_callee_protos(&main, &main_proto.live_proto_ics, 0, &mut worklist);
         let mut callees: crate::fxhash::FxHashMap<
             u32,
             (crate::bytecode::FunctionProto, u32, usize, usize),
         > = crate::fxhash::FxHashMap::default();
-        for call_ic in &main.call_ics {
-            match call_ic.target {
-                crate::ic::CallTarget::JsProto { proto_id } => {
-                    if let std::collections::hash_map::Entry::Vacant(e) = callees.entry(proto_id) {
-                        self.ensure_proto_ics_fresh(proto_id);
-                        if let Some(cp) = self.protos.get(proto_id as usize) {
-                            e.insert((
-                                cp.snapshot_for_bg_jit(),
-                                self.proto_gen(proto_id),
-                                Self::proto_live_ics_base(cp),
-                                cp.live_proto_ics.len(),
-                            ));
-                        }
-                    }
-                }
-                crate::ic::CallTarget::PolyJs { targets, len } => {
-                    for &proto_id in &targets[..usize::from(len)] {
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            callees.entry(proto_id)
-                        {
-                            self.ensure_proto_ics_fresh(proto_id);
-                            if let Some(cp) = self.protos.get(proto_id as usize) {
-                                e.insert((
-                                    cp.snapshot_for_bg_jit(),
-                                    self.proto_gen(proto_id),
-                                    Self::proto_live_ics_base(cp),
-                                    cp.live_proto_ics.len(),
-                                ));
-                            }
-                        }
-                    }
-                }
-                _ => {}
+        let mut head = 0usize;
+        while head < worklist.len() && callees.len() < MAX_BG_CALLEE_SNAPSHOTS {
+            let (pid, depth) = worklist[head];
+            head += 1;
+            if pid == main_pid || callees.contains_key(&pid) {
+                continue;
             }
-        }
-        for prop_ic in main.ics_slice() {
-            if let Some(proto_entry) = prop_ic.proto_entry()
-                && let Some(g_pid) = proto_entry.getter_proto_id
-                && !callees.contains_key(&g_pid)
-            {
-                self.ensure_proto_ics_fresh(g_pid);
-                if let Some(gp) = self.protos.get(g_pid as usize) {
-                    callees.insert(
-                        g_pid,
-                        (
-                            gp.snapshot_for_bg_jit(),
-                            self.proto_gen(g_pid),
-                            Self::proto_live_ics_base(gp),
-                            gp.live_proto_ics.len(),
-                        ),
-                    );
-                }
+            self.ensure_proto_ics_fresh(pid);
+            let Some(cp) = self.protos.get(pid as usize).filter(|p| !p.is_dead()) else {
+                continue;
+            };
+            let snap = cp.snapshot_for_bg_jit();
+            let live_base = Self::proto_live_ics_base(cp);
+            let live_len = cp.live_proto_ics.len();
+            if depth < MAX_BG_CALLEE_DEPTH {
+                Self::collect_direct_callee_protos(&snap, &cp.live_proto_ics, depth, &mut worklist);
             }
+            callees.insert(pid, (snap, self.proto_gen(pid), live_base, live_len));
         }
         let mut handles = Vec::new();
         main.collect_ic_handles(&mut handles);

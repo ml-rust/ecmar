@@ -2992,6 +2992,9 @@ pub(crate) extern "C" fn jit_call(
                 }
             }
             let prev_reentry = vm.set_jit_reentry_caller("call_value");
+            let callee_epoch_before = is_js_fn_proto
+                .and_then(|cpid| vm.protos.get(cpid as usize))
+                .map_or(0, |p| p.ic_epoch);
             let res = match call_compiled(vm, callee, this_val, args) {
                 Some(r) => {
                     if !is_native_classified {
@@ -3026,6 +3029,15 @@ pub(crate) extern "C" fn jit_call(
                     }
                 }
             };
+            if let Some(cpid) = is_js_fn_proto
+                && vm
+                    .protos
+                    .get(cpid as usize)
+                    .is_some_and(|p| p.ic_epoch != callee_epoch_before)
+                && let Some(caller_p) = vm.protos.get_mut(proto_id as usize)
+            {
+                caller_p.ic_epoch = caller_p.ic_epoch.wrapping_add(1);
+            }
             vm.restore_jit_reentry_caller(prev_reentry);
             vm.restore_roots(saved_roots);
             // SAFETY: `ctx` remains valid after call returns; update remaining fuel.
