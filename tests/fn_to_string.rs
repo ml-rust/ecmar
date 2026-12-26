@@ -86,3 +86,24 @@ fn to_string_dynamic_function() {
         "function anonymous(a,b\n) {\nreturn a + b\n}"
     );
 }
+
+#[test]
+fn to_string_native_fn_digit_and_invalid_names() {
+    let check = |name: &str, expected: &str| {
+        let src = format!(
+            "var f = Math.max; Object.defineProperty(f, 'name', {{ value: {name:?} }}); Function.prototype.toString.call(f);"
+        );
+        assert_eq!(eval_str(&src), expected, "name = {name:?}");
+    };
+    check("0", "function 0() { [native code] }");
+    check("42", "function 42() { [native code] }");
+    check("0foo", "function 0foo() { [native code] }");
+    check("get 0", "function get 0() { [native code] }");
+    check("set 0", "function set 0() { [native code] }");
+    check("", "function () { [native code] }");
+    check("get ", "function () { [native code] }");
+    check("a\nb", "function () { [native code] }");
+    check("a()b", "function () { [native code] }");
+    check("a{}b", "function () { [native code] }");
+    check("[Symbol.iterator]", "function () { [native code] }");
+}

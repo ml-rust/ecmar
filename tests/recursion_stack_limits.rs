@@ -32,10 +32,7 @@ const CASES: &[(&str, &str)] = &[
         "regexp",
         "function f(n) { return 'a'.replace(/a/, function() { return f(n + 1); }); } f(0);",
     ),
-    (
-        "getter",
-        "var o = { get x() { return o.x; } }; o.x;",
-    ),
+    ("getter", "var o = { get x() { return o.x; } }; o.x;"),
 ];
 
 fn is_catchable_stack_error(err: &EcmaError) -> bool {

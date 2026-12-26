@@ -1398,12 +1398,10 @@ fn dense_array_slot(vm: &Vm, h: Handle, idx: usize) -> Option<JsValue> {
 #[inline]
 fn read_array_hole(vm: &mut Vm, this: JsValue, idx: usize) -> EcmaResult<Option<JsValue>> {
     let idx_val = JsValue::from_int(idx as i32);
-    if !vm.has_property(this, idx_val) {
+    if !has_property_mop(vm, this, idx_val)? {
         return Ok(None);
     }
-    let key = idx.to_string();
-    vm.get_proto_property(vm.array_proto(), this, &key)
-        .map(Some)
+    vm.get_index(this, idx_val).map(Some)
 }
 
 fn require_object_like(this: JsValue) -> EcmaResult<()> {
@@ -1603,59 +1601,83 @@ fn to_length(vm: &mut Vm, this: JsValue) -> EcmaResult<usize> {
 }
 
 fn has_array_like_index_checked(vm: &mut Vm, this: JsValue, idx: usize) -> EcmaResult<bool> {
-    if let Some(h) = this.as_handle()
-        && h.kind() == HeapKind::Proxy
-    {
-        let key_str = idx.to_string();
-        let key_val = vm.heap.alloc_string(&key_str)?;
-        return crate::builtins::proxy::proxy_has(vm, h, key_val);
+    if let Some(s) = vm.heap.as_str(this) {
+        return Ok(idx < s.encode_utf16().count());
     }
-    Ok(has_array_like_index(vm, this, idx))
+    if let Some(h) = this.as_handle() {
+        if h.kind() == HeapKind::Proxy {
+            let mut buf = [0u8; 20];
+            let key_str = format_usize_stack(idx, &mut buf);
+            let key_val = vm.heap.alloc_string(key_str)?;
+            return crate::builtins::proxy::proxy_has(vm, h, key_val);
+        }
+        if h.kind() == HeapKind::Array
+            && vm
+                .heap
+                .array(h)
+                .is_some_and(|a| idx < a.len() && !a[idx].is_empty())
+        {
+            return Ok(true);
+        }
+        if let Some(ta) = vm.heap.typed_array(h) {
+            let detached = vm.heap.array_buffer(ta.buffer).is_some_and(|b| b.detached);
+            if detached || (!ta.auto_length && idx >= ta.length) {
+                return Ok(false);
+            }
+            let width = ta.kind.byte_width();
+            let Some(bytes) = vm.heap.buffer_bytes(ta.buffer) else {
+                return Ok(false);
+            };
+            if !ta.auto_length {
+                let Some(ta_end) = ta.byte_offset.checked_add(ta.length.saturating_mul(width))
+                else {
+                    return Ok(false);
+                };
+                if ta_end > bytes.len() {
+                    return Ok(false);
+                }
+            }
+            let Some(end) = ta
+                .byte_offset
+                .checked_add(idx.saturating_mul(width))
+                .and_then(|s| s.checked_add(width))
+            else {
+                return Ok(false);
+            };
+            return Ok(end <= bytes.len());
+        }
+        let mut buf = [0u8; 20];
+        let key_str = format_usize_stack(idx, &mut buf);
+        if vm.array_props_len > 0
+            && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
+            && vm
+                .heap
+                .get_property_descriptor(bag, key_str, &vm.shapes)
+                .is_some()
+        {
+            return Ok(true);
+        }
+        if let Some(proxy_h) = vm.find_proto_proxy_for_has(h, key_str) {
+            let key_val = vm.heap.alloc_string(key_str)?;
+            return crate::builtins::proxy::proxy_has(vm, proxy_h, key_val);
+        }
+    }
+    Ok(vm.has_property(this, Vm::number_to_value(idx as f64)))
 }
 
-fn has_array_like_index(vm: &Vm, this: JsValue, idx: usize) -> bool {
-    if let Some(s) = vm.heap.as_str(this) {
-        return idx < s.encode_utf16().count();
+#[inline]
+fn format_usize_stack(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    if n == 0 {
+        buf[19] = b'0';
+        return std::str::from_utf8(&buf[19..]).unwrap_or("0");
     }
-    if let Some(h) = this.as_handle()
-        && let Some(ta) = vm.heap.typed_array(h)
-    {
-        let detached = vm.heap.array_buffer(ta.buffer).is_some_and(|b| b.detached);
-        if detached || (!ta.auto_length && idx >= ta.length) {
-            return false;
-        }
-        let width = ta.kind.byte_width();
-        let Some(bytes) = vm.heap.buffer_bytes(ta.buffer) else {
-            return false;
-        };
-        if !ta.auto_length {
-            let Some(ta_end) = ta.byte_offset.checked_add(ta.length.saturating_mul(width)) else {
-                return false;
-            };
-            if ta_end > bytes.len() {
-                return false;
-            }
-        }
-        let Some(end) = ta
-            .byte_offset
-            .checked_add(idx.saturating_mul(width))
-            .and_then(|s| s.checked_add(width))
-        else {
-            return false;
-        };
-        return end <= bytes.len();
+    let mut i = 20;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
     }
-    if let Some(h) = this.as_handle()
-        && vm.array_props_len > 0
-        && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h)
-        && vm
-            .heap
-            .get_property_descriptor(bag, &idx.to_string(), &vm.shapes)
-            .is_some()
-    {
-        return true;
-    }
-    vm.has_property(this, Vm::number_to_value(idx as f64))
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
 fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) -> EcmaResult<()> {
@@ -2400,7 +2422,7 @@ fn arr_map_slow(
                 if i & 0x3FF == 0 {
                     vm.check_stop_signal()?;
                 }
-                if !has_array_like_index(vm, this, i) {
+                if !has_array_like_index_checked(vm, this, i)? {
                     continue;
                 }
                 let key = Vm::number_to_value(i as f64);
@@ -2422,7 +2444,7 @@ fn arr_map_slow(
             if i & 0x3FF == 0 {
                 vm.check_stop_signal()?;
             }
-            if !has_array_like_index(vm, this, i) {
+            if !has_array_like_index_checked(vm, this, i)? {
                 continue;
             }
             let key = Vm::number_to_value(i as f64);
@@ -2555,7 +2577,7 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 if i & 0x3FF == 0 {
                     vm.check_stop_signal()?;
                 }
-                if !has_array_like_index(vm, this, i) {
+                if !has_array_like_index_checked(vm, this, i)? {
                     continue;
                 }
                 let key = Vm::number_to_value(i as f64);
@@ -2576,7 +2598,7 @@ fn arr_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             if i & 0x3FF == 0 {
                 vm.check_stop_signal()?;
             }
-            if !has_array_like_index(vm, this, i) {
+            if !has_array_like_index_checked(vm, this, i)? {
                 continue;
             }
             let key = Vm::number_to_value(i as f64);
@@ -2686,7 +2708,7 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 if i & 0x3FF == 0 {
                     vm.check_stop_signal()?;
                 }
-                if has_array_like_index(vm, this, i) {
+                if has_array_like_index_checked(vm, this, i)? {
                     let key = Vm::number_to_value(i as f64);
                     let first = vm.get_index(this, key)?;
                     found = Some((i, first));
@@ -2706,7 +2728,7 @@ fn arr_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             if (i - start) & 0x3FF == 0 {
                 vm.check_stop_signal()?;
             }
-            if !has_array_like_index(vm, this, i) {
+            if !has_array_like_index_checked(vm, this, i)? {
                 continue;
             }
             let key = Vm::number_to_value(i as f64);
@@ -2800,7 +2822,7 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
                 if iters & 0x3FF == 0 {
                     vm.check_stop_signal()?;
                 }
-                if has_array_like_index(vm, this, i) {
+                if has_array_like_index_checked(vm, this, i)? {
                     let key = Vm::number_to_value(i as f64);
                     let last = vm.get_index(this, key)?;
                     found = Some((i, last));
@@ -2820,7 +2842,7 @@ fn arr_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             if iters & 0x3FF == 0 {
                 vm.check_stop_signal()?;
             }
-            if !has_array_like_index(vm, this, i) {
+            if !has_array_like_index_checked(vm, this, i)? {
                 continue;
             }
             let key = Vm::number_to_value(i as f64);
@@ -2898,7 +2920,7 @@ fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             if i & 0x3FF == 0 {
                 vm.check_stop_signal()?;
             }
-            if !has_array_like_index(vm, this, i) {
+            if !has_array_like_index_checked(vm, this, i)? {
                 continue;
             }
             let key = Vm::number_to_value(i as f64);
@@ -3213,7 +3235,7 @@ fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         if (i - start) & 0x3FF == 0 {
             vm.check_stop_signal()?;
         }
-        if has_array_like_index(vm, this, i) {
+        if has_array_like_index_checked(vm, this, i)? {
             let key = Vm::number_to_value(i as f64);
             let elem = vm.get_index(this, key)?;
             if vm.strict_eq(elem, needle) {
@@ -3299,7 +3321,7 @@ fn arr_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         if iters & 0x3FF == 0 {
             vm.check_stop_signal()?;
         }
-        if has_array_like_index(vm, this, i) {
+        if has_array_like_index_checked(vm, this, i)? {
             let key = Vm::number_to_value(i as f64);
             let elem = vm.get_index(this, key)?;
             if vm.strict_eq(elem, needle) {
@@ -3591,7 +3613,7 @@ fn arr_some(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             if i & 0x3FF == 0 {
                 vm.check_stop_signal()?;
             }
-            if !has_array_like_index(vm, this, i) {
+            if !has_array_like_index_checked(vm, this, i)? {
                 continue;
             }
             let key = Vm::number_to_value(i as f64);
@@ -3673,7 +3695,7 @@ fn arr_every(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             if i & 0x3FF == 0 {
                 vm.check_stop_signal()?;
             }
-            if !has_array_like_index(vm, this, i) {
+            if !has_array_like_index_checked(vm, this, i)? {
                 continue;
             }
             let key = Vm::number_to_value(i as f64);
@@ -4844,18 +4866,13 @@ fn arr_copy_within(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     } else {
         (start, target, false)
     };
-    let proxy_h = this.as_handle().filter(|h| h.kind() == HeapKind::Proxy);
     for iters in 0..count {
         if iters & 0x3FF == 0 {
             vm.check_stop_signal()?;
         }
         let from_key = Vm::number_to_value(from as f64);
         let to_key = Vm::number_to_value(to as f64);
-        let from_present = if let Some(h) = proxy_h {
-            crate::builtins::proxy_has(vm, h, from_key)?
-        } else {
-            vm.has_property(this, from_key)
-        };
+        let from_present = has_array_like_index_checked(vm, this, from)?;
         if from_present {
             let from_val = vm.get_index(this, from_key)?;
             vm.set_index_strict(this, to_key, from_val)?;

@@ -45,7 +45,7 @@ fn run_with_config(cfg: VmConfig) -> EcmaResult<(f64, ecmar::JitDetailStatsSnaps
 #[test]
 fn short_f0_baseline_code_size() -> EcmaResult<()> {
     let (_sum, snap) = run_with_config(VmConfig {
-        sync_jit: false,
+        sync_jit: true,
         baseline_threshold: 2,
         hot_threshold: 10_000_000,
         jit_loop_free_threshold: 10_000_000,

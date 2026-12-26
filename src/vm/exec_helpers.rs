@@ -4914,6 +4914,15 @@ impl Vm {
 
     #[cfg(feature = "jit")]
     #[inline]
+    pub(crate) fn is_proto_no_room(&self, proto_id: u32) -> bool {
+        self.jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch))
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
     pub(crate) fn check_jit_code_room(&mut self, estimate: usize) -> bool {
         if self.jit_code_has_room(estimate) {
             return true;
@@ -4992,6 +5001,8 @@ impl Vm {
                 },
             );
             self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+        } else {
+            self.mark_proto_no_room(key.0);
         }
     }
 
@@ -5028,6 +5039,8 @@ impl Vm {
                 },
             );
             self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
+        } else {
+            self.mark_proto_no_room(key.0);
         }
     }
 
@@ -5079,6 +5092,9 @@ impl Vm {
                 entry_pc,
                 boxed_key,
             } => {
+                if self.is_proto_no_room(*proto_id) {
+                    return true;
+                }
                 let entry = match boxed_key {
                     Some(boxed) => self
                         .osr_boxed_cache
@@ -5798,10 +5814,11 @@ impl Vm {
             {
                 return OsrOutcome::Skip;
             }
-            let no_room_this_epoch = self
-                .osr_boxed_cache
-                .get(&key)
-                .is_some_and(|e| e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch));
+            let no_room_this_epoch = self.is_proto_no_room(proto_id)
+                || self
+                    .osr_boxed_cache
+                    .get(&key)
+                    .is_some_and(|e| e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch));
             if no_room_this_epoch {
                 self.poll_code_reclaim_timer();
             }
@@ -6304,10 +6321,11 @@ impl Vm {
             (compiled, is_unopt)
         } else {
             let key = (proto_id, target);
-            let no_room_this_epoch = self
-                .osr_unboxed_cache
-                .get(&key)
-                .is_some_and(|e| e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch));
+            let no_room_this_epoch = self.is_proto_no_room(proto_id)
+                || self
+                    .osr_unboxed_cache
+                    .get(&key)
+                    .is_some_and(|e| e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch));
             if no_room_this_epoch {
                 self.poll_code_reclaim_timer();
             }

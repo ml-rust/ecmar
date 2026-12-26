@@ -836,7 +836,7 @@ fn is_valid_native_fn_name(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+    if !(first.is_ascii_alphanumeric() || first == '_' || first == '$') {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')

@@ -729,10 +729,17 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResul
             }
             return Ok(result);
         }
-        if let Some(th) = target.as_handle()
-            && th.kind() == HeapKind::Proxy
-        {
-            return proxy_has(vm, th, key);
+        if let Some(th) = target.as_handle() {
+            if th.kind() == HeapKind::Proxy {
+                return proxy_has(vm, th, key);
+            }
+            let proto_proxy = {
+                let key_str = key_buf(vm, key);
+                vm.find_proto_proxy_for_has(th, key_str.as_str())
+            };
+            if let Some(proxy_h) = proto_proxy {
+                return proxy_has(vm, proxy_h, key);
+            }
         }
         Ok(vm.has_property(target, key))
     })
