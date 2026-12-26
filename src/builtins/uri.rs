@@ -216,8 +216,7 @@ fn escape_utf16_units(capacity: usize, units: impl Iterator<Item = u16>) -> Stri
     out
 }
 
-fn unescape_impl(input: &str) -> String {
-    let units: Vec<u16> = input.encode_utf16().collect();
+fn unescape_units(units: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(units.len());
     let mut i = 0usize;
 
@@ -251,7 +250,7 @@ fn unescape_impl(input: &str) -> String {
         i += 1;
     }
 
-    String::from_utf16_lossy(&out)
+    out
 }
 
 #[inline]
@@ -324,12 +323,6 @@ fn to_string_coerc_prim(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
         }
     }
     Err(type_error(vm, "Cannot convert object to primitive value"))
-}
-
-fn arg_to_string(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<String> {
-    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let prim = to_string_coerc_prim(vm, val)?;
-    Ok(vm.format_value(prim))
 }
 
 fn check_no_lone_surrogate(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<String> {
@@ -465,8 +458,21 @@ fn global_escape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 }
 
 fn global_unescape(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let input = arg_to_string(vm, args)?;
-    vm.heap.alloc_string(unescape_impl(&input))
+    let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let prim = to_string_coerc_prim(vm, val)?;
+    let out = if let Some(h) = prim.as_handle().filter(|h| h.kind() == HeapKind::String)
+        && vm.heap.string_has_lone_surrogate(h)
+    {
+        let units = vm.heap.collect_utf16_units(h);
+        unescape_units(&units)
+    } else {
+        let input = vm.format_value(prim);
+        let units: Vec<u16> = input.encode_utf16().collect();
+        unescape_units(&units)
+    };
+    vm.heap
+        .alloc_utf16_string_vec(out)
+        .map(JsValue::from_handle)
 }
 
 #[cfg(test)]
