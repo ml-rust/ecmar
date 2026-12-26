@@ -661,6 +661,7 @@ impl Realm {
     pub fn set_proto_hotness_for_test(&mut self, proto_id: u32, hotness: u32) {
         if let Some(p) = self.vm.protos.get_mut(proto_id as usize) {
             p.hotness = hotness;
+            p.compile_countdown = 0;
         }
     }
 
@@ -693,6 +694,9 @@ impl Realm {
         }
         if let Some(target) = self.vm.jit_direct_targets.get_mut(idx) {
             *target = crate::jit::runtime::DirectCallTarget::default();
+        }
+        if let Some(p) = self.vm.protos.get_mut(idx) {
+            p.compile_countdown = 0;
         }
         now
     }

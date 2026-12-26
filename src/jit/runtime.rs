@@ -909,6 +909,23 @@ pub(crate) extern "C" fn jit_ic_check_construct(
     );
 }
 
+#[inline]
+fn record_rt_call_ctx(ctx: *mut JitContext, name: &'static str) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed
+    // for the duration of this synchronous trampoline call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Exclusive mutable access to `Vm` for the duration of the check/increment.
+    unsafe {
+        (*vm_ptr).record_jit_runtime_call(name);
+    }
+}
+
 /// Coerces and concatenates `count` values at `args_ptr` into a single inline, flat, or UTF-16 string.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_concat_n(
@@ -920,6 +937,7 @@ pub extern "C" fn jit_concat_n(
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
     }
+    record_rt_call_ctx(ctx, "jit_concat_n");
     if count == 0 {
         return with_ctx_vm_gc_retry(
             ctx,
@@ -984,6 +1002,7 @@ pub extern "C" fn jit_call_apply_args(
     let Some(vm) = (unsafe { c.vm.as_mut() }) else {
         return JsValue::undefined().to_bits();
     };
+    vm.record_jit_runtime_call("jit_call_apply_args");
     let args_base = c.cur_args_base;
     let argc = c.cur_argc as usize;
     let callee_val = JsValue::from_bits(callee_bits);
@@ -1019,6 +1038,7 @@ pub extern "C" fn jit_alloc_rest_array(
     if ctx.is_null() {
         return empty_bits;
     }
+    record_rt_call_ctx(ctx, "jit_alloc_rest_array");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return empty_bits;
@@ -1066,6 +1086,7 @@ pub extern "C" fn jit_alloc_ctor_instance(ctx: *mut JitContext, callee_bits: u64
     if ctx.is_null() {
         return empty_bits;
     }
+    record_rt_call_ctx(ctx, "jit_alloc_ctor_instance");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return empty_bits;
@@ -1138,6 +1159,7 @@ pub extern "C" fn jit_write_barrier(ctx: *mut JitContext, obj_idx: u32) {
     if ctx.is_null() {
         return;
     }
+    record_rt_call_ctx(ctx, "jit_write_barrier");
     // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
     unsafe {
         let vm_ptr = (*ctx).vm;
@@ -1155,6 +1177,7 @@ pub extern "C" fn jit_barrier_cell(ctx: *mut JitContext, cell: u32) {
     if ctx.is_null() {
         return;
     }
+    record_rt_call_ctx(ctx, "jit_barrier_cell");
     // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
     unsafe {
         let vm_ptr = (*ctx).vm;
@@ -1181,6 +1204,7 @@ pub extern "C" fn jit_set_prop_transition(
     if ctx.is_null() {
         return 0;
     }
+    record_rt_call_ctx(ctx, "jit_set_prop_transition");
     let Some(handle) = JsValue::from_bits(obj_bits).as_handle() else {
         return 0;
     };
@@ -1266,6 +1290,7 @@ pub extern "C" fn jit_load_private_accessor(
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
     }
+    record_rt_call_ctx(ctx, "jit_load_private_accessor");
     // SAFETY: `ctx` and `(*ctx).vm` stay live for this synchronous call.
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
@@ -1295,6 +1320,7 @@ pub extern "C" fn jit_get_private(
     ic_idx: u32,
     pc: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_get_private");
     let obj = JsValue::from_bits(obj_bits);
     with_ctx_vm_op(
         ctx,
@@ -1325,6 +1351,7 @@ pub extern "C" fn jit_set_private(
     ic_idx: u32,
     pc: u32,
 ) -> i32 {
+    record_rt_call_ctx(ctx, "jit_set_private");
     let obj = JsValue::from_bits(obj_bits);
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_op(ctx, 1, pc, &[obj, val], |vm, proto_id| {
@@ -1349,6 +1376,7 @@ pub extern "C" fn jit_has_private(
     ic_idx: u32,
     pc: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_has_private");
     let obj = JsValue::from_bits(obj_bits);
     with_ctx_vm_op(
         ctx,
@@ -1371,6 +1399,7 @@ pub extern "C" fn jit_instanceof(
     rhs_bits: u64,
     pc: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_instanceof");
     let lhs = JsValue::from_bits(lhs_bits);
     let rhs = JsValue::from_bits(rhs_bits);
     with_ctx_vm_op(
@@ -1393,6 +1422,7 @@ pub extern "C" fn jit_runtime_op(
     b_bits: u64,
     pc: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_runtime_op");
     let a = JsValue::from_bits(a_bits);
     let b = JsValue::from_bits(b_bits);
     // `ForInHasKey` cannot allocate, throw, run user code, or collect; skip GC safepoint,
@@ -1433,6 +1463,7 @@ pub extern "C" fn jit_construct(
     argc: u32,
     pc: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_construct");
     let callee = JsValue::from_bits(callee_bits);
     let raw: &[u64] = if argc > 0 && !args_ptr.is_null() {
         // SAFETY: the Cranelift stack slot holds `argc` initialized values.
@@ -1475,6 +1506,7 @@ pub extern "C" fn jit_construct(
 /// helper call. Returns the mark for [`jit_window_exit`].
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_window_enter(ctx: *mut JitContext, vals_ptr: *const u64, count: u32) -> u32 {
+    record_rt_call_ctx(ctx, "jit_window_enter");
     let raw: &[u64] = if count > 0 && !vals_ptr.is_null() {
         // SAFETY: the Cranelift stack slot holds `count` initialized values.
         unsafe { slice::from_raw_parts(vals_ptr, count as usize) }
@@ -1500,6 +1532,7 @@ pub extern "C" fn jit_window_exit(ctx: *mut JitContext, mark: u32) -> i32 {
     if ctx.is_null() {
         return 0;
     }
+    record_rt_call_ctx(ctx, "jit_window_exit");
     with_ctx_vm(ctx, (), |vm, _frame_idx, _proto_id| {
         vm.restore_roots(mark as usize);
         Ok(())
@@ -1522,6 +1555,7 @@ pub extern "C" fn jit_push_try(
     catch_reg: u32,
     finally_target: u32,
 ) {
+    record_rt_call_ctx(ctx, "jit_push_try");
     with_ctx_vm(ctx, (), |vm, frame_idx, _proto_id| {
         let frame_idx = active_frame(vm, frame_idx);
         vm.exec_push_try(frame_idx, catch_target, catch_reg as u16, finally_target);
@@ -1531,6 +1565,7 @@ pub extern "C" fn jit_push_try(
 
 /// Removes the innermost handler record (`OpCode::PopTry`).
 pub extern "C" fn jit_pop_try(ctx: *mut JitContext) {
+    record_rt_call_ctx(ctx, "jit_pop_try");
     with_ctx_vm(ctx, (), |vm, frame_idx, _proto_id| {
         let frame_idx = active_frame(vm, frame_idx);
         vm.exec_pop_try(frame_idx);
@@ -1555,6 +1590,7 @@ pub extern "C" fn jit_call_spread(
     args_bits: u64,
     pc: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_call_spread");
     let callee = JsValue::from_bits(callee_bits);
     let this_val = JsValue::from_bits(this_bits);
     let args_val = JsValue::from_bits(args_bits);
@@ -1648,6 +1684,7 @@ pub extern "C" fn jit_materialize_iter(
     source_bits: u64,
     index: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_materialize_iter");
     let source_val = JsValue::from_bits(source_bits);
     with_ctx_vm(ctx, source_bits, |vm, _, _| {
         let Some(h) = source_val.as_handle() else {
@@ -1696,6 +1733,7 @@ pub extern "C" fn jit_collection_iter_next(
     if idx_ptr.is_null() || out_ptr.is_null() {
         return ITER_STEP_OBJECT;
     }
+    record_rt_call_ctx(ctx, "jit_collection_iter_next");
     // SAFETY: Caller passes valid writable Cranelift stack slots.
     let index = unsafe { *idx_ptr as usize };
     let source_val = JsValue::from_bits(source_bits);
@@ -1763,6 +1801,7 @@ pub extern "C" fn jit_iterator_next(
     unboxed: u32,
     pc: u32,
 ) -> u32 {
+    record_rt_call_ctx(ctx, "jit_iterator_next");
     let iter = JsValue::from_bits(iter_bits);
     let input = JsValue::from_bits(input_bits);
     let (status, value) = with_ctx_vm_op(
@@ -1937,6 +1976,7 @@ pub extern "C" fn jit_get_global(
     name_idx: u32,
     allow_missing_for_typeof: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_get_global");
     with_ctx_vm_rooted(
         ctx,
         JsValue::empty().to_bits(),
@@ -1978,6 +2018,7 @@ pub extern "C" fn jit_get_global(
 
 /// Writes a global binding by constant-pool index `name_idx`.
 pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: u64) -> i32 {
+    record_rt_call_ctx(ctx, "jit_set_global");
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, frame_idx, proto_id| {
         let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
@@ -1998,6 +2039,7 @@ pub extern "C" fn jit_get_prop(
     name_idx: u32,
     ic_idx: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_get_prop");
     let obj = JsValue::from_bits(obj_bits);
     with_ctx_vm_rooted(
         ctx,
@@ -2053,6 +2095,7 @@ pub extern "C" fn jit_get_super_prop(
     recv_bits: u64,
     ic_idx: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_get_super_prop");
     let home = JsValue::from_bits(home_bits);
     let recv = JsValue::from_bits(recv_bits);
     with_ctx_vm_rooted(
@@ -2084,6 +2127,7 @@ pub extern "C" fn jit_set_prop(
     val_bits: u64,
     ic_idx: u32,
 ) -> i32 {
+    record_rt_call_ctx(ctx, "jit_set_prop");
     let obj = JsValue::from_bits(obj_bits);
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, proto_id| {
@@ -2121,6 +2165,7 @@ pub extern "C" fn jit_define_own_prop(
     val_bits: u64,
     ic_idx: u32,
 ) -> i32 {
+    record_rt_call_ctx(ctx, "jit_define_own_prop");
     let obj = JsValue::from_bits(obj_bits);
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_rooted(ctx, 1, |vm, _frame_idx, proto_id| {
@@ -2148,6 +2193,7 @@ pub extern "C" fn jit_define_own_prop(
 /// Reads a computed property (`obj[key]`) including arrays and TypedArrays.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_get_index");
     let obj = JsValue::from_bits(obj_bits);
     let key = JsValue::from_bits(key_bits);
     if !ctx.is_null()
@@ -2233,6 +2279,7 @@ pub extern "C" fn jit_set_index(
     key_bits: u64,
     val_bits: u64,
 ) -> i32 {
+    record_rt_call_ctx(ctx, "jit_set_index");
     let obj = JsValue::from_bits(obj_bits);
     let key = JsValue::from_bits(key_bits);
     let val = JsValue::from_bits(val_bits);
@@ -2266,6 +2313,7 @@ pub extern "C" fn jit_define_own_index(
     key_bits: u64,
     val_bits: u64,
 ) -> i32 {
+    record_rt_call_ctx(ctx, "jit_define_own_index");
     let obj = JsValue::from_bits(obj_bits);
     let key = JsValue::from_bits(key_bits);
     let val = JsValue::from_bits(val_bits);
@@ -2304,6 +2352,7 @@ pub(crate) extern "C" fn jit_call_fast_host(
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
     }
+    record_rt_call_ctx(ctx, "jit_call_fast_host");
     // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
     unsafe {
         let vm_ptr = (*ctx).vm;
@@ -2349,6 +2398,7 @@ pub(crate) extern "C" fn jit_call_fast_getter(
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
     }
+    record_rt_call_ctx(ctx, "jit_call_fast_getter");
     // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
     unsafe {
         let vm_ptr = (*ctx).vm;
@@ -2391,6 +2441,7 @@ pub(crate) extern "C" fn jit_call_host_method(
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
     }
+    record_rt_call_ctx(ctx, "jit_call_host_method");
     let count = argc as usize;
     let args: &[JsValue] = if count > 0 && !args_ptr.is_null() {
         // SAFETY: Cranelift stack slot holds `count` initialized `u64` NaN-boxed values,
@@ -2885,6 +2936,7 @@ pub(crate) extern "C" fn jit_call(
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
     }
+    record_rt_call_ctx(ctx, "jit_call");
     let count = argc as usize;
     let args: &[JsValue] = if count > 0 && !args_ptr.is_null() {
         // SAFETY: Cranelift stack slot holds `count` initialized `u64` NaN-boxed values,
@@ -2981,6 +3033,7 @@ pub(crate) extern "C" fn jit_call(
 
 /// Reads a captured variable slot from the active frame's context chain.
 pub extern "C" fn jit_load_ctx(ctx: *mut JitContext, depth: u32, slot: u32) -> u64 {
+    record_rt_call_ctx(ctx, "jit_load_ctx");
     with_ctx_vm(
         ctx,
         JsValue::undefined().to_bits(),
@@ -2998,6 +3051,7 @@ pub extern "C" fn jit_load_ctx(ctx: *mut JitContext, depth: u32, slot: u32) -> u
 
 /// Writes a captured variable slot in the active frame's context chain.
 pub extern "C" fn jit_store_ctx(ctx: *mut JitContext, depth: u32, slot: u32, val_bits: u64) -> i32 {
+    record_rt_call_ctx(ctx, "jit_store_ctx");
     with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
         vm.store_ctx_slot(
             frame_idx,
@@ -3030,6 +3084,7 @@ pub const CONTEXT_OP_COPY: u32 = 2;
 /// Pushes, pops or copies the active frame's context and keeps `context_bits` in sync.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_context_op(ctx: *mut JitContext, op: u32, slots: u32) -> i32 {
+    record_rt_call_ctx(ctx, "jit_context_op");
     // Popping a context never allocates, throws, or triggers GC.
     if op == CONTEXT_OP_POP {
         return with_ctx_vm(ctx, 1, |vm, frame_idx, _proto_id| {
@@ -3068,6 +3123,7 @@ pub extern "C" fn jit_context_op(ctx: *mut JitContext, op: u32, slots: u32) -> i
 
 /// Allocates the closure for `OpCode::MakeClosure` in the active frame's scope.
 pub extern "C" fn jit_make_closure(ctx: *mut JitContext, child_id: u32) -> u64 {
+    record_rt_call_ctx(ctx, "jit_make_closure");
     with_ctx_vm_gc_retry(
         ctx,
         JsValue::undefined().to_bits(),
@@ -3082,6 +3138,7 @@ pub extern "C" fn jit_make_closure(ctx: *mut JitContext, child_id: u32) -> u64 {
 
 /// Reads `new.target` of the active frame.
 pub extern "C" fn jit_load_new_target(ctx: *mut JitContext) -> u64 {
+    record_rt_call_ctx(ctx, "jit_load_new_target");
     with_ctx_vm(
         ctx,
         JsValue::undefined().to_bits(),
@@ -3094,6 +3151,7 @@ pub extern "C" fn jit_load_new_target(ctx: *mut JitContext) -> u64 {
 
 /// Reads the active call frame's `this` binding.
 pub extern "C" fn jit_load_this(ctx: *mut JitContext) -> u64 {
+    record_rt_call_ctx(ctx, "jit_load_this");
     with_ctx_vm(
         ctx,
         JsValue::undefined().to_bits(),
@@ -3111,6 +3169,7 @@ pub extern "C" fn jit_load_this(ctx: *mut JitContext) -> u64 {
 /// Returns a cached string constant from `proto.constants[idx]`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_load_const_str(ctx: *mut JitContext, idx: u32) -> u64 {
+    record_rt_call_ctx(ctx, "jit_load_const_str");
     if !ctx.is_null() {
         // SAFETY: `ctx` and `(*ctx).vm` stay live for this synchronous call.
         let (vm_ptr, proto_id) = unsafe { ((*ctx).vm, (*ctx).proto_id) };
@@ -3140,6 +3199,7 @@ pub extern "C" fn jit_load_const_str(ctx: *mut JitContext, idx: u32) -> u64 {
 
 /// Evaluates ECMAScript `typeof` on `val_bits`.
 pub extern "C" fn jit_typeof_val(ctx: *mut JitContext, val_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_typeof_val");
     let val = JsValue::from_bits(val_bits);
     with_ctx_vm_gc_retry(
         ctx,
@@ -3155,6 +3215,7 @@ pub extern "C" fn jit_typeof_val(ctx: *mut JitContext, val_bits: u64) -> u64 {
 /// Allocates an empty ordinary object inheriting from `Object.prototype`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_new_object(ctx: *mut JitContext) -> u64 {
+    record_rt_call_ctx(ctx, "jit_new_object");
     if !ctx.is_null() {
         let vm_ptr = unsafe { (*ctx).vm };
         if !vm_ptr.is_null() {
@@ -3200,6 +3261,7 @@ pub extern "C" fn jit_new_object_with_shape_inline(
     vals_ptr: *const u64,
     count: u32,
 ) -> u64 {
+    record_rt_call_ctx(ctx, "jit_new_object_with_shape_inline");
     const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
     let n = (count as usize).min(crate::heap::INLINE_PROP_SLOTS);
     let mut vals = [JsValue::undefined(); crate::heap::INLINE_PROP_SLOTS];
@@ -3226,6 +3288,7 @@ pub extern "C" fn jit_new_object_with_shape_inline(
 /// Allocates an array from `count` contiguous NaN-boxed elements at `elems_ptr`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_new_array(ctx: *mut JitContext, elems_ptr: *const u64, count: u32) -> u64 {
+    record_rt_call_ctx(ctx, "jit_new_array");
     let len = count as usize;
     let raw_slice: &[u64] = if len > 0 && !elems_ptr.is_null() {
         // SAFETY: Cranelift stack slot holds `count` initialized `u64` NaN-boxed values.
@@ -3304,6 +3367,7 @@ fn eval_bigint_binop(
 /// Arithmetic ops can collect garbage, so the caller flushes live registers first.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_bigint_binop");
     const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
     let va = JsValue::from_bits(a_bits);
     let vb = JsValue::from_bits(b_bits);
@@ -3364,6 +3428,7 @@ pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b
 /// Evaluates ECMAScript `+` for non-numeric operands (string concatenation, BigInt, coercion).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_add_slow");
     let va = JsValue::from_bits(a_bits);
     let vb = JsValue::from_bits(b_bits);
     if !ctx.is_null() {
@@ -3612,6 +3677,7 @@ pub extern "C" fn jit_str_eq(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> 
     if ctx.is_null() {
         return 0;
     }
+    record_rt_call_ctx(ctx, "jit_str_eq");
     // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` remain live and exclusively accessed
     // for the duration of this synchronous trampoline call.
     let vm_ptr = unsafe { (*ctx).vm };
@@ -3639,6 +3705,7 @@ pub extern "C" fn jit_is_truthy(ctx: *mut JitContext, val_bits: u64) -> i32 {
     if ctx.is_null() {
         return 0;
     }
+    record_rt_call_ctx(ctx, "jit_is_truthy");
     // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` remain live and exclusively accessed
     // for the duration of this synchronous trampoline call.
     let vm_ptr = unsafe { (*ctx).vm };
@@ -3664,6 +3731,7 @@ pub extern "C" fn jit_resume_child_in_place(
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
     }
+    record_rt_call_ctx(ctx, "jit_resume_child_in_place");
     // SAFETY: `ctx` is valid, live, and exclusively accessed during this synchronous call.
     // Caller fields have already been restored on `ctx`, while `resume_pc`, `fuel`, `ic_hits`,
     // and `pending_error` still reflect the child's exit state.
@@ -3824,6 +3892,7 @@ pub extern "C" fn jit_release_frame_extras(ctx: *mut JitContext, frame_idx: usiz
     if ctx.is_null() {
         return;
     }
+    record_rt_call_ctx(ctx, "jit_release_frame_extras");
     // SAFETY: `ctx` is valid and exclusively accessed for this synchronous trampoline call.
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
@@ -3844,6 +3913,7 @@ pub extern "C" fn jit_array_push_one(ctx: *mut JitContext, arr_bits: u64, val_bi
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_array_push_one");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return fallback;
@@ -3876,6 +3946,7 @@ pub extern "C" fn jit_array_pop(ctx: *mut JitContext, arr_bits: u64) -> u64 {
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_array_pop");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return fallback;
@@ -3911,6 +3982,7 @@ pub extern "C" fn jit_object_assign_one(
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_object_assign_one");
     // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
@@ -3977,6 +4049,7 @@ pub extern "C" fn jit_string_char_at(ctx: *mut JitContext, str_bits: u64, idx: i
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_string_char_at");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return fallback;
@@ -4019,6 +4092,7 @@ pub extern "C" fn jit_string_char_code_at(
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_string_char_code_at");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return fallback;
@@ -4059,6 +4133,7 @@ pub extern "C" fn jit_string_slice(
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_string_slice");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return fallback;
@@ -4141,6 +4216,7 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_regexp_test");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return fallback;
@@ -4224,6 +4300,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_regexp_exec");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return fallback;
@@ -4431,6 +4508,7 @@ pub extern "C" fn jit_string_replace(
     if ctx.is_null() {
         return fallback;
     }
+    record_rt_call_ctx(ctx, "jit_string_replace");
     let vm_ptr = unsafe { (*ctx).vm };
     if vm_ptr.is_null() {
         return fallback;
@@ -4816,6 +4894,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
     if ctx.is_null() {
         return SINGLE_OP_ERROR;
     }
+    record_rt_call_ctx(ctx, "jit_exec_single_op");
     // SAFETY: Caller guarantees `ctx` is valid and exclusively accessed for this trampoline call.
     let saved_fuel = unsafe { (*ctx).fuel };
     with_ctx_vm_rooted(ctx, SINGLE_OP_ERROR, |vm, frame_idx, proto_id| {

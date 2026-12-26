@@ -3,6 +3,7 @@
 use crate::bytecode::{Constant, OpCode};
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{GeneratorState, HeapObject};
+#[cfg(not(feature = "jit"))]
 use crate::tier1::optimize_proto;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{
@@ -1093,6 +1094,9 @@ impl Vm {
             self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, call_flags);
         #[cfg(feature = "jit")]
         self.poll_bg_compilations();
+        #[cfg(feature = "jit")]
+        self.tick_compile_countdown(proto_id);
+        #[cfg(not(feature = "jit"))]
         self.maybe_promote_tier1(proto_id);
         #[cfg(feature = "jit")]
         if !is_async
@@ -1359,7 +1363,7 @@ impl Vm {
         let effective_this =
             self.call_this_value(bound_this.unwrap_or(this_val), false, call_flags);
         self.poll_bg_compilations();
-        self.maybe_promote_tier1(proto_id);
+        self.tick_compile_countdown(proto_id);
         if let Some(res) = self.try_exec_native_jit(
             JsValue::from_handle(handle),
             proto_id,
@@ -1608,6 +1612,41 @@ impl Vm {
         Ok(JsValue::from_handle(gh?))
     }
 
+    /// Fast-path compilation countdown tick for call and tight-loop back-edge sites.
+    ///
+    /// When `compile_countdown > 1`, decrements in place and returns without scanning
+    /// bytecode or touching `jit_table`. Otherwise delegates to `on_compile_countdown_zero`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn tick_compile_countdown(&mut self, proto_id: u32) {
+        #[cfg(feature = "jit")]
+        {
+            if self.jit_compiler.is_none() {
+                return;
+            }
+            if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+                let cd = proto.compile_countdown;
+                if cd > 1 {
+                    proto.compile_countdown = cd - 1;
+                    return;
+                }
+                if cd == 0
+                    && !self.sync_jit
+                    && self.hot_threshold >= crate::vm::state::DEFAULT_HOT_THRESHOLD
+                    && self.baseline_threshold >= crate::vm::state::DEFAULT_BASELINE_THRESHOLD
+                {
+                    proto.hotness = proto.hotness.saturating_add(1);
+                    proto.compile_countdown = self.hot_threshold - 1;
+                    return;
+                }
+            }
+            self.on_compile_countdown_zero(proto_id);
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = proto_id;
+    }
+
+    #[cfg(not(feature = "jit"))]
     fn maybe_promote_tier1(&mut self, proto_id: u32) -> bool {
         let should_collect = self.protos.get(proto_id as usize).is_some_and(|p| {
             (p.call_flags & crate::bytecode::CALL_FLAG_TIER1) == 0
@@ -1769,95 +1808,9 @@ impl Vm {
     /// Returns `true` if `proto` contains enough natively-compiled operations to
     /// benefit from Tier-2 (Cranelift) compilation rather than staying in Baseline.
     #[cfg(feature = "jit")]
+    #[inline(always)]
     pub(crate) fn proto_benefits_from_tier2(proto: &crate::bytecode::FunctionProto) -> bool {
-        use crate::bytecode::OpCode;
-        let total = proto.code.len();
-        if total == 0 {
-            return false;
-        }
-        let mut has_loop = false;
-        let mut has_for_in = false;
-        let mut native_ops = 0usize;
-        let mut runtime_ops = 0usize;
-        for op in proto.code.iter() {
-            match op {
-                OpCode::LoopBack { .. } => has_loop = true,
-                OpCode::ObjectKeys { .. } | OpCode::ForInHasKey { .. } => {
-                    has_for_in = true;
-                    runtime_ops += 1;
-                }
-                OpCode::MakeClosure { .. }
-                | OpCode::ArrayPush { .. }
-                | OpCode::ObjectSpread { .. }
-                | OpCode::ArraySpread { .. }
-                | OpCode::New { .. }
-                | OpCode::NewObject { .. }
-                | OpCode::NewArray { .. }
-                | OpCode::GetIterator { .. }
-                | OpCode::IteratorNext { .. }
-                | OpCode::CallSpread { .. }
-                | OpCode::PushTry { .. }
-                | OpCode::Throw { .. }
-                | OpCode::DeleteProp { .. }
-                | OpCode::In { .. }
-                | OpCode::ToString { .. }
-                | OpCode::ConcatN { .. } => {
-                    runtime_ops += 1;
-                }
-                OpCode::Add { .. }
-                | OpCode::AddInt { .. }
-                | OpCode::IncLocal { .. }
-                | OpCode::DecLocal { .. }
-                | OpCode::Sub { .. }
-                | OpCode::Mul { .. }
-                | OpCode::Div { .. }
-                | OpCode::Mod { .. }
-                | OpCode::Pow { .. }
-                | OpCode::BitAnd { .. }
-                | OpCode::BitOr { .. }
-                | OpCode::BitXor { .. }
-                | OpCode::Shl { .. }
-                | OpCode::Shr { .. }
-                | OpCode::UShr { .. }
-                | OpCode::EqEq { .. }
-                | OpCode::BangEq { .. }
-                | OpCode::StrictEq { .. }
-                | OpCode::StrictNe { .. }
-                | OpCode::Lt { .. }
-                | OpCode::LessInt { .. }
-                | OpCode::LtEq { .. }
-                | OpCode::Gt { .. }
-                | OpCode::GtEq { .. }
-                | OpCode::GetPropIc { .. }
-                | OpCode::SetPropIc { .. }
-                | OpCode::GetIndex { .. }
-                | OpCode::SetIndex { .. }
-                | OpCode::Call { .. }
-                | OpCode::CallMethod { .. } => {
-                    native_ops += 1;
-                }
-                _ => {}
-            }
-        }
-        if runtime_ops == 0 {
-            return true;
-        }
-        if has_loop && !has_for_in && native_ops > runtime_ops {
-            return true;
-        }
-        if runtime_ops.saturating_mul(3) >= total {
-            return false;
-        }
-        if !has_loop
-            && runtime_ops.saturating_mul(4) >= total
-            && native_ops <= runtime_ops.saturating_mul(2)
-        {
-            return false;
-        }
-        if has_for_in && runtime_ops.saturating_mul(5) >= total {
-            return false;
-        }
-        true
+        (proto.call_flags & crate::bytecode::CALL_FLAG_BENEFITS_TIER2) != 0
     }
 
     /// Returns the realm property key for name constant `idx` of `proto_id`.
@@ -3037,6 +2990,36 @@ impl Vm {
                     self.add_proto_backedge_work(proto_id, 1);
                     #[cfg(feature = "jit")]
                     self.poll_bg_compilations();
+                    #[cfg(feature = "jit")]
+                    let is_hot = {
+                        let (has_tight, hotness_ok) =
+                            self.protos
+                                .get(proto_id as usize)
+                                .map_or((false, false), |p| {
+                                    (
+                                        (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP)
+                                            != 0,
+                                        p.hotness >= self.hot_threshold,
+                                    )
+                                });
+                        if has_tight {
+                            self.tick_compile_countdown(proto_id);
+                        }
+                        let hot_now = if has_tight && !hotness_ok {
+                            self.protos
+                                .get(proto_id as usize)
+                                .is_some_and(|p| p.hotness >= self.hot_threshold)
+                        } else {
+                            hotness_ok
+                        };
+                        has_tight
+                            && hot_now
+                            && !matches!(
+                                self.jit_table.get(proto_id as usize),
+                                Some(Some(e)) if e.compiled.is_none()
+                            )
+                    };
+                    #[cfg(not(feature = "jit"))]
                     let is_hot = self.maybe_promote_tier1(proto_id);
                     if let Some(p) = self.protos.get(proto_id as usize)
                         && !std::sync::Arc::ptr_eq(&code, &p.code)
@@ -5051,6 +5034,34 @@ impl Vm {
                 self.add_proto_backedge_work(proto_id, 1);
                 #[cfg(feature = "jit")]
                 self.poll_bg_compilations();
+                #[cfg(feature = "jit")]
+                let is_hot = {
+                    let (has_tight, hotness_ok) =
+                        self.protos
+                            .get(proto_id as usize)
+                            .map_or((false, false), |p| {
+                                (
+                                    (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP) != 0,
+                                    p.hotness >= self.hot_threshold,
+                                )
+                            });
+                    if has_tight {
+                        self.tick_compile_countdown(proto_id);
+                    }
+                    let hot_now = if has_tight && !hotness_ok {
+                        self.protos
+                            .get(proto_id as usize)
+                            .is_some_and(|p| p.hotness >= self.hot_threshold)
+                    } else {
+                        hotness_ok
+                    };
+                    hot_now
+                        && !matches!(
+                            self.jit_table.get(proto_id as usize),
+                            Some(Some(e)) if e.compiled.is_none()
+                        )
+                };
+                #[cfg(not(feature = "jit"))]
                 let is_hot = self.maybe_promote_tier1(proto_id);
                 #[cfg(feature = "jit")]
                 if is_hot {

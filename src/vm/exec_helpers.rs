@@ -2895,7 +2895,11 @@ impl Vm {
                     });
                 if hit_no_room {
                     self.poll_code_reclaim_timer();
-                } else if can_count {
+                } else if can_count
+                    && self.protos.get(proto_id as usize).is_some_and(|p| {
+                        (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP) != 0
+                    })
+                {
                     let code_len = self
                         .protos
                         .get(proto_id as usize)
@@ -4611,15 +4615,17 @@ impl Vm {
         if self.baseline_threshold == 0 || self.baseline_threshold == u32::MAX {
             return self.baseline_threshold;
         }
-        let base = if self.sync_jit || self.baseline_threshold < 8 {
+        let base = if self.sync_jit
+            || self.baseline_threshold < crate::vm::state::DEFAULT_BASELINE_THRESHOLD
+        {
             self.baseline_threshold
         } else {
             let est_bytes = self.estimate_baseline_code_bytes(code_len);
             let cost_ns = (est_bytes as u64).saturating_mul(self.baseline_ns_per_byte());
-            let size_calls = if code_len >= 16 {
-                ((est_bytes / 128) as u32).max(40)
+            let size_calls = if code_len >= 24 {
+                ((est_bytes / 128) as u32).max(128)
             } else {
-                (est_bytes / 64) as u32
+                ((est_bytes / 64) as u32).max(32)
             };
             let cost_calls = u32::try_from(cost_ns / 1_000).unwrap_or(u32::MAX);
             self.baseline_threshold.max(size_calls).max(cost_calls)
@@ -4629,28 +4635,33 @@ impl Vm {
     }
 
     /// Computes the effective Tier-2 (Cranelift) compile threshold for a function with
-    /// `code_len` ops, loop presence `has_loop`, and `eviction_count` previous evictions.
+    /// `code_len` ops, tight-loop presence `has_tight_loop`, and `eviction_count` previous evictions.
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn effective_jit_threshold(
         &self,
         code_len: usize,
-        has_loop: bool,
+        has_tight_loop: bool,
         eviction_count: u8,
     ) -> u32 {
-        let raw_base = if has_loop {
+        let raw_base = if has_tight_loop {
             self.jit_threshold
         } else {
-            Self::compute_loop_free_work_call_threshold(
+            let loop_free = Self::compute_loop_free_work_call_threshold(
                 self.jit_loop_free_threshold,
                 self.sync_jit,
                 code_len,
-            )
+            );
+            if !self.sync_jit && self.hot_threshold >= 50 && loop_free != u32::MAX {
+                loop_free.max(250)
+            } else {
+                loop_free
+            }
         };
         if raw_base == u32::MAX {
             return u32::MAX;
         }
-        let base = if self.sync_jit || self.baseline_threshold == u32::MAX || has_loop {
+        let base = if self.sync_jit || self.baseline_threshold == u32::MAX || has_tight_loop {
             raw_base
         } else {
             let est_bytes = self.estimate_cranelift_code_bytes(code_len);
@@ -4661,6 +4672,216 @@ impl Vm {
         };
         let shift = eviction_count.min(16);
         base.saturating_mul(1u32 << shift)
+    }
+
+    /// Cold handler invoked when `FunctionProto::compile_countdown` is `0` (uninitialized)
+    /// or `1` (threshold reached).
+    ///
+    /// Computes the next compilation milestone (Tier-1 optimize, Baseline, or Tier-2),
+    /// fires any milestone whose threshold has been reached, and resets `compile_countdown`
+    /// to the exact delta until the next milestone (or `u32::MAX` when no further
+    /// compilation is eligible).
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn on_compile_countdown_zero(&mut self, proto_id: u32) {
+        let (can_compile, can_baseline, hit_no_room, is_evicted, eviction_count) = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .map_or((true, true, false, false, 0), |e| {
+                let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
+                let evicted = self.is_eviction_blocked(e.evicted_in_cleanup_epoch);
+                let unblocked = !e.disabled && !evicted && !no_room;
+                let can_bl = e.compiled.is_none() && unblocked && !e.baseline_unsupported;
+                let can_t2 = (e.compiled.is_none() || e.tier == JitCodeTier::Baseline)
+                    && !e.optimized
+                    && unblocked;
+                (can_t2, can_bl, no_room, evicted, e.eviction_count)
+            });
+        if hit_no_room {
+            self.poll_code_reclaim_timer();
+            if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+                proto.compile_countdown = 1;
+            }
+            return;
+        }
+        let Some((cd, prev_hotness, code_len, has_tight_loop, is_tier1, tier2_worthwhile)) =
+            self.protos.get(proto_id as usize).map(|p| {
+                let worth = self.sync_jit
+                    || self.baseline_threshold == u32::MAX
+                    || Self::proto_benefits_from_tier2(p);
+                (
+                    p.compile_countdown,
+                    p.hotness,
+                    p.code.len(),
+                    (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP) != 0,
+                    (p.call_flags & crate::bytecode::CALL_FLAG_TIER1) != 0,
+                    worth,
+                )
+            })
+        else {
+            return;
+        };
+
+        let eff_tier1 = self.hot_threshold;
+        let eff_baseline = self.effective_baseline_threshold(code_len, eviction_count);
+        let eff_jit = {
+            let base = self.effective_jit_threshold(code_len, has_tight_loop, eviction_count);
+            if !has_tight_loop
+                && self
+                    .protos
+                    .get(proto_id as usize)
+                    .is_some_and(|p| p.has_loop)
+                && !self.sync_jit
+                && self.hot_threshold >= 16
+            {
+                base.max(400)
+            } else {
+                base
+            }
+        };
+
+        let tier1_active = !is_tier1 && eff_tier1 < u32::MAX;
+        let baseline_active = can_baseline && eff_baseline > 0 && eff_baseline < u32::MAX;
+        let jit_active = can_compile && tier2_worthwhile && eff_jit < u32::MAX;
+
+        let next_milestone = |min_gt_or_eq: u32,
+                              t1_on: bool,
+                              bl_on: bool,
+                              j2_on: bool,
+                              strict: bool|
+         -> Option<u32> {
+            let mut best: Option<u32> = None;
+            let mut consider = |on: bool, val: u32| {
+                if on
+                    && (if strict {
+                        val > min_gt_or_eq
+                    } else {
+                        val >= min_gt_or_eq
+                    })
+                {
+                    best = Some(best.map_or(val, |b| b.min(val)));
+                }
+            };
+            consider(t1_on, eff_tier1);
+            consider(bl_on, eff_baseline);
+            consider(j2_on, eff_jit);
+            best
+        };
+
+        let current_hotness = if cd == 0 {
+            let h = prev_hotness.saturating_add(1);
+            if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+                proto.hotness = h;
+            }
+            if let Some(target) =
+                next_milestone(0, tier1_active, baseline_active, jit_active, false)
+            {
+                if target > h {
+                    if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+                        proto.compile_countdown = target - h;
+                    }
+                    return;
+                }
+            } else {
+                if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+                    proto.compile_countdown = if is_evicted { 1 } else { u32::MAX };
+                }
+                return;
+            }
+            h
+        } else {
+            let target = next_milestone(
+                prev_hotness,
+                tier1_active,
+                baseline_active,
+                jit_active,
+                true,
+            )
+            .unwrap_or(prev_hotness);
+            let h = prev_hotness.max(target);
+            if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+                proto.hotness = h;
+            }
+            h
+        };
+
+        // Fire Tier-1 optimization if its threshold has been reached.
+        let mut did_tier1 = false;
+        if tier1_active && current_hotness >= eff_tier1 {
+            let captured_locals = self.collect_captured_local_regs(proto_id);
+            if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+                if crate::tier1::optimize_proto(proto, &captured_locals) {
+                    self.stats.tier1_compilations += 1;
+                }
+                let (has_loop, benefits, tight) =
+                    crate::bytecode::FunctionProto::compute_tier2_flags(&proto.code);
+                proto.has_loop = has_loop;
+                if has_loop {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_LOOP;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_LOOP;
+                }
+                if benefits {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_BENEFITS_TIER2;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_BENEFITS_TIER2;
+                }
+                if tight {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP;
+                }
+                did_tier1 = true;
+            }
+        }
+
+        let for_in_only = self.protos.get(proto_id as usize).is_some_and(|p| {
+            p.has_loop && (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP) == 0
+        });
+        let eff_baseline_for_proto = if for_in_only
+            && !self.sync_jit
+            && self.baseline_threshold >= crate::vm::state::DEFAULT_BASELINE_THRESHOLD
+        {
+            eff_baseline.max(300)
+        } else {
+            eff_baseline
+        };
+        if baseline_active && current_hotness >= eff_baseline_for_proto {
+            self.maybe_compile_baseline_jit(proto_id);
+        }
+        if jit_active && current_hotness >= eff_jit {
+            self.maybe_compile_native_jit(proto_id);
+        }
+
+        // Re-check eligibility after any compilation attempt and schedule the next milestone.
+        let (post_can_compile, post_can_baseline, post_blocked) = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .map_or((true, true, false), |e| {
+                let no_room = e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch);
+                let evicted = self.is_eviction_blocked(e.evicted_in_cleanup_epoch);
+                let unblocked = !e.disabled && !evicted && !no_room;
+                let can_bl = e.compiled.is_none() && unblocked && !e.baseline_unsupported;
+                let can_t2 = (e.compiled.is_none() || e.tier == JitCodeTier::Baseline)
+                    && !e.optimized
+                    && unblocked;
+                (can_t2, can_bl, no_room || evicted)
+            });
+        let next_cd = if post_blocked {
+            1
+        } else {
+            let t1_rem = tier1_active && !did_tier1;
+            let bl_rem = post_can_baseline && eff_baseline > 0 && eff_baseline < u32::MAX;
+            let j2_rem = post_can_compile && tier2_worthwhile && eff_jit < u32::MAX;
+            next_milestone(current_hotness, t1_rem, bl_rem, j2_rem, true)
+                .map_or(u32::MAX, |t| t.saturating_sub(current_hotness).max(1))
+        };
+        if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+            proto.compile_countdown = next_cd;
+        }
     }
 
     #[cfg(feature = "jit")]
@@ -6933,14 +7154,23 @@ impl Vm {
                 if crate::tier1::optimize_proto(proto, &captured) {
                     self.stats.tier1_compilations += 1;
                 }
-                proto.has_loop = proto
-                    .code
-                    .iter()
-                    .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
-                if proto.has_loop {
+                let (has_loop, benefits, tight) =
+                    crate::bytecode::FunctionProto::compute_tier2_flags(&proto.code);
+                proto.has_loop = has_loop;
+                if has_loop {
                     proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_LOOP;
                 } else {
                     proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_LOOP;
+                }
+                if benefits {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_BENEFITS_TIER2;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_BENEFITS_TIER2;
+                }
+                if tight {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP;
                 }
             }
         }
@@ -7079,14 +7309,23 @@ impl Vm {
                 if crate::tier1::optimize_proto(proto, &captured) {
                     self.stats.tier1_compilations += 1;
                 }
-                proto.has_loop = proto
-                    .code
-                    .iter()
-                    .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
-                if proto.has_loop {
+                let (has_loop, benefits, tight) =
+                    crate::bytecode::FunctionProto::compute_tier2_flags(&proto.code);
+                proto.has_loop = has_loop;
+                if has_loop {
                     proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_LOOP;
                 } else {
                     proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_LOOP;
+                }
+                if benefits {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_BENEFITS_TIER2;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_BENEFITS_TIER2;
+                }
+                if tight {
+                    proto.call_flags |= crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP;
+                } else {
+                    proto.call_flags &= !crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP;
                 }
             }
         }

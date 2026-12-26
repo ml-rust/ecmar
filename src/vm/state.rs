@@ -582,6 +582,8 @@ pub struct JitDetailStatsSnapshot {
     pub single_op_typed_counts: std::collections::BTreeMap<String, u64>,
     /// Breakdown of property IC misses by exact reason.
     pub ic_miss_by_reason: std::collections::BTreeMap<String, u64>,
+    /// Counts of JIT→runtime helper calls keyed by target helper function name.
+    pub runtime_helper_calls: std::collections::BTreeMap<&'static str, u64>,
 }
 
 impl JitDetailStatsSnapshot {
@@ -731,6 +733,16 @@ impl JitDetailStatsSnapshot {
         for (reason, count) in top_ic_miss.into_iter().take(10) {
             let _ = writeln!(out, "jit_ic_miss reason={reason} count={count}");
         }
+        let mut top_rt: Vec<(&&'static str, &u64)> = self.runtime_helper_calls.iter().collect();
+        top_rt.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        let mut total_rt_calls: u64 = 0;
+        for count in self.runtime_helper_calls.values() {
+            total_rt_calls = total_rt_calls.saturating_add(*count);
+        }
+        for (name, count) in top_rt.into_iter().take(20) {
+            let _ = writeln!(out, "jit_runtime_call fn={name} count={count}");
+        }
+        let _ = writeln!(out, "jit_runtime_calls_total={total_rt_calls}");
         out
     }
 }
@@ -749,6 +761,7 @@ pub(crate) struct JitDetailStats {
     single_op_counts: FxHashMap<&'static str, u64>,
     single_op_typed_counts: FxHashMap<String, u64>,
     ic_miss_by_reason: FxHashMap<&'static str, u64>,
+    runtime_helper_calls: FxHashMap<&'static str, u64>,
 }
 
 #[cfg(feature = "jit")]
@@ -912,6 +925,11 @@ impl JitDetailStats {
             .ic_miss_by_reason
             .iter()
             .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect();
+        snap.runtime_helper_calls = self
+            .runtime_helper_calls
+            .iter()
+            .map(|(k, v)| (*k, *v))
             .collect();
         snap
     }
@@ -9723,6 +9741,22 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_jit_runtime_call(&mut self, helper: &'static str) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        self.record_jit_runtime_call_slow(helper);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn record_jit_runtime_call_slow(&mut self, helper: &'static str) {
+        let detail = self.jit_detail_mut();
+        *detail.runtime_helper_calls.entry(helper).or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "jit")]
     pub(crate) fn describe_native_callable(
         &self,
         callee: JsValue,
@@ -10347,6 +10381,7 @@ impl Vm {
                             if evicted {
                                 if let Some(proto) = self.protos.get_mut(pid) {
                                     proto.hotness = 0;
+                                    proto.compile_countdown = 0;
                                 }
                                 if self.jit_stats_enabled {
                                     Self::mark_jit_fn_replaced(

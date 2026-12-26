@@ -1181,6 +1181,12 @@ pub const CALL_FLAG_MODULE: u32 = 1 << 13;
 pub const CALL_FLAG_NON_CONSTRUCTOR: u32 = 1 << 14;
 /// `FunctionProto::call_flags`: function uses unescaped `arguments` via frame-arg opcodes.
 pub const CALL_FLAG_UNESCAPED_ARGS: u32 = 1 << 15;
+/// `FunctionProto::call_flags`: function contains enough natively-compiled
+/// operations to benefit from Tier-2 (Cranelift) compilation.
+pub const CALL_FLAG_BENEFITS_TIER2: u32 = 1 << 16;
+/// `FunctionProto::call_flags`: function contains an `OpCode::LoopBack` that
+/// is not part of a `for..in` loop (`OpCode::ForInHasKey`).
+pub const CALL_FLAG_HAS_TIGHT_LOOP: u32 = 1 << 17;
 /// Mask of `CALL_FLAG_*` bits computed from bytecode that `sync_call_flags` preserves.
 const CALL_FLAG_CODE_MASK: u32 = CALL_FLAG_USES_NEW_TARGET
     | CALL_FLAG_USES_SUPER_CALL
@@ -1238,6 +1244,9 @@ pub struct FunctionProto {
     pub tier: Tier,
     /// Hotness counter incremented on calls and loop back-edges.
     pub hotness: u32,
+    /// Remaining ticks before the next tier/JIT compilation check (`0` = uninitialized,
+    /// `1` = trigger on next tick, `u32::MAX` = disabled/done).
+    pub compile_countdown: u32,
     /// Monotonic counter bumped whenever an inline cache on this prototype changes.
     pub ic_epoch: u32,
     /// Full-GC epoch at which this prototype's heap-handle inline caches were last swept/cleared.
@@ -1313,6 +1322,7 @@ impl Default for FunctionProto {
             template_sites: Vec::new(),
             tier: Tier::Tier0,
             hotness: 0,
+            compile_countdown: 0,
             ic_epoch: 0,
             ic_gc_epoch: 0,
             has_ic_handles: false,
@@ -1376,7 +1386,117 @@ impl FunctionProto {
         if self.tier == Tier::Tier1 {
             flags |= CALL_FLAG_TIER1;
         }
+        let (_code_has_loop, benefits_tier2, has_tight_loop) =
+            Self::compute_tier2_flags(&self.code);
+        if benefits_tier2 {
+            flags |= CALL_FLAG_BENEFITS_TIER2;
+        }
+        if has_tight_loop {
+            flags |= CALL_FLAG_HAS_TIGHT_LOOP;
+        }
         self.call_flags = flags;
+    }
+
+    /// Scans `code` once to compute `(has_loop, benefits_tier2, has_tight_loop)`.
+    pub fn compute_tier2_flags(code: &[OpCode]) -> (bool, bool, bool) {
+        let total = code.len();
+        if total == 0 {
+            return (false, false, false);
+        }
+        let mut has_loop = false;
+        let mut has_for_in = false;
+        let mut native_ops = 0usize;
+        let mut runtime_ops = 0usize;
+        for op in code {
+            match op {
+                OpCode::LoopBack { .. } => has_loop = true,
+                OpCode::ObjectKeys { .. } | OpCode::ForInHasKey { .. } => {
+                    has_for_in = true;
+                    runtime_ops += 1;
+                }
+                OpCode::MakeClosure { .. }
+                | OpCode::ArrayPush { .. }
+                | OpCode::ObjectSpread { .. }
+                | OpCode::ArraySpread { .. }
+                | OpCode::New { .. }
+                | OpCode::NewObject { .. }
+                | OpCode::NewArray { .. }
+                | OpCode::GetIterator { .. }
+                | OpCode::IteratorNext { .. }
+                | OpCode::CallSpread { .. }
+                | OpCode::PushTry { .. }
+                | OpCode::Throw { .. }
+                | OpCode::DeleteProp { .. }
+                | OpCode::In { .. }
+                | OpCode::ToString { .. }
+                | OpCode::ConcatN { .. } => {
+                    runtime_ops += 1;
+                }
+                OpCode::Add { .. }
+                | OpCode::AddInt { .. }
+                | OpCode::IncLocal { .. }
+                | OpCode::DecLocal { .. }
+                | OpCode::Sub { .. }
+                | OpCode::Mul { .. }
+                | OpCode::Div { .. }
+                | OpCode::Mod { .. }
+                | OpCode::Pow { .. }
+                | OpCode::BitAnd { .. }
+                | OpCode::BitOr { .. }
+                | OpCode::BitXor { .. }
+                | OpCode::Shl { .. }
+                | OpCode::Shr { .. }
+                | OpCode::UShr { .. }
+                | OpCode::EqEq { .. }
+                | OpCode::BangEq { .. }
+                | OpCode::StrictEq { .. }
+                | OpCode::StrictNe { .. }
+                | OpCode::Lt { .. }
+                | OpCode::LessInt { .. }
+                | OpCode::LtEq { .. }
+                | OpCode::Gt { .. }
+                | OpCode::GtEq { .. }
+                | OpCode::GetPropIc { .. }
+                | OpCode::SetPropIc { .. }
+                | OpCode::GetIndex { .. }
+                | OpCode::SetIndex { .. }
+                | OpCode::Call { .. }
+                | OpCode::CallMethod { .. } => {
+                    native_ops += 1;
+                }
+                _ => {}
+            }
+        }
+        let loop_count = code
+            .iter()
+            .filter(|op| matches!(op, OpCode::LoopBack { .. }))
+            .count();
+        let has_tight_loop = if !has_loop {
+            false
+        } else if !has_for_in {
+            true
+        } else if loop_count <= 1 {
+            false
+        } else {
+            code.iter().enumerate().any(|(pc, op)| {
+                if let OpCode::LoopBack { target } = *op {
+                    let start = (target as usize).min(pc);
+                    !code[start..pc]
+                        .iter()
+                        .any(|inner| matches!(inner, OpCode::ForInHasKey { .. }))
+                } else {
+                    false
+                }
+            })
+        };
+        let benefits = runtime_ops == 0
+            || (has_loop && !has_for_in && native_ops > runtime_ops)
+            || !(runtime_ops.saturating_mul(3) >= total
+                || (!has_loop
+                    && runtime_ops.saturating_mul(4) >= total
+                    && native_ops <= runtime_ops.saturating_mul(2))
+                || (has_for_in && runtime_ops.saturating_mul(5) >= total));
+        (has_loop, benefits, has_tight_loop)
     }
 
     /// Returns the number of inline cache slots on this prototype.
@@ -1587,6 +1707,7 @@ impl FunctionProto {
             template_sites: Vec::new(),
             tier: self.tier,
             hotness: self.hotness,
+            compile_countdown: 0,
             ic_epoch: self.ic_epoch,
             ic_gc_epoch: self.ic_gc_epoch,
             has_ic_handles: self.has_ic_handles,
@@ -1890,6 +2011,7 @@ impl FunctionProto {
         self.eval_class_env = None;
         self.ic_gc_epoch = 0;
         self.has_ic_handles = false;
+        self.compile_countdown = 0;
         self.source_text = None;
         self.source_arc = None;
         self.source_start = 0;
