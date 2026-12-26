@@ -2055,19 +2055,23 @@ pub extern "C" fn jit_get_global(
                                 slot.var_cell_ptr = cell_ptr;
                                 slot.var_struct_epoch = struct_epoch;
                                 slot.var_writable = writable;
-                            } else if vm.current_realm.index() == 0 {
-                                slot.var_cell_ptr = std::ptr::null_mut();
-                                slot.var_struct_epoch = 0;
-                                slot.var_writable = 0;
-                            }
-                            if is_plain {
-                                if slot.e0.epoch == epoch {
-                                    slot.e0.value = val;
-                                } else if slot.e1.epoch == epoch {
-                                    slot.e1.value = val;
-                                } else {
-                                    slot.e1 = slot.e0;
-                                    slot.e0 = GlobalIcEntry { epoch, value: val };
+                                slot.e0.epoch = 0;
+                                slot.e1.epoch = 0;
+                            } else {
+                                if vm.current_realm.index() == 0 {
+                                    slot.var_cell_ptr = std::ptr::null_mut();
+                                    slot.var_struct_epoch = 0;
+                                    slot.var_writable = 0;
+                                }
+                                if is_plain {
+                                    if slot.e0.epoch == epoch {
+                                        slot.e0.value = val;
+                                    } else if slot.e1.epoch == epoch {
+                                        slot.e1.value = val;
+                                    } else {
+                                        slot.e1 = slot.e0;
+                                        slot.e0 = GlobalIcEntry { epoch, value: val };
+                                    }
                                 }
                             }
                         }

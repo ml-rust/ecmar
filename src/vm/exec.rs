@@ -2221,7 +2221,7 @@ impl Vm {
         let p_idx = proto_id as usize;
         let n_idx = name_idx as usize;
         let epoch = self.cur_realm.global_epoch;
-        let (name_owned, const_len) = self
+        let (name_small, const_len) = self
             .protos
             .get(p_idx)
             .map(|p| {
@@ -2234,13 +2234,26 @@ impl Vm {
                             None
                         }
                     })
-                    .unwrap_or("")
-                    .to_owned();
-                (name, p.constants.len())
+                    .unwrap_or("");
+                (
+                    crate::vm::ops::SmallKeyName::from_str(name),
+                    p.constants.len(),
+                )
             })
-            .unwrap_or_default();
-        let val = self.get_global_value(&name_owned, allow_missing_for_typeof)?;
-        if self.is_cacheable_plain_global(&name_owned) {
+            .unwrap_or_else(|| (crate::vm::ops::SmallKeyName::from_str(""), 0));
+        let name_str = name_small.as_str();
+        let val = self.get_global_value(name_str, allow_missing_for_typeof)?;
+        #[cfg(feature = "jit")]
+        let var_cell = if self.jit_compiler.is_some() && self.current_realm.index() == 0 {
+            self.global_var_cell_info(name_str)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "jit"))]
+        let var_cell: Option<(*mut u64, u8)> = None;
+        let is_plain = self.is_cacheable_plain_global(name_str);
+        if var_cell.is_some() || is_plain {
+            let struct_epoch = self.global_struct_epoch;
             if self.proto_global_ic.len() <= p_idx {
                 self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
             }
@@ -2250,13 +2263,23 @@ impl Vm {
                 row.resize(min_len, crate::ic::GlobalIcSlot::EMPTY);
             }
             let slot = &mut row[n_idx];
-            if slot.e0.epoch == epoch {
-                slot.e0.value = val;
-            } else if slot.e1.epoch == epoch {
-                slot.e1.value = val;
-            } else {
-                slot.e1 = slot.e0;
-                slot.e0 = crate::vm::GlobalIcEntry { epoch, value: val };
+            if let Some((cell_ptr, writable)) = var_cell {
+                slot.lex_slot = u32::MAX;
+                slot.lex_is_const = 0;
+                slot.var_cell_ptr = cell_ptr;
+                slot.var_struct_epoch = struct_epoch;
+                slot.var_writable = writable;
+                slot.e0.epoch = 0;
+                slot.e1.epoch = 0;
+            } else if is_plain {
+                if slot.e0.epoch == epoch {
+                    slot.e0.value = val;
+                } else if slot.e1.epoch == epoch {
+                    slot.e1.value = val;
+                } else {
+                    slot.e1 = slot.e0;
+                    slot.e0 = crate::vm::GlobalIcEntry { epoch, value: val };
+                }
             }
         }
         Ok(val)

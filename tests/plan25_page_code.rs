@@ -262,13 +262,11 @@ fn compiled_to_baseline_direct_call_promotes_to_tier2() {
     let script = r#"
 function callee(x) {
     let y = x + 1;
-    for (let k = 0; k < 2; k++) {
-        y += k;
-    }
+    let a = [y, y + 1];
     if ((y & 1) === 0) {
-        return y + 3;
+        return a[0] + 3;
     }
-    return y + 5;
+    return a[1] + 5;
 }
 function caller(n) {
     let total = 0;

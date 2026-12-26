@@ -6188,6 +6188,7 @@ impl Vm {
     #[inline]
     pub(crate) fn bump_global_struct_epoch(&mut self) {
         self.global_struct_epoch = self.global_struct_epoch.wrapping_add(1).max(1);
+        self.bump_global_value_epoch();
     }
 
     /// Advances `global_epoch` and `global_struct_epoch`, skipping `0` so zeroed IC slots always miss.
@@ -6301,7 +6302,14 @@ impl Vm {
                 .and_then(|s| s.global_this.as_handle())
         };
         if let Some(gt) = gt_opt {
-            self.heap.write_barrier(gt.index() as usize);
+            let cell = gt.index();
+            self.heap.write_barrier(cell as usize);
+            if self.heap.obj(gt).is_some_and(|o| !o.is_dict()) {
+                let storage = (self.heap.arena().read(cell, 1) & 0xFFFF_FFFF) as u32;
+                if storage != 0 {
+                    self.heap.write_barrier(storage as usize);
+                }
+            }
         }
     }
 
@@ -7601,7 +7609,7 @@ impl Vm {
         // Publish all eligible Baseline targets to DirectCallTarget so compiled callers
         // avoid `no_direct_target` exits; `flush_direct_call_runs` folds direct-call runs
         // into `fast_execs` and triggers Tier-2 promotion when ready.
-        let baseline_direct_ok = true;
+        let baseline_direct_ok = !proto.has_loop || self.hot_threshold >= 10_000_000;
         let jit_entry = if base_eligible {
             self.jit_table
                 .get(idx)
@@ -7955,7 +7963,14 @@ impl Vm {
                 state.trace_roots(&mut f);
             }
         }
-        for table in &self.global_lex_tables {
+        for (idx, table) in self.global_lex_tables.iter().enumerate() {
+            let live = idx == self.current_realm.index as usize
+                || self.realms.get(idx).is_some_and(|slot| {
+                    (include_proto_caches || !slot.dropped) && slot.state.is_some()
+                });
+            if !live {
+                continue;
+            }
             for cell in &table.cells {
                 if cell.initialized != 0 {
                     f("global_lex_cells", JsValue::from_bits(cell.value_bits));
@@ -8713,6 +8728,19 @@ impl Vm {
                 global_names.entry(h.index()).or_insert(name.as_str());
             }
         }
+        if let Some(table) = self
+            .global_lex_tables
+            .get(self.current_realm.index as usize)
+        {
+            for (name, &slot) in &table.slots {
+                if let Some(cell) = table.cells.get(slot as usize)
+                    && cell.initialized != 0
+                    && let Some(h) = JsValue::from_bits(cell.value_bits).as_handle()
+                {
+                    global_names.entry(h.index()).or_insert(name.as_str());
+                }
+            }
+        }
 
         // Seed queue from the exact same root visitor as full GC.
         self.visit_gc_roots(false, |group, val| {
@@ -8723,10 +8751,12 @@ impl Vm {
             if cell == 0 || !self.heap.is_cell_allocated(cell) || parents.contains_key(&cell) {
                 return;
             }
-            let detail = if group == "globals"
+            let detail = if (group == "globals" || group == "global_lex_cells")
                 && let Some(&name) = global_names.get(&cell)
             {
                 format!("globals:{name}")
+            } else if group == "global_lex_cells" {
+                "globals".to_owned()
             } else {
                 group.to_owned()
             };
@@ -12250,6 +12280,7 @@ impl Vm {
             if !Self::ic_check_values_match(hit_val, gt_val) {
                 self.ic_check_abort("MISMATCH", site, op, cache_kind, name, hit_val, gt_val);
             }
+            return;
         }
         let Some(expected) = self.cur_realm.globals.get(name).copied() else {
             self.ic_check_abort(

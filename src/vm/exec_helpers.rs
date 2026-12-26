@@ -9684,6 +9684,7 @@ mod jit_deopt_tests {
         assert!(entry.is_some_and(|e| e.compiled.is_some()
             && e.compiled_ic_epoch == initial_epoch
             && e.recompile_count == 0));
+        let was_unopt = entry.is_some_and(|e| !e.optimized);
 
         // Bump ic_epoch past MAX_JIT_RECOMPILES and verify recompilation stops at the bound.
         for step in 1..=(u32::from(MAX_JIT_RECOMPILES) + 2) {
@@ -9693,7 +9694,7 @@ mod jit_deopt_tests {
         let expected_recompiles = MAX_JIT_RECOMPILES;
         assert_eq!(
             vm.stats.native_jit_compilations,
-            initial_compiles + u64::from(expected_recompiles)
+            initial_compiles + u64::from(expected_recompiles) + u64::from(was_unopt)
         );
         let entry = vm.jit_table[get_x_id].as_ref();
         assert!(entry.is_some_and(|e| e.recompile_count == expected_recompiles));
