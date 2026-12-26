@@ -20,6 +20,15 @@ pub(crate) use super::frame::{
     FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExtras, FrameStack, SavedFrame,
 };
 
+/// Resolved storage location for a realm 0 `globalThis` own data property.
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlobalVarSlot {
+    /// Arena inline or overflow slot pointer with writable flag (`1`/`0`).
+    ArenaPtr(*mut u64, u8),
+    /// Entry index in `DictProperties::entries` with writable flag (`1`/`0`).
+    DictIdx(u32, u8),
+}
 /// Default cooperative fuel budget (50 million loop/call ticks).
 pub const DEFAULT_FUEL: u64 = 50_000_000;
 
@@ -6203,11 +6212,11 @@ impl Vm {
     /// Returns a direct pointer to an existing own data property slot on realm 0's `globalThis`
     /// together with its writable flag (`1` = writable data property, `0` = read-only).
     ///
-    /// Returns `None` for non-root realms, dictionary-mode global objects, lexical globals,
-    /// missing/inherited properties, and accessors. The returned pointer stays valid only
-    /// while `self.heap.global_struct_epoch` is unchanged.
+    /// Returns `None` for non-root realms, lexical globals, missing/inherited properties,
+    /// and accessors. Shape-mode properties return an arena pointer; dictionary-mode properties
+    /// return an entry index into `DictProperties::entries` (no raw pointer cached in IC).
     #[cfg(feature = "jit")]
-    pub(crate) fn global_var_cell_info(&mut self, name: &str) -> Option<(*mut u64, u8)> {
+    pub(crate) fn global_var_cell_info(&mut self, name: &str) -> Option<GlobalVarSlot> {
         if self.current_realm.index() != 0 {
             return None;
         }
@@ -6229,7 +6238,17 @@ impl Vm {
         let flags =
             crate::gc::CellFlags::from_bits(((w0 >> crate::gc::header::FLAGS_SHIFT) & 0xFF) as u8);
         if flags.contains(crate::gc::CellFlags::DICT_MODE) {
-            return None;
+            let dict = self.heap.side_tables().dict_props.get(&cell)?;
+            let idx = dict.get_index(key)?;
+            let (_, _, opt_desc) = dict.entries.get(idx)?;
+            let desc = opt_desc.unwrap_or_else(crate::property::PropertyDescriptor::data_default);
+            let is_writable = match desc.kind {
+                crate::property::PropertyKind::Data => {
+                    desc.attrs.writable && !self.cur_realm.global_consts.contains(name)
+                }
+                crate::property::PropertyKind::Accessor { .. } => return None,
+            };
+            return Some(GlobalVarSlot::DictIdx(idx as u32, u8::from(is_writable)));
         }
         let shape = (w0 >> crate::gc::header::SHAPE_SHIFT) as u32;
         let slot = self.shapes.lookup_key(crate::shape::ShapeId(shape), key)?;
@@ -6255,7 +6274,10 @@ impl Vm {
             let word_off =
                 (cell + crate::heap::arena_store::OBJ_INLINE_OFFSET + slot) as usize & mask;
             let base = self.heap.arena_base_mut();
-            return Some((base.wrapping_add(word_off), u8::from(is_writable)));
+            return Some(GlobalVarSlot::ArenaPtr(
+                base.wrapping_add(word_off),
+                u8::from(is_writable),
+            ));
         }
         let w1 = self.heap.arena().read(cell, 1);
         let storage = (w1 >> crate::gc::header::STORAGE_SHIFT) as u32;
@@ -6273,7 +6295,43 @@ impl Vm {
         let word_off =
             (storage + crate::heap::arena_store::SLOTS_DATA_OFFSET + ov_idx) as usize & mask;
         let base = self.heap.arena_base_mut();
-        Some((base.wrapping_add(word_off), u8::from(is_writable)))
+        Some(GlobalVarSlot::ArenaPtr(
+            base.wrapping_add(word_off),
+            u8::from(is_writable),
+        ))
+    }
+
+    /// Returns `(entries_ptr, entries_len)` for realm 0 `globalThis`'s `DictProperties::entries`,
+    /// or `(null, 0)` if not in realm 0 or not in dictionary mode.
+    #[cfg(feature = "jit")]
+    pub(crate) fn global_dict_entries_raw(&mut self) -> (*mut u8, u32) {
+        if self.current_realm.index() != 0 {
+            return (std::ptr::null_mut(), 0);
+        }
+        let Some(gt) = self.cur_realm.global_this.as_handle() else {
+            return (std::ptr::null_mut(), 0);
+        };
+        let cell = gt.index();
+        let w0 = self.heap.arena().read(cell, 0);
+        let kind = ((w0 >> crate::gc::header::KIND_SHIFT) & 0xFF) as u8;
+        if kind != crate::value::HeapKind::Object as u8 {
+            return (std::ptr::null_mut(), 0);
+        }
+        let flags =
+            crate::gc::CellFlags::from_bits(((w0 >> crate::gc::header::FLAGS_SHIFT) & 0xFF) as u8);
+        if !flags.contains(crate::gc::CellFlags::DICT_MODE) {
+            return (std::ptr::null_mut(), 0);
+        }
+        self.heap
+            .side_tables()
+            .dict_props
+            .get(&cell)
+            .map_or((std::ptr::null_mut(), 0), |dict| {
+                (
+                    dict.entries.as_ptr().cast_mut().cast::<u8>(),
+                    dict.entries.len() as u32,
+                )
+            })
     }
 
     /// Ensures realm 0's `globalThis` is in the sticky-mark remembered set before minor GC

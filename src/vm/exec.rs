@@ -2251,9 +2251,10 @@ impl Vm {
             None
         };
         #[cfg(not(feature = "jit"))]
-        let var_cell: Option<(*mut u64, u8)> = None;
+        let var_cell: Option<()> = None;
         let is_plain = self.is_cacheable_plain_global(name_str);
         if var_cell.is_some() || is_plain {
+            #[cfg(feature = "jit")]
             let struct_epoch = self.heap.global_struct_epoch;
             if self.proto_global_ic.len() <= p_idx {
                 self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
@@ -2264,15 +2265,28 @@ impl Vm {
                 row.resize(min_len, crate::ic::GlobalIcSlot::EMPTY);
             }
             let slot = &mut row[n_idx];
-            if let Some((cell_ptr, writable)) = var_cell {
+            #[cfg(feature = "jit")]
+            if let Some(info) = var_cell {
                 slot.lex_slot = u32::MAX;
                 slot.lex_is_const = 0;
-                slot.var_cell_ptr = cell_ptr;
+                match info {
+                    crate::vm::state::GlobalVarSlot::ArenaPtr(ptr, writable) => {
+                        slot.var_cell_ptr = ptr;
+                        slot.var_dict_idx = u32::MAX;
+                        slot.var_writable = writable;
+                    }
+                    crate::vm::state::GlobalVarSlot::DictIdx(idx, writable) => {
+                        slot.var_cell_ptr = std::ptr::null_mut();
+                        slot.var_dict_idx = idx;
+                        slot.var_writable = writable;
+                    }
+                }
                 slot.var_struct_epoch = struct_epoch;
-                slot.var_writable = writable;
                 slot.e0.epoch = 0;
                 slot.e1.epoch = 0;
-            } else if is_plain {
+                return Ok(val);
+            }
+            if is_plain {
                 if slot.e0.epoch == epoch {
                     slot.e0.value = val;
                 } else if slot.e1.epoch == epoch {

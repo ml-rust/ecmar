@@ -6696,14 +6696,12 @@ fn emit_get_global(
     builder.def_var(state.tmp_i64, lex_val);
     builder.ins().jump(done_block, &[]);
 
+    let var_dict_block = builder.create_block();
+    let var_dict_addr_block = builder.create_block();
+    let var_arena_block = builder.create_block();
+    builder.append_block_param(var_hit_block, state.ptr_ty);
+
     builder.switch_to_block(check_var_block);
-    let var_cell_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        slot_ptr,
-        offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
-    );
-    let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
     let var_realm_idx = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
@@ -6733,19 +6731,89 @@ fn emit_get_global(
     let struct_epoch_eq = builder
         .ins()
         .icmp(IntCC::Equal, var_struct_epoch, cur_struct_epoch);
-    let var_ok = builder.ins().band(var_ptr_ok, var_realm_ok);
-    let var_ok = builder.ins().band(var_ok, struct_epoch_nz);
-    let var_ok = builder.ins().band(var_ok, struct_epoch_eq);
+    let var_guard_ok = builder.ins().band(var_realm_ok, struct_epoch_nz);
+    let var_guard_ok = builder.ins().band(var_guard_ok, struct_epoch_eq);
     builder
         .ins()
-        .brif(var_ok, var_hit_block, &[], check_epoch_block, &[]);
+        .brif(var_guard_ok, var_arena_block, &[], check_epoch_block, &[]);
+
+    builder.switch_to_block(var_arena_block);
+    let var_cell_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
+    );
+    let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
+    builder.ins().brif(
+        var_ptr_ok,
+        var_hit_block,
+        &[cranelift_codegen::ir::BlockArg::Value(var_cell_ptr)],
+        var_dict_block,
+        &[],
+    );
+
+    builder.switch_to_block(var_dict_block);
+    let var_dict_idx = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_dict_idx) as i32,
+    );
+    let dict_idx_ok =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, var_dict_idx, i64::from(u32::MAX as i32));
+    let dict_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_dict_entries_ptr) as i32,
+    );
+    let dict_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, dict_ptr, 0);
+    let dict_len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_dict_entries_len) as i32,
+    );
+    let dict_in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, var_dict_idx, dict_len);
+    let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
+    let dict_ok = builder.ins().band(dict_ok, dict_in_bounds);
+    builder
+        .ins()
+        .brif(dict_ok, var_dict_addr_block, &[], check_epoch_block, &[]);
+
+    builder.switch_to_block(var_dict_addr_block);
+    let dict_idx_ext = if state.ptr_ty == types::I32 {
+        var_dict_idx
+    } else {
+        builder.ins().uextend(state.ptr_ty, var_dict_idx)
+    };
+    let stride = builder.ins().iconst(
+        state.ptr_ty,
+        crate::heap::DictProperties::ENTRY_STRIDE as i64,
+    );
+    let entry_off = builder.ins().imul(dict_idx_ext, stride);
+    let entry_ptr = builder.ins().iadd(dict_ptr, entry_off);
+    let dict_val_ptr = builder.ins().iadd_imm_s(
+        entry_ptr,
+        crate::heap::DictProperties::ENTRY_VALUE_OFFSET as i64,
+    );
+    builder.ins().jump(
+        var_hit_block,
+        &[cranelift_codegen::ir::BlockArg::Value(dict_val_ptr)],
+    );
 
     builder.switch_to_block(var_hit_block);
+    let resolved_var_ptr = builder.block_params(var_hit_block)[0];
     #[cfg(feature = "ic-check")]
-    emit_ic_check_global_var_ptr(builder, state, var_cell_ptr, name_idx, 0);
+    emit_ic_check_global_var_ptr(builder, state, resolved_var_ptr, name_idx, 0);
     let var_val = builder
         .ins()
-        .load(types::I64, MemFlagsData::trusted(), var_cell_ptr, 0);
+        .load(types::I64, MemFlagsData::trusted(), resolved_var_ptr, 0);
     #[cfg(feature = "ic-check")]
     emit_ic_check_global_hit(builder, state, name_idx, var_val);
     builder.def_var(state.tmp_i64, var_val);
@@ -6959,14 +7027,12 @@ fn emit_set_global(
     );
     builder.ins().jump(done_block, &[]);
 
+    let var_dict_block = builder.create_block();
+    let var_dict_addr_block = builder.create_block();
+    let var_arena_block = builder.create_block();
+    builder.append_block_param(var_store_block, state.ptr_ty);
+
     builder.switch_to_block(check_var_block);
-    let var_cell_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        slot_ptr,
-        offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
-    );
-    let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
     let var_realm_idx = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
@@ -7003,20 +7069,90 @@ fn emit_set_global(
     let struct_epoch_eq = builder
         .ins()
         .icmp(IntCC::Equal, var_struct_epoch, cur_struct_epoch);
-    let var_ok = builder.ins().band(var_ptr_ok, var_realm_ok);
-    let var_ok = builder.ins().band(var_ok, var_writable_ok);
-    let var_ok = builder.ins().band(var_ok, struct_epoch_nz);
-    let var_ok = builder.ins().band(var_ok, struct_epoch_eq);
+    let var_guard_ok = builder.ins().band(var_realm_ok, var_writable_ok);
+    let var_guard_ok = builder.ins().band(var_guard_ok, struct_epoch_nz);
+    let var_guard_ok = builder.ins().band(var_guard_ok, struct_epoch_eq);
     builder
         .ins()
-        .brif(var_ok, var_store_block, &[], slow_block, &[]);
+        .brif(var_guard_ok, var_arena_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(var_arena_block);
+    let var_cell_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
+    );
+    let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
+    builder.ins().brif(
+        var_ptr_ok,
+        var_store_block,
+        &[cranelift_codegen::ir::BlockArg::Value(var_cell_ptr)],
+        var_dict_block,
+        &[],
+    );
+
+    builder.switch_to_block(var_dict_block);
+    let var_dict_idx = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        slot_ptr,
+        offset_of!(GlobalIcSlot, var_dict_idx) as i32,
+    );
+    let dict_idx_ok =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, var_dict_idx, i64::from(u32::MAX as i32));
+    let dict_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_dict_entries_ptr) as i32,
+    );
+    let dict_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, dict_ptr, 0);
+    let dict_len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_dict_entries_len) as i32,
+    );
+    let dict_in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, var_dict_idx, dict_len);
+    let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
+    let dict_ok = builder.ins().band(dict_ok, dict_in_bounds);
+    builder
+        .ins()
+        .brif(dict_ok, var_dict_addr_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(var_dict_addr_block);
+    let dict_idx_ext = if state.ptr_ty == types::I32 {
+        var_dict_idx
+    } else {
+        builder.ins().uextend(state.ptr_ty, var_dict_idx)
+    };
+    let stride = builder.ins().iconst(
+        state.ptr_ty,
+        crate::heap::DictProperties::ENTRY_STRIDE as i64,
+    );
+    let entry_off = builder.ins().imul(dict_idx_ext, stride);
+    let entry_ptr = builder.ins().iadd(dict_ptr, entry_off);
+    let dict_val_ptr = builder.ins().iadd_imm_s(
+        entry_ptr,
+        crate::heap::DictProperties::ENTRY_VALUE_OFFSET as i64,
+    );
+    builder.ins().jump(
+        var_store_block,
+        &[cranelift_codegen::ir::BlockArg::Value(dict_val_ptr)],
+    );
 
     builder.switch_to_block(var_store_block);
+    let resolved_var_ptr = builder.block_params(var_store_block)[0];
     #[cfg(feature = "ic-check")]
-    emit_ic_check_global_var_ptr(builder, state, var_cell_ptr, name_idx, 1);
+    emit_ic_check_global_var_ptr(builder, state, resolved_var_ptr, name_idx, 1);
     builder
         .ins()
-        .store(MemFlagsData::trusted(), val, var_cell_ptr, 0);
+        .store(MemFlagsData::trusted(), val, resolved_var_ptr, 0);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
@@ -22021,6 +22157,9 @@ mod tests {
             native_stack_limit: 0,
             global_lex_ptr: std::ptr::null_mut(),
             global_lex_len: 0,
+            global_dict_entries_ptr: std::ptr::null_mut(),
+            global_dict_entries_len: 0,
+            _global_dict_pad: 0,
             global_this_bits,
             vm_frames_depth: vm.frames.len() as u32,
             context_bits: 0,
@@ -22501,6 +22640,9 @@ mod tests {
             native_stack_limit: 0,
             global_lex_ptr: std::ptr::null_mut(),
             global_lex_len: 0,
+            global_dict_entries_ptr: std::ptr::null_mut(),
+            global_dict_entries_len: 0,
+            _global_dict_pad: 0,
             global_this_bits,
             vm_frames_depth: vm.frames.len() as u32,
             context_bits: 0,

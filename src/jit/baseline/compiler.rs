@@ -267,6 +267,8 @@ mod x86_64_impl {
     const OFF_GLOBAL_ICS_LEN: i32 = offset_of!(JitContext, global_ics_len) as i32;
     const OFF_GLOBAL_LEX_PTR: i32 = offset_of!(JitContext, global_lex_ptr) as i32;
     const OFF_GLOBAL_LEX_LEN: i32 = offset_of!(JitContext, global_lex_len) as i32;
+    const OFF_GLOBAL_DICT_ENTRIES_PTR: i32 = offset_of!(JitContext, global_dict_entries_ptr) as i32;
+    const OFF_GLOBAL_DICT_ENTRIES_LEN: i32 = offset_of!(JitContext, global_dict_entries_len) as i32;
     const OFF_REALM_INDEX: i32 = offset_of!(JitContext, realm_index) as i32;
     const OFF_THIS_BITS: i32 = offset_of!(JitContext, this_bits) as i32;
     const OFF_FUEL: i32 = offset_of!(JitContext, fuel) as i32;
@@ -350,6 +352,9 @@ mod x86_64_impl {
     const OFF_GIC_VAR_WRITABLE: i32 = offset_of!(GlobalIcSlot, var_writable) as i32;
     const OFF_GIC_VAR_CELL_PTR: i32 = offset_of!(GlobalIcSlot, var_cell_ptr) as i32;
     const OFF_GIC_VAR_STRUCT_EPOCH: i32 = offset_of!(GlobalIcSlot, var_struct_epoch) as i32;
+    const OFF_GIC_VAR_DICT_IDX: i32 = offset_of!(GlobalIcSlot, var_dict_idx) as i32;
+    const DICT_ENTRY_STRIDE: u32 = crate::heap::DictProperties::ENTRY_STRIDE as u32;
+    const DICT_ENTRY_VALUE_OFFSET: i32 = crate::heap::DictProperties::ENTRY_VALUE_OFFSET as i32;
     const OFF_LEX_VALUE: i32 = offset_of!(GlobalLexCell, value_bits) as i32;
     const OFF_LEX_INITIALIZED: i32 = offset_of!(GlobalLexCell, initialized) as i32;
     const OFF_LEX_IS_CONST: i32 = offset_of!(GlobalLexCell, is_const) as i32;
@@ -1374,10 +1379,6 @@ mod x86_64_impl {
             let global_this_pos = self.a.pos();
             self.a.patch_rel32(j_global_this, global_this_pos);
             // Direct globalThis slot fast path guarded by global_struct_epoch (realm 0 only).
-            self.a
-                .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_VAR_CELL_PTR);
-            self.a.test_rr(Reg::Rcx, Reg::Rcx);
-            let j_var_miss_null = self.a.jcc_rel32(Cond::E);
             self.a.mov_rm32(Reg::R9, CTX, OFF_REALM_INDEX);
             self.a.test_rr32(Reg::R9, Reg::R9);
             let j_var_miss_realm = self.a.jcc_rel32(Cond::Ne);
@@ -1389,6 +1390,26 @@ mod x86_64_impl {
                 .mov_rm(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_STRUCT_EPOCH);
             self.a.cmp_rr(Reg::R8, Reg::Rdx);
             let j_var_miss_epoch = self.a.jcc_rel32(Cond::Ne);
+            self.a
+                .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_VAR_CELL_PTR);
+            self.a.test_rr(Reg::Rcx, Reg::Rcx);
+            let j_var_arena_hit = self.a.jcc_rel32(Cond::Ne);
+            self.a
+                .mov_rm32(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_DICT_IDX);
+            self.a.cmp_ri32(Reg::R8, -1i32);
+            let j_var_miss_dict_idx = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm(Reg::Rcx, CTX, OFF_GLOBAL_DICT_ENTRIES_PTR);
+            self.a.test_rr(Reg::Rcx, Reg::Rcx);
+            let j_var_miss_dict_ptr = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm32(Reg::R9, CTX, OFF_GLOBAL_DICT_ENTRIES_LEN);
+            self.a.cmp_rr32(Reg::R8, Reg::R9);
+            let j_var_miss_dict_oob = self.a.jcc_rel32(Cond::Ae);
+            self.a.mov_ri32(Reg::R9, DICT_ENTRY_STRIDE);
+            self.a.imul_rr32(Reg::R8, Reg::R9);
+            self.a.add_rr(Reg::Rcx, Reg::R8);
+            self.a.add_ri64(Reg::Rcx, DICT_ENTRY_VALUE_OFFSET);
+            let var_hit_pos = self.a.pos();
+            self.a.patch_rel32(j_var_arena_hit, var_hit_pos);
             #[cfg(feature = "ic-check")]
             self.emit_ic_check_global_var_ptr(name_idx, 0);
             self.a.mov_rm(Reg::Rax, Reg::Rcx, 0);
@@ -1398,10 +1419,12 @@ mod x86_64_impl {
             let j_done_var = self.a.jmp_rel32();
 
             let check_epoch_pos = self.a.pos();
-            self.a.patch_rel32(j_var_miss_null, check_epoch_pos);
             self.a.patch_rel32(j_var_miss_realm, check_epoch_pos);
             self.a.patch_rel32(j_var_miss_zero, check_epoch_pos);
             self.a.patch_rel32(j_var_miss_epoch, check_epoch_pos);
+            self.a.patch_rel32(j_var_miss_dict_idx, check_epoch_pos);
+            self.a.patch_rel32(j_var_miss_dict_ptr, check_epoch_pos);
+            self.a.patch_rel32(j_var_miss_dict_oob, check_epoch_pos);
             self.a.mov_rm(Reg::Rdx, CTX, OFF_GLOBAL_EPOCH_PTR);
             self.a.mov_rm(Reg::Rdx, Reg::Rdx, 0);
             self.a.test_rr(Reg::Rdx, Reg::Rdx);
@@ -1502,10 +1525,6 @@ mod x86_64_impl {
             // Direct globalThis slot fast path guarded by global_struct_epoch (realm 0, writable).
             let var_check_pos = self.a.pos();
             self.a.patch_rel32(j_var_check, var_check_pos);
-            self.a
-                .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_VAR_CELL_PTR);
-            self.a.test_rr(Reg::Rcx, Reg::Rcx);
-            let s_var_null = self.a.jcc_rel32(Cond::E);
             self.a.mov_rm32(Reg::R9, CTX, OFF_REALM_INDEX);
             self.a.test_rr32(Reg::R9, Reg::R9);
             let s_var_realm = self.a.jcc_rel32(Cond::Ne);
@@ -1521,6 +1540,26 @@ mod x86_64_impl {
                 .mov_rm(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_STRUCT_EPOCH);
             self.a.cmp_rr(Reg::R8, Reg::Rdx);
             let s_var_epoch = self.a.jcc_rel32(Cond::Ne);
+            self.a
+                .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_VAR_CELL_PTR);
+            self.a.test_rr(Reg::Rcx, Reg::Rcx);
+            let j_var_arena_store = self.a.jcc_rel32(Cond::Ne);
+            self.a
+                .mov_rm32(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_DICT_IDX);
+            self.a.cmp_ri32(Reg::R8, -1i32);
+            let s_var_dict_idx = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm(Reg::Rcx, CTX, OFF_GLOBAL_DICT_ENTRIES_PTR);
+            self.a.test_rr(Reg::Rcx, Reg::Rcx);
+            let s_var_dict_ptr = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm32(Reg::R9, CTX, OFF_GLOBAL_DICT_ENTRIES_LEN);
+            self.a.cmp_rr32(Reg::R8, Reg::R9);
+            let s_var_dict_oob = self.a.jcc_rel32(Cond::Ae);
+            self.a.mov_ri32(Reg::R9, DICT_ENTRY_STRIDE);
+            self.a.imul_rr32(Reg::R8, Reg::R9);
+            self.a.add_rr(Reg::Rcx, Reg::R8);
+            self.a.add_ri64(Reg::Rcx, DICT_ENTRY_VALUE_OFFSET);
+            let var_store_pos = self.a.pos();
+            self.a.patch_rel32(j_var_arena_store, var_store_pos);
             #[cfg(feature = "ic-check")]
             self.emit_ic_check_global_var_ptr(name_idx, 1);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
@@ -1534,11 +1573,13 @@ mod x86_64_impl {
             self.a.patch_rel32(s_oob, slow_pos);
             self.a.patch_rel32(s_tdz, slow_pos);
             self.a.patch_rel32(s_const, slow_pos);
-            self.a.patch_rel32(s_var_null, slow_pos);
             self.a.patch_rel32(s_var_realm, slow_pos);
             self.a.patch_rel32(s_var_ro, slow_pos);
             self.a.patch_rel32(s_var_zero, slow_pos);
             self.a.patch_rel32(s_var_epoch, slow_pos);
+            self.a.patch_rel32(s_var_dict_idx, slow_pos);
+            self.a.patch_rel32(s_var_dict_ptr, slow_pos);
+            self.a.patch_rel32(s_var_dict_oob, slow_pos);
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
             self.a.mov_rr(Reg::Rdi, CTX);

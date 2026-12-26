@@ -1475,17 +1475,21 @@ pub struct GlobalIcSlot {
     pub lex_is_const: u8,
     /// `1` if `var_cell_ptr` points to a writable own data property, `0` if read-only.
     pub var_writable: u8,
-    /// Padding to keep `GlobalIcSlot` 56 bytes (8-byte aligned).
+    /// Padding for 8-byte alignment before `var_cell_ptr`.
     pub _pad: [u8; 2],
-    /// Direct pointer to the `u64` value slot on `globalThis` (`null` if none).
+    /// Direct pointer to the `u64` value slot on `globalThis` (`null` if none or dict-mode).
     pub var_cell_ptr: *mut u64,
-    /// `Vm::global_struct_epoch` under which `var_cell_ptr` is valid (`0` = invalid).
+    /// `Vm::global_struct_epoch` under which `var_cell_ptr` / `var_dict_idx` is valid (`0` = invalid).
     pub var_struct_epoch: u64,
+    /// Entry index in realm 0 `globalThis`'s `DictProperties::entries` (`u32::MAX` if none).
+    pub var_dict_idx: u32,
+    /// Padding to keep `GlobalIcSlot` 64 bytes (8-byte aligned).
+    pub _pad2: u32,
 }
 
 impl GlobalIcSlot {
     /// Empty slot with epochs set to `0`, values set to `undefined`, `lex_slot = u32::MAX`,
-    /// and no cached `globalThis` slot pointer.
+    /// and no cached `globalThis` slot pointer or dict index.
     pub const EMPTY: Self = Self {
         e0: GlobalIcEntry {
             epoch: 0,
@@ -1501,7 +1505,9 @@ impl GlobalIcSlot {
         _pad: [0; 2],
         var_cell_ptr: std::ptr::null_mut(),
         var_struct_epoch: 0,
+        var_dict_idx: u32::MAX,
+        _pad2: 0,
     };
 }
 
-const _: () = assert!(std::mem::size_of::<GlobalIcSlot>() == 56);
+const _: () = assert!(std::mem::size_of::<GlobalIcSlot>() == 64);

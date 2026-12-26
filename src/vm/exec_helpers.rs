@@ -7944,6 +7944,9 @@ impl Vm {
         let (global_lex_ptr, global_lex_len) = self.global_lex_raw();
         ctx.global_lex_ptr = global_lex_ptr;
         ctx.global_lex_len = global_lex_len;
+        let (global_dict_entries_ptr, global_dict_entries_len) = self.global_dict_entries_raw();
+        ctx.global_dict_entries_ptr = global_dict_entries_ptr;
+        ctx.global_dict_entries_len = global_dict_entries_len;
         ctx.realm_index = self.current_realm.index();
         ctx.string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
         ctx.symbol_proto_idx = self.cur_realm.symbol_proto.map_or(0, Handle::index);
@@ -7989,9 +7992,12 @@ impl Vm {
         let obj_has_own_prop_bits = self.current_obj_has_own_prop_bits();
         let object_proto_clean = u32::from(self.is_virtual_alloc_proto_clean());
         let (global_lex_ptr, global_lex_len) = self.global_lex_raw();
+        let (global_dict_entries_ptr, global_dict_entries_len) = self.global_dict_entries_raw();
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
             ctx.global_lex_ptr = global_lex_ptr;
             ctx.global_lex_len = global_lex_len;
+            ctx.global_dict_entries_ptr = global_dict_entries_ptr;
+            ctx.global_dict_entries_len = global_dict_entries_len;
             ctx.realm_index = realm_index;
             ctx.global_epoch_ptr = global_epoch_ptr;
             ctx.global_struct_epoch_ptr = global_struct_epoch_ptr;
@@ -8043,6 +8049,7 @@ impl Vm {
 
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
         let (global_lex_ptr, global_lex_len) = self.global_lex_raw();
+        let (global_dict_entries_ptr, global_dict_entries_len) = self.global_dict_entries_raw();
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
         let vm_frames_depth = self.frames.len() as u32;
@@ -8225,6 +8232,8 @@ impl Vm {
         ctx.global_ics_len = global_ics_len;
         ctx.global_lex_ptr = global_lex_ptr;
         ctx.global_lex_len = global_lex_len;
+        ctx.global_dict_entries_ptr = global_dict_entries_ptr;
+        ctx.global_dict_entries_len = global_dict_entries_len;
         if ctx.ic_hits != 0 {
             ctx.ic_hits = 0;
         }
@@ -9036,6 +9045,9 @@ impl Vm {
             global_ics_len,
             global_lex_ptr: std::ptr::null_mut(),
             global_lex_len: 0,
+            global_dict_entries_ptr: std::ptr::null_mut(),
+            global_dict_entries_len: 0,
+            _global_dict_pad: 0,
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr: self.ensure_ascii_char_bits().unwrap_or(std::ptr::null()),

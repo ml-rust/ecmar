@@ -139,6 +139,12 @@ pub struct JitContext {
     pub global_lex_ptr: *mut crate::ic::GlobalLexCell,
     /// Number of entries in `global_lex_ptr`.
     pub global_lex_len: u32,
+    /// Base pointer to realm 0 `globalThis`'s `DictProperties::entries` (`null` if not dict-mode).
+    pub global_dict_entries_ptr: *mut u8,
+    /// Number of entries in `global_dict_entries_ptr`.
+    pub global_dict_entries_len: u32,
+    /// Alignment padding after `global_dict_entries_len`.
+    pub _global_dict_pad: u32,
     /// Number of native inline-cache hits accumulated during this JIT execution.
     pub ic_hits: u64,
     /// Cached raw NaN-boxed `JsValue` bits for ECMAScript `typeof` result strings.
@@ -346,6 +352,9 @@ impl JitContext {
             global_ics_len: 0,
             global_lex_ptr: std::ptr::null_mut(),
             global_lex_len: 0,
+            global_dict_entries_ptr: std::ptr::null_mut(),
+            global_dict_entries_len: 0,
+            _global_dict_pad: 0,
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr,
@@ -800,11 +809,30 @@ pub extern "C" fn jit_ic_check_global_var_ptr(
     let name_arc = vm.read_const_str_arc(effective_proto_id, name_idx as u16);
     let name = name_arc.as_deref().unwrap_or("");
     let computed = vm.global_var_cell_info(name);
-    let ok = matches!(
-        computed,
-        Some((computed_ptr, computed_writable))
-            if computed_ptr == cached_ptr && (is_write == 0 || computed_writable != 0)
-    );
+    let ok = match computed {
+        Some(crate::vm::GlobalVarSlot::ArenaPtr(computed_ptr, computed_writable)) => {
+            computed_ptr == cached_ptr && (is_write == 0 || computed_writable != 0)
+        }
+        Some(crate::vm::GlobalVarSlot::DictIdx(idx, computed_writable)) => {
+            let expected_ptr = vm.cur_realm.global_this.as_handle().and_then(|gt| {
+                let cell = gt.index();
+                vm.heap.side_tables().dict_props.get(&cell).map(|d| {
+                    // SAFETY: `idx` comes from `dict.get_index(key)` which is in bounds.
+                    unsafe {
+                        d.entries
+                            .as_ptr()
+                            .cast_mut()
+                            .cast::<u8>()
+                            .add(idx as usize * crate::heap::DictProperties::ENTRY_STRIDE)
+                            .add(crate::heap::DictProperties::ENTRY_VALUE_OFFSET)
+                            .cast::<u64>()
+                    }
+                })
+            });
+            expected_ptr == Some(cached_ptr) && (is_write == 0 || computed_writable != 0)
+        }
+        None => false,
+    };
     if !ok {
         eprintln!(
             "[ic-check] global var_cell_ptr mismatch proto={effective_proto_id} name={name:?} \
@@ -1976,6 +2004,7 @@ fn with_ctx_vm_rooted<R>(
         .map_or((std::ptr::null_mut(), 0u32), |t| {
             (t.cells.as_mut_ptr(), t.cells.len() as u32)
         });
+    let (gdict_ptr, gdict_len) = vm.global_dict_entries_raw();
     let dt_ptr = vm.jit_direct_targets.as_ptr();
     let dt_len = vm.jit_direct_targets.len();
     let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
@@ -1992,6 +2021,8 @@ fn with_ctx_vm_rooted<R>(
         (*ctx).global_ics_len = gic_len;
         (*ctx).global_lex_ptr = glex_ptr;
         (*ctx).global_lex_len = glex_len;
+        (*ctx).global_dict_entries_ptr = gdict_ptr;
+        (*ctx).global_dict_entries_len = gdict_len;
         (*ctx).direct_targets_ptr = dt_ptr;
         (*ctx).direct_targets_len = dt_len;
         (*ctx).reg_stack_base_ptr = rs_base;
@@ -2089,6 +2120,7 @@ pub extern "C" fn jit_get_global(
                             slot.lex_slot = lex_slot;
                             slot.lex_is_const = u8::from(lex_is_const);
                             slot.var_cell_ptr = std::ptr::null_mut();
+                            slot.var_dict_idx = u32::MAX;
                             slot.var_struct_epoch = 0;
                             slot.var_writable = 0;
                         }
@@ -2117,15 +2149,26 @@ pub extern "C" fn jit_get_global(
                         if let Some(slot) = row.get_mut(n_idx) {
                             slot.lex_slot = u32::MAX;
                             slot.lex_is_const = 0;
-                            if let Some((cell_ptr, writable)) = var_cell {
-                                slot.var_cell_ptr = cell_ptr;
+                            if let Some(info) = var_cell {
+                                match info {
+                                    crate::vm::GlobalVarSlot::ArenaPtr(ptr, writable) => {
+                                        slot.var_cell_ptr = ptr;
+                                        slot.var_dict_idx = u32::MAX;
+                                        slot.var_writable = writable;
+                                    }
+                                    crate::vm::GlobalVarSlot::DictIdx(idx, writable) => {
+                                        slot.var_cell_ptr = std::ptr::null_mut();
+                                        slot.var_dict_idx = idx;
+                                        slot.var_writable = writable;
+                                    }
+                                }
                                 slot.var_struct_epoch = struct_epoch;
-                                slot.var_writable = writable;
                                 slot.e0.epoch = 0;
                                 slot.e1.epoch = 0;
                             } else {
                                 if vm.current_realm.index() == 0 {
                                     slot.var_cell_ptr = std::ptr::null_mut();
+                                    slot.var_dict_idx = u32::MAX;
                                     slot.var_struct_epoch = 0;
                                     slot.var_writable = 0;
                                 }
@@ -2149,6 +2192,7 @@ pub extern "C" fn jit_get_global(
                         .and_then(|r| r.get_mut(n_idx))
                 {
                     slot.var_cell_ptr = std::ptr::null_mut();
+                    slot.var_dict_idx = u32::MAX;
                     slot.var_struct_epoch = 0;
                     slot.var_writable = 0;
                 }
@@ -2189,11 +2233,12 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                         slot.lex_slot = lex_slot;
                         slot.lex_is_const = u8::from(lex_is_const);
                         slot.var_cell_ptr = std::ptr::null_mut();
+                        slot.var_dict_idx = u32::MAX;
                         slot.var_struct_epoch = 0;
                         slot.var_writable = 0;
                     }
                 }
-            } else if let Some((cell_ptr, writable)) = vm.global_var_cell_info(name) {
+            } else if let Some(info) = vm.global_var_cell_info(name) {
                 let struct_epoch = vm.heap.global_struct_epoch;
                 if vm.proto_global_ic.len() <= p_idx {
                     vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
@@ -2209,9 +2254,19 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                     if let Some(slot) = row.get_mut(n_idx) {
                         slot.lex_slot = u32::MAX;
                         slot.lex_is_const = 0;
-                        slot.var_cell_ptr = cell_ptr;
+                        match info {
+                            crate::vm::GlobalVarSlot::ArenaPtr(ptr, writable) => {
+                                slot.var_cell_ptr = ptr;
+                                slot.var_dict_idx = u32::MAX;
+                                slot.var_writable = writable;
+                            }
+                            crate::vm::GlobalVarSlot::DictIdx(idx, writable) => {
+                                slot.var_cell_ptr = std::ptr::null_mut();
+                                slot.var_dict_idx = idx;
+                                slot.var_writable = writable;
+                            }
+                        }
                         slot.var_struct_epoch = struct_epoch;
-                        slot.var_writable = writable;
                     }
                 }
             } else if let Some(slot) = vm
@@ -2220,6 +2275,7 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                 .and_then(|r| r.get_mut(n_idx))
             {
                 slot.var_cell_ptr = std::ptr::null_mut();
+                slot.var_dict_idx = u32::MAX;
                 slot.var_struct_epoch = 0;
                 slot.var_writable = 0;
             }
