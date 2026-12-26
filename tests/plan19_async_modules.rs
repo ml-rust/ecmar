@@ -941,6 +941,7 @@ fn full_gc_between_each_step_and_dropped_realm() -> EcmaResult<()> {
 #[test]
 fn endless_loop_in_late_module_stops_and_next_turn_works() -> EcmaResult<()> {
     let (mut realm, state) = new_realm_with_loader()?;
+    realm.set_fuel(u64::MAX);
     state.borrow_mut().set_pending("hang.js", None);
 
     realm.eval("import('hang.js');")?;
