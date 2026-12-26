@@ -2734,21 +2734,31 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
             index,
             optional: false,
         } if is_arguments_ident(object) => expr_escapes_arguments(index),
+        // Calling a computed property of `arguments` (e.g. `arguments[Symbol.iterator]()`)
+        // passes `arguments` as `this`, so it escapes.
         // Allowed form (c): `callee.apply(thisArg, arguments)`.
         Expr::Call {
             callee,
             args,
-            optional: false,
-        } if args.len() == 2 => {
-            if let (
-                Expr::Member {
-                    object,
-                    property,
-                    optional: false,
-                },
-                crate::ast::CallArg::Value(this_arg),
-                crate::ast::CallArg::Value(second_arg),
-            ) = (callee.as_ref(), &args[0], &args[1])
+            optional,
+        } => {
+            if matches!(
+                callee.as_ref(),
+                Expr::Index { object, .. } if is_arguments_ident(object)
+            ) {
+                return true;
+            }
+            if !optional
+                && args.len() == 2
+                && let (
+                    Expr::Member {
+                        object,
+                        property,
+                        optional: false,
+                    },
+                    crate::ast::CallArg::Value(this_arg),
+                    crate::ast::CallArg::Value(second_arg),
+                ) = (callee.as_ref(), &args[0], &args[1])
                 && property == "apply"
                 && is_arguments_ident(second_arg)
             {
@@ -2821,7 +2831,7 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
         Expr::Index { object, index, .. } => {
             expr_escapes_arguments(object) || expr_escapes_arguments(index)
         }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+        Expr::New { callee, args } => {
             expr_escapes_arguments(callee)
                 || args.iter().any(|a| match a {
                     crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {

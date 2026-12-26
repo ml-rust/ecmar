@@ -603,7 +603,7 @@ fn intl_supported_values_of(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
             "persian",
             "roc",
         ],
-        "collation" => &["dict", "emoji", "eor", "phonebk", "pinyin"],
+        "collation" => &["dict", "emoji", "eor", "phonebk", "pinyin", "trad"],
         "currency" => &[
             "AUD", "BRL", "CAD", "CHF", "CNY", "EUR", "GBP", "HKD", "IDR", "INR", "JPY", "KRW",
             "MXN", "MYR", "NZD", "RUB", "SEK", "SGD", "THB", "USD", "ZAR",

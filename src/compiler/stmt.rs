@@ -2580,13 +2580,12 @@ impl Compiler {
     }
 
     /// Links sloppy-mode simple parameters to their corresponding `arguments[i]`
-    /// properties using context-backed getter/setter accessors (ES §10.4.4.7).
+    /// slots in `ArgumentsData`'s `[[ParameterMap]]` (ES §10.4.4.7).
     ///
     /// Only called for non-strict, non-arrow functions with a materialized `arguments`
     /// object. Forces simple parameters to be captured in the function's root context
-    /// so writes to either the parameter (including via `eval`, `catch`, or closures)
-    /// or `arguments[i]` stay synchronized. `delete arguments[i]` removes the own
-    /// accessor property and permanently breaks the link for that index.
+    /// so reads/writes to either the parameter or `arguments[i]` stay synchronized
+    /// while `arguments[i]` remains an ordinary data property.
     fn emit_mapped_arguments_links(
         &mut self,
         params: &[Param],
@@ -2672,9 +2671,9 @@ impl Compiler {
             });
             done_jumps.push(j_done);
 
-            let mut getter = crate::bytecode::FunctionProto::default();
-            getter.reg_count = 1;
-            getter.code = std::sync::Arc::new(vec![
+            let mut link_proto = crate::bytecode::FunctionProto::default();
+            link_proto.reg_count = 1;
+            link_proto.code = std::sync::Arc::new(vec![
                 OpCode::LoadCtx {
                     dst: 0,
                     depth: 0,
@@ -2682,25 +2681,9 @@ impl Compiler {
                 },
                 OpCode::Return { src: 0 },
             ]);
-            getter.sync_call_flags();
-            let getter_pid = self.finished.len() as u32;
-            self.finished.push(getter);
-
-            let mut setter = crate::bytecode::FunctionProto::default();
-            setter.param_count = 1;
-            setter.reg_count = 1;
-            setter.code = std::sync::Arc::new(vec![
-                OpCode::StoreCtx {
-                    depth: 0,
-                    slot,
-                    src: 0,
-                },
-                OpCode::LoadUndef { dst: 0 },
-                OpCode::Return { src: 0 },
-            ]);
-            setter.sync_call_flags();
-            let setter_pid = self.finished.len() as u32;
-            self.finished.push(setter);
+            link_proto.sync_call_flags();
+            let link_pid = self.finished.len() as u32;
+            self.finished.push(link_proto);
 
             let key_idx = self.cur_mut()?.add_string_const(&i.to_string())?;
             self.cur_mut()?.emit(OpCode::LoadConst {
@@ -2709,23 +2692,13 @@ impl Compiler {
             });
             self.cur_mut()?.emit(OpCode::MakeClosure {
                 dst: fn_reg,
-                proto_id: getter_pid,
+                proto_id: link_pid,
             });
             self.cur_mut()?.emit(OpCode::DefineObjectAccessor {
                 obj: args_reg,
                 key: key_reg,
                 func: fn_reg,
                 is_setter: false,
-            });
-            self.cur_mut()?.emit(OpCode::MakeClosure {
-                dst: fn_reg,
-                proto_id: setter_pid,
-            });
-            self.cur_mut()?.emit(OpCode::DefineObjectAccessor {
-                obj: args_reg,
-                key: key_reg,
-                func: fn_reg,
-                is_setter: true,
             });
         }
         let end_pc = self.cur()?.code.len() as u32;

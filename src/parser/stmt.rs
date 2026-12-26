@@ -784,6 +784,7 @@ impl<'a> Parser<'a> {
             return 0;
         }
         let start = self.last_tok.byte_pos.min(src.len());
+        let bytes = src.as_bytes();
         let exact = match &self.last_tok.kind {
             TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket | TokenKind::Semi => {
                 Some(start.saturating_add(1))
@@ -791,8 +792,102 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) if !self.last_tok.has_escape() => {
                 Some(start.saturating_add(s.len()))
             }
+            TokenKind::PrivateIdent(s) if !self.last_tok.has_escape() => {
+                Some(start.saturating_add(1 + s.len()))
+            }
             TokenKind::True | TokenKind::Null | TokenKind::This => Some(start.saturating_add(4)),
             TokenKind::False => Some(start.saturating_add(5)),
+            TokenKind::RegExp { pattern, flags } => {
+                Some(start.saturating_add(2 + pattern.len() + flags.len()))
+            }
+            TokenKind::String(_) => bytes.get(start).and_then(|&quote| {
+                if quote != b'\'' && quote != b'"' {
+                    return None;
+                }
+                let mut i = start + 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i = i.saturating_add(2),
+                        b if b == quote => return Some(i + 1),
+                        _ => i += 1,
+                    }
+                }
+                None
+            }),
+            TokenKind::TemplateNoSub { .. } | TokenKind::TemplateTail { .. } => {
+                let mut i = start.saturating_add(1);
+                let mut found = None;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i = i.saturating_add(2),
+                        b'`' => {
+                            found = Some(i + 1);
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                found
+            }
+            TokenKind::Number(_) | TokenKind::BigInt(_) => {
+                let mut i = start;
+                if bytes.get(i) == Some(&b'0') {
+                    match bytes.get(i + 1) {
+                        Some(b'x' | b'X') => {
+                            i += 2;
+                            while i < bytes.len()
+                                && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_')
+                            {
+                                i += 1;
+                            }
+                        }
+                        Some(b'b' | b'B') => {
+                            i += 2;
+                            while i < bytes.len() && matches!(bytes[i], b'0' | b'1' | b'_') {
+                                i += 1;
+                            }
+                        }
+                        Some(b'o' | b'O') => {
+                            i += 2;
+                            while i < bytes.len() && matches!(bytes[i], b'0'..=b'7' | b'_') {
+                                i += 1;
+                            }
+                        }
+                        _ => {
+                            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_')
+                            {
+                                i += 1;
+                            }
+                        }
+                    }
+                } else {
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if matches!(self.last_tok.kind, TokenKind::BigInt(_)) {
+                    if bytes.get(i) == Some(&b'n') {
+                        i += 1;
+                    }
+                } else {
+                    if bytes.get(i) == Some(&b'.') {
+                        i += 1;
+                        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                        i += 1;
+                        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                            i += 1;
+                        }
+                        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                }
+                Some(i)
+            }
             _ => None,
         };
         if let Some(end) = exact {
@@ -806,7 +901,17 @@ impl<'a> Parser<'a> {
         if bound <= start {
             return u32::try_from(start).unwrap_or(u32::MAX);
         }
-        let trimmed = src[start..bound].trim_end_matches(|c: char| {
+        let slice_bytes = &bytes[start..bound];
+        let mut end = slice_bytes.len();
+        let mut i = 0;
+        while i + 1 < slice_bytes.len() {
+            if slice_bytes[i] == b'/' && matches!(slice_bytes[i + 1], b'/' | b'*') {
+                end = i;
+                break;
+            }
+            i += 1;
+        }
+        let trimmed = src[start..start + end].trim_end_matches(|c: char| {
             c.is_ascii_whitespace()
                 || matches!(c, '\u{00a0}' | '\u{feff}' | '\u{2028}' | '\u{2029}')
         });

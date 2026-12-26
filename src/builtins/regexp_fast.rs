@@ -651,14 +651,16 @@ impl FastMatcher {
             });
         }
         let inner_src = source.strip_prefix('^')?.strip_suffix("+$")?;
-        let add_surrogates = if let Some(prop) = inner_src
+        let is_negated_prop = inner_src.starts_with(r"\P{");
+        let want_surrogates = if let Some(prop) = inner_src
             .strip_prefix(r"\p{")
             .or_else(|| inner_src.strip_prefix(r"\P{"))
             .and_then(|s| s.strip_suffix('}'))
         {
-            unicode_prop_matches_surrogates(prop)
+            let matches = unicode_prop_matches_surrogates(prop);
+            Some(if is_negated_prop { !matches } else { matches })
         } else if matches!(inner_src, r"\s" | r"\S" | r"\d" | r"\D" | r"\w" | r"\W") {
-            false
+            None
         } else {
             return None;
         };
@@ -692,24 +694,40 @@ impl FastMatcher {
                 return None;
             }
         }
-        let Expr::Class(cls) = inner else {
-            return None;
+        let (mut raw, negated): (Vec<(u32, u32)>, bool) = match inner {
+            Expr::Class(cls) => (
+                cls.ranges
+                    .iter()
+                    .map(|r| (r.start as u32, r.end as u32))
+                    .collect(),
+                cls.negated,
+            ),
+            _ => {
+                use regexr::hir::HirExpr;
+                let hir = regexr::hir::translate_with_limit(ast, 1024 * 1024).ok()?;
+                let HirExpr::Concat(hparts) = &hir.expr else {
+                    return None;
+                };
+                let [_, HirExpr::Repeat(hrep), _] = hparts.as_slice() else {
+                    return None;
+                };
+                let HirExpr::UnicodeCpClass(hcls) = &hrep.expr else {
+                    return None;
+                };
+                (hcls.ranges.to_vec(), hcls.negated)
+            }
         };
-        if cls.ranges.is_empty() && !add_surrogates {
+        let toggle_surrogates = want_surrogates.is_some_and(|want| want != negated);
+        if raw.is_empty() && !toggle_surrogates {
             return None;
         }
-        let mut raw: Vec<(u32, u32)> = cls
-            .ranges
-            .iter()
-            .map(|r| (r.start as u32, r.end as u32))
-            .collect();
-        if add_surrogates {
+        if toggle_surrogates {
             raw.push((0xD800, 0xDFFF));
         }
         let merged = merge_u32_ranges(raw);
         Some(Self::AnchoredCodepointClassPlus {
             ranges: Arc::from(merged),
-            negated: cls.negated,
+            negated,
         })
     }
 
@@ -1669,6 +1687,7 @@ fn unicode_prop_matches_surrogates(expr: &str) -> bool {
             | "C"
             | "Other"
             | "Any"
+            | "Assigned"
             | "General_Category=Cs"
             | "General_Category=Surrogate"
             | "General_Category=C"

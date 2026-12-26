@@ -172,8 +172,40 @@ fn install_boolean(vm: &mut Vm, obj_proto: Handle) -> EcmaResult<()> {
 }
 
 /// Internal `[[BooleanData]]` slot attached to boxed `Boolean` wrapper objects.
-/// Marker host data for ordinary `arguments` objects (ES §10.4.4).
-pub(crate) struct ArgumentsData;
+/// Internal state for ordinary and mapped `arguments` objects (ES §10.4.4).
+///
+/// For sloppy-mode functions with simple parameter lists, `param_map[i]` holds
+/// `Some((ctx_val, slot))` for each mapped index `i < argc` pointing into the
+/// function's root context cell.
+#[derive(Default)]
+pub(crate) struct ArgumentsData {
+    param_map: Vec<Option<(JsValue, u16)>>,
+}
+
+impl ArgumentsData {
+    pub(crate) fn new() -> Self {
+        Self {
+            param_map: Vec::new(),
+        }
+    }
+
+    pub(crate) fn link(&mut self, idx: usize, ctx_val: JsValue, slot: u16) {
+        if self.param_map.len() <= idx {
+            self.param_map.resize(idx + 1, None);
+        }
+        self.param_map[idx] = Some((ctx_val, slot));
+    }
+
+    pub(crate) fn unlink(&mut self, idx: usize) {
+        if let Some(entry) = self.param_map.get_mut(idx) {
+            *entry = None;
+        }
+    }
+
+    pub(crate) fn get(&self, idx: usize) -> Option<(JsValue, u16)> {
+        self.param_map.get(idx).copied().flatten()
+    }
+}
 
 impl crate::HostData for ArgumentsData {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -182,6 +214,12 @@ impl crate::HostData for ArgumentsData {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &(ctx_val, _) in self.param_map.iter().flatten() {
+            visitor(ctx_val);
+        }
     }
 }
 
@@ -2380,9 +2418,32 @@ fn apply_define_property_with_array(
         ));
     };
 
+    let mapped_arg_idx = if target.kind() == HeapKind::Object
+        && vm.heap.obj(target).is_some_and(|o| o.has_host_data())
+        && vm.heap.host_data::<ArgumentsData>(target).is_some()
+    {
+        array_index_of(key).map(|i| i as usize)
+    } else {
+        None
+    };
+    let mapped_arg_entry = mapped_arg_idx.and_then(|idx| {
+        vm.heap
+            .host_data::<ArgumentsData>(target)
+            .and_then(|ad| ad.get(idx))
+    });
     let existing = vm
         .heap
         .get_property_descriptor(target, key, &vm.shapes)
+        .map(|(cur_val, cur_desc)| {
+            if let Some((ctx_val, slot)) = mapped_arg_entry
+                && let Some(ctx_h) = ctx_val.as_handle()
+                && let Some(live) = vm.heap.context_slot(ctx_h, slot)
+            {
+                (live, cur_desc)
+            } else {
+                (cur_val, cur_desc)
+            }
+        })
         .or_else(|| {
             array_elem.and_then(|(arr_h, idx)| array_existing_element_desc(vm, arr_h, idx))
         });
@@ -2579,6 +2640,11 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, JsValue::undefined(), desc, &mut vm.shapes)?;
+        if let Some(idx) = mapped_arg_idx
+            && let Some(ad) = vm.heap.host_data_mut::<ArgumentsData>(target)
+        {
+            ad.unlink(idx);
+        }
         if Some(target) == vm.cur_realm.global_this.as_handle() {
             vm.cur_realm.global_non_plain.insert(key.to_owned());
             vm.cur_realm.globals.remove(key);
@@ -2601,6 +2667,18 @@ fn apply_define_property_with_array(
         let _ = vm
             .heap
             .define_property(target, key, value, desc, &mut vm.shapes)?;
+        if let (Some(idx), Some((ctx_val, slot))) = (mapped_arg_idx, mapped_arg_entry) {
+            if let Some(val) = own_value
+                && let Some(ctx_h) = ctx_val.as_handle()
+            {
+                let _ = vm.heap.set_context_slot(ctx_h, slot, val);
+            }
+            if req_writable == Some(false)
+                && let Some(ad) = vm.heap.host_data_mut::<ArgumentsData>(target)
+            {
+                ad.unlink(idx);
+            }
+        }
         if Some(target) == vm.cur_realm.global_this.as_handle() {
             if !writable {
                 vm.cur_realm.global_non_plain.insert(key.to_owned());
@@ -3576,8 +3654,21 @@ fn get_own_descriptor_for(
             if vm.heap.is_host_collection(target_h) {
                 return vm.host_collection_own_descriptor_checked(target_h, key);
             }
-            if let Some(found) = vm.heap.get_property_descriptor(target_h, key, &vm.shapes) {
-                return Ok(Some(found));
+            if let Some((cur_val, cur_desc)) =
+                vm.heap.get_property_descriptor(target_h, key, &vm.shapes)
+            {
+                let val = if vm.heap.obj(target_h).is_some_and(|o| o.has_host_data())
+                    && let Some(idx) = array_index_of(key)
+                    && let Some(ad) = vm.heap.host_data::<ArgumentsData>(target_h)
+                    && let Some((ctx_val, slot)) = ad.get(idx as usize)
+                    && let Some(ctx_h) = ctx_val.as_handle()
+                    && let Some(live) = vm.heap.context_slot(ctx_h, slot)
+                {
+                    live
+                } else {
+                    cur_val
+                };
+                return Ok(Some((val, cur_desc)));
             }
             if let Some(gt_realm) = vm.realm_of_global_this(target_h)
                 && let Some(&val) = vm.realm_state(gt_realm).and_then(|s| s.globals.get(key))

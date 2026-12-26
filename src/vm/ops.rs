@@ -1401,6 +1401,12 @@ impl Vm {
                         return Ok(val);
                     }
                 }
+                if self.heap.obj(handle).is_some_and(|o| o.has_host_data())
+                    && let Some(idx) = parse_array_index(name)
+                    && let Some(live) = self.read_mapped_arg(handle, idx as usize)
+                {
+                    return Ok(live);
+                }
                 let (is_dict, shape, dict_hit) = match self.heap.obj(handle) {
                     Some(o) => {
                         let is_dict = o.is_dict();
@@ -2657,6 +2663,84 @@ impl Vm {
         }
     }
 
+    /// Parses a canonical non-negative array index from a JS property key `JsValue`.
+    #[inline]
+    fn mapped_arg_index_from_key(&self, key: JsValue) -> Option<usize> {
+        if let Some(i) = key.as_int() {
+            return usize::try_from(i).ok();
+        }
+        if let Some(num) = key.as_number()
+            && num.is_finite()
+            && num >= 0.0
+            && num.fract() == 0.0
+            && num < f64::from(u32::MAX)
+        {
+            return Some(num as usize);
+        }
+        if let Some(s) = self.heap.as_str(key) {
+            return parse_array_index(&s).map(|i| i as usize);
+        }
+        None
+    }
+
+    /// Reads the live mapped parameter value for `arguments[idx]`, if still mapped.
+    #[inline]
+    fn read_mapped_arg(&self, args_h: Handle, idx: usize) -> Option<JsValue> {
+        if !self.heap.obj(args_h).is_some_and(|o| o.has_host_data()) {
+            return None;
+        }
+        let ad = self
+            .heap
+            .host_data::<crate::builtins::ArgumentsData>(args_h)?;
+        let (ctx_val, slot) = ad.get(idx)?;
+        let ctx_h = ctx_val.as_handle()?;
+        self.heap.context_slot(ctx_h, slot)
+    }
+
+    /// Writes `val` to the mapped parameter slot for `arguments[idx]`, if still mapped.
+    #[inline]
+    fn write_mapped_arg(&mut self, args_h: Handle, idx: usize, val: JsValue) -> bool {
+        if !self.heap.obj(args_h).is_some_and(|o| o.has_host_data()) {
+            return false;
+        }
+        let Some((ctx_val, slot)) = self
+            .heap
+            .host_data::<crate::builtins::ArgumentsData>(args_h)
+            .and_then(|ad| ad.get(idx))
+        else {
+            return false;
+        };
+        if let Some(ctx_h) = ctx_val.as_handle() {
+            self.heap.set_context_slot(ctx_h, slot, val)
+        } else {
+            false
+        }
+    }
+
+    /// Removes `idx` from `arguments`'s `[[ParameterMap]]` after deletion.
+    #[inline]
+    fn unlink_mapped_arg(&mut self, args_h: Handle, idx: usize) {
+        if self.heap.obj(args_h).is_some_and(|o| o.has_host_data())
+            && let Some(ad) = self
+                .heap
+                .host_data_mut::<crate::builtins::ArgumentsData>(args_h)
+        {
+            ad.unlink(idx);
+        }
+    }
+
+    /// Resolves a `PropertyKey` to a mapped `arguments` index when `has_host_data` is set.
+    #[inline]
+    fn mapped_arg_index_from_prop_key(&self, key: PropertyKey) -> Option<usize> {
+        match key {
+            PropertyKey::Index(i) => Some(i as usize),
+            PropertyKey::String(a) => {
+                parse_array_index(self.shapes.atoms.str(a)).map(|i| i as usize)
+            }
+            PropertyKey::Symbol(_) | PropertyKey::Private(_) => None,
+        }
+    }
+
     /// Looks up an own property on an ordinary `Object` cell without walking its prototype.
     #[inline]
     fn lookup_object_own_prop(&self, h: Handle, key: Option<PropertyKey>) -> OwnPropLookup {
@@ -2673,11 +2757,16 @@ impl Vm {
                 {
                     return OwnPropLookup::Accessor { getter, setter };
                 }
-                let writable = desc_opt.is_none_or(|d| d.attrs.writable);
-                return OwnPropLookup::Data {
-                    value: val,
-                    writable,
+                let value = if o.has_host_data()
+                    && let Some(idx) = self.mapped_arg_index_from_prop_key(k)
+                    && let Some(live) = self.read_mapped_arg(h, idx)
+                {
+                    live
+                } else {
+                    val
                 };
+                let writable = desc_opt.is_none_or(|d| d.attrs.writable);
+                return OwnPropLookup::Data { value, writable };
             }
         } else if let Some(slot) = self.shapes.lookup_key(o.shape(), k) {
             let attrs = self.shapes.slot_attrs(o.shape(), slot);
@@ -2688,12 +2777,18 @@ impl Vm {
                     setter: pair.setter,
                 };
             }
-            let val = self
-                .heap
-                .get_object_slot(h, slot)
-                .unwrap_or_else(JsValue::undefined);
+            let value = if o.has_host_data()
+                && let Some(idx) = self.mapped_arg_index_from_prop_key(k)
+                && let Some(live) = self.read_mapped_arg(h, idx)
+            {
+                live
+            } else {
+                self.heap
+                    .get_object_slot(h, slot)
+                    .unwrap_or_else(JsValue::undefined)
+            };
             return OwnPropLookup::Data {
-                value: val,
+                value,
                 writable: attrs.writable(),
             };
         }
@@ -3781,6 +3876,25 @@ impl Vm {
                 )? {
                     return Ok(());
                 }
+                if self.heap.obj(handle).is_some_and(|o| o.has_host_data())
+                    && let Some(idx) = parse_array_index(name)
+                    && self
+                        .heap
+                        .host_data::<crate::builtins::ArgumentsData>(handle)
+                        .is_some_and(|ad| ad.get(idx as usize).is_some())
+                    && let Some(prop_key) = key.or_else(|| self.shapes.atoms.lookup_key(name))
+                    && matches!(
+                        self.lookup_for_set(handle, prop_key),
+                        SetPropLookup::OwnDataWritable
+                    )
+                    && !self.heap.obj(handle).is_some_and(|o| o.frozen())
+                {
+                    let _ = self
+                        .heap
+                        .set_property_key(handle, prop_key, val, &mut self.shapes)?;
+                    let _ = self.write_mapped_arg(handle, idx as usize, val);
+                    return Ok(());
+                }
                 let (
                     is_dict,
                     shape,
@@ -4830,6 +4944,12 @@ impl Vm {
                     _ => (None, None),
                 };
                 if let Some(slot) = own_slot {
+                    if self.heap.obj(handle).is_some_and(|o| o.has_host_data())
+                        && let Some(idx) = self.mapped_arg_index_from_key(key)
+                        && let Some(live) = self.read_mapped_arg(handle, idx)
+                    {
+                        return Ok(live);
+                    }
                     return self.read_object_slot(handle, slot, obj);
                 }
                 let name = match prop_key {
@@ -4986,6 +5106,11 @@ impl Vm {
             let _ = self
                 .heap
                 .set_property_key(handle, prop_key, val, &mut self.shapes)?;
+            if self.heap.obj(handle).is_some_and(|o| o.has_host_data())
+                && let Some(idx) = self.mapped_arg_index_from_prop_key(prop_key)
+            {
+                let _ = self.write_mapped_arg(handle, idx, val);
+            }
             if self.realm_of_global_this(handle).is_some() {
                 let name = self.shapes.key_name(prop_key).into_owned();
                 self.sync_global_this_write(handle, &name, val);
@@ -5437,6 +5562,11 @@ impl Vm {
                     let _ = self
                         .heap
                         .set_property_key(handle, prop_key, val, &mut self.shapes)?;
+                    if self.heap.obj(handle).is_some_and(|o| o.has_host_data())
+                        && let Some(idx) = self.mapped_arg_index_from_prop_key(prop_key)
+                    {
+                        let _ = self.write_mapped_arg(handle, idx, val);
+                    }
                     if is_global
                         || (self.realms.len() > 1 && self.realm_of_global_this(handle).is_some())
                     {
@@ -5570,6 +5700,11 @@ impl Vm {
                 let _ = self
                     .heap
                     .set_property(handle, name, val, &mut self.shapes)?;
+                if self.heap.obj(handle).is_some_and(|o| o.has_host_data())
+                    && let Some(idx) = parse_array_index(name)
+                {
+                    let _ = self.write_mapped_arg(handle, idx as usize, val);
+                }
                 self.sync_global_this_write(handle, name, val);
                 if self.heap.obj(handle).is_some_and(|o| o.is_prototype()) {
                     self.on_proto_mutated(handle);
@@ -7679,6 +7814,9 @@ impl Vm {
                 }
                 let deleted = self.heap.remove_property(h, &k, &mut self.shapes)?;
                 if deleted {
+                    if let Some(idx) = parse_array_index(&k) {
+                        self.unlink_mapped_arg(h, idx as usize);
+                    }
                     if is_global_this {
                         self.cur_realm.globals.remove(&k);
                         self.bump_global_epoch();

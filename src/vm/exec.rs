@@ -928,7 +928,7 @@ impl Vm {
         let ah = self.heap.alloc_object(self.cur_realm.object_proto)?;
         self.push_root(JsValue::from_handle(ah));
         self.heap
-            .set_host_data(ah, Box::new(crate::builtins::ArgumentsData))?;
+            .set_host_data(ah, Box::new(crate::builtins::ArgumentsData::new()))?;
         let index_desc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(true, true, true),
         );
@@ -5403,7 +5403,9 @@ impl Vm {
                 is_setter,
             } => {
                 self.coerce_property_key_reg(frame_idx, key)?;
-                self.exec_define_object_accessor(frame_idx, obj, key, func, is_setter)?;
+                if !self.try_link_mapped_arg(frame_idx, obj, key, func, is_setter) {
+                    self.exec_define_object_accessor(frame_idx, obj, key, func, is_setter)?;
+                }
             }
             OpCode::DeleteProp { dst, obj, key } => {
                 let o = self.read_reg(frame_idx, obj);
@@ -5413,6 +5415,76 @@ impl Vm {
             }
         }
         Ok(None)
+    }
+
+    /// Intercepts compiler-emitted `OpCode::DefineObjectAccessor` links for sloppy-mode
+    /// mapped `arguments` objects (ES §10.4.4), populating `ArgumentsData`'s
+    /// `[[ParameterMap]]` instead of installing getter/setter accessors.
+    fn try_link_mapped_arg(
+        &mut self,
+        frame_idx: usize,
+        obj: u16,
+        key: u16,
+        func: u16,
+        is_setter: bool,
+    ) -> bool {
+        if is_setter {
+            return false;
+        }
+        let Some(args_h) = self.read_reg(frame_idx, obj).as_handle() else {
+            return false;
+        };
+        if args_h.kind() != HeapKind::Object
+            || !self.heap.obj(args_h).is_some_and(|o| o.has_host_data())
+            || self
+                .heap
+                .host_data::<crate::builtins::ArgumentsData>(args_h)
+                .is_none()
+        {
+            return false;
+        }
+        let Some(fn_h) = self.read_reg(frame_idx, func).as_handle() else {
+            return false;
+        };
+        if fn_h.kind() != HeapKind::Function {
+            return false;
+        }
+        let (proto_id, ctx_opt) = match self.heap.func(fn_h) {
+            Some(f) => (f.proto_id(), f.context()),
+            None => return false,
+        };
+        let Some(ctx_h) = ctx_opt else {
+            return false;
+        };
+        let Some(proto) = self.protos.get(proto_id as usize) else {
+            return false;
+        };
+        if proto.param_count != 0 || proto.code.len() != 2 {
+            return false;
+        }
+        let (
+            OpCode::LoadCtx {
+                dst: 0,
+                depth: 0,
+                slot,
+            },
+            OpCode::Return { src: 0 },
+        ) = (&proto.code[0], &proto.code[1])
+        else {
+            return false;
+        };
+        let key_v = self.read_reg(frame_idx, key);
+        let Ok(idx) = self.to_property_key(key_v).parse::<usize>() else {
+            return false;
+        };
+        if let Some(ad) = self
+            .heap
+            .host_data_mut::<crate::builtins::ArgumentsData>(args_h)
+        {
+            ad.link(idx, JsValue::from_handle(ctx_h), *slot);
+            return true;
+        }
+        false
     }
 
     /// Coerces register `key` via ECMA-262 `ToPropertyKey` when it holds an object.

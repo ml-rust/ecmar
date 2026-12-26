@@ -4837,7 +4837,13 @@ fn build_collator_data(vm: &mut Vm, locales: JsValue, opts: JsValue) -> EcmaResu
         Err(_) => CollatorPreferences::default(),
     };
     if usage == "search" && collation == "default" {
-        prefs.collation_type = Some(CollationType::Search);
+        // icu_collator_data 2.1 omits `search` tailorings; for German, `phonebk`
+        // encodes the matching umlaut expansion rules (AE << ä <<< Ä, etc.).
+        prefs.collation_type = Some(if loc.language == "de" {
+            CollationType::Phonebk
+        } else {
+            CollationType::Search
+        });
     } else if collation != "default" {
         prefs.collation_type = collation_type_from_str(&collation);
     }

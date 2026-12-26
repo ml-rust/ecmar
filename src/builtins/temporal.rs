@@ -800,11 +800,21 @@ fn load_tz_data(tz_id: &str) -> Option<Arc<TzData>> {
     {
         return entry.clone();
     }
-    let path = format!("/usr/share/zoneinfo/{tz_id}");
-    let parsed = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| parse_tzif(&bytes))
-        .map(Arc::new);
+    let read_tz = |id: &str| {
+        let path = format!("/usr/share/zoneinfo/{id}");
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| parse_tzif(&bytes))
+            .map(Arc::new)
+    };
+    let parsed = read_tz(tz_id).or_else(|| {
+        let canon = canonical_iana_tz(tz_id);
+        if canon != tz_id {
+            read_tz(&canon)
+        } else {
+            None
+        }
+    });
     if let Ok(mut guard) = TZ_CACHE.lock() {
         guard.insert(tz_id.to_string(), parsed.clone());
     }
@@ -1183,7 +1193,16 @@ fn canonicalize_iana_case(t: &str) -> Option<String> {
         walk(root, root, &mut map);
         map
     });
-    TZ_CANONICAL_CASE.get(&t.to_ascii_lowercase()).cloned()
+    let lower = t.to_ascii_lowercase();
+    if let Some(id) = TZ_CANONICAL_CASE.get(&lower) {
+        return Some(id.clone());
+    }
+    if let Some((link_id, target)) = iana_legacy_link(&lower)
+        && (target == "UTC" || TZ_CANONICAL_CASE.contains_key(&target.to_ascii_lowercase()))
+    {
+        return Some(link_id.to_string());
+    }
+    None
 }
 
 /// Validates and canonicalizes a bare time zone identifier (no ISO date-time wrapper).
@@ -5200,160 +5219,203 @@ fn parse_time_zone_name(vm: &mut Vm, opt: JsValue) -> EcmaResult<&'static str> {
     }
 }
 
+/// Maps a lowercased legacy/alias IANA time zone name to `(proper_case_id, canonical_target)`.
+fn iana_legacy_link(lower: &str) -> Option<(&'static str, &'static str)> {
+    let entry = match lower {
+        "utc" => ("UTC", "UTC"),
+        "etc/utc" => ("Etc/UTC", "UTC"),
+        "etc/uct" => ("Etc/UCT", "UTC"),
+        "uct" => ("UCT", "UTC"),
+        "z" => ("UTC", "UTC"),
+        "gmt" => ("GMT", "UTC"),
+        "etc/gmt" => ("Etc/GMT", "UTC"),
+        "etc/gmt+0" => ("Etc/GMT+0", "UTC"),
+        "etc/gmt-0" => ("Etc/GMT-0", "UTC"),
+        "etc/gmt0" => ("Etc/GMT0", "UTC"),
+        "gmt+0" => ("GMT+0", "UTC"),
+        "gmt-0" => ("GMT-0", "UTC"),
+        "gmt0" => ("GMT0", "UTC"),
+        "greenwich" => ("Greenwich", "UTC"),
+        "etc/greenwich" => ("Etc/Greenwich", "UTC"),
+        "universal" => ("Universal", "UTC"),
+        "etc/universal" => ("Etc/Universal", "UTC"),
+        "zulu" => ("Zulu", "UTC"),
+        "etc/zulu" => ("Etc/Zulu", "UTC"),
+        "asia/calcutta" => ("Asia/Calcutta", "Asia/Kolkata"),
+        "asia/choibalsan" => ("Asia/Choibalsan", "Asia/Ulaanbaatar"),
+        "asia/ulan_bator" => ("Asia/Ulan_Bator", "Asia/Ulaanbaatar"),
+        "asia/istanbul" => ("Asia/Istanbul", "Europe/Istanbul"),
+        "asia/saigon" => ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
+        "asia/katmandu" => ("Asia/Katmandu", "Asia/Kathmandu"),
+        "asia/rangoon" => ("Asia/Rangoon", "Asia/Yangon"),
+        "asia/dacca" => ("Asia/Dacca", "Asia/Dhaka"),
+        "asia/thimbu" => ("Asia/Thimbu", "Asia/Thimphu"),
+        "asia/ujung_pandang" => ("Asia/Ujung_Pandang", "Asia/Makassar"),
+        "asia/ashkhabad" => ("Asia/Ashkhabad", "Asia/Ashgabat"),
+        "asia/macao" => ("Asia/Macao", "Asia/Macau"),
+        "asia/chungking" => ("Asia/Chungking", "Asia/Shanghai"),
+        "asia/chongqing" => ("Asia/Chongqing", "Asia/Shanghai"),
+        "asia/harbin" => ("Asia/Harbin", "Asia/Shanghai"),
+        "asia/kashgar" => ("Asia/Kashgar", "Asia/Urumqi"),
+        "asia/tel_aviv" => ("Asia/Tel_Aviv", "Asia/Jerusalem"),
+        "australia/canberra" => ("Australia/Canberra", "Australia/Sydney"),
+        "australia/act" => ("Australia/ACT", "Australia/Sydney"),
+        "australia/nsw" => ("Australia/NSW", "Australia/Sydney"),
+        "australia/victoria" => ("Australia/Victoria", "Australia/Melbourne"),
+        "australia/queensland" => ("Australia/Queensland", "Australia/Brisbane"),
+        "australia/south" => ("Australia/South", "Australia/Adelaide"),
+        "australia/west" => ("Australia/West", "Australia/Perth"),
+        "australia/north" => ("Australia/North", "Australia/Darwin"),
+        "australia/tasmania" => ("Australia/Tasmania", "Australia/Hobart"),
+        "australia/lhi" => ("Australia/LHI", "Australia/Lord_Howe"),
+        "australia/yancowinna" => ("Australia/Yancowinna", "Australia/Broken_Hill"),
+        "america/atka" => ("America/Atka", "America/Adak"),
+        "america/buenos_aires" => ("America/Buenos_Aires", "America/Argentina/Buenos_Aires"),
+        "america/catamarca" => ("America/Catamarca", "America/Argentina/Catamarca"),
+        "america/comodrivadavia" => ("America/ComodRivadavia", "America/Argentina/Catamarca"),
+        "america/argentina/comodrivadavia" => (
+            "America/Argentina/ComodRivadavia",
+            "America/Argentina/Catamarca",
+        ),
+        "america/cordoba" => ("America/Cordoba", "America/Argentina/Cordoba"),
+        "america/rosario" => ("America/Rosario", "America/Argentina/Cordoba"),
+        "america/jujuy" => ("America/Jujuy", "America/Argentina/Jujuy"),
+        "america/mendoza" => ("America/Mendoza", "America/Argentina/Mendoza"),
+        "america/indianapolis" => ("America/Indianapolis", "America/Indiana/Indianapolis"),
+        "america/fort_wayne" => ("America/Fort_Wayne", "America/Indiana/Indianapolis"),
+        "us/east-indiana" => ("US/East-Indiana", "America/Indiana/Indianapolis"),
+        "america/knox_in" => ("America/Knox_IN", "America/Indiana/Knox"),
+        "us/indiana-starke" => ("US/Indiana-Starke", "America/Indiana/Knox"),
+        "america/kralendijk" => ("America/Kralendijk", "America/Curacao"),
+        "america/lower_princes" => ("America/Lower_Princes", "America/Curacao"),
+        "america/louisville" => ("America/Louisville", "America/Kentucky/Louisville"),
+        "america/marigot" => ("America/Marigot", "America/Port_of_Spain"),
+        "america/porto_acre" => ("America/Porto_Acre", "America/Rio_Branco"),
+        "america/st_barthelemy" => ("America/St_Barthelemy", "America/Port_of_Spain"),
+        "america/virgin" => ("America/Virgin", "America/Puerto_Rico"),
+        "america/montreal" => ("America/Montreal", "America/Toronto"),
+        "america/nipigon" => ("America/Nipigon", "America/Toronto"),
+        "america/pangnirtung" => ("America/Pangnirtung", "America/Toronto"),
+        "america/rainy_river" => ("America/Rainy_River", "America/Toronto"),
+        "america/thunder_bay" => ("America/Thunder_Bay", "America/Toronto"),
+        "america/yellowknife" => ("America/Yellowknife", "America/Edmonton"),
+        "america/santa_isabel" => ("America/Santa_Isabel", "America/Tijuana"),
+        "america/godthab" => ("America/Godthab", "America/Nuuk"),
+        "america/coral_harbour" => ("America/Coral_Harbour", "America/Atikokan"),
+        "america/shiprock" => ("America/Shiprock", "America/Denver"),
+        "us/mountain" => ("US/Mountain", "America/Denver"),
+        "america/ensanada" => ("America/Ensenada", "America/Tijuana"),
+        "america/ensenada" => ("America/Ensenada", "America/Tijuana"),
+        "antarctica/south_pole" => ("Antarctica/South_Pole", "Antarctica/McMurdo"),
+        "atlantic/faeroe" => ("Atlantic/Faeroe", "Atlantic/Faroe"),
+        "atlantic/jan_mayen" => ("Atlantic/Jan_Mayen", "Arctic/Longyearbyen"),
+        "australia/currie" => ("Australia/Currie", "Australia/Hobart"),
+        "brazil/acre" => ("Brazil/Acre", "America/Rio_Branco"),
+        "brazil/denoronha" => ("Brazil/DeNoronha", "America/Noronha"),
+        "brazil/east" => ("Brazil/East", "America/Sao_Paulo"),
+        "brazil/west" => ("Brazil/West", "America/Manaus"),
+        "cet" => ("CET", "Europe/Brussels"),
+        "met" => ("MET", "Europe/Brussels"),
+        "chile/continental" => ("Chile/Continental", "America/Santiago"),
+        "chile/easterisland" => ("Chile/EasterIsland", "Pacific/Easter"),
+        "eet" => ("EET", "Europe/Athens"),
+        "est" => ("EST", "America/Panama"),
+        "hst" => ("HST", "Pacific/Honolulu"),
+        "iran" => ("Iran", "Asia/Tehran"),
+        "kwajalein" => ("Kwajalein", "Pacific/Majuro"),
+        "libya" => ("Libya", "Africa/Tripoli"),
+        "mst" => ("MST", "America/Phoenix"),
+        "mexico/bajanorte" => ("Mexico/BajaNorte", "America/Tijuana"),
+        "mexico/bajasur" => ("Mexico/BajaSur", "America/Mazatlan"),
+        "mexico/general" => ("Mexico/General", "America/Mexico_City"),
+        "navajo" => ("Navajo", "America/Denver"),
+        "w-su" => ("W-SU", "Europe/Moscow"),
+        "wet" => ("WET", "Europe/Lisbon"),
+        "us/aleutian" => ("US/Aleutian", "America/Adak"),
+        "us/michigan" => ("US/Michigan", "America/Detroit"),
+        "us/samoa" => ("US/Samoa", "Pacific/Pago_Pago"),
+        "canada/saskatchewan" => ("Canada/Saskatchewan", "America/Regina"),
+        "canada/yukon" => ("Canada/Yukon", "America/Whitehorse"),
+        "europe/kiev" => ("Europe/Kiev", "Europe/Kyiv"),
+        "europe/uzhgorod" => ("Europe/Uzhgorod", "Europe/Kyiv"),
+        "europe/zaporozhye" => ("Europe/Zaporozhye", "Europe/Kyiv"),
+        "europe/belfast" => ("Europe/Belfast", "Europe/London"),
+        "europe/tiraspol" => ("Europe/Tiraspol", "Europe/Chisinau"),
+        "europe/nicosia" => ("Europe/Nicosia", "Asia/Nicosia"),
+        "africa/asmera" => ("Africa/Asmera", "Africa/Nairobi"),
+        "africa/timbuktu" => ("Africa/Timbuktu", "Africa/Abidjan"),
+        "pacific/samoa" => ("Pacific/Samoa", "Pacific/Pago_Pago"),
+        "pacific/ponape" => ("Pacific/Ponape", "Pacific/Pohnpei"),
+        "pacific/truk" => ("Pacific/Truk", "Pacific/Chuuk"),
+        "pacific/yap" => ("Pacific/Yap", "Pacific/Chuuk"),
+        "pacific/enderbury" => ("Pacific/Enderbury", "Pacific/Kanton"),
+        "pacific/johnston" => ("Pacific/Johnston", "Pacific/Honolulu"),
+        "pacific/kwajalein" => ("Pacific/Kwajalein", "Pacific/Majuro"),
+        "us/eastern" => ("US/Eastern", "America/New_York"),
+        "us/central" => ("US/Central", "America/Chicago"),
+        "us/pacific" => ("US/Pacific", "America/Los_Angeles"),
+        "us/alaska" => ("US/Alaska", "America/Anchorage"),
+        "us/hawaii" => ("US/Hawaii", "Pacific/Honolulu"),
+        "us/arizona" => ("US/Arizona", "America/Phoenix"),
+        "canada/eastern" => ("Canada/Eastern", "America/Toronto"),
+        "canada/central" => ("Canada/Central", "America/Winnipeg"),
+        "canada/mountain" => ("Canada/Mountain", "America/Edmonton"),
+        "canada/pacific" => ("Canada/Pacific", "America/Vancouver"),
+        "canada/atlantic" => ("Canada/Atlantic", "America/Halifax"),
+        "canada/newfoundland" => ("Canada/Newfoundland", "America/St_Johns"),
+        "japan" => ("Japan", "Asia/Tokyo"),
+        "rok" => ("ROK", "Asia/Seoul"),
+        "prc" => ("PRC", "Asia/Shanghai"),
+        "roc" => ("ROC", "Asia/Taipei"),
+        "hongkong" => ("Hongkong", "Asia/Hong_Kong"),
+        "singapore" => ("Singapore", "Asia/Singapore"),
+        "israel" => ("Israel", "Asia/Jerusalem"),
+        "turkey" => ("Turkey", "Europe/Istanbul"),
+        "egypt" => ("Egypt", "Africa/Cairo"),
+        "poland" => ("Poland", "Europe/Warsaw"),
+        "portugal" => ("Portugal", "Europe/Lisbon"),
+        "eire" => ("Eire", "Europe/Dublin"),
+        "gb" => ("GB", "Europe/London"),
+        "gb-eire" => ("GB-Eire", "Europe/London"),
+        "iceland" => ("Iceland", "Atlantic/Reykjavik"),
+        "cuba" => ("Cuba", "America/Havana"),
+        "jamaica" => ("Jamaica", "America/Jamaica"),
+        "nz" => ("NZ", "Pacific/Auckland"),
+        "nz-chat" => ("NZ-CHAT", "Pacific/Chatham"),
+        _ => return None,
+    };
+    Some(entry)
+}
+
 /// Maps legacy/alias IANA time zone names (case-insensitively) to their canonical identifier.
 fn canonical_iana_tz(tz: &str) -> String {
     let lower = tz.to_ascii_lowercase();
-    match lower.as_str() {
-        "utc" | "etc/utc" | "etc/uct" | "uct" | "z" | "gmt" | "etc/gmt" | "etc/gmt+0"
-        | "etc/gmt-0" | "etc/gmt0" | "gmt+0" | "gmt-0" | "gmt0" | "greenwich" | "etc/greenwich"
-        | "universal" | "etc/universal" | "zulu" | "etc/zulu" => "UTC".to_string(),
-        "asia/calcutta" => "Asia/Kolkata".to_string(),
-        "asia/choibalsan" | "asia/ulan_bator" => "Asia/Ulaanbaatar".to_string(),
-        "asia/istanbul" => "Europe/Istanbul".to_string(),
-        "asia/saigon" => "Asia/Ho_Chi_Minh".to_string(),
-        "asia/katmandu" => "Asia/Kathmandu".to_string(),
-        "asia/rangoon" => "Asia/Yangon".to_string(),
-        "asia/dacca" => "Asia/Dhaka".to_string(),
-        "asia/thimbu" => "Asia/Thimphu".to_string(),
-        "asia/ujung_pandang" => "Asia/Makassar".to_string(),
-        "asia/ashkhabad" => "Asia/Ashgabat".to_string(),
-        "asia/macao" => "Asia/Macau".to_string(),
-        "asia/chungking" => "Asia/Shanghai".to_string(),
-        "asia/chongqing" => "Asia/Shanghai".to_string(),
-        "asia/harbin" => "Asia/Shanghai".to_string(),
-        "asia/kashgar" => "Asia/Urumqi".to_string(),
-        "asia/tel_aviv" => "Asia/Jerusalem".to_string(),
-        "australia/canberra" | "australia/act" | "australia/nsw" => "Australia/Sydney".to_string(),
-        "australia/victoria" => "Australia/Melbourne".to_string(),
-        "australia/queensland" => "Australia/Brisbane".to_string(),
-        "australia/south" => "Australia/Adelaide".to_string(),
-        "australia/west" => "Australia/Perth".to_string(),
-        "australia/north" => "Australia/Darwin".to_string(),
-        "australia/tasmania" => "Australia/Hobart".to_string(),
-        "australia/lhi" => "Australia/Lord_Howe".to_string(),
-        "australia/yancowinna" => "Australia/Broken_Hill".to_string(),
-        "america/atka" => "America/Adak".to_string(),
-        "america/buenos_aires" => "America/Argentina/Buenos_Aires".to_string(),
-        "america/catamarca" | "america/comodrivadavia" | "america/argentina/comodrivadavia" => {
-            "America/Argentina/Catamarca".to_string()
-        }
-        "america/cordoba" | "america/rosario" => "America/Argentina/Cordoba".to_string(),
-        "america/jujuy" => "America/Argentina/Jujuy".to_string(),
-        "america/mendoza" => "America/Argentina/Mendoza".to_string(),
-        "america/indianapolis" | "america/fort_wayne" | "us/east-indiana" => {
-            "America/Indiana/Indianapolis".to_string()
-        }
-        "america/knox_in" | "us/indiana-starke" => "America/Indiana/Knox".to_string(),
-        "america/louisville" => "America/Kentucky/Louisville".to_string(),
-        "america/porto_acre" => "America/Rio_Branco".to_string(),
-        "america/virgin" => "America/Puerto_Rico".to_string(),
-        "america/montreal" => "America/Toronto".to_string(),
-        "america/nipigon"
-        | "america/pangnirtung"
-        | "america/rainy_river"
-        | "america/thunder_bay" => "America/Toronto".to_string(),
-        "america/yellowknife" => "America/Edmonton".to_string(),
-        "america/santa_isabel" => "America/Tijuana".to_string(),
-        "america/godthab" => "America/Nuuk".to_string(),
-        "america/coral_harbour" => "America/Atikokan".to_string(),
-        "america/shiprock" | "us/mountain" => "America/Denver".to_string(),
-        "america/ensanada" | "america/ensenada" => "America/Tijuana".to_string(),
-        "antarctica/south_pole" => "Antarctica/McMurdo".to_string(),
-        "atlantic/faeroe" => "Atlantic/Faroe".to_string(),
-        "atlantic/jan_mayen" => "Arctic/Longyearbyen".to_string(),
-        "australia/currie" => "Australia/Hobart".to_string(),
-        "brazil/acre" => "America/Rio_Branco".to_string(),
-        "brazil/denoronha" => "America/Noronha".to_string(),
-        "brazil/east" => "America/Sao_Paulo".to_string(),
-        "brazil/west" => "America/Manaus".to_string(),
-        "cet" | "met" => "Europe/Brussels".to_string(),
-        "chile/continental" => "America/Santiago".to_string(),
-        "chile/easterisland" => "Pacific/Easter".to_string(),
-        "eet" => "Europe/Athens".to_string(),
-        "est" => "America/Panama".to_string(),
-        "hst" => "Pacific/Honolulu".to_string(),
-        "iran" => "Asia/Tehran".to_string(),
-        "libya" => "Africa/Tripoli".to_string(),
-        "mst" => "America/Phoenix".to_string(),
-        "mexico/bajanorte" => "America/Tijuana".to_string(),
-        "mexico/bajasur" => "America/Mazatlan".to_string(),
-        "mexico/general" => "America/Mexico_City".to_string(),
-        "navajo" => "America/Denver".to_string(),
-        "w-su" => "Europe/Moscow".to_string(),
-        "wet" => "Europe/Lisbon".to_string(),
-        "us/aleutian" => "America/Adak".to_string(),
-        "us/michigan" => "America/Detroit".to_string(),
-        "us/samoa" => "Pacific/Pago_Pago".to_string(),
-        "canada/saskatchewan" => "America/Regina".to_string(),
-        "canada/yukon" => "America/Whitehorse".to_string(),
-        "europe/kiev" | "europe/uzhgorod" | "europe/zaporozhye" => "Europe/Kyiv".to_string(),
-        "europe/belfast" => "Europe/London".to_string(),
-        "europe/tiraspol" => "Europe/Chisinau".to_string(),
-        "europe/nicosia" => "Asia/Nicosia".to_string(),
-        "africa/asmera" => "Africa/Nairobi".to_string(),
-        "africa/timbuktu" => "Africa/Abidjan".to_string(),
-        "pacific/samoa" => "Pacific/Pago_Pago".to_string(),
-        "pacific/ponape" => "Pacific/Pohnpei".to_string(),
-        "pacific/truk" | "pacific/yap" => "Pacific/Chuuk".to_string(),
-        "pacific/enderbury" => "Pacific/Kanton".to_string(),
-        "pacific/johnston" => "Pacific/Honolulu".to_string(),
-        "pacific/kwajalein" => "Pacific/Majuro".to_string(),
-        "us/eastern" => "America/New_York".to_string(),
-        "us/central" => "America/Chicago".to_string(),
-        "us/pacific" => "America/Los_Angeles".to_string(),
-        "us/alaska" => "America/Anchorage".to_string(),
-        "us/hawaii" => "Pacific/Honolulu".to_string(),
-        "us/arizona" => "America/Phoenix".to_string(),
-        "canada/eastern" => "America/Toronto".to_string(),
-        "canada/central" => "America/Winnipeg".to_string(),
-        "canada/mountain" => "America/Edmonton".to_string(),
-        "canada/pacific" => "America/Vancouver".to_string(),
-        "canada/atlantic" => "America/Halifax".to_string(),
-        "canada/newfoundland" => "America/St_Johns".to_string(),
-        "japan" => "Asia/Tokyo".to_string(),
-        "rok" => "Asia/Seoul".to_string(),
-        "prc" => "Asia/Shanghai".to_string(),
-        "roc" => "Asia/Taipei".to_string(),
-        "hongkong" => "Asia/Hong_Kong".to_string(),
-        "singapore" => "Asia/Singapore".to_string(),
-        "israel" => "Asia/Jerusalem".to_string(),
-        "turkey" => "Europe/Istanbul".to_string(),
-        "egypt" => "Africa/Cairo".to_string(),
-        "poland" => "Europe/Warsaw".to_string(),
-        "portugal" => "Europe/Lisbon".to_string(),
-        "eire" => "Europe/Dublin".to_string(),
-        "gb" | "gb-eire" => "Europe/London".to_string(),
-        "iceland" => "Atlantic/Reykjavik".to_string(),
-        "cuba" => "America/Havana".to_string(),
-        "jamaica" => "America/Jamaica".to_string(),
-        "nz" => "Pacific/Auckland".to_string(),
-        "nz-chat" => "Pacific/Chatham".to_string(),
-        _ => {
-            if tz.starts_with(['+', '-']) {
-                return tz.to_string();
-            }
-            // Title-case each '/'-delimited segment for case-insensitive IANA names (e.g. Africa/CAIRO -> Africa/Cairo)
-            tz.split('/')
-                .map(|seg| {
-                    let mut out = String::with_capacity(seg.len());
-                    let mut cap_next = true;
-                    for ch in seg.chars() {
-                        if ch == '_' || ch == '-' {
-                            out.push(ch);
-                            cap_next = true;
-                        } else if cap_next {
-                            out.extend(ch.to_uppercase());
-                            cap_next = false;
-                        } else {
-                            out.extend(ch.to_lowercase());
-                        }
-                    }
-                    out
-                })
-                .collect::<Vec<_>>()
-                .join("/")
-        }
+    if let Some((_, target)) = iana_legacy_link(&lower) {
+        return target.to_string();
     }
+    if tz.starts_with(['+', '-']) {
+        return tz.to_string();
+    }
+    // Title-case each '/'-delimited segment for case-insensitive IANA names (e.g. Africa/CAIRO -> Africa/Cairo)
+    tz.split('/')
+        .map(|seg| {
+            let mut out = String::with_capacity(seg.len());
+            let mut cap_next = true;
+            for ch in seg.chars() {
+                if ch == '_' || ch == '-' {
+                    out.push(ch);
+                    cap_next = true;
+                } else if cap_next {
+                    out.extend(ch.to_uppercase());
+                    cap_next = false;
+                } else {
+                    out.extend(ch.to_lowercase());
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Checks `Temporal` calendar equality against an `Intl.DateTimeFormat` instance's resolved calendar.

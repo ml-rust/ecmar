@@ -524,8 +524,7 @@ impl Vm {
             )));
         };
         let key = self.shapes.atoms.private_key(display);
-        let is_proxy = obj.as_handle().is_some_and(|h| h.kind() == HeapKind::Proxy);
-        if !is_proxy && !self.heap.is_extensible(bag) {
+        if !self.heap.is_extensible(bag) {
             let is_existing_accessor = (kind == 1 || kind == 2)
                 && matches!(
                     self.heap.get_private(bag, key, &self.shapes),

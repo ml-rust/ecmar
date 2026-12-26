@@ -2530,12 +2530,14 @@ impl Vm {
                 .set_property(handler_h, "setPrototypeOf", f, &mut self.shapes)?;
         }
 
+        let private_bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
+        self.heap.prevent_extensions(private_bag);
         self.heap.alloc(HeapObject::Proxy(JsProxy {
             target: JsValue::from_handle(target_h),
             handler: JsValue::from_handle(handler_h),
             revoked: false,
             callable: false,
-            private_bag: None,
+            private_bag: Some(private_bag),
         }))
     }
 
