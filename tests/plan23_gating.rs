@@ -80,3 +80,81 @@ fn tight_numeric_loop_triggers_tier2() -> EcmaResult<()> {
     }
     Ok(())
 }
+
+/// A single call containing a long `for..in` loop must accumulate loop backedge work
+/// and enter OSR within that same call.
+#[test]
+fn single_call_long_for_in_triggers_osr() -> EcmaResult<()> {
+    let cfg = VmConfig {
+        sync_jit: true,
+        ..VmConfig::default()
+    };
+    let mut realm = Realm::with_config(cfg)?;
+    let src = r#"
+        var obj = {};
+        for (var i = 0; i < 5000; i++) obj['k' + i] = i;
+        function sumKeys(o) {
+            var s = 0;
+            for (var k in o) {
+                s += o[k];
+            }
+            return s;
+        }
+        sumKeys(obj);
+    "#;
+    let out = realm.eval(src)?;
+    assert_eq!(realm.format_value(out), "12497500");
+    #[cfg(feature = "jit")]
+    {
+        let stats = realm.stats();
+        assert!(
+            stats.native_jit_compilations >= 1
+                || stats.jit_baseline_compiles >= 1
+                || stats.jit_tier2_compiles >= 1,
+            "expected single-call long for..in loop to compile and enter OSR (native={}, baseline={}, tier2={})",
+            stats.native_jit_compilations,
+            stats.jit_baseline_compiles,
+            stats.jit_tier2_compiles
+        );
+    }
+    Ok(())
+}
+
+/// With `baseline_enabled: false` (`NOBASE=1`), a `for..in` function must reach Tier-2
+/// after normal work rather than being deferred to 400 calls.
+#[test]
+fn nobase_for_in_reaches_tier2_at_normal_work() -> EcmaResult<()> {
+    let cfg = VmConfig {
+        sync_jit: true,
+        baseline_threshold: u32::MAX,
+        ..VmConfig::default()
+    };
+    let mut realm = Realm::with_config(cfg)?;
+    let src = r#"
+        var obj = { a: 1, b: 2, c: 3, d: 4 };
+        function sumForIn(o) {
+            var s = 0;
+            for (var k in o) {
+                s += o[k];
+            }
+            return s;
+        }
+        var total = 0;
+        for (var r = 0; r < 30; r++) {
+            total += sumForIn(obj);
+        }
+        total;
+    "#;
+    let out = realm.eval(src)?;
+    assert_eq!(realm.format_value(out), "300");
+    #[cfg(feature = "jit")]
+    {
+        let stats = realm.stats();
+        assert!(
+            stats.jit_tier2_compiles >= 1,
+            "expected NOBASE=1 for..in function to compile to Tier-2 within normal work, got {}",
+            stats.jit_tier2_compiles
+        );
+    }
+    Ok(())
+}

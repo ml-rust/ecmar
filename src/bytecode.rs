@@ -1184,8 +1184,8 @@ pub const CALL_FLAG_UNESCAPED_ARGS: u32 = 1 << 15;
 /// `FunctionProto::call_flags`: function contains enough natively-compiled
 /// operations to benefit from Tier-2 (Cranelift) compilation.
 pub const CALL_FLAG_BENEFITS_TIER2: u32 = 1 << 16;
-/// `FunctionProto::call_flags`: function contains an `OpCode::LoopBack` that
-/// is not part of a `for..in` loop (`OpCode::ForInHasKey`).
+/// `FunctionProto::call_flags`: retained bit matching `CALL_FLAG_HAS_LOOP` (all loops
+/// including `for..in` participate uniformly in work-based compilation and OSR).
 pub const CALL_FLAG_HAS_TIGHT_LOOP: u32 = 1 << 17;
 /// Mask of `CALL_FLAG_*` bits computed from bytecode that `sync_call_flags` preserves.
 const CALL_FLAG_CODE_MASK: u32 = CALL_FLAG_USES_NEW_TARGET
@@ -1404,14 +1404,12 @@ impl FunctionProto {
             return (false, false, false);
         }
         let mut has_loop = false;
-        let mut has_for_in = false;
         let mut native_ops = 0usize;
         let mut runtime_ops = 0usize;
         for op in code {
             match op {
                 OpCode::LoopBack { .. } => has_loop = true,
                 OpCode::ObjectKeys { .. } | OpCode::ForInHasKey { .. } => {
-                    has_for_in = true;
                     runtime_ops += 1;
                 }
                 OpCode::MakeClosure { .. }
@@ -1467,35 +1465,13 @@ impl FunctionProto {
                 _ => {}
             }
         }
-        let loop_count = code
-            .iter()
-            .filter(|op| matches!(op, OpCode::LoopBack { .. }))
-            .count();
-        let has_tight_loop = if !has_loop {
-            false
-        } else if !has_for_in {
-            true
-        } else if loop_count <= 1 {
-            false
-        } else {
-            code.iter().enumerate().any(|(pc, op)| {
-                if let OpCode::LoopBack { target } = *op {
-                    let start = (target as usize).min(pc);
-                    !code[start..pc]
-                        .iter()
-                        .any(|inner| matches!(inner, OpCode::ForInHasKey { .. }))
-                } else {
-                    false
-                }
-            })
-        };
+        let has_tight_loop = has_loop;
         let benefits = runtime_ops == 0
-            || (has_loop && !has_for_in && native_ops > runtime_ops)
+            || (has_loop && native_ops > runtime_ops)
             || !(runtime_ops.saturating_mul(3) >= total
                 || (!has_loop
                     && runtime_ops.saturating_mul(4) >= total
-                    && native_ops <= runtime_ops.saturating_mul(2))
-                || (has_for_in && runtime_ops.saturating_mul(5) >= total));
+                    && native_ops <= runtime_ops.saturating_mul(2)));
         (has_loop, benefits, has_tight_loop)
     }
 

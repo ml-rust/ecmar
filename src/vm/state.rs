@@ -2108,10 +2108,10 @@ pub struct Vm {
     /// Weak IC handles pinned as GC roots across minor GCs while their background JIT job is in flight.
     #[cfg(feature = "jit")]
     pub(crate) bg_job_roots: FxHashMap<u64, Vec<Handle>>,
-    /// Any in-flight background job with `0 < job_id < bg_job_full_gc_cutoff` captured weak IC
-    /// handles before a full GC and must be discarded on drain.
+    /// In-flight background job IDs whose captured weak IC handles died during a full GC
+    /// and must be discarded on drain.
     #[cfg(feature = "jit")]
-    pub(crate) bg_job_full_gc_cutoff: u64,
+    pub(crate) bg_dead_job_ids: FxHashSet<u64>,
 }
 
 impl Drop for Vm {
@@ -2503,7 +2503,7 @@ impl Vm {
             #[cfg(feature = "jit")]
             bg_job_roots: FxHashMap::default(),
             #[cfg(feature = "jit")]
-            bg_job_full_gc_cutoff: 0,
+            bg_dead_job_ids: FxHashSet::default(),
         }
     }
 
@@ -8730,8 +8730,16 @@ impl Vm {
         } else {
             #[cfg(feature = "jit")]
             {
-                self.bg_job_roots.clear();
-                self.bg_job_full_gc_cutoff = self.next_bg_job_id;
+                let heap = &self.heap;
+                let dead = &mut self.bg_dead_job_ids;
+                self.bg_job_roots.retain(|&job_id, handles| {
+                    if handles.iter().all(|&h| heap.is_live(h)) {
+                        true
+                    } else {
+                        dead.insert(job_id);
+                        false
+                    }
+                });
             }
             self.full_gc_ic_epoch = self.full_gc_ic_epoch.wrapping_add(1).max(1);
             // Synchronously sweep only protos that can have baked handles in native code

@@ -2987,33 +2987,32 @@ impl Vm {
                         &mut gc_interval,
                     )?;
                     #[cfg(feature = "jit")]
-                    self.add_proto_backedge_work(proto_id, 1);
-                    #[cfg(feature = "jit")]
                     self.poll_bg_compilations();
                     #[cfg(feature = "jit")]
                     let is_hot = {
-                        let (has_tight, hotness_ok) =
-                            self.protos
-                                .get(proto_id as usize)
-                                .map_or((false, false), |p| {
-                                    (
-                                        (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP)
-                                            != 0,
-                                        p.hotness >= self.hot_threshold,
-                                    )
-                                });
-                        if has_tight {
-                            self.tick_compile_countdown(proto_id);
-                        }
-                        let hot_now = if has_tight && !hotness_ok {
-                            self.protos
-                                .get(proto_id as usize)
-                                .is_some_and(|p| p.hotness >= self.hot_threshold)
+                        let (hotness, code_len, worthwhile) = self
+                            .protos
+                            .get_mut(proto_id as usize)
+                            .map_or((0, 0, false), |p| {
+                                p.hotness = p.hotness.saturating_add(1);
+                                (
+                                    p.hotness,
+                                    p.code.len(),
+                                    (p.call_flags & crate::bytecode::CALL_FLAG_BENEFITS_TIER2) != 0,
+                                )
+                            });
+                        let evictions = self
+                            .jit_table
+                            .get(proto_id as usize)
+                            .and_then(|e| e.as_ref())
+                            .map_or(0, |e| e.eviction_count);
+                        let osr_thresh = if self.baseline_threshold == u32::MAX {
+                            self.effective_jit_threshold(code_len, true, evictions)
                         } else {
-                            hotness_ok
+                            self.effective_baseline_threshold(code_len, evictions)
                         };
-                        has_tight
-                            && hot_now
+                        (worthwhile || self.sync_jit || self.baseline_threshold == u32::MAX)
+                            && hotness >= osr_thresh
                             && !matches!(
                                 self.jit_table.get(proto_id as usize),
                                 Some(Some(e)) if e.compiled.is_none()
@@ -5031,31 +5030,32 @@ impl Vm {
             OpCode::LoopBack { target } => {
                 self.consume_fuel()?;
                 #[cfg(feature = "jit")]
-                self.add_proto_backedge_work(proto_id, 1);
-                #[cfg(feature = "jit")]
                 self.poll_bg_compilations();
                 #[cfg(feature = "jit")]
                 let is_hot = {
-                    let (has_tight, hotness_ok) =
-                        self.protos
-                            .get(proto_id as usize)
-                            .map_or((false, false), |p| {
-                                (
-                                    (p.call_flags & crate::bytecode::CALL_FLAG_HAS_TIGHT_LOOP) != 0,
-                                    p.hotness >= self.hot_threshold,
-                                )
-                            });
-                    if has_tight {
-                        self.tick_compile_countdown(proto_id);
-                    }
-                    let hot_now = if has_tight && !hotness_ok {
-                        self.protos
-                            .get(proto_id as usize)
-                            .is_some_and(|p| p.hotness >= self.hot_threshold)
+                    let (hotness, code_len, worthwhile) = self
+                        .protos
+                        .get_mut(proto_id as usize)
+                        .map_or((0, 0, false), |p| {
+                            p.hotness = p.hotness.saturating_add(1);
+                            (
+                                p.hotness,
+                                p.code.len(),
+                                (p.call_flags & crate::bytecode::CALL_FLAG_BENEFITS_TIER2) != 0,
+                            )
+                        });
+                    let evictions = self
+                        .jit_table
+                        .get(proto_id as usize)
+                        .and_then(|e| e.as_ref())
+                        .map_or(0, |e| e.eviction_count);
+                    let osr_thresh = if self.baseline_threshold == u32::MAX {
+                        self.effective_jit_threshold(code_len, true, evictions)
                     } else {
-                        hotness_ok
+                        self.effective_baseline_threshold(code_len, evictions)
                     };
-                    hot_now
+                    (worthwhile || self.sync_jit || self.baseline_threshold == u32::MAX)
+                        && hotness >= osr_thresh
                         && !matches!(
                             self.jit_table.get(proto_id as usize),
                             Some(Some(e)) if e.compiled.is_none()

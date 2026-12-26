@@ -72,7 +72,7 @@ fn validate_stack_bounds(low: usize, stack_size: usize) -> Option<(usize, usize)
 /// Uses direct `unsafe extern "C"` / `extern "system"` declarations so it works
 /// identically with and without the optional `libc` (`jit`) feature.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn current_thread_stack_bounds() -> Option<(usize, usize)> {
+fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
     use core::ffi::c_void;
 
     // Oversized, 16-byte aligned buffer for `pthread_attr_t` (56 bytes on glibc/musl 64-bit).
@@ -112,6 +112,22 @@ pub(crate) fn current_thread_stack_bounds() -> Option<(usize, usize)> {
         return None;
     }
     validate_stack_bounds(stack_addr as usize, stack_size)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn current_thread_stack_bounds() -> Option<(usize, usize)> {
+    thread_local! {
+        static CACHED_BOUNDS: std::cell::Cell<Option<Option<(usize, usize)>>> =
+            const { std::cell::Cell::new(None) };
+    }
+    CACHED_BOUNDS.with(|cell| {
+        if let Some(cached) = cell.get() {
+            return cached;
+        }
+        let queried = query_os_thread_stack_bounds();
+        cell.set(Some(queried));
+        queried
+    })
 }
 
 /// Returns the current OS thread's `(stack_low_addr, stack_size_bytes)` if queryable.
