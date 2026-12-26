@@ -1433,6 +1433,32 @@ impl CallIc {
     }
 }
 
+/// Flat 16-byte cell backing a script-level `let`/`const`/`class` global lexical binding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalLexCell {
+    /// Raw NaN-boxed `JsValue` bits of the binding (undefined while uninitialized).
+    pub value_bits: u64,
+    /// `1` once initialized, `0` while in the Temporal Dead Zone (TDZ).
+    pub initialized: u8,
+    /// `1` for `const` bindings, `0` for mutable `let`/`class` bindings.
+    pub is_const: u8,
+    /// Padding to keep `GlobalLexCell` 16 bytes (8-byte aligned).
+    pub _pad: [u8; 6],
+}
+
+impl GlobalLexCell {
+    /// Uninitialized TDZ cell value (`undefined`, `initialized = 0`).
+    pub const UNINITIALIZED: Self = Self {
+        value_bits: JsValue::undefined().to_bits(),
+        initialized: 0,
+        is_const: 0,
+        _pad: [0; 6],
+    };
+}
+
+const _: () = assert!(std::mem::size_of::<GlobalLexCell>() == 16);
+
 /// Two-entry MRU slot in the epoch-gated `GetGlobal` inline cache so scripts
 /// shared across two realms do not thrash a single entry per bytecode site.
 #[repr(C)]
@@ -1442,10 +1468,16 @@ pub struct GlobalIcSlot {
     pub e0: GlobalIcEntry,
     /// Second most recently hit `(epoch, value)` pair.
     pub e1: GlobalIcEntry,
+    /// Slot index in the active realm's `global_lex_cells` (`u32::MAX` if not a lex global).
+    pub lex_slot: u32,
+    /// `1` if the lexical global at `lex_slot` is a `const` binding, `0` otherwise.
+    pub lex_is_const: u8,
+    /// Padding to keep `GlobalIcSlot` 40 bytes (8-byte aligned).
+    pub _pad: [u8; 3],
 }
 
 impl GlobalIcSlot {
-    /// Empty slot with both epochs set to `0` and values set to `undefined`.
+    /// Empty slot with both epochs set to `0`, values set to `undefined`, and `lex_slot = u32::MAX`.
     pub const EMPTY: Self = Self {
         e0: GlobalIcEntry {
             epoch: 0,
@@ -1455,5 +1487,10 @@ impl GlobalIcSlot {
             epoch: 0,
             value: JsValue::undefined(),
         },
+        lex_slot: u32::MAX,
+        lex_is_const: 0,
+        _pad: [0; 3],
     };
 }
+
+const _: () = assert!(std::mem::size_of::<GlobalIcSlot>() == 40);

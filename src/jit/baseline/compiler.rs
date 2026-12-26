@@ -213,8 +213,8 @@ mod x86_64_impl {
 
     use crate::bytecode::{Constant, FunctionProto, OpCode};
     use crate::heap::{FAST_META_ARRAY, FAST_META_TA_F32, FAST_META_TA_I32, INLINE_PROP_SLOTS};
-    use crate::ic::GlobalIcSlot;
     use crate::ic::{BuiltinId, CallTarget, IcState};
+    use crate::ic::{GlobalIcSlot, GlobalLexCell};
     use crate::jit::CodeArena;
     use crate::jit::baseline::x64::{Cond, Reg, X64Asm, Xmm};
     use crate::jit::cranelift::{
@@ -264,6 +264,9 @@ mod x86_64_impl {
     const OFF_TYPEOF_BITS: i32 = offset_of!(JitContext, typeof_bits) as i32;
     const OFF_GLOBAL_ICS_PTR: i32 = offset_of!(JitContext, global_ics_ptr) as i32;
     const OFF_GLOBAL_ICS_LEN: i32 = offset_of!(JitContext, global_ics_len) as i32;
+    const OFF_GLOBAL_LEX_PTR: i32 = offset_of!(JitContext, global_lex_ptr) as i32;
+    const OFF_GLOBAL_LEX_LEN: i32 = offset_of!(JitContext, global_lex_len) as i32;
+    const OFF_REALM_INDEX: i32 = offset_of!(JitContext, realm_index) as i32;
     const OFF_THIS_BITS: i32 = offset_of!(JitContext, this_bits) as i32;
     const OFF_FUEL: i32 = offset_of!(JitContext, fuel) as i32;
     const OFF_STOP_WORD_PTR: i32 = offset_of!(JitContext, stop_word_ptr) as i32;
@@ -339,6 +342,10 @@ mod x86_64_impl {
     const OFF_GIC_E1_VALUE: i32 =
         (offset_of!(GlobalIcSlot, e1) + offset_of!(GlobalIcEntry, value)) as i32;
     const SIZE_GLOBAL_IC: usize = std::mem::size_of::<GlobalIcSlot>();
+    const OFF_GIC_LEX_SLOT: i32 = offset_of!(GlobalIcSlot, lex_slot) as i32;
+    const OFF_LEX_VALUE: i32 = offset_of!(GlobalLexCell, value_bits) as i32;
+    const OFF_LEX_INITIALIZED: i32 = offset_of!(GlobalLexCell, initialized) as i32;
+    const OFF_LEX_IS_CONST: i32 = offset_of!(GlobalLexCell, is_const) as i32;
 
     #[inline]
     fn reg_off(reg: u16) -> i32 {
@@ -1192,13 +1199,39 @@ mod x86_64_impl {
             self.a.cmp_rr(Reg::Rcx, Reg::Rax);
             let s1 = self.a.jcc_rel32(Cond::Ae);
 
+            let byte_off = (usize::from(name_idx) * SIZE_GLOBAL_IC) as i32;
+            self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_PTR);
+            self.a
+                .mov_rm32(Reg::R8, Reg::Rax, byte_off + OFF_GIC_LEX_SLOT);
+            self.a.cmp_ri32(Reg::R8, -1i32);
+            let j_global_this = self.a.jcc_rel32(Cond::E);
+
+            // GlobalLexCell inline fast path (realm 0 only).
+            self.a.mov_rm32(Reg::R9, CTX, OFF_REALM_INDEX);
+            self.a.test_rr32(Reg::R9, Reg::R9);
+            let s_lex_realm = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_rm(Reg::Rcx, CTX, OFF_GLOBAL_LEX_PTR);
+            self.a.test_rr(Reg::Rcx, Reg::Rcx);
+            let s_lex_null = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm32(Reg::R9, CTX, OFF_GLOBAL_LEX_LEN);
+            self.a.cmp_rr32(Reg::R8, Reg::R9);
+            let s_lex_oob = self.a.jcc_rel32(Cond::Ae);
+            self.a.shl_ri8(Reg::R8, 4);
+            self.a.add_rr(Reg::Rcx, Reg::R8);
+            self.a.movzx_rm8(Reg::R9, Reg::Rcx, OFF_LEX_INITIALIZED);
+            self.a.test_rr32(Reg::R9, Reg::R9);
+            let s_lex_tdz = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm(Reg::Rax, Reg::Rcx, OFF_LEX_VALUE);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            let j_done_lex = self.a.jmp_rel32();
+
+            let global_this_pos = self.a.pos();
+            self.a.patch_rel32(j_global_this, global_this_pos);
             self.a.mov_rm(Reg::Rdx, CTX, OFF_GLOBAL_EPOCH_PTR);
             self.a.mov_rm(Reg::Rdx, Reg::Rdx, 0);
             self.a.test_rr(Reg::Rdx, Reg::Rdx);
             let s2 = self.a.jcc_rel32(Cond::E);
 
-            let byte_off = (usize::from(name_idx) * SIZE_GLOBAL_IC) as i32;
-            self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_PTR);
             self.a
                 .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_E0_EPOCH);
             self.a.cmp_rr(Reg::Rcx, Reg::Rdx);
@@ -1227,6 +1260,10 @@ mod x86_64_impl {
 
             let slow_pos = self.a.pos();
             self.a.patch_rel32(s1, slow_pos);
+            self.a.patch_rel32(s_lex_realm, slow_pos);
+            self.a.patch_rel32(s_lex_null, slow_pos);
+            self.a.patch_rel32(s_lex_oob, slow_pos);
+            self.a.patch_rel32(s_lex_tdz, slow_pos);
             self.a.patch_rel32(s2, slow_pos);
             self.a.patch_rel32(s3, slow_pos);
             let allow_missing_for_typeof = matches!(
@@ -1248,9 +1285,52 @@ mod x86_64_impl {
             let done_pos = self.a.pos();
             self.a.patch_rel32(j_done, done_pos);
             self.a.patch_rel32(j_done1, done_pos);
+            self.a.patch_rel32(j_done_lex, done_pos);
         }
 
         fn emit_set_global(&mut self, pc: u32, name_idx: u16, src: u16) {
+            self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_LEN);
+            self.a.mov_ri32(Reg::Rcx, u32::from(name_idx));
+            self.a.cmp_rr(Reg::Rcx, Reg::Rax);
+            let s1 = self.a.jcc_rel32(Cond::Ae);
+
+            let byte_off = (usize::from(name_idx) * SIZE_GLOBAL_IC) as i32;
+            self.a.mov_rm(Reg::Rax, CTX, OFF_GLOBAL_ICS_PTR);
+            self.a
+                .mov_rm32(Reg::R8, Reg::Rax, byte_off + OFF_GIC_LEX_SLOT);
+            self.a.cmp_ri32(Reg::R8, -1i32);
+            let s_not_lex = self.a.jcc_rel32(Cond::E);
+
+            // GlobalLexCell inline fast path (realm 0 only).
+            self.a.mov_rm32(Reg::R9, CTX, OFF_REALM_INDEX);
+            self.a.test_rr32(Reg::R9, Reg::R9);
+            let s_realm = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_rm(Reg::Rcx, CTX, OFF_GLOBAL_LEX_PTR);
+            self.a.test_rr(Reg::Rcx, Reg::Rcx);
+            let s_null = self.a.jcc_rel32(Cond::E);
+            self.a.mov_rm32(Reg::R9, CTX, OFF_GLOBAL_LEX_LEN);
+            self.a.cmp_rr32(Reg::R8, Reg::R9);
+            let s_oob = self.a.jcc_rel32(Cond::Ae);
+            self.a.shl_ri8(Reg::R8, 4);
+            self.a.add_rr(Reg::Rcx, Reg::R8);
+            self.a.movzx_rm8(Reg::R9, Reg::Rcx, OFF_LEX_INITIALIZED);
+            self.a.test_rr32(Reg::R9, Reg::R9);
+            let s_tdz = self.a.jcc_rel32(Cond::E);
+            self.a.movzx_rm8(Reg::R9, Reg::Rcx, OFF_LEX_IS_CONST);
+            self.a.test_rr32(Reg::R9, Reg::R9);
+            let s_const = self.a.jcc_rel32(Cond::Ne);
+            self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
+            self.a.mov_mr(Reg::Rcx, OFF_LEX_VALUE, Reg::Rdx);
+            let j_done = self.a.jmp_rel32();
+
+            let slow_pos = self.a.pos();
+            self.a.patch_rel32(s1, slow_pos);
+            self.a.patch_rel32(s_not_lex, slow_pos);
+            self.a.patch_rel32(s_realm, slow_pos);
+            self.a.patch_rel32(s_null, slow_pos);
+            self.a.patch_rel32(s_oob, slow_pos);
+            self.a.patch_rel32(s_tdz, slow_pos);
+            self.a.patch_rel32(s_const, slow_pos);
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
             self.a.mov_rr(Reg::Rdi, CTX);
@@ -1260,6 +1340,9 @@ mod x86_64_impl {
             self.a.call_r(Reg::Rax);
             reload_cached_ptrs(&mut self.a);
             self.emit_check_i32_error(pc);
+
+            let done_pos = self.a.pos();
+            self.a.patch_rel32(j_done, done_pos);
         }
 
         fn emit_get_prop_ic(
@@ -3123,7 +3206,15 @@ mod x86_64_impl {
                         e.emit_load_bits(dst, JsValue::from_f64(*n).to_bits());
                     }
                     Some(Constant::String(_) | Constant::Utf16String(_)) => {
-                        e.emit_load_const_str(pc, dst, idx)
+                        if let Some(&bits) = proto
+                            .const_str_bits
+                            .get(usize::from(idx))
+                            .filter(|&&b| b != 0)
+                        {
+                            e.emit_load_bits(dst, bits);
+                        } else {
+                            e.emit_load_const_str(pc, dst, idx)
+                        }
                     }
                     _ => {
                         slow_ops += 1;

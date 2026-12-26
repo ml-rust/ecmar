@@ -5904,6 +5904,7 @@ impl Vm {
                 } else {
                     let mut osr_boxed = boxed.to_vec();
                     osr_boxed.extend(self.collect_captured_local_regs(proto_id));
+                    self.ensure_proto_const_strs(proto_id);
                     let respec = match self.protos.get(proto_id as usize) {
                         Some(proto) => {
                             let t0 = std::time::Instant::now();
@@ -5981,6 +5982,7 @@ impl Vm {
                         self.mark_osr_boxed_no_room(&key);
                         return OsrOutcome::Skip;
                     }
+                    self.ensure_proto_const_strs(proto_id);
                     match self.protos.get(proto_id as usize) {
                         Some(proto) => {
                             let t0 = std::time::Instant::now();
@@ -6410,6 +6412,7 @@ impl Vm {
                     self.mark_osr_unboxed_no_room(&key);
                 } else {
                     let osr_boxed = self.collect_captured_local_regs(proto_id);
+                    self.ensure_proto_const_strs(proto_id);
                     let respec = match self.protos.get(proto_id as usize) {
                         Some(proto) => {
                             let t0 = std::time::Instant::now();
@@ -6493,6 +6496,7 @@ impl Vm {
                         self.mark_osr_unboxed_no_room(&key);
                         return OsrOutcome::Skip;
                     }
+                    self.ensure_proto_const_strs(proto_id);
                     match self.protos.get(proto_id as usize) {
                         Some(proto) => {
                             let t0 = std::time::Instant::now();
@@ -7171,7 +7175,7 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
-    fn baseline_tier_up_ready(
+    pub(super) fn baseline_tier_up_ready(
         &self,
         proto_id: u32,
         has_loop: bool,
@@ -7297,6 +7301,7 @@ impl Vm {
             self.mark_proto_no_room(proto_id);
             return;
         }
+        self.ensure_proto_const_strs(proto_id);
         let Some(proto) = self.protos.get(idx) else {
             return;
         };
@@ -7931,6 +7936,9 @@ impl Vm {
             stop_word_ptr,
             mega_prop_cache_ptr,
         ));
+        let (global_lex_ptr, global_lex_len) = self.global_lex_raw();
+        ctx.global_lex_ptr = global_lex_ptr;
+        ctx.global_lex_len = global_lex_len;
         ctx.realm_index = self.current_realm.index();
         ctx.string_proto_idx = self.cur_realm.string_proto.map_or(0, Handle::index);
         ctx.symbol_proto_idx = self.cur_realm.symbol_proto.map_or(0, Handle::index);
@@ -7974,7 +7982,10 @@ impl Vm {
         let function_proto_idx = self.cur_realm.function_proto.map_or(0, Handle::index);
         let obj_has_own_prop_bits = self.current_obj_has_own_prop_bits();
         let object_proto_clean = u32::from(self.is_virtual_alloc_proto_clean());
+        let (global_lex_ptr, global_lex_len) = self.global_lex_raw();
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.global_lex_ptr = global_lex_ptr;
+            ctx.global_lex_len = global_lex_len;
             ctx.realm_index = realm_index;
             ctx.global_epoch_ptr = global_epoch_ptr;
             ctx.scalar_repl_ver_ptr = scalar_repl_ver_ptr;
@@ -8024,6 +8035,7 @@ impl Vm {
         self.jit_ctx_depth += 1;
 
         let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
+        let (global_lex_ptr, global_lex_len) = self.global_lex_raw();
         let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
         let reg_stack_cap = self.reg_stack.len();
         let vm_frames_depth = self.frames.len() as u32;
@@ -8201,6 +8213,8 @@ impl Vm {
         ctx.this_bits = this_bits;
         ctx.global_ics_ptr = global_ics_ptr;
         ctx.global_ics_len = global_ics_len;
+        ctx.global_lex_ptr = global_lex_ptr;
+        ctx.global_lex_len = global_lex_len;
         if ctx.ic_hits != 0 {
             ctx.ic_hits = 0;
         }
@@ -8320,6 +8334,9 @@ impl Vm {
                     ctx.global_this_bits = global_this_bits;
                 }
             }
+        }
+        if !has_saved {
+            self.flush_direct_call_runs();
         }
         (
             fuel,
@@ -9005,6 +9022,8 @@ impl Vm {
             fast_array_iters_ptr: self.cur_realm.fast_array_iters.as_mut_ptr(),
             global_ics_ptr,
             global_ics_len,
+            global_lex_ptr: std::ptr::null_mut(),
+            global_lex_len: 0,
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr: self.ensure_ascii_char_bits().unwrap_or(std::ptr::null()),

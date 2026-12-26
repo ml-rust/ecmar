@@ -961,7 +961,7 @@ pub(crate) const MEGA_FLAG_OWN_DATA: u32 = 1;
 pub(crate) const MEGA_FLAG_WRITABLE: u32 = 2;
 
 /// Direct-mapped VM-wide cache entry mapping `(ShapeId, Atom)` to an own data slot,
-/// shape transition target, or absent-own-property proof.
+/// prototype holder data slot, shape transition target, or absent-own-property proof.
 #[cfg(feature = "jit")]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -974,6 +974,12 @@ pub(crate) struct MegaPropEntry {
     pub(crate) slot_and_flags: u32,
     /// Target `ShapeId.0` when `FLAG_TRANSITION` is set (`0` otherwise).
     pub(crate) new_shape_id: u32,
+    /// Prototype holder arena cell index (`0` = own property on receiver; non-zero = prototype holder).
+    pub(crate) holder_cell: u32,
+    /// Prototype epoch (`RealmState::for_in_proto_ver`) at which a `FLAG_PROTO_DATA` entry was recorded.
+    pub(crate) proto_epoch: u32,
+    /// Padding to keep `MegaPropEntry` 32 bytes (power of two for shift indexing).
+    pub(crate) _pad: [u32; 2],
 }
 
 #[cfg(feature = "jit")]
@@ -982,12 +988,13 @@ impl MegaPropEntry {
     pub(crate) const FLAG_WRITABLE: u32 = MEGA_FLAG_WRITABLE;
     pub(crate) const FLAG_TRANSITION: u32 = 4;
     pub(crate) const FLAG_OWN_ABSENT: u32 = 8;
+    pub(crate) const FLAG_PROTO_DATA: u32 = 16;
     pub(crate) const SLOT_MASK: u32 = 0x00ff_ffff;
     pub(crate) const FLAGS_SHIFT: u32 = 24;
 }
 
 #[cfg(feature = "jit")]
-const _: () = assert!(std::mem::size_of::<MegaPropEntry>() == 16);
+const _: () = assert!(std::mem::size_of::<MegaPropEntry>() == 32);
 
 /// Computes the direct-mapped cache index for `(shape_id, atom_plus_one)`.
 #[cfg(feature = "jit")]
@@ -1727,6 +1734,15 @@ pub struct GlobalIcEntry {
     pub value: JsValue,
 }
 
+/// Per-realm flat array of script-level `let`/`const`/`class` lexical binding cells.
+#[derive(Default)]
+pub(crate) struct GlobalLexTable {
+    /// Dense array of 16-byte cells directly indexed by `GlobalIcSlot::lex_slot`.
+    pub(crate) cells: Vec<crate::ic::GlobalLexCell>,
+    /// Mapping from binding name to slot index inside `cells`.
+    pub(crate) slots: FxHashMap<String, u32>,
+}
+
 /// Initial wait in milliseconds before retrying code cache clean-up while full.
 #[cfg(feature = "jit")]
 pub(crate) const CODE_RECLAIM_INITIAL_WAIT_MS: u64 = 500;
@@ -2084,7 +2100,10 @@ pub struct Vm {
     pub(crate) jit_reentry_caller: &'static str,
     /// Cached `JITSTATS` env flag (zero overhead when false).
     pub(crate) jit_stats_enabled: bool,
-    /// VM-wide direct-mapped megamorphic property cache (`(shape, atom) -> own data slot`).
+    /// Per-realm flat arrays of script-level `let`/`const`/`class` lexical binding cells,
+    /// indexed by `RealmId::index()`.
+    pub(crate) global_lex_tables: Vec<GlobalLexTable>,
+    /// VM-wide direct-mapped megamorphic property cache (`(shape, atom) -> own/proto data slot`).
     #[cfg(feature = "jit")]
     pub(crate) mega_prop_cache: Box<[MegaPropEntry]>,
     /// Detailed per-function exit and compiled-code lifecycle stats (allocated only when `jit_stats_enabled`).
@@ -2495,6 +2514,7 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_reentry_caller: "other",
             jit_stats_enabled: std::env::var_os("JITSTATS").is_some(),
+            global_lex_tables: Vec::new(),
             #[cfg(feature = "jit")]
             mega_prop_cache: vec![MegaPropEntry::default(); MEGA_PROP_CACHE_LEN].into_boxed_slice(),
             #[cfg(feature = "jit")]
@@ -4288,6 +4308,10 @@ impl Vm {
             slot.dropped = false;
             slot.data = None;
             slot.state = Some(new_state);
+            if let Some(table) = self.global_lex_tables.get_mut(idx) {
+                table.cells.clear();
+                table.slots.clear();
+            }
             RealmId {
                 index: idx as u32,
                 generation: slot.generation,
@@ -4931,6 +4955,8 @@ impl Vm {
                     changed = true;
                 }
                 self.cur_realm.global_lex_decls.insert(name.clone());
+                let is_const = meta.const_names.contains(name);
+                self.alloc_global_lex_slot(name, is_const);
             }
         }
         for name in &meta.const_names {
@@ -5704,6 +5730,7 @@ impl Vm {
         self.cur_realm.global_consts.remove(&key);
         self.cur_realm.global_lex_decls.remove(&key);
         self.cur_realm.global_var_decls.remove(&key);
+        self.remove_global_lex_slot(&key);
         self.cur_realm.globals.insert(key, value);
         self.bump_global_epoch();
     }
@@ -5713,6 +5740,7 @@ impl Vm {
         self.cur_realm.global_consts.remove(name);
         self.cur_realm.global_lex_decls.remove(name);
         self.cur_realm.global_var_decls.remove(name);
+        self.remove_global_lex_slot(name);
         if self.cur_realm.globals.remove(name).is_some() {
             self.bump_global_epoch();
         }
@@ -5936,6 +5964,17 @@ impl Vm {
         name: &str,
         allow_missing_for_typeof: bool,
     ) -> EcmaResult<JsValue> {
+        if let Some(table) = self
+            .global_lex_tables
+            .get(self.current_realm.index as usize)
+            && let Some(&slot) = table.slots.get(name)
+            && let Some(cell) = table.cells.get(slot as usize)
+        {
+            if cell.initialized != 0 {
+                return Ok(JsValue::from_bits(cell.value_bits));
+            }
+            return Err(EcmaError::ReferenceError(format!("{name} is not defined")));
+        }
         self.ensure_lazy_global(name)?;
         if let Some(v) = self.cur_realm.globals.get(name).copied() {
             if !self.cur_realm.global_non_plain.is_empty()
@@ -5973,6 +6012,21 @@ impl Vm {
         strict: bool,
         allow_missing_create: bool,
     ) -> EcmaResult<()> {
+        if let Some(table) = self
+            .global_lex_tables
+            .get_mut(self.current_realm.index as usize)
+            && let Some(&slot) = table.slots.get(name)
+            && let Some(cell) = table.cells.get_mut(slot as usize)
+        {
+            if cell.is_const != 0 && cell.initialized != 0 {
+                return Err(EcmaError::TypeError(format!(
+                    "Assignment to constant variable '{name}'"
+                )));
+            }
+            cell.value_bits = val.to_bits();
+            cell.initialized = 1;
+            return Ok(());
+        }
         self.ensure_lazy_global(name)?;
         if self.cur_realm.global_consts.contains(name) && self.cur_realm.globals.contains_key(name)
         {
@@ -6767,6 +6821,93 @@ impl Vm {
         }
     }
 
+    /// Returns raw mutable pointer and length for the active realm's `global_lex_cells`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn global_lex_raw(&mut self) -> (*mut crate::ic::GlobalLexCell, u32) {
+        match self
+            .global_lex_tables
+            .get_mut(self.current_realm.index as usize)
+        {
+            Some(table) if !table.cells.is_empty() => {
+                (table.cells.as_mut_ptr(), table.cells.len() as u32)
+            }
+            _ => (std::ptr::null_mut(), 0),
+        }
+    }
+
+    /// Refreshes `JitContext::global_lex_ptr` and `global_lex_len` if `jit_ctx` is initialized.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn sync_jit_ctx_global_lex(&mut self) {
+        if self.jit_ctx.is_none() {
+            return;
+        }
+        let (ptr, len) = self.global_lex_raw();
+        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.global_lex_ptr = ptr;
+            ctx.global_lex_len = len;
+        }
+    }
+
+    /// Allocates (or resets on re-declaration) a `GlobalLexCell` slot for `name` in the active realm.
+    pub(crate) fn alloc_global_lex_slot(&mut self, name: &str, is_const: bool) -> u32 {
+        let ridx = self.current_realm.index as usize;
+        if self.global_lex_tables.len() <= ridx {
+            self.global_lex_tables
+                .resize_with(ridx + 1, GlobalLexTable::default);
+        }
+        let table = &mut self.global_lex_tables[ridx];
+        let slot = if let Some(&existing) = table.slots.get(name) {
+            if let Some(cell) = table.cells.get_mut(existing as usize) {
+                cell.value_bits = JsValue::undefined().to_bits();
+                cell.initialized = 0;
+                cell.is_const = u8::from(is_const);
+            }
+            existing
+        } else {
+            let slot = table.cells.len() as u32;
+            table.cells.push(crate::ic::GlobalLexCell {
+                value_bits: JsValue::undefined().to_bits(),
+                initialized: 0,
+                is_const: u8::from(is_const),
+                _pad: [0; 6],
+            });
+            table.slots.insert(name.to_owned(), slot);
+            slot
+        };
+        #[cfg(feature = "jit")]
+        self.sync_jit_ctx_global_lex();
+        slot
+    }
+
+    /// Removes `name` from the active realm's `global_lex_tables` slot map (leaving the cell dense).
+    #[inline]
+    pub(crate) fn remove_global_lex_slot(&mut self, name: &str) {
+        if let Some(table) = self
+            .global_lex_tables
+            .get_mut(self.current_realm.index as usize)
+            && let Some(slot) = table.slots.remove(name)
+            && let Some(cell) = table.cells.get_mut(slot as usize)
+        {
+            cell.value_bits = JsValue::undefined().to_bits();
+            cell.initialized = 0;
+            cell.is_const = 0;
+        }
+    }
+
+    /// Looks up `(slot_idx, is_const)` for a script-level lexical global in the active realm.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn lookup_global_lex_slot(&self, name: &str) -> Option<(u32, bool)> {
+        let table = self
+            .global_lex_tables
+            .get(self.current_realm.index as usize)?;
+        let &slot = table.slots.get(name)?;
+        let cell = table.cells.get(slot as usize)?;
+        Some((slot, cell.is_const != 0))
+    }
+
     /// Records `val` as the active thrown exception and returns an [`EcmaError::Thrown`]
     /// preserving `.name` and `.message` for JS `catch` blocks.
     pub fn throw_value(&mut self, val: JsValue) -> EcmaError {
@@ -7319,11 +7460,10 @@ impl Vm {
         let base_eligible =
             !proto.is_generator && !proto.is_async && proto.arguments_reg.is_none() && !has_with;
         let is_large_fn = proto.code.len() > 512 || proto.reg_count > 64;
-        // Publish Baseline targets to DirectCallTarget when the function stays in Baseline
-        // (either `!proto_benefits_from_tier2` or Tier 2 is disabled/high-threshold). Functions
-        // that benefit from Tier 2 keep warming through `try_exec_native_jit` so they promote.
-        let baseline_direct_ok =
-            !Self::proto_benefits_from_tier2(proto) || self.hot_threshold >= 10_000_000;
+        // Publish all eligible Baseline targets to DirectCallTarget so compiled callers
+        // avoid `no_direct_target` exits; `flush_direct_call_runs` folds direct-call runs
+        // into `fast_execs` and triggers Tier-2 promotion when ready.
+        let baseline_direct_ok = true;
         let jit_entry = if base_eligible {
             self.jit_table
                 .get(idx)
@@ -7384,24 +7524,46 @@ impl Vm {
         }
     }
 
-    /// Folds accumulated `DirectCallTarget::runs` into `JitTableEntry::fast_execs`
-    /// and detailed `JITSTATS` telemetry.
+    /// Folds accumulated `DirectCallTarget::runs` into `JitTableEntry::fast_execs`,
+    /// updates detailed `JITSTATS` telemetry, and triggers Tier-2 promotion for
+    /// eligible Baseline-compiled functions whose direct-call run count crossed
+    /// the tier-up threshold.
     #[cfg(feature = "jit")]
     pub(crate) fn flush_direct_call_runs(&mut self) {
         let len = self.jit_direct_targets.len().min(self.jit_table.len());
+        let mut promote = Vec::new();
         for pid in 0..len {
             let direct_runs = std::mem::take(&mut self.jit_direct_targets[pid].runs);
             if direct_runs == 0 {
                 continue;
             }
+            let mut check_promote = false;
+            let mut fast_execs = 0u32;
             if let Some(Some(entry)) = self.jit_table.get_mut(pid) {
                 entry.fast_execs = entry.fast_execs.saturating_add(direct_runs);
+                fast_execs = entry.fast_execs;
+                check_promote = !entry.disabled
+                    && !entry.optimized
+                    && entry.tier == JitCodeTier::Baseline
+                    && (self.sync_jit || !entry.bg_pending);
+            }
+            if check_promote {
+                let (has_loop, code_len) = self
+                    .protos
+                    .get(pid)
+                    .map_or((false, 0), |p| (p.has_loop, p.code.len()));
+                if self.baseline_tier_up_ready(pid as u32, has_loop, code_len, fast_execs) {
+                    promote.push(pid as u32);
+                }
             }
             if self.jit_stats_enabled
                 && let Some(d) = self.jit_detail_stats.as_deref_mut()
             {
                 d.record_fn_runs(pid as u32, u64::from(direct_runs));
             }
+        }
+        for pid in promote {
+            self.maybe_compile_native_jit(pid);
         }
     }
 
@@ -7653,6 +7815,13 @@ impl Vm {
                 && let Some(state) = &slot.state
             {
                 state.trace_roots(&mut f);
+            }
+        }
+        for table in &self.global_lex_tables {
+            for cell in &table.cells {
+                if cell.initialized != 0 {
+                    f("global_lex_cells", JsValue::from_bits(cell.value_bits));
+                }
             }
         }
         for &val in self.well_known_symbols.values() {
@@ -8883,8 +9052,11 @@ impl Vm {
             }
         }
         #[cfg(feature = "jit")]
-        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
-            ctx.last_bound_call = crate::ic::BoundCallIc::EMPTY;
+        {
+            if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                ctx.last_bound_call = crate::ic::BoundCallIc::EMPTY;
+            }
+            self.clear_mega_prop_cache();
         }
         let mut full_scan_ids: Vec<u32> = Vec::new();
         let epoch = if is_minor {
@@ -10804,6 +10976,8 @@ impl Vm {
     /// Runs a GC safepoint, collecting if needed and enforcing `max_heap_bytes`.
     pub(crate) fn gc_safepoint(&mut self) -> EcmaResult<()> {
         #[cfg(feature = "jit")]
+        self.flush_direct_call_runs();
+        #[cfg(feature = "jit")]
         if !self.reclaiming_code
             && (self.code_reclaim_first_full_pending
                 || self.code_reclaim_due
@@ -11134,6 +11308,44 @@ impl Vm {
                 atom_plus_one,
                 slot_and_flags: slot_idx | (flags << MegaPropEntry::FLAGS_SHIFT),
                 new_shape_id: 0,
+                holder_cell: 0,
+                proto_epoch: 0,
+                _pad: [0; 2],
+            };
+        }
+    }
+
+    /// Records a prototype-chain data property lookup `(recv_shape, atom) -> (holder_cell, holder_slot)`
+    /// guarded by `proto_epoch` (`RealmState::for_in_proto_ver`).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_mega_prop_proto(
+        &mut self,
+        recv_shape: ShapeId,
+        atom: crate::atom::Atom,
+        holder_cell: u32,
+        holder_slot: u32,
+        proto_epoch: u32,
+    ) {
+        if recv_shape.0 == 0
+            || atom.0 == u32::MAX
+            || holder_cell == 0
+            || holder_slot > MegaPropEntry::SLOT_MASK
+        {
+            return;
+        }
+        let atom_plus_one = atom.0 + 1;
+        let idx = mega_prop_hash(recv_shape.0, atom_plus_one);
+        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+            *entry = MegaPropEntry {
+                shape_id: recv_shape.0,
+                atom_plus_one,
+                slot_and_flags: holder_slot
+                    | (MegaPropEntry::FLAG_PROTO_DATA << MegaPropEntry::FLAGS_SHIFT),
+                new_shape_id: 0,
+                holder_cell,
+                proto_epoch,
+                _pad: [0; 2],
             };
         }
     }
@@ -11165,6 +11377,9 @@ impl Vm {
                 slot_and_flags: slot_idx
                     | (MegaPropEntry::FLAG_TRANSITION << MegaPropEntry::FLAGS_SHIFT),
                 new_shape_id: new_shape.0,
+                holder_cell: 0,
+                proto_epoch: 0,
+                _pad: [0; 2],
             };
         }
     }
@@ -11193,6 +11408,9 @@ impl Vm {
                 atom_plus_one,
                 slot_and_flags: MegaPropEntry::FLAG_OWN_ABSENT << MegaPropEntry::FLAGS_SHIFT,
                 new_shape_id: 0,
+                holder_cell: 0,
+                proto_epoch: 0,
+                _pad: [0; 2],
             };
         }
     }

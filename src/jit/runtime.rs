@@ -133,6 +133,10 @@ pub struct JitContext {
     pub global_ics_ptr: *const GlobalIcSlot,
     /// Number of entries in `global_ics_ptr`.
     pub global_ics_len: usize,
+    /// Base pointer to the active realm's `GlobalLexTable::cells`.
+    pub global_lex_ptr: *mut crate::ic::GlobalLexCell,
+    /// Number of entries in `global_lex_ptr`.
+    pub global_lex_len: u32,
     /// Number of native inline-cache hits accumulated during this JIT execution.
     pub ic_hits: u64,
     /// Cached raw NaN-boxed `JsValue` bits for ECMAScript `typeof` result strings.
@@ -336,6 +340,8 @@ impl JitContext {
             fast_array_iters_ptr,
 
             global_ics_len: 0,
+            global_lex_ptr: std::ptr::null_mut(),
+            global_lex_len: 0,
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr,
@@ -1996,7 +2002,26 @@ pub extern "C" fn jit_get_global(
             let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
             let name = name_arc.as_deref().unwrap_or("");
             let val = vm.get_global_value(name, allow_missing_for_typeof != 0)?;
-            if vm.is_cacheable_plain_global(name) {
+            if let Some((lex_slot, lex_is_const)) = vm.lookup_global_lex_slot(name) {
+                if vm.current_realm.index() == 0 {
+                    if vm.proto_global_ic.len() <= p_idx {
+                        vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
+                    }
+                    let const_len = vm
+                        .protos
+                        .get(p_idx)
+                        .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+                    if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
+                        if row.len() < const_len {
+                            row.resize(const_len, GlobalIcSlot::EMPTY);
+                        }
+                        if let Some(slot) = row.get_mut(n_idx) {
+                            slot.lex_slot = lex_slot;
+                            slot.lex_is_const = u8::from(lex_is_const);
+                        }
+                    }
+                }
+            } else if vm.is_cacheable_plain_global(name) {
                 if vm.proto_global_ic.len() <= p_idx {
                     vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
                 }
@@ -2009,6 +2034,8 @@ pub extern "C" fn jit_get_global(
                         row.resize(const_len, GlobalIcSlot::EMPTY);
                     }
                     if let Some(slot) = row.get_mut(n_idx) {
+                        slot.lex_slot = u32::MAX;
+                        slot.lex_is_const = 0;
                         if slot.e0.epoch == epoch {
                             slot.e0.value = val;
                         } else if slot.e1.epoch == epoch {
@@ -2037,6 +2064,28 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
             .get(proto_id as usize)
             .is_some_and(|p| p.is_strict);
         vm.set_global_value(name, val, is_strict, frame_idx == 0)?;
+        if vm.current_realm.index() == 0
+            && let Some((lex_slot, lex_is_const)) = vm.lookup_global_lex_slot(name)
+        {
+            let p_idx = proto_id as usize;
+            let n_idx = name_idx as usize;
+            if vm.proto_global_ic.len() <= p_idx {
+                vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
+            }
+            let const_len = vm
+                .protos
+                .get(p_idx)
+                .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+            if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
+                if row.len() < const_len {
+                    row.resize(const_len, GlobalIcSlot::EMPTY);
+                }
+                if let Some(slot) = row.get_mut(n_idx) {
+                    slot.lex_slot = lex_slot;
+                    slot.lex_is_const = u8::from(lex_is_const);
+                }
+            }
+        }
         Ok(0)
     })
 }
@@ -2085,6 +2134,43 @@ pub extern "C" fn jit_get_prop(
                         if let Some(slot_idx) = vm.shapes.lookup_key(shape, key) {
                             let allow_writable = !o.frozen() && !o.is_prototype();
                             vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                        } else if vm
+                            .protos
+                            .get(proto_id as usize)
+                            .and_then(|p| p.ic_slot(ic_idx as usize))
+                            .is_some_and(|s| s.state() == crate::ic::IcState::Megamorphic)
+                        {
+                            let mut cur = o.proto();
+                            for _ in 0..16 {
+                                let Some(ph) = cur else {
+                                    break;
+                                };
+                                if ph.kind() != HeapKind::Object
+                                    || vm.heap.is_host_collection_override(ph)
+                                {
+                                    break;
+                                }
+                                let Some(po) = vm.heap.obj(ph) else {
+                                    break;
+                                };
+                                if po.is_dict() {
+                                    break;
+                                }
+                                let pshape = po.shape();
+                                if let Some(pslot) = vm.shapes.lookup_key(pshape, key) {
+                                    if !vm.shapes.slot_attrs(pshape, pslot).is_accessor() {
+                                        vm.record_mega_prop_proto(
+                                            shape,
+                                            atom,
+                                            ph.index(),
+                                            pslot,
+                                            vm.cur_realm.for_in_proto_ver,
+                                        );
+                                    }
+                                    break;
+                                }
+                                cur = po.proto();
+                            }
                         }
                     }
                     if matches!(h.kind(), HeapKind::Object | HeapKind::Array) {

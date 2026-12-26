@@ -169,3 +169,153 @@ fn page_code_workload_matches_expected_checksum() {
     let result = eval_formatted(&script, VmConfig::default(), true);
     assert_eq!(result, "-408463061");
 }
+
+#[test]
+fn global_lex_let_const_inline_and_semantics() {
+    let make_script = |iters: usize| {
+        format!(
+            r#"
+let acc = 0;
+const step = 3;
+function run(n) {{
+    for (let i = 0; i < n; i++) {{
+        acc = acc + step + (i & 3);
+    }}
+    return acc;
+}}
+run({iters});
+"#
+        )
+    };
+
+    let script = make_script(2000);
+    let interp = eval_formatted(&script, VmConfig::default(), false);
+    let jit_val = eval_formatted(
+        &script,
+        VmConfig {
+            sync_jit: true,
+            ..VmConfig::default()
+        },
+        true,
+    );
+    assert_eq!(jit_val, interp, "JIT mismatch for global let/const loop");
+
+    // TDZ ReferenceError before `let` initialization.
+    let mut tdz_realm = Realm::with_config(VmConfig::default()).expect("realm creation failed");
+    let tdz_res = tdz_realm.eval("function readTdz() { return lateVal; } let r = ''; try { readTdz(); } catch (e) { r = e.name; } let lateVal = 1; r;");
+    assert_eq!(
+        tdz_realm.format_value(tdz_res.expect("tdz script failed")),
+        "ReferenceError"
+    );
+
+    // Reassigning a global `const` throws TypeError.
+    let mut const_realm = Realm::with_config(VmConfig::default()).expect("realm creation failed");
+    let const_res = const_realm
+        .eval("const cVal = 7; let err = ''; try { cVal = 9; } catch (e) { err = e.name; } err;");
+    assert_eq!(
+        const_realm.format_value(const_res.expect("const script failed")),
+        "TypeError"
+    );
+
+    #[cfg(feature = "jit")]
+    {
+        let measure_global_helpers = |iters: usize| -> (u64, u64) {
+            let cfg = VmConfig {
+                sync_jit: true,
+                ..VmConfig::default()
+            };
+            let mut realm = Realm::with_config(cfg).expect("realm creation failed");
+            realm.set_jit_stats_enabled(true);
+            let _ = realm
+                .eval(&make_script(iters))
+                .expect("global lex script eval failed");
+            let snap = realm
+                .jit_detail_stats_snapshot()
+                .expect("missing jit detail stats snapshot");
+            let gets = snap
+                .runtime_helper_calls
+                .get("jit_get_global")
+                .copied()
+                .unwrap_or(0);
+            let sets = snap
+                .runtime_helper_calls
+                .get("jit_set_global")
+                .copied()
+                .unwrap_or(0);
+            (gets, sets)
+        };
+
+        let (warm_gets, warm_sets) = measure_global_helpers(500);
+        let (long_gets, long_sets) = measure_global_helpers(5000);
+        let inc_gets = long_gets.saturating_sub(warm_gets);
+        let inc_sets = long_sets.saturating_sub(warm_sets);
+        assert!(
+            inc_gets < 100 && inc_sets < 100,
+            "expected GlobalLexCell inline hits after warmup; warm=({warm_gets},{warm_sets}), long=({long_gets},{long_sets}), inc=({inc_gets},{inc_sets})"
+        );
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn compiled_to_baseline_direct_call_promotes_to_tier2() {
+    let script = r#"
+function callee(x) {
+    let y = x + 1;
+    for (let k = 0; k < 2; k++) {
+        y += k;
+    }
+    if ((y & 1) === 0) {
+        return y + 3;
+    }
+    return y + 5;
+}
+function caller(n) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+        total += callee(i);
+    }
+    return total;
+}
+let out = 0;
+for (let r = 0; r < 200; r++) {
+    out += caller(20);
+}
+out;
+"#;
+
+    let cfg = VmConfig {
+        sync_jit: true,
+        ..VmConfig::default()
+    };
+    let expected = eval_formatted(script, VmConfig::default(), false);
+    let mut realm = Realm::with_config(cfg).expect("realm creation failed");
+    realm.set_jit_stats_enabled(true);
+    let val = realm.eval(script).expect("direct call script eval failed");
+    assert_eq!(realm.format_value(val), expected);
+
+    let snap = realm
+        .jit_detail_stats_snapshot()
+        .expect("missing jit detail stats snapshot");
+    let total_no_direct: u64 = snap.no_direct_target_by_reason.values().sum();
+    assert!(
+        total_no_direct < 500,
+        "expected compiled-to-Baseline direct calls to keep no_direct exits low; got {total_no_direct} ({:?})",
+        snap.no_direct_target_by_reason
+    );
+    let callee_tier2 = snap.compiled_fns.iter().any(|f| {
+        f.name == "callee"
+            && matches!(
+                f.tier,
+                ecmar::CompiledCodeKind::Tier2 | ecmar::CompiledCodeKind::Tier1
+            )
+    });
+    assert!(
+        callee_tier2,
+        "expected callee to promote beyond Baseline; compiled_fns={:?}",
+        snap.compiled_fns
+            .iter()
+            .map(|f| (&f.name, &f.tier))
+            .collect::<Vec<_>>()
+    );
+}
