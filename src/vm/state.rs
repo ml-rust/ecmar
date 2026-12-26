@@ -593,6 +593,8 @@ pub struct JitDetailStatsSnapshot {
     pub ic_miss_by_reason: std::collections::BTreeMap<String, u64>,
     /// Counts of JIT→runtime helper calls keyed by target helper function name.
     pub runtime_helper_calls: std::collections::BTreeMap<&'static str, u64>,
+    /// Counts of `jit_add_slow` calls keyed by operand type pair `(a_type, b_type)`.
+    pub jit_add_slow_pairs: std::collections::BTreeMap<(&'static str, &'static str), u64>,
 }
 
 impl JitDetailStatsSnapshot {
@@ -752,6 +754,12 @@ impl JitDetailStatsSnapshot {
             let _ = writeln!(out, "jit_runtime_call fn={name} count={count}");
         }
         let _ = writeln!(out, "jit_runtime_calls_total={total_rt_calls}");
+        let mut top_add_slow: Vec<(&(&'static str, &'static str), &u64)> =
+            self.jit_add_slow_pairs.iter().collect();
+        top_add_slow.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for ((ta, tb), count) in top_add_slow.into_iter().take(10) {
+            let _ = writeln!(out, "jit_add_slow_pair a={ta} b={tb} count={count}");
+        }
         out
     }
 }
@@ -771,6 +779,7 @@ pub(crate) struct JitDetailStats {
     single_op_typed_counts: FxHashMap<String, u64>,
     ic_miss_by_reason: FxHashMap<&'static str, u64>,
     runtime_helper_calls: FxHashMap<&'static str, u64>,
+    jit_add_slow_pairs: FxHashMap<(&'static str, &'static str), u64>,
 }
 
 #[cfg(feature = "jit")]
@@ -940,6 +949,11 @@ impl JitDetailStats {
             .iter()
             .map(|(k, v)| (*k, *v))
             .collect();
+        snap.jit_add_slow_pairs = self
+            .jit_add_slow_pairs
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect();
         snap
     }
 }
@@ -998,6 +1012,7 @@ impl MegaPropEntry {
     pub(crate) const FLAG_TRANSITION: u32 = 4;
     pub(crate) const FLAG_OWN_ABSENT: u32 = 8;
     pub(crate) const FLAG_PROTO_DATA: u32 = 16;
+    pub(crate) const FLAG_CHAIN_ABSENT: u32 = 32;
     pub(crate) const SLOT_MASK: u32 = 0x00ff_ffff;
     pub(crate) const FLAGS_SHIFT: u32 = 24;
 }
@@ -2896,6 +2911,7 @@ impl Vm {
             let h = self
                 .heap
                 .alloc_str_from_property_key(key, &self.shapes.atoms)?;
+            self.heap.set_string_cached_atom(h, atom);
             let v = JsValue::from_handle(h);
             if self.atom_str_cache.len() <= idx {
                 self.atom_str_cache.resize(idx + 1, JsValue::empty());
@@ -10433,6 +10449,22 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_jit_add_slow_pair(&mut self, a: &'static str, b: &'static str) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        self.record_jit_add_slow_pair_slow(a, b);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn record_jit_add_slow_pair_slow(&mut self, a: &'static str, b: &'static str) {
+        let detail = self.jit_detail_mut();
+        *detail.jit_add_slow_pairs.entry((a, b)).or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "jit")]
     pub(crate) fn describe_native_callable(
         &self,
         callee: JsValue,
@@ -11680,6 +11712,43 @@ impl Vm {
                 new_shape_id: 0,
                 holder_cell: 0,
                 proto_epoch: 0,
+                _pad: [0; 2],
+            };
+        }
+    }
+
+    /// Records that `(shape, atom)` is absent on both the receiver (with `proto_cell`)
+    /// and its entire prototype chain at the current `for_in_version`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_mega_prop_chain_absent(
+        &mut self,
+        shape: ShapeId,
+        atom: crate::atom::Atom,
+        proto_cell: u32,
+    ) {
+        if atom.0 == u32::MAX {
+            return;
+        }
+        let atom_plus_one = atom.0 + 1;
+        let idx = mega_prop_hash(shape.0, atom_plus_one);
+        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+            if entry.shape_id == shape.0 && entry.atom_plus_one == atom_plus_one {
+                let existing_flags = entry.slot_and_flags >> MegaPropEntry::FLAGS_SHIFT;
+                if existing_flags & (MegaPropEntry::FLAG_TRANSITION | MegaPropEntry::FLAG_OWN_DATA)
+                    != 0
+                {
+                    return;
+                }
+            }
+            let flags = MegaPropEntry::FLAG_OWN_ABSENT | MegaPropEntry::FLAG_CHAIN_ABSENT;
+            *entry = MegaPropEntry {
+                shape_id: shape.0,
+                atom_plus_one,
+                slot_and_flags: flags << MegaPropEntry::FLAGS_SHIFT,
+                new_shape_id: 0,
+                holder_cell: proto_cell,
+                proto_epoch: self.cur_realm.for_in_proto_ver,
                 _pad: [0; 2],
             };
         }

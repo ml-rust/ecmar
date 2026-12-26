@@ -291,16 +291,22 @@ pub const TA_FLAG_WRITABLE: CellFlags = CellFlags::HAS_ELEMENTS;
 pub const STR_FLAG_ASCII: CellFlags = CellFlags::HAS_ELEMENTS;
 
 /// Header flag on `HeapKind::String` cells indicating `STR_DATA_PTR_OFFSET` holds
-/// 1..=8 packed little-endian ASCII bytes (zero-padded) instead of a pointer.
+/// packed little-endian ASCII bytes (zero-padded) instead of a pointer: 1..=8 bytes in
+/// a 4-word [`STR_CELL_WORDS`] cell, or 9..=30 bytes across 4 words in a 7-word
+/// [`STR_INLINE_CELL_WORDS`] cell.
 /// Repurposes [`CellFlags::DICT_MODE`], which is unused on string cells.
 pub const STR_FLAG_PACKED_ASCII: CellFlags = CellFlags::DICT_MODE;
 
-/// Body word offset on a `String` cell holding either 1..=8 packed ASCII bytes
+/// Body word offset on a `String` cell holding either packed ASCII bytes
 /// (when [`STR_FLAG_PACKED_ASCII`] is set) or a cached flat ASCII pointer (`u64`).
 pub const STR_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
 
 /// Total word size of a `String` arena cell (`header + payload_idx + flat_ascii_ptr`).
 pub const STR_CELL_WORDS: u32 = HEADER_WORDS + 2;
+
+/// Total word size of a `String` arena cell with 9..=30 inline ASCII bytes
+/// (`header + payload_idx + 4 inline byte words`).
+pub const STR_INLINE_CELL_WORDS: u32 = HEADER_WORDS + 5;
 
 /// Body word offset of the low 64 bits of an inline `BigInt` (`i128`) cell.
 pub const BIGINT_LO_OFFSET: u32 = HEADER_WORDS;
@@ -316,10 +322,6 @@ pub const BIGINT_FLAG_LARGE: CellFlags = CellFlags::HAS_ELEMENTS;
 /// Total word size of an inline `BigInt` (`i128`) arena cell (`header + lo + hi`).
 pub const BIGINT_CELL_WORDS: u32 = HEADER_WORDS + 2;
 
-/// Computes the stable flat ASCII data pointer for a [`JsString`], or `0` if inline/cons/non-ASCII.
-///
-/// `JsString::Inline` bytes live inside `SlotTable<JsString>`'s backing `Vec`, which can
-/// reallocate on future allocations, so inline strings always store `0`.
 /// Packs `1..=8` ASCII bytes into a zero-padded little-endian `u64`.
 #[inline]
 fn pack_short_ascii(bytes: &[u8]) -> u64 {
@@ -328,7 +330,29 @@ fn pack_short_ascii(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-/// Returns `(word, is_packed_short_ascii)` for a `String` cell's `STR_DATA_PTR_OFFSET` word.
+/// Packs `1..=30` ASCII bytes into four zero-padded little-endian `u64` words.
+#[inline]
+pub fn pack_inline_ascii_words(bytes: &[u8]) -> [u64; 4] {
+    let mut buf = [0u8; 32];
+    let len = bytes.len().min(32);
+    buf[..len].copy_from_slice(&bytes[..len]);
+    [
+        u64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]),
+        u64::from_le_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]),
+        u64::from_le_bytes([
+            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+        ]),
+        u64::from_le_bytes([
+            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+        ]),
+    ]
+}
+
+/// Returns `(word, is_packed_ascii)` for a `String` cell's `STR_DATA_PTR_OFFSET` word.
 #[inline]
 pub fn str_cell_data_word(s: &JsString) -> (u64, bool) {
     let slice: Option<&[u8]> = match s {
@@ -360,7 +384,11 @@ pub fn str_cell_data_word(s: &JsString) -> (u64, bool) {
         if !bytes.is_empty() && bytes.len() <= 8 {
             return (pack_short_ascii(bytes), true);
         }
-        if !matches!(s, JsString::Inline(_)) {
+        if matches!(s, JsString::Inline(_)) {
+            if !bytes.is_empty() && bytes.len() <= 30 {
+                return (pack_short_ascii(&bytes[..8]), true);
+            }
+        } else {
             return (bytes.as_ptr() as usize as u64, false);
         }
     }

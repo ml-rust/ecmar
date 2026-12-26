@@ -493,6 +493,10 @@ pub struct JitHelpers {
     pub new_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
     /// Evaluates non-numeric ECMAScript `+` (string concatenation, BigInt, coercion).
     pub add_slow: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Non-GC, non-flushing leaf string+string concatenation; returns `0` on miss/fallback.
+    pub add_str_str_leaf: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Non-GC, non-flushing leaf string+i32 concatenation; returns `0` on miss/fallback.
+    pub add_str_i32_leaf: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Evaluates a `BigInt` binary operation (`+ - * / % & | ^ << >>`) without flushing JIT regs.
     ///
     /// Returns `TAG_EMPTY` when either operand is not a `BigInt` handle.
@@ -640,6 +644,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     new_object_with_shape_inline: jit_new_object_with_shape_inline,
     new_array: jit_new_array,
     add_slow: jit_add_slow,
+    add_str_str_leaf: jit_add_str_str_leaf,
+    add_str_i32_leaf: jit_add_str_i32_leaf,
     bigint_binop: jit_bigint_binop,
     exec_single_op: jit_exec_single_op,
     str_eq: jit_str_eq,
@@ -2568,6 +2574,24 @@ pub extern "C" fn jit_define_own_prop(
     })
 }
 
+#[inline]
+fn record_str_index_fb(vm: &mut Vm, proto_id: u32, pc: usize) {
+    let added = if let Some(proto) = vm.protos.get_mut(proto_id as usize)
+        && matches!(
+            proto.code.get(pc),
+            Some(crate::bytecode::OpCode::GetIndex { .. })
+        ) {
+        proto
+            .record_index_feedback(pc, crate::bytecode::IDX_FB_OTHER)
+            .1
+    } else {
+        0
+    };
+    if added > 0 {
+        vm.add_proto_external_bytes(proto_id as usize, added);
+    }
+}
+
 /// Reads a computed property (`obj[key]`) including arrays and TypedArrays.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u64) -> u64 {
@@ -2584,19 +2608,26 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
         let vm_ptr = unsafe { (*ctx).vm };
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
+            let proto_id = unsafe { (*ctx).proto_id };
+            let pc = unsafe { (*ctx).resume_pc } as usize;
+            record_str_index_fb(vm, proto_id, pc);
             if let Some(s) = vm.heap.as_str(obj)
                 && s.is_ascii()
                 && let Some(&byte) = s.as_bytes().get(idx as usize)
                 && let Some(Some(ch_h)) = vm.ascii_chars.get(byte as usize).copied()
             {
                 if vm.jit_stats_enabled {
-                    let proto_id = unsafe { (*ctx).proto_id };
                     vm.record_jit_keyed_access(proto_id, crate::vm::KeyedAccessOp::GetIndex, key);
                 }
                 return JsValue::from_handle(ch_h).to_bits();
             }
         }
     }
+    let resume_pc = if ctx.is_null() {
+        0
+    } else {
+        (unsafe { (*ctx).resume_pc }) as usize
+    };
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
@@ -2612,32 +2643,83 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                     && h.kind() == HeapKind::String
                     && let Some(idx) = key.as_int()
                     && idx >= 0
-                    && let Some(byte) = vm.heap.flatten_string_info(h).and_then(|(s, is_ascii)| {
+                {
+                    record_str_index_fb(vm, proto_id, resume_pc);
+                    if let Some(byte) = vm.heap.flatten_string_info(h).and_then(|(s, is_ascii)| {
                         if is_ascii {
                             s.as_bytes().get(idx as usize).copied()
                         } else {
                             None
                         }
-                    })
-                    && byte < 128
-                {
-                    return Ok(vm.get_or_alloc_ascii_char(byte)?.to_bits());
+                    }) && byte < 128
+                    {
+                        return Ok(vm.get_or_alloc_ascii_char(byte)?.to_bits());
+                    }
                 }
                 let val = vm.get_index(obj, key)?;
                 if let Some(h) = obj.as_handle() {
                     if h.kind() == HeapKind::Object
+                        && !vm.heap.is_host_collection(h)
                         && let Some(kh) = key.as_handle()
                         && kh.kind() == HeapKind::String
-                        && let Some(atom) = vm.heap.string_cached_atom(kh)
                         && vm.realm_of_global_this(h).is_none()
-                        && let Some(o) = vm.heap.obj(h)
-                        && !o.is_dict()
+                        && let Some(obj_info) = vm.heap.obj(h).and_then(|o| {
+                            (!o.is_dict())
+                                .then(|| (o.shape(), o.proto(), !o.frozen() && !o.is_prototype()))
+                        })
                     {
-                        let shape = o.shape();
-                        let prop_key = crate::atom::PropertyKey::String(atom);
-                        if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
-                            let allow_writable = !o.frozen() && !o.is_prototype();
-                            vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                        let (shape, proto, allow_writable) = obj_info;
+                        let atom = vm.heap.string_cached_atom(kh).or_else(|| {
+                            let a = {
+                                let s = vm.heap.as_str_key(key)?;
+                                vm.shapes.atoms.lookup(&s)?
+                            };
+                            vm.heap.set_string_cached_atom(kh, a);
+                            Some(a)
+                        });
+                        if let Some(atom) = atom {
+                            let prop_key = crate::atom::PropertyKey::String(atom);
+                            if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
+                                vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                            } else {
+                                let mut chain_clean = true;
+                                let mut cur = proto;
+                                for _ in 0..64 {
+                                    let Some(ph) = cur else {
+                                        break;
+                                    };
+                                    if ph.kind() != HeapKind::Object
+                                        || vm.heap.is_host_collection(ph)
+                                    {
+                                        chain_clean = false;
+                                        break;
+                                    }
+                                    let Some(po) = vm.heap.obj(ph) else {
+                                        chain_clean = false;
+                                        break;
+                                    };
+                                    cur = po.proto();
+                                }
+                                if chain_clean && cur.is_none() {
+                                    let absent_on_proto = match proto {
+                                        Some(p) => {
+                                            let name = vm.shapes.atoms.str(atom).to_owned();
+                                            vm.find_proto_chain_property(
+                                                p,
+                                                &name,
+                                                Some(prop_key),
+                                                64,
+                                            )?
+                                            .0 == 0
+                                        }
+                                        None => true,
+                                    };
+                                    if absent_on_proto {
+                                        let proto_cell = proto.map_or(0, |p| p.index());
+                                        vm.record_mega_prop_chain_absent(shape, atom, proto_cell);
+                                    }
+                                }
+                            }
                         }
                     }
                     if matches!(h.kind(), HeapKind::Object | HeapKind::Array) {
@@ -4006,6 +4088,125 @@ pub extern "C" fn jit_bigint_binop(ctx: *mut JitContext, op: u32, a_bits: u64, b
     })
 }
 
+#[inline]
+fn jit_add_operand_kind(v: JsValue) -> &'static str {
+    if v.as_int().is_some() {
+        "i32"
+    } else if v.as_f64().is_some() {
+        "f64"
+    } else if v.as_bool().is_some() {
+        "bool"
+    } else if v.is_undefined() {
+        "undef"
+    } else if v.is_null() {
+        "null"
+    } else if let Some(h) = v.as_handle() {
+        match h.kind() {
+            HeapKind::String => "str",
+            HeapKind::BigInt => "bigint",
+            HeapKind::Object | HeapKind::Array | HeapKind::Function => "obj",
+            _ => "other",
+        }
+    } else {
+        "other"
+    }
+}
+
+/// Non-GC, non-flushing leaf helper for `string + string`.
+///
+/// Never triggers GC, never throws, and never mutates `fast_meta` or `reg_stack`.
+/// Returns `0` when the caller must fall back to [`jit_add_slow`].
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_add_str_str_leaf(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return 0;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    if vm.needs_gc_safepoint() || vm.heap.over_limit() {
+        return 0;
+    }
+    let (Some(ha), Some(hb)) = (
+        JsValue::from_bits(a_bits).as_handle(),
+        JsValue::from_bits(b_bits).as_handle(),
+    ) else {
+        return 0;
+    };
+    if ha.kind() != crate::value::HeapKind::String || hb.kind() != crate::value::HeapKind::String {
+        return 0;
+    }
+    let res = if let (Some(sa), Some(sb)) = (vm.heap.js_string(ha), vm.heap.js_string(hb))
+        && sa.is_ascii()
+        && sb.is_ascii()
+        && let (Some(ba), Some(bb)) = (sa.as_flat_bytes(), sb.as_flat_bytes())
+        && ba.len().saturating_add(bb.len()) <= crate::heap::INLINE_STR_MAX_BYTES
+    {
+        let total = ba.len() + bb.len();
+        let mut buf = [0u8; 32];
+        buf[..ba.len()].copy_from_slice(ba);
+        buf[ba.len()..total].copy_from_slice(bb);
+        vm.heap.alloc_inline_ascii(&buf[..total])
+    } else {
+        vm.heap.alloc_cons_string(ha, hb)
+    };
+    match res {
+        Ok(h) => JsValue::from_handle(h).to_bits(),
+        Err(_) => 0,
+    }
+}
+
+/// Non-GC, non-flushing leaf helper for `string + i32`.
+///
+/// Never triggers GC, never throws, and never mutates `fast_meta` or `reg_stack`.
+/// Returns `0` when the caller must fall back to [`jit_add_slow`].
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_add_str_i32_leaf(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return 0;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    if vm.needs_gc_safepoint() || vm.heap.over_limit() {
+        return 0;
+    }
+    let (Some(ha), Some(bi)) = (
+        JsValue::from_bits(a_bits).as_handle(),
+        JsValue::from_bits(b_bits).as_int(),
+    ) else {
+        return 0;
+    };
+    if ha.kind() != crate::value::HeapKind::String {
+        return 0;
+    }
+    let mut num_buf = [0u8; 12];
+    let num_len = crate::vm::fmt_i32_to_stack(bi, &mut num_buf);
+    let res = if let Some(sa) = vm.heap.js_string(ha)
+        && sa.is_ascii()
+        && let Some(ba) = sa.as_flat_bytes()
+        && ba.len().saturating_add(num_len) <= crate::heap::INLINE_STR_MAX_BYTES
+    {
+        let total = ba.len() + num_len;
+        let mut buf = [0u8; 48];
+        buf[..ba.len()].copy_from_slice(ba);
+        buf[ba.len()..total].copy_from_slice(&num_buf[..num_len]);
+        vm.heap.alloc_inline_ascii(&buf[..total])
+    } else {
+        vm.heap.alloc_str_plus_i32(ha, bi)
+    };
+    match res {
+        Ok(h) => JsValue::from_handle(h).to_bits(),
+        Err(_) => 0,
+    }
+}
+
 /// Evaluates ECMAScript `+` for non-numeric operands (string concatenation, BigInt, coercion).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> u64 {
@@ -4017,6 +4218,9 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
         let vm_ptr = unsafe { (*ctx).vm };
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
+            if vm.jit_stats_enabled {
+                vm.record_jit_add_slow_pair(jit_add_operand_kind(va), jit_add_operand_kind(vb));
+            }
             if !vm.heap.should_collect() {
                 if let (Some(ba), Some(bb)) = (vm.heap.as_js_bigint(va), vm.heap.as_js_bigint(vb)) {
                     let (old_fm_ptr, old_fm_len) =
@@ -4070,6 +4274,22 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                             out[..sa.len()].copy_from_slice(sa);
                             out[sa.len()..total].copy_from_slice(&num_buf[..num_len]);
                             Some((out, total, a_ascii))
+                        } else {
+                            None
+                        }
+                    })
+                } else if let (Some(ai), Some(hb)) = (va.as_int(), vb.as_handle())
+                    && hb.kind() == crate::value::HeapKind::String
+                {
+                    let mut num_buf = [0u8; 12];
+                    let num_len = crate::vm::fmt_i32_to_stack(ai, &mut num_buf);
+                    flat_str(hb).and_then(|(sb, b_ascii)| {
+                        let total = num_len + sb.len();
+                        if total <= crate::heap::INLINE_STR_MAX_BYTES {
+                            let mut out = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                            out[..num_len].copy_from_slice(&num_buf[..num_len]);
+                            out[num_len..total].copy_from_slice(sb);
+                            Some((out, total, b_ascii))
                         } else {
                             None
                         }

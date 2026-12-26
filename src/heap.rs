@@ -2970,6 +2970,12 @@ impl Heap {
         self.check_budget(HEADER_BYTES.saturating_add(side_cost))?;
         let is_ascii = s.is_ascii();
         let utf16_len = s.utf16_len().min(u32::MAX as usize) as u32;
+        let inline_long_ascii = match &s {
+            JsString::Inline(inline) if is_ascii && inline.as_str().len() > 8 => Some(
+                arena_store::pack_inline_ascii_words(inline.as_str().as_bytes()),
+            ),
+            _ => None,
+        };
         let (flat_ascii_ptr, is_packed) = arena_store::str_cell_data_word(&s);
         let mut flags = if is_ascii {
             arena_store::STR_FLAG_ASCII
@@ -2979,19 +2985,29 @@ impl Heap {
         if is_packed {
             flags = CellFlags::from_bits(flags.bits() | arena_store::STR_FLAG_PACKED_ASCII.bits());
         }
+        let cell_words = if inline_long_ascii.is_some() {
+            arena_store::STR_INLINE_CELL_WORDS
+        } else {
+            arena_store::STR_CELL_WORDS
+        };
         let idx = self.tables.strings.alloc(s);
         let init = CellInit::new(HeapKind::String as u8).with_flags(flags);
-        let cell = self
-            .alloc_arena_cell(arena_store::STR_CELL_WORDS, init)
-            .inspect_err(|_| {
-                self.tables.strings.free(idx);
-            })?;
+        let cell = self.alloc_arena_cell(cell_words, init).inspect_err(|_| {
+            self.tables.strings.free(idx);
+        })?;
         self.gc
             .write_raw(cell, 1, crate::gc::header::encode_word1(0, utf16_len));
         self.gc
             .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
-        self.gc
-            .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET, flat_ascii_ptr);
+        if let Some(words) = inline_long_ascii {
+            for (i, word) in words.into_iter().enumerate() {
+                self.gc
+                    .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET + i as u32, word);
+            }
+        } else {
+            self.gc
+                .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET, flat_ascii_ptr);
+        }
         self.side_bytes = self.side_bytes.saturating_add(side_cost);
         Ok(Handle::new(HeapKind::String, cell))
     }
