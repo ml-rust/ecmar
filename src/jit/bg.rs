@@ -136,6 +136,8 @@ pub struct BgCompileResult {
     pub evicted: bool,
     /// `true` if this result came from a single automatic requeue after a validity-cell change.
     pub requeued: bool,
+    /// Per-compile call-inlining counts and refusal reasons.
+    pub inline_stats: crate::jit::cranelift::InlineCompileStats,
 }
 
 /// Process-global background Cranelift compilation pool.
@@ -231,6 +233,7 @@ impl BgCompilePool {
                 compile_ns: 0,
                 evicted: true,
                 requeued: evicted_job.requeued,
+                inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
             });
             evicted_job.has_completed.store(true, Ordering::Release);
         }
@@ -375,6 +378,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             compile_ns,
             evicted: false,
             requeued: job.requeued,
+            inline_stats: compiler.last_inline_stats(),
         };
 
         let mut completed = job.completed_tx.lock().unwrap_or_else(|e| e.into_inner());

@@ -1170,6 +1170,22 @@ pub struct VmStats {
     pub jit_exit_rest_array_alloc: u64,
     /// Calls to `begin_jit_entry` while already inside JIT execution (`jit_ctx_depth > 0`).
     pub jit_exit_reentry_from_jit: u64,
+    /// Call sites inlined by Cranelift during compilation.
+    pub jit_calls_inlined: u64,
+    /// Call sites not inlined because the call IC had no feedback.
+    pub jit_inline_refused_no_feedback: u64,
+    /// Call sites not inlined because the call IC target was not a JS prototype.
+    pub jit_inline_refused_not_js_proto: u64,
+    /// Call sites not inlined because the callee prototype snapshot was unavailable.
+    pub jit_inline_refused_no_snapshot: u64,
+    /// Call sites not inlined because the callee failed the pure-inlining check.
+    pub jit_inline_refused_not_pure: u64,
+    /// Call sites not inlined because the caller is a large non-optimized function.
+    pub jit_inline_refused_large_fn_no_opt: u64,
+    /// Call sites not inlined because the caller's inline budget was exhausted.
+    pub jit_inline_refused_budget: u64,
+    /// Polymorphic call targets skipped because the site exceeded the inline poly arm cap.
+    pub jit_inline_refused_poly_cap: u64,
     /// Number of script/indirect-eval/`new Function` cache hits.
     pub script_cache_hits: u64,
     /// Number of script/indirect-eval/`new Function` cache misses.

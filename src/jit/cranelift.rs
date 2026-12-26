@@ -230,6 +230,27 @@ pub type CompiledBytes = (
     Vec<crate::vm::ValidityCellGuard>,
 );
 
+/// Per-compilation inlining telemetry recorded while building Cranelift IR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InlineCompileStats {
+    /// Call sites inlined into compiled code.
+    pub calls_inlined: u32,
+    /// Call sites refused because the call IC had no feedback yet.
+    pub refused_no_feedback: u32,
+    /// Call sites refused because feedback was not a JS `FunctionProto`.
+    pub refused_not_js_proto: u32,
+    /// Call sites refused because the callee prototype snapshot was unavailable.
+    pub refused_no_snapshot: u32,
+    /// Call sites refused because the callee failed the pure-inlining predicate.
+    pub refused_not_pure: u32,
+    /// Call sites refused because the caller was large in a non-optimizing compile.
+    pub refused_large_fn_no_opt: u32,
+    /// Call sites refused because the per-caller inline op budget was exhausted.
+    pub refused_budget: u32,
+    /// Call sites refused because polymorphic target count exceeded the inline cap.
+    pub refused_poly_cap: u32,
+}
+
 /// Native machine code compiled from an eligible [`FunctionProto`].
 #[derive(Debug)]
 pub struct CompiledNativeFn {
@@ -239,6 +260,7 @@ pub struct CompiledNativeFn {
     deopt_sites: Vec<DeoptSite>,
     embedded_proto_ids: Box<[u32]>,
     validity_cells: Box<[std::sync::Arc<crate::vm::ValidityCell>]>,
+    inline_stats: InlineCompileStats,
 }
 
 impl CompiledNativeFn {
@@ -299,6 +321,7 @@ impl CompiledNativeFn {
             deopt_sites,
             embedded_proto_ids: Box::new([]),
             validity_cells: Box::new([]),
+            inline_stats: InlineCompileStats::default(),
         })
     }
 
@@ -317,6 +340,19 @@ impl CompiledNativeFn {
     ) -> Self {
         self.validity_cells = validity_cells.into_boxed_slice();
         self
+    }
+
+    /// Attaches per-compilation inlining statistics recorded for this native function.
+    #[inline]
+    pub fn with_inline_stats(mut self, inline_stats: InlineCompileStats) -> Self {
+        self.inline_stats = inline_stats;
+        self
+    }
+
+    /// Returns the per-compilation inlining statistics recorded for this native function.
+    #[inline]
+    pub fn inline_stats(&self) -> InlineCompileStats {
+        self.inline_stats
     }
 
     /// Returns the function `proto_id` constants embedded in this machine code.
@@ -420,6 +456,7 @@ pub struct JitCompiler {
     ctx: Context,
     fb_ctx: FunctionBuilderContext,
     has_native_floor: bool,
+    last_inline_stats: InlineCompileStats,
 }
 
 impl std::fmt::Debug for JitCompiler {
@@ -504,7 +541,14 @@ impl JitCompiler {
             ctx: Context::new(),
             fb_ctx: FunctionBuilderContext::new(),
             has_native_floor: *has_native_floor,
+            last_inline_stats: InlineCompileStats::default(),
         })
+    }
+
+    /// Returns the inlining statistics recorded by the most recent compilation.
+    #[inline]
+    pub fn last_inline_stats(&self) -> InlineCompileStats {
+        self.last_inline_stats
     }
 
     /// Releases retained Cranelift IR and regalloc2 buffers while keeping target ISAs intact.
@@ -602,7 +646,8 @@ impl JitCompiler {
         ) {
             CompileOutcome::Compiled(c) => c
                 .with_embedded_proto_ids(embedded_proto_ids)
-                .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect()),
+                .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect())
+                .with_inline_stats(self.last_inline_stats),
             CompileOutcome::Unsupported => return CompileOutcome::Unsupported,
             CompileOutcome::NoRoom => return CompileOutcome::NoRoom,
         };
@@ -692,7 +737,8 @@ impl JitCompiler {
         ) {
             CompileOutcome::Compiled(c) => c
                 .with_embedded_proto_ids(embedded_proto_ids)
-                .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect()),
+                .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect())
+                .with_inline_stats(self.last_inline_stats),
             CompileOutcome::Unsupported => return CompileOutcome::Unsupported,
             CompileOutcome::NoRoom => return CompileOutcome::NoRoom,
         };
@@ -779,6 +825,7 @@ impl JitCompiler {
         Vec<crate::vm::ValidityCellGuard>,
     )> {
         self.ctx.clear();
+        self.last_inline_stats = InlineCompileStats::default();
         let isa = if optimize
             && crate::vm::Vm::proto_benefits_from_tier2(main.proto)
             && !is_fallback_heavy(main.proto)
@@ -818,10 +865,11 @@ impl JitCompiler {
             }
             out
         };
-        let Some((deopt_sites, embedded_proto_ids, validity_cells)) = ir_out else {
+        let Some((deopt_sites, embedded_proto_ids, validity_cells, inline_stats)) = ir_out else {
             self.fb_ctx = FunctionBuilderContext::new();
             return None;
         };
+        self.last_inline_stats = inline_stats;
 
         let ir_insts = self.ctx.func.dfg.num_insts();
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
@@ -1827,6 +1875,7 @@ struct IrState<'a> {
     is_large_fn: bool,
     compact_loop_free: bool,
     inline_budget: Cell<u32>,
+    inline_stats: Cell<InlineCompileStats>,
     args_slot: Option<StackSlot>,
     lit_vals_slot: Option<StackSlot>,
     fuel_var: Variable,
@@ -1862,7 +1911,16 @@ enum DeoptRegVal {
 }
 
 impl<'a> IrState<'a> {
+    fn record_inline_stat(&self, f: impl FnOnce(&mut InlineCompileStats)) {
+        let mut s = self.inline_stats.get();
+        f(&mut s);
+        self.inline_stats.set(s);
+    }
+
     fn try_spend_inline_budget(&self, ops: usize) -> bool {
+        if self.optimize && ops <= 16 {
+            return true;
+        }
         let cost = ops as u32;
         let rem = self.inline_budget.get();
         if cost <= rem {
@@ -3944,7 +4002,7 @@ fn compute_liveness(code: &[OpCode], reg_count: usize) -> Vec<RegSet> {
     live_in
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_ir<'a>(
     builder: &mut FunctionBuilder<'_>,
     main: ProtoView<'a>,
@@ -3960,7 +4018,12 @@ fn build_ir<'a>(
     object_proto_clean: bool,
     has_fuel_limit: bool,
     optimize: bool,
-) -> Option<(Vec<DeoptSite>, Vec<u32>, Vec<crate::vm::ValidityCellGuard>)> {
+) -> Option<(
+    Vec<DeoptSite>,
+    Vec<u32>,
+    Vec<crate::vm::ValidityCellGuard>,
+    InlineCompileStats,
+)> {
     let proto = main.proto;
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -4484,7 +4547,14 @@ fn build_ir<'a>(
         optimize,
         is_large_fn,
         compact_loop_free,
-        inline_budget: Cell::new(if is_large_fn { 0 } else { 96 }),
+        inline_budget: Cell::new(if optimize {
+            256
+        } else if is_large_fn {
+            0
+        } else {
+            96
+        }),
+        inline_stats: Cell::new(InlineCompileStats::default()),
         args_slot,
         lit_vals_slot,
         fuel_var,
@@ -5120,6 +5190,7 @@ fn build_ir<'a>(
         state.deopt_sites.into_inner(),
         state.embedded_proto_ids.into_inner(),
         state.used_validity_cells.into_inner(),
+        state.inline_stats.into_inner(),
     ))
 }
 
@@ -19415,21 +19486,49 @@ fn emit_call(
             return Some(false);
         }
     }
-    let expected_proto_id = state
+    let call_target = state
         .proto
         .call_ics
         .get(call_ic_idx as usize)
-        .and_then(|ic| match ic.target {
-            crate::ic::CallTarget::JsProto { proto_id } => Some(proto_id),
-            _ => None,
-        });
+        .map(|ic| ic.target);
+    let expected_proto_id = match call_target {
+        Some(crate::ic::CallTarget::JsProto { proto_id }) => Some(proto_id),
+        _ => None,
+    };
 
-    if !(state.is_large_fn && !state.optimize)
-        && let Some(target_proto_id) = expected_proto_id
-        && let Some(callee_view) = (state.lookup_callee)(target_proto_id)
-        && is_pure_inline_callee_with_lookup(callee_view.proto, state.lookup_callee)
-        && state.try_spend_inline_budget(callee_view.proto.code.len())
-    {
+    let inline_callee = match call_target {
+        None | Some(crate::ic::CallTarget::Uninitialized) => {
+            state.record_inline_stat(|s| s.refused_no_feedback += 1);
+            None
+        }
+        Some(crate::ic::CallTarget::PolyJs { .. }) => None,
+        Some(crate::ic::CallTarget::JsProto { proto_id }) => {
+            if state.is_large_fn && !state.optimize {
+                state.record_inline_stat(|s| s.refused_large_fn_no_opt += 1);
+                None
+            } else if let Some(callee_view) = (state.lookup_callee)(proto_id) {
+                if !is_pure_inline_callee_with_lookup(callee_view.proto, state.lookup_callee) {
+                    state.record_inline_stat(|s| s.refused_not_pure += 1);
+                    None
+                } else if !state.try_spend_inline_budget(callee_view.proto.code.len()) {
+                    state.record_inline_stat(|s| s.refused_budget += 1);
+                    None
+                } else {
+                    state.record_inline_stat(|s| s.calls_inlined += 1);
+                    Some((proto_id, callee_view))
+                }
+            } else {
+                state.record_inline_stat(|s| s.refused_no_snapshot += 1);
+                None
+            }
+        }
+        Some(_) => {
+            state.record_inline_stat(|s| s.refused_not_js_proto += 1);
+            None
+        }
+    };
+
+    if let Some((target_proto_id, callee_view)) = inline_callee {
         let slow_blk = builder.create_block();
         builder.set_cold_block(slow_blk);
         let done_blk = builder.create_block();
@@ -20072,6 +20171,10 @@ fn emit_call(
             let poly_inline_ok = builder.ins().band(is_direct, same_realm);
             let this_fact = state.get_shape_fact(this_v);
             let mut shared_direct_blk: Option<Block> = None;
+            if usize::from(len) > MAX_INLINE_POLY_ARMS {
+                let dropped = (usize::from(len) - MAX_INLINE_POLY_ARMS) as u32;
+                state.record_inline_stat(|s| s.refused_poly_cap += dropped);
+            }
             for &target_pid in &targets[..usize::from(len).min(MAX_INLINE_POLY_ARMS)] {
                 let hit_blk = builder.create_block();
                 let next_blk = builder.create_block();
@@ -20081,11 +20184,25 @@ fn emit_call(
                         .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(target_pid));
                 builder.ins().brif(pid_eq, hit_blk, &[], next_blk, &[]);
                 builder.switch_to_block(hit_blk);
-                if !(state.is_large_fn && !state.optimize)
-                    && let Some(callee_view) = (state.lookup_callee)(target_pid)
-                    && is_pure_inline_callee_with_lookup(callee_view.proto, state.lookup_callee)
-                    && state.try_spend_inline_budget(callee_view.proto.code.len())
-                {
+                let poly_inline_callee = if state.is_large_fn && !state.optimize {
+                    state.record_inline_stat(|s| s.refused_large_fn_no_opt += 1);
+                    None
+                } else if let Some(callee_view) = (state.lookup_callee)(target_pid) {
+                    if !is_pure_inline_callee_with_lookup(callee_view.proto, state.lookup_callee) {
+                        state.record_inline_stat(|s| s.refused_not_pure += 1);
+                        None
+                    } else if !state.try_spend_inline_budget(callee_view.proto.code.len()) {
+                        state.record_inline_stat(|s| s.refused_budget += 1);
+                        None
+                    } else {
+                        state.record_inline_stat(|s| s.calls_inlined += 1);
+                        Some(callee_view)
+                    }
+                } else {
+                    state.record_inline_stat(|s| s.refused_no_snapshot += 1);
+                    None
+                };
+                if let Some(callee_view) = poly_inline_callee {
                     let inline_blk = builder.create_block();
                     builder
                         .ins()
@@ -20146,6 +20263,13 @@ fn emit_call(
                     done_blk,
                 )?;
             }
+        } else if !state.optimize
+            && matches!(
+                call_target,
+                None | Some(crate::ic::CallTarget::Uninitialized)
+            )
+        {
+            builder.ins().jump(slow_blk, &[]);
         } else {
             emit_direct_call_sequence(
                 builder,

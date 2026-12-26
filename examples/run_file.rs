@@ -137,6 +137,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.jit_exit_rest_array_alloc,
             s.jit_exit_reentry_from_jit,
         );
+        eprintln!(
+            "jit_inline: inlined={} refused(no_feedback={} not_js_proto={} no_snapshot={} not_pure={} large_no_opt={} budget={} poly_cap={})",
+            s.jit_calls_inlined,
+            s.jit_inline_refused_no_feedback,
+            s.jit_inline_refused_not_js_proto,
+            s.jit_inline_refused_no_snapshot,
+            s.jit_inline_refused_not_pure,
+            s.jit_inline_refused_large_fn_no_opt,
+            s.jit_inline_refused_budget,
+            s.jit_inline_refused_poly_cap,
+        );
         if let Some(detail) = realm.format_jit_detail_stats() {
             eprint!("{detail}");
         }

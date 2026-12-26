@@ -5196,6 +5196,43 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    #[inline]
+    fn record_inline_stats(&mut self, s: crate::jit::cranelift::InlineCompileStats) {
+        self.stats.jit_calls_inlined = self
+            .stats
+            .jit_calls_inlined
+            .saturating_add(u64::from(s.calls_inlined));
+        self.stats.jit_inline_refused_no_feedback = self
+            .stats
+            .jit_inline_refused_no_feedback
+            .saturating_add(u64::from(s.refused_no_feedback));
+        self.stats.jit_inline_refused_not_js_proto = self
+            .stats
+            .jit_inline_refused_not_js_proto
+            .saturating_add(u64::from(s.refused_not_js_proto));
+        self.stats.jit_inline_refused_no_snapshot = self
+            .stats
+            .jit_inline_refused_no_snapshot
+            .saturating_add(u64::from(s.refused_no_snapshot));
+        self.stats.jit_inline_refused_not_pure = self
+            .stats
+            .jit_inline_refused_not_pure
+            .saturating_add(u64::from(s.refused_not_pure));
+        self.stats.jit_inline_refused_large_fn_no_opt = self
+            .stats
+            .jit_inline_refused_large_fn_no_opt
+            .saturating_add(u64::from(s.refused_large_fn_no_opt));
+        self.stats.jit_inline_refused_budget = self
+            .stats
+            .jit_inline_refused_budget
+            .saturating_add(u64::from(s.refused_budget));
+        self.stats.jit_inline_refused_poly_cap = self
+            .stats
+            .jit_inline_refused_poly_cap
+            .saturating_add(u64::from(s.refused_poly_cap));
+    }
+
+    #[cfg(feature = "jit")]
     fn enqueue_bg_compile_inner(
         &mut self,
         kind: crate::jit::bg::BgJobKind,
@@ -5547,6 +5584,7 @@ impl Vm {
                 crate::jit::CompileOutcome::Unsupported => None,
             };
             if let Some(f) = &installed {
+                self.record_inline_stats(res.inline_stats);
                 let op_count = self.protos.get(pid as usize).map_or(0, |p| p.code.len());
                 let code_size = f.code_size();
                 self.record_cranelift_code_size(op_count, code_size);
@@ -6100,6 +6138,7 @@ impl Vm {
                             crate::jit::CompileOutcome::Compiled(f) => {
                                 let code_size = f.code_size();
                                 self.record_cranelift_code_size(op_count, code_size);
+                                self.record_inline_stats(f.inline_stats());
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier1_compiles += 1;
                                 if self.jit_stats_enabled {
@@ -6213,6 +6252,7 @@ impl Vm {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
                                 let code_size = new_fn.code_size();
                                 self.record_cranelift_code_size(op_count, code_size);
+                                self.record_inline_stats(new_fn.inline_stats());
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier2_compiles += 1;
                                 let jit_active =
@@ -6312,6 +6352,7 @@ impl Vm {
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
                                 self.record_cranelift_code_size(op_count, new_fn.code_size());
+                                self.record_inline_stats(new_fn.inline_stats());
                                 self.stats.native_jit_compilations += 1;
                                 if optimize {
                                     self.stats.jit_tier2_compiles += 1;
@@ -6613,6 +6654,7 @@ impl Vm {
                             crate::jit::CompileOutcome::Compiled(f) => {
                                 let code_size = f.code_size();
                                 self.record_cranelift_code_size(op_count, code_size);
+                                self.record_inline_stats(f.inline_stats());
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier1_compiles += 1;
                                 if self.jit_stats_enabled {
@@ -6723,6 +6765,7 @@ impl Vm {
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
                                 self.record_cranelift_code_size(op_count, new_fn.code_size());
+                                self.record_inline_stats(new_fn.inline_stats());
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier2_compiles += 1;
                                 let jit_active =
@@ -6811,6 +6854,7 @@ impl Vm {
                         match outcome {
                             crate::jit::CompileOutcome::Compiled(new_fn) => {
                                 self.record_cranelift_code_size(op_count, new_fn.code_size());
+                                self.record_inline_stats(new_fn.inline_stats());
                                 self.stats.native_jit_compilations += 1;
                                 if optimize {
                                     self.stats.jit_tier2_compiles += 1;
@@ -7594,6 +7638,7 @@ impl Vm {
             let recompiled = match outcome {
                 crate::jit::CompileOutcome::Compiled(new_fn) => {
                     self.record_cranelift_code_size(op_count, new_fn.code_size());
+                    self.record_inline_stats(new_fn.inline_stats());
                     self.heap.enable_fast_meta();
                     self.stats.native_jit_compilations += 1;
                     if optimize {
@@ -7724,6 +7769,7 @@ impl Vm {
                 let code_size = c.code_size();
                 self.record_cranelift_code_size(op_count, code_size);
                 self.record_cranelift_compile_cost(code_size, fg_ns);
+                self.record_inline_stats(c.inline_stats());
                 self.heap.enable_fast_meta();
                 self.stats.native_jit_compilations += 1;
                 self.stats.jit_tier1_compiles += 1;
@@ -12394,6 +12440,7 @@ mod jit_deopt_tests {
             evicted: true,
             requeued: false,
             job_id: 0,
+            inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
         };
         realm
             .vm()
@@ -12986,6 +13033,7 @@ mod code_cache_limit_tests {
             evicted: false,
             requeued: false,
             job_id: 0,
+            inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
         };
         realm
             .vm()
@@ -13687,6 +13735,7 @@ mod code_cache_limit_tests {
             evicted: false,
             requeued: false,
             job_id: 0,
+            inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
         };
         vm.bg_completed
             .lock()
@@ -13729,6 +13778,7 @@ mod code_cache_limit_tests {
             evicted: false,
             requeued: true,
             job_id: 0,
+            inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
         };
         vm.bg_completed
             .lock()
