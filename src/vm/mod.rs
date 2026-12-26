@@ -8,6 +8,7 @@ mod promise;
 pub(crate) mod realm_state;
 mod runtime_ops;
 mod script_cache;
+pub(crate) mod stack_guard;
 mod state;
 pub mod validity;
 mod wellknown;

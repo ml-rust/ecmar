@@ -9899,9 +9899,25 @@ fn emit_direct_call_sequence_ext(
         frame_stack,
         offset_of!(FrameStackRaw, cap) as i32,
     );
-    let depth_ok = builder
+    let depth_ok_len = builder
         .ins()
         .icmp(IntCC::UnsignedLessThan, old_jf_len, jf_cap);
+    let stack_limit = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, native_stack_limit) as i32,
+    );
+    let probe_slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        8,
+        3,
+    ));
+    let cur_sp = builder.ins().stack_addr(state.ptr_ty, probe_slot, 0);
+    let stack_ok = builder
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, cur_sp, stack_limit);
+    let depth_ok = builder.ins().band(depth_ok_len, stack_ok);
     let target_reg_count_32 = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),

@@ -1911,6 +1911,11 @@ pub struct Vm {
     pub(crate) instance_protos: FxHashMap<Handle, Option<Handle>>,
     /// Keys in `instance_protos` whose value was written since the last GC, rooted in minor GC.
     pub(crate) dirty_instance_protos: FxHashSet<Handle>,
+    /// Dedicated private-member bags for non-`Object`/non-`Function`/non-`Proxy` instances
+    /// (`Array`, `Map`, `Set`, `RegExp`, `TypedArray`, `Promise`, `NativeFn`, etc.).
+    pub(crate) private_bags: FxHashMap<Handle, Handle>,
+    /// Keys in `private_bags` whose bag was allocated since the last GC, rooted in minor GC.
+    pub(crate) dirty_private_bags: FxHashSet<Handle>,
     /// Cached tagged template objects grouped by `eval_id -> site_id` (ECMA-262 §13.2.8.4).
     pub(crate) eval_templates: FxHashMap<u64, FxHashMap<u64, Handle>>,
     /// Newly allocated template object handles rooted during the next minor GC.
@@ -2371,6 +2376,8 @@ impl Vm {
             has_regexp_own_props: false,
             instance_protos: FxHashMap::default(),
             dirty_instance_protos: FxHashSet::default(),
+            private_bags: FxHashMap::default(),
+            dirty_private_bags: FxHashSet::default(),
             eval_templates: FxHashMap::default(),
             young_template_handles: Vec::new(),
             regexp_match_bag_shape: None,
@@ -2967,6 +2974,7 @@ impl Vm {
             }
         }
         self.dirty_instance_protos.clear();
+        self.dirty_private_bags.clear();
     }
 
     /// Returns tracked off-heap function data bytes (counted in the full-GC trigger only).
@@ -7354,14 +7362,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn compute_native_stack_limit(&self) -> usize {
-        let total = if self.max_native_stack_bytes > 0 {
-            self.max_native_stack_bytes
-        } else {
-            DEFAULT_NATIVE_STACK_BYTES
-        };
-        let headroom = (total / 8).clamp(96 * 1024, 160 * 1024);
-        let usable = total.saturating_sub(headroom);
-        Self::current_stack_ptr().saturating_sub(usable)
+        super::stack_guard::compute_thread_stack_limit(self.max_native_stack_bytes)
     }
 
     /// Restores a previously saved native stack guard limit.
@@ -7703,6 +7704,11 @@ impl Vm {
             for &h in &self.dirty_instance_protos {
                 if let Some(&Some(proto)) = self.instance_protos.get(&h) {
                     f("instance_protos", JsValue::from_handle(proto));
+                }
+            }
+            for &h in &self.dirty_private_bags {
+                if let Some(&bag) = self.private_bags.get(&h) {
+                    f("private_bags", JsValue::from_handle(bag));
                 }
             }
             for &id in &self.dirty_native_props {
@@ -8704,6 +8710,7 @@ impl Vm {
             });
         }
         self.instance_protos.retain(|h, _| self.heap.is_live(*h));
+        self.private_bags.retain(|h, _| self.heap.is_live(*h));
         self.symbol_cells.retain(|_, h| self.heap.is_live(*h));
         #[cfg(feature = "jit")]
         let jit_active = self.jit_code_active();
@@ -9838,6 +9845,7 @@ impl Vm {
         let eval_templates = &self.eval_templates;
         let realms = &self.realms;
         let native_realms = &self.native_realms;
+        let private_bags = &self.private_bags;
         let microtasks = &self.microtasks;
         let has_dropped_realms = realms.iter().any(|s| s.dropped && s.state.is_some());
         let native_tables = crate::heap::NativeGcTables {
@@ -9965,6 +9973,14 @@ impl Vm {
                 drop(mark_dropped_realm);
                 drop(mark_proto);
                 drop(mark_eval_id);
+                // Keep private-member bags alive whenever their owning built-in subclass is live.
+                if !private_bags.is_empty() {
+                    for (&k, &bag) in private_bags {
+                        if weak.is_live(k.index()) && !weak.is_live(bag.index()) {
+                            worklist.push(bag);
+                        }
+                    }
+                }
                 // Transitive closure over nested `MakeClosure` references in live protos.
                 while let Some(pid) = proto_stack.pop() {
                     if let Some(proto) = protos.get(pid as usize) {

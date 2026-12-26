@@ -17,16 +17,6 @@ use crate::lexer::{Lexer, Token, TokenKind};
 /// Maximum nesting depth permitted by [`Parser`].
 const MAX_PARSE_DEPTH: usize = 256;
 
-/// Default native stack budget available to [`Parser`].
-///
-/// Kept conservative in release builds so parsing on small embedder threads (e.g. 1 MiB)
-/// trips a catchable `RangeError` instead of overflowing the OS stack; debug builds have
-/// much larger Rust stack frames and run under `RUST_MIN_STACK=33554432`.
-#[cfg(not(debug_assertions))]
-const PARSER_NATIVE_STACK_BUDGET: usize = 512 * 1024;
-#[cfg(debug_assertions)]
-const PARSER_NATIVE_STACK_BUDGET: usize = 8 * 1024 * 1024;
-
 pub(super) struct ParserCtx {
     is_strict: bool,
     in_async: bool,
@@ -92,8 +82,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             step_count: 0,
             depth: 0,
-            native_stack_limit: crate::vm::Vm::current_stack_ptr()
-                .saturating_sub(PARSER_NATIVE_STACK_BUDGET),
+            native_stack_limit: crate::vm::stack_guard::compute_parser_stack_limit(),
             is_module: false,
             is_strict: false,
             in_async: false,

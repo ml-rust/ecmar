@@ -513,8 +513,6 @@ fn iterator_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
 }
 
 thread_local! {
-    static ACTIVE_MAKE_ITER: std::cell::RefCell<Vec<Handle>> =
-        const { std::cell::RefCell::new(Vec::new()) };
     static ACTIVE_ITER_HELPERS: std::cell::RefCell<Vec<Handle>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static STARTED_ITER_HELPERS: std::cell::RefCell<Vec<Handle>> =
@@ -534,16 +532,6 @@ fn clear_iter_helper_started(h: Handle) {
     STARTED_ITER_HELPERS.with(|s| {
         s.borrow_mut().retain(|&x| x != h);
     });
-}
-
-struct ActiveMakeIterGuard;
-
-impl Drop for ActiveMakeIterGuard {
-    fn drop(&mut self) {
-        ACTIVE_MAKE_ITER.with(|s| {
-            let _ = s.borrow_mut().pop();
-        });
-    }
 }
 
 struct ActiveIterHelperGuard(Handle);
@@ -742,11 +730,6 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
         }
         HeapKind::Generator => IteratorSource::Wrapped(val),
         HeapKind::Object | HeapKind::Proxy => {
-            if ACTIVE_MAKE_ITER.with(|s| s.borrow().contains(&h)) {
-                return wrap_record_handle(vm, val);
-            }
-            ACTIVE_MAKE_ITER.with(|s| s.borrow_mut().push(h));
-            let _guard = ActiveMakeIterGuard;
             if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
                 return wrap_record_handle(vm, iter);
             }

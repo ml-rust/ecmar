@@ -161,6 +161,8 @@ pub struct JitContext {
     pub reg_top_ptr: *mut usize,
     /// Initialized slot capacity of `reg_stack_base_ptr`.
     pub reg_stack_cap: usize,
+    /// Native stack floor address (`Vm::native_stack_limit`); `0` disables the check.
+    pub native_stack_limit: usize,
     /// Raw NaN-boxed bits of `Vm::global_this` for sloppy-mode `this` coercion.
     pub global_this_bits: u64,
     /// Active realm slot index (`RealmId::index()`) matching `Vm::current_realm`.
@@ -347,6 +349,7 @@ impl JitContext {
             reg_stack_base_ptr: std::ptr::null_mut(),
             reg_top_ptr,
             reg_stack_cap: 0,
+            native_stack_limit: 0,
             global_this_bits,
             realm_index: 0,
             vm_frames_depth: 0,
@@ -2722,6 +2725,9 @@ fn exec_compiled_closure(
         }
     }
     if let Err(err) = vm.check_stop_signal() {
+        return Some(Err(err));
+    }
+    if let Err(err) = vm.check_native_stack() {
         return Some(Err(err));
     }
     let callee_realm = target

@@ -471,7 +471,20 @@ impl Vm {
                     Ok(None)
                 }
             }
-            _ => Ok(None),
+            HeapKind::String | HeapKind::BigInt | HeapKind::Symbol | HeapKind::Context => Ok(None),
+            _ => {
+                if let Some(&bag) = self.private_bags.get(&h) {
+                    return Ok(Some(bag));
+                }
+                if create {
+                    let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
+                    self.private_bags.insert(h, bag);
+                    self.dirty_private_bags.insert(h);
+                    Ok(Some(bag))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -731,7 +744,9 @@ impl Vm {
         match h.kind() {
             HeapKind::Object => Some(h),
             HeapKind::Function => self.heap.func(h).and_then(|f| f.props()),
-            _ => None,
+            HeapKind::Proxy => self.heap.proxy(h).and_then(|p| p.private_bag),
+            HeapKind::String | HeapKind::BigInt | HeapKind::Symbol | HeapKind::Context => None,
+            _ => self.private_bags.get(&h).copied(),
         }
     }
 
@@ -8070,6 +8085,7 @@ impl Vm {
         if let Some(fs) = frame_stack {
             ctx.frame_stack = fs;
         }
+        ctx.native_stack_limit = self.native_stack_limit;
         if ctx.fast_meta_ptr != fast_meta_ptr {
             ctx.fast_meta_ptr = fast_meta_ptr;
         }
@@ -8215,6 +8231,7 @@ impl Vm {
                 if let Some(fs) = frame_stack {
                     ctx.frame_stack = fs;
                 }
+                ctx.native_stack_limit = self.native_stack_limit;
                 if need_reg_stack || ctx.reg_stack_base_ptr != reg_stack_base_ptr {
                     ctx.reg_stack_base_ptr = reg_stack_base_ptr;
                     ctx.reg_stack_cap = reg_stack_cap;
@@ -8922,6 +8939,7 @@ impl Vm {
             reg_stack_base_ptr,
             reg_top_ptr,
             reg_stack_cap,
+            native_stack_limit: self.native_stack_limit,
             global_this_bits,
             vm_frames_depth: self.frames.len() as u32,
             context_bits,
@@ -9045,6 +9063,7 @@ impl Vm {
             fast.ctx.inline_slots_ptr = self.heap.inline_slots_raw();
             fast.ctx.slot_gen_ptr = self.heap.slot_gen_raw();
             fast.ctx.frame_stack = self.frames.prepare_jit(self.max_call_depth);
+            fast.ctx.native_stack_limit = self.native_stack_limit;
             fast.ctx.reg_top_ptr = std::ptr::addr_of_mut!(self.reg_top);
             fast.ctx.arena_base = arena_base;
             fast.ctx.arena_mask = self.heap.arena_mask();

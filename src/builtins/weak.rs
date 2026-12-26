@@ -577,6 +577,7 @@ fn install_weak_ref(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         prototype: proto,
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(id))?);
+    crate::builtins::intl::set_fn_meta(vm, ctor, "WeakRef", 1)?;
     attach_proto_and_ctor(vm, ctor, proto)?;
     vm.cur_realm.globals.insert("WeakRef".into(), ctor);
     Ok(())
