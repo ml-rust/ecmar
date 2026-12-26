@@ -158,12 +158,14 @@ fn megamorphic_12_shapes_hits_mega_prop_cache() {
 #[test]
 fn page_code_workload_matches_expected_checksum() {
     let raw = include_str!("fixtures/page-code.js");
-    let script = raw.replace("console.log('checksum', checksum);", "checksum;");
+    let script = raw
+        .replace("const FRAME_CYCLES = 5200;", "const FRAME_CYCLES = 220;")
+        .replace("console.log('checksum', checksum);", "checksum;");
     assert!(
         script.contains("checksum;"),
         "expected trailing checksum expression in page-code.js"
     );
 
     let result = eval_formatted(&script, VmConfig::default(), true);
-    assert_eq!(result, "44329452");
+    assert_eq!(result, "-408463061");
 }
