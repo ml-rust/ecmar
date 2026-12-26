@@ -402,3 +402,49 @@ true true
 true";
     assert_matches_expected("default_proto_realm", SRC, EXPECTED, &[])
 }
+
+/// A function finds inherited properties through the prototype of its own realm, whichever
+/// realm is running, also once a property site has cached another realm's prototype.
+#[test]
+fn functions_inherit_from_their_own_realm() -> EcmaResult<()> {
+    const SRC: &str = r#"
+var A = __createRealm().global, proto = Object.getPrototypeOf, bad = [];
+A.root = globalThis;
+var kinds = ["function () {}", "() => {}", "class {}", "function* () {}", "async () => {}", "async function* () {}"];
+Function.prototype.who = "root"; A.Function.prototype.who = "A";
+Object.defineProperty(Function.prototype, "set", { set(v) { log.push("root" + v); }, configurable: true });
+Object.defineProperty(A.Function.prototype, "set", { set(v) { log.push("A" + v); }, configurable: true });
+var log = [], src = "(function (f) { return [f.constructor, f.who, 'who' in f, f.call]; })";
+var mine = eval(src), theirs = A.eval(src);
+function check(name, f, G, who) {
+  for (var read of [mine, theirs]) {
+    var r = read(f);
+    if (r[0] !== proto(f).constructor || r[1] !== who || !r[2] || r[3] !== G.Function.prototype.call) bad.push(name + " " + who);
+  }
+}
+for (var k of kinds) {
+  check(k, eval("(" + k + ")"), globalThis, "root");
+  check(k, A.eval("(" + k + ")"), A, "A");
+}
+check("native", Map, globalThis, "root"); check("native", A.Map, A, "A");
+console.log(bad.join() || "ok", A.eval("(function* () {})").constructor !== (function* () {}).constructor);
+(function () {}).set = 1; A.eval("(function () {})").set = 2; Map.set = 3; A.Map.set = 4; A.eval("root.eval('(function () {})').set = 5");
+console.log(log.join());
+delete A.Function.prototype.who; A.Function.prototype.onlyA = 1; Function.prototype.onlyRoot = 1;
+var fa = A.eval("(function () {})");
+console.log("who" in fa, "onlyA" in fa, "onlyRoot" in fa, "onlyRoot" in A.Map, "onlyA" in Map);
+function hot(f) { return f.who; }
+var f0 = function () {}, n = 0;
+A.Function.prototype.who = "A";
+for (var i = 0; i < 20000; i++) { if (hot(f0) !== "root") n++; if (i % 100 === 99 && hot(fa) !== "A") n++; }
+console.log(n);
+var gen = A.eval("(function* () {})").constructor, nt = new (__createRealm().global.Function)(); nt.prototype = null;
+console.log(proto(proto(Reflect.construct(gen, [], nt).prototype)) === proto(A.eval("(function* () {})").prototype).__proto__);
+"#;
+    const EXPECTED: &str = "ok true
+root1,A2,root3,A4,root5
+false true false false false
+0
+true";
+    assert_matches_expected("functions_inherit_own_realm", SRC, EXPECTED, &[])
+}

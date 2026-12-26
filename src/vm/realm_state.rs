@@ -255,6 +255,18 @@ impl RealmState {
         }
     }
 
+    /// Returns the intrinsic `[[Prototype]]` of this realm's functions of the given kind.
+    #[inline]
+    pub(crate) fn fn_proto_for(&self, is_async: bool, is_generator: bool) -> Option<Handle> {
+        match (is_async, is_generator) {
+            (true, true) => self.async_generator_fn_proto,
+            (false, true) => self.generator_fn_proto,
+            (true, false) => self.async_fn_proto,
+            (false, false) => None,
+        }
+        .or(self.function_proto)
+    }
+
     /// Visits every GC root owned by this realm.
     pub(crate) fn trace_roots(&self, f: &mut impl FnMut(&'static str, JsValue)) {
         for &v in self.globals.values() {
