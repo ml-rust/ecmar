@@ -1733,34 +1733,86 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     if let Some(h) = target.as_handle()
         && h.kind() == HeapKind::Object
         && !vm.heap.is_host_collection(h)
-        && let Some(shape) = vm.heap.obj(h).filter(|o| !o.is_dict()).map(|o| o.shape())
+        && let Some(obj) = vm.heap.obj(h)
     {
-        let keys = vm.shapes.enum_keys_arc(shape);
-        let mut vals = vm.heap.take_reusable_array_vec(keys.len());
-        for &key in keys.iter() {
-            vals.push(vm.get_or_alloc_atom_str(key)?);
+        if !obj.is_dict() {
+            let shape = obj.shape();
+            let keys = vm.shapes.enum_keys_arc(shape);
+            let mut vals = vm.heap.take_reusable_array_vec(keys.len());
+            for &key in keys.iter() {
+                vals.push(vm.get_or_alloc_atom_str(key)?);
+            }
+            let arr = vm.heap.alloc_array(vals)?;
+            return Ok(JsValue::from_handle(arr));
         }
-        let arr = vm.heap.alloc_array(vals)?;
-        return Ok(JsValue::from_handle(arr));
+        if let Some(dict) = obj.dict() {
+            let mut indices: Vec<u32> = Vec::new();
+            let mut strings: Vec<crate::atom::PropertyKey> = Vec::new();
+            for &(k, _, desc) in &dict.entries {
+                if !desc.is_none_or(|d| d.attrs.enumerable) {
+                    continue;
+                }
+                match k {
+                    crate::atom::PropertyKey::Index(i) => indices.push(i),
+                    crate::atom::PropertyKey::String(_) => {
+                        if !vm.shapes.key_name(k).starts_with('\0') {
+                            strings.push(k);
+                        }
+                    }
+                    crate::atom::PropertyKey::Symbol(_) | crate::atom::PropertyKey::Private(_) => {}
+                }
+            }
+            let mut vals = vm
+                .heap
+                .take_reusable_array_vec(indices.len() + strings.len());
+            if !indices.is_empty() {
+                indices.sort_unstable();
+                for i in indices {
+                    vals.push(JsValue::from_handle(vm.heap.alloc_u32_str(i)?));
+                }
+            }
+            for k in strings {
+                vals.push(vm.get_or_alloc_atom_str(k)?);
+            }
+            let arr = vm.heap.alloc_array(vals)?;
+            return Ok(JsValue::from_handle(arr));
+        }
     }
     let keys = if let Some(h) = target.as_handle() {
         match h.kind() {
             HeapKind::Proxy => crate::builtins::proxy_enumerable_own_keys(vm, h)?,
             HeapKind::String => {
                 let len = vm.heap.str_utf16_len(h).unwrap_or(0);
-                (0..len).map(|i| i.to_string()).collect()
+                let mut vals = vm.heap.take_reusable_array_vec(len);
+                for i in 0..len {
+                    if let Ok(idx) = u32::try_from(i) {
+                        vals.push(JsValue::from_handle(vm.heap.alloc_u32_str(idx)?));
+                    } else {
+                        vals.push(JsValue::from_handle(vm.heap.alloc_str(&i.to_string())?));
+                    }
+                }
+                let arr = vm.heap.alloc_array(vals)?;
+                return Ok(JsValue::from_handle(arr));
             }
             HeapKind::TypedArray => {
                 let len = typed_array_current_length(vm, h).unwrap_or(0);
-                let mut keys: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+                let mut vals = vm.heap.take_reusable_array_vec(len);
+                for i in 0..len {
+                    if let Ok(idx) = u32::try_from(i) {
+                        vals.push(JsValue::from_handle(vm.heap.alloc_u32_str(idx)?));
+                    } else {
+                        vals.push(JsValue::from_handle(vm.heap.alloc_str(&i.to_string())?));
+                    }
+                }
                 if let Some(bag) = existing_prop_bag(vm, h) {
                     for k in vm.own_keys(JsValue::from_handle(bag)) {
                         if !Vm::is_symbol_key(&k) {
-                            keys.push(k);
+                            vals.push(JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?));
                         }
                     }
                 }
-                keys
+                let arr = vm.heap.alloc_array(vals)?;
+                return Ok(JsValue::from_handle(arr));
             }
             HeapKind::Function => {
                 let mut keys = vm.own_keys(target);

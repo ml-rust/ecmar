@@ -3424,6 +3424,52 @@ impl Heap {
         self.alloc_js_string(JsString::from_str_inline_or_flat(s))
     }
 
+    /// Formats `n` as decimal ASCII on the stack and allocates it inline (zero Rust heap alloc).
+    #[inline]
+    pub fn alloc_i32_string(&mut self, n: i32) -> EcmaResult<Handle> {
+        let mut buf = [0u8; 16];
+        let mut pos = buf.len();
+        let neg = n < 0;
+        let mut mag = n.unsigned_abs();
+        if mag == 0 {
+            pos -= 1;
+            buf[pos] = b'0';
+        } else {
+            while mag > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + (mag % 10) as u8;
+                mag /= 10;
+            }
+            if neg {
+                pos -= 1;
+                buf[pos] = b'-';
+            }
+        }
+        self.alloc_inline_ascii(&buf[pos..])
+    }
+
+    /// Concatenates `a` and `b`, storing results up to [`INLINE_STR_MAX_BYTES`] inline with
+    /// zero Rust heap allocation.
+    #[inline]
+    pub fn alloc_concat_str(&mut self, a: &str, b: &str) -> EcmaResult<Handle> {
+        let total = a.len().saturating_add(b.len());
+        if total <= INLINE_STR_MAX_BYTES {
+            let is_ascii = a.is_ascii() && b.is_ascii();
+            let utf16_len = if is_ascii {
+                total
+            } else {
+                a.encode_utf16().count() + b.encode_utf16().count()
+            } as u8;
+            if let Some(inline) = InlineStr::from_pair(a, b, is_ascii, utf16_len) {
+                return self.alloc_js_string(JsString::Inline(inline));
+            }
+        }
+        let mut buf = String::with_capacity(total);
+        buf.push_str(a);
+        buf.push_str(b);
+        self.alloc_js_string(JsString::from_flat(buf))
+    }
+
     /// Allocates an inline ASCII string without re-validating UTF-8 or ASCII.
     #[inline]
     pub(crate) fn alloc_inline_ascii(&mut self, bytes: &[u8]) -> EcmaResult<Handle> {

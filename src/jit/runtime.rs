@@ -4171,16 +4171,26 @@ pub extern "C" fn jit_add_str_str_leaf(ctx: *mut JitContext, a_bits: u64, b_bits
         return 0;
     }
     let res = if let (Some(sa), Some(sb)) = (vm.heap.js_string(ha), vm.heap.js_string(hb))
-        && sa.is_ascii()
-        && sb.is_ascii()
         && let (Some(ba), Some(bb)) = (sa.as_flat_bytes(), sb.as_flat_bytes())
         && ba.len().saturating_add(bb.len()) <= crate::heap::INLINE_STR_MAX_BYTES
     {
-        let total = ba.len() + bb.len();
-        let mut buf = [0u8; 32];
-        buf[..ba.len()].copy_from_slice(ba);
-        buf[ba.len()..total].copy_from_slice(bb);
-        vm.heap.alloc_inline_ascii(&buf[..total])
+        if sa.is_ascii() && sb.is_ascii() {
+            let total = ba.len() + bb.len();
+            let mut buf = [0u8; 32];
+            buf[..ba.len()].copy_from_slice(ba);
+            buf[ba.len()..total].copy_from_slice(bb);
+            vm.heap.alloc_inline_ascii(&buf[..total])
+        } else {
+            let total = ba.len() + bb.len();
+            let mut buf = [0u8; 32];
+            buf[..ba.len()].copy_from_slice(ba);
+            buf[ba.len()..total].copy_from_slice(bb);
+            if let Ok(s) = std::str::from_utf8(&buf[..total]) {
+                vm.heap.alloc_str(s)
+            } else {
+                vm.heap.alloc_cons_string(ha, hb)
+            }
+        }
     } else {
         vm.heap.alloc_cons_string(ha, hb)
     };
@@ -4220,15 +4230,26 @@ pub extern "C" fn jit_add_str_i32_leaf(ctx: *mut JitContext, a_bits: u64, b_bits
     let mut num_buf = [0u8; 12];
     let num_len = crate::vm::fmt_i32_to_stack(bi, &mut num_buf);
     let res = if let Some(sa) = vm.heap.js_string(ha)
-        && sa.is_ascii()
         && let Some(ba) = sa.as_flat_bytes()
         && ba.len().saturating_add(num_len) <= crate::heap::INLINE_STR_MAX_BYTES
     {
-        let total = ba.len() + num_len;
-        let mut buf = [0u8; 48];
-        buf[..ba.len()].copy_from_slice(ba);
-        buf[ba.len()..total].copy_from_slice(&num_buf[..num_len]);
-        vm.heap.alloc_inline_ascii(&buf[..total])
+        if sa.is_ascii() {
+            let total = ba.len() + num_len;
+            let mut buf = [0u8; 48];
+            buf[..ba.len()].copy_from_slice(ba);
+            buf[ba.len()..total].copy_from_slice(&num_buf[..num_len]);
+            vm.heap.alloc_inline_ascii(&buf[..total])
+        } else {
+            let total = ba.len() + num_len;
+            let mut buf = [0u8; 32];
+            buf[..ba.len()].copy_from_slice(ba);
+            buf[ba.len()..total].copy_from_slice(&num_buf[..num_len]);
+            if let Ok(s) = std::str::from_utf8(&buf[..total]) {
+                vm.heap.alloc_str(s)
+            } else {
+                vm.heap.alloc_str_plus_i32(ha, bi)
+            }
+        }
     } else {
         vm.heap.alloc_str_plus_i32(ha, bi)
     };
@@ -4408,20 +4429,50 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                     && hb.kind() == crate::value::HeapKind::String
                 {
                     if let Some((sb, _)) = vm.heap.flatten_string_info(hb) {
-                        use std::fmt::Write;
-                        let mut buf = String::with_capacity(sb.len() + 12);
-                        let _ = write!(&mut buf, "{ai}");
-                        buf.push_str(sb);
-                        match vm.heap.alloc_string(buf) {
-                            Err(EcmaError::OutOfMemory) => {
-                                vm.collect_garbage();
-                                let sb = vm.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
-                                let mut retry = String::with_capacity(sb.len() + 12);
-                                let _ = write!(&mut retry, "{ai}");
-                                retry.push_str(sb);
-                                vm.heap.alloc_string(retry)?
+                        let mut num_buf = [0u8; 12];
+                        let num_len = crate::vm::fmt_i32_to_stack(ai, &mut num_buf);
+                        let total = num_len.saturating_add(sb.len());
+                        if total <= crate::heap::INLINE_STR_MAX_BYTES {
+                            let mut out = [0u8; 32];
+                            out[..num_len].copy_from_slice(&num_buf[..num_len]);
+                            out[num_len..total].copy_from_slice(sb.as_bytes());
+                            let res = if let Ok(s) = std::str::from_utf8(&out[..total]) {
+                                match vm.heap.alloc_str(s) {
+                                    Err(EcmaError::OutOfMemory) => {
+                                        vm.collect_garbage();
+                                        vm.heap.alloc_str(s)?
+                                    }
+                                    other => other?,
+                                }
+                            } else {
+                                let num_str =
+                                    std::str::from_utf8(&num_buf[..num_len]).unwrap_or("");
+                                let mut buf = String::with_capacity(total);
+                                buf.push_str(num_str);
+                                buf.push_str(sb);
+                                vm.heap.alloc_str(&buf)?
+                            };
+                            JsValue::from_handle(res)
+                        } else {
+                            let mut buf = String::with_capacity(total);
+                            if let Ok(num_str) = std::str::from_utf8(&num_buf[..num_len]) {
+                                buf.push_str(num_str);
                             }
-                            other => other?,
+                            buf.push_str(sb);
+                            match vm.heap.alloc_string(buf) {
+                                Err(EcmaError::OutOfMemory) => {
+                                    vm.collect_garbage();
+                                    let sb = vm.heap.flatten_string_info(hb).map_or("", |(s, _)| s);
+                                    let mut retry =
+                                        String::with_capacity(num_len.saturating_add(sb.len()));
+                                    if let Ok(num_str) = std::str::from_utf8(&num_buf[..num_len]) {
+                                        retry.push_str(num_str);
+                                    }
+                                    retry.push_str(sb);
+                                    vm.heap.alloc_string(retry)?
+                                }
+                                other => other?,
+                            }
                         }
                     } else {
                         let mut num_buf = [0u8; 12];
