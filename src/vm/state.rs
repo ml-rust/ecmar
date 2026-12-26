@@ -9478,6 +9478,17 @@ impl Vm {
                     cleared_dict_ic = true;
                 }
             }
+            let old_hc_len = proto.hc_named_ics.len();
+            proto.hc_named_ics.retain(|(_, entry)| {
+                entry.proto_idx == 0
+                    || self
+                        .heap
+                        .kind_of(Handle::new(HeapKind::Object, entry.proto_idx))
+                        .is_some_and(|k| self.heap.is_live(Handle::new(k, entry.proto_idx)))
+            });
+            if proto.hc_named_ics.len() != old_hc_len {
+                cleared_proto_ic = true;
+            }
             let mut cleared_construct_ic = false;
             for (_, ic) in &mut proto.construct_ics {
                 if ic.callee_bits != 0 || ic.prototype_bits != 0 {

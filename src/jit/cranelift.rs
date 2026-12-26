@@ -13191,9 +13191,7 @@ fn emit_get_prop(
             state.write_reg(builder, dst, res, pc + 1)?;
             return Some(false);
         }
-        if let Some(hc_ic) =
-            crate::jit::runtime::lookup_hc_named_ic(state.proto.constants.as_ptr() as usize, ic_idx)
-        {
+        if let Some(hc_ic) = state.proto.lookup_hc_named_ic(ic_idx) {
             let slow_block = builder.create_block();
             builder.set_cold_block(slow_block);
             let done_block = builder.create_block();

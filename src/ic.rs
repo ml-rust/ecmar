@@ -9,6 +9,16 @@ use crate::vm::{GlobalIcEntry, ValidityCell, ValidityCellGuard, invalid_cell_ver
 /// Maximum number of entries cached in polymorphic state before megamorphic fallback.
 pub const MAX_POLY_ENTRIES: usize = 8;
 
+/// Cached guard state for a monomorphic `HostCollection` named-property read site.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) struct HcNamedIc {
+    pub shape: u32,
+    pub proto_idx: u32,
+    pub override_builtins: bool,
+    pub proto_cell: Option<ValidityCellGuard>,
+}
+
 /// Cached `instanceof` lookup entry keyed by receiver shape, direct prototype, and constructor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceofIcEntry {

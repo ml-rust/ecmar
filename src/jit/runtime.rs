@@ -2380,10 +2380,7 @@ pub extern "C" fn jit_get_prop(
                         && name != "length"
                         && name != "prototype"
                         && crate::atom::parse_array_index(name).is_none()
-                        && let Some(proto_key) = vm
-                            .protos
-                            .get(proto_id as usize)
-                            .map(|p| p.constants.as_ptr() as usize)
+                        && (proto_id as usize) < vm.protos.len()
                     {
                         let is_override = vm.heap.is_host_collection_override(h);
                         let obj_info = vm.heap.obj(h).and_then(|o| {
@@ -2397,16 +2394,28 @@ pub extern "C" fn jit_get_prop(
                             && vm.shapes.lookup_key(shape, key).is_none()
                         {
                             if is_override {
-                                record_hc_named_ic(
-                                    proto_key,
-                                    ic_idx as u16,
-                                    HcNamedIc {
-                                        shape: shape.0,
-                                        proto_idx: proto.map_or(0, |p| p.index()),
-                                        override_builtins: true,
-                                        proto_cell: None,
-                                    },
-                                );
+                                let proto_idx = proto.map_or(0, |p| p.index());
+                                let ext_delta =
+                                    vm.protos.get_mut(proto_id as usize).map_or(0, |p| {
+                                        p.record_hc_named_ic(
+                                            ic_idx as u16,
+                                            crate::ic::HcNamedIc {
+                                                shape: shape.0,
+                                                proto_idx,
+                                                override_builtins: true,
+                                                proto_cell: None,
+                                            },
+                                        )
+                                    });
+                                if ext_delta > 0 {
+                                    vm.add_proto_external_bytes(
+                                        proto_id as usize,
+                                        ext_delta as usize,
+                                    );
+                                }
+                                if proto_idx != 0 {
+                                    vm.mark_proto_ic_young(proto_id);
+                                }
                             } else {
                                 let shadowed = match proto {
                                     Some(p) => {
@@ -2416,22 +2425,34 @@ pub extern "C" fn jit_get_prop(
                                 };
                                 if !shadowed {
                                     let proto_cell = vm.validity_cell_guard_for(proto);
-                                    record_hc_named_ic(
-                                        proto_key,
-                                        ic_idx as u16,
-                                        HcNamedIc {
-                                            shape: shape.0,
-                                            proto_idx: proto.map_or(0, |p| p.index()),
-                                            override_builtins: false,
-                                            proto_cell,
-                                        },
-                                    );
-                                } else {
-                                    remove_hc_named_ic(proto_key, ic_idx as u16);
+                                    let proto_idx = proto.map_or(0, |p| p.index());
+                                    let ext_delta =
+                                        vm.protos.get_mut(proto_id as usize).map_or(0, |p| {
+                                            p.record_hc_named_ic(
+                                                ic_idx as u16,
+                                                crate::ic::HcNamedIc {
+                                                    shape: shape.0,
+                                                    proto_idx,
+                                                    override_builtins: false,
+                                                    proto_cell,
+                                                },
+                                            )
+                                        });
+                                    if ext_delta > 0 {
+                                        vm.add_proto_external_bytes(
+                                            proto_id as usize,
+                                            ext_delta as usize,
+                                        );
+                                    }
+                                    if proto_idx != 0 {
+                                        vm.mark_proto_ic_young(proto_id);
+                                    }
+                                } else if let Some(p) = vm.protos.get_mut(proto_id as usize) {
+                                    p.remove_hc_named_ic(ic_idx as u16);
                                 }
                             }
-                        } else {
-                            remove_hc_named_ic(proto_key, ic_idx as u16);
+                        } else if let Some(p) = vm.protos.get_mut(proto_id as usize) {
+                            p.remove_hc_named_ic(ic_idx as u16);
                         }
                     }
                     if matches!(h.kind(), HeapKind::Object | HeapKind::Array) {
@@ -2688,45 +2709,6 @@ pub(crate) extern "C" fn jit_host_collection_length(ctx: *mut JitContext, obj_bi
     )
 }
 
-/// Cached guard state for a monomorphic `HostCollection` named-property read site.
-#[derive(Clone)]
-pub(crate) struct HcNamedIc {
-    pub shape: u32,
-    pub proto_idx: u32,
-    pub override_builtins: bool,
-    pub proto_cell: Option<crate::vm::ValidityCellGuard>,
-}
-
-thread_local! {
-    static HC_NAMED_ICS: std::cell::RefCell<crate::fxhash::FxHashMap<(usize, u16), HcNamedIc>> =
-        std::cell::RefCell::new(crate::fxhash::FxHashMap::default());
-}
-
-fn record_hc_named_ic(proto_key: usize, ic_idx: u16, entry: HcNamedIc) {
-    HC_NAMED_ICS.with(|m| {
-        m.borrow_mut().insert((proto_key, ic_idx), entry);
-    });
-}
-
-fn remove_hc_named_ic(proto_key: usize, ic_idx: u16) {
-    HC_NAMED_ICS.with(|m| {
-        m.borrow_mut().remove(&(proto_key, ic_idx));
-    });
-}
-
-pub(crate) fn lookup_hc_named_ic(proto_key: usize, ic_idx: u16) -> Option<HcNamedIc> {
-    HC_NAMED_ICS.with(|m| {
-        let map = m.borrow();
-        let entry = map.get(&(proto_key, ic_idx))?;
-        if let Some(g) = &entry.proto_cell
-            && !g.is_valid()
-        {
-            return None;
-        }
-        Some(entry.clone())
-    })
-}
-
 /// Formats an `i32` into a stack buffer and allocates an inline ASCII JS string
 /// without allocating a Rust `String`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -2845,8 +2827,21 @@ pub(crate) extern "C" fn jit_host_collection_get_named(
                 }
                 _ => "",
             };
-            let val = coll.get_named(vm, h, key_str)?;
-            Ok(val.unwrap_or(JsValue::undefined()).to_bits())
+            if let Some(val) = coll.get_named(vm, h, key_str)? {
+                return Ok(val.to_bits());
+            }
+            if coll.override_builtins() {
+                let key = vm
+                    .protos
+                    .get(proto_id as usize)
+                    .and_then(|p| p.const_keys.get(name_idx as usize).copied().flatten());
+                return vm
+                    .with_temp_roots(&[obj], |vm| {
+                        vm.host_collection_get_prop_after_override_miss(obj, h, key_str, key)
+                    })
+                    .map(|v| v.to_bits());
+            }
+            Ok(JsValue::undefined().to_bits())
         },
     )
 }

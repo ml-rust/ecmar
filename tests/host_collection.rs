@@ -1347,3 +1347,223 @@ fn host_collection_named_read_fast_path_runs() -> EcmaResult<()> {
     eprintln!("named.a={d1:.1}ns store.a={d2:.1}ns");
     Ok(())
 }
+
+const HOST_NAMED_READS_JS: &str = r#"
+var n=0,bad=0;function eq(k,g,e){n++;if(g!==e){bad++;console.log('BAD '+k+' got '+String(g)+' expected '+String(e))}}
+function loop(f,o,c){var v;for(var i=0;i<(c||3000);i++)v=f(o);return v}
+function P(x){return {id:7,submit:function(){return 1},get g(){return this===x.o?'getter':'other'}}}
+function mk(ovr){var x={};var p=P(x);var h=__host(true,false,false,ovr,p);x.o=h.o;h.p=p;return h}
+[true,false].forEach(function(ovr){var w=ovr?'override ':'normal ';
+ var a=mk(ovr),b=mk(ovr);
+ // 1. The same reader first sees a form with the name, then one without it
+ var r=new Function('o','return o.id');a.add('id',2);eq(w+'has name',loop(r,a.o),ovr?2:7);eq(w+'second object, no name',loop(r,b.o),7);
+ // 2. The name is removed later
+ var r2=new Function('o','return o.id');a.del('id');a.add('id',3);loop(r2,a.o);a.del('id');eq(w+'name removed',loop(r2,a.o),7);
+ // 3. Method on the prototype
+ var r3=new Function('o','return typeof o.submit');a.add('submit',5);eq(w+'submit named',loop(r3,a.o),ovr?'number':'function');a.del('submit');eq(w+'submit after removal',loop(r3,a.o),'function');
+ // 4. Getter on the prototype
+ var r4=new Function('o','return o.g');a.add('g',5);loop(r4,a.o);a.del('g');eq(w+'getter after removal',loop(r4,a.o),'getter');
+ // 5. Own property on the object
+ var c=mk(ovr),r5=new Function('o','return o.x');c.o.x=1;c.add('x',9);eq(w+'own and named',loop(r5,c.o),ovr?9:1);c.del('x');eq(w+'own after removal',loop(r5,c.o),1);
+ // 6. Same shape, but no collection
+ var d=mk(ovr),r6=new Function('o','return o.y');d.add('y',4);eq(w+'named y',loop(r6,d.o),4);eq(w+'plain object',loop(r6,Object.create(d.p)),undefined);eq(w+'plain with y',loop(r6,{y:8}),8);eq(w+'again',loop(r6,d.o),4);
+ // 7. Name appears on Object.prototype
+ var e=mk(ovr),r7=new Function('o','return o.late');e.add('late',4);loop(r7,e.o);Object.prototype.late='proto';eq(w+'late on Object.prototype',loop(r7,e.o),ovr?4:'proto');delete Object.prototype.late;eq(w+'late deleted',loop(r7,e.o),4);
+ // 8. Another prototype
+ var f=mk(ovr),r8=new Function('o','return o.k');f.add('k',4);loop(r8,f.o);Object.setPrototypeOf(f.o,{k:'np'});eq(w+'new prototype',loop(r8,f.o),ovr?4:'np');
+ // 9. null, undefined, numbers after warm-up
+ var t='';[null,undefined].forEach(function(v){try{r8(v)}catch(x){t+=x.name}});eq(w+'null',t,'TypeErrorTypeError');eq(w+'number',r8(5),undefined);
+});
+// 10. Many functions come and go. A cache entry of a dead function must not be used by a new one.
+var h=mk(false);h.add('id',2);h.add('q0',10);h.add('zz',11);var wrong=0,first='';
+for(var i=0;i<3000;i++){var name=['q0','id','zz','submit'][i%4];var f1=new Function('o','/*'+i+'*/return o.'+name);var v;for(var j=0;j<120;j++)v=f1(h.o);
+ var ok=name=='q0'?v===10:name=='zz'?v===11:name=='id'?v===7:typeof v==='function';if(!ok){wrong++;first=first||i+' '+name+' '+String(v)}if(i%300==0){var junk=[];for(var j=0;j<30000;j++)junk.push({j:j})}}
+eq('functions that come and go '+first,wrong,0);
+console.log('wrong '+bad+' of '+n);
+"#;
+
+fn register_host_ctor(realm: &mut Realm) -> EcmaResult<()> {
+    let vm = realm.vm_mut();
+    let ctor = vm.alloc_host_fn(Box::new(|vm: &mut Vm, args: &[JsValue]| {
+        let indexed = args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+        let writable = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+        let enumerable = args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+        let override_builtins = args.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+        let proto = args.get(4).and_then(|v| v.as_handle());
+
+        let coll_rc = Rc::new(RuleCollection::new(
+            indexed,
+            true,
+            writable,
+            enumerable,
+            override_builtins,
+        ));
+        coll_rc.named.borrow_mut().clear();
+
+        let obj = vm.heap.alloc_object(proto)?;
+        let coll: Rc<dyn HostCollection> = coll_rc.clone();
+        vm.set_host_collection(obj, coll)?;
+
+        let add_rc = Rc::clone(&coll_rc);
+        let add_fn = vm.alloc_host_fn(Box::new(move |vm: &mut Vm, args: &[JsValue]| {
+            let key = args
+                .first()
+                .and_then(|v| v.as_handle())
+                .and_then(|h| vm.heap.get_string(h))
+                .unwrap_or_default()
+                .to_string();
+            let val = args.get(1).copied().unwrap_or(JsValue::undefined());
+            let mut list = add_rc.named.borrow_mut();
+            if let Some((_, slot)) = list.iter_mut().find(|(k, _)| k == &key) {
+                *slot = val;
+            } else {
+                list.push((key, val));
+            }
+            Ok(JsValue::undefined())
+        }))?;
+
+        let del_rc = Rc::clone(&coll_rc);
+        let del_fn = vm.alloc_host_fn(Box::new(move |vm: &mut Vm, args: &[JsValue]| {
+            let key = args
+                .first()
+                .and_then(|v| v.as_handle())
+                .and_then(|h| vm.heap.get_string(h))
+                .unwrap_or_default()
+                .to_string();
+            del_rc.named.borrow_mut().retain(|(k, _)| k != &key);
+            Ok(JsValue::undefined())
+        }))?;
+
+        let wrap = vm.heap.alloc_object(None)?;
+        let _ = vm
+            .heap
+            .set_property(wrap, "o", JsValue::from_handle(obj), &mut vm.shapes)?;
+        let _ = vm.heap.set_property(wrap, "add", add_fn, &mut vm.shapes)?;
+        let _ = vm.heap.set_property(wrap, "del", del_fn, &mut vm.shapes)?;
+        Ok(JsValue::from_handle(wrap))
+    }))?;
+    vm.set_global("__host", ctor);
+    Ok(())
+}
+
+#[test]
+fn host_collection_named_reads_all_modes() -> EcmaResult<()> {
+    let modes: [(&str, VmConfig, bool); 5] = [
+        ("default", VmConfig::default(), true),
+        (
+            "HOT=50 SYNC=1",
+            VmConfig {
+                hot_threshold: 50,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+            true,
+        ),
+        (
+            "HOT=8 SYNC=1",
+            VmConfig {
+                hot_threshold: 8,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+            true,
+        ),
+        (
+            "NOJIT=1",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: u32::MAX,
+                jit_loop_free_threshold: u32::MAX,
+                max_jit_code_bytes: 0,
+                ..VmConfig::default()
+            },
+            false,
+        ),
+        (
+            "BASE=1",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: 10,
+                jit_loop_free_threshold: u32::MAX,
+                ..VmConfig::default()
+            },
+            true,
+        ),
+    ];
+
+    for (label, config, jit_enabled) in modes {
+        let mut realm = Realm::with_config(config)?;
+        if !jit_enabled {
+            realm.set_jit_enabled(false);
+        }
+        register_host_ctor(&mut realm)?;
+        realm.eval(HOST_NAMED_READS_JS)?;
+        let out = console_lines(&realm);
+        assert_eq!(out, "wrong 0 of 35", "{label}: {out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn host_collection_named_reads_two_vms_same_thread() -> EcmaResult<()> {
+    for (label, make_cfg) in [
+        ("default", VmConfig::default as fn() -> VmConfig),
+        ("HOT=8 SYNC=1", || VmConfig {
+            hot_threshold: 8,
+            sync_jit: true,
+            ..VmConfig::default()
+        }),
+    ] {
+        let mut realm1 = Realm::with_config(make_cfg())?;
+        let mut realm2 = Realm::with_config(make_cfg())?;
+        register_host_ctor(&mut realm1)?;
+        register_host_ctor(&mut realm2)?;
+
+        realm1.eval(
+            r#"
+            var p1 = { id: 7 };
+            var h1a = __host(true, false, false, true, p1);
+            var h1b = __host(true, false, false, true, p1);
+            h1a.add('id', 2);
+            var r1 = new Function('o', 'return o.id');
+            function read1(o, n) { var v; for (var i = 0; i < n; i++) v = r1(o); return v; }
+            "#,
+        )?;
+        realm2.eval(
+            r#"
+            var p2 = { id: 99 };
+            var h2 = __host(true, false, false, false, p2);
+            h2.add('id', 2);
+            var r2 = new Function('o', 'return o.id');
+            function read2(o, n) { var v; for (var i = 0; i < n; i++) v = r2(o); return v; }
+            "#,
+        )?;
+
+        assert_eq!(
+            realm1.eval("read1(h1a.o, 2000)")?.as_number(),
+            Some(2.0),
+            "{label}: vm1 override hit"
+        );
+        assert_eq!(
+            realm2.eval("read2(h2.o, 2000)")?.as_number(),
+            Some(99.0),
+            "{label}: vm2 normal proto wins"
+        );
+        assert_eq!(
+            realm1.eval("read1(h1b.o, 2000)")?.as_number(),
+            Some(7.0),
+            "{label}: vm1 override miss falls back to proto"
+        );
+        assert_eq!(
+            realm2.eval("read2(h2.o, 2000)")?.as_number(),
+            Some(99.0),
+            "{label}: vm2 normal proto unaffected after vm1"
+        );
+        assert_eq!(
+            realm1.eval("read1(h1a.o, 2000)")?.as_number(),
+            Some(2.0),
+            "{label}: vm1 override hit unaffected after vm2"
+        );
+    }
+    Ok(())
+}

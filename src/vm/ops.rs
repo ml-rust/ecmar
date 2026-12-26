@@ -7329,11 +7329,15 @@ impl Vm {
         }
         let has_named = coll.supports_named() && coll.has_named_properties();
         let override_builtins = coll.override_builtins();
-        if override_builtins
-            && has_named
-            && let Some(v) = coll.get_named(self, handle, name)?
-        {
-            return Ok(Some(v));
+        if override_builtins && has_named {
+            if let Some(v) = coll.get_named(self, handle, name)? {
+                return Ok(Some(v));
+            }
+            if !(name == "length" && coll.supports_indexed()) {
+                return self
+                    .host_collection_get_prop_after_override_miss(obj, handle, name, key)
+                    .map(Some);
+            }
         }
         let resolved_key = key.or_else(|| self.shapes.atoms.lookup_key(name));
         if let Some(k) = resolved_key {
@@ -7386,6 +7390,57 @@ impl Vm {
             return Ok(Some(Self::number_to_value(f64::from(len))));
         }
         Ok(Some(JsValue::undefined()))
+    }
+
+    /// Continues an `override_builtins` [`crate::HostCollection`] named read after
+    /// `get_named` returned `None`: checks own properties, then the prototype chain
+    /// with receiver `obj`, and finally falls back to `undefined`.
+    pub(crate) fn host_collection_get_prop_after_override_miss(
+        &mut self,
+        obj: JsValue,
+        handle: Handle,
+        name: &str,
+        key: Option<PropertyKey>,
+    ) -> EcmaResult<JsValue> {
+        let resolved_key = key.or_else(|| self.shapes.atoms.lookup_key(name));
+        if let Some(k) = resolved_key {
+            let own_found = self.heap.obj(handle).and_then(|o| {
+                if let Some(dict) = o.dict() {
+                    dict.get(k).map(|(val, desc_opt)| {
+                        let getter = desc_opt.and_then(|d| match d.kind {
+                            PropertyKind::Accessor { getter, .. } => Some(getter),
+                            PropertyKind::Data => None,
+                        });
+                        (Some(val), None, getter)
+                    })
+                } else {
+                    self.shapes
+                        .lookup_key(o.shape(), k)
+                        .map(|slot| (None, Some(slot), None))
+                }
+            });
+            if let Some((val_opt, slot_opt, getter_opt)) = own_found {
+                if let Some(getter) = getter_opt {
+                    return if let Some(g) = getter {
+                        self.call_value(g, obj, &[])
+                    } else {
+                        Ok(JsValue::undefined())
+                    };
+                }
+                if let Some(val) = val_opt {
+                    return Ok(val);
+                }
+                if let Some(slot) = slot_opt {
+                    return self.read_object_slot(handle, slot, obj);
+                }
+            }
+        }
+        if let Some(proto) = self.direct_proto_of_handle(handle)
+            && self.has_property_str_unified(JsValue::from_handle(proto), name)
+        {
+            return self.get_proto_property_keyed(Some(proto), obj, name, key);
+        }
+        Ok(JsValue::undefined())
     }
 
     /// Web IDL legacy platform object `[[Set]]` for a [`crate::HostCollection`].

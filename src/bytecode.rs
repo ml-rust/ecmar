@@ -1263,6 +1263,8 @@ pub struct FunctionProto {
     pub construct_ics: Vec<(u32, crate::ic::ConstructIc)>,
     /// Lazily populated per-call-IC-index bound-call metadata `(call_ic_idx, ic)`.
     pub bound_call_ics: Vec<(u16, crate::ic::BoundCallIc)>,
+    /// Lazily populated per-IC-index `HostCollection` named-read caches `(ic_idx, ic)`.
+    pub(crate) hc_named_ics: Vec<(u16, crate::ic::HcNamedIc)>,
     /// Whether this prototype contains at least one `OpCode::LoopBack` (populated at Tier-1 promotion).
     pub has_loop: bool,
     /// Deferred AST body awaiting first-call bytecode compilation.
@@ -1334,6 +1336,7 @@ impl Default for FunctionProto {
             dict_read_ics: Vec::new(),
             construct_ics: Vec::new(),
             bound_call_ics: Vec::new(),
+            hc_named_ics: Vec::new(),
             has_loop: false,
             lazy_body: None,
             eval_allow_super_property: false,
@@ -1589,6 +1592,7 @@ impl FunctionProto {
             + self.dict_read_ics.capacity() * std::mem::size_of::<(u32, crate::ic::DictReadIc)>()
             + self.construct_ics.capacity() * std::mem::size_of::<(u32, crate::ic::ConstructIc)>()
             + self.bound_call_ics.capacity() * std::mem::size_of::<(u16, crate::ic::BoundCallIc)>()
+            + self.hc_named_ics.capacity() * std::mem::size_of::<(u16, crate::ic::HcNamedIc)>()
     }
 
     /// Returns the cached bound-call metadata for `call_ic_idx`, if present.
@@ -1620,6 +1624,40 @@ impl FunctionProto {
     /// Removes any cached bound-call metadata for `call_ic_idx`.
     pub fn clear_bound_call_ic(&mut self, call_ic_idx: u16) {
         self.bound_call_ics.retain(|(idx, _)| *idx != call_ic_idx);
+    }
+
+    /// Inserts or replaces the cached `HostCollection` named-read IC at `ic_idx`.
+    /// Returns the byte capacity delta (positive when the backing `Vec` grew).
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_hc_named_ic(&mut self, ic_idx: u16, entry: crate::ic::HcNamedIc) -> isize {
+        if let Some((_, existing)) = self.hc_named_ics.iter_mut().find(|(idx, _)| *idx == ic_idx) {
+            *existing = entry;
+            return 0;
+        }
+        let old_cap = self.hc_named_ics.capacity();
+        self.hc_named_ics.push((ic_idx, entry));
+        let new_cap = self.hc_named_ics.capacity();
+        (new_cap.saturating_sub(old_cap) * std::mem::size_of::<(u16, crate::ic::HcNamedIc)>())
+            as isize
+    }
+
+    /// Removes any cached `HostCollection` named-read IC at `ic_idx`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn remove_hc_named_ic(&mut self, ic_idx: u16) {
+        self.hc_named_ics.retain(|(idx, _)| *idx != ic_idx);
+    }
+
+    /// Looks up a valid `HostCollection` named-read IC at `ic_idx`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn lookup_hc_named_ic(&self, ic_idx: u16) -> Option<crate::ic::HcNamedIc> {
+        let (_, entry) = self.hc_named_ics.iter().find(|(idx, _)| *idx == ic_idx)?;
+        if let Some(g) = &entry.proto_cell
+            && !g.is_valid()
+        {
+            return None;
+        }
+        Some(entry.clone())
     }
 
     /// Builds a minimal snapshot for background JIT compilation, sharing immutable `Arc` data
@@ -1666,6 +1704,11 @@ impl FunctionProto {
         } else {
             self.bound_call_ics.clone()
         };
+        let hc_named_ics = if self.hc_named_ics.is_empty() {
+            Vec::new()
+        } else {
+            self.hc_named_ics.clone()
+        };
         Self {
             name: None,
             param_count: self.param_count,
@@ -1696,6 +1739,7 @@ impl FunctionProto {
             dict_read_ics,
             construct_ics,
             bound_call_ics,
+            hc_named_ics,
             has_loop: self.has_loop,
             call_flags: self.call_flags & !CALL_FLAG_LAZY,
             lazy_body: None,
@@ -2083,6 +2127,10 @@ impl FunctionProto {
         }
         if !self.bound_call_ics.is_empty() {
             self.bound_call_ics.clear();
+            cleared = true;
+        }
+        if !self.hc_named_ics.is_empty() {
+            self.hc_named_ics.clear();
             cleared = true;
         }
         for (_, ic) in &mut self.instanceof_ics {
