@@ -4209,10 +4209,17 @@ impl Heap {
 
     /// Allocates a pending promise object.
     pub fn alloc_promise(&mut self) -> EcmaResult<Handle> {
-        self.alloc(HeapObject::Promise(Box::new(JsPromise {
+        let side_cost = arena_store::promise_side_cost(0);
+        self.check_budget(HEADER_BYTES + side_cost)?;
+        let proto = self.default_protos.promise;
+        let idx = self.tables.promises.alloc(JsPromise {
             state: PromiseState::Pending,
             reactions: Vec::new(),
-        })))
+        });
+        self.alloc_payload_cell(HeapKind::Promise, idx, proto, side_cost)
+            .inspect_err(|_| {
+                self.tables.promises.free(idx);
+            })
     }
 
     /// Returns the UTF-8 string contents if `handle` references a well-formed string object,

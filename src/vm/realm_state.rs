@@ -68,6 +68,16 @@ pub(crate) struct RealmState {
     pub(crate) bool_proto: Option<Handle>,
     /// Cached `Promise.prototype` handle.
     pub(crate) promise_proto: Option<Handle>,
+    /// Cached intrinsic `%Promise%` constructor handle.
+    pub(crate) promise_ctor: Option<Handle>,
+    /// Last `Promise.prototype` validity-cell version matching the unmodified default state.
+    pub(crate) promise_proto_init_ver: u32,
+    /// Last `%Promise%` constructor validity-cell version matching the unmodified default state.
+    pub(crate) promise_ctor_bag_init_ver: u32,
+    /// Cached `ValidityCell` for `Promise.prototype`.
+    pub(crate) promise_proto_cell: Option<Arc<ValidityCell>>,
+    /// Cached `ValidityCell` for `%Promise%` constructor.
+    pub(crate) promise_ctor_bag_cell: Option<Arc<ValidityCell>>,
     /// Cached `Map.prototype` handle.
     pub(crate) map_proto: Option<Handle>,
     /// Cached `Set.prototype` handle.
@@ -200,6 +210,11 @@ impl RealmState {
             number_proto: None,
             bool_proto: None,
             promise_proto: None,
+            promise_ctor: None,
+            promise_proto_init_ver: 0,
+            promise_ctor_bag_init_ver: 0,
+            promise_proto_cell: None,
+            promise_ctor_bag_cell: None,
             map_proto: None,
             set_proto: None,
             symbol_proto: None,
@@ -304,6 +319,7 @@ impl RealmState {
             self.number_proto,
             self.bool_proto,
             self.promise_proto,
+            self.promise_ctor,
             self.map_proto,
             self.set_proto,
             self.symbol_proto,

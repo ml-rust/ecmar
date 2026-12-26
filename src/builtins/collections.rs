@@ -262,6 +262,17 @@ pub(crate) fn install_promise(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         &mut vm.shapes,
     )?;
     install_species_getter(vm, ctor_handle)?;
+    let proto_cell = vm.validity_cell_for(proto);
+    let ctor_cell = vm.validity_cell_for(ctor_handle);
+    // Mark both `Promise.prototype` and `%Promise%`'s static property bag as prototype
+    // cells so ops.rs calls `on_proto_mutated` on writes/defines/deletes to either.
+    vm.heap.mark_as_prototype(proto);
+    vm.heap.mark_as_prototype(bag);
+    vm.cur_realm.promise_ctor = Some(ctor_handle);
+    vm.cur_realm.promise_proto_init_ver = proto_cell.version();
+    vm.cur_realm.promise_ctor_bag_init_ver = ctor_cell.version();
+    vm.cur_realm.promise_proto_cell = Some(proto_cell);
+    vm.cur_realm.promise_ctor_bag_cell = Some(ctor_cell);
     vm.cur_realm.globals.insert("Promise".into(), ctor_val);
     Ok(())
 }
@@ -337,13 +348,68 @@ pub(crate) fn is_plain_native_promise(vm: &Vm, source: Handle) -> bool {
     {
         return false;
     }
-    let default_ctor = vm
+    let proto_ok = vm
         .cur_realm
-        .globals
-        .get("Promise")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
+        .promise_proto_cell
+        .as_ref()
+        .is_some_and(|c| c.version() == vm.cur_realm.promise_proto_init_ver);
+    let ctor_ok = vm
+        .cur_realm
+        .promise_ctor_bag_cell
+        .as_ref()
+        .is_some_and(|c| c.version() == vm.cur_realm.promise_ctor_bag_init_ver);
+    if proto_ok && ctor_ok {
+        return true;
+    }
+    let Some(ctor_h) = vm.cur_realm.promise_ctor else {
+        return false;
+    };
+    let default_ctor = JsValue::from_handle(ctor_h);
     promise_proto_defaults(vm, default_ctor).0 && promise_ctor_species_is_default(vm, default_ctor)
+}
+
+/// Mutable variant of [`is_plain_native_promise`] that refreshes the cached
+/// `ValidityCell` versions after the slow check succeeds (e.g. after late
+/// realm initialization installs `Promise.prototype[Symbol.toStringTag]`).
+#[inline]
+fn is_plain_native_promise_cached(vm: &mut Vm, source: Handle) -> bool {
+    if source.kind() != HeapKind::Promise
+        || vm.array_props.contains_key(&source)
+        || vm.effective_builtin_proto(source, vm.cur_realm.promise_proto)
+            != vm.cur_realm.promise_proto
+    {
+        return false;
+    }
+    let proto_ok = vm
+        .cur_realm
+        .promise_proto_cell
+        .as_ref()
+        .is_some_and(|c| c.version() == vm.cur_realm.promise_proto_init_ver);
+    let ctor_ok = vm
+        .cur_realm
+        .promise_ctor_bag_cell
+        .as_ref()
+        .is_some_and(|c| c.version() == vm.cur_realm.promise_ctor_bag_init_ver);
+    if proto_ok && ctor_ok {
+        return true;
+    }
+    let Some(ctor_h) = vm.cur_realm.promise_ctor else {
+        return false;
+    };
+    let default_ctor = JsValue::from_handle(ctor_h);
+    if promise_proto_defaults(vm, default_ctor).0
+        && promise_ctor_species_is_default(vm, default_ctor)
+    {
+        if let Some(c) = vm.cur_realm.promise_proto_cell.as_ref() {
+            vm.cur_realm.promise_proto_init_ver = c.version();
+        }
+        if let Some(c) = vm.cur_realm.promise_ctor_bag_cell.as_ref() {
+            vm.cur_realm.promise_ctor_bag_init_ver = c.version();
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// Returns `true` if a `PromiseResolveThenableJob` calling `then_fn` on `source` can
@@ -392,7 +458,11 @@ fn promise_ctor_species_is_default(vm: &Vm, ctor: JsValue) -> bool {
     let Some(ctor_h) = ctor.as_handle() else {
         return false;
     };
-    let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&ctor_h) else {
+    let Some(bag) = vm
+        .heap
+        .native_fn(ctor_h)
+        .and_then(|id| vm.native_props.get(&id.0).copied())
+    else {
         return false;
     };
     let Some(PropertyKey::Symbol(species)) = vm.wk.symbol_species else {
@@ -400,7 +470,7 @@ fn promise_ctor_species_is_default(vm: &Vm, ctor: JsValue) -> bool {
     };
     matches!(
         vm.heap
-            .get_property_descriptor(*bag, vm.shapes.atoms.str(species), &vm.shapes),
+            .get_property_descriptor_key(bag, PropertyKey::Symbol(species), &vm.shapes),
         Some((_, desc))
             if matches!(
                 desc.kind,
@@ -621,11 +691,9 @@ fn promise_then(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let on_rejected = args.get(1).copied().filter(|v| Vm::is_callable_value(*v));
     let default_ctor = vm
         .cur_realm
-        .globals
-        .get("Promise")
-        .copied()
-        .unwrap_or_else(JsValue::undefined);
-    if is_plain_native_promise(vm, h) {
+        .promise_ctor
+        .map_or_else(JsValue::undefined, JsValue::from_handle);
+    if is_plain_native_promise_cached(vm, h) {
         return vm.promise_then(h, on_fulfilled, on_rejected);
     }
     let ctor = promise_species_constructor(vm, this)?;

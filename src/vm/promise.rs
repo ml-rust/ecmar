@@ -222,16 +222,20 @@ impl Vm {
         on_rejected: Option<JsValue>,
     ) -> EcmaResult<JsValue> {
         let result_promise = self.heap.alloc_promise()?;
-        let state = match self.heap.promise(promise) {
-            Some(p) => p.state.clone(),
-            _ => PromiseState::Fulfilled(JsValue::undefined()),
+        let settled = match self.heap.promise(promise) {
+            Some(p) => match &p.state {
+                PromiseState::Pending => None,
+                PromiseState::Fulfilled(v) => Some((true, *v)),
+                PromiseState::Rejected(r) => Some((false, *r)),
+            },
+            None => Some((true, JsValue::undefined())),
         };
         if on_rejected.is_some() {
             self.unhandled_rejections.retain(|(h, _)| *h != promise);
         }
         let fallback_realm = self.current_realm;
-        match state {
-            PromiseState::Pending => {
+        match settled {
+            None => {
                 if let Some(p) = self.heap.promise_mut(promise) {
                     p.reactions.push(PromiseReaction::Then {
                         result_promise,
@@ -241,27 +245,24 @@ impl Vm {
                     });
                 }
             }
-            PromiseState::Fulfilled(v) => {
-                let realm = on_fulfilled
-                    .map(|h| self.get_function_realm(h).unwrap_or(fallback_realm))
-                    .unwrap_or(fallback_realm);
+            Some((is_fulfill, value)) => {
+                let handler = if is_fulfill {
+                    on_fulfilled
+                } else {
+                    on_rejected
+                };
+                let realm = if self.realms.len() == 1 {
+                    fallback_realm
+                } else {
+                    handler
+                        .map(|h| self.get_function_realm(h).unwrap_or(fallback_realm))
+                        .unwrap_or(fallback_realm)
+                };
                 self.microtasks.push_back(Microtask::RunReaction {
                     result_promise,
-                    handler: on_fulfilled,
-                    value: v,
-                    is_fulfill: true,
-                    realm,
-                });
-            }
-            PromiseState::Rejected(r) => {
-                let realm = on_rejected
-                    .map(|h| self.get_function_realm(h).unwrap_or(fallback_realm))
-                    .unwrap_or(fallback_realm);
-                self.microtasks.push_back(Microtask::RunReaction {
-                    result_promise,
-                    handler: on_rejected,
-                    value: r,
-                    is_fulfill: false,
+                    handler,
+                    value,
+                    is_fulfill,
                     realm,
                 });
             }
@@ -332,7 +333,7 @@ impl Vm {
             // Each job boundary is a safepoint. Code that only awaits never reaches a loop
             // back-edge or call safepoint, so nothing else would collect its garbage. The
             // queue is a root set, so collect before taking the next job off it.
-            if !self.microtasks.is_empty() {
+            if !self.microtasks.is_empty() && self.needs_safepoint() {
                 self.gc_safepoint()?;
             }
             let Some(task) = self.microtasks.pop_front() else {
@@ -614,12 +615,9 @@ impl Vm {
     ) -> EcmaResult<()> {
         match handler {
             Some(cb) => {
-                let saved = self.save_roots();
-                self.push_root(JsValue::from_handle(result_promise));
-                self.push_root(cb);
-                self.push_root(value);
+                // `drain_microtasks` already roots `result_promise`, `cb`, and `value`.
                 let call_res = self.call_value(cb, JsValue::undefined(), &[value]);
-                let result = match call_res {
+                match call_res {
                     Ok(out) => {
                         self.fulfill_promise(result_promise, out);
                         Ok(())
@@ -633,9 +631,7 @@ impl Vm {
                         self.reject_promise(result_promise, reason);
                         Ok(())
                     }
-                };
-                self.restore_roots(saved);
-                result
+                }
             }
             None => {
                 if is_fulfill {

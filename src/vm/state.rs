@@ -6790,6 +6790,16 @@ impl Vm {
         if self.heap.is_iter_watched(handle) {
             self.recompute_iteration_intact();
         }
+        if let Some(pc) = self.cur_realm.promise_ctor
+            && handle != pc
+            && self
+                .heap
+                .native_fn(pc)
+                .and_then(|id| self.native_props.get(&id.0).copied())
+                == Some(handle)
+        {
+            self.invalidate_proto(pc);
+        }
         #[cfg(feature = "jit")]
         {
             if Some(handle) == self.cur_realm.object_proto
@@ -7545,6 +7555,9 @@ impl Vm {
             PropertyDescriptor::accessor(getter, setter, attrs),
             &mut self.shapes,
         )?;
+        if self.heap.is_prototype_cell(obj) || self.heap.is_prototype_cell(bag) {
+            self.on_proto_mutated(obj);
+        }
         Ok(())
     }
 
@@ -11447,6 +11460,19 @@ impl Vm {
                     || (self.code_arena.max_bytes() > 0
                         && self.code_arena.allocated_bytes().saturating_mul(4)
                             >= self.code_arena.max_bytes().saturating_mul(3))))
+    }
+
+    /// Fast inline guard: `true` when `gc_safepoint()` has work to do.
+    #[inline(always)]
+    pub(crate) fn needs_safepoint(&self) -> bool {
+        #[cfg(feature = "jit")]
+        {
+            self.needs_gc_safepoint() || !self.jit_direct_promote_queue.is_empty()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            self.heap.should_collect()
+        }
     }
 
     /// Runs a GC safepoint, collecting if needed and enforcing `max_heap_bytes`.

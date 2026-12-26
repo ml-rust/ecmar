@@ -8214,7 +8214,12 @@ impl Vm {
         if let Some(fs) = frame_stack {
             ctx.frame_stack = fs;
         }
-        ctx.native_stack_limit = self.native_stack_limit;
+        let force_write = was_nested || need_vm_init;
+        let regs_ptr = reg_stack_base_ptr.wrapping_add(reg_base);
+        let cur_args_base = reg_base + reg_count;
+        if force_write || ctx.native_stack_limit != self.native_stack_limit {
+            ctx.native_stack_limit = self.native_stack_limit;
+        }
         if ctx.fast_meta_ptr != fast_meta_ptr {
             ctx.fast_meta_ptr = fast_meta_ptr;
         }
@@ -8235,31 +8240,63 @@ impl Vm {
             ctx.reg_stack_base_ptr = reg_stack_base_ptr;
             ctx.reg_stack_cap = reg_stack_cap;
         }
-        ctx.frame_idx = frame_idx;
-        ctx.proto_id = proto_id;
+        if force_write || ctx.frame_idx != frame_idx {
+            ctx.frame_idx = frame_idx;
+        }
+        if force_write || ctx.proto_id != proto_id {
+            ctx.proto_id = proto_id;
+        }
         if ctx.has_error != 0 {
             ctx.has_error = 0;
         }
-        ctx.reg_base = reg_base;
-        ctx.regs_ptr = reg_stack_base_ptr.wrapping_add(reg_base);
-        ctx.reg_count = reg_count;
-        ctx.cur_args_base = reg_base + reg_count;
-        ctx.cur_argc = cur_argc;
+        if force_write || ctx.reg_base != reg_base {
+            ctx.reg_base = reg_base;
+        }
+        if force_write || ctx.regs_ptr != regs_ptr {
+            ctx.regs_ptr = regs_ptr;
+        }
+        if force_write || ctx.reg_count != reg_count {
+            ctx.reg_count = reg_count;
+        }
+        if force_write || ctx.cur_args_base != cur_args_base {
+            ctx.cur_args_base = cur_args_base;
+        }
+        if force_write || ctx.cur_argc != cur_argc {
+            ctx.cur_argc = cur_argc;
+        }
         ctx.fuel = fuel;
         ctx.out_bits = JsValue::undefined().to_bits();
         ctx.resume_pc = resume_pc;
-        ctx.this_bits = this_bits;
-        ctx.global_ics_ptr = global_ics_ptr;
-        ctx.global_ics_len = global_ics_len;
-        ctx.global_lex_ptr = global_lex_ptr;
-        ctx.global_lex_len = global_lex_len;
-        ctx.global_dict_entries_ptr = global_dict_entries_ptr;
-        ctx.global_dict_entries_len = global_dict_entries_len;
+        if force_write || ctx.this_bits != this_bits {
+            ctx.this_bits = this_bits;
+        }
+        if force_write || ctx.global_ics_ptr != global_ics_ptr {
+            ctx.global_ics_ptr = global_ics_ptr;
+        }
+        if force_write || ctx.global_ics_len != global_ics_len {
+            ctx.global_ics_len = global_ics_len;
+        }
+        if force_write || ctx.global_lex_ptr != global_lex_ptr {
+            ctx.global_lex_ptr = global_lex_ptr;
+        }
+        if force_write || ctx.global_lex_len != global_lex_len {
+            ctx.global_lex_len = global_lex_len;
+        }
+        if force_write || ctx.global_dict_entries_ptr != global_dict_entries_ptr {
+            ctx.global_dict_entries_ptr = global_dict_entries_ptr;
+        }
+        if force_write || ctx.global_dict_entries_len != global_dict_entries_len {
+            ctx.global_dict_entries_len = global_dict_entries_len;
+        }
         if ctx.ic_hits != 0 {
             ctx.ic_hits = 0;
         }
-        ctx.vm_frames_depth = vm_frames_depth;
-        ctx.context_bits = context_bits;
+        if force_write || ctx.vm_frames_depth != vm_frames_depth {
+            ctx.vm_frames_depth = vm_frames_depth;
+        }
+        if force_write || ctx.context_bits != context_bits {
+            ctx.context_bits = context_bits;
+        }
         if ctx.fast_status != 0 {
             ctx.fast_status = 0;
         }
@@ -8269,7 +8306,9 @@ impl Vm {
         if ctx.pending_error.is_some() {
             ctx.pending_error = None;
         }
-        ctx.baseline_osr_budget = baseline_osr_budget;
+        if force_write || ctx.baseline_osr_budget != baseline_osr_budget {
+            ctx.baseline_osr_budget = baseline_osr_budget;
+        }
         std::ptr::from_mut(ctx)
     }
 
@@ -8279,7 +8318,7 @@ impl Vm {
     fn end_jit_entry(&mut self, has_saved: bool) -> (u64, u64, u32, u64, Option<EcmaError>) {
         self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
         let at_outermost = self.jit_ctx_depth == 0;
-        if at_outermost {
+        if at_outermost && !self.jit_retired_code.is_empty() {
             self.clear_retired_jit_if_idle();
         }
         let (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error) =
@@ -8297,7 +8336,13 @@ impl Vm {
         self.fuel = fuel;
         self.stats.ic_hits += ic_hits;
         self.stats.native_jit_executions += 1;
-        if at_outermost {
+        if at_outermost
+            && self
+                .cur_realm
+                .fast_array_iters
+                .iter()
+                .any(|e| e.iter_bits != 0)
+        {
             self.sync_and_clear_fast_array_iters();
         }
 
@@ -8448,9 +8493,6 @@ impl Vm {
         EcmaError,
     > {
         self.check_native_stack()?;
-        if !self.sync_jit {
-            self.poll_bg_compilations();
-        }
         let Some(proto) = self.protos.get(proto_id as usize) else {
             return Ok(None);
         };
@@ -8470,42 +8512,19 @@ impl Vm {
         );
         let is_large_fn = reg_count > 64 || code_len > 512;
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
-        let needs_recompile = self
-            .jit_table
-            .get(proto_id as usize)
-            .and_then(Option::as_ref)
-            .is_some_and(|entry| {
-                if entry.disabled
-                    || (!self.sync_jit && entry.bg_pending)
-                    || entry.compiled.is_none()
-                {
-                    return false;
-                }
-                if entry.tier == JitCodeTier::Baseline {
-                    !entry.optimized
-                        && self.baseline_tier_up_ready(
-                            proto_id,
-                            has_loop,
-                            code_len,
-                            entry.fast_execs,
-                        )
-                } else {
-                    (entry.compiled_ic_epoch != proto_ic_epoch
-                        && entry.recompile_count < max_recompiles)
-                        || (!entry.optimized
-                            && entry.fast_execs >= Self::tier_up_threshold(has_loop, is_large_fn))
-                }
-            });
-        if needs_recompile {
-            self.maybe_compile_native_jit(proto_id);
-        }
+        let tier_up_threshold = Self::tier_up_threshold(has_loop, is_large_fn);
+        let sync_jit = self.sync_jit;
         let mut was_used = true;
-        let Some((entry_tier, compiled_ptr)) = self
+        let mut needs_recompile = false;
+        let (check_baseline, fast_hit) = if let Some(entry) = self
             .jit_table
             .get_mut(proto_id as usize)
             .and_then(Option::as_mut)
-            .filter(|entry| !entry.disabled && entry.compiled.is_some())
-            .map(|entry| {
+        {
+            if entry.disabled || entry.compiled.is_none() {
+                return Ok(None);
+            }
+            if !sync_jit && entry.bg_pending {
                 if !entry.optimized {
                     entry.fast_execs = entry.fast_execs.saturating_add(1);
                 }
@@ -8515,9 +8534,54 @@ impl Vm {
                     .compiled
                     .as_ref()
                     .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
-                (entry.tier, ptr)
-            })
-        else {
+                (None, Some((entry.tier, ptr)))
+            } else if entry.tier == JitCodeTier::Baseline && !entry.optimized {
+                (Some(entry.fast_execs), None)
+            } else if (entry.compiled_ic_epoch != proto_ic_epoch
+                && entry.recompile_count < max_recompiles)
+                || (!entry.optimized && entry.fast_execs >= tier_up_threshold)
+            {
+                needs_recompile = true;
+                (None, None)
+            } else {
+                if !entry.optimized {
+                    entry.fast_execs = entry.fast_execs.saturating_add(1);
+                }
+                was_used = entry.used;
+                entry.used = true;
+                let ptr = entry
+                    .compiled
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
+                (None, Some((entry.tier, ptr)))
+            }
+        } else {
+            return Ok(None);
+        };
+        if let Some(fast_execs) = check_baseline {
+            needs_recompile = self.baseline_tier_up_ready(proto_id, has_loop, code_len, fast_execs);
+        }
+        if needs_recompile {
+            self.maybe_compile_native_jit(proto_id);
+        }
+        let Some((entry_tier, compiled_ptr)) = fast_hit.or_else(|| {
+            self.jit_table
+                .get_mut(proto_id as usize)
+                .and_then(Option::as_mut)
+                .filter(|entry| !entry.disabled && entry.compiled.is_some())
+                .map(|entry| {
+                    if !entry.optimized {
+                        entry.fast_execs = entry.fast_execs.saturating_add(1);
+                    }
+                    was_used = entry.used;
+                    entry.used = true;
+                    let ptr = entry
+                        .compiled
+                        .as_ref()
+                        .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
+                    (entry.tier, ptr)
+                })
+        }) else {
             return Ok(None);
         };
         if compiled_ptr.is_null() {
