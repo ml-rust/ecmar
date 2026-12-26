@@ -2480,41 +2480,33 @@ pub(crate) extern "C" fn jit_call_host_method(
 
         let id = native_id as usize;
         let callee_realm = vm.native_realm(crate::heap::NativeFnId(native_id));
-        let res = if let Some(slot) = vm.natives.get_mut(id) {
-            let dummy = crate::vm::NativeCallable::Builtin(
-                |_, _, _| {
-                    Err(crate::EcmaError::TypeError(
-                        "Re-entrant call to native host function".into(),
-                    ))
-                },
-                None,
-            );
-            let mut callable = std::mem::replace(slot, dummy);
-            let prev_realm = if callee_realm != vm.current_realm {
-                Some(vm.switch_realm(callee_realm))
-            } else {
-                None
-            };
-            let r = match &mut callable {
-                crate::vm::NativeCallable::HostMethod(f) => f(vm, this_val, args),
-                _ => Err(crate::EcmaError::TypeError(
+        let res = if let Err(err) = vm.check_native_stack() {
+            Err(err)
+        } else {
+            match vm.natives.get(id) {
+                Some(crate::vm::NativeCallable::HostMethod(f)) => {
+                    let f = std::rc::Rc::clone(f);
+                    let prev_realm = if callee_realm != vm.current_realm {
+                        Some(vm.switch_realm(callee_realm))
+                    } else {
+                        None
+                    };
+                    let r = f(vm, this_val, args);
+                    if let Some(prev) = prev_realm {
+                        if let Err(err) = &r {
+                            vm.materialize_pending_error_in_current_realm(err);
+                        }
+                        vm.switch_realm(prev);
+                    }
+                    r
+                }
+                Some(_) => Err(crate::EcmaError::TypeError(
                     "Invalid host method target".into(),
                 )),
-            };
-            if let Some(prev) = prev_realm {
-                if let Err(err) = &r {
-                    vm.materialize_pending_error_in_current_realm(err);
-                }
-                vm.switch_realm(prev);
+                None => Err(crate::EcmaError::TypeError(
+                    "Unknown native function".into(),
+                )),
             }
-            if let Some(slot_back) = vm.natives.get_mut(id) {
-                *slot_back = callable;
-            }
-            r
-        } else {
-            Err(crate::EcmaError::TypeError(
-                "Unknown native function".into(),
-            ))
         };
         vm.restore_roots(saved_roots);
 

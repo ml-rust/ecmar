@@ -509,19 +509,59 @@ impl Vm {
                 }
             }
         }
-        // Temporarily swap out callable to satisfy borrow checker with zero unsafe.
+        if let Some(callable) = self.natives.get(id) {
+            enum ReentrantHost {
+                Fn(super::state::HostFnRc),
+                Method(super::state::HostMethodFnRc),
+                Ctor {
+                    ctor: super::state::HostMethodFnRc,
+                    prototype: Handle,
+                },
+            }
+            let host = match callable {
+                NativeCallable::Host(f) => Some(ReentrantHost::Fn(std::rc::Rc::clone(f))),
+                NativeCallable::HostMethod(f)
+                | NativeCallable::HostMethodFast { f, .. }
+                | NativeCallable::HostGetterFast { f, .. } => {
+                    Some(ReentrantHost::Method(std::rc::Rc::clone(f)))
+                }
+                NativeCallable::HostCtor { ctor, prototype } => Some(ReentrantHost::Ctor {
+                    ctor: std::rc::Rc::clone(ctor),
+                    prototype: *prototype,
+                }),
+                _ => None,
+            };
+            if let Some(host) = host {
+                let prev_realm = if callee_realm != self.current_realm {
+                    Some(self.switch_realm(callee_realm))
+                } else {
+                    None
+                };
+                let res = match host {
+                    ReentrantHost::Fn(f) => f(self, args),
+                    ReentrantHost::Method(f) => f(self, this_val, args),
+                    ReentrantHost::Ctor { ctor, prototype } => {
+                        let root_mark = self.save_roots();
+                        self.push_root(JsValue::from_handle(prototype));
+                        let r = ctor(self, this_val, args);
+                        self.restore_roots(root_mark);
+                        r
+                    }
+                };
+                if let Some(prev) = prev_realm {
+                    if let Err(err) = &res {
+                        self.materialize_pending_error_in_current_realm(err);
+                    }
+                    self.switch_realm(prev);
+                }
+                return res;
+            }
+        }
+        // Temporarily swap out non-Rc callable to satisfy borrow checker with zero unsafe.
         let Some(slot) = self.natives.get_mut(id) else {
             return Err(EcmaError::TypeError("Unknown native function".into()));
         };
-        let dummy = NativeCallable::Builtin(
-            |_, _, _| {
-                Err(EcmaError::TypeError(
-                    "Re-entrant call to native host function".into(),
-                ))
-            },
-            None,
-        );
-        let mut callable = std::mem::replace(slot, dummy);
+        let mut callable = std::mem::replace(slot, NativeCallable::Dead);
         let skip_realm_switch = matches!(
             callable,
             NativeCallable::Bound { .. }

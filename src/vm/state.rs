@@ -1352,10 +1352,17 @@ impl StopHandle {
 }
 
 /// Host callback signature registered via `Realm::register_host_fn`.
-pub type HostFn = Box<dyn FnMut(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
+pub type HostFn = Box<dyn Fn(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
 
 /// Host method or constructor callback receiving `this` explicitly.
-pub type HostMethodFn = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
+pub type HostMethodFn = Box<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
+
+/// Shared, re-entrant host callback stored inside [`NativeCallable`].
+pub(crate) type HostFnRc = std::rc::Rc<dyn Fn(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
+
+/// Shared, re-entrant host method callback stored inside [`NativeCallable`].
+pub(crate) type HostMethodFnRc =
+    std::rc::Rc<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
 
 /// V8-style fast-path host method callback bypassing frame push and root-stack overhead.
 ///
@@ -1412,18 +1419,18 @@ pub(crate) type BuiltinFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsVal
 /// Stored native callable variant.
 pub(crate) enum NativeCallable {
     Builtin(BuiltinFn, Option<crate::ic::BuiltinId>),
-    Host(HostFn),
-    HostMethod(HostMethodFn),
+    Host(HostFnRc),
+    HostMethod(HostMethodFnRc),
     HostMethodFast {
-        f: HostMethodFn,
+        f: HostMethodFnRc,
         fast_id: u32,
     },
     HostGetterFast {
-        f: HostMethodFn,
+        f: HostMethodFnRc,
         fast_getter_id: u32,
     },
     HostCtor {
-        ctor: HostMethodFn,
+        ctor: HostMethodFnRc,
         prototype: Handle,
     },
     /// Stateless built-in constructor (`Copy` fn pointer, re-entrancy safe).
@@ -5620,7 +5627,7 @@ impl Vm {
 
     /// Allocates a host function callable and returns its [`JsValue`].
     pub fn alloc_host_fn(&mut self, f: HostFn) -> EcmaResult<JsValue> {
-        let id = self.alloc_native(NativeCallable::Host(f))?;
+        let id = self.alloc_native(NativeCallable::Host(std::rc::Rc::from(f)))?;
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok(JsValue::from_handle(handle))
     }
@@ -6766,7 +6773,7 @@ impl Vm {
 
     /// Allocates a `this`-receiving host method callable and returns its [`JsValue`].
     pub fn alloc_host_method(&mut self, f: HostMethodFn) -> EcmaResult<JsValue> {
-        let id = self.alloc_native(NativeCallable::HostMethod(f))?;
+        let id = self.alloc_native(NativeCallable::HostMethod(std::rc::Rc::from(f)))?;
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok(JsValue::from_handle(handle))
     }
@@ -6778,7 +6785,7 @@ impl Vm {
         f: HostMethodFn,
         roots: &[JsValue],
     ) -> EcmaResult<JsValue> {
-        let id = self.alloc_native(NativeCallable::HostMethod(f))?;
+        let id = self.alloc_native(NativeCallable::HostMethod(std::rc::Rc::from(f)))?;
         let handle = self
             .heap
             .alloc_native_fn_rooted(id, roots.to_vec().into_boxed_slice())?;
@@ -6983,8 +6990,10 @@ impl Vm {
         fast: FastHostSpec,
     ) -> EcmaResult<JsValue> {
         let fast_id = u32::try_from(self.fast_hosts.len()).map_err(|_| EcmaError::OutOfMemory)?;
-        let fallback_native_id =
-            self.alloc_native(NativeCallable::HostMethodFast { f: slow, fast_id })?;
+        let fallback_native_id = self.alloc_native(NativeCallable::HostMethodFast {
+            f: std::rc::Rc::from(slow),
+            fast_id,
+        })?;
         self.fast_hosts.push(fast);
         let handle = self.heap.alloc(HeapObject::NativeFn(fallback_native_id))?;
         Ok(JsValue::from_handle(handle))
@@ -7026,7 +7035,7 @@ impl Vm {
         let fast_getter_id =
             u32::try_from(self.fast_getters.len()).map_err(|_| EcmaError::OutOfMemory)?;
         let native_id = self.alloc_native(NativeCallable::HostGetterFast {
-            f: slow,
+            f: std::rc::Rc::from(slow),
             fast_getter_id,
         })?;
         self.fast_getters.push(fast);
@@ -7039,7 +7048,10 @@ impl Vm {
     /// Returns `(constructor_handle, prototype_handle)`.
     pub fn create_constructor(&mut self, ctor: HostMethodFn) -> EcmaResult<(Handle, Handle)> {
         let prototype = self.heap.alloc_object(self.cur_realm.object_proto)?;
-        let id = self.alloc_native(NativeCallable::HostCtor { ctor, prototype })?;
+        let id = self.alloc_native(NativeCallable::HostCtor {
+            ctor: std::rc::Rc::from(ctor),
+            prototype,
+        })?;
         let ctor_handle = self.heap.alloc(HeapObject::NativeFn(id))?;
         Ok((ctor_handle, prototype))
     }

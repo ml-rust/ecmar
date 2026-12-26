@@ -293,7 +293,7 @@ where
     F: Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue> + 'static,
 {
     let id = vm.alloc_native_id(crate::vm::NativeCallable::HostCtor {
-        ctor: Box::new(ctor),
+        ctor: std::rc::Rc::new(ctor),
         prototype: proto,
     });
     vm.cur_realm
