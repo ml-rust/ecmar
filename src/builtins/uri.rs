@@ -104,14 +104,26 @@ fn is_escape_unescaped(cu: u16) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/')
 }
 
+const HEX_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        lut[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut j = 0u8;
+    while j < 6 {
+        lut[(b'A' + j) as usize] = 10 + j;
+        lut[(b'a' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    lut
+};
+
 #[inline]
 fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
+    let v = HEX_LUT[b as usize];
+    if v != 0xFF { Some(v) } else { None }
 }
 
 fn push_pct_byte(out: &mut String, b: u8) {
@@ -137,29 +149,32 @@ fn encode_uri_impl(input: &str, keep_reserved: bool) -> String {
     out
 }
 
+#[inline]
 fn decode_pct_byte(bytes: &[u8], pos: usize) -> Option<u8> {
     if pos + 2 >= bytes.len() || bytes[pos] != b'%' {
         return None;
     }
-    let hi = hex_val(bytes[pos + 1])?;
-    let lo = hex_val(bytes[pos + 2])?;
+    let hi = HEX_LUT[bytes[pos + 1] as usize];
+    let lo = HEX_LUT[bytes[pos + 2] as usize];
+    if (hi | lo) == 0xFF {
+        return None;
+    }
     Some((hi << 4) | lo)
 }
 
-fn decode_uri_impl(vm: &mut Vm, input: &str, preserve_reserved: bool) -> EcmaResult<String> {
+/// Decodes percent-encoded UTF-8 sequences. Returns `Ok(None)` if `input` contains no `'%'`.
+fn decode_uri_bytes(input: &str, preserve_reserved: bool) -> Result<Option<String>, ()> {
     let bytes = input.as_bytes();
+    let Some(first_pct) = bytes.iter().position(|&b| b == b'%') else {
+        return Ok(None);
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
+    out.extend_from_slice(&bytes[..first_pct]);
+    let mut i = first_pct;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if b != b'%' {
-            out.push(b);
-            i += 1;
-            continue;
-        }
         let Some(first) = decode_pct_byte(bytes, i) else {
-            return Err(uri_error(vm, "URI malformed"));
+            return Err(());
         };
         if first < 0x80 {
             if preserve_reserved && is_uri_reserved(first) {
@@ -168,33 +183,59 @@ fn decode_uri_impl(vm: &mut Vm, input: &str, preserve_reserved: bool) -> EcmaRes
                 out.push(first);
             }
             i += 3;
-            continue;
-        }
-        let seq_len = match first {
-            0xC2..=0xDF => 2usize,
-            0xE0..=0xEF => 3usize,
-            0xF0..=0xF4 => 4usize,
-            _ => return Err(uri_error(vm, "URI malformed")),
-        };
-        let mut seq = [0u8; 4];
-        seq[0] = first;
-        for (k, slot) in seq.iter_mut().enumerate().take(seq_len).skip(1) {
-            let Some(cont) = decode_pct_byte(bytes, i + k * 3) else {
-                return Err(uri_error(vm, "URI malformed"));
-            };
-            if (cont & 0xC0) != 0x80 {
-                return Err(uri_error(vm, "URI malformed"));
+        } else {
+            match first {
+                0xC2..=0xDF => {
+                    let cont = decode_pct_byte(bytes, i + 3).ok_or(())?;
+                    if (cont & 0xC0) != 0x80 {
+                        return Err(());
+                    }
+                    out.extend_from_slice(&[first, cont]);
+                    i += 6;
+                }
+                0xE0..=0xEF => {
+                    let c1 = decode_pct_byte(bytes, i + 3).ok_or(())?;
+                    let c2 = decode_pct_byte(bytes, i + 6).ok_or(())?;
+                    let c1_ok = match first {
+                        0xE0 => (0xA0..=0xBF).contains(&c1),
+                        0xED => (0x80..=0x9F).contains(&c1),
+                        _ => (c1 & 0xC0) == 0x80,
+                    };
+                    if !c1_ok || (c2 & 0xC0) != 0x80 {
+                        return Err(());
+                    }
+                    out.extend_from_slice(&[first, c1, c2]);
+                    i += 9;
+                }
+                0xF0..=0xF4 => {
+                    let c1 = decode_pct_byte(bytes, i + 3).ok_or(())?;
+                    let c2 = decode_pct_byte(bytes, i + 6).ok_or(())?;
+                    let c3 = decode_pct_byte(bytes, i + 9).ok_or(())?;
+                    let c1_ok = match first {
+                        0xF0 => (0x90..=0xBF).contains(&c1),
+                        0xF4 => (0x80..=0x8F).contains(&c1),
+                        _ => (c1 & 0xC0) == 0x80,
+                    };
+                    if !c1_ok || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80 {
+                        return Err(());
+                    }
+                    out.extend_from_slice(&[first, c1, c2, c3]);
+                    i += 12;
+                }
+                _ => return Err(()),
             }
-            *slot = cont;
         }
-        if std::str::from_utf8(&seq[..seq_len]).is_err() {
-            return Err(uri_error(vm, "URI malformed"));
+        if i < bytes.len() && bytes[i] != b'%' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'%' {
+                i += 1;
+            }
+            out.extend_from_slice(&bytes[start..i]);
         }
-        out.extend_from_slice(&seq[..seq_len]);
-        i += seq_len * 3;
     }
 
-    String::from_utf8(out).map_err(|_| uri_error(vm, "URI malformed"))
+    String::from_utf8(out).map(Some).map_err(|_| ())
 }
 
 fn escape_utf16_units(capacity: usize, units: impl Iterator<Item = u16>) -> String {
@@ -385,18 +426,32 @@ fn decode_uri_preserving_surrogates(
                     continue;
                 }
                 if !chunk.is_empty() {
-                    let s = String::from_utf16_lossy(&chunk);
-                    let dec = decode_uri_impl(vm, &s, preserve_reserved)?;
-                    out.extend(dec.encode_utf16());
+                    if !chunk.contains(&u16::from(b'%')) {
+                        out.extend_from_slice(&chunk);
+                    } else {
+                        let s = String::from_utf16_lossy(&chunk);
+                        match decode_uri_bytes(&s, preserve_reserved) {
+                            Ok(Some(dec)) => out.extend(dec.encode_utf16()),
+                            Ok(None) => out.extend_from_slice(&chunk),
+                            Err(()) => return Err(uri_error(vm, "URI malformed")),
+                        }
+                    }
                     chunk.clear();
                 }
                 out.push(u);
                 i += 1;
             } else if crate::heap::is_low_surrogate(u) {
                 if !chunk.is_empty() {
-                    let s = String::from_utf16_lossy(&chunk);
-                    let dec = decode_uri_impl(vm, &s, preserve_reserved)?;
-                    out.extend(dec.encode_utf16());
+                    if !chunk.contains(&u16::from(b'%')) {
+                        out.extend_from_slice(&chunk);
+                    } else {
+                        let s = String::from_utf16_lossy(&chunk);
+                        match decode_uri_bytes(&s, preserve_reserved) {
+                            Ok(Some(dec)) => out.extend(dec.encode_utf16()),
+                            Ok(None) => out.extend_from_slice(&chunk),
+                            Err(()) => return Err(uri_error(vm, "URI malformed")),
+                        }
+                    }
                     chunk.clear();
                 }
                 out.push(u);
@@ -407,18 +462,44 @@ fn decode_uri_preserving_surrogates(
             }
         }
         if !chunk.is_empty() {
-            let s = String::from_utf16_lossy(&chunk);
-            let dec = decode_uri_impl(vm, &s, preserve_reserved)?;
-            out.extend(dec.encode_utf16());
+            if !chunk.contains(&u16::from(b'%')) {
+                out.extend_from_slice(&chunk);
+            } else {
+                let s = String::from_utf16_lossy(&chunk);
+                match decode_uri_bytes(&s, preserve_reserved) {
+                    Ok(Some(dec)) => out.extend(dec.encode_utf16()),
+                    Ok(None) => out.extend_from_slice(&chunk),
+                    Err(()) => return Err(uri_error(vm, "URI malformed")),
+                }
+            }
         }
         return vm
             .heap
             .alloc_utf16_string_vec(out)
             .map(JsValue::from_handle);
     }
+    if prim
+        .as_handle()
+        .is_some_and(|h| h.kind() == crate::value::HeapKind::String)
+    {
+        let result = vm
+            .heap
+            .as_str(prim)
+            .map(|input| decode_uri_bytes(&input, preserve_reserved));
+        if let Some(res) = result {
+            return match res {
+                Ok(None) => Ok(prim),
+                Ok(Some(decoded)) => vm.heap.alloc_string(decoded),
+                Err(()) => Err(uri_error(vm, "URI malformed")),
+            };
+        }
+    }
     let input = vm.format_value(prim);
-    let decoded = decode_uri_impl(vm, &input, preserve_reserved)?;
-    vm.heap.alloc_string(decoded)
+    match decode_uri_bytes(&input, preserve_reserved) {
+        Ok(None) => vm.heap.alloc_string(input),
+        Ok(Some(decoded)) => vm.heap.alloc_string(decoded),
+        Err(()) => Err(uri_error(vm, "URI malformed")),
+    }
 }
 
 fn global_decode_uri(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

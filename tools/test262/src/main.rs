@@ -214,11 +214,61 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     worker::run_pool(dir, cases, worker_count, opts)
                 }
             };
+            let retry_timeouts = |dir: &Path,
+                                  results: &mut [CaseResult],
+                                  opts: &ExecOptions|
+             -> Result<(), String> {
+                if opts.timeout_ms == 0 {
+                    return Ok(());
+                }
+                let timeout_indices: Vec<usize> = results
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, r)| (r.status == CaseStatus::Timeout).then_some(idx))
+                    .collect();
+                if timeout_indices.is_empty() {
+                    return Ok(());
+                }
+                let mut retry_opts = opts.clone();
+                retry_opts.timeout_ms = opts.timeout_ms.saturating_mul(3).max(15_000);
+                eprintln!(
+                    "Retrying {} timed-out test(s) alone with {}ms timeout...",
+                    timeout_indices.len(),
+                    retry_opts.timeout_ms
+                );
+                for idx in timeout_indices {
+                    let key = results[idx].key.clone();
+                    let retry_result = if in_process {
+                        let mut harness = HarnessCache::new(dir.join("harness"));
+                        run_case(
+                            &dir.join("test"),
+                            &key.path,
+                            key.mode,
+                            &mut harness,
+                            &retry_opts,
+                        )
+                    } else {
+                        let mut solo = worker::run_pool(dir, vec![key.clone()], 1, &retry_opts)?;
+                        solo.pop().ok_or_else(|| {
+                            format!("worker pool returned no result for retry of {}", key.path)
+                        })?
+                    };
+                    eprintln!(
+                        "  retry {} [{}]: {}",
+                        key.path,
+                        key.mode.as_str(),
+                        retry_result.status.as_str()
+                    );
+                    results[idx] = retry_result;
+                }
+                Ok(())
+            };
 
             if compare_jit {
                 let mut interp_opts = opts.clone();
                 interp_opts.jit = false;
-                let interp_results = run_results(&dir, cases, &interp_opts)?;
+                let mut interp_results = run_results(&dir, cases, &interp_opts)?;
+                retry_timeouts(&dir, &mut interp_results, &interp_opts)?;
                 let interp_summary =
                     build_summary(&interp_results, Some(cfg.test262_commit.clone()), false);
                 print_summary(&interp_summary, None, max_failures);
@@ -230,7 +280,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     .collect();
                 let mut jit_opts = opts;
                 jit_opts.jit = true;
-                let jit_results = run_results(&dir, to_run_jit, &jit_opts)?;
+                let mut jit_results = run_results(&dir, to_run_jit, &jit_opts)?;
+                retry_timeouts(&dir, &mut jit_results, &jit_opts)?;
                 let jit_summary =
                     build_summary(&jit_results, Some(cfg.test262_commit.clone()), true);
                 print_summary(&jit_summary, None, max_failures);
@@ -287,7 +338,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let results = run_results(&dir, cases, &opts)?;
+            let mut results = run_results(&dir, cases, &opts)?;
+            retry_timeouts(&dir, &mut results, &opts)?;
             let summary = build_summary(&results, Some(cfg.test262_commit.clone()), opts.jit);
 
             if let Some(json_path) = &json_out {

@@ -557,6 +557,41 @@ fn parse_ascii_byte_plus_class_capture(source: &str, ignore_case: bool) -> Optio
 
 const ESCAPED_END_PREFIX: &[u8] = b"((?:^|[^\\\\])(?:\\\\.)*)";
 
+const DIGIT_RANGES: &[(u32, u32)] = &[(0x0030, 0x0039)];
+const WORD_RANGES: &[(u32, u32)] = &[
+    (0x0030, 0x0039),
+    (0x0041, 0x005A),
+    (0x005F, 0x005F),
+    (0x0061, 0x007A),
+];
+const JS_WS_RANGES: &[(u32, u32)] = &[
+    (0x0009, 0x000D),
+    (0x0020, 0x0020),
+    (0x00A0, 0x00A0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200A),
+    (0x2028, 0x2029),
+    (0x202F, 0x202F),
+    (0x205F, 0x205F),
+    (0x3000, 0x3000),
+    (0xFEFF, 0xFEFF),
+];
+
+/// Matches `^\d+$`, `^\D+$`, `^\w+$`, `^\W+$`, `^\s+$`, `^\S+$`.
+/// All three classes contain only BMP non-surrogate code points, so per-code-unit
+/// matching (non-`u`/`v`) and per-code-point matching (`u`/`v`) agree on every UTF-16 input.
+fn parse_anchored_shorthand_plus(source: &str) -> Option<(&'static [(u32, u32)], bool)> {
+    match source {
+        r"^\d+$" => Some((DIGIT_RANGES, false)),
+        r"^\D+$" => Some((DIGIT_RANGES, true)),
+        r"^\w+$" => Some((WORD_RANGES, false)),
+        r"^\W+$" => Some((WORD_RANGES, true)),
+        r"^\s+$" => Some((JS_WS_RANGES, false)),
+        r"^\S+$" => Some((JS_WS_RANGES, true)),
+        _ => None,
+    }
+}
+
 impl FastMatcher {
     /// Compiles a specialized matcher if `source` and flags match a supported shape.
     pub(crate) fn compile(
@@ -568,6 +603,16 @@ impl FastMatcher {
         unicode: bool,
         unicode_sets: bool,
     ) -> Option<Self> {
+        if !ignore_case
+            && !multiline
+            && !sticky
+            && let Some((ranges, negated)) = parse_anchored_shorthand_plus(source)
+        {
+            return Some(Self::AnchoredCodepointClassPlus {
+                ranges: Arc::from(ranges),
+                negated,
+            });
+        }
         // In unicode mode with `i`, non-ASCII characters (`ſ`, `K`) fold to ASCII.
         if unicode_sets || (ignore_case && unicode) {
             return None;
