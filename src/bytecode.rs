@@ -1291,6 +1291,9 @@ pub struct FunctionProto {
     pub source_end: u32,
     /// Cached child `proto_id`s referenced by `OpCode::MakeClosure` in `code`.
     pub child_protos: Box<[u32]>,
+    /// Pre-allocated NaN-boxed `JsValue` bits for `Constant::String` entries, parallel to `constants`.
+    /// Empty until populated before Tier-2 compilation; `0` for non-string entries.
+    pub const_str_bits: Vec<u64>,
 }
 
 pub(crate) static EMPTY_PROTO_CODE: std::sync::LazyLock<std::sync::Arc<Vec<OpCode>>> =
@@ -1345,6 +1348,7 @@ impl Default for FunctionProto {
             source_start: 0,
             source_end: 0,
             child_protos: Box::new([]),
+            const_str_bits: Vec::new(),
         }
     }
 }
@@ -1707,6 +1711,7 @@ impl FunctionProto {
             source_start: 0,
             source_end: 0,
             child_protos: Box::new([]),
+            const_str_bits: self.const_str_bits.clone(),
         }
     }
 
@@ -1993,6 +1998,7 @@ impl FunctionProto {
         self.source_start = 0;
         self.source_end = 0;
         self.child_protos = Box::new([]);
+        self.const_str_bits = Vec::new();
     }
 
     /// Returns the exact source slice for `Function.prototype.toString`, if available.
@@ -2111,6 +2117,13 @@ impl FunctionProto {
     /// Appends every weak heap [`crate::value::Handle`] embedded in this prototype's
     /// inline caches to `out` so background JIT jobs can pin them as GC roots.
     pub fn collect_ic_handles(&self, out: &mut Vec<crate::value::Handle>) {
+        for &bits in &self.const_str_bits {
+            if bits != 0
+                && let Some(h) = crate::value::JsValue::from_bits(bits).as_handle()
+            {
+                out.push(h);
+            }
+        }
         if !self.has_ic_handles {
             return;
         }

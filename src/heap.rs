@@ -71,7 +71,7 @@ mod view;
 pub(crate) use arena_store::{
     ARRAY_CELL_WORDS, ARRAY_DATA_PTR_OFFSET, ARRAY_FLAG_INLINE, FN_CELL_WORDS, FN_FLAG_DIRECT,
     INLINE_ARRAY_CAP, PAYLOAD_INDEX_OFFSET, STR_CELL_WORDS, STR_DATA_PTR_OFFSET, STR_FLAG_ASCII,
-    TA_CELL_WORDS, TA_DATA_PTR_OFFSET, inline_array_cell_words, ta_fast_tag,
+    STR_FLAG_PACKED_ASCII, TA_CELL_WORDS, TA_DATA_PTR_OFFSET, inline_array_cell_words, ta_fast_tag,
 };
 pub use view::{
     ArrayView, ArrayViewMut, CellMut, CellRef, CtxView, CtxViewMut, FnView, FnViewMut, ObjView,
@@ -2877,12 +2877,15 @@ impl Heap {
         self.check_budget(HEADER_BYTES.saturating_add(side_cost))?;
         let is_ascii = s.is_ascii();
         let utf16_len = s.utf16_len().min(u32::MAX as usize) as u32;
-        let flat_ascii_ptr = arena_store::str_flat_ascii_ptr(&s);
-        let flags = if is_ascii {
+        let (flat_ascii_ptr, is_packed) = arena_store::str_cell_data_word(&s);
+        let mut flags = if is_ascii {
             arena_store::STR_FLAG_ASCII
         } else {
             CellFlags::NONE
         };
+        if is_packed {
+            flags = CellFlags::from_bits(flags.bits() | arena_store::STR_FLAG_PACKED_ASCII.bits());
+        }
         let idx = self.tables.strings.alloc(s);
         let init = CellInit::new(HeapKind::String as u8).with_flags(flags);
         let cell = self
@@ -3577,13 +3580,19 @@ impl Heap {
                     utf16_len,
                     is_ascii,
                 };
-                let ptr = if is_ascii {
-                    shared.as_ptr() as usize as u64
-                } else {
-                    0
-                };
+                let (word, is_packed) = arena_store::str_cell_data_word(&JsString::Shared {
+                    text: Arc::clone(&shared),
+                    utf16_len,
+                    is_ascii,
+                });
+                arena_store::set_cell_flag(
+                    &mut self.gc,
+                    handle.index(),
+                    arena_store::STR_FLAG_PACKED_ASCII,
+                    is_packed,
+                );
                 self.gc
-                    .write_raw(handle.index(), arena_store::STR_DATA_PTR_OFFSET, ptr);
+                    .write_raw(handle.index(), arena_store::STR_DATA_PTR_OFFSET, word);
                 (shared, byte_start, is_ascii)
             }
             JsString::Shared { text, is_ascii, .. } => {

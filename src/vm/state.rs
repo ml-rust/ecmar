@@ -1916,6 +1916,9 @@ pub struct Vm {
     pub(crate) private_bags: FxHashMap<Handle, Handle>,
     /// Keys in `private_bags` whose bag was allocated since the last GC, rooted in minor GC.
     pub(crate) dirty_private_bags: FxHashSet<Handle>,
+    /// Proto IDs whose `const_str_bits` was populated since the last GC, rooted in minor GC.
+    #[cfg(feature = "jit")]
+    pub(crate) dirty_const_str_protos: FxHashSet<u32>,
     /// Cached tagged template objects grouped by `eval_id -> site_id` (ECMA-262 §13.2.8.4).
     pub(crate) eval_templates: FxHashMap<u64, FxHashMap<u64, Handle>>,
     /// Newly allocated template object handles rooted during the next minor GC.
@@ -2378,6 +2381,8 @@ impl Vm {
             dirty_instance_protos: FxHashSet::default(),
             private_bags: FxHashMap::default(),
             dirty_private_bags: FxHashSet::default(),
+            #[cfg(feature = "jit")]
+            dirty_const_str_protos: FxHashSet::default(),
             eval_templates: FxHashMap::default(),
             young_template_handles: Vec::new(),
             regexp_match_bag_shape: None,
@@ -2975,6 +2980,8 @@ impl Vm {
         }
         self.dirty_instance_protos.clear();
         self.dirty_private_bags.clear();
+        #[cfg(feature = "jit")]
+        self.dirty_const_str_protos.clear();
     }
 
     /// Returns tracked off-heap function data bytes (counted in the full-GC trigger only).
@@ -7739,6 +7746,61 @@ impl Vm {
                     }
                 }
             }
+            #[cfg(feature = "jit")]
+            for &pid in &self.dirty_const_str_protos {
+                if let Some(proto) = self.protos.get(pid as usize) {
+                    for &bits in &proto.const_str_bits {
+                        if bits != 0 {
+                            f("const_str_bits", JsValue::from_bits(bits));
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "jit")]
+        if !include_proto_caches {
+            let mut visit_proto_const_strs = |pid: usize| {
+                if let Some(proto) = self.protos.get(pid) {
+                    for &bits in &proto.const_str_bits {
+                        if bits != 0 {
+                            f("const_str_bits", JsValue::from_bits(bits));
+                        }
+                    }
+                }
+            };
+            for (pid, slot) in self.jit_table.iter().enumerate() {
+                if let Some(entry) = slot.as_ref() {
+                    if entry.compiled.is_some() || entry.bg_pending {
+                        visit_proto_const_strs(pid);
+                    }
+                    if let Some(c) = &entry.compiled {
+                        for &emb_pid in c.embedded_proto_ids() {
+                            visit_proto_const_strs(emb_pid as usize);
+                        }
+                    }
+                }
+            }
+            for (&(pid, _), entry) in &self.osr_unboxed_cache {
+                visit_proto_const_strs(pid as usize);
+                if let Some(c) = &entry.compiled {
+                    for &emb_pid in c.embedded_proto_ids() {
+                        visit_proto_const_strs(emb_pid as usize);
+                    }
+                }
+            }
+            for (&(pid, _, _), entry) in &self.osr_boxed_cache {
+                visit_proto_const_strs(pid as usize);
+                if let Some(c) = &entry.compiled {
+                    for &emb_pid in c.embedded_proto_ids() {
+                        visit_proto_const_strs(emb_pid as usize);
+                    }
+                }
+            }
+            for c in &self.jit_retired_code {
+                for &emb_pid in c.embedded_proto_ids() {
+                    visit_proto_const_strs(emb_pid as usize);
+                }
+            }
         }
         if let Some(exc) = self.pending_exception {
             f("pending_exception", exc);
@@ -9226,6 +9288,69 @@ impl Vm {
                     self.free_protos.push(pid_u32);
                 }
             }
+            let mut needs_embedded_check = false;
+            for &pid_u32 in &self.live_protos {
+                let pid = pid_u32 as usize;
+                if self
+                    .protos
+                    .get(pid)
+                    .is_some_and(|p| !p.const_str_bits.is_empty())
+                    && !self
+                        .jit_table
+                        .get(pid)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|e| e.compiled.is_some() || e.bg_pending)
+                {
+                    needs_embedded_check = true;
+                    break;
+                }
+            }
+            if needs_embedded_check {
+                let mut keep = embedded_set.clone();
+                if keep.is_empty() {
+                    for entry in self.jit_table.iter().flatten() {
+                        if let Some(c) = &entry.compiled {
+                            keep.extend(c.embedded_proto_ids().iter().copied());
+                        }
+                    }
+                    for (&(p, _), entry) in &self.osr_unboxed_cache {
+                        keep.insert(p);
+                        if let Some(c) = &entry.compiled {
+                            keep.extend(c.embedded_proto_ids().iter().copied());
+                        }
+                    }
+                    for (&(p, _, _), entry) in &self.osr_boxed_cache {
+                        keep.insert(p);
+                        if let Some(c) = &entry.compiled {
+                            keep.extend(c.embedded_proto_ids().iter().copied());
+                        }
+                    }
+                    for c in &self.jit_retired_code {
+                        keep.extend(c.embedded_proto_ids().iter().copied());
+                    }
+                } else {
+                    for &(p, _) in self.osr_unboxed_cache.keys() {
+                        keep.insert(p);
+                    }
+                    for &(p, _, _) in self.osr_boxed_cache.keys() {
+                        keep.insert(p);
+                    }
+                }
+                for &pid_u32 in &self.live_protos {
+                    let pid = pid_u32 as usize;
+                    if let Some(proto) = self.protos.get_mut(pid)
+                        && !proto.const_str_bits.is_empty()
+                        && !self
+                            .jit_table
+                            .get(pid)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|e| e.compiled.is_some() || e.bg_pending)
+                        && !keep.contains(&pid_u32)
+                    {
+                        proto.const_str_bits.clear();
+                    }
+                }
+            }
         }
         let mut truncated = false;
         while self.protos.last().is_some_and(FunctionProto::is_dead) {
@@ -10694,6 +10819,60 @@ impl Vm {
         row[c_idx] = Some(handle);
         self.mark_str_cache_dirty(proto_id);
         Ok(handle)
+    }
+
+    /// Pre-allocates and records NaN-boxed `JsValue` bits for all `Constant::String` entries
+    /// of `proto_id` in `proto.const_str_bits` so Tier-2 Cranelift code can embed them as
+    /// immediate constants with no runtime lookup.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ensure_proto_const_strs(&mut self, proto_id: u32) {
+        let p_idx = proto_id as usize;
+        let Some(proto) = self.protos.get(p_idx) else {
+            return;
+        };
+        if proto.is_dead() {
+            return;
+        }
+        let const_len = proto.constants.len();
+        if proto.const_str_bits.len() == const_len && !proto.const_str_bits.is_empty() {
+            return;
+        }
+        let constants = std::sync::Arc::clone(&proto.constants);
+        if !constants.iter().any(|c| matches!(c, Constant::String(_))) {
+            return;
+        }
+        let mut bits = vec![0u64; const_len];
+        let mut any = false;
+        for (idx, c) in constants.iter().enumerate() {
+            let Constant::String(s) = c else {
+                continue;
+            };
+            let handle = if let Some(h) = self
+                .proto_str_cache
+                .get(p_idx)
+                .and_then(|row| row.get(idx))
+                .copied()
+                .flatten()
+            {
+                Some(h)
+            } else if s.len() == 1 && s.is_ascii() {
+                self.get_or_alloc_ascii_char(s.as_bytes()[0])
+                    .ok()
+                    .and_then(JsValue::as_handle)
+            } else {
+                self.heap.alloc_str(s).ok()
+            };
+            if let Some(h) = handle {
+                bits[idx] = JsValue::from_handle(h).to_bits();
+                any = true;
+            }
+        }
+        if let Some(proto) = self.protos.get_mut(p_idx) {
+            proto.const_str_bits = bits;
+        }
+        if any {
+            self.dirty_const_str_protos.insert(proto_id);
+        }
     }
 
     /// Reads a register from the active frame.

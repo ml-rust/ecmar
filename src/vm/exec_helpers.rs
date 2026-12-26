@@ -5203,6 +5203,7 @@ impl Vm {
             return;
         }
         self.ensure_proto_ics_fresh(main_pid);
+        self.ensure_proto_const_strs(main_pid);
         let Some(main_proto) = self.protos.get(main_pid as usize) else {
             return;
         };
@@ -5225,6 +5226,7 @@ impl Vm {
                 continue;
             }
             self.ensure_proto_ics_fresh(pid);
+            self.ensure_proto_const_strs(pid);
             let Some(cp) = self.protos.get(pid as usize).filter(|p| !p.is_dead()) else {
                 continue;
             };
@@ -6000,6 +6002,7 @@ impl Vm {
                             self.mark_osr_boxed_no_room(&key);
                             return OsrOutcome::Skip;
                         }
+                        self.ensure_proto_const_strs(proto_id);
                         let Some(compiler) = self.jit_compiler.as_mut() else {
                             return OsrOutcome::Skip;
                         };
@@ -6111,6 +6114,7 @@ impl Vm {
                     if !self.check_jit_code_room(estimate) {
                         self.mark_osr_boxed_no_room(&key);
                     } else {
+                        self.ensure_proto_const_strs(proto_id);
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -6211,6 +6215,7 @@ impl Vm {
                     if !self.check_jit_code_room(estimate) {
                         self.mark_osr_boxed_no_room(&key);
                     } else {
+                        self.ensure_proto_const_strs(proto_id);
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -7485,6 +7490,7 @@ impl Vm {
                 self.mark_proto_no_room(proto_id);
                 return;
             }
+            self.ensure_proto_const_strs(proto_id);
             let t0 = std::time::Instant::now();
             let outcome = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => compiler
@@ -7609,6 +7615,7 @@ impl Vm {
             self.mark_proto_no_room(proto_id);
             return;
         }
+        self.ensure_proto_const_strs(proto_id);
         let Some(compiler) = self.jit_compiler.as_mut() else {
             return;
         };

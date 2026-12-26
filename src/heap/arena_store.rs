@@ -284,8 +284,13 @@ pub const TA_FLAG_WRITABLE: CellFlags = CellFlags::HAS_ELEMENTS;
 /// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on string cells.
 pub const STR_FLAG_ASCII: CellFlags = CellFlags::HAS_ELEMENTS;
 
-/// Body word offset of the cached flat ASCII byte pointer (`u64`) on a `String` cell.
-/// Holds `0` for `Inline`, `Cons`, and non-ASCII strings.
+/// Header flag on `HeapKind::String` cells indicating `STR_DATA_PTR_OFFSET` holds
+/// 1..=8 packed little-endian ASCII bytes (zero-padded) instead of a pointer.
+/// Repurposes [`CellFlags::DICT_MODE`], which is unused on string cells.
+pub const STR_FLAG_PACKED_ASCII: CellFlags = CellFlags::DICT_MODE;
+
+/// Body word offset on a `String` cell holding either 1..=8 packed ASCII bytes
+/// (when [`STR_FLAG_PACKED_ASCII`] is set) or a cached flat ASCII pointer (`u64`).
 pub const STR_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
 
 /// Total word size of a `String` arena cell (`header + payload_idx + flat_ascii_ptr`).
@@ -309,19 +314,29 @@ pub const BIGINT_CELL_WORDS: u32 = HEADER_WORDS + 2;
 ///
 /// `JsString::Inline` bytes live inside `SlotTable<JsString>`'s backing `Vec`, which can
 /// reallocate on future allocations, so inline strings always store `0`.
+/// Packs `1..=8` ASCII bytes into a zero-padded little-endian `u64`.
 #[inline]
-pub fn str_flat_ascii_ptr(s: &JsString) -> u64 {
-    match s {
+fn pack_short_ascii(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(buf)
+}
+
+/// Returns `(word, is_packed_short_ascii)` for a `String` cell's `STR_DATA_PTR_OFFSET` word.
+#[inline]
+pub fn str_cell_data_word(s: &JsString) -> (u64, bool) {
+    let slice: Option<&[u8]> = match s {
+        JsString::Inline(inline) if s.is_ascii() => Some(inline.as_str().as_bytes()),
         JsString::Flat {
             text,
             is_ascii: true,
             ..
-        } => text.as_ptr() as usize as u64,
+        } => Some(text.as_bytes()),
         JsString::Shared {
             text,
             is_ascii: true,
             ..
-        } => text.as_ptr() as usize as u64,
+        } => Some(text.as_bytes()),
         JsString::Sliced {
             parent,
             byte_start,
@@ -331,12 +346,24 @@ pub fn str_flat_ascii_ptr(s: &JsString) -> u64 {
         } => {
             let start = *byte_start as usize;
             let end = start + *byte_len as usize;
-            parent
-                .get(start..end)
-                .map_or(0, |sub| sub.as_ptr() as usize as u64)
+            parent.get(start..end).map(str::as_bytes)
         }
-        _ => 0,
+        _ => None,
+    };
+    if let Some(bytes) = slice {
+        if !bytes.is_empty() && bytes.len() <= 8 {
+            return (pack_short_ascii(bytes), true);
+        }
+        if !matches!(s, JsString::Inline(_)) {
+            return (bytes.as_ptr() as usize as u64, false);
+        }
     }
+    (0, false)
+}
+
+#[inline]
+pub fn str_flat_ascii_ptr(s: &JsString) -> u64 {
+    str_cell_data_word(s).0
 }
 
 /// Maps a [`TypedArrayKind`] to its inline header `shape` tag (`FAST_META_TA_*`),
@@ -1243,8 +1270,10 @@ pub fn sync_string_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
     let Some(s) = tables.strings.get(payload_idx) else {
         return;
     };
+    let (data_word, is_packed) = str_cell_data_word(s);
     set_cell_flag(gc, cell, STR_FLAG_ASCII, s.is_ascii());
+    set_cell_flag(gc, cell, STR_FLAG_PACKED_ASCII, is_packed);
     let len = s.utf16_len().min(u32::MAX as usize) as u32;
     gc.write_raw(cell, 1, encode_word1(gc.proto(cell), len));
-    gc.write_raw(cell, STR_DATA_PTR_OFFSET, str_flat_ascii_ptr(s));
+    gc.write_raw(cell, STR_DATA_PTR_OFFSET, data_word);
 }

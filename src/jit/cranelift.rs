@@ -5913,8 +5913,31 @@ fn emit_load_const(
                 }
             }
         }
+        Constant::String(_) => {
+            if let Some(bits) = state
+                .proto
+                .const_str_bits
+                .get(idx as usize)
+                .copied()
+                .filter(|&b| b != 0)
+            {
+                let v = builder.ins().iconst(types::I64, bits as i64);
+                state.write_reg(builder, dst, v, pc + 1)?;
+            } else {
+                let idx_v = builder.ins().iconst(types::I32, i64::from(idx));
+                let val = runtime_ops::call_helper(
+                    builder,
+                    state,
+                    pc,
+                    offset_of!(JitHelpers, load_const_str),
+                    state.sigs.load_const_str,
+                    &[state.ctx_ptr, idx_v],
+                )?;
+                state.write_reg(builder, dst, val, pc + 1)?;
+            }
+        }
         // `load_const_str` serves every heap constant from the per-proto handle cache.
-        Constant::String(_) | Constant::Utf16String(_) | Constant::BigInt(_) => {
+        Constant::Utf16String(_) | Constant::BigInt(_) => {
             let idx_v = builder.ins().iconst(types::I32, i64::from(idx));
             let val = runtime_ops::call_helper(
                 builder,
@@ -8240,6 +8263,15 @@ fn emit_inlined_pure_callee_inner(
                 if let Some(Constant::Number(n)) = callee.constants.get(idx as usize) {
                     let v = builder.ins().iconst(types::I64, n.to_bits() as i64);
                     write_local(builder, dst, v);
+                } else if let Some(Constant::String(_)) = callee.constants.get(idx as usize)
+                    && let Some(bits) = callee
+                        .const_str_bits
+                        .get(idx as usize)
+                        .copied()
+                        .filter(|&b| b != 0)
+                {
+                    let v = builder.ins().iconst(types::I64, bits as i64);
+                    write_local(builder, dst, v);
                 } else {
                     builder.ins().jump(slow_blk, &[]);
                     terminated = true;
@@ -8724,9 +8756,49 @@ fn emit_inlined_pure_callee_inner(
                     .ins()
                     .icmp_imm_s(IntCC::Equal, pb, BIGINT_HANDLE_PREFIX);
                 let both_bi = builder.ins().band(a_bi, b_bi);
-                let may_eq = builder.ins().bor(both_str, both_bi);
+                let str_chk_blk = builder.create_block();
+                let not_both_str_blk = builder.create_block();
                 let ne_ok_blk = builder.create_block();
-                builder.ins().brif(may_eq, slow_blk, &[], ne_ok_blk, &[]);
+                builder
+                    .ins()
+                    .brif(both_str, str_chk_blk, &[], not_both_str_blk, &[]);
+
+                builder.switch_to_block(not_both_str_blk);
+                builder.ins().brif(both_bi, slow_blk, &[], ne_ok_blk, &[]);
+
+                builder.switch_to_block(str_chk_blk);
+                let (_a_off, a_hdr) =
+                    emit_arena_kind_hdr(builder, state, va, STRING_HANDLE_PREFIX, slow_blk);
+                let (_b_off, b_hdr) =
+                    emit_arena_kind_hdr(builder, state, vb, STRING_HANDLE_PREFIX, slow_blk);
+                let len_a = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), a_hdr, 12);
+                let len_b = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), b_hdr, 12);
+                let same_len = builder.ins().icmp(IntCC::Equal, len_a, len_b);
+                let same_len_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(same_len, same_len_blk, &[], ne_ok_blk, &[]);
+
+                builder.switch_to_block(same_len_blk);
+                let len_zero = builder.ins().icmp_imm_s(IntCC::Equal, len_a, 0);
+                let nz_blk = builder.create_block();
+                builder.ins().brif(len_zero, bits_eq_blk, &[], nz_blk, &[]);
+
+                builder.switch_to_block(nz_blk);
+                emit_inline_flat_ascii_str_eq(
+                    builder,
+                    state,
+                    a_hdr,
+                    b_hdr,
+                    len_a,
+                    bits_eq_blk,
+                    ne_ok_blk,
+                    slow_blk,
+                );
 
                 builder.switch_to_block(ne_ok_blk);
                 let ne_res = builder.ins().iconst(types::I8, i64::from(is_ne));
@@ -16161,10 +16233,18 @@ fn emit_get_index(
                 .ins()
                 .band_imm_s(flags, i64::from(crate::heap::STR_FLAG_ASCII.bits()));
             let is_ascii = builder.ins().icmp_imm_s(IntCC::NotEqual, ascii_bit, 0);
-            let str_data_ptr =
+            let packed_bit = builder
+                .ins()
+                .band_imm_s(flags, i64::from(crate::heap::STR_FLAG_PACKED_ASCII.bits()));
+            let is_packed = builder.ins().icmp_imm_s(IntCC::NotEqual, packed_bit, 0);
+            let raw_data_ptr =
                 builder
                     .ins()
                     .load(state.ptr_ty, MemFlagsData::trusted(), str_hdr, 24);
+            let inline_data_ptr = builder.ins().iadd_imm_s(str_hdr, 24);
+            let str_data_ptr = builder
+                .ins()
+                .select(is_packed, inline_data_ptr, raw_data_ptr);
             let has_data = builder.ins().icmp_imm_s(IntCC::NotEqual, str_data_ptr, 0);
             let str_len = builder
                 .ins()
@@ -16752,7 +16832,10 @@ fn emit_set_index(
             let fast_ok = builder.ins().band(fast_ok, clean_ok);
 
             let hit_block = builder.create_block();
-            builder.ins().brif(fast_ok, hit_block, &[], slow_block, &[]);
+            let arr_grow_check = builder.create_block();
+            builder
+                .ins()
+                .brif(fast_ok, hit_block, &[], arr_grow_check, &[]);
 
             builder.switch_to_block(hit_block);
             let key_ptr = if state.ptr_ty == types::I32 {
@@ -16766,6 +16849,70 @@ fn emit_set_index(
             builder
                 .ins()
                 .store(MemFlagsData::trusted(), val_v, elem_ptr, 0);
+            emit_arena_write_barrier(builder, state, arr_off, arr_hdr, val_v);
+            builder.ins().jump(done_block, &[]);
+
+            // Growth-by-one fast path for dense inline arrays with spare capacity.
+            builder.switch_to_block(arr_grow_check);
+            let is_grow_by_one = builder.ins().icmp(IntCC::Equal, key_i32, arr_len);
+            let arr_shape = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), arr_hdr, 0);
+            let inline_tag = builder
+                .ins()
+                .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+            let is_inline_shape = builder.ins().icmp(IntCC::Equal, arr_shape, inline_tag);
+            let flag_mask = crate::heap::ARRAY_FLAG_INLINE
+                .with(crate::gc::CellFlags::EXTENSIBLE)
+                .with(crate::gc::CellFlags::FROZEN)
+                .with(crate::gc::CellFlags::DICT_MODE)
+                .bits();
+            let flag_want = crate::heap::ARRAY_FLAG_INLINE
+                .with(crate::gc::CellFlags::EXTENSIBLE)
+                .bits();
+            let cell_flags = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), arr_hdr, 7);
+            let masked_flags = builder.ins().band_imm_s(cell_flags, i64::from(flag_mask));
+            let flags_ok =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, masked_flags, i64::from(flag_want));
+            let sc = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), arr_hdr, 6);
+            let sc_ok = builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, sc, 3);
+            let sc_i32 = builder.ins().uextend(types::I32, sc);
+            let sc_x2 = builder.ins().ishl_imm_s(sc_i32, 1);
+            let cap = builder.ins().iadd_imm_s(sc_x2, 2);
+            let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, arr_len, cap);
+            let grow_ok = builder.ins().band(is_grow_by_one, is_inline_shape);
+            let grow_ok = builder.ins().band(grow_ok, flags_ok);
+            let grow_ok = builder.ins().band(grow_ok, sc_ok);
+            let grow_ok = builder.ins().band(grow_ok, has_cap);
+            let grow_ok = builder.ins().band(grow_ok, clean_ok);
+            let arr_grow_store = builder.create_block();
+            builder
+                .ins()
+                .brif(grow_ok, arr_grow_store, &[], slow_block, &[]);
+
+            builder.switch_to_block(arr_grow_store);
+            let grow_idx_ptr = if state.ptr_ty == types::I32 {
+                arr_len
+            } else {
+                builder.ins().uextend(state.ptr_ty, arr_len)
+            };
+            let grow_byte_off = builder.ins().ishl_imm_s(grow_idx_ptr, 3);
+            let grow_slot = builder.ins().iadd(arr_hdr, grow_byte_off);
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), val_v, grow_slot, 16);
+            let new_len = builder.ins().iadd_imm_s(arr_len, 1);
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), new_len, arr_hdr, 12);
             emit_arena_write_barrier(builder, state, arr_off, arr_hdr, val_v);
             builder.ins().jump(done_block, &[]);
         } else if let Some(ta_blk) = ta_prefix_check {
@@ -17258,9 +17405,17 @@ fn emit_fused_string_char_at_char_code_at(
         .ins()
         .band_imm_s(flags, i64::from(crate::heap::STR_FLAG_ASCII.bits()));
     let is_ascii = builder.ins().icmp_imm_s(IntCC::NotEqual, ascii_bit, 0);
-    let data_ptr = builder
+    let packed_bit = builder
+        .ins()
+        .band_imm_s(flags, i64::from(crate::heap::STR_FLAG_PACKED_ASCII.bits()));
+    let is_packed = builder.ins().icmp_imm_s(IntCC::NotEqual, packed_bit, 0);
+    let raw_data_ptr = builder
         .ins()
         .load(state.ptr_ty, MemFlagsData::trusted(), str_hdr, 24);
+    let inline_data_ptr = builder.ins().iadd_imm_s(str_hdr, 24);
+    let data_ptr = builder
+        .ins()
+        .select(is_packed, inline_data_ptr, raw_data_ptr);
     let has_ptr = builder.ins().icmp_imm_s(IntCC::NotEqual, data_ptr, 0);
     let len_u32 = builder
         .ins()
@@ -17856,10 +18011,18 @@ fn emit_call(
                         .ins()
                         .band_imm_s(flags, i64::from(crate::heap::STR_FLAG_ASCII.bits()));
                     let is_ascii = builder.ins().icmp_imm_s(IntCC::NotEqual, ascii_bit, 0);
-                    let data_ptr =
+                    let packed_bit = builder
+                        .ins()
+                        .band_imm_s(flags, i64::from(crate::heap::STR_FLAG_PACKED_ASCII.bits()));
+                    let is_packed = builder.ins().icmp_imm_s(IntCC::NotEqual, packed_bit, 0);
+                    let raw_data_ptr =
                         builder
                             .ins()
                             .load(state.ptr_ty, MemFlagsData::trusted(), str_hdr, 24);
+                    let inline_data_ptr = builder.ins().iadd_imm_s(str_hdr, 24);
+                    let data_ptr = builder
+                        .ins()
+                        .select(is_packed, inline_data_ptr, raw_data_ptr);
                     let has_ptr = builder.ins().icmp_imm_s(IntCC::NotEqual, data_ptr, 0);
                     let len_u32 =
                         builder
@@ -20521,6 +20684,50 @@ fn emit_fused_num_cmp_branch(
     emit_cond_branch_with_loop_edges(builder, state, pc + 1, blocks, next_block, take, target)
 }
 
+/// Compares two equal-length non-empty strings inline when both have cached
+/// flat ASCII data pointers and `len <= 8`. Branches to `eq_blk`, `ne_blk`,
+/// or `fallback_blk` (when either string is non-flat/non-ASCII or `len > 8`).
+#[allow(clippy::too_many_arguments)]
+fn emit_inline_flat_ascii_str_eq(
+    builder: &mut FunctionBuilder<'_>,
+    _state: &IrState<'_>,
+    a_hdr: Value,
+    b_hdr: Value,
+    _len: Value,
+    eq_blk: Block,
+    ne_blk: Block,
+    fallback_blk: Block,
+) {
+    // Fast 3-instruction compare for 1..=8 byte packed ASCII strings (Inline/Flat/Shared/Sliced).
+    let flags_a = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), a_hdr, 7);
+    let flags_b = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), b_hdr, 7);
+    let both_flags = builder.ins().band(flags_a, flags_b);
+    let packed_bit = builder.ins().band_imm_s(
+        both_flags,
+        i64::from(crate::heap::STR_FLAG_PACKED_ASCII.bits()),
+    );
+    let both_packed = builder.ins().icmp_imm_s(IntCC::NotEqual, packed_bit, 0);
+    let packed_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(both_packed, packed_blk, &[], fallback_blk, &[]);
+
+    builder.switch_to_block(packed_blk);
+    let word_off = (crate::heap::STR_DATA_PTR_OFFSET * 8) as i32;
+    let wa = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), a_hdr, word_off);
+    let wb = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), b_hdr, word_off);
+    let weq = builder.ins().icmp(IntCC::Equal, wa, wb);
+    builder.ins().brif(weq, eq_blk, &[], ne_blk, &[]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_eq(
     builder: &mut FunctionBuilder<'_>,
@@ -20637,9 +20844,22 @@ fn emit_eq(
 
         builder.switch_to_block(str_same_len_blk);
         let len_zero = builder.ins().icmp_imm_s(IntCC::Equal, len_a, 0);
+        let str_nz_blk = builder.create_block();
         builder
             .ins()
-            .brif(len_zero, str_eq_blk, &[], str_call_blk, &[]);
+            .brif(len_zero, str_eq_blk, &[], str_nz_blk, &[]);
+
+        builder.switch_to_block(str_nz_blk);
+        emit_inline_flat_ascii_str_eq(
+            builder,
+            state,
+            a_hdr,
+            b_hdr,
+            len_a,
+            str_eq_blk,
+            str_ne_blk,
+            str_call_blk,
+        );
 
         builder.switch_to_block(str_ne_blk);
         let res_str_ne = builder.ins().iconst(types::I8, i64::from(negate));

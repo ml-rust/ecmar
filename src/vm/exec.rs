@@ -3008,8 +3008,11 @@ impl Vm {
                             .map_or(0, |e| e.eviction_count);
                         let osr_thresh = if self.baseline_threshold == u32::MAX {
                             self.effective_jit_threshold(code_len, true, evictions)
+                        } else if self.sync_jit {
+                            self.effective_baseline_threshold(code_len, evictions)
                         } else {
                             self.effective_baseline_threshold(code_len, evictions)
+                                .max(self.hot_threshold)
                         };
                         (worthwhile || self.sync_jit || self.baseline_threshold == u32::MAX)
                             && hotness >= osr_thresh
@@ -5051,8 +5054,11 @@ impl Vm {
                         .map_or(0, |e| e.eviction_count);
                     let osr_thresh = if self.baseline_threshold == u32::MAX {
                         self.effective_jit_threshold(code_len, true, evictions)
+                    } else if self.sync_jit {
+                        self.effective_baseline_threshold(code_len, evictions)
                     } else {
                         self.effective_baseline_threshold(code_len, evictions)
+                            .max(self.hot_threshold)
                     };
                     (worthwhile || self.sync_jit || self.baseline_threshold == u32::MAX)
                         && hotness >= osr_thresh
