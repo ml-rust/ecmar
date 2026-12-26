@@ -18,11 +18,6 @@ use crate::value::{Handle, HeapKind, JsValue};
 #[cfg(feature = "jit")]
 use crate::vm::state::FRAME_DERIVED_CTOR;
 
-#[cfg(feature = "jit")]
-thread_local! {
-    static SAVED_JIT_ENTRIES: std::cell::RefCell<Vec<crate::jit::SavedJitEntry>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
 use crate::vm::state::{
     AsyncContinuation, FRAME_ASYNC, FRAME_GENERATOR, Frame, FrameExit, Microtask, NativeCallable,
     TryHandler, Vm,
@@ -4642,11 +4637,17 @@ impl Vm {
         let raw_base = if has_loop {
             self.jit_threshold
         } else {
-            Self::compute_loop_free_work_call_threshold(
+            let base = Self::compute_loop_free_work_call_threshold(
                 self.jit_loop_free_threshold,
                 self.sync_jit,
                 code_len,
-            )
+            );
+            if base != u32::MAX && !self.sync_jit && self.hot_threshold >= 8 {
+                let roi_calls = ((code_len as u32).saturating_mul(12)).max(600);
+                base.max(roi_calls)
+            } else {
+                base
+            }
         };
         if raw_base == u32::MAX {
             return u32::MAX;
@@ -7150,6 +7151,9 @@ impl Vm {
             Self::is_baseline_loop_tier_up_ready(self.sync_jit, fast_execs, work)
         } else if self.sync_jit {
             fast_execs >= self.jit_loop_free_threshold.max(64)
+        } else if self.hot_threshold >= 8 {
+            let roi_calls = ((code_len as u32).saturating_mul(12)).max(600);
+            fast_execs >= self.loop_free_work_call_threshold(code_len).max(roi_calls)
         } else {
             fast_execs >= self.loop_free_work_call_threshold(code_len)
         }
@@ -8068,13 +8072,13 @@ impl Vm {
         }
         let vm_ptr = std::ptr::from_mut(self);
 
+        let saved_jit_entries = &mut self.saved_jit_entries;
         let Some(ctx) = self.jit_ctx.as_deref_mut() else {
             *saved_out = false;
             return std::ptr::null_mut();
         };
         if was_nested {
-            let entry = ctx.save_entry();
-            SAVED_JIT_ENTRIES.with(|s| s.borrow_mut().push(entry));
+            saved_jit_entries.push(ctx.save_entry());
             *saved_out = true;
         } else {
             *saved_out = false;
@@ -8210,7 +8214,7 @@ impl Vm {
         }
 
         let saved = if has_saved {
-            SAVED_JIT_ENTRIES.with(|s| s.borrow_mut().pop())
+            self.saved_jit_entries.pop()
         } else {
             None
         };

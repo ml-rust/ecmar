@@ -7,7 +7,7 @@ use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::{GlobalIcEntry, ValidityCell, ValidityCellGuard, invalid_cell_version_ptr};
 
 /// Maximum number of entries cached in polymorphic state before megamorphic fallback.
-pub const MAX_POLY_ENTRIES: usize = 4;
+pub const MAX_POLY_ENTRIES: usize = 8;
 
 /// Cached `instanceof` lookup entry keyed by receiver shape, direct prototype, and constructor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1281,7 +1281,7 @@ impl CallIc {
             CallTarget::JsProto { proto_id: prev } if prev == proto_id => false,
             CallTarget::JsProto { proto_id: prev } => {
                 self.target = CallTarget::PolyJs {
-                    targets: [prev, proto_id, 0, 0],
+                    targets: [prev, proto_id, 0, 0, 0, 0, 0, 0],
                     len: 2,
                 };
                 self.call_count = self.call_count.saturating_add(1);

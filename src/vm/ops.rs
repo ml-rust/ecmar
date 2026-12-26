@@ -729,6 +729,9 @@ impl Vm {
             .get(proto_id as usize)
             .and_then(|p| p.ic(ic_idx as usize))?;
         let count = ic.proto_count();
+        if count == 0 {
+            return None;
+        }
         for slot in &ic.proto_entries()[..count] {
             if let Some(entry) = slot.as_ref()
                 && self.match_proto_ic_receiver(entry, handle)
@@ -1484,6 +1487,16 @@ impl Vm {
                             self.record_ic_miss_reason(reason);
                         }
                         self.record_own_prop_read_ic(shape, slot, proto_id, ic_idx);
+                        #[cfg(feature = "jit")]
+                        if let Some(PropertyKey::String(atom)) = key
+                            && self.realm_of_global_this(handle).is_none()
+                        {
+                            let allow_writable = self
+                                .heap
+                                .obj(handle)
+                                .is_some_and(|o| !o.frozen() && !o.is_prototype());
+                            self.record_mega_prop_own(shape, atom, slot, allow_writable);
+                        }
                         return self.read_object_slot(handle, slot, obj);
                     }
                 }

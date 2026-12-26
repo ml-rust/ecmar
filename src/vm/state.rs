@@ -2046,6 +2046,9 @@ pub struct Vm {
     /// Current nesting depth of active native JIT / OSR entries sharing `jit_ctx`.
     #[cfg(feature = "jit")]
     pub(crate) jit_ctx_depth: u32,
+    /// Stack of saved outer `JitContext` frames for nested JIT re-entries.
+    #[cfg(feature = "jit")]
+    pub(crate) saved_jit_entries: Vec<crate::jit::SavedJitEntry>,
     /// Cached `Vm` pointer last written into `jit_ctx`.
     #[cfg(feature = "jit")]
     pub(crate) jit_cache_vm_ptr: usize,
@@ -2467,6 +2470,8 @@ impl Vm {
             jit_ctx: None,
             #[cfg(feature = "jit")]
             jit_ctx_depth: 0,
+            #[cfg(feature = "jit")]
+            saved_jit_entries: Vec::new(),
             #[cfg(feature = "jit")]
             jit_cache_vm_ptr: 0,
             #[cfg(feature = "jit")]
