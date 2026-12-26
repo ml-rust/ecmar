@@ -5,9 +5,14 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
+use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering, CollationType};
+use icu_collator::{CollatorBorrowed, CollatorPreferences};
+use icu_locale_core::Locale as IcuLocale;
 
 use crate::builtins::date::{DateData, decompose_utc, now_ms};
-use crate::builtins::string::{NormForm, unicode_normalize};
 use crate::builtins::temporal::{
     TemporalInstantData, TemporalPlainDateData, TemporalPlainDateTimeData,
     TemporalPlainMonthDayData, TemporalPlainTimeData, TemporalPlainYearMonthData,
@@ -4416,46 +4421,239 @@ fn dtf_resolved_options(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 // Intl.Collator
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Sensitivity {
-    Base,
-    Accent,
-    Case,
-    Variant,
+const ASCII_PRINTABLE_START: u8 = 0x20;
+const ASCII_PRINTABLE_END: u8 = 0x7E;
+const ASCII_PRINTABLE_LEN: usize = (ASCII_PRINTABLE_END - ASCII_PRINTABLE_START + 1) as usize;
+const ASCII_PRINTABLE_STR: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+const ASCII_SENTINEL: u8 = 0xFF;
+
+#[inline]
+fn ascii_byte_str(b: u8) -> &'static str {
+    let idx = (b - ASCII_PRINTABLE_START) as usize;
+    &ASCII_PRINTABLE_STR[idx..idx + 1]
 }
 
-impl Sensitivity {
-    fn from_str(s: &str) -> Self {
-        match s {
-            "base" => Self::Base,
-            "accent" => Self::Accent,
-            "case" => Self::Case,
-            _ => Self::Variant,
+#[inline]
+fn ord_to_i32(ord: Ordering) -> i32 {
+    match ord {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+fn build_ascii_ranks(col: &CollatorBorrowed<'_>) -> [u8; 128] {
+    let mut sorted = [0u8; ASCII_PRINTABLE_LEN];
+    for (i, slot) in sorted.iter_mut().enumerate() {
+        *slot = ASCII_PRINTABLE_START + i as u8;
+    }
+    sorted.sort_by(|&a, &b| col.compare(ascii_byte_str(a), ascii_byte_str(b)));
+    let mut ranks = [ASCII_SENTINEL; 128];
+    let mut rank: u8 = 0;
+    let mut prev: Option<u8> = None;
+    for b in sorted {
+        if let Some(p) = prev
+            && col.compare(ascii_byte_str(p), ascii_byte_str(b)) != Ordering::Equal
+        {
+            rank = rank.saturating_add(1);
+        }
+        ranks[b as usize] = rank;
+        prev = Some(b);
+    }
+    ranks
+}
+
+/// Zero-allocation ASCII collation table derived directly from a [`CollatorBorrowed`].
+/// Used only when both strings contain pure printable ASCII (`0x20..=0x7E`),
+/// `!numeric && !ignore_punctuation`, and the locale has no ASCII contractions.
+#[derive(Clone, Copy)]
+struct AsciiTable {
+    primary: [u8; 128],
+    tertiary: [u8; 128],
+    use_tertiary: bool,
+}
+
+impl AsciiTable {
+    fn from_collators(
+        primary_col: &CollatorBorrowed<'_>,
+        effective_col: &CollatorBorrowed<'_>,
+        use_tertiary: bool,
+    ) -> Self {
+        let primary = build_ascii_ranks(primary_col);
+        let tertiary = if use_tertiary {
+            build_ascii_ranks(effective_col)
+        } else {
+            primary
+        };
+        Self {
+            primary,
+            tertiary,
+            use_tertiary,
+        }
+    }
+
+    #[inline]
+    fn compare(&self, a: &[u8], b: &[u8]) -> Option<Ordering> {
+        if a == b {
+            return Some(Ordering::Equal);
+        }
+        let min_len = a.len().min(b.len());
+        let mut ter_diff = Ordering::Equal;
+        for (&ba, &bb) in a[..min_len].iter().zip(&b[..min_len]) {
+            if ba == bb {
+                if !(ASCII_PRINTABLE_START..=ASCII_PRINTABLE_END).contains(&ba) {
+                    return None;
+                }
+                continue;
+            }
+            if !(ASCII_PRINTABLE_START..=ASCII_PRINTABLE_END).contains(&ba)
+                || !(ASCII_PRINTABLE_START..=ASCII_PRINTABLE_END).contains(&bb)
+            {
+                return None;
+            }
+            let pa = self.primary[ba as usize];
+            let pb = self.primary[bb as usize];
+            if pa != pb {
+                return Some(pa.cmp(&pb));
+            }
+            if self.use_tertiary && ter_diff == Ordering::Equal {
+                let ta = self.tertiary[ba as usize];
+                let tb = self.tertiary[bb as usize];
+                if ta != tb {
+                    ter_diff = ta.cmp(&tb);
+                }
+            }
+        }
+        let longer = if a.len() > b.len() {
+            &a[min_len..]
+        } else {
+            &b[min_len..]
+        };
+        if longer
+            .iter()
+            .any(|&byte| !(ASCII_PRINTABLE_START..=ASCII_PRINTABLE_END).contains(&byte))
+        {
+            return None;
+        }
+        Some(match a.len().cmp(&b.len()) {
+            Ordering::Equal => ter_diff,
+            other => other,
+        })
+    }
+}
+
+struct CachedCollator {
+    collator: Option<CollatorBorrowed<'static>>,
+    ascii: Option<AsciiTable>,
+}
+
+impl CachedCollator {
+    fn new(prefs: CollatorPreferences, options: CollatorOptions, ascii_fast_ok: bool) -> Self {
+        let collator = try_new_icu_collator(prefs, options);
+        let ascii = if ascii_fast_ok && let Some(effective) = &collator {
+            let use_tertiary = !matches!(
+                (options.strength, options.case_level),
+                (Some(Strength::Primary), None | Some(CaseLevel::Off))
+            );
+            if use_tertiary {
+                let mut primary_opts = options;
+                primary_opts.strength = Some(Strength::Primary);
+                primary_opts.case_level = Some(CaseLevel::Off);
+                let primary_col = try_new_icu_collator(prefs, primary_opts);
+                primary_col
+                    .as_ref()
+                    .map(|p| AsciiTable::from_collators(p, effective, true))
+            } else {
+                Some(AsciiTable::from_collators(effective, effective, false))
+            }
+        } else {
+            None
+        };
+        Self { collator, ascii }
+    }
+
+    #[inline]
+    fn compare_ascii(&self, a: &[u8], b: &[u8]) -> i32 {
+        if let Some(table) = &self.ascii
+            && let Some(ord) = table.compare(a, b)
+        {
+            return ord_to_i32(ord);
+        }
+        match &self.collator {
+            Some(col) => ord_to_i32(col.compare_utf8(a, b)),
+            None => ord_to_i32(a.cmp(b)),
+        }
+    }
+
+    #[inline]
+    fn compare_str(&self, a: &str, b: &str) -> i32 {
+        if a.is_ascii() && b.is_ascii() {
+            return self.compare_ascii(a.as_bytes(), b.as_bytes());
+        }
+        match &self.collator {
+            Some(col) => ord_to_i32(col.compare(a, b)),
+            None => ord_to_i32(a.cmp(b)),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct CollatorKey {
-    sensitivity: Sensitivity,
-    case_first_upper: bool,
-    numeric: bool,
-    ignore_punctuation: bool,
-    de_phonebook: bool,
+fn try_new_icu_collator(
+    mut prefs: CollatorPreferences,
+    options: CollatorOptions,
+) -> Option<CollatorBorrowed<'static>> {
+    if let Ok(col) = CollatorBorrowed::try_new(prefs, options) {
+        return Some(col);
+    }
+    if prefs.collation_type.is_some() {
+        prefs.collation_type = None;
+        if let Ok(col) = CollatorBorrowed::try_new(prefs, options) {
+            return Some(col);
+        }
+    }
+    CollatorBorrowed::try_new(CollatorPreferences::default(), options).ok()
 }
 
-const DEFAULT_COLLATOR_KEY: CollatorKey = CollatorKey {
-    sensitivity: Sensitivity::Variant,
-    case_first_upper: false,
-    numeric: false,
-    ignore_punctuation: false,
-    de_phonebook: false,
-};
+fn collation_type_from_str(s: &str) -> Option<CollationType> {
+    match s {
+        "compat" => Some(CollationType::Compat),
+        "dict" => Some(CollationType::Dict),
+        "ducet" => Some(CollationType::Ducet),
+        "emoji" => Some(CollationType::Emoji),
+        "eor" => Some(CollationType::Eor),
+        "phonebk" => Some(CollationType::Phonebk),
+        "phonetic" => Some(CollationType::Phonetic),
+        "pinyin" => Some(CollationType::Pinyin),
+        "search" => Some(CollationType::Search),
+        "searchjl" => Some(CollationType::Searchjl),
+        "standard" => Some(CollationType::Standard),
+        "stroke" => Some(CollationType::Stroke),
+        "trad" => Some(CollationType::Trad),
+        "unihan" => Some(CollationType::Unihan),
+        "zhuyin" => Some(CollationType::Zhuyin),
+        _ => None,
+    }
+}
+
+static DEFAULT_COLLATOR: LazyLock<CachedCollator> = LazyLock::new(|| {
+    let mut prefs = CollatorPreferences::default();
+    prefs.case_first = Some(CollationCaseFirst::False);
+    prefs.numeric_ordering = Some(CollationNumericOrdering::False);
+    let mut options = CollatorOptions::default();
+    options.strength = Some(Strength::Tertiary);
+    options.case_level = Some(CaseLevel::Off);
+    options.alternate_handling = Some(AlternateHandling::NonIgnorable);
+    CachedCollator::new(prefs, options, true)
+});
+
+#[inline]
+fn default_collator() -> &'static CachedCollator {
+    &DEFAULT_COLLATOR
+}
 
 const MAX_COLLATOR_CACHE: usize = 64;
 
 thread_local! {
-    static COLLATOR_LOCALE_CACHE: RefCell<HashMap<String, CollatorKey>> =
+    static COLLATOR_LOCALE_CACHE: RefCell<HashMap<String, Arc<CachedCollator>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -4467,21 +4665,8 @@ struct CollatorData {
     ignore_punctuation: bool,
     collation: String,
     case_first: String,
+    collator: Arc<CachedCollator>,
     bound_compare: Option<JsValue>,
-}
-
-impl CollatorData {
-    fn key(&self) -> CollatorKey {
-        let is_de = self.locale == "de" || self.locale.starts_with("de-");
-        let de_phonebook = self.collation == "phonebk" || (is_de && self.usage == "search");
-        CollatorKey {
-            sensitivity: Sensitivity::from_str(&self.sensitivity),
-            case_first_upper: self.case_first == "upper",
-            numeric: self.numeric,
-            ignore_punctuation: self.ignore_punctuation,
-            de_phonebook,
-        }
-    }
 }
 
 impl HostData for CollatorData {
@@ -4498,440 +4683,18 @@ impl HostData for CollatorData {
     }
 }
 
-fn strip_accent(c: char) -> char {
-    match c {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
-        'è' | 'é' | 'ê' | 'ë' => 'e',
-        'È' | 'É' | 'Ê' | 'Ë' => 'E',
-        'ì' | 'í' | 'î' | 'ï' => 'i',
-        'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'O',
-        'ù' | 'ú' | 'û' | 'ü' => 'u',
-        'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
-        'ñ' => 'n',
-        'Ñ' => 'N',
-        'ç' => 'c',
-        'Ç' => 'C',
-        other => other,
-    }
-}
-
-fn is_punct_or_ws(c: char) -> bool {
-    c.is_ascii_punctuation() || c.is_whitespace()
-}
-
-fn is_combining_mark(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
-    )
-}
-
-fn collation_primary(nfd: &str, ignore_punct: bool, de_phonebook: bool) -> String {
-    let mut out = String::with_capacity(nfd.len());
-    let mut chars = nfd.chars().peekable();
-    while let Some(c) = chars.next() {
-        if ignore_punct && is_punct_or_ws(c) {
-            continue;
-        }
-        if de_phonebook {
-            if c == 'ß' {
-                out.push_str("ss");
-                continue;
-            }
-            if matches!(c, 'a' | 'A' | 'o' | 'O' | 'u' | 'U') && chars.peek() == Some(&'\u{0308}') {
-                let _ = chars.next();
-                for lc in c.to_lowercase() {
-                    out.push(lc);
-                }
-                out.push('e');
-                continue;
-            }
-        }
-        if is_combining_mark(c) {
-            continue;
-        }
-        for lc in strip_accent(c).to_lowercase() {
-            out.push(lc);
-        }
-    }
-    out
-}
-
-fn collation_secondary(nfd: &str, ignore_punct: bool) -> String {
-    let mut out = String::with_capacity(nfd.len());
-    for c in nfd.chars() {
-        if ignore_punct && is_punct_or_ws(c) {
-            continue;
-        }
-        for lc in c.to_lowercase() {
-            out.push(lc);
-        }
-    }
-    out
-}
-
-fn collation_case_cmp(a: &str, b: &str, case_first: &str, ignore_punct: bool) -> Ordering {
-    let ia = a
-        .chars()
-        .filter(|&c| !is_combining_mark(c) && !(ignore_punct && is_punct_or_ws(c)));
-    let ib = b
-        .chars()
-        .filter(|&c| !is_combining_mark(c) && !(ignore_punct && is_punct_or_ws(c)));
-    for (ca, cb) in ia.zip(ib) {
-        if ca != cb {
-            let a_upper = ca.is_uppercase();
-            let b_upper = cb.is_uppercase();
-            if a_upper != b_upper && ca.to_lowercase().eq(cb.to_lowercase()) {
-                return if case_first == "upper" {
-                    if a_upper {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                } else if a_upper {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                };
-            }
-            return ca.cmp(&cb);
-        }
-    }
-    Ordering::Equal
-}
-
-fn compare_numeric(a: &str, b: &str) -> Ordering {
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
-    loop {
-        match (ia.peek().copied(), ib.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                let mut na = String::new();
-                while let Some(c) = ia.peek().copied() {
-                    if c.is_ascii_digit() {
-                        na.push(c);
-                        ia.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut nb = String::new();
-                while let Some(c) = ib.peek().copied() {
-                    if c.is_ascii_digit() {
-                        nb.push(c);
-                        ib.next();
-                    } else {
-                        break;
-                    }
-                }
-                let va = na.trim_start_matches('0');
-                let vb = nb.trim_start_matches('0');
-                let cmp = va.len().cmp(&vb.len()).then_with(|| va.cmp(vb));
-                if cmp != Ordering::Equal {
-                    return cmp;
-                }
-            }
-            (Some(ca), Some(cb)) => {
-                ia.next();
-                ib.next();
-                if ca != cb {
-                    return ca.cmp(&cb);
-                }
-            }
-        }
-    }
-}
-
 #[inline]
-fn is_ascii_punct_or_ws(b: u8) -> bool {
-    b.is_ascii_punctuation() || b.is_ascii_whitespace()
-}
-
-#[inline]
-fn skip_ascii_ignored(bytes: &[u8], mut i: usize, ignore_punct: bool) -> usize {
-    if ignore_punct {
-        while i < bytes.len() && is_ascii_punct_or_ws(bytes[i]) {
-            i += 1;
-        }
-    }
-    i
-}
-
-#[inline]
-fn compare_ascii_plain(a: &[u8], b: &[u8], key: &CollatorKey) -> Ordering {
-    let min_len = a.len().min(b.len());
-    let mut case_diff = Ordering::Equal;
-    let check_case = matches!(key.sensitivity, Sensitivity::Case | Sensitivity::Variant);
-    for i in 0..min_len {
-        let ba = a[i];
-        let bb = b[i];
-        if ba == bb {
-            continue;
-        }
-        let la = ba.to_ascii_lowercase();
-        let lb = bb.to_ascii_lowercase();
-        if la != lb {
-            return la.cmp(&lb);
-        }
-        if check_case && case_diff == Ordering::Equal {
-            let a_upper = ba.is_ascii_uppercase();
-            case_diff = if key.case_first_upper {
-                if a_upper {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            } else if a_upper {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-        }
-    }
-    match a.len().cmp(&b.len()) {
-        Ordering::Equal => case_diff,
-        other => other,
-    }
-}
-
-fn compare_ascii_ignore_punct(a: &[u8], b: &[u8], key: &CollatorKey) -> Ordering {
-    let mut ia = skip_ascii_ignored(a, 0, true);
-    let mut ib = skip_ascii_ignored(b, 0, true);
-    let mut case_diff = Ordering::Equal;
-    let check_case = matches!(key.sensitivity, Sensitivity::Case | Sensitivity::Variant);
-    while ia < a.len() && ib < b.len() {
-        let ba = a[ia];
-        let bb = b[ib];
-        if ba != bb {
-            let la = ba.to_ascii_lowercase();
-            let lb = bb.to_ascii_lowercase();
-            if la != lb {
-                return la.cmp(&lb);
-            }
-            if check_case && case_diff == Ordering::Equal {
-                let a_upper = ba.is_ascii_uppercase();
-                case_diff = if key.case_first_upper {
-                    if a_upper {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                } else if a_upper {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                };
-            }
-        }
-        ia = skip_ascii_ignored(a, ia + 1, true);
-        ib = skip_ascii_ignored(b, ib + 1, true);
-    }
-    match (ia < a.len(), ib < b.len()) {
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        _ => case_diff,
-    }
-}
-
-fn compare_ascii_numeric_primary(a: &[u8], b: &[u8], ignore_punct: bool) -> Ordering {
-    let mut ia = skip_ascii_ignored(a, 0, ignore_punct);
-    let mut ib = skip_ascii_ignored(b, 0, ignore_punct);
-    loop {
-        if ia >= a.len() {
-            return if ib >= b.len() {
-                Ordering::Equal
-            } else {
-                Ordering::Less
-            };
-        }
-        if ib >= b.len() {
-            return Ordering::Greater;
-        }
-        let ba = a[ia];
-        let bb = b[ib];
-        if ba.is_ascii_digit() && bb.is_ascii_digit() {
-            let mut sa = ia;
-            while sa < a.len() && a[sa] == b'0' {
-                sa = skip_ascii_ignored(a, sa + 1, ignore_punct);
-            }
-            let mut sb = ib;
-            while sb < b.len() && b[sb] == b'0' {
-                sb = skip_ascii_ignored(b, sb + 1, ignore_punct);
-            }
-            let mut first_diff = Ordering::Equal;
-            loop {
-                let da = sa < a.len() && a[sa].is_ascii_digit();
-                let db = sb < b.len() && b[sb].is_ascii_digit();
-                match (da, db) {
-                    (true, true) => {
-                        if first_diff == Ordering::Equal && a[sa] != b[sb] {
-                            first_diff = a[sa].cmp(&b[sb]);
-                        }
-                        sa = skip_ascii_ignored(a, sa + 1, ignore_punct);
-                        sb = skip_ascii_ignored(b, sb + 1, ignore_punct);
-                    }
-                    (true, false) => return Ordering::Greater,
-                    (false, true) => return Ordering::Less,
-                    (false, false) => {
-                        if first_diff != Ordering::Equal {
-                            return first_diff;
-                        }
-                        ia = sa;
-                        ib = sb;
-                        break;
-                    }
-                }
-            }
-        } else {
-            let la = ba.to_ascii_lowercase();
-            let lb = bb.to_ascii_lowercase();
-            if la != lb {
-                return la.cmp(&lb);
-            }
-            ia = skip_ascii_ignored(a, ia + 1, ignore_punct);
-            ib = skip_ascii_ignored(b, ib + 1, ignore_punct);
-        }
-    }
-}
-
-fn compare_ascii_secondary(a: &[u8], b: &[u8], ignore_punct: bool) -> Ordering {
-    let mut ia = skip_ascii_ignored(a, 0, ignore_punct);
-    let mut ib = skip_ascii_ignored(b, 0, ignore_punct);
-    while ia < a.len() && ib < b.len() {
-        let la = a[ia].to_ascii_lowercase();
-        let lb = b[ib].to_ascii_lowercase();
-        if la != lb {
-            return la.cmp(&lb);
-        }
-        ia = skip_ascii_ignored(a, ia + 1, ignore_punct);
-        ib = skip_ascii_ignored(b, ib + 1, ignore_punct);
-    }
-    match (ia < a.len(), ib < b.len()) {
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        _ => Ordering::Equal,
-    }
-}
-
-fn compare_ascii_case(a: &[u8], b: &[u8], case_first_upper: bool, ignore_punct: bool) -> Ordering {
-    let mut ia = skip_ascii_ignored(a, 0, ignore_punct);
-    let mut ib = skip_ascii_ignored(b, 0, ignore_punct);
-    while ia < a.len() && ib < b.len() {
-        let ba = a[ia];
-        let bb = b[ib];
-        if ba != bb {
-            let a_upper = ba.is_ascii_uppercase();
-            let b_upper = bb.is_ascii_uppercase();
-            if a_upper != b_upper && ba.eq_ignore_ascii_case(&bb) {
-                return if case_first_upper {
-                    if a_upper {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                } else if a_upper {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                };
-            }
-            return ba.cmp(&bb);
-        }
-        ia = skip_ascii_ignored(a, ia + 1, ignore_punct);
-        ib = skip_ascii_ignored(b, ib + 1, ignore_punct);
-    }
-    Ordering::Equal
-}
-
-fn compare_ascii_with_key(key: &CollatorKey, a: &[u8], b: &[u8]) -> i32 {
-    if a == b {
-        return 0;
-    }
-    let ord = if !key.numeric && !key.ignore_punctuation {
-        compare_ascii_plain(a, b, key)
-    } else if !key.numeric {
-        compare_ascii_ignore_punct(a, b, key)
-    } else {
-        let mut ord = compare_ascii_numeric_primary(a, b, key.ignore_punctuation);
-        if ord == Ordering::Equal
-            && matches!(key.sensitivity, Sensitivity::Accent | Sensitivity::Variant)
-        {
-            ord = compare_ascii_secondary(a, b, key.ignore_punctuation);
-        }
-        if ord == Ordering::Equal
-            && matches!(key.sensitivity, Sensitivity::Case | Sensitivity::Variant)
-        {
-            ord = compare_ascii_case(a, b, key.case_first_upper, key.ignore_punctuation);
-        }
-        ord
-    };
-    match ord {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
-}
-
-fn compare_strings_with_key(key: &CollatorKey, a: &str, b: &str) -> i32 {
-    if a.is_ascii() && b.is_ascii() {
-        return compare_ascii_with_key(key, a.as_bytes(), b.as_bytes());
-    }
-    let a_nfd = unicode_normalize(a, NormForm::Nfd);
-    let b_nfd = unicode_normalize(b, NormForm::Nfd);
-    if a_nfd == b_nfd {
-        return 0;
-    }
-    let pa = collation_primary(&a_nfd, key.ignore_punctuation, key.de_phonebook);
-    let pb = collation_primary(&b_nfd, key.ignore_punctuation, key.de_phonebook);
-    let mut ord = if key.numeric {
-        compare_numeric(&pa, &pb)
-    } else {
-        pa.cmp(&pb)
-    };
-    if ord == Ordering::Equal
-        && matches!(key.sensitivity, Sensitivity::Accent | Sensitivity::Variant)
-    {
-        let sa = collation_secondary(&a_nfd, key.ignore_punctuation);
-        let sb = collation_secondary(&b_nfd, key.ignore_punctuation);
-        ord = sa.cmp(&sb);
-    }
-    if ord == Ordering::Equal && matches!(key.sensitivity, Sensitivity::Case | Sensitivity::Variant)
-    {
-        let case_first = if key.case_first_upper {
-            "upper"
-        } else {
-            "false"
-        };
-        ord = collation_case_cmp(&a_nfd, &b_nfd, case_first, key.ignore_punctuation);
-    }
-    match ord {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
-}
-
 fn compare_strings(cfg: &CollatorData, a: &str, b: &str) -> i32 {
-    let key = cfg.key();
-    compare_strings_with_key(&key, a, b)
+    cfg.collator.compare_str(a, b)
 }
 
 #[inline]
 pub(crate) fn compare_default_strings(a: &str, a_ascii: bool, b: &str, b_ascii: bool) -> i32 {
+    let col = default_collator();
     if a_ascii && b_ascii {
-        return compare_ascii_with_key(&DEFAULT_COLLATOR_KEY, a.as_bytes(), b.as_bytes());
+        return col.compare_ascii(a.as_bytes(), b.as_bytes());
     }
-    compare_strings_with_key(&DEFAULT_COLLATOR_KEY, a, b)
+    col.compare_str(a, b)
 }
 
 pub(crate) fn compare_locale(
@@ -4943,32 +4706,28 @@ pub(crate) fn compare_locale(
 ) -> EcmaResult<JsValue> {
     if options.is_undefined() {
         if locales.is_undefined() {
-            return Ok(JsValue::from_int(compare_strings_with_key(
-                &DEFAULT_COLLATOR_KEY,
-                a,
-                b,
-            )));
+            return Ok(JsValue::from_int(default_collator().compare_str(a, b)));
         }
         if let Some(loc_h) = locales.as_handle()
             && loc_h.kind() == HeapKind::String
             && let Some((loc_str, _)) = vm.heap.get_string_info(loc_h)
         {
             let cached =
-                COLLATOR_LOCALE_CACHE.with(|cache| cache.borrow().get(loc_str.as_ref()).copied());
-            if let Some(key) = cached {
-                return Ok(JsValue::from_int(compare_strings_with_key(&key, a, b)));
+                COLLATOR_LOCALE_CACHE.with(|cache| cache.borrow().get(loc_str.as_ref()).cloned());
+            if let Some(col) = cached {
+                return Ok(JsValue::from_int(col.compare_str(a, b)));
             }
             let loc_owned = loc_str.into_owned();
             let data = build_collator_data(vm, locales, options)?;
-            let key = data.key();
+            let col = Arc::clone(&data.collator);
             COLLATOR_LOCALE_CACHE.with(|cache| {
                 let mut map = cache.borrow_mut();
                 if map.len() >= MAX_COLLATOR_CACHE {
                     map.clear();
                 }
-                map.insert(loc_owned, key);
+                map.insert(loc_owned, Arc::clone(&col));
             });
-            return Ok(JsValue::from_int(compare_strings_with_key(&key, a, b)));
+            return Ok(JsValue::from_int(col.compare_str(a, b)));
         }
     }
     let data = build_collator_data(vm, locales, options)?;
@@ -5000,7 +4759,11 @@ fn build_collator_data(vm: &mut Vm, locales: JsValue, opts: JsValue) -> EcmaResu
     let is_supported_col = |s: &str| {
         matches!(
             (loc.language.as_str(), s),
-            (_, "eor" | "emoji") | ("de", "phonebk") | ("zh", "pinyin") | ("si" | "th", "dict")
+            (_, "eor" | "emoji")
+                | ("de", "phonebk")
+                | ("es", "trad")
+                | ("zh", "pinyin")
+                | ("si" | "th", "dict")
         )
     };
     let loc_col_valid = loc
@@ -5068,14 +4831,55 @@ fn build_collator_data(vm: &mut Vm, locales: JsValue, opts: JsValue) -> EcmaResu
             "false".to_owned()
         }
     };
+    let locale_tag = loc.to_tag();
+    let mut prefs = match IcuLocale::try_from_str(&locale_tag) {
+        Ok(icu_loc) => CollatorPreferences::from(&icu_loc),
+        Err(_) => CollatorPreferences::default(),
+    };
+    if usage == "search" && collation == "default" {
+        prefs.collation_type = Some(CollationType::Search);
+    } else if collation != "default" {
+        prefs.collation_type = collation_type_from_str(&collation);
+    }
+    prefs.case_first = Some(match case_first.as_str() {
+        "upper" => CollationCaseFirst::Upper,
+        "lower" => CollationCaseFirst::Lower,
+        _ => CollationCaseFirst::False,
+    });
+    prefs.numeric_ordering = Some(if numeric {
+        CollationNumericOrdering::True
+    } else {
+        CollationNumericOrdering::False
+    });
+    let (strength, case_level) = match sensitivity.as_str() {
+        "base" => (Strength::Primary, CaseLevel::Off),
+        "accent" => (Strength::Secondary, CaseLevel::Off),
+        "case" => (Strength::Primary, CaseLevel::On),
+        _ => (Strength::Tertiary, CaseLevel::Off),
+    };
+    let mut options = CollatorOptions::default();
+    options.strength = Some(strength);
+    options.case_level = Some(case_level);
+    options.alternate_handling = Some(if ignore_punctuation {
+        AlternateHandling::Shifted
+    } else {
+        AlternateHandling::NonIgnorable
+    });
+    let ascii_fast_ok = !numeric
+        && !ignore_punctuation
+        && usage != "search"
+        && matches!(collation.as_str(), "default" | "standard")
+        && matches!(loc.language.as_str(), "" | "und" | "en");
+    let collator = Arc::new(CachedCollator::new(prefs, options, ascii_fast_ok));
     Ok(CollatorData {
-        locale: loc.to_tag(),
+        locale: locale_tag,
         usage,
         sensitivity,
         numeric,
         ignore_punctuation,
         collation,
         case_first,
+        collator,
         bound_compare: None,
     })
 }

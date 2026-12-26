@@ -25,6 +25,8 @@ jit = [
 
 [dependencies]
 regexr = { version = "0.6", git = "https://github.com/ml-rust/regexr", rev = "af8e0b1b99042cc07cdfa4b5324ff9ee7eec9b68", features = ["jit"] }
+icu_collator = "2.1"
+icu_locale_core = "2.1"
 cranelift-codegen = { version = "0.137.4", optional = true }
 cranelift-frontend = { version = "0.137.4", optional = true }
 target-lexicon = { version = "0.13.5", optional = true }
