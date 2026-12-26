@@ -12418,6 +12418,37 @@ fn emit_direct_call_sequence_ext(
         target_ptr,
         offset_of!(DirectCallTarget, runs) as i32,
     );
+    let run_limit = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        target_ptr,
+        offset_of!(DirectCallTarget, run_limit) as i32,
+    );
+    let hit_run_limit = builder.ins().icmp(IntCC::Equal, next_runs, run_limit);
+    let report_hot_blk = builder.create_block();
+    builder.set_cold_block(report_hot_blk);
+    let after_runs_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(hit_run_limit, report_hot_blk, &[], after_runs_blk, &[]);
+    builder.switch_to_block(report_hot_blk);
+    builder.seal_block(report_hot_blk);
+    // `jit_report_direct_call_hot` never allocates, GCs, throws, or mutates `ctx` / regs;
+    // reuse `barrier_cell` signature `(*mut JitContext, u32) -> ()`.
+    let report_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, report_direct_call_hot));
+    let hot_proto_id = if let Some(target_proto_id) = expected_proto_id {
+        builder.ins().iconst(types::I32, i64::from(target_proto_id))
+    } else {
+        actual_proto_id
+    };
+    builder.ins().call_indirect(
+        state.sigs.barrier_cell,
+        report_fn,
+        &[state.ctx_ptr, hot_proto_id],
+    );
+    builder.ins().jump(after_runs_blk, &[]);
+    builder.switch_to_block(after_runs_blk);
+    builder.seal_block(after_runs_blk);
 
     let call_inst =
         builder

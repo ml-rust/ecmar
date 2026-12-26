@@ -309,6 +309,7 @@ mod x86_64_impl {
     const OFF_DT_HAS_REST: i32 = offset_of!(DirectCallTarget, has_rest) as i32;
     const OFF_DT_USES_NEW_TARGET: i32 = offset_of!(DirectCallTarget, uses_new_target) as i32;
     const OFF_DT_RUNS: i32 = offset_of!(DirectCallTarget, runs) as i32;
+    const OFF_DT_RUN_LIMIT: i32 = offset_of!(DirectCallTarget, run_limit) as i32;
     const OFF_DT_GLOBAL_ICS_PTR: i32 = offset_of!(DirectCallTarget, global_ics_ptr) as i32;
     const OFF_DT_GLOBAL_ICS_LEN: i32 = offset_of!(DirectCallTarget, global_ics_len) as i32;
 
@@ -369,6 +370,7 @@ mod x86_64_impl {
     const OFF_CALL_HOST_METHOD: i32 = offset_of!(JitHelpers, call_host_method) as i32;
     const OFF_CALL_FAST_HOST: i32 = offset_of!(JitHelpers, call_fast_host) as i32;
     const OFF_RELEASE_FRAME_EXTRAS: i32 = offset_of!(JitHelpers, release_frame_extras) as i32;
+    const OFF_H_REPORT_DIRECT_CALL_HOT: i32 = offset_of!(JitHelpers, report_direct_call_hot) as i32;
     const OFF_RESUME_CHILD_IN_PLACE: i32 = offset_of!(JitHelpers, resume_child_in_place) as i32;
     const OFF_TYPEOF_VAL: i32 = offset_of!(JitHelpers, typeof_val) as i32;
     const OFF_NEW_OBJECT: i32 = offset_of!(JitHelpers, new_object) as i32;
@@ -930,6 +932,27 @@ mod x86_64_impl {
         a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_RUNS);
         a.add_ri32(Reg::Rax, 1);
         a.mov_mr32(Reg::R10, OFF_DT_RUNS, Reg::Rax);
+        a.mov_rm32(Reg::R11, Reg::R10, OFF_DT_RUN_LIMIT);
+        a.cmp_rr32(Reg::Rax, Reg::R11);
+        let j_skip_hot_report = a.jcc_rel32(Cond::Ne);
+        // Cold path: report hot direct call; helper never allocates, GCs, throws, or touches regs.
+        // `rsp` is 16-byte aligned here (4 pushes = 32 bytes preserves alignment).
+        // Save live caller-saved regs: `rcx` (args_ptr), `rdx` (this_bits), `r8` (argc), `r10` (target_ptr).
+        a.push(Reg::Rcx);
+        a.push(Reg::Rdx);
+        a.push(Reg::R8);
+        a.push(Reg::R10);
+        a.mov_rm32(Reg::Rsi, Reg::Rdi, ARENA_HDR_SHAPE);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, OFF_H_REPORT_DIRECT_CALL_HOT);
+        a.call_r(Reg::Rax);
+        a.pop(Reg::R10);
+        a.pop(Reg::R8);
+        a.pop(Reg::Rdx);
+        a.pop(Reg::Rcx);
+        let skip_hot_report_pos = a.pos();
+        a.patch_rel32(j_skip_hot_report, skip_hot_report_pos);
 
         // Decrement fuel and update callee fields in `ctx`.
         a.sub_ri64(FUEL, 1);

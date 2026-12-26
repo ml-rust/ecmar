@@ -2096,6 +2096,9 @@ pub struct Vm {
     /// Flat O(1) table of direct native-to-native call descriptors indexed by `proto_id`.
     #[cfg(feature = "jit")]
     pub(crate) jit_direct_targets: Vec<crate::jit::runtime::DirectCallTarget>,
+    /// Prototypes whose direct-call run counter crossed `run_limit` and await promotion processing.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_direct_promote_queue: Vec<u32>,
     /// Retired native JIT code objects kept alive until no direct JIT frames remain on the stack.
     #[cfg(feature = "jit")]
     pub(crate) jit_retired_code: Vec<std::sync::Arc<crate::jit::CompiledNativeFn>>,
@@ -2528,6 +2531,8 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_direct_targets: Vec::new(),
             #[cfg(feature = "jit")]
+            jit_direct_promote_queue: Vec::new(),
+            #[cfg(feature = "jit")]
             jit_retired_code: Vec::new(),
             #[cfg(feature = "jit")]
             jit_ctx: None,
@@ -2663,6 +2668,7 @@ impl Vm {
                     self.osr_boxed_cache.clear();
                 }
                 self.jit_direct_targets.clear();
+                self.jit_direct_promote_queue.clear();
             }
         }
         #[cfg(not(feature = "jit"))]
@@ -7682,11 +7688,13 @@ impl Vm {
             self.jit_direct_targets
                 .resize_with(idx + 1, DirectCallTarget::default);
         }
-        let Some(slot) = self.jit_direct_targets.get_mut(idx) else {
+        let Some(prev_runs) = self.jit_direct_targets.get(idx).map(|s| s.runs) else {
             return;
         };
         let Some(proto) = self.protos.get(idx) else {
-            *slot = DirectCallTarget::default();
+            if let Some(slot) = self.jit_direct_targets.get_mut(idx) {
+                *slot = DirectCallTarget::default();
+            }
             return;
         };
         // A direct call pushes a plain `FRAME_JIT` record: no `arguments` object,
@@ -7742,29 +7750,48 @@ impl Vm {
             .proto_global_ic
             .get(idx)
             .map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len()));
-        let prev_runs = slot.runs;
-        *slot = DirectCallTarget {
-            fn_ptr,
-            construct_fn_ptr,
-            reg_count: u32::from(proto.reg_count),
-            param_count: u32::from(proto.param_count),
-            is_strict: u32::from(proto.is_strict || proto.is_arrow),
-            has_rest: u32::from(proto.has_rest)
-                | if (proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0 {
-                    crate::jit::runtime::DT_FLAG_UNESCAPED_ARGS
-                } else {
-                    0
-                }
-                | if jit_entry.is_some_and(|e| e.tier == JitCodeTier::Baseline) {
-                    crate::jit::runtime::DT_FLAG_IS_BASELINE
-                } else {
-                    0
-                },
-            uses_new_target: u32::from(has_new_target || has_super_call),
-            runs: prev_runs,
-            global_ics_ptr,
-            global_ics_len,
+        let reg_count = u32::from(proto.reg_count);
+        let param_count = u32::from(proto.param_count);
+        let is_strict = u32::from(proto.is_strict || proto.is_arrow);
+        let has_rest = u32::from(proto.has_rest)
+            | if (proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0 {
+                crate::jit::runtime::DT_FLAG_UNESCAPED_ARGS
+            } else {
+                0
+            }
+            | if jit_entry.is_some_and(|e| e.tier == JitCodeTier::Baseline) {
+                crate::jit::runtime::DT_FLAG_IS_BASELINE
+            } else {
+                0
+            };
+        let run_limit = if let Some(e) = jit_entry
+            && !e.disabled
+            && !e.optimized
+            && e.tier == JitCodeTier::Baseline
+            && (self.sync_jit || !e.bg_pending)
+        {
+            let threshold =
+                self.baseline_tier_up_threshold(proto_id, proto.has_loop, proto.code.len());
+            let remaining = threshold.saturating_sub(e.fast_execs);
+            prev_runs.saturating_add(remaining.max(1)).min(u32::MAX - 1)
+        } else {
+            u32::MAX
         };
+        if let Some(slot) = self.jit_direct_targets.get_mut(idx) {
+            *slot = DirectCallTarget {
+                fn_ptr,
+                construct_fn_ptr,
+                reg_count,
+                param_count,
+                is_strict,
+                has_rest,
+                uses_new_target: u32::from(has_new_target || has_super_call),
+                runs: prev_runs,
+                run_limit,
+                global_ics_ptr,
+                global_ics_len,
+            };
+        }
     }
 
     /// Signals and clears a per-job background compile cancel token, if present.
@@ -7778,12 +7805,78 @@ impl Vm {
         }
     }
 
+    /// Records that `proto_id` crossed its direct-call `run_limit` threshold.
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_hot_direct_call(&mut self, proto_id: u32) {
+        if let Some(slot) = self.jit_direct_targets.get_mut(proto_id as usize) {
+            slot.run_limit = u32::MAX;
+        }
+        self.jit_direct_promote_queue.push(proto_id);
+    }
+
+    /// Drains `jit_direct_promote_queue`, folds `DirectCallTarget::runs` into
+    /// `JitTableEntry::fast_execs` for queued hot prototypes, triggers Tier-2
+    /// promotion when ready, and refreshes `run_limit`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn flush_hot_direct_call_runs(&mut self) {
+        if self.jit_direct_promote_queue.is_empty() {
+            return;
+        }
+        let queue = std::mem::take(&mut self.jit_direct_promote_queue);
+        for pid in queue {
+            let idx = pid as usize;
+            let Some(slot) = self.jit_direct_targets.get_mut(idx) else {
+                continue;
+            };
+            let direct_runs = std::mem::take(&mut slot.runs);
+            let mut fast_execs = 0u32;
+            let mut check_promote = false;
+            if let Some(Some(entry)) = self.jit_table.get_mut(idx) {
+                entry.fast_execs = entry.fast_execs.saturating_add(direct_runs);
+                fast_execs = entry.fast_execs;
+                check_promote = !entry.disabled
+                    && !entry.optimized
+                    && entry.tier == JitCodeTier::Baseline
+                    && (self.sync_jit || !entry.bg_pending);
+            }
+            if direct_runs > 0
+                && self.jit_stats_enabled
+                && let Some(d) = self.jit_detail_stats.as_deref_mut()
+            {
+                d.record_fn_runs(pid, u64::from(direct_runs));
+            }
+            if check_promote {
+                let (has_loop, code_len) = self
+                    .protos
+                    .get(idx)
+                    .map_or((false, 0), |p| (p.has_loop, p.code.len()));
+                if self.baseline_tier_up_ready(pid, has_loop, code_len, fast_execs) {
+                    self.maybe_compile_native_jit(pid);
+                }
+                let still_eligible = self
+                    .jit_table
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| {
+                        !e.disabled
+                            && !e.optimized
+                            && e.tier == JitCodeTier::Baseline
+                            && (self.sync_jit || !e.bg_pending)
+                    });
+                if still_eligible {
+                    self.update_direct_call_target(pid);
+                }
+            }
+        }
+    }
+
     /// Folds accumulated `DirectCallTarget::runs` into `JitTableEntry::fast_execs`,
     /// updates detailed `JITSTATS` telemetry, and triggers Tier-2 promotion for
     /// eligible Baseline-compiled functions whose direct-call run count crossed
     /// the tier-up threshold.
     #[cfg(feature = "jit")]
     pub(crate) fn flush_direct_call_runs(&mut self) {
+        self.jit_direct_promote_queue.clear();
         let len = self.jit_direct_targets.len().min(self.jit_table.len());
         let mut promote = Vec::new();
         for pid in 0..len {
@@ -7808,7 +7901,13 @@ impl Vm {
                     .map_or((false, 0), |p| (p.has_loop, p.code.len()));
                 if self.baseline_tier_up_ready(pid as u32, has_loop, code_len, fast_execs) {
                     promote.push(pid as u32);
+                } else {
+                    let threshold = self.baseline_tier_up_threshold(pid as u32, has_loop, code_len);
+                    let remaining = threshold.saturating_sub(fast_execs);
+                    self.jit_direct_targets[pid].run_limit = remaining.clamp(1, u32::MAX - 1);
                 }
+            } else {
+                self.jit_direct_targets[pid].run_limit = u32::MAX;
             }
             if self.jit_stats_enabled
                 && let Some(d) = self.jit_detail_stats.as_deref_mut()
@@ -7818,6 +7917,19 @@ impl Vm {
         }
         for pid in promote {
             self.maybe_compile_native_jit(pid);
+            let still_eligible = self
+                .jit_table
+                .get(pid as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| {
+                    !e.disabled
+                        && !e.optimized
+                        && e.tier == JitCodeTier::Baseline
+                        && (self.sync_jit || !e.bg_pending)
+                });
+            if still_eligible {
+                self.update_direct_call_target(pid);
+            }
         }
     }
 
@@ -7971,12 +8083,14 @@ impl Vm {
         Some(popped)
     }
 
-    /// Rewinds [`Vm::reg_top`] after a pop and releases memory when the stack empties.
+    /// Rewinds [`Vm::reg_top`] after a pop, keeping initialized register headroom between entries.
     #[inline]
     fn after_frame_pop(&mut self, reg_base: usize) {
         self.reg_top = reg_base;
         if self.reg_top == 0 && self.frames.is_empty() {
-            self.reg_stack.clear();
+            if self.reg_stack.len() > 8192 {
+                self.reg_stack.truncate(8192);
+            }
             #[cfg(feature = "jit")]
             self.jit_retired_code.clear();
         }
@@ -10590,6 +10704,8 @@ impl Vm {
     pub(crate) fn collect_garbage_with_reason(&mut self, reason: GcReason) -> usize {
         self.bump_global_struct_epoch();
         self.record_gc_reason(reason);
+        #[cfg(feature = "jit")]
+        self.flush_direct_call_runs();
         let start = std::time::Instant::now();
         self.sync_and_clear_fast_array_iters();
         self.atom_str_cache.clear();
@@ -11344,7 +11460,9 @@ impl Vm {
     /// Runs a GC safepoint, collecting if needed and enforcing `max_heap_bytes`.
     pub(crate) fn gc_safepoint(&mut self) -> EcmaResult<()> {
         #[cfg(feature = "jit")]
-        self.flush_direct_call_runs();
+        if !self.jit_direct_promote_queue.is_empty() {
+            self.flush_hot_direct_call_runs();
+        }
         #[cfg(feature = "jit")]
         if !self.reclaiming_code
             && (self.code_reclaim_first_full_pending
@@ -13152,10 +13270,7 @@ mod tests {
         )?;
         // grow(0) = 19; each step adds (n + 19). sum(1..=30) = 465; 30 * 19 = 570; + 19 = 1054.
         assert_eq!(val.as_number(), Some(1_054.0));
-        assert!(
-            realm.vm().reg_stack.is_empty(),
-            "reg_stack must be empty after unwind"
-        );
+        assert_eq!(realm.vm().reg_top, 0, "reg_top must be zero after unwind");
         assert!(
             realm.vm().reg_stack.capacity() > 8,
             "expected reg_stack to reallocate past initial 8 capacity"
@@ -13208,7 +13323,7 @@ mod tests {
         let gen_val = realm.eval("genResult")?;
         assert_eq!(realm.vm().format_value(gen_val), "36:55:12358:true:true");
         assert_eq!(realm.eval("asyncResult")?.as_number(), Some(13_485.0));
-        assert!(realm.vm().reg_stack.is_empty());
+        assert_eq!(realm.vm().reg_top, 0);
         Ok(())
     }
 

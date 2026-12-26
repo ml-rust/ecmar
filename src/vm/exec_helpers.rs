@@ -7161,7 +7161,7 @@ impl Vm {
     #[cfg(feature = "jit")]
     pub(crate) const BASELINE_LOOP_TIER_UP_WORK: u32 = 256;
 
-    #[cfg(feature = "jit")]
+    #[cfg(all(test, feature = "jit"))]
     #[inline]
     pub(crate) fn is_baseline_loop_tier_up_ready(
         sync_jit: bool,
@@ -7179,6 +7179,36 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    pub(super) fn baseline_tier_up_threshold(
+        &self,
+        proto_id: u32,
+        has_loop: bool,
+        code_len: usize,
+    ) -> u32 {
+        if has_loop {
+            let work = self
+                .proto_backedge_work(proto_id)
+                .max(self.protos.get(proto_id as usize).map_or(0, |p| p.hotness));
+            if self.sync_jit {
+                let by_calls = Self::tier_up_threshold(true, false);
+                let by_work = Self::BASELINE_LOOP_TIER_UP_WORK.saturating_sub(work).max(2);
+                by_calls.min(by_work)
+            } else {
+                Self::BASELINE_LOOP_TIER_UP_WORK
+                    .saturating_sub(work)
+                    .max(Self::BASELINE_LOOP_TIER_UP_MIN_CALLS)
+            }
+        } else if self.sync_jit {
+            self.jit_loop_free_threshold.max(64)
+        } else if self.hot_threshold >= 8 {
+            let roi_calls = ((code_len as u32).saturating_mul(12)).max(600);
+            self.loop_free_work_call_threshold(code_len).max(roi_calls)
+        } else {
+            self.loop_free_work_call_threshold(code_len)
+        }
+    }
+
+    #[cfg(feature = "jit")]
     pub(super) fn baseline_tier_up_ready(
         &self,
         proto_id: u32,
@@ -7186,19 +7216,7 @@ impl Vm {
         code_len: usize,
         fast_execs: u32,
     ) -> bool {
-        if has_loop {
-            let work = self
-                .proto_backedge_work(proto_id)
-                .max(self.protos.get(proto_id as usize).map_or(0, |p| p.hotness));
-            Self::is_baseline_loop_tier_up_ready(self.sync_jit, fast_execs, work)
-        } else if self.sync_jit {
-            fast_execs >= self.jit_loop_free_threshold.max(64)
-        } else if self.hot_threshold >= 8 {
-            let roi_calls = ((code_len as u32).saturating_mul(12)).max(600);
-            fast_execs >= self.loop_free_work_call_threshold(code_len).max(roi_calls)
-        } else {
-            fast_execs >= self.loop_free_work_call_threshold(code_len)
-        }
+        fast_execs >= self.baseline_tier_up_threshold(proto_id, has_loop, code_len)
     }
 
     #[cfg(feature = "jit")]
@@ -8357,8 +8375,8 @@ impl Vm {
                 }
             }
         }
-        if !has_saved {
-            self.flush_direct_call_runs();
+        if !has_saved && !self.jit_direct_promote_queue.is_empty() {
+            self.flush_hot_direct_call_runs();
         }
         (
             fuel,

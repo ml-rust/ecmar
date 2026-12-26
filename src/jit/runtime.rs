@@ -39,8 +39,9 @@ pub struct DirectCallTarget {
     /// `1` if the callee references `new.target` (`CALL_FLAG_USES_NEW_TARGET`).
     pub uses_new_target: u32,
     /// Number of direct native-to-native calls entered through this target since last flush.
-    /// Fills existing 4-byte padding on 64-bit targets (zero size increase).
     pub runs: u32,
+    /// `runs` threshold at which native code calls `jit_report_direct_call_hot` (`u32::MAX` = disabled).
+    pub run_limit: u32,
     /// Base pointer to `Vm::proto_global_ic[proto_id]`.
     pub global_ics_ptr: *const GlobalIcSlot,
     /// Number of entries in `global_ics_ptr`.
@@ -59,6 +60,7 @@ impl Default for DirectCallTarget {
             has_rest: 0,
             uses_new_target: 0,
             runs: 0,
+            run_limit: u32::MAX,
             global_ics_ptr: std::ptr::null(),
             global_ics_len: 0,
         }
@@ -514,6 +516,9 @@ pub struct JitHelpers {
     pub resume_child_in_place: extern "C" fn(*mut JitContext, i32, u32, usize, u32, u64) -> u64,
     /// Releases any pooled `FrameExtras` attached to a direct-called frame on return.
     pub release_frame_extras: extern "C" fn(*mut JitContext, usize),
+    /// Reports that a direct-call target reached `DirectCallTarget::run_limit`.
+    /// Never allocates, triggers GC, throws, or mutates `ctx` / register state.
+    pub report_direct_call_hot: extern "C" fn(*mut JitContext, u32),
     /// Pushes one value onto a plain dense array without pushing a frame.
     pub array_push_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Pops one value from a plain dense array without pushing a frame.
@@ -654,6 +659,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     to_int32: jit_to_int32,
     resume_child_in_place: jit_resume_child_in_place,
     release_frame_extras: jit_release_frame_extras,
+    report_direct_call_hot: jit_report_direct_call_hot,
     array_push_one: jit_array_push_one,
     array_pop: jit_array_pop,
     object_assign_one: jit_object_assign_one,
@@ -4672,6 +4678,23 @@ pub extern "C" fn jit_release_frame_extras(ctx: *mut JitContext, frame_idx: usiz
     // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous call.
     let vm = unsafe { &mut *vm_ptr };
     vm.frames.release_extras_at(frame_idx);
+}
+
+/// Reports that a direct native-to-native call target reached its `run_limit` threshold.
+///
+/// Never allocates, triggers GC, throws, or mutates `ctx` / register state.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_report_direct_call_hot(ctx: *mut JitContext, proto_id: u32) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` and `ctx.vm` are live for the duration of the JIT call.
+    unsafe {
+        let vm_ptr = (*ctx).vm;
+        if !vm_ptr.is_null() {
+            (*vm_ptr).record_hot_direct_call(proto_id);
+        }
+    }
 }
 
 /// Fast path for `Array.prototype.push(value)` on a plain mutable array.
