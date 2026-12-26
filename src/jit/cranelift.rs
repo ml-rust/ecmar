@@ -1298,6 +1298,8 @@ struct HelperSigs {
     host_collection_get_index: SigRef,
     host_collection_length: SigRef,
     host_collection_get_named: SigRef,
+    i32_to_str: SigRef,
+    is_string_ctor: SigRef,
     #[cfg(feature = "ic-check")]
     ic_check_prop_hit: SigRef,
     #[cfg(feature = "ic-check")]
@@ -1545,6 +1547,8 @@ impl HelperSigs {
                 &[ptr_ty, types::I64, types::I32, types::I32],
                 types::I64,
             )),
+            i32_to_str: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
+            is_string_ctor: builder.import_signature(mk(&[ptr_ty, types::I64], types::I32)),
             context_op: builder.import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I32)),
             make_closure: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             load_new_target: builder.import_signature(mk(&[ptr_ty], types::I64)),
@@ -19737,18 +19741,230 @@ fn emit_call(
         return Some(false);
     }
 
+    let is_global_string_call = this_reg.is_none() && argc == 1 && {
+        let start = (pc as usize).saturating_sub(16);
+        let mut found = false;
+        for &prev_op in state.proto.code[start..pc as usize].iter().rev() {
+            if let OpCode::GetGlobal {
+                dst: g_dst,
+                name_idx,
+                ..
+            } = prev_op
+                && g_dst == callee
+            {
+                found =
+                    state.proto.constants.get(name_idx as usize).is_some_and(
+                        |c| matches!(c, Constant::String(s) if s.as_ref() == "String"),
+                    );
+                break;
+            }
+            if matches!(
+                prev_op,
+                OpCode::Move { dst, .. }
+                    | OpCode::LoadConst { dst, .. }
+                    | OpCode::GetPropIc { dst, .. }
+                    | OpCode::GetGlobal { dst, .. }
+                    | OpCode::GetIndex { dst, .. }
+                    | OpCode::Call { dst, .. }
+                    | OpCode::CallMethod { dst, .. }
+                    | OpCode::MakeClosure { dst, .. }
+                    if dst == callee
+            ) {
+                break;
+            }
+        }
+        found
+    };
+    if is_global_string_call {
+        let fast_blk = builder.create_block();
+        let is_str_blk = builder.create_block();
+        let check_int_blk = builder.create_block();
+        let int_blk = builder.create_block();
+        let slow_blk = builder.create_block();
+        let done_blk = builder.create_block();
+
+        let is_str_ctor_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, is_string_ctor));
+        let is_ctor_inst = builder.ins().call_indirect(
+            state.sigs.is_string_ctor,
+            is_str_ctor_fn,
+            &[state.ctx_ptr, callee_v],
+        );
+        let is_ctor_res = *builder.inst_results(is_ctor_inst).first()?;
+        let is_ctor = builder.ins().icmp_imm_s(IntCC::NotEqual, is_ctor_res, 0);
+        builder.ins().brif(is_ctor, fast_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(fast_blk);
+        let arg0 = arg_vals[0];
+        let prefix = builder.ins().ushr_imm_s(arg0, 32);
+        let is_str = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
+        builder
+            .ins()
+            .brif(is_str, is_str_blk, &[], check_int_blk, &[]);
+
+        builder.switch_to_block(is_str_blk);
+        builder.def_var(state.tmp_i64, arg0);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(check_int_blk);
+        let masked = builder.ins().band_imm_s(arg0, TAG_PREFIX_MASK);
+        let is_int = builder.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+        builder.ins().brif(is_int, int_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(int_blk);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let arg_i32 = builder.ins().ireduce(types::I32, arg0);
+        let i32_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, i32_to_str));
+        let i32_inst =
+            builder
+                .ins()
+                .call_indirect(state.sigs.i32_to_str, i32_fn, &[state.ctx_ptr, arg_i32]);
+        let str_ret = *builder.inst_results(i32_inst).first()?;
+        state.reload_fuel(builder);
+        state.check_helper_error_flushed(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.def_var(state.tmp_i64, str_ret);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(slow_blk);
+        let slot = state.args_slot?;
+        let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+        builder.ins().store(MemFlagsData::trusted(), arg0, ptr, 0);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let argc_v = builder.ins().iconst(types::I32, 1);
+        let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+        let inst = builder.ins().call_indirect(
+            state.sigs.call,
+            fn_ptr,
+            &[state.ctx_ptr, callee_v, this_v, ptr, argc_v, call_ic_idx_v],
+        );
+        let slow_ret = *builder.inst_results(inst).first()?;
+        state.reload_fuel(builder);
+        state.check_helper_error_flushed(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        builder.def_var(state.tmp_i64, slow_ret);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(done_blk);
+        let final_ret = builder.use_var(state.tmp_i64);
+        state.write_reg(builder, dst, final_ret, pc + 1)?;
+        return Some(false);
+    }
+
+    let call_target = state
+        .proto
+        .call_ics
+        .get(call_ic_idx as usize)
+        .map(|ic| ic.target);
     let is_host_target = matches!(
-        state
-            .proto
-            .call_ics
-            .get(call_ic_idx as usize)
-            .map(|ic| ic.target),
+        call_target,
         Some(crate::ic::CallTarget::HostMethod { .. } | crate::ic::CallTarget::FastHost { .. })
     );
+    let method_name: Option<&str> = if this_reg.is_some() {
+        let start = (pc as usize).saturating_sub(16);
+        let mut found = None;
+        for &prev_op in state.proto.code[start..pc as usize].iter().rev() {
+            if let OpCode::GetPropIc {
+                dst: p_dst,
+                name_idx,
+                ..
+            } = prev_op
+                && p_dst == callee
+            {
+                found = state
+                    .proto
+                    .constants
+                    .get(name_idx as usize)
+                    .and_then(|c| match c {
+                        Constant::String(s) => Some(s.as_ref()),
+                        _ => None,
+                    });
+                break;
+            }
+            if matches!(
+                prev_op,
+                OpCode::Move { dst, .. }
+                    | OpCode::LoadConst { dst, .. }
+                    | OpCode::GetPropIc { dst, .. }
+                    | OpCode::GetGlobal { dst, .. }
+                    | OpCode::GetIndex { dst, .. }
+                    | OpCode::Call { dst, .. }
+                    | OpCode::CallMethod { dst, .. }
+                    | OpCode::MakeClosure { dst, .. }
+                    if dst == callee
+            ) {
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+    let is_uninit_non_call_apply =
+        matches!(call_target, Some(crate::ic::CallTarget::Uninitialized))
+            && state.optimize
+            && !matches!(method_name, Some("call" | "apply"));
+    let is_native_or_bound_target = matches!(
+        call_target,
+        Some(crate::ic::CallTarget::NativeBuiltin { .. } | crate::ic::CallTarget::BoundFn { .. })
+    ) || is_uninit_non_call_apply;
+    if is_native_or_bound_target {
+        // Unhandled NativeBuiltin or BoundFn target: jump straight to `jit_call`
+        // without emitting any dead JS direct-call / `fn.call` / `fn.apply` blocks.
+        let args_ptr = if argc > 0 {
+            let slot = state.args_slot?;
+            let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+            for (i, &arg_v) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), arg_v, ptr, (i * 8) as i32);
+            }
+            ptr
+        } else {
+            builder.ins().iconst(state.ptr_ty, 0)
+        };
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+        let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+        let inst = builder.ins().call_indirect(
+            state.sigs.call,
+            fn_ptr,
+            &[
+                state.ctx_ptr,
+                callee_v,
+                this_v,
+                args_ptr,
+                argc_v,
+                call_ic_idx_v,
+            ],
+        );
+        let slow_ret = *builder.inst_results(inst).first()?;
+        state.reload_fuel(builder);
+        state.check_helper_error_flushed(builder, pc + 1);
+        state.reload_fast_meta(builder);
+        state.write_reg(builder, dst, slow_ret, pc + 1)?;
+        return Some(false);
+    }
     if !is_host_target {
         let slow_blk = builder.create_block();
         let done_blk = builder.create_block();
-        if this_reg.is_some() && expected_proto_id.is_none() && argc >= 1 {
+        let emit_fn_call = this_reg.is_some()
+            && expected_proto_id.is_none()
+            && argc >= 1
+            && matches!(method_name, None | Some("call" | "apply"))
+            && matches!(
+                call_target,
+                None | Some(
+                    crate::ic::CallTarget::Uninitialized | crate::ic::CallTarget::Polymorphic
+                )
+            );
+        if emit_fn_call {
             // Fast path for `f.call(thisArg, ...args)` and `f.apply(thisArg, arr)`
             // when the callee is the built-in `Function.prototype.call`/`apply`.
             let try_direct_blk = builder.create_block();

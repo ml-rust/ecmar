@@ -583,6 +583,10 @@ pub struct JitHelpers {
     pub host_collection_length: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Reads a named property directly from a `HostCollection`.
     pub host_collection_get_named: extern "C" fn(*mut JitContext, u64, u32, u32) -> u64,
+    /// Formats an `i32` into a stack buffer and allocates an inline ASCII JS string.
+    pub i32_to_str: extern "C" fn(*mut JitContext, i32) -> u64,
+    /// Returns `1` if `callee_bits` is the active realm's built-in `String` constructor.
+    pub is_string_ctor: extern "C" fn(*mut JitContext, u64) -> i32,
     /// Verifies a JIT/Baseline property IC hit against the uncached lookup.
     #[cfg(feature = "ic-check")]
     pub ic_check_prop_hit: extern "C" fn(*mut JitContext, u64, u32, u32, u32, u64, u32),
@@ -678,6 +682,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     host_collection_get_index: jit_host_collection_get_index,
     host_collection_length: jit_host_collection_length,
     host_collection_get_named: jit_host_collection_get_named,
+    i32_to_str: jit_i32_to_str,
+    is_string_ctor: jit_is_string_ctor,
     #[cfg(feature = "ic-check")]
     ic_check_prop_hit: jit_ic_check_prop_hit,
     #[cfg(feature = "ic-check")]
@@ -2717,6 +2723,81 @@ pub(crate) fn lookup_hc_named_ic(proto_key: usize, ic_idx: u16) -> Option<HcName
         }
         Some(entry.clone())
     })
+}
+
+/// Formats an `i32` into a stack buffer and allocates an inline ASCII JS string
+/// without allocating a Rust `String`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_i32_to_str(ctx: *mut JitContext, n: i32) -> u64 {
+    if ctx.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    record_rt_call_ctx(ctx, "jit_i32_to_str");
+    // SAFETY: `ctx` and `(*ctx).vm` stay live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return JsValue::undefined().to_bits();
+    }
+    // SAFETY: the JIT never holds a Rust reference to `Vm` across a helper call.
+    let vm = unsafe { &mut *vm_ptr };
+    let mut buf = [0u8; 12];
+    let mut i = buf.len();
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    if v == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while v > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        if neg {
+            i -= 1;
+            buf[i] = b'-';
+        }
+    }
+    match vm.heap.alloc_inline_ascii(&buf[i..]) {
+        Ok(h) => JsValue::from_handle(h).to_bits(),
+        Err(err) => {
+            // SAFETY: `ctx` remains valid after the allocation call.
+            unsafe {
+                (*ctx).pending_error = Some(err);
+            }
+            JsValue::undefined().to_bits()
+        }
+    }
+}
+
+/// Returns `1` if `callee_bits` is the active realm's built-in `String` constructor.
+/// Leaf helper: never allocates, GCs, or throws.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_is_string_ctor(ctx: *mut JitContext, callee_bits: u64) -> i32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` stay live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: the JIT never holds a Rust reference to `Vm` across a helper call.
+    let vm = unsafe { &*vm_ptr };
+    let Some(h) = JsValue::from_bits(callee_bits).as_handle() else {
+        return 0;
+    };
+    if h.kind() != HeapKind::NativeFn {
+        return 0;
+    }
+    let Some(id) = vm.heap.native_fn(h) else {
+        return 0;
+    };
+    i32::from(matches!(
+        vm.natives.get(id.0 as usize),
+        Some(NativeCallable::BuiltinCtor { prototype, .. })
+            if Some(*prototype) == vm.cur_realm.string_proto
+    ))
 }
 
 /// Reads a named property directly from a `HostCollection` without checking `Proxy`,

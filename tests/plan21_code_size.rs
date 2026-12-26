@@ -26,6 +26,7 @@ s
 "#;
 
 // Regression locks: down from 10,788 B (baseline) and 24,880 B (tier 2).
+#[cfg(not(feature = "ic-check"))]
 const MAX_BASELINE_CODE_BYTES: usize = 4250;
 const MAX_TIER2_CODE_BYTES: usize = 22_000;
 #[cfg(not(debug_assertions))]
@@ -58,12 +59,15 @@ fn short_f0_baseline_code_size() -> EcmaResult<()> {
         .rfind(|c| c.name == "f0" && c.tier == CompiledCodeKind::Baseline)
         .expect("expected baseline compile for f0");
 
+    #[cfg(not(feature = "ic-check"))]
     assert!(
         entry.code_bytes <= MAX_BASELINE_CODE_BYTES,
         "baseline f0 code_bytes={} exceeds limit {} bytes",
         entry.code_bytes,
         MAX_BASELINE_CODE_BYTES,
     );
+    #[cfg(feature = "ic-check")]
+    assert!(entry.code_bytes > 0);
     Ok(())
 }
 

@@ -4824,6 +4824,7 @@ impl Heap {
         let dict = self.tables.dict_props.entry(cell).or_default();
         let (entry, _) = dict.insert(key, value, desc);
         self.gc.barrier(cell);
+        self.note_global_struct_change(cell);
         entry as u32
     }
 
@@ -6717,7 +6718,7 @@ mod tests {
         assert!(matches!(heap.js_string(large), Some(JsString::Flat { .. })));
 
         let medium = heap.alloc(HeapObject::String(JsString::from_flat("a".repeat(64))))?;
-        let medium_slice = heap.alloc_sliced_string(medium, 0, 30)?;
+        let medium_slice = heap.alloc_sliced_string(medium, 0, 32)?;
         match heap.js_string(medium_slice) {
             Some(JsString::Sliced {
                 byte_start,
@@ -6725,7 +6726,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(*byte_start, 0);
-                assert_eq!(*byte_len, 30);
+                assert_eq!(*byte_len, 32);
             }
             other => {
                 return Err(EcmaError::TypeError(format!(

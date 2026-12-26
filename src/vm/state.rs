@@ -12514,25 +12514,41 @@ impl Vm {
             Some(NativeCallable::Bound {
                 target, this_arg, ..
             }) => {
-                if target.to_bits() != expected_target_bits {
+                let mut cur_target = *target;
+                let mut cur_this = *this_arg;
+                let mut depth = 0usize;
+                while depth < 16
+                    && let Some(th) = cur_target.as_handle()
+                    && let Some(CellRef::NativeFn(tid)) = self.heap.cell(th)
+                    && let Some(NativeCallable::Bound {
+                        target: inner_target,
+                        this_arg: inner_this,
+                        ..
+                    }) = self.natives.get(tid.0 as usize)
+                {
+                    cur_target = *inner_target;
+                    cur_this = *inner_this;
+                    depth += 1;
+                }
+                if cur_target.to_bits() != expected_target_bits {
                     self.ic_check_abort(
                         "MISMATCH_BOUND_TARGET",
                         site,
                         "CallBound",
                         cache_kind,
                         "<bound_target>",
-                        *target,
+                        cur_target,
                         exp_target,
                     );
                 }
-                if this_arg.to_bits() != expected_this_bits {
+                if cur_this.to_bits() != expected_this_bits {
                     self.ic_check_abort(
                         "MISMATCH_BOUND_THIS",
                         site,
                         "CallBound",
                         cache_kind,
                         "<bound_this>",
-                        *this_arg,
+                        cur_this,
                         exp_this,
                     );
                 }
