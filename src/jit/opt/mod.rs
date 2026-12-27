@@ -1034,6 +1034,23 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Direct or fallback JS call (may change everything and trigger GC).
+    Call {
+        /// Callee value.
+        callee: ValId,
+        /// Receiver (`this`) value.
+        this_val: ValId,
+        /// Call arguments.
+        args: Box<[ValId]>,
+        /// Optional call IC index in the caller prototype.
+        call_ic_idx: Option<u32>,
+        /// Expected monomorphic callee prototype id from the call IC, if known.
+        expected_proto: Option<u32>,
+        /// Caller bytecode PC (for cold fallback).
+        pc: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Generic JS call (may change everything and trigger GC).
     GenericCall {
         /// Callee value.
@@ -1131,6 +1148,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
+        | Op::Call { .. }
         | Op::GenericCall { .. }
         | Op::BytecodeOp { .. } => Effects::ALL,
     }
@@ -1169,6 +1187,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
+        | Op::Call { .. }
         | Op::GenericCall { .. }
         | Op::BytecodeOp { .. }
         | Op::LoadReg { .. } => Effects::ALL,
@@ -1336,10 +1355,22 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*obj);
             f(*val);
         }
+        Op::Call {
+            callee,
+            this_val,
+            args,
+            ..
+        } => {
+            f(*callee);
+            f(*this_val);
+            for &a in args.iter() {
+                f(a);
+            }
+        }
         Op::GenericCall { callee, args, .. } => {
             f(*callee);
-            for a in args {
-                f(*a);
+            for &a in args {
+                f(a);
             }
         }
     }
@@ -1467,6 +1498,18 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::SetPropTransition { obj, val, .. } => {
             *obj = f(*obj);
             *val = f(*val);
+        }
+        Op::Call {
+            callee,
+            this_val,
+            args,
+            ..
+        } => {
+            *callee = f(*callee);
+            *this_val = f(*this_val);
+            for a in args.iter_mut() {
+                *a = f(*a);
+            }
         }
         Op::GenericCall { callee, args, .. } => {
             *callee = f(*callee);

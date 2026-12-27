@@ -20,8 +20,8 @@ use crate::heap::arena_store::{OBJ_FLAG_HOST_COLLECTION_OVERRIDE, TA_FLAG_WRITAB
 use crate::heap::{
     FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8,
     FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16,
-    FAST_META_TA_U32, FN_FLAG_DIRECT, FN_STATE_OFFSET, FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS,
-    STR_FLAG_PACKED_ASCII,
+    FAST_META_TA_U32, FN_FLAG_DIRECT, FN_STATE_BOUND_THIS, FN_STATE_OFFSET, FN_STATE_REALM_SHIFT,
+    INLINE_PROP_SLOTS, STR_FLAG_PACKED_ASCII,
 };
 use crate::ic::{GlobalIcSlot, GlobalLexCell};
 use crate::jit::cranelift::{
@@ -29,8 +29,11 @@ use crate::jit::cranelift::{
     JIT_STATUS_OK_INT,
 };
 use crate::jit::runtime::{
-    JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
+    DT_FLAG_HAS_REST, DT_FLAG_UNESCAPED_ARGS, DirectCallTarget, JitContext, JitFrame, JitHelpers,
+    SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
 };
+use crate::value::{Handle, HeapKind, JsValue};
+use crate::vm::FrameStackRaw;
 
 use super::{
     ArithOp, BitOp, BlockId, CmpKind, DomTree, LoopInfo, Op, OptGraph, PropGetEntry, Repr,
@@ -93,6 +96,7 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                     }
                 }
                 Op::BytecodeOp { .. }
+                | Op::Call { .. }
                 | Op::Copy(_)
                 | Op::CheckInt { .. }
                 | Op::CheckNumber { .. }
@@ -327,6 +331,40 @@ pub fn lower_to_cranelift(
             .push(cranelift_codegen::ir::AbiParam::new(types::I32));
         builder.import_signature(sig)
     };
+    let direct_fn_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        builder.import_signature(sig)
+    };
+    let resume_child_in_place_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        builder.import_signature(sig)
+    };
+    let release_frame_extras_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        builder.import_signature(sig)
+    };
 
     // Create entry block and load invariant fields from `JitContext`.
     let entry_cl = builder.create_block();
@@ -428,6 +466,9 @@ pub fn lower_to_cranelift(
         set_prop_transition_sig,
         exec_single_op_sig,
         is_truthy_sig,
+        direct_fn_sig,
+        resume_child_in_place_sig,
+        release_frame_extras_sig,
         values: HashMap::with_capacity(graph.next_val as usize),
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
@@ -519,6 +560,9 @@ struct LowerState<'a> {
     set_prop_transition_sig: SigRef,
     exec_single_op_sig: SigRef,
     is_truthy_sig: SigRef,
+    direct_fn_sig: SigRef,
+    resume_child_in_place_sig: SigRef,
+    release_frame_extras_sig: SigRef,
     values: HashMap<ValId, (Value, Repr)>,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
@@ -636,15 +680,39 @@ impl<'a> LowerState<'a> {
         let is_fn = builder.ins().icmp(IntCC::Equal, prefix, p_fn);
         let is_truthy_handle = builder.ins().bor(is_obj, is_arr);
         let is_truthy_handle = builder.ins().bor(is_truthy_handle, is_fn);
+        let check_str_blk = builder.create_block();
         builder.ins().brif(
             is_truthy_handle,
             done_blk,
             &[BlockArg::Value(one)],
-            slow_blk,
+            check_str_blk,
             &[],
         );
 
-        // Cold fallback for String, F64, BigInt, Symbol, NativeFn (`[[IsHTMLDDA]]`), etc.
+        // String heap handle -> len != 0 (fast inline arena header load).
+        builder.switch_to_block(check_str_blk);
+        let p_str = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+        let is_str = builder.ins().icmp(IntCC::Equal, prefix, p_str);
+        let cell_off = builder.ins().ireduce(types::I32, val);
+        let off_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+        let arena_nz = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+        let can_fast_str = builder.ins().band(is_str, off_nz);
+        let can_fast_str = builder.ins().band(can_fast_str, arena_nz);
+        let str_hit_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(can_fast_str, str_hit_blk, &[], slow_blk, &[]);
+        builder.switch_to_block(str_hit_blk);
+        let str_hdr = self.emit_arena_hdr(builder, cell_off);
+        let str_len = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), str_hdr, 12);
+        let str_truthy = builder.ins().icmp_imm_s(IntCC::NotEqual, str_len, 0);
+        builder.ins().jump(done_blk, &[BlockArg::Value(str_truthy)]);
+
+        // Cold fallback for F64, BigInt, Symbol, NativeFn (`[[IsHTMLDDA]]`), etc.
         builder.switch_to_block(slow_blk);
         let fn_ptr = builder.ins().load(
             self.ptr_ty,
@@ -954,8 +1022,13 @@ impl<'a> LowerState<'a> {
 
         let (site_idx, resume_pc) = self.record_deopt_site(frame_idx);
 
-        // Box and store every live register from the FrameState snapshot ONLY in this cold block.
-        if let Some(fs) = self.graph.frames.get(frame_idx as usize) {
+        // Box and store every live register from the outermost (caller) FrameState snapshot
+        // ONLY in this cold block. When deopting from inside an inlined callee, `resume_pc`
+        // points to the caller's call PC, so `ctx.regs_ptr` belongs to the caller frame.
+        if let Some(mut fs) = self.graph.frames.get(frame_idx as usize) {
+            while let Some(parent) = fs.caller.as_deref() {
+                fs = parent;
+            }
             let regs_ptr = builder.ins().load(
                 self.ptr_ty,
                 MemFlagsData::trusted(),
@@ -1255,6 +1328,18 @@ impl<'a> LowerState<'a> {
         frame: u32,
         result_repr: Repr,
     ) {
+        let out_v = self.emit_bytecode_op_inner(builder, pc, dst, frame);
+        let _ = result_repr;
+        self.set_val(id, out_v, Repr::Boxed);
+    }
+
+    fn emit_bytecode_op_inner(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        pc: u32,
+        dst: Option<u16>,
+        frame: u32,
+    ) -> Value {
         self.emit_frame_flush(builder, frame);
         if self.has_fuel_limit {
             self.flush_fuel(builder);
@@ -1357,7 +1442,7 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, regs_ptr) as i32,
         );
-        let out_v = if let Some(d) = dst {
+        if let Some(d) = dst {
             builder.ins().load(
                 types::I64,
                 MemFlagsData::trusted(),
@@ -1366,9 +1451,843 @@ impl<'a> LowerState<'a> {
             )
         } else {
             builder.ins().iconst(types::I64, TAG_UNDEFINED)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        id: ValId,
+        callee: ValId,
+        this_val: ValId,
+        args: &[ValId],
+        expected_proto: Option<u32>,
+        pc: u32,
+        frame: u32,
+    ) -> bool {
+        let dst = self.graph.pc_dst.get(pc as usize).copied().flatten();
+        let Some(callee_pid) = expected_proto else {
+            let out_v = self.emit_bytecode_op_inner(builder, pc, dst, frame);
+            self.set_val(id, out_v, Repr::Boxed);
+            return true;
         };
-        let _ = result_repr;
-        self.set_val(id, out_v, Repr::Boxed);
+        if args.len() > 8 {
+            let out_v = self.emit_bytecode_op_inner(builder, pc, dst, frame);
+            self.set_val(id, out_v, Repr::Boxed);
+            return true;
+        }
+        let Some((callee_raw, callee_repr)) = self.get_val(callee) else {
+            return false;
+        };
+        let Some((this_raw, this_repr)) = self.get_val(this_val) else {
+            return false;
+        };
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for &a in args {
+            let Some((av, ar)) = self.get_val(a) else {
+                return false;
+            };
+            arg_vals.push(self.box_to_i64(builder, av, ar));
+        }
+        let callee_v = self.box_to_i64(builder, callee_raw, callee_repr);
+        let this_v = self.box_to_i64(builder, this_raw, this_repr);
+
+        let slow_blk = builder.create_block();
+        builder.set_cold_block(slow_blk);
+        let done_blk = builder.create_block();
+        let result_param = builder.append_block_param(done_blk, types::I64);
+
+        // 1. Guard arena_base != 0, callee is Function handle with cell_off != 0.
+        let arena_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+        let prefix = builder.ins().ushr_imm_u(callee_v, 32);
+        let is_fn = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, prefix, FUNCTION_HANDLE_PREFIX);
+        let cell_off = builder.ins().ireduce(types::I32, callee_v);
+        let off_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+        let fn_handle_ok = builder.ins().band(arena_ok, is_fn);
+        let fn_handle_ok = builder.ins().band(fn_handle_ok, off_nz);
+        let check_hdr_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(fn_handle_ok, check_hdr_blk, &[], slow_blk, &[]);
+
+        // 2. Guard hdr.proto_id == callee_pid, FN_FLAG_DIRECT != 0, same realm,
+        //    and not a bound-this function.
+        builder.switch_to_block(check_hdr_blk);
+        let fn_hdr = self.emit_arena_hdr(builder, cell_off);
+        let actual_proto_id = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
+        let proto_ok =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(callee_pid));
+        let fn_flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), fn_hdr, 7);
+        let direct_bit = builder
+            .ins()
+            .band_imm_s(fn_flags, i64::from(FN_FLAG_DIRECT.bits()));
+        let is_direct = builder.ins().icmp_imm_s(IntCC::NotEqual, direct_bit, 0);
+        let fn_state =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), fn_hdr, FN_STATE_OFFSET);
+        let fn_realm_idx = builder
+            .ins()
+            .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
+        let ctx_realm_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, realm_index) as i32,
+        );
+        let same_realm = builder
+            .ins()
+            .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
+        let bound_bit = builder
+            .ins()
+            .band_imm_s(fn_state, i64::from(FN_STATE_BOUND_THIS));
+        let not_bound = builder.ins().icmp_imm_s(IntCC::Equal, bound_bit, 0);
+        let hdr_ok = builder.ins().band(proto_ok, is_direct);
+        let hdr_ok = builder.ins().band(hdr_ok, same_realm);
+        let hdr_ok = builder.ins().band(hdr_ok, not_bound);
+        let check_target_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(hdr_ok, check_target_blk, &[], slow_blk, &[]);
+
+        // 3. Guard direct_targets_len > callee_pid and target.fn_ptr != 0.
+        builder.switch_to_block(check_target_blk);
+        let dt_len = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, direct_targets_len) as i32,
+        );
+        let proto_idx_v = builder.ins().iconst(self.ptr_ty, i64::from(callee_pid));
+        let dt_in_bounds = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, proto_idx_v, dt_len);
+        let load_target_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(dt_in_bounds, load_target_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(load_target_blk);
+        let dt_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, direct_targets_ptr) as i32,
+        );
+        let dt_stride = builder
+            .ins()
+            .iconst(self.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
+        let dt_off = builder.ins().imul(proto_idx_v, dt_stride);
+        let target_ptr = builder.ins().iadd(dt_ptr, dt_off);
+        let target_fn_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, fn_ptr) as i32,
+        );
+        let fn_ptr_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, target_fn_ptr, 0);
+        let has_rest_flags = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, has_rest) as i32,
+        );
+        let bad_flags = builder.ins().band_imm_s(
+            has_rest_flags,
+            i64::from(DT_FLAG_HAS_REST | DT_FLAG_UNESCAPED_ARGS),
+        );
+        let no_rest_or_uargs = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
+        let target_ok = builder.ins().band(fn_ptr_nz, no_rest_or_uargs);
+        let guard_stack_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(target_ok, guard_stack_blk, &[], slow_blk, &[]);
+
+        // 4. Guard frame depth, native stack limit, reg_stack_cap, argc <= reg_count,
+        //    sloppy `this` acceptability, and fuel != 0.
+        builder.switch_to_block(guard_stack_blk);
+        let frame_stack = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, frame_stack) as i32,
+        );
+        let jf_len_ptr = builder
+            .ins()
+            .iadd_imm_s(frame_stack, offset_of!(FrameStackRaw, len) as i64);
+        let old_jf_len = builder
+            .ins()
+            .load(self.ptr_ty, MemFlagsData::trusted(), jf_len_ptr, 0);
+        let jf_cap = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            frame_stack,
+            offset_of!(FrameStackRaw, cap) as i32,
+        );
+        let depth_ok_len = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, old_jf_len, jf_cap);
+        let stack_limit = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, native_stack_limit) as i32,
+        );
+        let probe_slot =
+            builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+        let cur_sp = builder.ins().stack_addr(self.ptr_ty, probe_slot, 0);
+        let stack_ok = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, cur_sp, stack_limit);
+        let target_reg_count_32 = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, reg_count) as i32,
+        );
+        let target_reg_count = if self.ptr_ty == types::I32 {
+            target_reg_count_32
+        } else {
+            builder.ins().uextend(self.ptr_ty, target_reg_count_32)
+        };
+        let reg_top_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_top_ptr) as i32,
+        );
+        let caller_top = builder
+            .ins()
+            .load(self.ptr_ty, MemFlagsData::trusted(), reg_top_ptr, 0);
+        let reg_stack_cap = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_stack_cap) as i32,
+        );
+        let new_top = builder.ins().iadd(caller_top, target_reg_count);
+        let no_wrap = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, new_top, caller_top);
+        let fits_stack = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, new_top, reg_stack_cap);
+        let argc_v32 = builder.ins().iconst(types::I32, arg_vals.len() as i64);
+        let argc_fits = builder.ins().icmp(
+            IntCC::UnsignedGreaterThanOrEqual,
+            target_reg_count_32,
+            argc_v32,
+        );
+        let is_strict = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, is_strict) as i32,
+        );
+        let mut this_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, is_strict, 0);
+        for bits in [TAG_NULL, TAG_UNDEFINED] {
+            let eq = builder.ins().icmp_imm_s(IntCC::Equal, this_v, bits);
+            this_ok = builder.ins().bor(this_ok, eq);
+        }
+        let this_prefix = builder.ins().ushr_imm_u(this_v, 32);
+        for p in [
+            OBJECT_HANDLE_PREFIX,
+            FUNCTION_HANDLE_PREFIX,
+            ARRAY_HANDLE_PREFIX,
+        ] {
+            let eq = builder.ins().icmp_imm_s(IntCC::Equal, this_prefix, p);
+            this_ok = builder.ins().bor(this_ok, eq);
+        }
+        let mut all_ok = builder.ins().band(depth_ok_len, stack_ok);
+        all_ok = builder.ins().band(all_ok, no_wrap);
+        all_ok = builder.ins().band(all_ok, fits_stack);
+        all_ok = builder.ins().band(all_ok, argc_fits);
+        all_ok = builder.ins().band(all_ok, this_ok);
+        if self.has_fuel_limit {
+            let fuel = builder.use_var(self.fuel_var);
+            let has_fuel = builder.ins().icmp_imm_s(IntCC::NotEqual, fuel, 0);
+            all_ok = builder.ins().band(all_ok, has_fuel);
+        }
+        let fast_blk = builder.create_block();
+        builder.ins().brif(all_ok, fast_blk, &[], slow_blk, &[]);
+
+        // Fast path: direct native-to-native call.
+        builder.switch_to_block(fast_blk);
+        self.emit_frame_flush(builder, frame);
+        if self.has_fuel_limit {
+            let fuel = builder.use_var(self.fuel_var);
+            let next_fuel = builder.ins().iadd_imm_s(fuel, -1);
+            builder.def_var(self.fuel_var, next_fuel);
+            self.flush_fuel(builder);
+        }
+
+        let callee_ctx = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), fn_hdr, 12);
+        let has_ctx = builder.ins().icmp_imm_s(IntCC::NotEqual, callee_ctx, 0);
+        let no_context = builder
+            .ins()
+            .iconst(types::I32, i64::from(crate::vm::NO_CONTEXT as i32));
+        let frame_context = builder.ins().select(has_ctx, callee_ctx, no_context);
+        let ctx_wide = builder.ins().uextend(types::I64, callee_ctx);
+        let ctx_tag = JsValue::from_handle(Handle::new(HeapKind::Context, 0)).to_bits();
+        let ctx_tag_v = builder.ins().iconst(types::I64, ctx_tag as i64);
+        let tagged_ctx = builder.ins().bor(ctx_wide, ctx_tag_v);
+        let no_ctx_bits = builder.ins().iconst(types::I64, 0);
+        let child_context_bits = builder.ins().select(has_ctx, tagged_ctx, no_ctx_bits);
+
+        let is_null = builder.ins().icmp_imm_s(IntCC::Equal, this_v, TAG_NULL);
+        let is_undef = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, this_v, TAG_UNDEFINED);
+        let is_nullish = builder.ins().bor(is_null, is_undef);
+        let global_this_bits = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_this_bits) as i32,
+        );
+        let gt_defined = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, global_this_bits, TAG_UNDEFINED);
+        let is_sloppy = builder.ins().icmp_imm_s(IntCC::Equal, is_strict, 0);
+        let coerce_this = builder.ins().band(is_sloppy, is_nullish);
+        let coerce_this = builder.ins().band(coerce_this, gt_defined);
+        let effective_this = builder.ins().select(coerce_this, global_this_bits, this_v);
+
+        let rs_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_stack_base_ptr) as i32,
+        );
+        let eight = builder.ins().iconst(self.ptr_ty, 8);
+        let caller_top_bytes = builder.ins().imul(caller_top, eight);
+        let callee_regs_ptr = builder.ins().iadd(rs_base, caller_top_bytes);
+        for (i, &av) in arg_vals.iter().enumerate() {
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), av, callee_regs_ptr, (i * 8) as i32);
+        }
+        let argc_ptr = builder.ins().iconst(self.ptr_ty, arg_vals.len() as i64);
+        let one = builder.ins().iconst(self.ptr_ty, 1);
+        let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+        let fill_idx_var = builder.declare_var(self.ptr_ty);
+        builder.def_var(fill_idx_var, argc_ptr);
+        let fill_hdr = builder.create_block();
+        let fill_body = builder.create_block();
+        let fill_done = builder.create_block();
+        builder.ins().jump(fill_hdr, &[]);
+        builder.switch_to_block(fill_hdr);
+        let cur_fill = builder.use_var(fill_idx_var);
+        let more_fill = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, cur_fill, target_reg_count);
+        builder
+            .ins()
+            .brif(more_fill, fill_body, &[], fill_done, &[]);
+        builder.switch_to_block(fill_body);
+        let fill_off = builder.ins().imul(cur_fill, eight);
+        let fill_addr = builder.ins().iadd(callee_regs_ptr, fill_off);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), undef_v, fill_addr, 0);
+        let next_fill = builder.ins().iadd(cur_fill, one);
+        builder.def_var(fill_idx_var, next_fill);
+        builder.ins().jump(fill_hdr, &[]);
+        builder.switch_to_block(fill_done);
+
+        // Push callee JitFrame.
+        let jf_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            frame_stack,
+            offset_of!(FrameStackRaw, ptr) as i32,
+        );
+        let jf_stride = builder
+            .ins()
+            .iconst(self.ptr_ty, std::mem::size_of::<JitFrame>() as i64);
+        let jf_off = builder.ins().imul(old_jf_len, jf_stride);
+        let jf_entry = builder.ins().iadd(jf_ptr, jf_off);
+        let target_proto_v32 = builder.ins().iconst(types::I32, i64::from(callee_pid));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            target_proto_v32,
+            jf_entry,
+            offset_of!(JitFrame, proto_id) as i32,
+        );
+        let flags_v = builder
+            .ins()
+            .iconst(types::I16, i64::from(crate::vm::FRAME_JIT));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            flags_v,
+            jf_entry,
+            offset_of!(JitFrame, flags) as i32,
+        );
+        let argc_v16 = builder.ins().iconst(types::I16, arg_vals.len() as i64);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            argc_v16,
+            jf_entry,
+            offset_of!(JitFrame, argc) as i32,
+        );
+        let zero_ptr = builder.ins().iconst(self.ptr_ty, 0);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            zero_ptr,
+            jf_entry,
+            offset_of!(JitFrame, ip) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_top,
+            jf_entry,
+            offset_of!(JitFrame, reg_base) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            target_reg_count,
+            jf_entry,
+            offset_of!(JitFrame, reg_count) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            effective_this,
+            jf_entry,
+            offset_of!(JitFrame, this_val) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            callee_v,
+            jf_entry,
+            offset_of!(JitFrame, callee) as i32,
+        );
+        let no_extras_v = builder.ins().iconst(types::I32, i64::from(u32::MAX));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            no_extras_v,
+            jf_entry,
+            offset_of!(JitFrame, extras) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            frame_context,
+            jf_entry,
+            offset_of!(JitFrame, context) as i32,
+        );
+        let new_jf_len = builder.ins().iadd(old_jf_len, one);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), new_jf_len, jf_len_ptr, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), new_top, reg_top_ptr, 0);
+
+        // Save caller dynamic fields before swapping JitContext.
+        let caller_proto_id = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, proto_id) as i32,
+        );
+        let caller_reg_count = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_count) as i32,
+        );
+        let caller_frame_idx = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, frame_idx) as i32,
+        );
+        let caller_context_bits = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, context_bits) as i32,
+        );
+        let caller_this_bits = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, this_bits) as i32,
+        );
+        let caller_reg_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_base) as i32,
+        );
+        let caller_cur_args_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, cur_args_base) as i32,
+        );
+        let caller_cur_argc = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, cur_argc) as i32,
+        );
+        let caller_gics_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_ics_ptr) as i32,
+        );
+        let caller_gics_len = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_ics_len) as i32,
+        );
+
+        let shadow_frame_idx = builder.ins().iconst(self.ptr_ty, -1i64);
+        let target_gics_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, global_ics_ptr) as i32,
+        );
+        let target_gics_len = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, global_ics_len) as i32,
+        );
+        self.emit_frame_flush(builder, frame);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            target_proto_v32,
+            self.ctx_ptr,
+            offset_of!(JitContext, proto_id) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            target_reg_count,
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_count) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            shadow_frame_idx,
+            self.ctx_ptr,
+            offset_of!(JitContext, frame_idx) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            child_context_bits,
+            self.ctx_ptr,
+            offset_of!(JitContext, context_bits) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            effective_this,
+            self.ctx_ptr,
+            offset_of!(JitContext, this_bits) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_top,
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_base) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            callee_regs_ptr,
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            target_gics_ptr,
+            self.ctx_ptr,
+            offset_of!(JitContext, global_ics_ptr) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            target_gics_len,
+            self.ctx_ptr,
+            offset_of!(JitContext, global_ics_len) as i32,
+        );
+
+        let call_inst =
+            builder
+                .ins()
+                .call_indirect(self.direct_fn_sig, target_fn_ptr, &[self.ctx_ptr]);
+        let status = builder.inst_results(call_inst)[0];
+
+        let emit_restore = |b: &mut FunctionBuilder<'_>| {
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_proto_id,
+                self.ctx_ptr,
+                offset_of!(JitContext, proto_id) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_reg_count,
+                self.ctx_ptr,
+                offset_of!(JitContext, reg_count) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_frame_idx,
+                self.ctx_ptr,
+                offset_of!(JitContext, frame_idx) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_context_bits,
+                self.ctx_ptr,
+                offset_of!(JitContext, context_bits) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_this_bits,
+                self.ctx_ptr,
+                offset_of!(JitContext, this_bits) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_reg_base,
+                self.ctx_ptr,
+                offset_of!(JitContext, reg_base) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_cur_args_base,
+                self.ctx_ptr,
+                offset_of!(JitContext, cur_args_base) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_cur_argc,
+                self.ctx_ptr,
+                offset_of!(JitContext, cur_argc) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_gics_ptr,
+                self.ctx_ptr,
+                offset_of!(JitContext, global_ics_ptr) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_gics_len,
+                self.ctx_ptr,
+                offset_of!(JitContext, global_ics_len) as i32,
+            );
+        };
+
+        let is_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, i64::from(JIT_STATUS_OK_INT));
+        let ok_blk = builder.create_block();
+        let capture_child_blk = builder.create_block();
+        builder.set_cold_block(capture_child_blk);
+        let after_restore_blk = builder.create_block();
+        let raw_ret_param = builder.append_block_param(after_restore_blk, types::I64);
+        builder
+            .ins()
+            .brif(is_ok, ok_blk, &[], capture_child_blk, &[]);
+
+        builder.switch_to_block(ok_blk);
+        emit_restore(builder);
+        let ok_jf_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            frame_stack,
+            offset_of!(FrameStackRaw, ptr) as i32,
+        );
+        let ok_jf_entry = builder.ins().iadd(ok_jf_ptr, jf_off);
+        let ok_extras = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ok_jf_entry,
+            offset_of!(JitFrame, extras) as i32,
+        );
+        let no_extras =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, ok_extras, i64::from(u32::MAX as i32));
+        let release_extras_blk = builder.create_block();
+        builder.set_cold_block(release_extras_blk);
+        let after_release_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(no_extras, after_release_blk, &[], release_extras_blk, &[]);
+        builder.switch_to_block(release_extras_blk);
+        let rel_fn = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, release_frame_extras) as i32,
+        );
+        builder.ins().call_indirect(
+            self.release_frame_extras_sig,
+            rel_fn,
+            &[self.ctx_ptr, old_jf_len],
+        );
+        builder.ins().jump(after_release_blk, &[]);
+        builder.switch_to_block(after_release_blk);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), old_jf_len, jf_len_ptr, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), caller_top, reg_top_ptr, 0);
+        let new_rs_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_stack_base_ptr) as i32,
+        );
+        let p_reg_off = builder.ins().imul(caller_reg_base, eight);
+        let p_regs_ptr = builder.ins().iadd(new_rs_base, p_reg_off);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            p_regs_ptr,
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        let out_bits = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, out_bits) as i32,
+        );
+        builder
+            .ins()
+            .jump(after_restore_blk, &[BlockArg::Value(out_bits)]);
+
+        // Cold path: capture child identity BEFORE restoring caller fields.
+        builder.switch_to_block(capture_child_blk);
+        let child_proto_id = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, proto_id) as i32,
+        );
+        let child_reg_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_base) as i32,
+        );
+        let child_reg_count = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_count) as i32,
+        );
+        let child_this_bits = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, this_bits) as i32,
+        );
+        emit_restore(builder);
+        let resume_fn = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, resume_child_in_place) as i32,
+        );
+        let resume_inst = builder.ins().call_indirect(
+            self.resume_child_in_place_sig,
+            resume_fn,
+            &[
+                self.ctx_ptr,
+                status,
+                child_proto_id,
+                child_reg_base,
+                child_reg_count,
+                child_this_bits,
+            ],
+        );
+        let resume_ret = builder.inst_results(resume_inst)[0];
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), old_jf_len, jf_len_ptr, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), caller_top, reg_top_ptr, 0);
+        let err_rs_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_stack_base_ptr) as i32,
+        );
+        let err_reg_off = builder.ins().imul(caller_reg_base, eight);
+        let err_regs_ptr = builder.ins().iadd(err_rs_base, err_reg_off);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            err_regs_ptr,
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        let has_err = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, has_error) as i32,
+        );
+        let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
+        let ret_err_blk = builder.create_block();
+        builder.set_cold_block(ret_err_blk);
+        let no_err_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(is_err, ret_err_blk, &[], no_err_blk, &[]);
+        builder.switch_to_block(ret_err_blk);
+        if self.has_fuel_limit {
+            self.flush_fuel(builder);
+        }
+        let err_status = builder
+            .ins()
+            .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
+        builder.ins().return_(&[err_status]);
+        builder.switch_to_block(no_err_blk);
+        builder
+            .ins()
+            .jump(after_restore_blk, &[BlockArg::Value(resume_ret)]);
+
+        builder.switch_to_block(after_restore_blk);
+        if self.has_fuel_limit {
+            self.reload_fuel(builder);
+        }
+        builder
+            .ins()
+            .jump(done_blk, &[BlockArg::Value(raw_ret_param)]);
+
+        // Cold fallback: exec_single_op at `pc`.
+        builder.switch_to_block(slow_blk);
+        let slow_ret = self.emit_bytecode_op_inner(builder, pc, dst, frame);
+        builder.ins().jump(done_blk, &[BlockArg::Value(slow_ret)]);
+
+        builder.switch_to_block(done_blk);
+        self.set_val(id, result_param, Repr::Boxed);
+        true
     }
 
     fn lower_inst(
@@ -1431,11 +2350,45 @@ impl<'a> LowerState<'a> {
             Op::BytecodeOp { pc, dst, frame } => {
                 self.emit_bytecode_op(builder, id, *pc, *dst, *frame, Repr::Boxed);
             }
+            Op::Call {
+                callee,
+                this_val,
+                args,
+                expected_proto,
+                pc,
+                frame,
+                ..
+            } => {
+                if !self.emit_call(
+                    builder,
+                    id,
+                    *callee,
+                    *this_val,
+                    args,
+                    *expected_proto,
+                    *pc,
+                    *frame,
+                ) {
+                    return false;
+                }
+            }
             Op::GenericArith { frame, .. }
             | Op::GenericBit { frame, .. }
             | Op::GenericToNumeric { frame, .. } => {
-                let dst = self.graph.pc_dst.get(inst_pc as usize).copied().flatten();
-                self.emit_bytecode_op(builder, id, inst_pc, dst, *frame, result_repr);
+                let is_inlined = self
+                    .graph
+                    .frames
+                    .get(*frame as usize)
+                    .is_some_and(|f| f.caller.is_some());
+                if is_inlined {
+                    let always = builder.ins().iconst(types::I8, 1);
+                    self.emit_deopt_if(builder, always, *frame);
+                    let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    self.set_val(id, undef, Repr::Boxed);
+                } else {
+                    let dst = self.graph.pc_dst.get(inst_pc as usize).copied().flatten();
+                    self.emit_bytecode_op(builder, id, inst_pc, dst, *frame, result_repr);
+                }
             }
             Op::This => {
                 self.set_val(id, self.this_bits, Repr::Boxed);

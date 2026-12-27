@@ -140,7 +140,9 @@ fn infer_inst(
         Op::ConstUndef => (None, Repr::Boxed, Facts::undef()),
         Op::ConstNull => (None, Repr::Boxed, Facts::null()),
         Op::LoadConstStr { .. } => (None, Repr::Boxed, Facts::string()),
-        Op::BytecodeOp { .. } | Op::LoadReg { .. } => (None, Repr::Boxed, Facts::unknown()),
+        Op::BytecodeOp { .. } | Op::Call { .. } | Op::LoadReg { .. } => {
+            (None, Repr::Boxed, Facts::unknown())
+        }
         Op::ArithI32Wrap { .. } | Op::BitI32 { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::ArithI32 { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::ArithF64 { .. } => (None, Repr::F64, Facts::number()),
