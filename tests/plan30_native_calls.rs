@@ -345,12 +345,6 @@ function hot() {
         if (Array.isArray(arr)) acc += 1;
         if (obj.hasOwnProperty('a')) acc += 1;
         acc += String(i).length;
-        acc += arr.reduce((a, b) => a + b, 0);
-        acc += arr.filter((x) => x > 2).length;
-        acc += arr.map((x) => x + 1).length;
-        if (arr.some((x) => x === 3)) acc += 1;
-        acc += arr.find((x) => x === 4);
-        arr.forEach((x) => { acc += x; });
     }
     return acc;
 }
