@@ -190,13 +190,22 @@ fn collect_poly_set_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<super::Pr
 }
 
 /// Returns a cached shape-transition entry (null or ordinary prototype).
-fn mono_proto_transition(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u32, u32, u32)> {
+fn mono_proto_transition(
+    proto: &FunctionProto,
+    ic_idx: u16,
+) -> Option<(u32, u32, u32, u32, Option<crate::vm::ValidityCellGuard>)> {
     let ic = proto.ic_slot(ic_idx as usize)?.as_full()?;
     if ic.setter_count() == 0 && ic.transition_count() == 1 {
         let t = ic.transition_entry()?;
         if t.is_cell_valid() {
             let expected_proto_idx = t.proto.map_or(0, |h| h.index());
-            return Some((t.old_shape.0, t.new_shape.0, t.slot, expected_proto_idx));
+            return Some((
+                t.old_shape.0,
+                t.new_shape.0,
+                t.slot,
+                expected_proto_idx,
+                t.cell.clone(),
+            ));
         }
     }
     None
@@ -2313,10 +2322,14 @@ pub fn build_graph_with_lookup<'a>(
                     } else {
                         let poly_entries =
                             collect_poly_get_entries(proto, ic_idx, &mut graph.validity_cells);
-                        let is_mega = matches!(
-                            proto.ic_slot(ic_idx as usize),
-                            Some(IcSlot::Full(ic)) if ic.state() == IcState::Megamorphic
-                        );
+                        let use_mega = match proto.ic_slot(ic_idx as usize) {
+                            None | Some(IcSlot::Empty) => true,
+                            Some(IcSlot::Full(ic)) => {
+                                ic.state() == IcState::Megamorphic
+                                    || (ic.entries().is_empty() && ic.proto_count() == 0)
+                            }
+                            Some(IcSlot::MonoOwn(_)) => false,
+                        };
                         let op = if !poly_entries.is_empty() {
                             Op::GetPropPoly {
                                 obj: obj_v,
@@ -2325,7 +2338,7 @@ pub fn build_graph_with_lookup<'a>(
                                 entries: poly_entries.into_boxed_slice(),
                                 frame,
                             }
-                        } else if is_mega && let Some(atom_id) = mega_prop_atom(proto, name_idx) {
+                        } else if use_mega && let Some(atom_id) = mega_prop_atom(proto, name_idx) {
                             Op::GetPropMega {
                                 obj: obj_v,
                                 name_idx,
@@ -2413,9 +2426,21 @@ pub fn build_graph_with_lookup<'a>(
                                 val: val_v,
                                 frame,
                             }
-                        } else if let Some((old_shape, new_shape, slot, expected_proto_idx)) =
-                            mono_proto_transition(proto, ic_idx)
+                        } else if let Some((
+                            old_shape,
+                            new_shape,
+                            slot,
+                            expected_proto_idx,
+                            cell_guard,
+                        )) = mono_proto_transition(proto, ic_idx)
                         {
+                            let (validity_cell_ptr, expected_version) =
+                                if let Some(guard) = cell_guard.as_ref() {
+                                    graph.validity_cells.push(guard.clone());
+                                    (guard.version_ptr() as usize, guard.version)
+                                } else {
+                                    (0, 0)
+                                };
                             Op::SetPropTransition {
                                 obj: obj_v,
                                 name_idx,
@@ -2425,6 +2450,8 @@ pub fn build_graph_with_lookup<'a>(
                                 new_shape,
                                 slot,
                                 expected_proto_idx,
+                                validity_cell_ptr,
+                                expected_version,
                                 define_own: false,
                                 frame,
                             }
@@ -2450,8 +2477,13 @@ pub fn build_graph_with_lookup<'a>(
                     let obj_v = get_reg(&cur_regs, obj);
                     let val_v = get_reg(&cur_regs, val);
                     let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let op = if let Some((old_shape, new_shape, slot, expected_proto_idx)) =
-                        mono_proto_transition(proto, ic_idx)
+                    let op = if let Some((
+                        old_shape,
+                        new_shape,
+                        slot,
+                        expected_proto_idx,
+                        _cell_guard,
+                    )) = mono_proto_transition(proto, ic_idx)
                         && (slot as usize) < crate::heap::INLINE_PROP_SLOTS
                         && crate::shape::ShapeId(old_shape).is_plain()
                         && crate::shape::ShapeId(new_shape).is_plain()
@@ -2465,6 +2497,8 @@ pub fn build_graph_with_lookup<'a>(
                             new_shape,
                             slot,
                             expected_proto_idx,
+                            validity_cell_ptr: 0,
+                            expected_version: 0,
                             define_own: true,
                             frame,
                         }

@@ -1145,7 +1145,7 @@ pub enum Op {
         frame: u32,
     },
     /// Shape-transition property write for null- or ordinary-prototype objects via
-    /// inline transition (for `define_own` inline slots) or `JitHelpers::set_prop_transition`,
+    /// inline transition (for plain inline slots) or `JitHelpers::set_prop_transition`,
     /// falling back to `JitHelpers::define_own_prop` / `JitHelpers::set_prop` on miss.
     SetPropTransition {
         /// Receiver object value.
@@ -1164,6 +1164,10 @@ pub enum Op {
         slot: u32,
         /// Expected direct prototype handle index (`0` for `null` prototype).
         expected_proto_idx: u32,
+        /// Raw pointer to the prototype `ValidityCell` `AtomicU32` version word (`0` if none).
+        validity_cell_ptr: usize,
+        /// Expected `ValidityCell` version when `validity_cell_ptr != 0`.
+        expected_version: u32,
         /// If `true`, `CreateDataPropertyOrThrow` semantics (inline transition + `define_own_prop` miss).
         define_own: bool,
         /// Deopt frame state index.
@@ -2558,10 +2562,6 @@ fn op_is_general_form(op: &Op) -> bool {
         Op::BytecodeOp { .. }
             | Op::GetProp { .. }
             | Op::SetProp { .. }
-            | Op::SetPropTransition {
-                define_own: false,
-                ..
-            }
             | Op::GetIndexSlow { .. }
             | Op::GenericBit { .. }
             | Op::GenericToNumeric { .. }

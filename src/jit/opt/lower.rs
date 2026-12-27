@@ -7593,6 +7593,8 @@ impl<'a> LowerState<'a> {
                 new_shape,
                 slot,
                 expected_proto_idx,
+                validity_cell_ptr,
+                expected_version,
                 define_own,
                 frame,
             } => {
@@ -7607,7 +7609,10 @@ impl<'a> LowerState<'a> {
                 let miss_blk = builder.create_block();
                 builder.set_cold_block(miss_blk);
 
-                if *define_own && (*slot as usize) < INLINE_PROP_SLOTS {
+                if (*slot as usize) < INLINE_PROP_SLOTS
+                    && crate::shape::ShapeId(*old_shape).is_plain()
+                    && crate::shape::ShapeId(*new_shape).is_plain()
+                {
                     let arena_ok = builder
                         .ins()
                         .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
@@ -7666,10 +7671,23 @@ impl<'a> LowerState<'a> {
                     );
                     let want_len = builder.ins().iconst(types::I32, i64::from(*slot));
                     let len_ok = builder.ins().icmp(IntCC::Equal, slot_len, want_len);
-                    let ok = builder.ins().band(no_bad, is_ext);
-                    let ok = builder.ins().band(ok, shape_ok);
-                    let ok = builder.ins().band(ok, proto_ok);
-                    let ok = builder.ins().band(ok, len_ok);
+                    let mut ok = builder.ins().band(no_bad, is_ext);
+                    ok = builder.ins().band(ok, shape_ok);
+                    ok = builder.ins().band(ok, proto_ok);
+                    ok = builder.ins().band(ok, len_ok);
+                    if !*define_own && *validity_cell_ptr != 0 {
+                        let cell_ptr = builder.ins().iconst(self.ptr_ty, *validity_cell_ptr as i64);
+                        let cur_ver =
+                            builder
+                                .ins()
+                                .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                        let cell_ok = builder.ins().icmp_imm_s(
+                            IntCC::Equal,
+                            cur_ver,
+                            i64::from(*expected_version),
+                        );
+                        ok = builder.ins().band(ok, cell_ok);
+                    }
                     builder.ins().brif(ok, hit_blk, &[], miss_blk, &[]);
 
                     builder.switch_to_block(hit_blk);
