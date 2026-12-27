@@ -15,13 +15,16 @@ use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MemFlagsData, SigRef, 
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
-use crate::gc::header::{CellFlags, CellState};
-use crate::heap::arena_store::{OBJ_FLAG_HOST_COLLECTION_OVERRIDE, TA_FLAG_WRITABLE};
+use crate::gc::header::{CellFlags, CellState, encode_word0};
+use crate::gc::size_class::SizeClass;
+use crate::heap::arena_store::{
+    INLINE_ARRAY_CAP, OBJ_FLAG_HOST_COLLECTION_OVERRIDE, TA_FLAG_WRITABLE, inline_array_cell_words,
+};
 use crate::heap::{
     ARRAY_FLAG_INLINE, FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_TA_F32, FAST_META_TA_F64,
     FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C,
     FAST_META_TA_U16, FAST_META_TA_U32, FN_FLAG_DIRECT, FN_STATE_BOUND_THIS, FN_STATE_OFFSET,
-    FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS, STR_FLAG_PACKED_ASCII,
+    FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS, OBJ_CELL_WORDS, STR_FLAG_PACKED_ASCII,
 };
 use crate::ic::{BuiltinId, GlobalIcSlot, GlobalLexCell};
 use crate::jit::cranelift::{
@@ -29,8 +32,8 @@ use crate::jit::cranelift::{
     JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT,
 };
 use crate::jit::runtime::{
-    DT_FLAG_HAS_REST, DT_FLAG_IS_BASELINE, DT_FLAG_UNESCAPED_ARGS, DirectCallTarget, JitContext,
-    JitFrame, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
+    DT_FLAG_HAS_REST, DT_FLAG_IS_BASELINE, DT_FLAG_UNESCAPED_ARGS, DirectCallTarget, JitAllocState,
+    JitContext, JitFrame, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::FrameStackRaw;
@@ -2915,6 +2918,144 @@ impl<'a> LowerState<'a> {
                 self.emit_bytecode_op(builder, id, *pc, *dst, *frame, Repr::Boxed);
             }
             Op::NewObject { frame } => {
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+
+                if let Some(class) = SizeClass::for_words(OBJ_CELL_WORDS) {
+                    let words = class.words();
+                    let bytes = i64::from(words) * 8;
+                    let flags = MemFlagsData::trusted();
+                    let base = offset_of!(JitContext, alloc);
+                    let ptr_ty = self.ptr_ty;
+
+                    let cursors = builder.ins().load(
+                        ptr_ty,
+                        flags,
+                        self.ctx_ptr,
+                        (base + offset_of!(JitAllocState, cursors)) as i32,
+                    );
+                    let enabled = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
+                    let ready_blk = builder.create_block();
+                    builder.ins().brif(enabled, ready_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(ready_blk);
+
+                    let window_off = i32::from(class.index()) * 8;
+                    let cursor = builder.ins().load(types::I32, flags, cursors, window_off);
+                    let end = builder
+                        .ins()
+                        .load(types::I32, flags, cursors, window_off + 4);
+                    let room = builder.ins().isub(end, cursor);
+                    let room_ok = builder.ins().icmp_imm_s(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        room,
+                        i64::from(words),
+                    );
+
+                    let allocated_ptr = builder.ins().load(
+                        ptr_ty,
+                        flags,
+                        self.ctx_ptr,
+                        (base + offset_of!(JitAllocState, allocated_since_gc)) as i32,
+                    );
+                    let allocated = builder.ins().load(types::I64, flags, allocated_ptr, 0);
+                    let nursery = builder.ins().load(
+                        types::I64,
+                        flags,
+                        self.ctx_ptr,
+                        (base + offset_of!(JitAllocState, nursery_budget)) as i32,
+                    );
+                    let nursery_ok =
+                        builder
+                            .ins()
+                            .icmp(IntCC::UnsignedLessThan, allocated, nursery);
+
+                    let live_ptr = builder.ins().load(
+                        ptr_ty,
+                        flags,
+                        self.ctx_ptr,
+                        (base + offset_of!(JitAllocState, live_bytes)) as i32,
+                    );
+                    let live = builder.ins().load(types::I64, flags, live_ptr, 0);
+                    let side_ptr = builder.ins().load(
+                        ptr_ty,
+                        flags,
+                        self.ctx_ptr,
+                        (base + offset_of!(JitAllocState, side_bytes)) as i32,
+                    );
+                    let side = builder.ins().load(types::I64, flags, side_ptr, 0);
+                    let trigger_ptr = builder.ins().load(
+                        ptr_ty,
+                        flags,
+                        self.ctx_ptr,
+                        (base + offset_of!(JitAllocState, next_full_trigger)) as i32,
+                    );
+                    let trigger = builder.ins().load(types::I64, flags, trigger_ptr, 0);
+                    let total = builder.ins().iadd(live, side);
+                    let total = builder.ins().iadd_imm_s(total, bytes);
+                    let budget_ok = builder.ins().icmp(IntCC::UnsignedLessThan, total, trigger);
+
+                    let proto = builder.ins().load(
+                        types::I64,
+                        flags,
+                        self.ctx_ptr,
+                        (base + offset_of!(JitAllocState, object_proto)) as i32,
+                    );
+                    let proto_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, proto, 0);
+                    let stress_ptr = builder.ins().load(
+                        ptr_ty,
+                        flags,
+                        self.ctx_ptr,
+                        (base + offset_of!(JitAllocState, gc_stress)) as i32,
+                    );
+                    let stress = builder.ins().load(types::I8, flags, stress_ptr, 0);
+                    let stress_off = builder.ins().icmp_imm_s(IntCC::Equal, stress, 0);
+
+                    let ok = builder.ins().band(room_ok, nursery_ok);
+                    let ok = builder.ins().band(ok, budget_ok);
+                    let ok = builder.ins().band(ok, proto_ok);
+                    let ok = builder.ins().band(ok, stress_off);
+                    let fast_blk = builder.create_block();
+                    builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(fast_blk);
+
+                    let next = builder.ins().iadd_imm_s(cursor, i64::from(words));
+                    builder.ins().store(flags, next, cursors, window_off);
+                    let live_next = builder.ins().iadd_imm_s(live, bytes);
+                    builder.ins().store(flags, live_next, live_ptr, 0);
+                    let allocated_next = builder.ins().iadd_imm_s(allocated, bytes);
+                    builder.ins().store(flags, allocated_next, allocated_ptr, 0);
+
+                    let cell = builder.ins().uextend(types::I64, cursor);
+                    let byte_off = builder.ins().ishl_imm_s(cell, 3);
+                    let hdr = builder.ins().iadd(self.arena_base, byte_off);
+                    let word0 = encode_word0(
+                        crate::shape::ShapeId::ROOT.0,
+                        HeapKind::Object as u8,
+                        CellState::New,
+                        class.index(),
+                        CellFlags::EXTENSIBLE,
+                    );
+                    let word0 = builder.ins().iconst(types::I64, word0 as i64);
+                    builder.ins().store(flags, word0, hdr, 0);
+                    // Word 1 holds the proto in the low half and no out-of-line storage.
+                    builder.ins().store(flags, proto, hdr, 8);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    for i in 0..(words as usize - 2) {
+                        builder.ins().store(flags, zero, hdr, (16 + i * 8) as i32);
+                    }
+
+                    let tag = builder
+                        .ins()
+                        .iconst(types::I64, ((OBJECT_HANDLE_PREFIX as u64) << 32) as i64);
+                    let fast_val = builder.ins().bor(tag, cell);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(fast_val)]);
+                } else {
+                    builder.ins().jump(slow_blk, &[]);
+                }
+
+                builder.switch_to_block(slow_blk);
                 self.emit_frame_flush(builder, *frame);
                 if self.has_fuel_limit {
                     self.flush_fuel(builder);
@@ -2930,54 +3071,253 @@ impl<'a> LowerState<'a> {
                         .ins()
                         .call_indirect(self.new_object_sig, fn_ptr, &[self.ctx_ptr]);
                 let ret = builder.inst_results(call)[0];
-                let done_blk = builder.create_block();
-                self.emit_check_helper_error_to(builder, *frame, done_blk, &[]);
+                self.emit_check_helper_error_to(builder, *frame, done_blk, &[BlockArg::Value(ret)]);
+
                 builder.switch_to_block(done_blk);
-                self.set_val(id, ret, Repr::Boxed);
+                self.set_val(id, out_param, Repr::Boxed);
             }
             Op::NewArray { elems, frame } => {
                 let count = elems.len();
-                let elems_ptr = if count > 0 {
-                    let slot =
-                        builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                            cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                            (count * 8) as u32,
-                            3,
-                        ));
-                    for (i, &ev) in elems.iter().enumerate() {
-                        let Some((v, r)) = self.get_val(ev) else {
-                            return false;
-                        };
-                        let boxed = self.box_to_i64(builder, v, r);
-                        builder
-                            .ins()
-                            .stack_store(self.ptr_ty, boxed, slot, (i * 8) as i32);
-                    }
-                    builder.ins().stack_addr(self.ptr_ty, slot, 0)
-                } else {
-                    builder.ins().iconst(self.ptr_ty, 0)
-                };
-                self.emit_frame_flush(builder, *frame);
-                if self.has_fuel_limit {
-                    self.flush_fuel(builder);
+                let mut boxed_elems = Vec::with_capacity(count);
+                for &ev in elems {
+                    let Some((v, r)) = self.get_val(ev) else {
+                        return false;
+                    };
+                    boxed_elems.push(self.box_to_i64(builder, v, r));
                 }
-                let fn_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted().with_readonly(),
-                    self.helpers_ptr,
-                    offset_of!(JitHelpers, new_array) as i32,
-                );
-                let count_v = builder.ins().iconst(types::I32, count as i64);
-                let call = builder.ins().call_indirect(
-                    self.new_array_sig,
-                    fn_ptr,
-                    &[self.ctx_ptr, elems_ptr, count_v],
-                );
-                let ret = builder.inst_results(call)[0];
-                let done_blk = builder.create_block();
-                self.emit_check_helper_error_to(builder, *frame, done_blk, &[]);
-                builder.switch_to_block(done_blk);
-                self.set_val(id, ret, Repr::Boxed);
+
+                if count <= INLINE_ARRAY_CAP {
+                    let slow_blk = builder.create_block();
+                    builder.set_cold_block(slow_blk);
+                    let done_blk = builder.create_block();
+                    let out_param = builder.append_block_param(done_blk, types::I64);
+
+                    if let Some(class) = SizeClass::for_words(inline_array_cell_words(count as u32))
+                    {
+                        let words = class.words();
+                        let bytes = i64::from(words) * 8;
+                        let flags = MemFlagsData::trusted();
+                        let base = offset_of!(JitContext, alloc);
+                        let ptr_ty = self.ptr_ty;
+
+                        let cursors = builder.ins().load(
+                            ptr_ty,
+                            flags,
+                            self.ctx_ptr,
+                            (base + offset_of!(JitAllocState, cursors)) as i32,
+                        );
+                        let cursors_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cursors, 0);
+                        let realm_idx = builder.ins().load(
+                            types::I32,
+                            flags,
+                            self.ctx_ptr,
+                            offset_of!(JitContext, realm_index) as i32,
+                        );
+                        let is_root_realm = builder.ins().icmp_imm_s(IntCC::Equal, realm_idx, 0);
+                        let enabled = builder.ins().band(cursors_ok, is_root_realm);
+                        let ready_blk = builder.create_block();
+                        builder.ins().brif(enabled, ready_blk, &[], slow_blk, &[]);
+                        builder.switch_to_block(ready_blk);
+
+                        let window_off = i32::from(class.index()) * 8;
+                        let cursor = builder.ins().load(types::I32, flags, cursors, window_off);
+                        let end = builder
+                            .ins()
+                            .load(types::I32, flags, cursors, window_off + 4);
+                        let room = builder.ins().isub(end, cursor);
+                        let room_ok = builder.ins().icmp_imm_s(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            room,
+                            i64::from(words),
+                        );
+
+                        let allocated_ptr = builder.ins().load(
+                            ptr_ty,
+                            flags,
+                            self.ctx_ptr,
+                            (base + offset_of!(JitAllocState, allocated_since_gc)) as i32,
+                        );
+                        let allocated = builder.ins().load(types::I64, flags, allocated_ptr, 0);
+                        let nursery = builder.ins().load(
+                            types::I64,
+                            flags,
+                            self.ctx_ptr,
+                            (base + offset_of!(JitAllocState, nursery_budget)) as i32,
+                        );
+                        let nursery_ok =
+                            builder
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThan, allocated, nursery);
+
+                        let live_ptr = builder.ins().load(
+                            ptr_ty,
+                            flags,
+                            self.ctx_ptr,
+                            (base + offset_of!(JitAllocState, live_bytes)) as i32,
+                        );
+                        let live = builder.ins().load(types::I64, flags, live_ptr, 0);
+                        let side_ptr = builder.ins().load(
+                            ptr_ty,
+                            flags,
+                            self.ctx_ptr,
+                            (base + offset_of!(JitAllocState, side_bytes)) as i32,
+                        );
+                        let side = builder.ins().load(types::I64, flags, side_ptr, 0);
+                        let trigger_ptr = builder.ins().load(
+                            ptr_ty,
+                            flags,
+                            self.ctx_ptr,
+                            (base + offset_of!(JitAllocState, next_full_trigger)) as i32,
+                        );
+                        let trigger = builder.ins().load(types::I64, flags, trigger_ptr, 0);
+                        let total = builder.ins().iadd(live, side);
+                        let total = builder.ins().iadd_imm_s(total, bytes);
+                        let budget_ok = builder.ins().icmp(IntCC::UnsignedLessThan, total, trigger);
+
+                        let stress_ptr = builder.ins().load(
+                            ptr_ty,
+                            flags,
+                            self.ctx_ptr,
+                            (base + offset_of!(JitAllocState, gc_stress)) as i32,
+                        );
+                        let stress = builder.ins().load(types::I8, flags, stress_ptr, 0);
+                        let stress_off = builder.ins().icmp_imm_s(IntCC::Equal, stress, 0);
+
+                        let ok = builder.ins().band(room_ok, nursery_ok);
+                        let ok = builder.ins().band(ok, budget_ok);
+                        let ok = builder.ins().band(ok, stress_off);
+                        let fast_blk = builder.create_block();
+                        builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+                        builder.switch_to_block(fast_blk);
+
+                        let next = builder.ins().iadd_imm_s(cursor, i64::from(words));
+                        builder.ins().store(flags, next, cursors, window_off);
+                        let live_next = builder.ins().iadd_imm_s(live, bytes);
+                        builder.ins().store(flags, live_next, live_ptr, 0);
+                        let allocated_next = builder.ins().iadd_imm_s(allocated, bytes);
+                        builder.ins().store(flags, allocated_next, allocated_ptr, 0);
+
+                        let cell = builder.ins().uextend(types::I64, cursor);
+                        let byte_off = builder.ins().ishl_imm_s(cell, 3);
+                        let hdr = builder.ins().iadd(self.arena_base, byte_off);
+                        let word0 = encode_word0(
+                            FAST_META_INLINE_ARRAY,
+                            HeapKind::Array as u8,
+                            CellState::New,
+                            class.index(),
+                            CellFlags::EXTENSIBLE.with(ARRAY_FLAG_INLINE),
+                        );
+                        let word0 = builder.ins().iconst(types::I64, word0 as i64);
+                        builder.ins().store(flags, word0, hdr, 0);
+                        let arr_proto_64 = builder.ins().load(
+                            types::I64,
+                            flags,
+                            self.ctx_ptr,
+                            (base + offset_of!(JitAllocState, array_proto)) as i32,
+                        );
+                        let arr_proto_32 = builder.ins().ireduce(types::I32, arr_proto_64);
+                        let arr_len_32 = builder.ins().iconst(types::I32, count as i64);
+                        builder.ins().store(flags, arr_proto_32, hdr, 8);
+                        builder.ins().store(flags, arr_len_32, hdr, 12);
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        for i in 0..(words as usize - 2) {
+                            let word = boxed_elems.get(i).copied().unwrap_or(zero);
+                            builder.ins().store(flags, word, hdr, (16 + i * 8) as i32);
+                        }
+
+                        let tag = builder
+                            .ins()
+                            .iconst(types::I64, ((ARRAY_HANDLE_PREFIX as u64) << 32) as i64);
+                        let fast_val = builder.ins().bor(tag, cell);
+                        builder.ins().jump(done_blk, &[BlockArg::Value(fast_val)]);
+                    } else {
+                        builder.ins().jump(slow_blk, &[]);
+                    }
+
+                    builder.switch_to_block(slow_blk);
+                    let elems_ptr = if count > 0 {
+                        let slot = builder.create_sized_stack_slot(
+                            cranelift_codegen::ir::StackSlotData::new(
+                                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                                (count * 8) as u32,
+                                3,
+                            ),
+                        );
+                        for (i, &boxed) in boxed_elems.iter().enumerate() {
+                            builder
+                                .ins()
+                                .stack_store(self.ptr_ty, boxed, slot, (i * 8) as i32);
+                        }
+                        builder.ins().stack_addr(self.ptr_ty, slot, 0)
+                    } else {
+                        builder.ins().iconst(self.ptr_ty, 0)
+                    };
+                    self.emit_frame_flush(builder, *frame);
+                    if self.has_fuel_limit {
+                        self.flush_fuel(builder);
+                    }
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, new_array) as i32,
+                    );
+                    let count_v = builder.ins().iconst(types::I32, count as i64);
+                    let call = builder.ins().call_indirect(
+                        self.new_array_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, elems_ptr, count_v],
+                    );
+                    let ret = builder.inst_results(call)[0];
+                    self.emit_check_helper_error_to(
+                        builder,
+                        *frame,
+                        done_blk,
+                        &[BlockArg::Value(ret)],
+                    );
+
+                    builder.switch_to_block(done_blk);
+                    self.set_val(id, out_param, Repr::Boxed);
+                } else {
+                    let elems_ptr = if count > 0 {
+                        let slot = builder.create_sized_stack_slot(
+                            cranelift_codegen::ir::StackSlotData::new(
+                                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                                (count * 8) as u32,
+                                3,
+                            ),
+                        );
+                        for (i, &boxed) in boxed_elems.iter().enumerate() {
+                            builder
+                                .ins()
+                                .stack_store(self.ptr_ty, boxed, slot, (i * 8) as i32);
+                        }
+                        builder.ins().stack_addr(self.ptr_ty, slot, 0)
+                    } else {
+                        builder.ins().iconst(self.ptr_ty, 0)
+                    };
+                    self.emit_frame_flush(builder, *frame);
+                    if self.has_fuel_limit {
+                        self.flush_fuel(builder);
+                    }
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, new_array) as i32,
+                    );
+                    let count_v = builder.ins().iconst(types::I32, count as i64);
+                    let call = builder.ins().call_indirect(
+                        self.new_array_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, elems_ptr, count_v],
+                    );
+                    let ret = builder.inst_results(call)[0];
+                    let done_blk = builder.create_block();
+                    self.emit_check_helper_error_to(builder, *frame, done_blk, &[]);
+                    builder.switch_to_block(done_blk);
+                    self.set_val(id, ret, Repr::Boxed);
+                }
             }
             Op::PushTry {
                 catch_target,

@@ -2339,11 +2339,12 @@ fn op_is_general_form(op: &Op) -> bool {
                 ..
             }
             | Op::GenericCall { .. }
-            | Op::NewObject { .. }
-            | Op::NewArray { .. }
             | Op::PushTry { .. }
             | Op::PopTry
             | Op::Typeof { .. }
+    ) || matches!(
+        op,
+        Op::NewArray { elems, .. } if elems.len() > crate::heap::arena_store::INLINE_ARRAY_CAP
     )
 }
 
