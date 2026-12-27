@@ -4782,6 +4782,24 @@ pub extern "C" fn jit_resume_child_in_place(
                     f.is_jit() && f.proto_id == child_proto_id && f.reg_base == child_reg_base
                 })
             });
+            if let Some(top) = top_match {
+                let (omit_try_ops, child_used_opt) = vm
+                    .jit_table
+                    .get(child_proto_id as usize)
+                    .and_then(Option::as_ref)
+                    .and_then(|e| e.compiled.as_ref())
+                    .map_or((false, false), |c| (c.omit_try_ops(), c.used_opt()));
+                if omit_try_ops {
+                    // SAFETY: `ctx` is valid and exclusively accessed.
+                    let child_resume_pc = unsafe { (*ctx).resume_pc };
+                    let throw_pc = if child_used_opt {
+                        child_resume_pc
+                    } else {
+                        child_resume_pc.saturating_sub(1)
+                    };
+                    vm.sync_omitted_try_stack(top, child_proto_id, throw_pc);
+                }
+            }
             if let Some(top) = top_match
                 && vm
                     .frames
@@ -5983,6 +6001,22 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         ) {
             vm.stats.jit_slow_super_call += 1;
             vm.stats.jit_exit_construct_slow += 1;
+        }
+        let needs_try_sync = matches!(
+            op,
+            crate::bytecode::OpCode::Throw { .. } | crate::bytecode::OpCode::ThrowTypeError { .. }
+        ) || (matches!(op, crate::bytecode::OpCode::EndFinally { .. })
+            && vm
+                .frames
+                .extras(frame_idx)
+                .is_some_and(|e| !e.pending_throws.is_empty()));
+        if needs_try_sync
+            && vm
+                .protos
+                .get(proto_id as usize)
+                .is_some_and(|p| p.can_omit_jit_try())
+        {
+            vm.sync_omitted_try_stack(frame_idx, proto_id, pc);
         }
         vm.fuel = saved_fuel;
         let prev_reentry = vm.set_jit_reentry_caller("exec_single_op");

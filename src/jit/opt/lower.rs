@@ -213,6 +213,7 @@ pub fn lower_to_cranelift(
     ptr_ty: types::Type,
     call_conv: CallConv,
     has_fuel_limit: bool,
+    omit_try_ops: bool,
 ) -> Option<Vec<DeoptSite>> {
     if !graph_supported_for_lowering(graph) {
         return None;
@@ -663,6 +664,7 @@ pub fn lower_to_cranelift(
         arena_mask,
         fuel_var,
         has_fuel_limit,
+        omit_try_ops,
         opt_fail_seed,
         opt_fail_site_idx: 0,
         opt_fail_sig,
@@ -826,6 +828,7 @@ struct LowerState<'a> {
     arena_mask: Value,
     fuel_var: Variable,
     has_fuel_limit: bool,
+    omit_try_ops: bool,
     opt_fail_seed: Option<u64>,
     opt_fail_site_idx: u32,
     opt_fail_sig: Option<SigRef>,
@@ -3101,6 +3104,21 @@ impl<'a> LowerState<'a> {
         if self.has_fuel_limit {
             self.flush_fuel(builder);
         }
+        let (err_site_idx, err_resume_pc) = self.record_deopt_site(frame, DeoptKind::Other);
+        let err_pc_v = builder.ins().iconst(types::I32, i64::from(err_resume_pc));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            err_pc_v,
+            self.ctx_ptr,
+            offset_of!(JitContext, resume_pc) as i32,
+        );
+        let err_site_v = builder.ins().iconst(types::I32, i64::from(err_site_idx));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            err_site_v,
+            self.ctx_ptr,
+            offset_of!(JitContext, deopt_site_id) as i32,
+        );
         let err_status = builder
             .ins()
             .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
@@ -3603,33 +3621,37 @@ impl<'a> LowerState<'a> {
                 catch_reg,
                 finally_target,
             } => {
-                let fn_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted().with_readonly(),
-                    self.helpers_ptr,
-                    offset_of!(JitHelpers, push_try) as i32,
-                );
-                let catch_v = builder.ins().iconst(types::I32, i64::from(*catch_target));
-                let reg_v = builder.ins().iconst(types::I32, i64::from(*catch_reg));
-                let finally_v = builder.ins().iconst(types::I32, i64::from(*finally_target));
-                builder.ins().call_indirect(
-                    self.push_try_sig,
-                    fn_ptr,
-                    &[self.ctx_ptr, catch_v, reg_v, finally_v],
-                );
+                if !self.omit_try_ops {
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, push_try) as i32,
+                    );
+                    let catch_v = builder.ins().iconst(types::I32, i64::from(*catch_target));
+                    let reg_v = builder.ins().iconst(types::I32, i64::from(*catch_reg));
+                    let finally_v = builder.ins().iconst(types::I32, i64::from(*finally_target));
+                    builder.ins().call_indirect(
+                        self.push_try_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, catch_v, reg_v, finally_v],
+                    );
+                }
                 let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
                 self.set_val(id, undef, Repr::Boxed);
             }
             Op::PopTry => {
-                let fn_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted().with_readonly(),
-                    self.helpers_ptr,
-                    offset_of!(JitHelpers, pop_try) as i32,
-                );
-                builder
-                    .ins()
-                    .call_indirect(self.pop_try_sig, fn_ptr, &[self.ctx_ptr]);
+                if !self.omit_try_ops {
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, pop_try) as i32,
+                    );
+                    builder
+                        .ins()
+                        .call_indirect(self.pop_try_sig, fn_ptr, &[self.ctx_ptr]);
+                }
                 let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
                 self.set_val(id, undef, Repr::Boxed);
             }

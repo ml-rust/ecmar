@@ -188,6 +188,9 @@ pub(super) fn emit_try_op(
     state: &IrState<'_>,
     op: OpCode,
 ) -> Option<bool> {
+    if state.omit_try_ops {
+        return Some(false);
+    }
     if let OpCode::PushTry {
         catch_target,
         catch_reg,

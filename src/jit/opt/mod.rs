@@ -2556,7 +2556,10 @@ fn general_form_name(op: &Op, code: &[crate::bytecode::OpCode]) -> &'static str 
 }
 
 /// Returns `true` for runtime-call fallback ops where old tier 2 has a faster form.
-fn op_is_general_form(op: &Op) -> bool {
+fn op_is_general_form(op: &Op, omit_try_ops: bool) -> bool {
+    if omit_try_ops && matches!(op, Op::PushTry { .. } | Op::PopTry) {
+        return false;
+    }
     matches!(
         op,
         Op::BytecodeOp { .. }
@@ -2606,6 +2609,7 @@ pub fn try_build_ir<'a>(
     has_fuel_limit: bool,
     lookup_callee: &dyn Fn(u32) -> Option<crate::jit::cranelift::ProtoView<'a>>,
 ) -> Result<OptBuildOutput, OptRefusalReason> {
+    let omit_try_ops = proto.can_omit_jit_try();
     let deopted_set: HashSet<u32> = deopted.iter().copied().collect();
     let index_fb_map: HashMap<u32, crate::jit::IndexFeedback> =
         index_feedback.iter().map(|(&k, &v)| (k, v)).collect();
@@ -2633,7 +2637,7 @@ pub fn try_build_ir<'a>(
             if matches!(inst.op, Op::Nop) {
                 continue;
             }
-            let is_general = op_is_general_form(&inst.op);
+            let is_general = op_is_general_form(&inst.op, omit_try_ops);
             if in_loop {
                 if is_general {
                     return Err(OptRefusalReason::GeneralForm {
@@ -2681,7 +2685,14 @@ pub fn try_build_ir<'a>(
             }
         }
     }
-    let sites = lower::lower_to_cranelift(builder, &graph, ptr_ty, call_conv, has_fuel_limit)
-        .ok_or(OptRefusalReason::LowerFailed)?;
+    let sites = lower::lower_to_cranelift(
+        builder,
+        &graph,
+        ptr_ty,
+        call_conv,
+        has_fuel_limit,
+        omit_try_ops,
+    )
+    .ok_or(OptRefusalReason::LowerFailed)?;
     Ok((sites, embedded_proto_ids, graph.validity_cells))
 }

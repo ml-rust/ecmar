@@ -274,6 +274,8 @@ pub struct InlineCompileStats {
     pub refused_poly_cap: u32,
     /// `true` when this artifact was compiled via the typed SSA optimiser (`src/jit/opt`).
     pub used_opt: bool,
+    /// `true` when this artifact omitted runtime `PushTry`/`PopTry` calls.
+    pub omit_try_ops: bool,
     /// Reason `src/jit/opt::try_build_ir` refused to compile this function, if any.
     pub opt_refusal: Option<crate::jit::opt::OptRefusalReason>,
 }
@@ -289,6 +291,7 @@ pub struct CompiledNativeFn {
     validity_cells: Box<[std::sync::Arc<crate::vm::ValidityCell>]>,
     inline_stats: InlineCompileStats,
     used_opt: bool,
+    omit_try_ops: bool,
 }
 
 impl CompiledNativeFn {
@@ -351,6 +354,7 @@ impl CompiledNativeFn {
             validity_cells: Box::new([]),
             inline_stats: InlineCompileStats::default(),
             used_opt: false,
+            omit_try_ops: false,
         })
     }
 
@@ -383,6 +387,7 @@ impl CompiledNativeFn {
     #[inline]
     pub fn with_inline_stats(mut self, inline_stats: InlineCompileStats) -> Self {
         self.used_opt = inline_stats.used_opt;
+        self.omit_try_ops = inline_stats.omit_try_ops;
         self.inline_stats = inline_stats;
         self
     }
@@ -405,6 +410,20 @@ impl CompiledNativeFn {
     #[inline]
     pub fn used_opt(&self) -> bool {
         self.used_opt
+    }
+
+    /// Marks whether this native function omitted runtime `PushTry`/`PopTry` calls.
+    #[inline]
+    pub fn with_omit_try_ops(mut self, omit_try_ops: bool) -> Self {
+        self.omit_try_ops = omit_try_ops;
+        self.inline_stats.omit_try_ops = omit_try_ops;
+        self
+    }
+
+    /// Returns `true` if this native function omitted runtime `PushTry`/`PopTry` calls.
+    #[inline]
+    pub fn omit_try_ops(&self) -> bool {
+        self.omit_try_ops
     }
 
     /// Returns the function `proto_id` constants embedded in this machine code.
@@ -959,6 +978,7 @@ impl JitCompiler {
                             self.shrink_buffers();
                         }
                         self.last_inline_stats.used_opt = true;
+                        self.last_inline_stats.omit_try_ops = main.proto.can_omit_jit_try();
                         return Some((code_bytes, deopt_sites, embedded_proto_ids, validity_cells));
                     }
                     self.last_inline_stats.opt_refusal =
@@ -1011,6 +1031,7 @@ impl JitCompiler {
         let opt_refusal = self.last_inline_stats.opt_refusal;
         self.last_inline_stats = inline_stats;
         self.last_inline_stats.opt_refusal = opt_refusal;
+        self.last_inline_stats.omit_try_ops = main.proto.can_omit_jit_try();
 
         let ir_insts = self.ctx.func.dfg.num_insts();
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
@@ -2024,6 +2045,7 @@ struct IrState<'a> {
     has_fuel_limit: bool,
     optimize: bool,
     collect_uninit_call_ic: bool,
+    omit_try_ops: bool,
     is_large_fn: bool,
     compact_loop_free: bool,
     inline_budget: Cell<u32>,
@@ -4713,6 +4735,7 @@ fn build_ir<'a>(
         has_fuel_limit,
         optimize,
         collect_uninit_call_ic,
+        omit_try_ops: main.proto.can_omit_jit_try(),
         is_large_fn,
         compact_loop_free,
         inline_budget: Cell::new(if optimize {
@@ -4723,7 +4746,10 @@ fn build_ir<'a>(
             96
         }),
         tiny_inline_count: Cell::new(0),
-        inline_stats: Cell::new(InlineCompileStats::default()),
+        inline_stats: Cell::new(InlineCompileStats {
+            omit_try_ops: main.proto.can_omit_jit_try(),
+            ..InlineCompileStats::default()
+        }),
         args_slot,
         lit_vals_slot,
         fuel_var,

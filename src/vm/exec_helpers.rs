@@ -7419,6 +7419,9 @@ impl Vm {
                 OsrOutcome::Return(JsValue::from_bits(bits))
             }
             crate::jit::JitOutcome::FuelExhausted { resume_pc } => {
+                if compiled.omit_try_ops() {
+                    self.sync_omitted_try_stack(frame_idx, proto_id, resume_pc);
+                }
                 restore_frame(self, resume_pc);
                 if self.is_stop_requested() {
                     OsrOutcome::Error(EcmaError::Timeout)
@@ -7474,6 +7477,14 @@ impl Vm {
                 }
             }
             crate::jit::JitOutcome::Error { resume_pc } => {
+                if compiled.omit_try_ops() {
+                    let throw_pc = if compiled.used_opt() {
+                        resume_pc
+                    } else {
+                        resume_pc.saturating_sub(1)
+                    };
+                    self.sync_omitted_try_stack(frame_idx, proto_id, throw_pc);
+                }
                 restore_frame(self, resume_pc);
                 let err = ctx_pending_error
                     .take()
@@ -7521,6 +7532,9 @@ impl Vm {
                 }
                 if let Some(old) = retired {
                     self.jit_retired_code.push(old);
+                }
+                if compiled.omit_try_ops() {
+                    self.sync_omitted_try_stack(frame_idx, proto_id, resume_pc);
                 }
                 restore_frame(self, resume_pc);
                 OsrOutcome::Deopt
@@ -8453,6 +8467,45 @@ impl Vm {
         }
     }
 
+    /// Materializes omitted `PushTry`/`PopTry` handlers onto `frame_idx`'s `try_stack`
+    /// so interpreter resumption or exception unwinding observes the exact handler stack
+    /// active before `proto.code[resume_pc]`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn sync_omitted_try_stack(
+        &mut self,
+        frame_idx: usize,
+        proto_id: u32,
+        resume_pc: u32,
+    ) {
+        let Some(active) = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.try_stack_at_pc(resume_pc))
+        else {
+            return;
+        };
+        let context = self.frames.get(frame_idx).and_then(|f| f.context());
+        if active.is_empty() {
+            if let Some(extras) = self.frames.extras_mut(frame_idx) {
+                extras.try_stack.clear();
+            }
+            return;
+        }
+        if let Some(extras) = self.frames.extras_or_alloc(frame_idx) {
+            let with_depth = extras.with_stack.len();
+            extras.try_stack.clear();
+            for range in active {
+                extras.try_stack.push(TryHandler {
+                    catch_target: range.catch_target,
+                    catch_reg: range.catch_reg,
+                    finally_target: range.finally_target,
+                    with_depth,
+                    context,
+                });
+            }
+        }
+    }
+
     #[cfg(feature = "jit")]
     pub(crate) fn resume_direct_child_bailout(
         &mut self,
@@ -8462,6 +8515,12 @@ impl Vm {
         resume_pc: u32,
         this_val: JsValue,
     ) -> EcmaResult<JsValue> {
+        let omit_try_ops = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .and_then(|e| e.compiled.as_ref())
+            .is_some_and(|c| c.omit_try_ops());
         let new_index_fb =
             self.record_index_feedback(proto_id, resume_pc, reg_base, crate::jit::DeoptKind::Other);
         let mut disable_direct = false;
@@ -8571,6 +8630,9 @@ impl Vm {
                 self.push_raw_frame(frame)
             }
         };
+        if omit_try_ops {
+            self.sync_omitted_try_stack(frame_idx, proto_id, resume_pc);
+        }
         let res = self.run_frame_loop(frame_idx).map(|exit| match exit {
             FrameExit::Return(v) => v,
             FrameExit::SuspendedAsync(p) => JsValue::from_handle(p),
@@ -9739,6 +9801,12 @@ impl Vm {
             0,
             u64::MAX,
         );
+        let (omit_try_ops, used_opt) = self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .and_then(|e| e.compiled.as_ref())
+            .map_or((false, false), |c| (c.omit_try_ops(), c.used_opt()));
         let (outcome, effective_pc, check_pc, inlined_protos) =
             crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
         let (_, _, _, ctx_baseline_osr_budget, ctx_pending_error) = self.end_jit_entry(has_saved);
@@ -9748,20 +9816,36 @@ impl Vm {
         let result = match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
             crate::jit::JitOutcome::FuelExhausted { .. } => {
+                if omit_try_ops {
+                    self.sync_omitted_try_stack(frame_idx, proto_id, effective_pc);
+                }
                 if self.is_stop_requested() {
                     Err(EcmaError::Timeout)
                 } else {
                     Err(EcmaError::FuelExhausted)
                 }
             }
-            crate::jit::JitOutcome::Error { resume_pc: _ } => self.handle_jit_error(
-                frame_idx,
-                effective_pc,
-                this_val,
-                inlined_protos,
-                ctx_pending_error,
-            ),
+            crate::jit::JitOutcome::Error { resume_pc: _ } => {
+                if omit_try_ops {
+                    let throw_pc = if used_opt {
+                        effective_pc
+                    } else {
+                        effective_pc.saturating_sub(1)
+                    };
+                    self.sync_omitted_try_stack(frame_idx, proto_id, throw_pc);
+                }
+                self.handle_jit_error(
+                    frame_idx,
+                    effective_pc,
+                    this_val,
+                    inlined_protos,
+                    ctx_pending_error,
+                )
+            }
             crate::jit::JitOutcome::Bailout { resume_pc: _ } => {
+                if omit_try_ops {
+                    self.sync_omitted_try_stack(frame_idx, proto_id, effective_pc);
+                }
                 self.handle_jit_deopt(frame_idx, proto_id, entry_tier, effective_pc, check_pc)
             }
         };

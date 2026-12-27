@@ -1080,6 +1080,23 @@ pub enum OpCode {
     Nop,
 }
 
+type TryStack = Vec<(u32, u16, u32)>;
+
+/// Static exception handler range active over a contiguous bytecode interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryRange {
+    /// First instruction PC covered by this handler (inclusive).
+    pub start_pc: u32,
+    /// End instruction PC covered by this handler (exclusive).
+    pub end_pc: u32,
+    /// Catch handler PC, or `u32::MAX` when no catch block is present.
+    pub catch_target: u32,
+    /// Register receiving the caught exception value.
+    pub catch_reg: u16,
+    /// Finally handler PC, or `u32::MAX` when no finally block is present.
+    pub finally_target: u32,
+}
+
 /// Index feedback bit: `Array` object observed at this PC.
 pub const IDX_FB_ARRAY: u16 = 1 << 0;
 /// Index feedback bit: `Float32Array` observed at this PC.
@@ -2080,6 +2097,217 @@ impl FunctionProto {
         } else {
             None
         }
+    }
+
+    /// Computes the exact active try-handler stack at every reachable PC using a CFG worklist.
+    ///
+    /// Returns `None` if `try` operations cannot be omitted safely in JIT code (e.g., generator/
+    /// async functions, functions with no `PushTry`, functions with context/`with`/direct-`eval`
+    /// ops, unbalanced `PopTry`, out-of-bounds targets, or conflicting try stacks at a merge).
+    fn compute_jit_try_stacks(&self) -> Option<Vec<Option<TryStack>>> {
+        if self.is_generator
+            || self.is_async
+            || (self.call_flags & CALL_FLAG_HAS_TRY_OR_WITH) == 0
+            || self.code.is_empty()
+        {
+            return None;
+        }
+        let mut has_push_try = false;
+        for op in self.code.iter() {
+            match *op {
+                OpCode::PushTry { .. } => has_push_try = true,
+                OpCode::PushContext { .. }
+                | OpCode::PopContext
+                | OpCode::CopyContext
+                | OpCode::PushWith { .. }
+                | OpCode::DirectCall { .. }
+                | OpCode::DirectCallSpread { .. } => return None,
+                _ => {}
+            }
+        }
+        if !has_push_try {
+            return None;
+        }
+
+        let len = self.code.len();
+        let mut stacks: Vec<Option<Vec<(u32, u16, u32)>>> = vec![None; len];
+        stacks[0] = Some(Vec::new());
+        let mut worklist = vec![0usize];
+
+        let propagate = |dst: u32,
+                         next_stack: Vec<(u32, u16, u32)>,
+                         stacks: &mut [Option<TryStack>],
+                         worklist: &mut Vec<usize>|
+         -> bool {
+            let idx = dst as usize;
+            if idx >= len {
+                return false;
+            }
+            match &stacks[idx] {
+                None => {
+                    stacks[idx] = Some(next_stack);
+                    worklist.push(idx);
+                    true
+                }
+                Some(existing) => existing == &next_stack,
+            }
+        };
+
+        while let Some(pc) = worklist.pop() {
+            let Some(stack) = stacks[pc].clone() else {
+                continue;
+            };
+            let op = self.code[pc];
+
+            // Propagate exception edges for any instruction executed under an active handler.
+            if let Some(&(catch_target, _catch_reg, finally_target)) = stack.last() {
+                if catch_target != u32::MAX {
+                    let mut catch_stack = stack[..stack.len() - 1].to_vec();
+                    if finally_target != u32::MAX {
+                        catch_stack.push((u32::MAX, 0, finally_target));
+                    }
+                    if !propagate(catch_target, catch_stack, &mut stacks, &mut worklist) {
+                        return None;
+                    }
+                }
+                if finally_target != u32::MAX {
+                    let fin_stack = stack[..stack.len() - 1].to_vec();
+                    if !propagate(finally_target, fin_stack, &mut stacks, &mut worklist) {
+                        return None;
+                    }
+                }
+            }
+
+            let next_pc = pc.saturating_add(1);
+            match op {
+                OpCode::PushTry {
+                    catch_target,
+                    catch_reg,
+                    finally_target,
+                } => {
+                    if next_pc < len {
+                        let mut pushed = stack;
+                        pushed.push((catch_target, catch_reg, finally_target));
+                        if !propagate(next_pc as u32, pushed, &mut stacks, &mut worklist) {
+                            return None;
+                        }
+                    }
+                }
+                OpCode::PopTry => {
+                    if stack.is_empty() {
+                        return None;
+                    }
+                    if next_pc < len {
+                        let mut popped = stack;
+                        popped.pop();
+                        if !propagate(next_pc as u32, popped, &mut stacks, &mut worklist) {
+                            return None;
+                        }
+                    }
+                }
+                OpCode::Jump { target } | OpCode::LoopBack { target } => {
+                    if !propagate(target, stack, &mut stacks, &mut worklist) {
+                        return None;
+                    }
+                }
+                OpCode::JumpIfFalse { target, .. }
+                | OpCode::JumpIfTrue { target, .. }
+                | OpCode::JumpIfNullish { target, .. }
+                | OpCode::JumpIfUndef { target, .. } => {
+                    if !propagate(target, stack.clone(), &mut stacks, &mut worklist) {
+                        return None;
+                    }
+                    if next_pc < len
+                        && !propagate(next_pc as u32, stack, &mut stacks, &mut worklist)
+                    {
+                        return None;
+                    }
+                }
+                OpCode::Return { .. } | OpCode::Throw { .. } | OpCode::ThrowTypeError { .. } => {}
+                _ => {
+                    if next_pc < len
+                        && !propagate(next_pc as u32, stack, &mut stacks, &mut worklist)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        Some(stacks)
+    }
+
+    /// Returns `true` when Tier-2 JIT code may omit runtime `PushTry`/`PopTry` calls and
+    /// materialize `frame.try_stack` lazily on cold `Error`/`Bailout`/`FuelExhausted` exits.
+    pub fn can_omit_jit_try(&self) -> bool {
+        self.compute_jit_try_stacks().is_some()
+    }
+
+    /// Computes a static table of contiguous [`TryRange`] entries when [`Self::can_omit_jit_try`]
+    /// holds.
+    pub fn compute_try_table(&self) -> Option<Vec<TryRange>> {
+        let stacks = self.compute_jit_try_stacks()?;
+        let mut ranges = Vec::new();
+        let mut active: Vec<TryRange> = Vec::new();
+        for (pc, stack_opt) in stacks.into_iter().enumerate() {
+            let pc_u32 = pc as u32;
+            let cur = stack_opt.unwrap_or_default();
+            let mut common = 0usize;
+            while common < active.len()
+                && common < cur.len()
+                && (
+                    active[common].catch_target,
+                    active[common].catch_reg,
+                    active[common].finally_target,
+                ) == cur[common]
+            {
+                common += 1;
+            }
+            while active.len() > common {
+                if let Some(mut finished) = active.pop() {
+                    finished.end_pc = pc_u32;
+                    if finished.end_pc > finished.start_pc {
+                        ranges.push(finished);
+                    }
+                }
+            }
+            for &(catch_target, catch_reg, finally_target) in &cur[common..] {
+                active.push(TryRange {
+                    start_pc: pc_u32,
+                    end_pc: pc_u32,
+                    catch_target,
+                    catch_reg,
+                    finally_target,
+                });
+            }
+        }
+        let end = self.code.len() as u32;
+        for mut finished in active.drain(..) {
+            finished.end_pc = end;
+            if finished.end_pc > finished.start_pc {
+                ranges.push(finished);
+            }
+        }
+        Some(ranges)
+    }
+
+    /// Returns the outermost-to-innermost active [`TryRange`] stack immediately before executing
+    /// `self.code[pc]`, or `None` if `try` omission is not valid for this prototype.
+    pub fn try_stack_at_pc(&self, pc: u32) -> Option<Vec<TryRange>> {
+        let stacks = self.compute_jit_try_stacks()?;
+        let stack = stacks.get(pc as usize)?.as_ref()?;
+        Some(
+            stack
+                .iter()
+                .map(|&(catch_target, catch_reg, finally_target)| TryRange {
+                    start_pc: pc,
+                    end_pc: pc.saturating_add(1),
+                    catch_target,
+                    catch_reg,
+                    finally_target,
+                })
+                .collect(),
+        )
     }
 
     /// Attaches a shared script source `Arc` to every prototype with a recorded source span.
