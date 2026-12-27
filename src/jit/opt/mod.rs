@@ -467,6 +467,38 @@ pub enum BitOp {
     Not,
 }
 
+/// Single cached entry in a polymorphic property read ([`Op::GetPropPoly`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PropGetEntry {
+    /// Own data property at fixed `slot` (inline or overflow).
+    Own {
+        /// Expected receiver hidden-class shape ID.
+        shape: u32,
+        /// Slot index on the receiver object.
+        slot: u32,
+    },
+    /// 1-hop prototype data property on `holder_idx` guarded by `proto_shape`.
+    Proto1Hop {
+        /// Expected receiver hidden-class shape ID.
+        shape: u32,
+        /// Expected direct prototype handle index (`holder_idx`).
+        holder_idx: u32,
+        /// Expected hidden-class shape ID of the holder prototype.
+        proto_shape: u32,
+        /// Slot index on the holder prototype object.
+        slot: u32,
+    },
+}
+
+/// Single cached entry in a polymorphic property write ([`Op::SetPropPoly`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PropSetEntry {
+    /// Expected receiver hidden-class shape ID.
+    pub shape: u32,
+    /// Slot index on the receiver object (inline or overflow).
+    pub slot: u32,
+}
+
 /// Deoptimization frame snapshot attached to a check or speculative instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameState {
@@ -887,6 +919,20 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Polymorphic property read with inline/overflow own & 1-hop proto dispatch,
+    /// falling back directly to `JitHelpers::get_prop` on miss.
+    GetPropPoly {
+        /// Receiver object value.
+        obj: ValId,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Cached shape entries (up to 4).
+        entries: Box<[PropGetEntry]>,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Stores an own object slot at a shape-guarded offset.
     StoreField {
         /// Object value (already guarded by `CheckShape`).
@@ -895,6 +941,59 @@ pub enum Op {
         slot: u32,
         /// Value to store.
         val: ValId,
+    },
+    /// Direct property store/define via `JitHelpers::set_prop` or `define_own_prop`.
+    SetProp {
+        /// Receiver object value.
+        obj: ValId,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Value to store.
+        val: ValId,
+        /// If `true`, calls `define_own_prop`; otherwise calls `set_prop`.
+        define_own: bool,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Polymorphic own-property write with inline/overflow slot dispatch,
+    /// falling back directly to `JitHelpers::set_prop` on miss.
+    SetPropPoly {
+        /// Receiver object value.
+        obj: ValId,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Value to store.
+        val: ValId,
+        /// Cached writable own-property shape entries (up to 4).
+        entries: Box<[PropSetEntry]>,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Shape-transition property write for null-prototype objects via `JitHelpers::set_prop_transition`,
+    /// falling back directly to `JitHelpers::set_prop` on miss.
+    SetPropTransition {
+        /// Receiver object value.
+        obj: ValId,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Value to store.
+        val: ValId,
+        /// Receiver shape before transition.
+        old_shape: u32,
+        /// Receiver shape after transition.
+        new_shape: u32,
+        /// Slot written by the transition.
+        slot: u32,
+        /// Expected direct prototype handle index (`0` for `null` prototype).
+        expected_proto_idx: u32,
+        /// Deopt frame state index.
+        frame: u32,
     },
     /// Allocates an ordinary object with `shape` and `slot_count` slots.
     AllocObject {
@@ -1025,6 +1124,10 @@ pub fn op_effects(op: &Op) -> Effects {
 
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
+        | Op::GetPropPoly { .. }
+        | Op::SetProp { .. }
+        | Op::SetPropPoly { .. }
+        | Op::SetPropTransition { .. }
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
@@ -1059,6 +1162,10 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::CheckValidityCell { .. } => Effects::SHAPES | Effects::GLOBALS | Effects::CALLS_JS,
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
+        | Op::GetPropPoly { .. }
+        | Op::SetProp { .. }
+        | Op::SetPropPoly { .. }
+        | Op::SetPropTransition { .. }
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
@@ -1142,7 +1249,8 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::LoadSeqDataPtr { obj, .. }
         | Op::LoadSeqTag { obj }
         | Op::LoadField { obj, .. }
-        | Op::GetProp { obj, .. } => f(*obj),
+        | Op::GetProp { obj, .. }
+        | Op::GetPropPoly { obj, .. } => f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             f(*idx);
             f(*len);
@@ -1221,7 +1329,10 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*idx);
             f(*val);
         }
-        Op::StoreField { obj, val, .. } => {
+        Op::StoreField { obj, val, .. }
+        | Op::SetProp { obj, val, .. }
+        | Op::SetPropPoly { obj, val, .. }
+        | Op::SetPropTransition { obj, val, .. } => {
             f(*obj);
             f(*val);
         }
@@ -1268,7 +1379,8 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::LoadSeqDataPtr { obj, .. }
         | Op::LoadSeqTag { obj }
         | Op::LoadField { obj, .. }
-        | Op::GetProp { obj, .. } => *obj = f(*obj),
+        | Op::GetProp { obj, .. }
+        | Op::GetPropPoly { obj, .. } => *obj = f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             *idx = f(*idx);
             *len = f(*len);
@@ -1349,7 +1461,10 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
             *idx = f(*idx);
             *val = f(*val);
         }
-        Op::StoreField { obj, val, .. } => {
+        Op::StoreField { obj, val, .. }
+        | Op::SetProp { obj, val, .. }
+        | Op::SetPropPoly { obj, val, .. }
+        | Op::SetPropTransition { obj, val, .. } => {
             *obj = f(*obj);
             *val = f(*val);
         }

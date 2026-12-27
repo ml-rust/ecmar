@@ -537,7 +537,7 @@ fn insert_boundary_conversions(
                 Op::LoadSeqTag { obj } | Op::LoadField { obj, .. } => {
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, None);
                 }
-                Op::GetProp { obj, frame, .. } => {
+                Op::GetProp { obj, frame, .. } | Op::GetPropPoly { obj, frame, .. } => {
                     let f = Some(*frame);
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
                 }
@@ -563,6 +563,19 @@ fn insert_boundary_conversions(
                 Op::StoreField { obj, val, .. } => {
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, None);
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, None);
+                }
+                Op::SetProp {
+                    obj, val, frame, ..
+                }
+                | Op::SetPropPoly {
+                    obj, val, frame, ..
+                }
+                | Op::SetPropTransition {
+                    obj, val, frame, ..
+                } => {
+                    let f = Some(*frame);
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                    *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
                 }
                 Op::CheckCallee { callee, frame, .. }
                 | Op::CheckArrayMethod { callee, frame, .. } => {

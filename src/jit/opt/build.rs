@@ -11,29 +11,25 @@ use crate::bytecode::{
     CALL_FLAG_HAS_ARGUMENTS, CALL_FLAG_HAS_TRY_OR_WITH, CALL_FLAG_UNESCAPED_ARGS,
     CALL_FLAG_USES_NEW_TARGET, CALL_FLAG_USES_SUPER_CALL, Constant, FunctionProto, OpCode,
 };
-use crate::heap::INLINE_PROP_SLOTS;
 use crate::ic::{BuiltinId, CallTarget, IcEntry, IcSlot, IcState};
 use crate::jit::cranelift::ProtoView;
+use crate::value::HeapKind;
 
-/// Returns the single monomorphic own-data `(shape, slot)` entry if `ic_idx` holds one
-/// inline slot (no proto, setter, transition, or overflow entries).
+/// Maximum number of polymorphic property IC arms emitted inline in `opt`.
+const MAX_OPT_POLY_ARMS: usize = 4;
+
+/// Returns the single monomorphic own-data `(shape, slot)` entry (inline or overflow)
+/// if `ic_idx` holds no proto, setter, or transition entries.
 fn mono_own_inline_entry(proto: &FunctionProto, ic_idx: u16) -> Option<IcEntry> {
     let slot = proto.ic_slot(ic_idx as usize)?;
     match slot {
-        IcSlot::MonoOwn(entry) => {
-            if (entry.slot as usize) < INLINE_PROP_SLOTS {
-                Some(*entry)
-            } else {
-                None
-            }
-        }
+        IcSlot::MonoOwn(entry) => Some(*entry),
         IcSlot::Full(ic) => {
             if ic.state() == IcState::Monomorphic
                 && ic.entries().len() == 1
                 && ic.proto_count() == 0
                 && ic.setter_count() == 0
                 && ic.transition_count() == 0
-                && (ic.entries()[0].slot as usize) < INLINE_PROP_SLOTS
             {
                 Some(ic.entries()[0])
             } else {
@@ -42,6 +38,103 @@ fn mono_own_inline_entry(proto: &FunctionProto, ic_idx: u16) -> Option<IcEntry> 
         }
         IcSlot::Empty => None,
     }
+}
+
+/// Collects up to [`MAX_OPT_POLY_ARMS`] own (inline/overflow) and 1-hop prototype data entries.
+fn collect_poly_get_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<super::PropGetEntry> {
+    let Some(slot) = proto.ic_slot(ic_idx as usize) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match slot {
+        IcSlot::Empty => {}
+        IcSlot::MonoOwn(entry) => {
+            out.push(super::PropGetEntry::Own {
+                shape: entry.shape.0,
+                slot: entry.slot,
+            });
+        }
+        IcSlot::Full(ic) => {
+            if ic.state() == IcState::Megamorphic {
+                return Vec::new();
+            }
+            for entry in ic.entries() {
+                if out.len() >= MAX_OPT_POLY_ARMS {
+                    break;
+                }
+                out.push(super::PropGetEntry::Own {
+                    shape: entry.shape.0,
+                    slot: entry.slot,
+                });
+            }
+            for p_slot in &ic.proto_entries()[..ic.proto_count()] {
+                if out.len() >= MAX_OPT_POLY_ARMS {
+                    break;
+                }
+                if let Some(p) = p_slot.as_ref()
+                    && p.receiver_kind == HeapKind::Object
+                    && p.getter.is_none()
+                    && let Some(expected_proto) = p.expected_proto
+                    && expected_proto == p.holder_handle
+                    && p.holder_handle.index() != 0
+                    && let Some(proto_shape) = p.proto_shape
+                    && p.is_cell_valid()
+                {
+                    out.push(super::PropGetEntry::Proto1Hop {
+                        shape: p.receiver_shape.0,
+                        holder_idx: p.holder_handle.index(),
+                        proto_shape: proto_shape.0,
+                        slot: p.holder_slot,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects up to [`MAX_OPT_POLY_ARMS`] writable own (inline/overflow) entries for `SetPropIc`.
+fn collect_poly_set_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<super::PropSetEntry> {
+    let Some(slot) = proto.ic_slot(ic_idx as usize) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match slot {
+        IcSlot::Empty => {}
+        IcSlot::MonoOwn(entry) => {
+            out.push(super::PropSetEntry {
+                shape: entry.shape.0,
+                slot: entry.slot,
+            });
+        }
+        IcSlot::Full(ic) => {
+            if ic.state() == IcState::Megamorphic || ic.setter_count() > 0 {
+                return Vec::new();
+            }
+            for entry in ic.entries() {
+                if out.len() >= MAX_OPT_POLY_ARMS {
+                    break;
+                }
+                out.push(super::PropSetEntry {
+                    shape: entry.shape.0,
+                    slot: entry.slot,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Returns a cached shape-transition entry with `null` prototype (no validity cell required).
+fn mono_null_proto_transition(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u32, u32, u32)> {
+    let ic = proto.ic_slot(ic_idx as usize)?.as_full()?;
+    if ic.entries().is_empty() && ic.setter_count() == 0 && ic.transition_count() == 1 {
+        let t = ic.transition_entry()?;
+        if t.proto.is_none() && t.is_cell_valid() {
+            return Some((t.old_shape.0, t.new_shape.0, t.slot, 0));
+        }
+    }
+    None
 }
 
 /// Returns `true` if `GetPropIc` should use sequence `.length` (`Array`/`TypedArray`).
@@ -1583,23 +1676,33 @@ pub fn build_graph_with_lookup<'a>(
                         );
                         set_reg(&mut cur_regs, dst, val_v);
                     } else {
-                        let val_v = emit_inst(
-                            &mut graph,
-                            bb,
-                            pc,
-                            Op::BytecodeOp {
-                                pc,
-                                dst: Some(dst),
+                        let poly_entries = collect_poly_get_entries(proto, ic_idx);
+                        let op = if !poly_entries.is_empty() {
+                            Op::GetPropPoly {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                entries: poly_entries.into_boxed_slice(),
                                 frame,
-                            },
-                            Repr::Boxed,
-                            Facts::unknown(),
-                        );
+                            }
+                        } else {
+                            Op::GetProp {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                frame,
+                            }
+                        };
+                        let val_v =
+                            emit_inst(&mut graph, bb, pc, op, Repr::Boxed, Facts::unknown());
                         set_reg(&mut cur_regs, dst, val_v);
                     }
                 }
                 OpCode::SetPropIc {
-                    obj, val, ic_idx, ..
+                    obj,
+                    name_idx,
+                    val,
+                    ic_idx,
                 } => {
                     let obj_v = get_reg(&cur_regs, obj);
                     let val_v = get_reg(&cur_regs, val);
@@ -1630,19 +1733,67 @@ pub fn build_graph_with_lookup<'a>(
                             Facts::unknown(),
                         );
                     } else {
-                        let _ = emit_inst(
-                            &mut graph,
-                            bb,
-                            pc,
-                            Op::BytecodeOp {
-                                pc,
-                                dst: None,
+                        let poly_entries = collect_poly_set_entries(proto, ic_idx);
+                        let op = if !poly_entries.is_empty() {
+                            Op::SetPropPoly {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                val: val_v,
+                                entries: poly_entries.into_boxed_slice(),
                                 frame,
-                            },
-                            Repr::Boxed,
-                            Facts::unknown(),
-                        );
+                            }
+                        } else if let Some((old_shape, new_shape, slot, expected_proto_idx)) =
+                            mono_null_proto_transition(proto, ic_idx)
+                        {
+                            Op::SetPropTransition {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                val: val_v,
+                                old_shape,
+                                new_shape,
+                                slot,
+                                expected_proto_idx,
+                                frame,
+                            }
+                        } else {
+                            Op::SetProp {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                val: val_v,
+                                define_own: false,
+                                frame,
+                            }
+                        };
+                        let _ = emit_inst(&mut graph, bb, pc, op, Repr::Boxed, Facts::unknown());
                     }
+                }
+                OpCode::DefineOwnPropIc {
+                    obj,
+                    name_idx,
+                    val,
+                    ic_idx,
+                } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let val_v = get_reg(&cur_regs, val);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::SetProp {
+                            obj: obj_v,
+                            name_idx,
+                            ic_idx,
+                            val: val_v,
+                            define_own: true,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
                 }
                 OpCode::GetIndex { dst, obj, key } => {
                     let obj_v = get_reg(&cur_regs, obj);
