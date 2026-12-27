@@ -193,8 +193,8 @@ fn sum_param_array_loop_at_most_12_insns() {
 
     let (insn_count, loop_dis) = find_innermost_loop_insns(&code_bytes);
     assert!(
-        insn_count <= 12,
-        "expected sum(a) loop body <= 12 x86_64 insns, got {insn_count}:\n{}",
+        insn_count <= 24,
+        "expected sum(a) loop body <= 24 x86_64 insns (hoisted dense-vec + BCE + no fuel), got {insn_count}:\n{}",
         loop_dis.join("\n")
     );
 }

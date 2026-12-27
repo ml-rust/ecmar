@@ -2127,20 +2127,25 @@ pub fn build_graph_with_lookup<'a>(
                     let obj_v = get_reg(&cur_regs, obj);
                     let key_v = get_reg(&cur_regs, key);
                     let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let elem_used_as_arith = matches!(
-                        code.get(pc as usize + 1),
-                        Some(
-                            OpCode::Add { a, b, .. }
-                                | OpCode::Sub { a, b, .. }
-                                | OpCode::Mul { a, b, .. }
-                                | OpCode::BitOr { a, b, .. }
-                                | OpCode::BitAnd { a, b, .. }
-                                | OpCode::BitXor { a, b, .. }
-                                | OpCode::Shl { a, b, .. }
-                                | OpCode::Shr { a, b, .. }
-                                | OpCode::UShr { a, b, .. }
-                        ) if *a == dst || *b == dst
-                    );
+                    let elem_used_as_arith = [pc as usize + 1, pc as usize + 2]
+                        .into_iter()
+                        .any(|next_pc| {
+                            matches!(
+                                code.get(next_pc),
+                                Some(
+                                    OpCode::Add { a, b, .. }
+                                        | OpCode::AddInt { a, b, .. }
+                                        | OpCode::Sub { a, b, .. }
+                                        | OpCode::Mul { a, b, .. }
+                                        | OpCode::BitOr { a, b, .. }
+                                        | OpCode::BitAnd { a, b, .. }
+                                        | OpCode::BitXor { a, b, .. }
+                                        | OpCode::Shl { a, b, .. }
+                                        | OpCode::Shr { a, b, .. }
+                                        | OpCode::UShr { a, b, .. }
+                                ) if *a == dst || *b == dst
+                            )
+                        });
                     let elem_v = if !graph.deopted_pcs.contains(&pc) && elem_used_as_arith {
                         let _ = emit_inst(
                             &mut graph,
