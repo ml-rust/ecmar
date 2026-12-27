@@ -205,7 +205,7 @@ fn receiver_num(vm: &Vm, this: JsValue) -> EcmaResult<f64> {
 }
 
 fn parse_radix_prefix_number(s: &str) -> Option<f64> {
-    let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let trimmed = s.trim_matches(crate::lexer::is_js_whitespace);
     let (radix, digits) = if let Some(rest) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
@@ -249,7 +249,7 @@ fn parse_special_string_number(s: &str) -> Option<f64> {
     if let Some(v) = parse_radix_prefix_number(s) {
         return Some(v);
     }
-    let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let trimmed = s.trim_matches(crate::lexer::is_js_whitespace);
     let unsigned = trimmed
         .strip_prefix('+')
         .or_else(|| trimmed.strip_prefix('-'))
@@ -656,11 +656,11 @@ fn num_to_precision(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn num_parse_int(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let raw = args
-        .first()
-        .map(|v| vm.format_value(*v))
-        .unwrap_or_default();
-    let s = raw.trim_start();
+    let raw = match args.first().copied() {
+        Some(v) => vm.to_js_string(v)?,
+        None => String::new(),
+    };
+    let s = raw.trim_start_matches(crate::lexer::is_js_whitespace);
     let (neg, mut body) = if let Some(rest) = s.strip_prefix('-') {
         (true, rest)
     } else if let Some(rest) = s.strip_prefix('+') {
@@ -695,30 +695,44 @@ fn num_parse_int(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         body = hex;
         radix = 16;
     }
-    let mut acc = 0.0f64;
-    let mut saw_digit = false;
     let r_u32 = radix as u32;
-    let r_f64 = f64::from(r_u32);
-    for ch in body.chars() {
-        let Some(d) = ch.to_digit(r_u32) else {
+    let mut digit_end = 0usize;
+    for (idx, ch) in body.char_indices() {
+        if ch.to_digit(r_u32).is_none() {
             break;
-        };
-        saw_digit = true;
-        acc = acc * r_f64 + f64::from(d);
+        }
+        digit_end = idx + ch.len_utf8();
     }
-    if !saw_digit {
+    if digit_end == 0 {
         return Ok(JsValue::from_f64(f64::NAN));
     }
+    let digits = &body[..digit_end];
+    let acc = if r_u32 == 10 {
+        // Use exact decimal-to-binary rounding for large integers (e.g. 99999999999999999999999 -> 1e23).
+        match digits.parse::<u64>() {
+            Ok(v) => v as f64,
+            Err(_) => digits.parse::<f64>().unwrap_or(f64::INFINITY),
+        }
+    } else {
+        let mut acc = 0.0f64;
+        let r_f64 = f64::from(r_u32);
+        for ch in digits.chars() {
+            if let Some(d) = ch.to_digit(r_u32) {
+                acc = acc * r_f64 + f64::from(d);
+            }
+        }
+        acc
+    };
     let val = if neg { -acc } else { acc };
     Ok(Vm::number_to_value(val))
 }
 
 fn num_parse_float(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let raw = args
-        .first()
-        .map(|v| vm.format_value(*v))
-        .unwrap_or_default();
-    let s = raw.trim_start();
+    let raw = match args.first().copied() {
+        Some(v) => vm.to_js_string(v)?,
+        None => String::new(),
+    };
+    let s = raw.trim_start_matches(crate::lexer::is_js_whitespace);
     if s.starts_with("Infinity") || s.starts_with("+Infinity") {
         return Ok(JsValue::from_f64(f64::INFINITY));
     }

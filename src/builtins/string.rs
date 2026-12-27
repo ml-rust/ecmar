@@ -1113,12 +1113,11 @@ pub(crate) fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
 /// Byte range of non-ASCII `s` after removing ECMAScript whitespace from the chosen ends.
 fn trim_range(s: &str, start: bool, end: bool) -> (usize, usize) {
-    // U+0085 has the Unicode White_Space property but is not ECMAScript whitespace.
-    let is_es_ws = |ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{FEFF}';
+    let ws = crate::lexer::is_js_whitespace;
     let t = match (start, end) {
-        (true, true) => s.trim_start_matches(is_es_ws).trim_end_matches(is_es_ws),
-        (true, false) => s.trim_start_matches(is_es_ws),
-        (false, true) => s.trim_end_matches(is_es_ws),
+        (true, true) => s.trim_start_matches(ws).trim_end_matches(ws),
+        (true, false) => s.trim_start_matches(ws),
+        (false, true) => s.trim_end_matches(ws),
         (false, false) => s,
     };
     let lo = t.as_ptr() as usize - s.as_ptr() as usize;

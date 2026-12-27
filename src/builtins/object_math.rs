@@ -5552,9 +5552,21 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
     };
     let has = match h.kind() {
         HeapKind::Object => {
-            prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
-                || (Some(h) == vm.cur_realm.global_this.as_handle()
-                    && vm.cur_realm.globals.contains_key(key.as_ref()))
+            if Some(h) == vm.cur_realm.global_this.as_handle() {
+                if Vm::lazy_builtin_bit(key.as_ref()) != 0 {
+                    let owned_key = key.into_owned();
+                    vm.ensure_lazy_global(&owned_key)?;
+                    prop_key
+                        .is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
+                        || vm.cur_realm.globals.contains_key(&owned_key)
+                } else {
+                    prop_key
+                        .is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
+                        || vm.cur_realm.globals.contains_key(key.as_ref())
+                }
+            } else {
+                prop_key.is_some_and(|k| vm.heap.get_own_property_key(h, k, &vm.shapes).is_some())
+            }
         }
         HeapKind::Array => {
             if key.as_ref() == "length" {

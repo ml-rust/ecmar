@@ -2185,7 +2185,7 @@ pub(crate) fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
-    let key = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let key = canonicalize_key(args.first().copied().unwrap_or_else(JsValue::undefined));
     flatten_key(vm, key);
     let val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let (existing_idx, new_key) = {

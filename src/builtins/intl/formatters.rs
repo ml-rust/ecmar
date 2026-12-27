@@ -421,7 +421,7 @@ impl DecimalInput {
     }
 
     fn from_js_str(raw: &str) -> Option<Self> {
-        let s = raw.trim_matches(is_js_whitespace);
+        let s = raw.trim_matches(crate::lexer::is_js_whitespace);
         if s.is_empty() {
             return Some(Self::zero(false));
         }
@@ -467,28 +467,6 @@ impl DecimalInput {
     fn is_one(&self) -> bool {
         self.digits == [1] && self.exp == 0
     }
-}
-
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0009}'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{FEFF}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{000A}'
-                | '\u{000D}'
-                | '\u{2028}'
-                | '\u{2029}'
-    )
 }
 
 fn parse_decimal_unsigned(s: &str) -> Option<DecimalInput> {
@@ -1843,7 +1821,7 @@ fn nf_format_getter(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 
 fn to_intl_numeric_f64(vm: &mut Vm, val: JsValue) -> EcmaResult<f64> {
     let str_info = vm.heap.as_str(val).map(|s| {
-        let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        let trimmed = s.trim_matches(crate::lexer::is_js_whitespace);
         let non_dec = if let Some(rest) = trimmed
             .strip_prefix("0b")
             .or_else(|| trimmed.strip_prefix("0B"))

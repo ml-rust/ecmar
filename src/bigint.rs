@@ -409,20 +409,6 @@ fn extract_top_bits(limbs: &[u64], bit_len: u64, count: u32) -> u64 {
     result
 }
 
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
 fn digit_value(b: u8, radix: u32) -> Option<u32> {
     let v = match b {
         b'0'..=b'9' => u32::from(b - b'0'),
@@ -589,7 +575,7 @@ impl JsBigInt {
 
     /// Parses a string according to ECMAScript `StringToBigInt`.
     pub(crate) fn parse_js_str(s: &str) -> Option<Self> {
-        let trimmed = s.trim_matches(is_js_whitespace);
+        let trimmed = s.trim_matches(crate::lexer::is_js_whitespace);
         if trimmed.is_empty() {
             return Some(Self::Small(0));
         }

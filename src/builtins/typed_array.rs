@@ -2460,7 +2460,7 @@ fn to_number_primitive(vm: &Vm, val: JsValue) -> EcmaResult<f64> {
             }
             HeapKind::String => {
                 if let Some(s) = vm.heap.as_str(val) {
-                    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+                    let t = s.trim_matches(crate::lexer::is_js_whitespace);
                     if t.is_empty() {
                         return Ok(0.0);
                     }

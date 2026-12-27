@@ -2357,9 +2357,22 @@ fn is_ident_start(ch: char) -> bool {
         )
 }
 
+/// ECMAScript `WhiteSpace` and `LineTerminator` code points (excludes U+0085 NEL and U+180E).
 #[inline]
-fn is_js_whitespace(ch: char) -> bool {
-    ch.is_whitespace() || ch == '\u{FEFF}'
+pub(crate) fn is_js_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n'
+            | '\x0B'
+            | '\x0C'
+            | '\r'
+            | ' '
+            | '\u{00A0}'
+            | '\u{FEFF}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
 }
 
 fn is_ident_part(ch: char) -> bool {
