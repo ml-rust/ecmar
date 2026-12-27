@@ -6226,6 +6226,17 @@ impl Vm {
         Ok(())
     }
 
+    /// Returns `globalThis` when the embedder installed a `Proxy` in its place.
+    ///
+    /// A proxy keeps its properties behind traps, so own-property lookup on it finds nothing.
+    #[inline]
+    fn proxy_global_this(&self) -> Option<Handle> {
+        self.cur_realm
+            .global_this
+            .as_handle()
+            .filter(|h| h.kind() == crate::value::HeapKind::Proxy)
+    }
+
     pub(crate) fn get_global_value(
         &mut self,
         name: &str,
@@ -6260,7 +6271,22 @@ impl Vm {
             }
             return Ok(v);
         }
-        if !self.cur_realm.global_this.is_undefined()
+        if let Some(proxy) = self.proxy_global_this() {
+            let receiver = self.cur_realm.global_this;
+            let key = self.heap.alloc_string(name)?;
+            let found = self.with_temp_roots(&[receiver, key], |vm| {
+                if !crate::builtins::proxy_has(vm, proxy, key)? {
+                    return Ok(None);
+                }
+                let Some(key_h) = key.as_handle() else {
+                    return Ok(None);
+                };
+                crate::builtins::proxy_get_with_handle(vm, proxy, key_h, receiver).map(Some)
+            })?;
+            if let Some(val) = found {
+                return Ok(val);
+            }
+        } else if !self.cur_realm.global_this.is_undefined()
             && self.has_property_str(self.cur_realm.global_this, name)
         {
             let name_owned = name.to_owned();
@@ -6325,6 +6351,35 @@ impl Vm {
             }
             self.bump_global_value_epoch();
             return Ok(());
+        }
+
+        if let Some(proxy) = self.proxy_global_this()
+            && !self.cur_realm.globals.contains_key(name)
+        {
+            let receiver = self.cur_realm.global_this;
+            let key = self.heap.alloc_string(name)?;
+            let stored = self.with_temp_roots(&[receiver, key, val], |vm| {
+                if !crate::builtins::proxy_has(vm, proxy, key)? {
+                    return Ok(None);
+                }
+                let Some(key_h) = key.as_handle() else {
+                    return Ok(None);
+                };
+                crate::builtins::proxy_set_with_handle(vm, proxy, key_h, val, receiver).map(Some)
+            })?;
+            match stored {
+                Some(true) => {
+                    self.bump_global_epoch();
+                    return Ok(());
+                }
+                Some(false) if strict => {
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot assign to read only property '{name}' of object"
+                    )));
+                }
+                Some(false) => return Ok(()),
+                None => {}
+            }
         }
 
         let gt_opt = self.cur_realm.global_this.as_handle();
