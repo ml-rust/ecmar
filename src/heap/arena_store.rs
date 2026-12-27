@@ -423,6 +423,9 @@ pub const fn ta_fast_tag(kind: TypedArrayKind) -> u32 {
 /// Maximum number of recycled array element vectors kept in [`SideTables::free_array_vecs`].
 const MAX_FREE_ARRAY_VECS: usize = 64;
 
+/// Maximum number of recycled `JsMap` payloads kept in [`SideTables::free_maps`].
+pub(super) const MAX_FREE_MAPS: usize = 32;
+
 /// Dense slot table with O(1) alloc, lookup, and freelist reuse.
 #[derive(Debug)]
 pub struct SlotTable<T> {
@@ -539,6 +542,8 @@ pub struct SideTables {
     pub promises: SlotTable<JsPromise>,
     /// Map payloads (`HeapKind::Map`).
     pub maps: SlotTable<JsMap>,
+    /// Recycled empty `JsMap` payloads (capped at [`MAX_FREE_MAPS`]).
+    pub free_maps: Vec<JsMap>,
     /// Set payloads (`HeapKind::Set`).
     pub sets: SlotTable<JsSet>,
     /// WeakMap payloads (`HeapKind::WeakMap`).
@@ -759,8 +764,12 @@ impl SideTables {
                     }
                 }
                 HeapKind::Map => {
-                    if let Some(m) = self.maps.free(payload_idx) {
+                    if let Some(mut m) = self.maps.free(payload_idx) {
                         freed_bytes = freed_bytes.saturating_add(map_side_cost(m.entries.len()));
+                        if self.free_maps.len() < MAX_FREE_MAPS {
+                            m.clear();
+                            self.free_maps.push(m);
+                        }
                     }
                 }
                 HeapKind::Set => {

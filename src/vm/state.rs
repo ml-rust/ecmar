@@ -199,6 +199,9 @@ pub(crate) const ARG_POOL_MAX: usize = 16;
 /// Maximum number of slots permitted on the contiguous VM register stack (8 MiB of `JsValue`).
 pub(crate) const MAX_REG_STACK: usize = 1_048_576;
 
+/// Number of preallocated small non-negative integer strings (`"0".."1023"`) cached on [`Vm`].
+pub(crate) const SMALL_INT_STR_CACHE_LEN: usize = 1024;
+
 /// Lazy `{ index, input, groups }` metadata for a `RegExp.exec` result array.
 #[derive(Clone, Copy)]
 pub(crate) struct RegExpMatchMeta {
@@ -1951,6 +1954,11 @@ pub struct Vm {
     /// Heap-stable raw NaN-boxed bits mirror of [`Self::ascii_chars`] for inline JIT access.
     #[cfg(feature = "jit")]
     pub(crate) ascii_char_bits: Option<Box<[u64; 128]>>,
+    /// Preallocated, GC-rooted raw NaN-boxed bits for `"0".."1023"`.
+    pub(crate) small_int_strs: Box<[u64; SMALL_INT_STR_CACHE_LEN]>,
+    /// Reusable scratch buffer for `jit_array_join`.
+    #[cfg(feature = "jit")]
+    pub(crate) join_scratch: String,
     /// GC-rooted heap-constant (`String` and `BigInt`) handle cache indexed by `[proto_id][const_idx]`.
     pub(crate) proto_str_cache: Vec<Vec<Option<Handle>>>,
     /// Per-atom cached heap string values (`JsValue::empty()` when unpopulated).
@@ -2371,6 +2379,26 @@ impl Vm {
         let mut heap = Heap::new(config.max_heap_bytes);
         let initial_cell_bytes = crate::vm::VALIDITY_CELL_BYTES;
         heap.add_external_bytes(initial_cell_bytes);
+        let mut small_int_strs =
+            Box::new([JsValue::undefined().to_bits(); SMALL_INT_STR_CACHE_LEN]);
+        let mut num_buf = [0u8; 16];
+        for (i, slot) in small_int_strs.iter_mut().enumerate() {
+            let mut pos = num_buf.len();
+            let mut v = i;
+            if v == 0 {
+                pos -= 1;
+                num_buf[pos] = b'0';
+            } else {
+                while v > 0 {
+                    pos -= 1;
+                    num_buf[pos] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                }
+            }
+            if let Ok(h) = heap.alloc_inline_ascii(&num_buf[pos..]) {
+                *slot = JsValue::from_handle(h).to_bits();
+            }
+        }
         Self {
             heap,
             shapes,
@@ -2458,6 +2486,9 @@ impl Vm {
             ascii_chars: [None; 128],
             #[cfg(feature = "jit")]
             ascii_char_bits: None,
+            small_int_strs,
+            #[cfg(feature = "jit")]
+            join_scratch: String::new(),
             proto_str_cache: Vec::new(),
             atom_str_cache: Vec::new(),
             temp_roots: Vec::new(),
@@ -8490,6 +8521,12 @@ impl Vm {
         }
         for s in self.ascii_chars.iter().copied().flatten() {
             f("ascii_chars", JsValue::from_handle(s));
+        }
+        for &bits in self.small_int_strs.iter() {
+            let v = JsValue::from_bits(bits);
+            if v.as_handle().is_some() {
+                f("small_int_strs", v);
+            }
         }
         if include_proto_caches {
             for tpl in &self.young_template_handles {

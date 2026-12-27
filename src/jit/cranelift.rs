@@ -18869,9 +18869,47 @@ fn emit_call(
                     builder.ins().brif(is_smi, smi_blk, &[], other_blk, &[]);
 
                     builder.switch_to_block(smi_blk);
+                    let arg0_i32 = builder.ins().ireduce(types::I32, arg0_v);
+                    let small_int_tbl_ptr = builder.ins().load(
+                        state.ptr_ty,
+                        MemFlagsData::trusted(),
+                        state.ctx_ptr,
+                        offset_of!(JitContext, small_int_strs_ptr) as i32,
+                    );
+                    let has_tbl = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, small_int_tbl_ptr, 0);
+                    let in_range = builder.ins().icmp_imm_s(
+                        IntCC::UnsignedLessThan,
+                        arg0_i32,
+                        crate::vm::SMALL_INT_STR_CACHE_LEN as i64,
+                    );
+                    let cache_ok = builder.ins().band(has_tbl, in_range);
+                    let smi_hit_blk = builder.create_block();
+                    let smi_miss_blk = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(cache_ok, smi_hit_blk, &[], smi_miss_blk, &[]);
+
+                    builder.switch_to_block(smi_hit_blk);
+                    let idx_ext = if state.ptr_ty == types::I32 {
+                        arg0_i32
+                    } else {
+                        builder.ins().uextend(state.ptr_ty, arg0_i32)
+                    };
+                    let off = builder.ins().ishl_imm_s(idx_ext, 3);
+                    let entry_ptr = builder.ins().iadd(small_int_tbl_ptr, off);
+                    let cached_bits =
+                        builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), entry_ptr, 0);
+                    builder
+                        .ins()
+                        .jump(merge_blk, &[BlockArg::Value(cached_bits)]);
+
+                    builder.switch_to_block(smi_miss_blk);
                     state.emit_flush_regs(builder, state.live_mask(pc));
                     state.flush_fuel(builder);
-                    let arg0_i32 = builder.ins().ireduce(types::I32, arg0_v);
                     let smi_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, i32_to_str));
                     let smi_call = builder.ins().call_indirect(
                         state.sigs.i32_to_str,
@@ -20613,9 +20651,45 @@ fn emit_call(
         builder.ins().brif(is_int, int_blk, &[], slow_blk, &[]);
 
         builder.switch_to_block(int_blk);
+        let arg_i32 = builder.ins().ireduce(types::I32, arg0);
+        let small_int_tbl_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, small_int_strs_ptr) as i32,
+        );
+        let has_tbl = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, small_int_tbl_ptr, 0);
+        let in_range = builder.ins().icmp_imm_s(
+            IntCC::UnsignedLessThan,
+            arg_i32,
+            crate::vm::SMALL_INT_STR_CACHE_LEN as i64,
+        );
+        let cache_ok = builder.ins().band(has_tbl, in_range);
+        let int_hit_blk = builder.create_block();
+        let int_miss_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(cache_ok, int_hit_blk, &[], int_miss_blk, &[]);
+
+        builder.switch_to_block(int_hit_blk);
+        let idx_ext = if state.ptr_ty == types::I32 {
+            arg_i32
+        } else {
+            builder.ins().uextend(state.ptr_ty, arg_i32)
+        };
+        let off = builder.ins().ishl_imm_s(idx_ext, 3);
+        let entry_ptr = builder.ins().iadd(small_int_tbl_ptr, off);
+        let cached_bits = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), entry_ptr, 0);
+        builder.def_var(state.tmp_i64, cached_bits);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(int_miss_blk);
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
-        let arg_i32 = builder.ins().ireduce(types::I32, arg0);
         let i32_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, i32_to_str));
         let i32_inst =
             builder
@@ -21794,7 +21868,7 @@ fn emit_arith(
         builder.switch_to_block(add_slow_fallback_blk);
         let str_add_slow_blk = builder.create_block();
         builder.set_cold_block(str_add_slow_blk);
-        if state.optimize && state.active_loop_idx.get().is_none() {
+        if state.optimize {
             let check_str_i32_blk = builder.create_block();
             let a_str = {
                 let p = builder.ins().ushr_imm_s(a, 32);
@@ -23386,6 +23460,7 @@ mod tests {
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr: std::ptr::null(),
+            small_int_strs_ptr: std::ptr::null(),
             builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             fn_call_bits: 0,
             fn_apply_bits: 0,
@@ -23873,6 +23948,7 @@ mod tests {
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr: std::ptr::null(),
+            small_int_strs_ptr: std::ptr::null(),
             builtin_fn_bits: [0; crate::ic::BUILTIN_ID_COUNT],
             fn_call_bits: 0,
             fn_apply_bits: 0,

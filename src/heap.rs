@@ -4304,6 +4304,36 @@ impl Heap {
         self.alloc(HeapObject::Array(elements))
     }
 
+    /// Allocates a holey array of length `len`, storing arrays up to
+    /// [`arena_store::INLINE_ARRAY_CAP`] directly inline without a backing `Vec`.
+    #[inline]
+    pub fn alloc_holey_array(&mut self, len: usize) -> EcmaResult<Handle> {
+        if len <= arena_store::INLINE_ARRAY_CAP {
+            let empty = [JsValue::empty().to_bits(); arena_store::INLINE_ARRAY_CAP];
+            return self.alloc_inline_array_bits(&empty[..len]);
+        }
+        self.alloc_array(vec![JsValue::empty(); len])
+    }
+
+    /// Allocates an empty `Map` object, reusing a recycled `JsMap` from the pool when available.
+    #[inline]
+    pub fn alloc_empty_map(&mut self) -> EcmaResult<Handle> {
+        let side_cost = arena_store::map_side_cost(0);
+        self.check_budget(HEADER_BYTES + side_cost)?;
+        let proto = self.default_protos.map;
+        let map = self.tables.free_maps.pop().unwrap_or_default();
+        let idx = self.tables.maps.alloc(map);
+        self.alloc_payload_cell(HeapKind::Map, idx, proto, side_cost)
+            .inspect_err(|_| {
+                if let Some(mut m) = self.tables.maps.free(idx)
+                    && self.tables.free_maps.len() < arena_store::MAX_FREE_MAPS
+                {
+                    m.clear();
+                    self.tables.free_maps.push(m);
+                }
+            })
+    }
+
     /// Allocates a small inline-stored dense array (`bits.len() <= INLINE_ARRAY_CAP`)
     /// directly in the arena without allocating a backing `Vec`.
     pub(crate) fn alloc_inline_array_bits(&mut self, bits: &[u64]) -> EcmaResult<Handle> {

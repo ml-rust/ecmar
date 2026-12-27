@@ -30,7 +30,7 @@ pub(crate) use ops::{MAX_DENSE_ARRAY_LEN, SPARSE_LEN_KEY, SetPropLookup};
 pub(crate) use runtime_ops::RuntimeOp;
 pub(crate) use runtime_ops::js_pow;
 #[cfg(feature = "jit")]
-pub(crate) use state::{FrameExit, GlobalVarSlot, JitCodeTier};
+pub(crate) use state::{FrameExit, GlobalVarSlot, JitCodeTier, SMALL_INT_STR_CACHE_LEN};
 
 pub(crate) use realm_state::{RealmSlot, RealmState};
 pub(crate) use script_cache::{

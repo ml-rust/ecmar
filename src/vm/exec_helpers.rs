@@ -7976,6 +7976,7 @@ impl Vm {
         ctx.object_proto_clean = u32::from(self.is_virtual_alloc_proto_clean());
         ctx.shape_enum_arrays_ptr = self.shape_enum_arrays.as_ptr();
         ctx.shape_enum_arrays_len = self.shape_enum_arrays.len();
+        ctx.small_int_strs_ptr = self.small_int_strs.as_ptr();
         ctx.object_proto_idx = self.cur_realm.object_proto.map_or(0, Handle::index);
         ctx.for_in_proto_clean =
             u32::from(self.proto_chain_has_no_enum_keys(self.cur_realm.object_proto));
@@ -9141,6 +9142,7 @@ impl Vm {
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr: self.ensure_ascii_char_bits().unwrap_or(std::ptr::null()),
+            small_int_strs_ptr: self.small_int_strs.as_ptr(),
             builtin_fn_bits: self.cur_realm.builtin_fn_bits,
             fn_call_bits: self.cur_realm.fn_call_bits,
             fn_apply_bits: self.cur_realm.fn_apply_bits,

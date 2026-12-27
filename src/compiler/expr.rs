@@ -1345,6 +1345,72 @@ impl Compiler {
             _ => {}
         }
 
+        if op == BinOp::Add {
+            let mut parts = Vec::new();
+            let mut cur = left;
+            while let Expr::Binary {
+                op: BinOp::Add,
+                left: l,
+                right: r,
+            } = cur
+            {
+                parts.push(r.as_ref());
+                cur = l.as_ref();
+            }
+            parts.push(cur);
+            parts.reverse();
+            parts.push(right);
+
+            if parts.len() >= 3
+                && parts.len() <= 16
+                && (matches!(parts[0], Expr::String(_)) || matches!(parts[1], Expr::String(_)))
+            {
+                let is_pure_prim = |e: &Expr| {
+                    matches!(
+                        e,
+                        Expr::String(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Null
+                    )
+                };
+                let is_side_effect_free = |e: &Expr| {
+                    matches!(
+                        e,
+                        Expr::String(_)
+                            | Expr::Number(_)
+                            | Expr::Bool(_)
+                            | Expr::Null
+                            | Expr::Ident(_)
+                    )
+                };
+                let mut eligible = true;
+                for i in 0..parts.len() - 1 {
+                    if !is_pure_prim(parts[i])
+                        && !parts[i + 1..].iter().all(|p| is_side_effect_free(p))
+                    {
+                        eligible = false;
+                        break;
+                    }
+                }
+                if eligible {
+                    let count_u16 = parts.len() as u16;
+                    return self.with_saved_regs(|this| {
+                        let base = this.alloc_temp()?;
+                        for _ in 1..count_u16 {
+                            this.alloc_temp()?;
+                        }
+                        for (slot, part) in parts.iter().enumerate() {
+                            this.compile_expr(part, base + slot as u16)?;
+                        }
+                        this.cur_mut()?.emit(OpCode::ConcatN {
+                            dst,
+                            base,
+                            count: count_u16,
+                        });
+                        Ok(())
+                    });
+                }
+            }
+        }
+
         let saved_regs = self.cur()?.next_reg;
         let a = self.alloc_temp()?;
         let b = self.alloc_temp()?;

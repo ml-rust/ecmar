@@ -156,6 +156,8 @@ pub struct JitContext {
     pub typeof_bits: [u64; 8],
     /// Pointer to 128 preallocated, GC-rooted ASCII single-character string bits (`JsValue::to_bits()`).
     pub ascii_chars_ptr: *const u64,
+    /// Pointer to `SMALL_INT_STR_CACHE_LEN` preallocated, GC-rooted `"0".."1023"` string bits.
+    pub small_int_strs_ptr: *const u64,
     /// Raw NaN-boxed `JsValue` bits of tagged native builtins, indexed by `BuiltinId::index()`.
     pub builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
     /// Raw NaN-boxed `JsValue` bits of built-in `Function.prototype.call` (`0` when unset).
@@ -371,6 +373,7 @@ impl JitContext {
             ic_hits: 0,
             typeof_bits,
             ascii_chars_ptr,
+            small_int_strs_ptr: std::ptr::null(),
             builtin_fn_bits,
             fn_call_bits,
             fn_apply_bits,
@@ -2898,6 +2901,9 @@ pub(crate) extern "C" fn jit_i32_to_str(ctx: *mut JitContext, n: i32) -> u64 {
     }
     // SAFETY: the JIT never holds a Rust reference to `Vm` across a helper call.
     let vm = unsafe { &mut *vm_ptr };
+    if (0..crate::vm::SMALL_INT_STR_CACHE_LEN as i32).contains(&n) {
+        return vm.small_int_strs[n as usize];
+    }
     let mut buf = [0u8; 12];
     let mut i = buf.len();
     let neg = n < 0;
@@ -6208,7 +6214,8 @@ pub(crate) extern "C" fn jit_array_join(ctx: *mut JitContext, arr_bits: u64, sep
                 };
                 let sep_str = sep_cow.as_deref().unwrap_or(",");
                 let mut fast_ok = true;
-                let mut out = String::with_capacity(len.saturating_mul(4 + sep_str.len()));
+                let mut out = std::mem::take(&mut vm.join_scratch);
+                out.clear();
                 let mut num_buf = [0u8; 12];
                 if let Some(elems) = vm.heap.array(h) {
                     for i in 0..len {
@@ -6248,10 +6255,22 @@ pub(crate) extern "C" fn jit_array_join(ctx: *mut JitContext, arr_bits: u64, sep
                     fast_ok = false;
                 }
                 if fast_ok {
-                    if vm.needs_gc_safepoint() {
-                        vm.gc_safepoint()?;
+                    if vm.needs_gc_safepoint()
+                        && let Err(err) = vm.gc_safepoint()
+                    {
+                        if out.capacity() <= 4096 {
+                            vm.join_scratch = out;
+                        }
+                        return Err(err);
                     }
-                    return Ok(vm.heap.alloc_string(out)?.to_bits());
+                    let res = vm.heap.alloc_str(&out);
+                    if out.capacity() <= 4096 {
+                        vm.join_scratch = out;
+                    }
+                    return Ok(JsValue::from_handle(res?).to_bits());
+                }
+                if out.capacity() <= 4096 {
+                    vm.join_scratch = out;
                 }
             }
         }
@@ -6692,9 +6711,7 @@ pub(crate) extern "C" fn jit_new_map_0(ctx: *mut JitContext) -> u64 {
         if vm.needs_gc_safepoint() {
             vm.gc_safepoint()?;
         }
-        let h = vm
-            .heap
-            .alloc(crate::heap::HeapObject::Map(Box::default()))?;
+        let h = vm.heap.alloc_empty_map()?;
         Ok(JsValue::from_handle(h).to_bits())
     })
 }
@@ -6714,7 +6731,7 @@ pub(crate) extern "C" fn jit_new_array_1(ctx: *mut JitContext, len_bits: u64) ->
             }
             let len = n as usize;
             vm.heap.check_budget(len.saturating_mul(8))?;
-            let h = vm.heap.alloc_array(vec![JsValue::empty(); len])?;
+            let h = vm.heap.alloc_holey_array(len)?;
             return Ok(JsValue::from_handle(h).to_bits());
         }
         let ctor_bits = vm.cur_realm.builtin_fn_bits[crate::ic::BuiltinId::ArrayCtor.index()];
