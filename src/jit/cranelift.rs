@@ -8545,6 +8545,7 @@ fn is_pure_inline_callee_inner<'a>(
                     ic.proto_entry().is_some_and(|e| {
                         e.getter.is_none()
                             && e.receiver_kind == crate::value::HeapKind::Object
+                            && e.is_cell_valid()
                             && e.holder_slot
                                 .checked_mul(8)
                                 .and_then(|v| i32::try_from(v).ok())
@@ -10585,6 +10586,7 @@ fn emit_inlined_pure_callee_inner(
                         );
                         let priv_done = builder.create_block();
                         builder.append_block_param(priv_done, types::I64);
+                        let mono_record = entries.len() == 1;
                         for entry in entries {
                             let shape_ok = builder.ins().icmp_imm_s(
                                 IntCC::Equal,
@@ -10610,6 +10612,17 @@ fn emit_inlined_pure_callee_inner(
                                 slot.hdr,
                                 slot.off,
                             );
+                            if mono_record {
+                                callee_facts.insert(
+                                    obj_v,
+                                    KnownObjFact {
+                                        shape: entry.shape,
+                                        cell_idx: cell_off,
+                                        hdr_ptr,
+                                        not_proto_frozen: false,
+                                    },
+                                );
+                            }
                             state.bump_ic_hit(builder);
                             builder
                                 .ins()
@@ -10646,7 +10659,7 @@ fn emit_inlined_pure_callee_inner(
                         state.bump_ic_hit(builder);
                         write_local(builder, dst, present);
                     } else {
-                        let (_cell_off, _hdr_ptr, actual_shape) = emit_arena_object_hdr(
+                        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
                             builder,
                             state,
                             obj_v,
@@ -10655,6 +10668,7 @@ fn emit_inlined_pure_callee_inner(
                         );
                         let has_done = builder.create_block();
                         builder.append_block_param(has_done, types::I64);
+                        let mono_record = entries.len() == 1;
                         for entry in entries {
                             let shape_ok = builder.ins().icmp_imm_s(
                                 IntCC::Equal,
@@ -10670,6 +10684,17 @@ fn emit_inlined_pure_callee_inner(
                                 crate::value::JsValue::from_bool(entry.slot != u32::MAX).to_bits()
                                     as i64,
                             );
+                            if mono_record {
+                                callee_facts.insert(
+                                    obj_v,
+                                    KnownObjFact {
+                                        shape: entry.shape,
+                                        cell_idx: cell_off,
+                                        hdr_ptr,
+                                        not_proto_frozen: false,
+                                    },
+                                );
+                            }
                             state.bump_ic_hit(builder);
                             builder
                                 .ins()
