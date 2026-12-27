@@ -1493,6 +1493,11 @@ pub type HostFn = Box<dyn Fn(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
 /// Host method or constructor callback receiving `this` explicitly.
 pub type HostMethodFn = Box<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
 
+/// Builds the script object for an [`EcmaError::Host`] from its name and message.
+pub type HostErrorFactory = fn(&mut Vm, &str, &str) -> EcmaResult<JsValue>;
+
+struct HostErrorFactoryState(HostErrorFactory);
+
 /// Re-entrant host function pointer receiving the callee handle, `this`, and arguments.
 pub type HostDataFn = fn(&mut Vm, Handle, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
 
@@ -7502,6 +7507,31 @@ impl Vm {
     /// Writes property `key` on `receiver` through setters, descriptors, and proxies.
     pub fn set_property(&mut self, receiver: JsValue, key: &str, value: JsValue) -> EcmaResult<()> {
         self.set_prop_ic(receiver, key, value, u32::MAX, 0)
+    }
+
+    /// Sets the function that builds the script object for an [`EcmaError::Host`].
+    ///
+    /// Without a factory, script catches an `Error` whose `name` is the host error name.
+    pub fn set_host_error_factory(&mut self, factory: HostErrorFactory) {
+        self.set_host_state(HostErrorFactoryState(factory));
+    }
+
+    /// Converts `err` to the value that a script `catch` clause receives, and clears it.
+    ///
+    /// Embedders use this to reject a promise with an error that a native call returned.
+    pub fn take_error_value(&mut self, err: &EcmaError) -> EcmaResult<JsValue> {
+        self.error_to_js_value(err)
+    }
+
+    pub(crate) fn host_error_to_js_value(
+        &mut self,
+        name: &str,
+        message: &str,
+    ) -> EcmaResult<JsValue> {
+        match self.host_state::<HostErrorFactoryState>().map(|s| s.0) {
+            Some(factory) => factory(self, name, message),
+            None => crate::builtins::alloc_error_object(self, name, message, None),
+        }
     }
 
     /// Stores opaque embedder host state of type `T` on this VM.

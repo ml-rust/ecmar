@@ -44,10 +44,11 @@ pub(crate) use state::{
 };
 pub use state::{
     CompiledCodeKind, CompiledFnLifecycle, ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH,
-    FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec, GlobalIcEntry, HostDataFn, HostFn,
-    HostMethodFn, JitDetailStatsSnapshot, JitTierKind, KeyKind, KeyedAccessOp, MAX_CONSOLE_ENTRIES,
-    MemoryBreakdown, Microtask, MinorGcProfile, OptFnCodeSize, OwnPropertySnapshot, PropAccessKind,
-    PropMissStat, RealmId, ReplaceReason, StopHandle, UncompiledCallStat, Vm, VmConfig, VmStats,
+    FastGetterFn, FastGetterSpec, FastHostFn, FastHostSpec, GlobalIcEntry, HostDataFn,
+    HostErrorFactory, HostFn, HostMethodFn, JitDetailStatsSnapshot, JitTierKind, KeyKind,
+    KeyedAccessOp, MAX_CONSOLE_ENTRIES, MemoryBreakdown, Microtask, MinorGcProfile, OptFnCodeSize,
+    OwnPropertySnapshot, PropAccessKind, PropMissStat, RealmId, ReplaceReason, StopHandle,
+    UncompiledCallStat, Vm, VmConfig, VmStats,
 };
 #[cfg(feature = "jit")]
 pub(crate) use state::{GcReason, MEGA_PROP_CACHE_MASK, MEGA_PROP_HASH_MUL, MegaPropEntry};

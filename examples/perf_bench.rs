@@ -111,6 +111,7 @@ fn error_variant(err: &EcmaError) -> &'static str {
         EcmaError::FuelExhausted => "FuelExhausted",
         EcmaError::Timeout => "Timeout",
         EcmaError::Thrown(_) => "Thrown",
+        EcmaError::Host { .. } => "Host",
     }
 }
 

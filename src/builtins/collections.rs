@@ -76,6 +76,7 @@ fn err_to_js_value(vm: &mut Vm, err: &EcmaError) -> EcmaResult<JsValue> {
         EcmaError::SyntaxError(msg) => {
             crate::builtins::alloc_error_object(vm, "SyntaxError", msg, None)
         }
+        EcmaError::Host { name, message } => vm.host_error_to_js_value(name, message),
         other => vm.heap.alloc_string(other.to_string()),
     }
 }

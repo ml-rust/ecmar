@@ -3485,6 +3485,7 @@ impl Vm {
                     | EcmaError::ReferenceError(_)
                     | EcmaError::RangeError(_)
                     | EcmaError::SyntaxError(_)
+                    | EcmaError::Host { .. }
             )
             && let Ok(val) = self.error_to_js_value(err)
         {
@@ -3501,6 +3502,7 @@ impl Vm {
                     | EcmaError::ReferenceError(_)
                     | EcmaError::RangeError(_)
                     | EcmaError::SyntaxError(_)
+                    | EcmaError::Host { .. }
             )
         {
             return Ok(val);
@@ -3519,6 +3521,7 @@ impl Vm {
             EcmaError::SyntaxError(m) => {
                 crate::builtins::alloc_error_object(self, "SyntaxError", m, None)
             }
+            EcmaError::Host { name, message } => self.host_error_to_js_value(name, message),
             other => self.heap.alloc_string(other.to_string()),
         }
     }

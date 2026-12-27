@@ -35,6 +35,16 @@ pub enum EcmaError {
     Timeout,
     /// Uncaught value thrown by user code.
     Thrown(String),
+    /// Named error raised by an embedder, such as a DOM exception.
+    ///
+    /// Script catches the object that the factory set with
+    /// [`Vm::set_host_error_factory`](crate::Vm::set_host_error_factory) builds from it.
+    Host {
+        /// Value of the `name` property.
+        name: String,
+        /// Value of the `message` property.
+        message: String,
+    },
 }
 
 impl fmt::Display for EcmaError {
@@ -48,6 +58,7 @@ impl fmt::Display for EcmaError {
             Self::FuelExhausted => write!(f, "FuelExhausted: instruction budget depleted"),
             Self::Timeout => write!(f, "RangeError: script watchdog timeout"),
             Self::Thrown(msg) => write!(f, "{msg}"),
+            Self::Host { name, message } => write!(f, "{name}: {message}"),
         }
     }
 }
