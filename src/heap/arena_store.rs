@@ -5,7 +5,7 @@
 //!
 //! - **`Object`** (`HeapKind::Object`):
 //!   - `word0`: `shape`, `kind`, `state`, `size_class`, `flags` (`EXTENSIBLE`,
-//!     `FROZEN`, `IS_PROTOTYPE`, `DICT_MODE`, `HAS_HOST_DATA`).
+//!     `FROZEN`, `IS_PROTOTYPE`, `DICT_MODE`, `HAS_HOST_DATA`, `HOST_COLLECTION`).
 //!   - `word1`: `proto` handle (`0` = null), `storage` = out-of-line `KIND_SLOTS`
 //!     cell handle (`0` = none).
 //!   - words `2..2 + INLINE_PROP_SLOTS`: inline property slots (`u64` `JsValue` bits).
@@ -250,6 +250,7 @@ pub fn inline_array_slice_mut(gc: &mut Gc, cell: u32) -> &mut [JsValue] {
 /// otherwise updates `word0.shape` to `FAST_META_ARRAY`, writes the new slot index
 /// and cached `data_ptr`, and returns the slot index.
 pub fn promote_inline_array(gc: &mut Gc, tables: &mut SideTables, cell: u32) -> u32 {
+    debug_assert_eq!(gc.kind(cell), HeapKind::Array as u8);
     let len = gc.storage(cell) as usize;
     let cap = inline_array_cap(gc, cell);
     let mut vec = tables.free_array_vecs.pop().unwrap_or_default();
@@ -276,14 +277,8 @@ pub fn promote_inline_array(gc: &mut Gc, tables: &mut SideTables, cell: u32) -> 
 }
 
 /// Header flag on `HeapKind::Object` cells marking an attached [`HostCollection`].
-/// Repurposes [`CellFlags::ITER_WATCHED`] (bit 7).
-///
-/// Invariant: [`CellFlags::ITER_WATCHED`] is only set on the 4 built-in iteration
-/// prototypes (`Array.prototype`, `Map.prototype`, `Set.prototype`,
-/// `ArrayIteratorPrototype`), which never have [`CellFlags::HAS_HOST_DATA`].
-/// Conversely, every [`HostCollection`] sets both [`CellFlags::HAS_HOST_DATA`]
-/// (bit 4) and `OBJ_FLAG_HOST_COLLECTION` (bit 7).
-pub const OBJ_FLAG_HOST_COLLECTION: CellFlags = CellFlags::ITER_WATCHED;
+/// Dedicated bit 7 ([`CellFlags::HOST_COLLECTION`]), never shared with iteration watching.
+pub const OBJ_FLAG_HOST_COLLECTION: CellFlags = CellFlags::HOST_COLLECTION;
 
 /// Header flag on `HeapKind::Object` cells marking a [`HostCollection`] with
 /// Web IDL `[LegacyOverrideBuiltIns]`, where supported named properties win over
@@ -710,7 +705,8 @@ impl SideTables {
         }
         const SPARSE_CELL_FLAGS: u8 = CellFlags::HAS_SPARSE_DATA.bits()
             | CellFlags::DICT_MODE.bits()
-            | CellFlags::HAS_HOST_DATA.bits();
+            | CellFlags::HAS_HOST_DATA.bits()
+            | CellFlags::HOST_COLLECTION.bits();
         let mut freed_bytes = 0usize;
         let mut maybe_sparse = flags.bits() & SPARSE_CELL_FLAGS != 0;
         if let Some(hk) = heap_kind_from_u8(kind) {
@@ -974,6 +970,7 @@ pub const fn owns_side_data(kind: u8, flags: CellFlags) -> bool {
         let sparse = CellFlags::HAS_SPARSE_DATA.bits()
             | CellFlags::DICT_MODE.bits()
             | CellFlags::HAS_HOST_DATA.bits()
+            | CellFlags::HOST_COLLECTION.bits()
             | if matches!(heap_kind_from_u8(kind), Some(HeapKind::BigInt)) {
                 BIGINT_FLAG_LARGE.bits()
             } else {
@@ -1219,6 +1216,7 @@ pub fn write_obj_slot(
 /// pointer (`ARRAY_DATA_PTR_OFFSET`) from its side-table slice.
 #[inline]
 pub fn sync_array_cell(gc: &mut Gc, cell: u32, elems: &[JsValue]) {
+    debug_assert_eq!(gc.kind(cell), HeapKind::Array as u8);
     let len = elems.len().min(u32::MAX as usize) as u32;
     gc.set_storage_raw(cell, len);
     gc.write_raw(cell, ARRAY_DATA_PTR_OFFSET, elems.as_ptr() as usize as u64);
@@ -1289,6 +1287,7 @@ fn ta_view_fields(ta: &JsTypedArray, bytes: &[u8], writable_ok: bool) -> (u32, u
 /// Synchronizes a `TypedArray` arena cell's inline header (`shape`, `writable`, `len`)
 /// and raw element pointer (`TA_DATA_PTR_OFFSET`) from its backing buffer.
 pub fn sync_typed_array_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
+    debug_assert_eq!(gc.kind(cell), HeapKind::TypedArray as u8);
     let payload_idx = gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
     let Some(ta) = tables.typed_arrays.get(payload_idx) else {
         return;
@@ -1335,6 +1334,7 @@ fn ta_cached_fields(gc: &Gc, tables: &SideTables, ta: &JsTypedArray) -> (u32, u3
 /// and cached flat ASCII pointer ([`STR_DATA_PTR_OFFSET`]).
 #[inline]
 pub fn sync_string_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
+    debug_assert_eq!(gc.kind(cell), HeapKind::String as u8);
     let payload_idx = gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
     let Some(s) = tables.strings.get(payload_idx) else {
         return;

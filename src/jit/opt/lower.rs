@@ -868,6 +868,23 @@ impl<'a> LowerState<'a> {
         (cell_off, hdr)
     }
 
+    #[inline]
+    fn bump_ic_hit(&self, builder: &mut FunctionBuilder<'_>) {
+        let hits = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, ic_hits) as i32,
+        );
+        let hits_next = builder.ins().iadd_imm_s(hits, 1);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            hits_next,
+            self.ctx_ptr,
+            offset_of!(JitContext, ic_hits) as i32,
+        );
+    }
+
     fn emit_check_seq_hdr(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -2185,6 +2202,7 @@ impl<'a> LowerState<'a> {
                 let forbidden =
                     CellFlags::DICT_MODE.bits() | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
                 let _ = self.emit_check_object_hdr(builder, ob, forbidden, *shape, *frame);
+                self.bump_ic_hit(builder);
                 self.set_val(id, ob, Repr::Boxed);
             }
             Op::CheckShapeWritable { obj, shape, frame } => {
@@ -2197,6 +2215,7 @@ impl<'a> LowerState<'a> {
                     | CellFlags::FROZEN.bits()
                     | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
                 let _ = self.emit_check_object_hdr(builder, ob, forbidden, *shape, *frame);
+                self.bump_ic_hit(builder);
                 self.set_val(id, ob, Repr::Boxed);
             }
             Op::GetProp {
@@ -2571,10 +2590,23 @@ impl<'a> LowerState<'a> {
                 let done_blk = builder.create_block();
                 builder.ins().brif(is_arr, arr_blk, &[], ta_blk, &[]);
 
-                // Dense JS Array store + GC write barrier.
+                // Dense JS Array store + frozen/hole guards + GC write barrier.
                 builder.switch_to_block(arr_blk);
+                let arr_flags = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), hdr, 7);
+                let frozen = builder
+                    .ins()
+                    .band_imm_s(arr_flags, i64::from(CellFlags::FROZEN.bits()));
+                let is_frozen = builder.ins().icmp_imm_s(IntCC::NotEqual, frozen, 0);
+                self.emit_deopt_if(builder, is_frozen, *frame);
                 let off8 = builder.ins().ishl_imm_s(idx_ext, 3);
                 let ep_arr = builder.ins().iadd(data_ptr, off8);
+                let old_val = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), ep_arr, 0);
+                let is_hole = builder.ins().icmp_imm_s(IntCC::Equal, old_val, TAG_EMPTY);
+                self.emit_deopt_if(builder, is_hole, *frame);
                 builder.ins().store(MemFlagsData::trusted(), vb, ep_arr, 0);
                 self.emit_arena_write_barrier(builder, cell_off, hdr, vb);
                 builder.ins().jump(done_blk, &[]);

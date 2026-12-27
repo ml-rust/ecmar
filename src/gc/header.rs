@@ -138,6 +138,27 @@ impl CellState {
 }
 
 /// Flag byte of header word 0.
+///
+/// Per-[`HeapKind`](crate::value::HeapKind) bit ownership:
+/// - Bit 0 (`EXTENSIBLE`): JS object extensibility (unused on `String` / `BigInt`).
+/// - Bit 1 (`FROZEN`): JS object frozen state (unused on `String` / `BigInt`).
+/// - Bit 2 (`IS_PROTOTYPE`): object sits on a prototype chain; also gates the
+///   fast-path check for the heap's `iter_watched_protos` table.
+/// - Bit 3 (`DICT_MODE`): dictionary property storage on `Object`;
+///   repurposed on `String` as `STR_FLAG_PACKED_ASCII`.
+/// - Bit 4 (`HAS_HOST_DATA`): entry exists in `SideTables::host_data`
+///   (and set alongside `HOST_COLLECTION` on `Object` host collections).
+/// - Bit 5 (`HAS_ELEMENTS`): kind-specific fast flag —
+///   `Object`: `OBJ_FLAG_HOST_COLLECTION_OVERRIDE`,
+///   `Array`: `ARRAY_FLAG_INLINE`,
+///   `Function`: `FN_FLAG_DIRECT`,
+///   `TypedArray`: `TA_FLAG_WRITABLE`,
+///   `String`: `STR_FLAG_ASCII`,
+///   `BigInt`: `BIGINT_FLAG_LARGE`.
+/// - Bit 6 (`HAS_SPARSE_DATA`): sparse side-map entries keyed by this cell
+///   (triggers `GcHost::cell_freed` on sweep; unused on `String`).
+/// - Bit 7 (`HOST_COLLECTION`): `Object`-only flag marking an attached
+///   `HostCollection` (`OBJ_FLAG_HOST_COLLECTION`). Never used for iteration watching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CellFlags(u8);
 
@@ -155,18 +176,21 @@ impl CellFlags {
     pub const FROZEN: Self = Self(1 << 1);
     /// The object is used as a prototype.
     pub const IS_PROTOTYPE: Self = Self(1 << 2);
-    /// Properties live in a side-table dictionary.
+    /// Properties live in a side-table dictionary (`Object`).
+    /// Repurposed on `String` as `STR_FLAG_PACKED_ASCII`.
     pub const DICT_MODE: Self = Self(1 << 3);
     /// Host data exists in the side table for this cell.
     pub const HAS_HOST_DATA: Self = Self(1 << 4);
-    /// The cell owns an elements cell.
+    /// Kind-specific fast flag (unused as generic elements bit):
+    /// `OBJ_FLAG_HOST_COLLECTION_OVERRIDE`, `ARRAY_FLAG_INLINE`, `FN_FLAG_DIRECT`,
+    /// `TA_FLAG_WRITABLE`, `STR_FLAG_ASCII`, `BIGINT_FLAG_LARGE`.
     pub const HAS_ELEMENTS: Self = Self(1 << 5);
     /// The heap layer holds sparse side-map entries keyed by this cell.
     ///
     /// The sweeper reports such a cell to [`crate::gc::GcHost::cell_freed`].
     pub const HAS_SPARSE_DATA: Self = Self(1 << 6);
-    /// The object is watched by the VM's iteration-intact guard.
-    pub const ITER_WATCHED: Self = Self(1 << 7);
+    /// The ordinary object has an attached `HostCollection` (`Object` only).
+    pub const HOST_COLLECTION: Self = Self(1 << 7);
 
     /// Returns the raw flag byte.
     pub const fn bits(self) -> u8 {
@@ -412,5 +436,6 @@ mod tests {
         assert!(!g.contains(CellFlags::FROZEN));
         assert_eq!(g.bits(), CellFlags::DICT_MODE.bits());
         assert_eq!(CellFlags::HAS_HOST_DATA.bits(), 16);
+        assert_eq!(CellFlags::HOST_COLLECTION.bits(), 128);
     }
 }

@@ -2145,6 +2145,9 @@ pub struct Heap {
     pub(crate) global_value_epoch: u64,
     /// Arena cell indices of marked realm `globalThis` objects.
     global_cells: Vec<u32>,
+    /// Arena cell indices of prototypes watched by the VM's iteration-intact guard.
+    /// Not a strong root; dead entries are pruned after full and minor GC.
+    iter_watched_protos: Vec<u32>,
     /// Cached `entries.as_ptr()` of realm 0 `globalThis`'s `DictProperties`.
     #[cfg(feature = "jit")]
     pub(crate) root_global_dict_ptr: *mut u8,
@@ -2188,6 +2191,7 @@ impl Heap {
             global_struct_epoch: 1,
             global_value_epoch: 1,
             global_cells: Vec::new(),
+            iter_watched_protos: Vec::new(),
             #[cfg(feature = "jit")]
             root_global_dict_ptr: std::ptr::null_mut(),
             #[cfg(feature = "jit")]
@@ -4274,20 +4278,37 @@ impl Heap {
     pub(crate) fn mark_iter_watched(&mut self, handle: Handle) {
         let cell = handle.index();
         if self.gc.is_allocated(cell) {
-            arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::ITER_WATCHED, true);
+            arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::IS_PROTOTYPE, true);
+            if !self.iter_watched_protos.contains(&cell) {
+                self.iter_watched_protos.push(cell);
+            }
+        }
+    }
+
+    /// Adds or removes `handle` from the VM's iteration-intact watched prototype table.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn set_iter_watched(&mut self, handle: Handle, watched: bool) {
+        if watched {
+            self.mark_iter_watched(handle);
+        } else {
+            let cell = handle.index();
+            self.iter_watched_protos.retain(|&c| c != cell);
         }
     }
 
     /// Returns `true` when `handle` is watched by the VM's iteration-intact guard.
-    /// Excludes `HostCollection` cells, which repurpose `ITER_WATCHED` alongside `HAS_HOST_DATA`.
+    /// Fast-paths to `false` whenever `IS_PROTOTYPE` is unset on the cell header.
     #[inline]
     pub(crate) fn is_iter_watched(&self, handle: Handle) -> bool {
         let cell = handle.index();
         if !self.gc.is_allocated(cell) {
             return false;
         }
-        let flags = self.gc.flags(cell);
-        flags.contains(CellFlags::ITER_WATCHED) && !flags.contains(CellFlags::HAS_HOST_DATA)
+        if !self.gc.flags(cell).contains(CellFlags::IS_PROTOTYPE) {
+            return false;
+        }
+        self.iter_watched_protos.contains(&cell)
     }
 
     /// Returns a reusable small array backing vector with capacity at least `min_cap`.
@@ -5796,16 +5817,15 @@ impl Heap {
     }
 
     /// Returns `true` if `handle` is an ordinary object with an attached [`HostCollection`].
-    /// Checks cell-header flags (`HAS_HOST_DATA` && `OBJ_FLAG_HOST_COLLECTION`) with no hash lookup.
+    /// Checks the dedicated `OBJ_FLAG_HOST_COLLECTION` bit with no hash lookup.
     #[inline]
     pub fn is_host_collection(&self, handle: Handle) -> bool {
         let cell = handle.index();
-        if !self.is_object_cell(cell) {
-            return false;
-        }
-        let flags = self.gc.flags(cell);
-        flags.contains(CellFlags::HAS_HOST_DATA)
-            && flags.contains(arena_store::OBJ_FLAG_HOST_COLLECTION)
+        self.is_object_cell(cell)
+            && self
+                .gc
+                .flags(cell)
+                .contains(arena_store::OBJ_FLAG_HOST_COLLECTION)
     }
 
     /// Returns `true` if `handle` is a [`HostCollection`] with `[LegacyOverrideBuiltIns]`.
@@ -5850,13 +5870,17 @@ impl Heap {
     }
 
     /// Removes and returns the object's or function's attached [`HostData`], if any.
+    /// Does not remove or clear any attached [`HostCollection`].
     pub fn take_host_data(&mut self, handle: Handle) -> Option<Box<dyn HostData>> {
         let cell = handle.index();
         if !self.supports_host_data(cell) {
             return None;
         }
-        arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, false);
-        self.tables.host_data.remove(&cell)
+        let removed = self.tables.host_data.remove(&cell);
+        if !self.tables.host_collections.contains_key(&cell) {
+            arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, false);
+        }
+        removed
     }
 
     /// Adds or replaces a private member on an ordinary object.
@@ -6401,6 +6425,11 @@ impl Heap {
             #[cfg(feature = "jit")]
             self.refresh_root_global_dict_cache();
         }
+        if !self.iter_watched_protos.is_empty() {
+            self.iter_watched_protos.retain(|&cell| {
+                self.gc.is_allocated(cell) && self.gc.flags(cell).contains(CellFlags::IS_PROTOTYPE)
+            });
+        }
         let freed_side = self.drain_freed_side_bytes();
         debug_assert!(
             weak_reclaimed <= self.side_bytes,
@@ -6481,6 +6510,11 @@ impl Heap {
             });
             #[cfg(feature = "jit")]
             self.refresh_root_global_dict_cache();
+        }
+        if !self.iter_watched_protos.is_empty() {
+            self.iter_watched_protos.retain(|&cell| {
+                self.gc.is_allocated(cell) && self.gc.flags(cell).contains(CellFlags::IS_PROTOTYPE)
+            });
         }
         let freed_side = self.drain_freed_side_bytes();
         debug_assert!(
@@ -7254,6 +7288,107 @@ mod tests {
             heap.context_slot(copied, 1).and_then(|v| v.as_int()),
             Some(50)
         );
+        Ok(())
+    }
+
+    struct TestHostData(u32);
+
+    impl HostData for TestHostData {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    struct TestHostCollection;
+
+    impl HostData for TestHostCollection {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    impl HostCollection for TestHostCollection {
+        fn length(&self, _vm: &mut crate::vm::Vm, _this: Handle) -> EcmaResult<u32> {
+            Ok(0)
+        }
+
+        fn get_index(
+            &self,
+            _vm: &mut crate::vm::Vm,
+            _this: Handle,
+            _index: u32,
+        ) -> EcmaResult<Option<JsValue>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn host_collection_and_iter_watched_are_independent() -> EcmaResult<()> {
+        let mut heap = Heap::default();
+        let obj = heap.alloc_object(None)?;
+        assert!(!heap.is_host_collection(obj));
+        assert!(!heap.is_iter_watched(obj));
+
+        heap.set_host_collection(obj, std::rc::Rc::new(TestHostCollection))?;
+        assert!(heap.is_host_collection(obj));
+        assert!(!heap.is_iter_watched(obj));
+
+        heap.mark_iter_watched(obj);
+        assert!(heap.is_host_collection(obj));
+        assert!(heap.is_iter_watched(obj));
+
+        // Setting arbitrary HostData on a watched prototype never marks it a HostCollection.
+        let proto = heap.alloc_object(None)?;
+        heap.mark_iter_watched(proto);
+        heap.set_host_data(proto, Box::new(TestHostData(7)))?;
+        assert!(heap.is_iter_watched(proto));
+        assert!(!heap.is_host_collection(proto));
+
+        heap.set_iter_watched(obj, false);
+        assert!(heap.is_host_collection(obj));
+        assert!(!heap.is_iter_watched(obj));
+        Ok(())
+    }
+
+    #[test]
+    fn take_host_data_preserves_host_collection() -> EcmaResult<()> {
+        let mut heap = Heap::default();
+        let obj = heap.alloc_object(None)?;
+        heap.set_host_collection(obj, std::rc::Rc::new(TestHostCollection))?;
+        heap.set_host_data(obj, Box::new(TestHostData(42)))?;
+        assert!(heap.is_host_collection(obj));
+        assert_eq!(heap.host_data::<TestHostData>(obj).map(|d| d.0), Some(42));
+
+        let taken = heap.take_host_data(obj);
+        assert!(taken.is_some());
+        assert!(heap.is_host_collection(obj));
+        assert!(heap.host_collection_rc(obj).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn gc_collects_dead_iter_watched_protos() -> EcmaResult<()> {
+        let mut heap = Heap::default();
+        let dead = heap.alloc_object(None)?;
+        let live = heap.alloc_object(None)?;
+        heap.mark_iter_watched(dead);
+        heap.mark_iter_watched(live);
+        assert_eq!(heap.iter_watched_protos.len(), 2);
+
+        let roots = [JsValue::from_handle(live)];
+        heap.collect_garbage(&roots);
+
+        assert_eq!(heap.iter_watched_protos.len(), 1);
+        assert!(heap.is_iter_watched(live));
+        assert!(!heap.is_iter_watched(dead));
         Ok(())
     }
 }

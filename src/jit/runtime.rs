@@ -3043,7 +3043,7 @@ pub(crate) extern "C" fn jit_hc_has_named(ctx: *mut JitContext, obj_bits: u64) -
 /// Reads a named property directly from a `HostCollection` without checking `Proxy`,
 /// recording a prototype IC, or walking the prototype chain.
 ///
-/// Callers must guard that `obj_bits` is a `HeapKind::Object` with `HAS_HOST_DATA` and
+/// Callers must guard that `obj_bits` is a `HeapKind::Object` with
 /// `OBJ_FLAG_HOST_COLLECTION` set, no own expando for the key, and (when `!override_builtins`)
 /// no shadowing prototype property.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]

@@ -3966,7 +3966,11 @@ impl Vm {
                     self.wrap_iterator_record(iter)
                 }
             }
-            HeapKind::String | HeapKind::TypedArray => {
+            HeapKind::String if self.cur_realm.iteration_intact & Self::ITER_INTACT_STRING != 0 => {
+                let iter = crate::builtins::make_builtin_iterator(self, h)?;
+                Ok(JsValue::from_handle(iter))
+            }
+            HeapKind::TypedArray => {
                 let iter = crate::builtins::make_builtin_iterator(self, h)?;
                 Ok(JsValue::from_handle(iter))
             }
@@ -13931,6 +13935,8 @@ mod code_cache_limit_tests {
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
         };
+        // The requeued job runs on a real worker. Detach its queue so only `res2` is drained.
+        vm.bg_completed = std::sync::Arc::default();
         vm.bg_completed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
