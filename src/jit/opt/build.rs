@@ -237,6 +237,10 @@ enum ArrayCbKind {
     Reduce,
     Map,
     Filter,
+    Some,
+    Every,
+    Find,
+    FindIndex,
 }
 
 impl ArrayCbKind {
@@ -246,6 +250,10 @@ impl ArrayCbKind {
             "reduce" => Some(Self::Reduce),
             "map" => Some(Self::Map),
             "filter" => Some(Self::Filter),
+            "some" => Some(Self::Some),
+            "every" => Some(Self::Every),
+            "find" => Some(Self::Find),
+            "findIndex" => Some(Self::FindIndex),
             _ => None,
         }
     }
@@ -256,6 +264,10 @@ impl ArrayCbKind {
             Self::Reduce => BuiltinId::ArrayReduce,
             Self::Map => BuiltinId::ArrayMap,
             Self::Filter => BuiltinId::ArrayFilter,
+            Self::Some => BuiltinId::ArraySome,
+            Self::Every => BuiltinId::ArrayEvery,
+            Self::Find => BuiltinId::ArrayFind,
+            Self::FindIndex => BuiltinId::ArrayFindIndex,
         }
     }
 }
@@ -266,13 +278,63 @@ struct ArrayCbSite {
     kind: ArrayCbKind,
     fn_pc: u32,
     fn_reg: u16,
+    fn_name_idx: u16,
+    fn_ic_idx: u16,
     arr_reg: u16,
     cb_pc: u32,
-    _cb_reg: u16,
+    cb_reg: u16,
     cb_proto_id: u32,
     call_pc: u32,
     dst_reg: u16,
     init_reg: Option<u16>,
+    /// True when the callback `MakeClosure` has no captures and no intervening
+    /// side-effecting/branching ops before `call_pc`, so it can be skipped when
+    /// the callback is inlined (with pre-loop deopts resuming at `min(cb_pc, fn_pc)`).
+    can_skip_closure: bool,
+    /// True when `fn_reg` is only used by `call_pc` and the span from `fn_pc` to
+    /// `call_pc` is pure, so `GetPropIc` at `fn_pc` is skipped and replaced by
+    /// `Op::CheckArrayProtoMethod` inside `emit_array_cb_loop`.
+    can_skip_fn: bool,
+}
+
+fn proto_has_no_ctx_ops(proto: &FunctionProto) -> bool {
+    !proto.code.iter().any(|op| {
+        matches!(
+            op,
+            OpCode::LoadCtx { .. }
+                | OpCode::LoadCtxChecked { .. }
+                | OpCode::StoreCtx { .. }
+                | OpCode::StoreCtxChecked { .. }
+                | OpCode::PushContext { .. }
+                | OpCode::PopContext
+                | OpCode::CopyContext
+                | OpCode::MakeClosure { .. }
+        )
+    })
+}
+
+fn span_pure_for_cb_skip(
+    code: &[OpCode],
+    start: usize,
+    end: usize,
+    fn_pc: usize,
+    cb_pc: usize,
+) -> bool {
+    (start..end).all(|k| {
+        k == fn_pc
+            || k == cb_pc
+            || matches!(
+                code[k],
+                OpCode::Nop
+                    | OpCode::Move { .. }
+                    | OpCode::LoadSmi { .. }
+                    | OpCode::LoadConst { .. }
+                    | OpCode::LoadNull { .. }
+                    | OpCode::LoadUndef { .. }
+                    | OpCode::LoadBool { .. }
+                    | OpCode::LoadThis { .. }
+            )
+    })
 }
 
 /// Matched simple dense-array `for (const x of arr) { ... }` loop.
@@ -318,6 +380,7 @@ fn supports_inline_callee<'a>(
     }
     let len = proto.code.len();
     let mut has_control_flow = false;
+    let mut has_store_ctx = false;
     let mut has_return = false;
     let mut i = 0;
     while i < len {
@@ -356,6 +419,9 @@ fn supports_inline_callee<'a>(
             | OpCode::IteratorNext { .. }
             | OpCode::MakeClosure { .. } => return false,
             _ => {
+                if matches!(op, OpCode::StoreCtx { .. }) {
+                    has_store_ctx = true;
+                }
                 if !op_supported_in_inline_callee(proto, op, depth, lookup_callee) {
                     return false;
                 }
@@ -363,7 +429,7 @@ fn supports_inline_callee<'a>(
         }
         i += 1;
     }
-    if has_control_flow && len > MAX_INLINE_MULTIBLOCK_LEN {
+    if has_control_flow && (len > MAX_INLINE_MULTIBLOCK_LEN || has_store_ctx) {
         return false;
     }
     has_return && matches!(proto.code.last(), Some(OpCode::Return { .. }))
@@ -504,12 +570,20 @@ fn match_array_cb_sites<'a>(
         // `GetPropIc { dst: callee, obj: this_reg, name_idx, ic_idx }`.
         let win_start = i.saturating_sub(16);
         let mut cb_info: Option<(usize, u32)> = None;
-        let mut fn_info: Option<(usize, ArrayCbKind)> = None;
+        let mut fn_info: Option<(usize, ArrayCbKind, u16, u16)> = None;
+        let mut cur_cb_reg = base;
+        let mut cur_this_reg = this_reg;
         for j in (win_start..i).rev() {
             match code[j] {
+                OpCode::Move { dst: md, src: ms } if md == cur_cb_reg && cb_info.is_none() => {
+                    cur_cb_reg = ms;
+                }
+                OpCode::Move { dst: md, src: ms } if md == cur_this_reg && fn_info.is_none() => {
+                    cur_this_reg = ms;
+                }
                 OpCode::MakeClosure {
                     dst: cd, proto_id, ..
-                } if cd == base && cb_info.is_none() => {
+                } if cd == cur_cb_reg && cb_info.is_none() => {
                     cb_info = Some((j, proto_id));
                 }
                 OpCode::GetPropIc {
@@ -517,15 +591,17 @@ fn match_array_cb_sites<'a>(
                     obj: fo,
                     name_idx,
                     ic_idx,
-                } if fd == callee && fo == this_reg && fn_info.is_none() => {
+                } if fd == callee && fo == cur_this_reg && fn_info.is_none() => {
                     if let Some(kind) = is_array_cb_method_get(proto, name_idx, ic_idx) {
-                        fn_info = Some((j, kind));
+                        fn_info = Some((j, kind, name_idx, ic_idx));
                     }
                 }
                 _ => {}
             }
         }
-        let (Some((cb_pc, cb_proto_id)), Some((fn_pc, kind))) = (cb_info, fn_info) else {
+        let (Some((cb_pc, cb_proto_id)), Some((fn_pc, kind, fn_name_idx, fn_ic_idx))) =
+            (cb_info, fn_info)
+        else {
             continue;
         };
         let init_reg = match (kind, argc) {
@@ -537,25 +613,83 @@ fn match_array_cb_sites<'a>(
         if let Some(cb_view) = lookup_callee(cb_proto_id)
             && supports_inline_callee(cb_view.proto, 1, lookup_callee)
         {
-            // Ensure callback register is not used outside this CallMethod.
-            let used_elsewhere = code
-                .iter()
-                .enumerate()
-                .any(|(k, &kop)| k != i && k != cb_pc && op_uses(kop).any(|r| r == base));
-            if used_elsewhere {
+            // Ensure callback register is not read between `cb_pc` and `i`, nor read
+            // after `i` before being overwritten (chained `.map(...).filter(...)` reuses
+            // the same temp register for the next callback).
+            let used_between = ((cb_pc + 1)..i).any(|k| op_uses(code[k]).any(|r| r == base));
+            let mut used_after = false;
+            for &kop in &code[(i + 1)..] {
+                if op_uses(kop).any(|r| r == base) {
+                    used_after = true;
+                    break;
+                }
+                if op_defs(kop) == Some(base) {
+                    break;
+                }
+                if matches!(
+                    kop,
+                    OpCode::Jump { .. }
+                        | OpCode::JumpIfFalse { .. }
+                        | OpCode::JumpIfTrue { .. }
+                        | OpCode::JumpIfNullish { .. }
+                        | OpCode::LoopBack { .. }
+                        | OpCode::Return { .. }
+                        | OpCode::Throw { .. }
+                        | OpCode::ThrowTypeError { .. }
+                ) {
+                    break;
+                }
+            }
+            if used_between || used_after {
                 continue;
             }
+            let span_start = fn_pc.min(cb_pc);
+            let can_skip_closure = proto_has_no_ctx_ops(cb_view.proto)
+                && span_pure_for_cb_skip(code, span_start, i, fn_pc, cb_pc);
+            let fn_used_between = ((fn_pc + 1)..i).any(|k| op_uses(code[k]).any(|r| r == callee));
+            let mut fn_used_after = false;
+            for &kop in &code[(i + 1)..] {
+                if op_uses(kop).any(|r| r == callee) {
+                    fn_used_after = true;
+                    break;
+                }
+                if op_defs(kop) == Some(callee) {
+                    break;
+                }
+                if matches!(
+                    kop,
+                    OpCode::Jump { .. }
+                        | OpCode::JumpIfFalse { .. }
+                        | OpCode::JumpIfTrue { .. }
+                        | OpCode::JumpIfNullish { .. }
+                        | OpCode::LoopBack { .. }
+                        | OpCode::Return { .. }
+                        | OpCode::Throw { .. }
+                        | OpCode::ThrowTypeError { .. }
+                ) {
+                    break;
+                }
+            }
+            let arr_overwritten = ((fn_pc + 1)..i).any(|k| op_defs(code[k]) == Some(this_reg));
+            let can_skip_fn = !fn_used_between
+                && !fn_used_after
+                && !arr_overwritten
+                && span_pure_for_cb_skip(code, fn_pc, i, fn_pc, cb_pc);
             sites.push(ArrayCbSite {
                 kind,
                 fn_pc: fn_pc as u32,
                 fn_reg: callee,
+                fn_name_idx,
+                fn_ic_idx,
                 arr_reg: this_reg,
                 cb_pc: cb_pc as u32,
-                _cb_reg: base,
+                cb_reg: base,
                 cb_proto_id,
                 call_pc: i as u32,
                 dst_reg: dst,
                 init_reg,
+                can_skip_closure,
+                can_skip_fn,
             });
         }
     }
@@ -600,10 +734,11 @@ fn match_scalar_ctx_for_cb(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> O
             _ => {}
         }
     }
-    if push_count != 1 || pop_count != 1 || slot_count == 0 || slot_count > 8 {
+    if push_count != 1 || pop_count > 1 || slot_count == 0 || slot_count > 8 {
         return None;
     }
-    let (p_pc, q_pc) = (push_pc?, pop_pc?);
+    let p_pc = push_pc?;
+    let q_pc = pop_pc.unwrap_or(proto.code.len());
     if p_pc >= q_pc {
         return None;
     }
@@ -815,6 +950,7 @@ fn op_supported_in_inline_callee<'a>(
         ),
         OpCode::GetIndex { .. } => true,
         OpCode::LoadCtx { depth: d, .. } | OpCode::LoadCtxChecked { depth: d, .. } => *d <= 16,
+        OpCode::StoreCtx { depth: 0, .. } => true,
         OpCode::GetPropIc {
             name_idx, ic_idx, ..
         } => {
@@ -1385,46 +1521,27 @@ pub fn build_graph_with_lookup<'a>(
 
         for pc in start..end {
             let op = code[pc as usize];
-            // Skip `MakeClosure` only when scalarizing its context slot (so the
-            // closure would reference a skipped `PushContext`); otherwise keep it
-            // live in `cur_regs` so deopts from `emit_array_cb_loop` pass the real
-            // callback to `CallMethod`.
-            if scalar_ctx_slots_count.is_some() && cb_sites.iter().any(|s| s.cb_pc == pc) {
-                continue;
-            }
-            // Load `arr.<forEach|reduce|map|filter>` via `Op::GetProp` so `CheckArrayMethod`
-            // validates the exact unmodified builtin before the loop.
-            if let Some(site) = cb_sites.iter().copied().find(|s| s.fn_pc == pc)
-                && let OpCode::GetPropIc {
-                    dst,
-                    obj,
-                    name_idx,
-                    ic_idx,
-                } = op
+            // Skip `MakeClosure` when scalarizing its context slot or when the
+            // callback is non-capturing and will be inlined by `emit_array_cb_loop`
+            // (pre-loop deopts resume at `min(cb_pc, fn_pc)` so the interpreter
+            // creates the closure before `CallMethod`).
+            if let Some(site) = cb_sites.iter().copied().find(|s| s.cb_pc == pc)
+                && (scalar_ctx_slots_count.is_some() || site.can_skip_closure)
             {
-                let obj_v = get_reg(&cur_regs, obj);
-                let frame = push_frame(&mut graph, pc, &cur_regs);
-                let m = emit_inst(
-                    &mut graph,
-                    bb,
-                    pc,
-                    Op::GetProp {
-                        obj: obj_v,
-                        name_idx,
-                        ic_idx,
-                        frame,
-                    },
-                    Repr::Boxed,
-                    Facts::unknown(),
-                );
-                set_reg(&mut cur_regs, dst, m);
-                let _ = site;
                 continue;
             }
-            // Lower `arr.<forEach|reduce|map|filter>(cb[, init])` directly as an indexed loop.
+            // Skip `GetPropIc` for an array callback method when `emit_array_cb_loop`
+            // guards the receiver directly (pre-loop deopts resume at `min(cb_pc, fn_pc)`).
+            if let Some(site) = cb_sites.iter().copied().find(|s| s.fn_pc == pc)
+                && site.can_skip_fn
+            {
+                continue;
+            }
+            // Lower `arr.<method>(cb[, init])` directly as an indexed loop.
             if let Some(site) = cb_sites.iter().copied().find(|s| s.call_pc == pc)
                 && let Some(cb_view) = lookup_callee(site.cb_proto_id)
-                && let Some((next_bb, res_val)) = emit_array_cb_loop(
+            {
+                if let Some((next_bb, res_val)) = emit_array_cb_loop(
                     &mut graph,
                     bb,
                     site,
@@ -1433,12 +1550,48 @@ pub fn build_graph_with_lookup<'a>(
                     &mut cur_regs,
                     scalar_ctx_vals.as_mut(),
                     lookup_callee,
-                )
-            {
-                bb = next_bb;
-                set_reg(&mut cur_regs, site.dst_reg, res_val);
-                val_defs_in_block.clear();
-                continue;
+                ) {
+                    bb = next_bb;
+                    set_reg(&mut cur_regs, site.dst_reg, res_val);
+                    val_defs_in_block.clear();
+                    continue;
+                }
+                // Inlining failed after skipping `MakeClosure`: materialize the closure now
+                // so the fallback `CallMethod` sees a valid callback register.
+                if site.can_skip_closure && scalar_ctx_slots_count.is_none() {
+                    let cb_frame = push_frame(&mut graph, site.cb_pc, &cur_regs);
+                    let cb_val = emit_inst(
+                        &mut graph,
+                        bb,
+                        site.cb_pc,
+                        Op::BytecodeOp {
+                            pc: site.cb_pc,
+                            dst: Some(site.cb_reg),
+                            frame: cb_frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, site.cb_reg, cb_val);
+                }
+                if site.can_skip_fn {
+                    let fn_frame = push_frame(&mut graph, site.fn_pc, &cur_regs);
+                    let arr_v = get_reg(&cur_regs, site.arr_reg);
+                    let fn_val = emit_inst(
+                        &mut graph,
+                        bb,
+                        site.fn_pc,
+                        Op::GetProp {
+                            obj: arr_v,
+                            name_idx: site.fn_name_idx,
+                            ic_idx: site.fn_ic_idx,
+                            frame: fn_frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, site.fn_reg, fn_val);
+                }
             }
             // If this PC previously deoptimized, avoid re-speculating: call direct helpers for
             // IC property/method ops instead of `exec_single_op`, and `BytecodeOp` for the rest.
@@ -5040,6 +5193,53 @@ fn emit_inline_callee_nonbranch_op<'a>(
             );
             set_reg(regs, dst, id);
         }
+        OpCode::BitAnd { dst, a, b }
+        | OpCode::BitOr { dst, a, b }
+        | OpCode::BitXor { dst, a, b }
+        | OpCode::Shl { dst, a, b }
+        | OpCode::Shr { dst, a, b }
+        | OpCode::UShr { dst, a, b } => {
+            let bit_op = match op {
+                OpCode::BitAnd { .. } => BitOp::And,
+                OpCode::BitOr { .. } => BitOp::Or,
+                OpCode::BitXor { .. } => BitOp::Xor,
+                OpCode::Shl { .. } => BitOp::Shl,
+                OpCode::Shr { .. } => BitOp::Shr,
+                _ => BitOp::UShr,
+            };
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::GenericBit {
+                    op: bit_op,
+                    lhs: get_reg(regs, a),
+                    rhs: Some(get_reg(regs, b)),
+                    frame,
+                },
+                Repr::Boxed,
+                Facts::unknown(),
+            );
+            set_reg(regs, dst, id);
+        }
+        OpCode::BitNot { dst, src } => {
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::GenericBit {
+                    op: BitOp::Not,
+                    lhs: get_reg(regs, src),
+                    rhs: None,
+                    frame,
+                },
+                Repr::Boxed,
+                Facts::unknown(),
+            );
+            set_reg(regs, dst, id);
+        }
         OpCode::Lt { dst, a, b } => {
             let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::Lt, a, b, regs);
             set_reg(regs, dst, id);
@@ -5203,19 +5403,36 @@ fn emit_array_cb_loop<'a>(
     lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
 ) -> Option<(BlockId, ValId)> {
     let arr_v = get_reg(cur_regs, site.arr_reg);
-    let fn_v = get_reg(cur_regs, site.fn_reg);
-    let frame = push_frame(graph, site.call_pc, cur_regs);
+    let deopt_pc = if site.can_skip_closure && scalar_ctx.is_none() {
+        site.cb_pc.min(site.fn_pc)
+    } else if site.can_skip_fn && scalar_ctx.is_none() {
+        site.fn_pc
+    } else {
+        site.call_pc
+    };
+    let frame = push_frame(graph, deopt_pc, cur_regs);
     let caller_fs = graph.frames[frame as usize].clone();
 
+    let method_check_op = if site.can_skip_fn {
+        Op::CheckArrayProtoMethod {
+            arr: arr_v,
+            name_idx: site.fn_name_idx,
+            ic_idx: site.fn_ic_idx,
+            builtin_id: site.kind.builtin_id().index() as u8,
+            frame,
+        }
+    } else {
+        Op::CheckArrayMethod {
+            callee: get_reg(cur_regs, site.fn_reg),
+            builtin_id: site.kind.builtin_id().index() as u8,
+            frame,
+        }
+    };
     let _ = emit_inst(
         graph,
         pre_bb,
         site.call_pc,
-        Op::CheckArrayMethod {
-            callee: fn_v,
-            builtin_id: site.kind.builtin_id().index() as u8,
-            frame,
-        },
+        method_check_op,
         Repr::Boxed,
         Facts::unknown(),
     );
@@ -5263,33 +5480,23 @@ fn emit_array_cb_loop<'a>(
         Facts::int32(None),
     );
     let out_arr = match site.kind {
-        ArrayCbKind::Map => Some(emit_inst(
+        ArrayCbKind::Map | ArrayCbKind::Filter => Some(emit_inst(
             graph,
             pre_bb,
             site.call_pc,
-            Op::ArrayNewDense { cap: len_v, frame },
+            Op::NewArray {
+                elems: Box::new([]),
+                frame,
+            },
             Repr::Boxed,
             Facts::unknown(),
         )),
-        ArrayCbKind::Filter => {
-            let zero = emit_inst(
-                graph,
-                pre_bb,
-                site.call_pc,
-                Op::ConstI32(0),
-                Repr::I32,
-                Facts::int32(Some((0, 0))),
-            );
-            Some(emit_inst(
-                graph,
-                pre_bb,
-                site.call_pc,
-                Op::ArrayNewDense { cap: zero, frame },
-                Repr::Boxed,
-                Facts::unknown(),
-            ))
-        }
-        ArrayCbKind::ForEach | ArrayCbKind::Reduce => None,
+        ArrayCbKind::ForEach
+        | ArrayCbKind::Reduce
+        | ArrayCbKind::Some
+        | ArrayCbKind::Every
+        | ArrayCbKind::Find
+        | ArrayCbKind::FindIndex => None,
     };
 
     let i0 = emit_inst(
@@ -5300,10 +5507,16 @@ fn emit_array_cb_loop<'a>(
         Repr::I32,
         Facts::int32(Some((0, 0))),
     );
+    let has_early_exit = matches!(
+        site.kind,
+        ArrayCbKind::Some | ArrayCbKind::Every | ArrayCbKind::Find | ArrayCbKind::FindIndex
+    );
     let header_bb = graph.add_block(site.call_pc);
     graph.block_mut(header_bb).is_loop_header = true;
     let body_bb = graph.add_block(site.call_pc);
     let exit_bb = graph.add_block(site.call_pc);
+    let default_exit_bb = has_early_exit.then(|| graph.add_block(site.call_pc));
+    let early_exit_bb = has_early_exit.then(|| graph.add_block(site.call_pc));
 
     let i_phi = graph.fresh_val();
     let acc_phi = (site.kind == ArrayCbKind::Reduce).then(|| graph.fresh_val());
@@ -5330,7 +5543,7 @@ fn emit_array_cb_loop<'a>(
     graph.block_mut(header_bb).term = Terminator::Branch {
         cond,
         then_bb: body_bb,
-        else_bb: exit_bb,
+        else_bb: default_exit_bb.unwrap_or(exit_bb),
     };
 
     // Body: load element + inline callback.
@@ -5439,6 +5652,29 @@ fn emit_array_cb_loop<'a>(
             graph.block_mut(push_bb).term = Terminator::Jump(inc_bb);
             (inc_bb, None)
         }
+        ArrayCbKind::Some | ArrayCbKind::Every | ArrayCbKind::Find | ArrayCbKind::FindIndex => {
+            let inc_bb = graph.add_block(site.call_pc);
+            let eb = early_exit_bb.unwrap_or(exit_bb);
+            let pred = emit_inst(
+                graph,
+                body_bb,
+                site.call_pc,
+                Op::Truthy(cb_ret),
+                Repr::Bool,
+                Facts::boolean(),
+            );
+            let (then_bb, else_bb) = if site.kind == ArrayCbKind::Every {
+                (inc_bb, eb)
+            } else {
+                (eb, inc_bb)
+            };
+            graph.block_mut(body_bb).term = Terminator::Branch {
+                cond: pred,
+                then_bb,
+                else_bb,
+            };
+            (inc_bb, None)
+        }
     };
 
     let one = emit_inst(
@@ -5508,6 +5744,92 @@ fn emit_array_cb_loop<'a>(
         ),
         ArrayCbKind::Reduce => acc_phi.unwrap_or(i0),
         ArrayCbKind::Map | ArrayCbKind::Filter => out_arr.unwrap_or(i0),
+        ArrayCbKind::Some | ArrayCbKind::Every | ArrayCbKind::Find | ArrayCbKind::FindIndex => {
+            let def_bb = default_exit_bb.unwrap_or(exit_bb);
+            let eb = early_exit_bb.unwrap_or(exit_bb);
+            let (def_val, early_val, res_repr, res_facts) = if site.kind == ArrayCbKind::Some {
+                (
+                    emit_inst(
+                        graph,
+                        def_bb,
+                        site.call_pc,
+                        Op::ConstBool(false),
+                        Repr::Bool,
+                        Facts::boolean(),
+                    ),
+                    emit_inst(
+                        graph,
+                        eb,
+                        site.call_pc,
+                        Op::ConstBool(true),
+                        Repr::Bool,
+                        Facts::boolean(),
+                    ),
+                    Repr::Bool,
+                    Facts::boolean(),
+                )
+            } else if site.kind == ArrayCbKind::Every {
+                (
+                    emit_inst(
+                        graph,
+                        def_bb,
+                        site.call_pc,
+                        Op::ConstBool(true),
+                        Repr::Bool,
+                        Facts::boolean(),
+                    ),
+                    emit_inst(
+                        graph,
+                        eb,
+                        site.call_pc,
+                        Op::ConstBool(false),
+                        Repr::Bool,
+                        Facts::boolean(),
+                    ),
+                    Repr::Bool,
+                    Facts::boolean(),
+                )
+            } else if site.kind == ArrayCbKind::Find {
+                (
+                    emit_inst(
+                        graph,
+                        def_bb,
+                        site.call_pc,
+                        Op::ConstUndef,
+                        Repr::Boxed,
+                        Facts::undef(),
+                    ),
+                    elem,
+                    Repr::Boxed,
+                    Facts::unknown(),
+                )
+            } else {
+                (
+                    emit_inst(
+                        graph,
+                        def_bb,
+                        site.call_pc,
+                        Op::ConstI32(-1),
+                        Repr::I32,
+                        Facts::int32(Some((-1, -1))),
+                    ),
+                    i_phi,
+                    Repr::I32,
+                    Facts::int32(Some((-1, i32::MAX as i64))),
+                )
+            };
+            graph.block_mut(def_bb).term = Terminator::Jump(exit_bb);
+            graph.block_mut(eb).term = Terminator::Jump(exit_bb);
+            let res_phi = graph.fresh_val();
+            graph.block_mut(exit_bb).phis.push(super::Phi {
+                id: res_phi,
+                reg: site.dst_reg,
+                repr: res_repr,
+                facts: res_facts,
+                args: vec![(def_bb, def_val), (eb, early_val)],
+            });
+            res_phi
+        }
     };
     Some((exit_bb, result))
 }

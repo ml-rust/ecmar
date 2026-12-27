@@ -86,7 +86,9 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             "forEach" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayForEach),
             "reduce" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayReduce),
             "some" => vm.tag_builtin(val, crate::ic::BuiltinId::ArraySome),
+            "every" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayEvery),
             "find" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayFind),
+            "findIndex" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayFindIndex),
             _ => {}
         }
         let _ = vm

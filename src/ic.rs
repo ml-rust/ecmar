@@ -1195,8 +1195,12 @@ pub enum BuiltinId {
     ArrayReduce,
     /// `Array.prototype.some`
     ArraySome,
+    /// `Array.prototype.every`
+    ArrayEvery,
     /// `Array.prototype.find`
     ArrayFind,
+    /// `Array.prototype.findIndex`
+    ArrayFindIndex,
     /// `Array.isArray`
     ArrayIsArray,
     /// `Object.prototype.hasOwnProperty`
@@ -1216,7 +1220,7 @@ pub enum BuiltinId {
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 37;
+pub const BUILTIN_ID_COUNT: usize = 39;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.

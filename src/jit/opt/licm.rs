@@ -335,6 +335,7 @@ fn op_frame_idx(op: &Op) -> Option<u32> {
         | Op::CheckNotHole { frame, .. }
         | Op::CheckIterationIntact { frame, .. }
         | Op::CheckArrayMethod { frame, .. }
+        | Op::CheckArrayProtoMethod { frame, .. }
         | Op::CheckArraySpeciesOk { frame, .. }
         | Op::LoadSeqLen { frame, .. }
         | Op::LoadSeqDataPtr { frame, .. }
@@ -363,6 +364,7 @@ fn set_op_frame_idx(op: &mut Op, new_frame: u32) {
         | Op::CheckNotHole { frame, .. }
         | Op::CheckIterationIntact { frame, .. }
         | Op::CheckArrayMethod { frame, .. }
+        | Op::CheckArrayProtoMethod { frame, .. }
         | Op::CheckArraySpeciesOk { frame, .. }
         | Op::LoadSeqLen { frame, .. }
         | Op::LoadSeqDataPtr { frame, .. }
@@ -458,6 +460,7 @@ fn is_check_op(op: &Op) -> bool {
             | Op::CheckNotHole { .. }
             | Op::CheckIterationIntact { .. }
             | Op::CheckArrayMethod { .. }
+            | Op::CheckArrayProtoMethod { .. }
             | Op::CheckArraySpeciesOk { .. }
             | Op::LoadSeqLen { .. }
             | Op::LoadSeqDataPtr { .. }
@@ -485,6 +488,7 @@ fn is_hoistable_kind(op: &Op) -> bool {
             | Op::ArrayLen { .. }
             | Op::CheckIterationIntact { .. }
             | Op::CheckArrayMethod { .. }
+            | Op::CheckArrayProtoMethod { .. }
             | Op::CheckArraySpeciesOk { .. }
             | Op::ArrayDataPtr { .. }
             | Op::TypedArrayLen { .. }

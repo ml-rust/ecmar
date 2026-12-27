@@ -617,6 +617,25 @@ pub struct JitDetailStatsSnapshot {
     pub opt_refused_reg_count: u64,
     /// Number of functions refused by the typed SSA optimiser for other reasons.
     pub opt_refused_other: u64,
+    /// Per-function refusal entries from the typed SSA optimiser, sorted descending by `runs`.
+    pub opt_refused_fns: Vec<OptRefusedFnEntry>,
+}
+
+/// Per-function refusal record from the typed SSA optimiser for `JITSTATS=1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptRefusedFnEntry {
+    /// Prototype identifier.
+    pub proto_id: u32,
+    /// Display name of the function.
+    pub name: String,
+    /// Short refusal reason (`op_name`, `"code_len"`, `"reg_count"`, or `"lower"`).
+    pub reason: &'static str,
+    /// Bytecode PC of the offending op (`0` for non-`GeneralForm` refusals).
+    pub pc: u32,
+    /// Whether the offending op was inside a natural loop (`false` for non-`GeneralForm`).
+    pub in_loop: bool,
+    /// Total observed runs for this function.
+    pub runs: u64,
 }
 
 impl JitDetailStatsSnapshot {
@@ -797,6 +816,13 @@ impl JitDetailStatsSnapshot {
             "jit_opt_refused: code_len={} reg_count={} other={}",
             self.opt_refused_code_len, self.opt_refused_reg_count, self.opt_refused_other,
         );
+        for r in &self.opt_refused_fns {
+            let _ = writeln!(
+                out,
+                "jit_opt_refused_fn proto={} name={} reason={} pc={} in_loop={} runs={}",
+                r.proto_id, r.name, r.reason, r.pc, r.in_loop, r.runs,
+            );
+        }
         out
     }
 }
@@ -2434,6 +2460,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) opt_disabled: bool,
     /// Number of bailouts recorded from optimizing (`opt`) tier code.
     pub(crate) opt_deopt_count: u8,
+    /// Last typed SSA optimiser refusal reason for this entry, cleared on `opt` compile success.
+    pub(crate) opt_refusal: Option<crate::jit::opt::OptRefusalReason>,
 }
 
 /// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
@@ -10767,6 +10795,52 @@ impl Vm {
             snap.opt_refused_code_len = self.stats.opt_refused_code_len;
             snap.opt_refused_reg_count = self.stats.opt_refused_reg_count;
             snap.opt_refused_other = self.stats.opt_refused_other;
+            let mut runs_by_proto: FxHashMap<u32, u64> = FxHashMap::default();
+            for c in &snap.compiled_fns {
+                *runs_by_proto.entry(c.proto_id).or_insert(0) += c.run_count;
+            }
+            let mut refused_fns = Vec::new();
+            for (pid, slot) in self.jit_table.iter().enumerate() {
+                let Some(entry) = slot.as_ref() else {
+                    continue;
+                };
+                let Some(refusal) = entry.opt_refusal else {
+                    continue;
+                };
+                let pid_u32 = pid as u32;
+                let (reason, pc, in_loop) = match refusal {
+                    crate::jit::opt::OptRefusalReason::CodeTooLarge => ("code_len", 0, false),
+                    crate::jit::opt::OptRefusalReason::TooManyRegs => ("reg_count", 0, false),
+                    crate::jit::opt::OptRefusalReason::LowerFailed => ("lower", 0, false),
+                    crate::jit::opt::OptRefusalReason::GeneralForm {
+                        op_name,
+                        pc,
+                        in_loop,
+                    } => (op_name, pc, in_loop),
+                };
+                let compiled_runs = runs_by_proto.get(&pid_u32).copied().unwrap_or_else(|| {
+                    self.jit_direct_targets
+                        .get(pid)
+                        .map_or(0, |t| u64::from(t.runs))
+                });
+                let runs = compiled_runs.saturating_add(u64::from(entry.fast_execs));
+                let name = self
+                    .protos
+                    .get(pid)
+                    .and_then(|p| p.name.as_deref())
+                    .unwrap_or("<anon>")
+                    .to_owned();
+                refused_fns.push(OptRefusedFnEntry {
+                    proto_id: pid_u32,
+                    name,
+                    reason,
+                    pc,
+                    in_loop,
+                    runs,
+                });
+            }
+            refused_fns.sort_unstable_by_key(|a| std::cmp::Reverse(a.runs));
+            snap.opt_refused_fns = refused_fns;
             Some(snap)
         }
         #[cfg(not(feature = "jit"))]

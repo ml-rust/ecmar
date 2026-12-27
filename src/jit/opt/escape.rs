@@ -768,6 +768,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::CheckNotHole { frame, .. }
         | Op::CheckIterationIntact { frame, .. }
         | Op::CheckArrayMethod { frame, .. }
+        | Op::CheckArrayProtoMethod { frame, .. }
         | Op::CheckArraySpeciesOk { frame, .. }
         | Op::TruncF64ToI32 { frame, .. }
         | Op::ArithI32 { frame, .. }

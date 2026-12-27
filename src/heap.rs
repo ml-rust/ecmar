@@ -2465,6 +2465,7 @@ impl Heap {
 
     /// Reads the raw `Header::shape` / `FAST_META_*` tag for `handle`.
     #[inline]
+    #[cfg(feature = "jit")]
     pub(crate) fn fast_meta_of(&self, handle: Handle) -> u32 {
         let cell = handle.index();
         if self.gc.is_allocated(cell) {

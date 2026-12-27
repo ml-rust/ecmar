@@ -696,7 +696,8 @@ fn insert_boundary_conversions(
                     let f = Some(*frame);
                     *callee = coerce_for(graph, &mut new_insts, reprs, *callee, Repr::Boxed, f);
                 }
-                Op::CheckArraySpeciesOk { arr, frame } => {
+                Op::CheckArraySpeciesOk { arr, frame }
+                | Op::CheckArrayProtoMethod { arr, frame, .. } => {
                     let f = Some(*frame);
                     *arr = coerce_for(graph, &mut new_insts, reprs, *arr, Repr::Boxed, f);
                 }

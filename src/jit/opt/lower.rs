@@ -121,6 +121,7 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::CheckNotHole { .. }
                 | Op::CheckIterationIntact { .. }
                 | Op::CheckArrayMethod { .. }
+                | Op::CheckArrayProtoMethod { .. }
                 | Op::CheckArraySpeciesOk { .. }
                 | Op::LoadSeqLen { .. }
                 | Op::LoadSeqDataPtr { .. }
@@ -4961,6 +4962,97 @@ impl<'a> LowerState<'a> {
                 let mismatch = builder.ins().icmp(IntCC::NotEqual, cb, expected);
                 self.emit_deopt_if(builder, mismatch, *frame);
                 self.set_val(id, cb, Repr::Boxed);
+            }
+            Op::CheckArrayProtoMethod {
+                arr,
+                name_idx,
+                ic_idx,
+                builtin_id,
+                frame,
+            } => {
+                let Some((av, ar)) = self.get_val(*arr) else {
+                    return false;
+                };
+                let ab = self.box_to_i64(builder, av, ar);
+                let arr_hdr_blk = builder.create_block();
+                let proto_ok_blk = builder.create_block();
+                let chk_blk = builder.create_block();
+                let res_param = builder.append_block_param(chk_blk, types::I64);
+                let done_blk = builder.create_block();
+                let fail_blk = builder.create_block();
+                builder.set_cold_block(fail_blk);
+
+                let arena_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+                let prefix = builder.ins().ushr_imm_u(ab, 32);
+                let is_arr = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, prefix, ARRAY_HANDLE_PREFIX);
+                let cell_off = builder.ins().ireduce(types::I32, ab);
+                let off_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+                let arr_ok = builder.ins().band(arena_ok, is_arr);
+                let arr_ok = builder.ins().band(arr_ok, off_nz);
+                builder.ins().brif(arr_ok, arr_hdr_blk, &[], fail_blk, &[]);
+
+                builder.switch_to_block(arr_hdr_blk);
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+                let flags_mem = MemFlagsData::trusted();
+                let shape = builder.ins().load(types::I32, flags_mem, hdr, 0);
+                let vec_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+                let inline_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+                let is_vec = builder.ins().icmp(IntCC::Equal, shape, vec_tag);
+                let is_inline = builder.ins().icmp(IntCC::Equal, shape, inline_tag);
+                let shape_ok = builder.ins().bor(is_vec, is_inline);
+
+                let recv_proto = builder.ins().load(types::I32, flags_mem, hdr, 8);
+                let alloc_base = offset_of!(JitContext, alloc);
+                let arr_proto_64 = builder.ins().load(
+                    types::I64,
+                    flags_mem,
+                    self.ctx_ptr,
+                    (alloc_base + offset_of!(JitAllocState, array_proto)) as i32,
+                );
+                let arr_proto_32 = builder.ins().ireduce(types::I32, arr_proto_64);
+                let ap_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, arr_proto_32, 0);
+                let proto_eq = builder.ins().icmp(IntCC::Equal, recv_proto, arr_proto_32);
+                let hdr_ok = builder.ins().band(shape_ok, ap_nz);
+                let hdr_ok = builder.ins().band(hdr_ok, proto_eq);
+                builder.ins().brif(hdr_ok, proto_ok_blk, &[], fail_blk, &[]);
+
+                builder.switch_to_block(proto_ok_blk);
+                self.emit_frame_flush(builder, *frame);
+                self.flush_fuel(builder);
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, get_prop) as i32,
+                );
+                let n_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
+                let ic_v = builder.ins().iconst(types::I32, i64::from(*ic_idx));
+                let call = builder.ins().call_indirect(
+                    self.get_prop_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, ab, n_v, ic_v],
+                );
+                let res = builder.inst_results(call)[0];
+                self.emit_check_helper_error_to(builder, *frame, chk_blk, &[BlockArg::Value(res)]);
+
+                builder.switch_to_block(chk_blk);
+                let off =
+                    (offset_of!(JitContext, builtin_fn_bits) + usize::from(*builtin_id) * 8) as i32;
+                let expected = builder.ins().load(types::I64, flags_mem, self.ctx_ptr, off);
+                let method_eq = builder.ins().icmp(IntCC::Equal, res_param, expected);
+                builder.ins().brif(method_eq, done_blk, &[], fail_blk, &[]);
+
+                builder.switch_to_block(fail_blk);
+                self.fill_cold_deopt_block_kind(builder, fail_blk, *frame, DeoptKind::Other);
+
+                builder.switch_to_block(done_blk);
+                self.set_val(id, ab, Repr::Boxed);
             }
             Op::CheckArraySpeciesOk { arr, frame } => {
                 let Some((av, ar)) = self.get_val(*arr) else {

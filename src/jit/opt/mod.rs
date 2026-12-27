@@ -694,6 +694,19 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Guard that `arr` is an ordinary Array with default `Array.prototype` and unmodified method.
+    CheckArrayProtoMethod {
+        /// Receiver array value.
+        arr: ValId,
+        /// Constant-pool index of the method name.
+        name_idx: u16,
+        /// Property IC index for method lookup.
+        ic_idx: u16,
+        /// [`crate::ic::BuiltinId`] index.
+        builtin_id: u8,
+        /// Deopt frame state index.
+        frame: u32,
+    },
 
     // --- Boxing / unboxing / numeric conversions ---
     /// Unbox a known-int32 `Boxed` value to `I32`.
@@ -1336,6 +1349,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::CheckNotHole { .. }
         | Op::CheckIterationIntact { .. }
         | Op::CheckArrayMethod { .. }
+        | Op::CheckArrayProtoMethod { .. }
         | Op::CheckArraySpeciesOk { .. }
         | Op::UnboxI32(_)
         | Op::UnboxF64(_)
@@ -1439,6 +1453,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         Op::GetGlobal { .. } | Op::LoadCtx { .. } => Effects::GLOBALS,
         Op::CheckIterationIntact { .. }
         | Op::CheckArrayMethod { .. }
+        | Op::CheckArrayProtoMethod { .. }
         | Op::CheckArraySpeciesOk { .. }
         | Op::CheckValidityCell { .. } => Effects::SHAPES | Effects::GLOBALS | Effects::CALLS_JS,
         Op::CmpBoxed { .. }
@@ -1571,7 +1586,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*len);
         }
         Op::CheckCallee { callee, .. } | Op::CheckArrayMethod { callee, .. } => f(*callee),
-        Op::CheckArraySpeciesOk { arr, .. } => f(*arr),
+        Op::CheckArraySpeciesOk { arr, .. } | Op::CheckArrayProtoMethod { arr, .. } => f(*arr),
         Op::ArrayNewDense { cap, .. } => f(*cap),
         Op::ArrayPushOne { arr, val, .. } => {
             f(*arr);
@@ -1764,7 +1779,9 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         Op::CheckCallee { callee, .. } | Op::CheckArrayMethod { callee, .. } => {
             *callee = f(*callee)
         }
-        Op::CheckArraySpeciesOk { arr, .. } => *arr = f(*arr),
+        Op::CheckArraySpeciesOk { arr, .. } | Op::CheckArrayProtoMethod { arr, .. } => {
+            *arr = f(*arr)
+        }
         Op::ArrayNewDense { cap, .. } => *cap = f(*cap),
         Op::ArrayPushOne { arr, val, .. } => {
             *arr = f(*arr);
@@ -2429,7 +2446,109 @@ pub enum OptRefusalReason {
     /// Lowering to Cranelift IR failed.
     LowerFailed,
     /// Post-optimization graph still contains slow runtime-call fallback ops.
-    GeneralForm,
+    GeneralForm {
+        /// Short name of the first general-form op (or bytecode opcode name for `BytecodeOp`).
+        op_name: &'static str,
+        /// Bytecode PC of that op.
+        pc: u32,
+        /// Whether the op is inside a natural loop.
+        in_loop: bool,
+    },
+}
+
+/// Returns a short diagnostic name for a general-form [`Op`], decoding the bytecode opcode
+/// name when `op` is [`Op::BytecodeOp`].
+fn general_form_name(op: &Op, code: &[crate::bytecode::OpCode]) -> &'static str {
+    use crate::bytecode::OpCode;
+    match op {
+        Op::BytecodeOp { pc, .. } => match code.get(*pc as usize) {
+            Some(OpCode::MakeClosure { .. }) => "MakeClosure",
+            Some(OpCode::LoadCtx { .. }) => "LoadCtx",
+            Some(OpCode::LoadCtxChecked { .. }) => "LoadCtxChecked",
+            Some(OpCode::StoreCtx { .. }) => "StoreCtx",
+            Some(OpCode::StoreCtxChecked { .. }) => "StoreCtxChecked",
+            Some(OpCode::PushContext { .. }) => "PushContext",
+            Some(OpCode::PopContext) => "PopContext",
+            Some(OpCode::CopyContext) => "CopyContext",
+            Some(OpCode::GetGlobal { .. }) => "GetGlobal",
+            Some(OpCode::SetGlobal { .. }) => "SetGlobal",
+            Some(OpCode::New { .. }) => "New",
+            Some(OpCode::NewSpread { .. }) => "NewSpread",
+            Some(OpCode::CallSpread { .. }) => "CallSpread",
+            Some(OpCode::CallMethodSpread { .. }) => "CallMethodSpread",
+            Some(OpCode::DirectCall { .. }) => "DirectCall",
+            Some(OpCode::DirectCallSpread { .. }) => "DirectCallSpread",
+            Some(OpCode::CallApplyArgs { .. }) => "CallApplyArgs",
+            Some(OpCode::SuperCall { .. }) => "SuperCall",
+            Some(OpCode::SuperCallSpread { .. }) => "SuperCallSpread",
+            Some(OpCode::GetSuperBase { .. }) => "GetSuperBase",
+            Some(OpCode::GetSuperProp { .. }) => "GetSuperProp",
+            Some(OpCode::GetSuperPropIc { .. }) => "GetSuperPropIc",
+            Some(OpCode::SetSuperProp { .. }) => "SetSuperProp",
+            Some(OpCode::BindSuperThis { .. }) => "BindSuperThis",
+            Some(OpCode::LoadNewTarget { .. }) => "LoadNewTarget",
+            Some(OpCode::GetArgCount { .. }) => "GetArgCount",
+            Some(OpCode::GetArgIndex { .. }) => "GetArgIndex",
+            Some(OpCode::ObjectSpread { .. }) => "ObjectSpread",
+            Some(OpCode::ObjectRest { .. }) => "ObjectRest",
+            Some(OpCode::ObjectKeys { .. }) => "ObjectKeys",
+            Some(OpCode::ForInHasKey { .. }) => "ForInHasKey",
+            Some(OpCode::ArrayPush { .. }) => "ArrayPush",
+            Some(OpCode::ArraySpread { .. }) => "ArraySpread",
+            Some(OpCode::ArraySlice { .. }) => "ArraySlice",
+            Some(OpCode::DefineOwnPropIc { .. }) => "DefineOwnPropIc",
+            Some(OpCode::DefineOwnIndex { .. }) => "DefineOwnIndex",
+            Some(OpCode::DefineObjectProto { .. }) => "DefineObjectProto",
+            Some(OpCode::DefineObjectAccessor { .. }) => "DefineObjectAccessor",
+            Some(OpCode::DeleteProp { .. }) => "DeleteProp",
+            Some(OpCode::GetPrivate { .. }) => "GetPrivate",
+            Some(OpCode::SetPrivate { .. }) => "SetPrivate",
+            Some(OpCode::InitPrivate { .. }) => "InitPrivate",
+            Some(OpCode::HasPrivate { .. }) => "HasPrivate",
+            Some(OpCode::AttachMethod { .. }) => "AttachMethod",
+            Some(OpCode::AttachMethodKey { .. }) => "AttachMethodKey",
+            Some(OpCode::AttachAccessor { .. }) => "AttachAccessor",
+            Some(OpCode::AttachAccessorKey { .. }) => "AttachAccessorKey",
+            Some(OpCode::InheritClass { .. }) => "InheritClass",
+            Some(OpCode::NewRegExp { .. }) => "NewRegExp",
+            Some(OpCode::GetTemplateObject { .. }) => "GetTemplateObject",
+            Some(OpCode::GetIterator { .. }) => "GetIterator",
+            Some(OpCode::IteratorNext { .. }) => "IteratorNext",
+            Some(OpCode::Yield { .. }) => "Yield",
+            Some(OpCode::Await { .. }) => "Await",
+            Some(OpCode::Throw { .. }) => "Throw",
+            Some(OpCode::ThrowTypeError { .. }) => "ThrowTypeError",
+            Some(OpCode::PushTry { .. }) => "PushTry",
+            Some(OpCode::PopTry) => "PopTry",
+            Some(OpCode::EndFinally { .. }) => "EndFinally",
+            Some(OpCode::PushWith { .. }) => "PushWith",
+            Some(OpCode::PopWith) => "PopWith",
+            Some(OpCode::HasWithProp { .. }) => "HasWithProp",
+            Some(OpCode::ImportMeta { .. }) => "ImportMeta",
+            Some(OpCode::DynamicImport { .. }) => "DynamicImport",
+            Some(OpCode::In { .. }) => "In",
+            Some(OpCode::Instanceof { .. }) => "Instanceof",
+            Some(OpCode::ToString { .. }) => "ToString",
+            Some(OpCode::ConcatN { .. }) => "ConcatN",
+            Some(OpCode::PrepareIndexKey { .. }) => "PrepareIndexKey",
+            _ => "BytecodeOp",
+        },
+        Op::GetProp { .. } => "GetProp",
+        Op::SetProp { .. } => "SetProp",
+        Op::SetPropTransition { .. } => "SetPropTransition",
+        Op::GetIndexSlow { .. } => "GetIndexSlow",
+        Op::GenericBit { .. } => "GenericBit",
+        Op::GenericArith { .. } => "GenericArith",
+        Op::GenericToNumeric { .. } => "GenericToNumeric",
+        Op::Call { .. } => "Call(unknown)",
+        Op::GenericCall { .. } => "GenericCall",
+        Op::PushTry { .. } => "PushTry",
+        Op::PopTry => "PopTry",
+        Op::Typeof { .. } => "Typeof",
+        Op::NewObject { .. } => "NewObject",
+        Op::NewArray { .. } => "NewArray(large)",
+        _ => "Other",
+    }
 }
 
 /// Returns `true` for runtime-call fallback ops where old tier 2 has a faster form.
@@ -2507,6 +2626,7 @@ pub fn try_build_ir<'a>(
     }
     let mut outside_total: usize = 0;
     let mut outside_general: usize = 0;
+    let mut first_outside_general: Option<(&'static str, u32)> = None;
     for &bid in &dom.rpo {
         let in_loop = loop_blocks.contains(&bid);
         for inst in &graph.blocks[bid.idx()].insts {
@@ -2516,18 +2636,31 @@ pub fn try_build_ir<'a>(
             let is_general = op_is_general_form(&inst.op);
             if in_loop {
                 if is_general {
-                    return Err(OptRefusalReason::GeneralForm);
+                    return Err(OptRefusalReason::GeneralForm {
+                        op_name: general_form_name(&inst.op, &proto.code),
+                        pc: inst.pc,
+                        in_loop: true,
+                    });
                 }
             } else {
                 outside_total += 1;
                 if is_general {
                     outside_general += 1;
+                    if first_outside_general.is_none() {
+                        first_outside_general =
+                            Some((general_form_name(&inst.op, &proto.code), inst.pc));
+                    }
                 }
             }
         }
     }
     if outside_general * 20 > outside_total {
-        return Err(OptRefusalReason::GeneralForm);
+        let (op_name, pc) = first_outside_general.unwrap_or(("Other", 0));
+        return Err(OptRefusalReason::GeneralForm {
+            op_name,
+            pc,
+            in_loop: false,
+        });
     }
     let mut embedded_proto_ids = Vec::new();
     crate::jit::record_embedded_proto_id(&mut embedded_proto_ids, graph.proto_id);
