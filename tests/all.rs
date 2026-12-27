@@ -4550,6 +4550,8 @@ fn jit_deopt_table_preserves_inlined_frames_and_error_recovery() -> ecmar::EcmaR
                 resume_pc: 0,
             },
         ],
+        check_pc: Some(4),
+        kind: ecmar::jit::DeoptKind::Other,
     };
     assert_eq!(site.frames.len(), 2);
     assert_eq!(site.frames[0].proto_id, 1);

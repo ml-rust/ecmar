@@ -6049,11 +6049,11 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
 pub(crate) fn exec_compiled_raw(
     compiled_ptr: *const crate::jit::CompiledNativeFn,
     ctx: *mut JitContext,
-) -> (crate::jit::JitOutcome, u32, Option<Vec<u32>>) {
+) -> (crate::jit::JitOutcome, u32, u32, Option<Vec<u32>>) {
     // SAFETY: Caller guarantees `compiled_ptr` stays alive via `Vm::jit_retired_code`
     // while `Vm::jit_ctx_depth > 0` across `execute_raw` and the deopt lookup below.
     let outcome = unsafe { (*compiled_ptr).execute_raw(ctx) };
-    let (effective_pc, inlined_protos) = match outcome {
+    let (effective_pc, check_pc, inlined_protos) = match outcome {
         crate::jit::JitOutcome::Error { resume_pc }
         | crate::jit::JitOutcome::Bailout { resume_pc } => {
             let deopt_site_id = if ctx.is_null() {
@@ -6070,6 +6070,7 @@ pub(crate) fn exec_compiled_raw(
                 && let Some(site) = deopt_sites.get(deopt_site_id as usize)
             {
                 let outer_pc = site.frames.first().map_or(resume_pc, |f| f.resume_pc);
+                let chk_pc = site.check_pc.unwrap_or(outer_pc);
                 let inlined = if matches!(outcome, crate::jit::JitOutcome::Error { .. })
                     && site.frames.len() > 1
                 {
@@ -6077,16 +6078,16 @@ pub(crate) fn exec_compiled_raw(
                 } else {
                     None
                 };
-                (outer_pc, inlined)
+                (outer_pc, chk_pc, inlined)
             } else {
-                (resume_pc, None)
+                (resume_pc, resume_pc, None)
             }
         }
         crate::jit::JitOutcome::Value(_) | crate::jit::JitOutcome::FuelExhausted { .. } => {
-            (0, None)
+            (0, 0, None)
         }
     };
-    (outcome, effective_pc, inlined_protos)
+    (outcome, effective_pc, check_pc, inlined_protos)
 }
 fn format_i32_stack(n: i32, buf: &mut [u8; 12]) -> &[u8] {
     let mut i = buf.len();

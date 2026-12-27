@@ -25,8 +25,8 @@ use crate::heap::{
 };
 use crate::ic::{GlobalIcSlot, GlobalLexCell};
 use crate::jit::cranelift::{
-    DeoptFrame, DeoptSite, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED,
-    JIT_STATUS_OK_INT,
+    DeoptFrame, DeoptKind, DeoptSite, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR,
+    JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT,
 };
 use crate::jit::runtime::{
     DT_FLAG_HAS_REST, DT_FLAG_IS_BASELINE, DT_FLAG_UNESCAPED_ARGS, DirectCallTarget, JitContext,
@@ -604,6 +604,7 @@ pub fn lower_to_cranelift(
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
         backedges,
+        current_check_pc: 0,
     };
 
     // Allocate one Cranelift block per graph block and attach phi block parameters upfront.
@@ -761,6 +762,7 @@ struct LowerState<'a> {
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
     backedges: HashSet<(BlockId, BlockId)>,
+    current_check_pc: u32,
 }
 
 impl<'a> LowerState<'a> {
@@ -992,7 +994,8 @@ impl<'a> LowerState<'a> {
         builder.ins().brif(is_err, err_blk, &[], done_blk, ok_args);
 
         builder.switch_to_block(err_blk);
-        let (site_idx, resume_pc) = self.record_deopt_site(frame);
+        self.emit_frame_flush(builder, frame);
+        let (site_idx, resume_pc) = self.record_deopt_site(frame, DeoptKind::Other);
         let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -1333,7 +1336,7 @@ impl<'a> LowerState<'a> {
     }
 
     /// Builds a [`DeoptSite`] walking `frame_idx`'s caller chain (outermost → innermost).
-    fn record_deopt_site(&mut self, frame_idx: u32) -> (u32, u32) {
+    fn record_deopt_site(&mut self, frame_idx: u32, kind: DeoptKind) -> (u32, u32) {
         let mut frames = Vec::new();
         let mut cur = self.graph.frames.get(frame_idx as usize);
         while let Some(fs) = cur {
@@ -1352,7 +1355,11 @@ impl<'a> LowerState<'a> {
         }
         let resume_pc = frames.first().map_or(0, |f| f.resume_pc);
         let site_idx = self.deopt_sites.len() as u32;
-        self.deopt_sites.push(DeoptSite { frames });
+        self.deopt_sites.push(DeoptSite {
+            frames,
+            check_pc: Some(self.current_check_pc),
+            kind,
+        });
         (site_idx, resume_pc)
     }
 
@@ -1365,10 +1372,20 @@ impl<'a> LowerState<'a> {
         deopt_blk: Block,
         frame_idx: u32,
     ) {
+        self.fill_cold_deopt_block_kind(builder, deopt_blk, frame_idx, DeoptKind::Other);
+    }
+
+    fn fill_cold_deopt_block_kind(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        deopt_blk: Block,
+        frame_idx: u32,
+        kind: DeoptKind,
+    ) {
         builder.set_cold_block(deopt_blk);
         builder.switch_to_block(deopt_blk);
 
-        let (site_idx, resume_pc) = self.record_deopt_site(frame_idx);
+        let (site_idx, resume_pc) = self.record_deopt_site(frame_idx, kind);
 
         // Box and store every live register from the outermost (caller) FrameState snapshot
         // ONLY in this cold block. When deopting from inside an inlined callee, `resume_pc`
@@ -1457,6 +1474,16 @@ impl<'a> LowerState<'a> {
     }
 
     fn emit_deopt_if(&mut self, builder: &mut FunctionBuilder<'_>, cond: Value, frame_idx: u32) {
+        self.emit_deopt_if_kind(builder, cond, frame_idx, DeoptKind::Other);
+    }
+
+    fn emit_deopt_if_kind(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        cond: Value,
+        frame_idx: u32,
+        kind: DeoptKind,
+    ) {
         let cond = if let (Some(seed), Some(sig)) = (self.opt_fail_seed, self.opt_fail_sig) {
             let site_idx = self.opt_fail_site_idx;
             self.opt_fail_site_idx = self.opt_fail_site_idx.wrapping_add(1);
@@ -1481,7 +1508,7 @@ impl<'a> LowerState<'a> {
         let deopt_blk = builder.create_block();
         let ok_blk = builder.create_block();
         builder.ins().brif(cond, deopt_blk, &[], ok_blk, &[]);
-        self.fill_cold_deopt_block(builder, deopt_blk, frame_idx);
+        self.fill_cold_deopt_block_kind(builder, deopt_blk, frame_idx, kind);
         builder.switch_to_block(ok_blk);
     }
 
@@ -1561,7 +1588,7 @@ impl<'a> LowerState<'a> {
         let addr_ok = builder.ins().band(arena_ok, prefix_ok);
         let addr_ok = builder.ins().band(addr_ok, cell_ok);
         let addr_bad = builder.ins().bxor_imm_u(addr_ok, 1);
-        self.emit_deopt_if(builder, addr_bad, frame);
+        self.emit_deopt_if_kind(builder, addr_bad, frame, DeoptKind::Shape);
 
         let hdr = self.emit_arena_hdr(builder, cell_off);
         let flags = builder
@@ -1569,7 +1596,7 @@ impl<'a> LowerState<'a> {
             .load(types::I8, MemFlagsData::trusted(), hdr, 7);
         let bad_flags = builder.ins().band_imm_s(flags, i64::from(forbidden_flags));
         let flags_bad = builder.ins().icmp_imm_s(IntCC::NotEqual, bad_flags, 0);
-        self.emit_deopt_if(builder, flags_bad, frame);
+        self.emit_deopt_if_kind(builder, flags_bad, frame, DeoptKind::Shape);
 
         let actual_shape = builder
             .ins()
@@ -1578,7 +1605,7 @@ impl<'a> LowerState<'a> {
         let shape_bad = builder
             .ins()
             .icmp(IntCC::NotEqual, actual_shape, want_shape);
-        self.emit_deopt_if(builder, shape_bad, frame);
+        self.emit_deopt_if_kind(builder, shape_bad, frame, DeoptKind::Shape);
         (cell_off, hdr)
     }
 
@@ -1622,7 +1649,7 @@ impl<'a> LowerState<'a> {
         let pre_ok = builder.ins().band(arena_ok, cell_ok);
         let pre_ok = builder.ins().band(pre_ok, kind_ok);
         let pre_bad = builder.ins().bxor_imm_u(pre_ok, 1);
-        self.emit_deopt_if(builder, pre_bad, frame);
+        self.emit_deopt_if_kind(builder, pre_bad, frame, DeoptKind::Shape);
 
         let hdr = self.emit_arena_hdr(builder, cell_off);
         let shape = builder
@@ -1661,7 +1688,7 @@ impl<'a> LowerState<'a> {
         let ok = builder.ins().bor(arr_ok, ta_ok);
         let ok = builder.ins().bor(ok, is_str_h);
         let not_ok = builder.ins().bxor_imm_u(ok, 1);
-        self.emit_deopt_if(builder, not_ok, frame);
+        self.emit_deopt_if_kind(builder, not_ok, frame, DeoptKind::Shape);
         (cell_off, hdr, shape)
     }
 
@@ -2815,6 +2842,7 @@ impl<'a> LowerState<'a> {
         result_repr: Repr,
         inst_pc: u32,
     ) -> bool {
+        self.current_check_pc = inst_pc;
         match op {
             Op::ConstI32(v) => {
                 let cv = builder.ins().iconst(types::I32, i64::from(*v));
@@ -3211,13 +3239,13 @@ impl<'a> LowerState<'a> {
                     }
                     Repr::U32 => {
                         let is_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                        self.emit_deopt_if(builder, is_neg, *frame);
+                        self.emit_deopt_if_kind(builder, is_neg, *frame, DeoptKind::Type);
                         self.set_val(id, v, Repr::I32);
                     }
                     Repr::Boxed => {
                         let is_i = self.is_int(builder, v);
                         let is_not_i = builder.ins().bxor_imm_u(is_i, 1);
-                        self.emit_deopt_if(builder, is_not_i, *frame);
+                        self.emit_deopt_if_kind(builder, is_not_i, *frame, DeoptKind::Type);
                         self.set_val(id, v, Repr::Boxed);
                     }
                     Repr::F64 => {
@@ -3233,18 +3261,23 @@ impl<'a> LowerState<'a> {
                         let not_neg_zero = builder.ins().icmp(IntCC::NotEqual, raw_bits, neg_zero);
                         let ok = builder.ins().band(in_range, not_neg_zero);
                         let not_ok = builder.ins().bxor_imm_u(ok, 1);
-                        self.emit_deopt_if(builder, not_ok, *frame);
+                        self.emit_deopt_if_kind(builder, not_ok, *frame, DeoptKind::Type);
                         let iv = builder.ins().fcvt_to_sint(types::I32, v);
                         let back = builder.ins().fcvt_from_sint(types::F64, iv);
                         let not_exact = builder.ins().fcmp(FloatCC::NotEqual, back, v);
-                        self.emit_deopt_if(builder, not_exact, *frame);
+                        self.emit_deopt_if_kind(builder, not_exact, *frame, DeoptKind::Type);
                         self.set_val(id, v, Repr::F64);
                     }
                     Repr::Bool => {
                         let deopt_blk = builder.create_block();
                         let dead = builder.create_block();
                         builder.ins().jump(deopt_blk, &[]);
-                        self.fill_cold_deopt_block(builder, deopt_blk, *frame);
+                        self.fill_cold_deopt_block_kind(
+                            builder,
+                            deopt_blk,
+                            *frame,
+                            DeoptKind::Type,
+                        );
                         builder.switch_to_block(dead);
                         self.set_val(id, v, result_repr);
                     }
@@ -3261,14 +3294,19 @@ impl<'a> LowerState<'a> {
                     Repr::Boxed => {
                         let is_n = self.is_number(builder, v);
                         let not_n = builder.ins().bxor_imm_u(is_n, 1);
-                        self.emit_deopt_if(builder, not_n, *frame);
+                        self.emit_deopt_if_kind(builder, not_n, *frame, DeoptKind::Type);
                         self.set_val(id, v, Repr::Boxed);
                     }
                     Repr::Bool => {
                         let deopt_blk = builder.create_block();
                         let dead = builder.create_block();
                         builder.ins().jump(deopt_blk, &[]);
-                        self.fill_cold_deopt_block(builder, deopt_blk, *frame);
+                        self.fill_cold_deopt_block_kind(
+                            builder,
+                            deopt_blk,
+                            *frame,
+                            DeoptKind::Type,
+                        );
                         builder.switch_to_block(dead);
                         self.set_val(id, v, result_repr);
                     }
@@ -3285,14 +3323,19 @@ impl<'a> LowerState<'a> {
                     Repr::Boxed => {
                         let is_b = self.is_bool(builder, v);
                         let not_b = builder.ins().bxor_imm_u(is_b, 1);
-                        self.emit_deopt_if(builder, not_b, *frame);
+                        self.emit_deopt_if_kind(builder, not_b, *frame, DeoptKind::Type);
                         self.set_val(id, v, Repr::Boxed);
                     }
                     _ => {
                         let deopt_blk = builder.create_block();
                         let dead = builder.create_block();
                         builder.ins().jump(deopt_blk, &[]);
-                        self.fill_cold_deopt_block(builder, deopt_blk, *frame);
+                        self.fill_cold_deopt_block_kind(
+                            builder,
+                            deopt_blk,
+                            *frame,
+                            DeoptKind::Type,
+                        );
                         builder.switch_to_block(dead);
                         self.set_val(id, v, result_repr);
                     }
@@ -3390,7 +3433,7 @@ impl<'a> LowerState<'a> {
                                     .ins()
                                     .icmp_imm_s(IntCC::Equal, li, i64::from(i32::MIN));
                             let bad = builder.ins().bor(is_zero, is_min);
-                            self.emit_deopt_if(builder, bad, *frame);
+                            self.emit_deopt_if_kind(builder, bad, *frame, DeoptKind::Overflow);
                         }
                         builder.ins().ineg(li)
                     }
@@ -3408,7 +3451,12 @@ impl<'a> LowerState<'a> {
                                     builder.ins().iadd(li, ri)
                                 } else {
                                     let (r, ovf) = builder.ins().sadd_overflow(li, ri);
-                                    self.emit_deopt_if(builder, ovf, *frame);
+                                    self.emit_deopt_if_kind(
+                                        builder,
+                                        ovf,
+                                        *frame,
+                                        DeoptKind::Overflow,
+                                    );
                                     r
                                 }
                             }
@@ -3417,7 +3465,12 @@ impl<'a> LowerState<'a> {
                                     builder.ins().isub(li, ri)
                                 } else {
                                     let (r, ovf) = builder.ins().ssub_overflow(li, ri);
-                                    self.emit_deopt_if(builder, ovf, *frame);
+                                    self.emit_deopt_if_kind(
+                                        builder,
+                                        ovf,
+                                        *frame,
+                                        DeoptKind::Overflow,
+                                    );
                                     r
                                 }
                             }
@@ -3426,13 +3479,23 @@ impl<'a> LowerState<'a> {
                                     builder.ins().imul(li, ri)
                                 } else {
                                     let (r, ovf) = builder.ins().smul_overflow(li, ri);
-                                    self.emit_deopt_if(builder, ovf, *frame);
+                                    self.emit_deopt_if_kind(
+                                        builder,
+                                        ovf,
+                                        *frame,
+                                        DeoptKind::Overflow,
+                                    );
                                     let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, r, 0);
                                     let or_bits = builder.ins().bor(li, ri);
                                     let either_neg =
                                         builder.ins().icmp_imm_s(IntCC::SignedLessThan, or_bits, 0);
                                     let neg_zero = builder.ins().band(is_zero, either_neg);
-                                    self.emit_deopt_if(builder, neg_zero, *frame);
+                                    self.emit_deopt_if_kind(
+                                        builder,
+                                        neg_zero,
+                                        *frame,
+                                        DeoptKind::Overflow,
+                                    );
                                     r
                                 }
                             }
@@ -4299,7 +4362,7 @@ impl<'a> LowerState<'a> {
                     .ins()
                     .brif(is_err, err_blk, &[], done_blk, &[BlockArg::Value(gg_val)]);
                 builder.switch_to_block(err_blk);
-                let (site_idx, resume_pc) = self.record_deopt_site(*frame);
+                let (site_idx, resume_pc) = self.record_deopt_site(*frame, DeoptKind::Other);
                 let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
                 builder.ins().store(
                     MemFlagsData::trusted(),
@@ -5325,7 +5388,7 @@ impl<'a> LowerState<'a> {
                 let pre_ok = builder.ins().band(arena_ok, cell_ok);
                 let pre_ok = builder.ins().band(pre_ok, is_arr_h);
                 let pre_bad = builder.ins().bxor_imm_u(pre_ok, 1);
-                self.emit_deopt_if(builder, pre_bad, *frame);
+                self.emit_deopt_if_kind(builder, pre_bad, *frame, DeoptKind::Shape);
 
                 let hdr = self.emit_arena_hdr(builder, cell_off);
                 let shape = builder
@@ -5333,7 +5396,7 @@ impl<'a> LowerState<'a> {
                     .load(types::I32, MemFlagsData::trusted(), hdr, 0);
                 let vec_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
                 let not_vec = builder.ins().icmp(IntCC::NotEqual, shape, vec_tag);
-                self.emit_deopt_if(builder, not_vec, *frame);
+                self.emit_deopt_if_kind(builder, not_vec, *frame, DeoptKind::Shape);
                 self.set_val(id, ob, Repr::Boxed);
             }
             Op::LoadDenseVecLen { obj, frame } => {
@@ -5379,7 +5442,7 @@ impl<'a> LowerState<'a> {
                     .load(types::I64, MemFlagsData::trusted(), ep, 0);
                 let top16 = builder.ins().ushr_imm_u(raw, 48);
                 let not_int = builder.ins().icmp_imm_s(IntCC::NotEqual, top16, 0xfff9);
-                self.emit_deopt_if(builder, not_int, *frame);
+                self.emit_deopt_if_kind(builder, not_int, *frame, DeoptKind::Type);
                 let val = builder.ins().ireduce(types::I32, raw);
                 self.set_val(id, val, Repr::I32);
             }
@@ -5434,7 +5497,7 @@ impl<'a> LowerState<'a> {
                 let oob = builder
                     .ins()
                     .icmp(IntCC::UnsignedGreaterThanOrEqual, ii, li);
-                self.emit_deopt_if(builder, oob, *frame);
+                self.emit_deopt_if_kind(builder, oob, *frame, DeoptKind::Bounds);
                 self.set_val(id, ii, Repr::I32);
             }
             Op::CheckNotHole { val, frame } => {
@@ -5443,7 +5506,7 @@ impl<'a> LowerState<'a> {
                 };
                 let vb = self.box_to_i64(builder, vv, vr);
                 let is_hole = builder.ins().icmp_imm_s(IntCC::Equal, vb, TAG_EMPTY);
-                self.emit_deopt_if(builder, is_hole, *frame);
+                self.emit_deopt_if_kind(builder, is_hole, *frame, DeoptKind::Hole);
                 self.set_val(id, vb, Repr::Boxed);
             }
             Op::LoadSeqElement {

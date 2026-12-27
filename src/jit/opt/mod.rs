@@ -2231,6 +2231,37 @@ pub enum OptRefusalReason {
     TooManyRegs,
     /// Lowering to Cranelift IR failed.
     LowerFailed,
+    /// Post-optimization graph still contains slow runtime-call fallback ops.
+    GeneralForm,
+}
+
+/// Returns `true` for runtime-call fallback ops where old tier 2 has a faster form.
+fn op_is_general_form(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::BytecodeOp { .. }
+            | Op::GetProp { .. }
+            | Op::SetProp { .. }
+            | Op::SetPropTransition {
+                define_own: false,
+                ..
+            }
+            | Op::GetIndexSlow { .. }
+            | Op::GenericArith { .. }
+            | Op::GenericBit { .. }
+            | Op::GenericToNumeric { .. }
+            | Op::Call {
+                expected_proto: None,
+                ..
+            }
+            | Op::GenericCall { .. }
+            | Op::NewObject { .. }
+            | Op::NewArray { .. }
+            | Op::PushTry { .. }
+            | Op::PopTry
+            | Op::Typeof { .. }
+            | Op::GetGlobal { .. }
+    )
 }
 
 /// Output tuple returned by [`try_build_ir`]: deopt sites, embedded proto IDs, and pinned
@@ -2259,6 +2290,36 @@ pub fn try_build_ir<'a>(
     let mut graph =
         build::build_graph_with_lookup(proto_id, proto, deopted_set, osr_entry, lookup_callee)?;
     optimize(&mut graph);
+    let dom = DomTree::compute(&graph);
+    let loop_info = LoopInfo::find_loops(&graph, &dom);
+    let mut loop_blocks: HashSet<BlockId> = HashSet::new();
+    for lp in &loop_info.loops {
+        loop_blocks.extend(lp.body_set.iter().copied());
+    }
+    let mut outside_total: usize = 0;
+    let mut outside_general: usize = 0;
+    for &bid in &dom.rpo {
+        let in_loop = loop_blocks.contains(&bid);
+        for inst in &graph.blocks[bid.idx()].insts {
+            if matches!(inst.op, Op::Nop) {
+                continue;
+            }
+            let is_general = op_is_general_form(&inst.op);
+            if in_loop {
+                if is_general {
+                    return Err(OptRefusalReason::GeneralForm);
+                }
+            } else {
+                outside_total += 1;
+                if is_general {
+                    outside_general += 1;
+                }
+            }
+        }
+    }
+    if outside_general * 20 > outside_total {
+        return Err(OptRefusalReason::GeneralForm);
+    }
     let mut embedded_proto_ids = Vec::new();
     crate::jit::record_embedded_proto_id(&mut embedded_proto_ids, graph.proto_id);
     for fs in &graph.frames {

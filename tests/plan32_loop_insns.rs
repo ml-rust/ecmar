@@ -288,3 +288,43 @@ fn opt_fail_fault_injection_parity() {
         assert!(status.success(), "OPT_FAIL={seed} child test failed");
     }
 }
+
+#[test]
+fn small_loop_1_default_mode_no_move_fallback() {
+    let src = r#"
+        function f(a, n) {
+            var s = 0;
+            for (var i = 0; i < n; i++) s += a[i];
+            return s;
+        }
+        var I = [1, 2, 3, 4, 5, 6, 7, 8];
+        var acc = 0;
+        for (var k = 0; k < 50000; k++) acc += f(I, 8);
+        acc;
+    "#;
+    let mut realm = Realm::with_config(VmConfig {
+        fuel: u64::MAX,
+        ..VmConfig::default()
+    })
+    .expect("create realm");
+    realm.set_jit_stats_enabled(true);
+    let val = realm.eval(src).expect("small-loop-1 eval failed");
+    assert_eq!(val.as_number(), Some(36.0 * 50_000.0));
+    let report = realm
+        .format_jit_detail_stats()
+        .expect("jit detail stats must be present");
+    // Cause 1: Move must never become a runtime call.
+    assert!(
+        !report.contains("op=Move "),
+        "Move must never fall back to runtime single-op:\n{report}"
+    );
+    // At most 2 Tier-2 compiles of `f` after the first one (so <= 3 Tier-2 records total).
+    let f_t2_compiles = report
+        .lines()
+        .filter(|l| l.contains("jit_compiled") && l.contains("name=f ") && l.contains("tier=tier2"))
+        .count();
+    assert!(
+        f_t2_compiles <= 3,
+        "expected at most 3 Tier-2 compiles of f (1st + <=2 recompiles), got {f_t2_compiles}:\n{report}"
+    );
+}

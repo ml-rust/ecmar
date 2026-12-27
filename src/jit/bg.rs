@@ -71,6 +71,8 @@ pub struct BgCompileJob {
     pub priority: u8,
     /// `true` for Tier-2 optimized compilation, `false` for Tier-1 fast compilation.
     pub optimize: bool,
+    /// `true` to permit the typed SSA optimizer (`src/jit/opt`) for this job.
+    pub allow_opt: bool,
     /// Generation counter for `kind.proto_id()` when the snapshot was captured.
     pub proto_gen: u32,
     /// Minimal snapshot of the main function prototype (immutable `Arc`s shared, feedback copied).
@@ -347,6 +349,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             job.object_proto_clean,
             job.has_fuel_limit,
             job.optimize,
+            job.allow_opt,
         ) {
             Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids, validity_cells)) => (
                 Some((code_bytes, boxed_regs, deopt_sites)),

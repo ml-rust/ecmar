@@ -215,11 +215,32 @@ pub struct DeoptFrame {
     pub resume_pc: u32,
 }
 
+/// Category of speculative guard failure that triggered a deoptimization exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeoptKind {
+    /// Type tag guard failure (e.g. int, number, bool, element tag).
+    Type,
+    /// Object hidden-class shape or sequence kind guard failure.
+    Shape,
+    /// Array/TypedArray bounds check failure.
+    Bounds,
+    /// Array hole sentinel check failure.
+    Hole,
+    /// Integer arithmetic overflow or division/modulo edge case.
+    Overflow,
+    /// Uncategorized or non-SSA deoptimization exit.
+    Other,
+}
+
 /// Multi-frame deoptimization metadata (outermost caller to innermost inlined callee).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeoptSite {
     /// Virtual call-stack frames active at this deoptimization site.
     pub frames: Vec<DeoptFrame>,
+    /// Bytecode PC of the failing speculative check instruction, if recorded.
+    pub check_pc: Option<u32>,
+    /// Category of the failing guard.
+    pub kind: DeoptKind,
 }
 
 /// Raw compiled machine-code bytes, boxed registers, deopt table, embedded `proto_id`s,
@@ -626,6 +647,7 @@ impl JitCompiler {
             object_proto_clean,
             has_fuel_limit,
             optimize,
+            true,
             arena,
         )
         .ok()
@@ -644,6 +666,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
+        allow_opt: bool,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> CompileOutcome<CompiledNativeFn> {
         if !is_eligible(proto) {
@@ -668,6 +691,7 @@ impl JitCompiler {
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
+                allow_opt,
             )
         else {
             return CompileOutcome::Unsupported;
@@ -763,6 +787,7 @@ impl JitCompiler {
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
+                true,
             )
         else {
             return CompileOutcome::Unsupported;
@@ -808,6 +833,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
+        allow_opt: bool,
     ) -> Option<CompiledBytes> {
         if !is_eligible(main.proto) {
             return None;
@@ -836,6 +862,7 @@ impl JitCompiler {
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
+                allow_opt,
             )?;
         Some((
             code_bytes,
@@ -860,6 +887,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
+        allow_opt: bool,
     ) -> Option<(
         Vec<u8>,
         Vec<DeoptSite>,
@@ -884,7 +912,7 @@ impl JitCompiler {
         self.ctx.func.signature = signature;
 
         let opt_disabled = std::env::var_os("NOOPT").is_some_and(|v| v == "1");
-        if optimize && boxed_regs.is_empty() && !opt_disabled {
+        if optimize && allow_opt && boxed_regs.is_empty() && !opt_disabled {
             let opt_sites = {
                 let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
                 let res = crate::jit::opt::try_build_ir(
@@ -922,12 +950,16 @@ impl JitCompiler {
                     self.last_inline_stats.opt_refusal =
                         Some(crate::jit::opt::OptRefusalReason::LowerFailed);
                     self.fb_ctx = FunctionBuilderContext::new();
-                    return None;
+                    let sig = self.ctx.func.signature.clone();
+                    self.ctx.clear();
+                    self.ctx.func.signature = sig;
                 }
                 Err(reason) => {
                     self.last_inline_stats.opt_refusal = Some(reason);
                     self.fb_ctx = FunctionBuilderContext::new();
-                    return None;
+                    let sig = self.ctx.func.signature.clone();
+                    self.ctx.clear();
+                    self.ctx.func.signature = sig;
                 }
             }
         }
@@ -2048,7 +2080,11 @@ impl<'a> IrState<'a> {
     fn record_deopt_site(&self, frames: Vec<DeoptFrame>) -> u32 {
         let mut sites = self.deopt_sites.borrow_mut();
         let id = sites.len() as u32;
-        sites.push(DeoptSite { frames });
+        sites.push(DeoptSite {
+            frames,
+            check_pc: None,
+            kind: DeoptKind::Other,
+        });
         id
     }
 

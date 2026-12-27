@@ -2427,6 +2427,11 @@ pub(crate) struct JitTableEntry {
     pub(crate) baseline_unsupported: bool,
     /// Bytecode PCs that have previously deoptimized out of compiled code for this entry.
     pub(crate) deopted_pcs: FxHashSet<u32>,
+    /// `true` once optimizing (`opt`) tier code has deoptimized too many times;
+    /// future Tier-2 compiles fall back to the legacy backend (`allow_opt = false`).
+    pub(crate) opt_disabled: bool,
+    /// Number of bailouts recorded from optimizing (`opt`) tier code.
+    pub(crate) opt_deopt_count: u8,
 }
 
 /// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
@@ -2467,6 +2472,11 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) evicted_in_cleanup_epoch: Option<u64>,
     /// `Vm::code_cleanup_epoch` at which a compile request for this entry found no room.
     pub(crate) no_room_cleanup_epoch: Option<u64>,
+    /// `true` once optimizing (`opt`) tier code has deoptimized too many times;
+    /// future Tier-2 compiles fall back to the legacy backend (`allow_opt = false`).
+    pub(crate) opt_disabled: bool,
+    /// Number of bailouts recorded from optimizing (`opt`) tier code.
+    pub(crate) opt_deopt_count: u8,
 }
 
 impl std::fmt::Debug for Vm {

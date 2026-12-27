@@ -2932,7 +2932,7 @@ impl Vm {
                     .and_then(|entry| entry.compiled.as_ref())
                     .map(std::sync::Arc::as_ptr);
                 if let Some(compiled_ptr) = compiled_ptr {
-                    let (outcome, effective_pc, _inlined_protos) =
+                    let (outcome, effective_pc, _check_pc, _inlined_protos) =
                         crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
                     let (
                         _ctx_fuel,
@@ -4925,6 +4925,8 @@ impl Vm {
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
             deopted_pcs: crate::fxhash::FxHashSet::default(),
+            opt_disabled: false,
+            opt_deopt_count: 0,
         });
         let first_refusal_without_code =
             entry.compiled.is_none() && entry.no_room_cleanup_epoch.is_none();
@@ -4964,6 +4966,8 @@ impl Vm {
                     last_used_epoch: 0,
                     evicted_in_cleanup_epoch: None,
                     no_room_cleanup_epoch: Some(epoch),
+                    opt_disabled: false,
+                    opt_deopt_count: 0,
                 },
             );
             self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
@@ -5002,6 +5006,8 @@ impl Vm {
                     last_used_epoch: 0,
                     evicted_in_cleanup_epoch: None,
                     no_room_cleanup_epoch: Some(epoch),
+                    opt_disabled: false,
+                    opt_deopt_count: 0,
                 },
             );
             self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
@@ -5207,7 +5213,10 @@ impl Vm {
                 self.stats.opt_refused_reg_count =
                     self.stats.opt_refused_reg_count.saturating_add(1);
             }
-            Some(crate::jit::opt::OptRefusalReason::LowerFailed) => {
+            Some(
+                crate::jit::opt::OptRefusalReason::LowerFailed
+                | crate::jit::opt::OptRefusalReason::GeneralForm,
+            ) => {
                 self.stats.opt_refused_other = self.stats.opt_refused_other.saturating_add(1);
             }
             None => {}
@@ -5329,6 +5338,27 @@ impl Vm {
             .and_then(Option::as_ref)
             .map(|e| e.deopted_pcs.clone())
             .unwrap_or_default();
+        let allow_opt = match &kind {
+            crate::jit::bg::BgJobKind::WholeFn { proto_id } => self
+                .jit_table
+                .get(*proto_id as usize)
+                .and_then(Option::as_ref)
+                .is_none_or(|e| !e.opt_disabled),
+            crate::jit::bg::BgJobKind::Osr {
+                proto_id,
+                entry_pc,
+                boxed_key,
+            } => match boxed_key {
+                Some(boxed) => self
+                    .osr_boxed_cache
+                    .get(&(*proto_id, *entry_pc, boxed.clone()))
+                    .is_none_or(|e| !e.opt_disabled),
+                None => self
+                    .osr_unboxed_cache
+                    .get(&(*proto_id, *entry_pc))
+                    .is_none_or(|e| !e.opt_disabled),
+            },
+        };
         let job = crate::jit::bg::BgCompileJob {
             realm_id: self.realm_id,
             cancel: std::sync::Arc::clone(&self.bg_cancel),
@@ -5338,6 +5368,7 @@ impl Vm {
             kind,
             priority,
             optimize,
+            allow_opt,
             proto_gen,
             main,
             main_live_proto_ics_base,
@@ -5702,6 +5733,8 @@ impl Vm {
                                 no_room_cleanup_epoch: None,
                                 baseline_unsupported: false,
                                 deopted_pcs: crate::fxhash::FxHashSet::default(),
+                                opt_disabled: false,
+                                opt_deopt_count: 0,
                             });
                             if self.jit_stats_enabled
                                 && let Some(new_bytes) = installed_bytes
@@ -5800,6 +5833,8 @@ impl Vm {
                                     last_used_epoch,
                                     evicted_in_cleanup_epoch: None,
                                     no_room_cleanup_epoch: None,
+                                    opt_disabled: false,
+                                    opt_deopt_count: 0,
                                 },
                             );
                         }
@@ -5858,6 +5893,8 @@ impl Vm {
                                     last_used_epoch,
                                     evicted_in_cleanup_epoch: None,
                                     no_room_cleanup_epoch: None,
+                                    opt_disabled: false,
+                                    opt_deopt_count: 0,
                                 },
                             );
                         }
@@ -6071,9 +6108,23 @@ impl Vm {
                         self.stats.native_jit_compilations += 1;
                         self.stats.jit_baseline_compiles += 1;
                         self.heap.enable_fast_meta();
-                        let (prev_deopt, prev_recompile, prev_evict) =
-                            self.osr_boxed_cache.get(&key).map_or((0, 0, 0), |e| {
-                                (e.deopt_count, e.recompile_count, e.eviction_count)
+                        let (
+                            prev_deopt,
+                            prev_recompile,
+                            prev_evict,
+                            prev_opt_disabled,
+                            prev_opt_deopt_count,
+                        ) = self
+                            .osr_boxed_cache
+                            .get(&key)
+                            .map_or((0, 0, 0, false, 0), |e| {
+                                (
+                                    e.deopt_count,
+                                    e.recompile_count,
+                                    e.eviction_count,
+                                    e.opt_disabled,
+                                    e.opt_deopt_count,
+                                )
                             });
                         self.osr_boxed_cache.insert(
                             key.clone(),
@@ -6092,6 +6143,8 @@ impl Vm {
                                 last_used_epoch: self.code_age_epoch,
                                 evicted_in_cleanup_epoch: None,
                                 no_room_cleanup_epoch: None,
+                                opt_disabled: prev_opt_disabled,
+                                opt_deopt_count: prev_opt_deopt_count,
                             },
                         );
                     }
@@ -6189,9 +6242,23 @@ impl Vm {
                         };
                         let disabled = compiled.is_none();
                         let last_used_epoch = if !disabled { self.code_age_epoch } else { 0 };
-                        let (prev_deopt, prev_recompile, prev_evict) =
-                            self.osr_boxed_cache.get(&key).map_or((0, 0, 0), |e| {
-                                (e.deopt_count, e.recompile_count, e.eviction_count)
+                        let (
+                            prev_deopt,
+                            prev_recompile,
+                            prev_evict,
+                            prev_opt_disabled,
+                            prev_opt_deopt_count,
+                        ) = self
+                            .osr_boxed_cache
+                            .get(&key)
+                            .map_or((0, 0, 0, false, 0), |e| {
+                                (
+                                    e.deopt_count,
+                                    e.recompile_count,
+                                    e.eviction_count,
+                                    e.opt_disabled,
+                                    e.opt_deopt_count,
+                                )
                             });
                         self.osr_boxed_cache.insert(
                             key.clone(),
@@ -6210,6 +6277,8 @@ impl Vm {
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
                                 no_room_cleanup_epoch: None,
+                                opt_disabled: prev_opt_disabled,
+                                opt_deopt_count: prev_opt_deopt_count,
                             },
                         );
                     }
@@ -6637,9 +6706,23 @@ impl Vm {
                         self.stats.native_jit_compilations += 1;
                         self.stats.jit_baseline_compiles += 1;
                         self.heap.enable_fast_meta();
-                        let (prev_deopt, prev_recompile, prev_evict) =
-                            self.osr_unboxed_cache.get(&key).map_or((0, 0, 0), |e| {
-                                (e.deopt_count, e.recompile_count, e.eviction_count)
+                        let (
+                            prev_deopt,
+                            prev_recompile,
+                            prev_evict,
+                            prev_opt_disabled,
+                            prev_opt_deopt_count,
+                        ) = self
+                            .osr_unboxed_cache
+                            .get(&key)
+                            .map_or((0, 0, 0, false, 0), |e| {
+                                (
+                                    e.deopt_count,
+                                    e.recompile_count,
+                                    e.eviction_count,
+                                    e.opt_disabled,
+                                    e.opt_deopt_count,
+                                )
                             });
                         self.osr_unboxed_cache.insert(
                             key,
@@ -6658,6 +6741,8 @@ impl Vm {
                                 last_used_epoch: self.code_age_epoch,
                                 evicted_in_cleanup_epoch: None,
                                 no_room_cleanup_epoch: None,
+                                opt_disabled: prev_opt_disabled,
+                                opt_deopt_count: prev_opt_deopt_count,
                             },
                         );
                     }
@@ -6754,9 +6839,23 @@ impl Vm {
                         };
                         let disabled = compiled.is_none();
                         let last_used_epoch = if !disabled { self.code_age_epoch } else { 0 };
-                        let (prev_deopt, prev_recompile, prev_evict) =
-                            self.osr_unboxed_cache.get(&key).map_or((0, 0, 0), |e| {
-                                (e.deopt_count, e.recompile_count, e.eviction_count)
+                        let (
+                            prev_deopt,
+                            prev_recompile,
+                            prev_evict,
+                            prev_opt_disabled,
+                            prev_opt_deopt_count,
+                        ) = self
+                            .osr_unboxed_cache
+                            .get(&key)
+                            .map_or((0, 0, 0, false, 0), |e| {
+                                (
+                                    e.deopt_count,
+                                    e.recompile_count,
+                                    e.eviction_count,
+                                    e.opt_disabled,
+                                    e.opt_deopt_count,
+                                )
                             });
                         self.osr_unboxed_cache.insert(
                             key,
@@ -6775,6 +6874,8 @@ impl Vm {
                                 last_used_epoch,
                                 evicted_in_cleanup_epoch: None,
                                 no_room_cleanup_epoch: None,
+                                opt_disabled: prev_opt_disabled,
+                                opt_deopt_count: prev_opt_deopt_count,
                             },
                         );
                     }
@@ -7200,16 +7301,38 @@ impl Vm {
                 OsrOutcome::Error(err)
             }
             crate::jit::JitOutcome::Bailout { resume_pc } => {
+                let used_opt = compiled.used_opt();
+                let mut retired = None;
                 let entry = if let Some(boxed) = boxed_key {
                     self.osr_boxed_cache.get_mut(&(proto_id, target, boxed))
                 } else {
                     self.osr_unboxed_cache.get_mut(&(proto_id, target))
                 };
                 if let Some(entry) = entry {
-                    entry.deopt_count = entry.deopt_count.saturating_add(1);
-                    if entry.deopt_count >= MAX_JIT_DEOPTS {
-                        entry.disabled = true;
+                    if used_opt {
+                        entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
+                        if entry.opt_deopt_count >= 2 {
+                            entry.opt_disabled = true;
+                            entry.optimized = false;
+                            entry.bg_pending = false;
+                            entry.deopt_count = 0;
+                            entry.disabled = false;
+                            retired = entry.compiled.take();
+                        } else {
+                            entry.deopt_count = entry.deopt_count.saturating_add(1);
+                            if entry.deopt_count >= MAX_JIT_DEOPTS {
+                                entry.disabled = true;
+                            }
+                        }
+                    } else {
+                        entry.deopt_count = entry.deopt_count.saturating_add(1);
+                        if entry.deopt_count >= MAX_JIT_DEOPTS {
+                            entry.disabled = true;
+                        }
                     }
+                }
+                if let Some(old) = retired {
+                    self.jit_retired_code.push(old);
                 }
                 restore_frame(self, resume_pc);
                 OsrOutcome::Deopt
@@ -7530,6 +7653,8 @@ impl Vm {
                         no_room_cleanup_epoch: None,
                         baseline_unsupported: true,
                         deopted_pcs: crate::fxhash::FxHashSet::default(),
+                        opt_disabled: false,
+                        opt_deopt_count: 0,
                     });
                     entry.baseline_unsupported = true;
                 }
@@ -7556,18 +7681,26 @@ impl Vm {
             self.jit_table.resize_with(idx + 1, || None);
         }
         if let Some(slot) = self.jit_table.get_mut(idx) {
-            let (prev_deopt, prev_recompile, prev_evict, prev_deopted_pcs) =
-                slot.as_mut().map_or_else(
-                    || (0, 0, 0, crate::fxhash::FxHashSet::default()),
-                    |e| {
-                        (
-                            e.deopt_count,
-                            e.recompile_count,
-                            e.eviction_count,
-                            std::mem::take(&mut e.deopted_pcs),
-                        )
-                    },
-                );
+            let (
+                prev_deopt,
+                prev_recompile,
+                prev_evict,
+                prev_deopted_pcs,
+                prev_opt_disabled,
+                prev_opt_deopt_count,
+            ) = slot.as_mut().map_or_else(
+                || (0, 0, 0, crate::fxhash::FxHashSet::default(), false, 0),
+                |e| {
+                    (
+                        e.deopt_count,
+                        e.recompile_count,
+                        e.eviction_count,
+                        std::mem::take(&mut e.deopted_pcs),
+                        e.opt_disabled,
+                        e.opt_deopt_count,
+                    )
+                },
+            );
             if let Some(old) = slot.as_mut() {
                 Self::cancel_entry_bg_job(&mut old.bg_cancel);
             }
@@ -7589,6 +7722,8 @@ impl Vm {
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: false,
                 deopted_pcs: prev_deopted_pcs,
+                opt_disabled: prev_opt_disabled,
+                opt_deopt_count: prev_opt_deopt_count,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -7764,6 +7899,11 @@ impl Vm {
                         .get(idx)
                         .and_then(Option::as_ref)
                         .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                    let allow_opt = self
+                        .jit_table
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|e| !e.opt_disabled);
                     compiler
                         .compile_with_boxed_checked(
                             proto,
@@ -7775,6 +7915,7 @@ impl Vm {
                             virtual_alloc_clean,
                             self.fuel < (u64::MAX / 2),
                             optimize,
+                            allow_opt,
                             Some(&mut self.code_arena),
                         )
                         .map(std::sync::Arc::new)
@@ -7925,6 +8066,11 @@ impl Vm {
             .get(idx)
             .and_then(Option::as_ref)
             .map_or(&empty_deopted, |e| &e.deopted_pcs);
+        let allow_opt = self
+            .jit_table
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_none_or(|e| !e.opt_disabled);
         let outcome = compiler
             .compile_with_boxed_checked(
                 proto,
@@ -7936,6 +8082,7 @@ impl Vm {
                 virtual_alloc_clean,
                 self.fuel < (u64::MAX / 2),
                 optimize,
+                allow_opt,
                 Some(&mut self.code_arena),
             )
             .map(std::sync::Arc::new);
@@ -7993,8 +8140,20 @@ impl Vm {
                 prev_baseline_unsupported,
                 prev_evict,
                 prev_deopted_pcs,
+                prev_opt_disabled,
+                prev_opt_deopt_count,
             ) = slot.as_mut().map_or_else(
-                || (0, 0, false, 0, crate::fxhash::FxHashSet::default()),
+                || {
+                    (
+                        0,
+                        0,
+                        false,
+                        0,
+                        crate::fxhash::FxHashSet::default(),
+                        false,
+                        0,
+                    )
+                },
                 |e| {
                     (
                         e.deopt_count,
@@ -8002,6 +8161,8 @@ impl Vm {
                         e.baseline_unsupported,
                         e.eviction_count,
                         std::mem::take(&mut e.deopted_pcs),
+                        e.opt_disabled,
+                        e.opt_deopt_count,
                     )
                 },
             );
@@ -8030,6 +8191,8 @@ impl Vm {
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: prev_baseline_unsupported,
                 deopted_pcs: prev_deopted_pcs,
+                opt_disabled: prev_opt_disabled,
+                opt_deopt_count: prev_opt_deopt_count,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -8057,36 +8220,83 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let mut disable_direct = false;
         let mut retired = None;
+        let mut should_recompile = false;
+        let mut fallback_baseline = false;
         if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize)
             && entry.tier != JitCodeTier::Baseline
         {
-            let newly_deopted = entry.deopted_pcs.insert(resume_pc);
-            if newly_deopted
-                && entry.recompile_count < MAX_JIT_RECOMPILES
-                && entry.compiled.is_some()
-            {
-                retired = entry.compiled.take();
-                entry.optimized = false;
-                entry.bg_pending = false;
-                entry.recompile_count = entry.recompile_count.saturating_add(1);
-                entry.deopt_count = 0;
-                disable_direct = true;
-            } else {
-                entry.deopt_count = entry.deopt_count.saturating_add(1);
-                if entry.deopt_count >= MAX_JIT_DEOPTS {
-                    entry.disabled = true;
+            let used_opt = entry.compiled.as_ref().is_some_and(|c| c.used_opt());
+            if used_opt {
+                entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
+                if entry.opt_deopt_count >= 2 {
+                    entry.opt_disabled = true;
+                    retired = entry.compiled.take();
+                    entry.optimized = false;
+                    entry.bg_pending = false;
+                    entry.deopt_count = 0;
+                    entry.disabled = false;
                     disable_direct = true;
+                    should_recompile = true;
+                } else {
+                    entry.deopted_pcs.insert(resume_pc);
+                    retired = entry.compiled.take();
+                    entry.optimized = false;
+                    entry.bg_pending = false;
+                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                    entry.deopt_count = 0;
+                    disable_direct = true;
+                    should_recompile = true;
+                }
+            } else {
+                let newly_deopted = entry.deopted_pcs.insert(resume_pc);
+                if newly_deopted
+                    && entry.recompile_count < MAX_JIT_RECOMPILES
+                    && entry.compiled.is_some()
+                {
+                    retired = entry.compiled.take();
+                    entry.optimized = false;
+                    entry.bg_pending = false;
+                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                    entry.deopt_count = 0;
+                    disable_direct = true;
+                    should_recompile = true;
+                } else {
+                    entry.deopt_count = entry.deopt_count.saturating_add(1);
+                    if entry.deopt_count >= MAX_JIT_DEOPTS {
+                        if self.baseline_threshold != u32::MAX && !entry.baseline_unsupported {
+                            retired = entry.compiled.take();
+                            entry.disabled = false;
+                            entry.optimized = false;
+                            entry.opt_disabled = true;
+                            entry.tier = JitCodeTier::Baseline;
+                            disable_direct = true;
+                            fallback_baseline = true;
+                        } else {
+                            entry.disabled = true;
+                            disable_direct = true;
+                        }
+                    }
                 }
             }
         }
-        let should_recompile = retired.is_some();
         if let Some(old) = retired {
             self.jit_retired_code.push(old);
         }
         if disable_direct {
             self.disable_direct_call_target(proto_id);
         }
-        if should_recompile && !self.sync_jit {
+        if fallback_baseline {
+            self.maybe_compile_baseline_jit(proto_id);
+            if self
+                .jit_table
+                .get(proto_id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.compiled.is_none())
+                && let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize)
+            {
+                entry.disabled = true;
+            }
+        } else if should_recompile && !self.sync_jit {
             self.enqueue_bg_compile(
                 crate::jit::bg::BgJobKind::WholeFn { proto_id },
                 1,
@@ -9005,38 +9215,86 @@ impl Vm {
         proto_id: u32,
         entry_tier: JitCodeTier,
         effective_pc: u32,
+        check_pc: u32,
     ) -> EcmaResult<JsValue> {
         if entry_tier != JitCodeTier::Baseline {
             let mut disable_direct = false;
             let mut retired = None;
+            let mut should_recompile = false;
+            let mut fallback_baseline = false;
             if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
-                let newly_deopted = entry.deopted_pcs.insert(effective_pc);
-                if newly_deopted
-                    && entry.recompile_count < MAX_JIT_RECOMPILES
-                    && entry.compiled.is_some()
-                {
-                    retired = entry.compiled.take();
-                    entry.optimized = false;
-                    entry.bg_pending = false;
-                    entry.recompile_count = entry.recompile_count.saturating_add(1);
-                    entry.deopt_count = 0;
-                    disable_direct = true;
-                } else {
-                    entry.deopt_count = entry.deopt_count.saturating_add(1);
-                    if entry.deopt_count >= MAX_JIT_DEOPTS {
-                        entry.disabled = true;
+                let used_opt = entry.compiled.as_ref().is_some_and(|c| c.used_opt());
+                if used_opt {
+                    entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
+                    if entry.opt_deopt_count >= 2 {
+                        entry.opt_disabled = true;
+                        retired = entry.compiled.take();
+                        entry.optimized = false;
+                        entry.bg_pending = false;
+                        entry.deopt_count = 0;
+                        entry.disabled = false;
                         disable_direct = true;
+                        should_recompile = true;
+                    } else {
+                        entry.deopted_pcs.insert(check_pc);
+                        retired = entry.compiled.take();
+                        entry.optimized = false;
+                        entry.bg_pending = false;
+                        entry.recompile_count = entry.recompile_count.saturating_add(1);
+                        entry.deopt_count = 0;
+                        disable_direct = true;
+                        should_recompile = true;
+                    }
+                } else {
+                    let newly_deopted = entry.deopted_pcs.insert(check_pc);
+                    if newly_deopted
+                        && entry.recompile_count < MAX_JIT_RECOMPILES
+                        && entry.compiled.is_some()
+                    {
+                        retired = entry.compiled.take();
+                        entry.optimized = false;
+                        entry.bg_pending = false;
+                        entry.recompile_count = entry.recompile_count.saturating_add(1);
+                        entry.deopt_count = 0;
+                        disable_direct = true;
+                        should_recompile = true;
+                    } else {
+                        entry.deopt_count = entry.deopt_count.saturating_add(1);
+                        if entry.deopt_count >= MAX_JIT_DEOPTS {
+                            if self.baseline_threshold != u32::MAX && !entry.baseline_unsupported {
+                                retired = entry.compiled.take();
+                                entry.disabled = false;
+                                entry.optimized = false;
+                                entry.opt_disabled = true;
+                                entry.tier = JitCodeTier::Baseline;
+                                disable_direct = true;
+                                fallback_baseline = true;
+                            } else {
+                                entry.disabled = true;
+                                disable_direct = true;
+                            }
+                        }
                     }
                 }
             }
-            let should_recompile = retired.is_some();
             if let Some(old) = retired {
                 self.jit_retired_code.push(old);
             }
             if disable_direct {
                 self.disable_direct_call_target(proto_id);
             }
-            if should_recompile && !self.sync_jit {
+            if fallback_baseline {
+                self.maybe_compile_baseline_jit(proto_id);
+                if self
+                    .jit_table
+                    .get(proto_id as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| e.compiled.is_none())
+                    && let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize)
+                {
+                    entry.disabled = true;
+                }
+            } else if should_recompile && !self.sync_jit {
                 self.enqueue_bg_compile(
                     crate::jit::bg::BgJobKind::WholeFn { proto_id },
                     1,
@@ -9094,7 +9352,7 @@ impl Vm {
             0,
             u64::MAX,
         );
-        let (outcome, effective_pc, inlined_protos) =
+        let (outcome, effective_pc, check_pc, inlined_protos) =
             crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
         let (_, _, _, ctx_baseline_osr_budget, ctx_pending_error) = self.end_jit_entry(has_saved);
         if entry_tier == JitCodeTier::Baseline && ctx_baseline_osr_budget < u64::MAX {
@@ -9117,7 +9375,7 @@ impl Vm {
                 ctx_pending_error,
             ),
             crate::jit::JitOutcome::Bailout { resume_pc: _ } => {
-                self.handle_jit_deopt(frame_idx, proto_id, entry_tier, effective_pc)
+                self.handle_jit_deopt(frame_idx, proto_id, entry_tier, effective_pc, check_pc)
             }
         };
         let _ = self.pop_frame();
@@ -12796,6 +13054,7 @@ mod jit_deopt_tests {
                 kind: crate::jit::bg::BgJobKind::WholeFn { proto_id: 0 },
                 priority,
                 optimize: false,
+                allow_opt: true,
                 proto_gen: 0,
                 main: proto.snapshot_for_bg_jit(),
                 main_live_proto_ics_base: 0,
@@ -13347,6 +13606,8 @@ mod code_cache_limit_tests {
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
             deopted_pcs: crate::fxhash::FxHashSet::default(),
+            opt_disabled: false,
+            opt_deopt_count: 0,
         });
         entry.bg_pending = true;
         realm.vm_mut().pending_bg_jobs.insert(key.clone());
@@ -13982,6 +14243,8 @@ mod code_cache_limit_tests {
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: false,
                 deopted_pcs: crate::fxhash::FxHashSet::default(),
+                opt_disabled: false,
+                opt_deopt_count: 0,
             });
             let before = vm.stats.jit_compile_failures;
             for _ in 0..1000 {
@@ -14045,6 +14308,8 @@ mod code_cache_limit_tests {
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
             deopted_pcs: crate::fxhash::FxHashSet::default(),
+            opt_disabled: false,
+            opt_deopt_count: 0,
         });
         vm.pending_bg_jobs.insert(key.clone());
         vm.bg_pending_estimates.insert(key.clone(), 1024);

@@ -1339,6 +1339,13 @@ pub fn build_graph_with_lookup<'a>(
                 && !matches!(
                     op,
                     OpCode::Nop
+                        | OpCode::Move { .. }
+                        | OpCode::LoadSmi { .. }
+                        | OpCode::LoadConst { .. }
+                        | OpCode::LoadNull { .. }
+                        | OpCode::LoadUndef { .. }
+                        | OpCode::LoadBool { .. }
+                        | OpCode::LoadThis { .. }
                         | OpCode::Jump { .. }
                         | OpCode::LoopBack { .. }
                         | OpCode::JumpIfTrue { .. }
