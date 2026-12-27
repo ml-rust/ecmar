@@ -54,7 +54,6 @@ impl RunnerConfig {
                 "Intl.RelativeTimeFormat",
                 "Intl.Segmenter",
                 "Temporal",
-                "ShadowRealm",
                 "decorators",
                 "Atomics.waitAsync",
                 "explicit-resource-management",

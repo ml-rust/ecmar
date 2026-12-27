@@ -2,7 +2,8 @@
 
 use crate::builtins::{
     array, bigint, collections, date, date_symbol_regex, disposable, error_builtins, eval_fn,
-    generator, intl, iterator, json, number, object_math, proxy, string, typed_array, uri, weak,
+    generator, intl, iterator, json, number, object_math, proxy, shadow_realm, string, typed_array,
+    uri, weak,
 };
 use crate::error::EcmaResult;
 use crate::heap::HeapObject;
@@ -258,11 +259,15 @@ pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
         return Ok(());
     };
     // Preserve the embedder's user heap headroom across deferred intrinsic allocation,
-    // matching `Realm::with_config`'s eager bootstrap accounting.
+    // matching `Realm::with_config`'s eager bootstrap accounting. Scripts can create any
+    // number of `ShadowRealm`s, so those pay for their own built-ins.
+    let charge_script = vm.is_script_realm(vm.current_realm);
     let prev_cap = vm.heap.max_heap_bytes();
     let before_live = vm.heap.live_bytes();
-    vm.heap
-        .set_max_heap_bytes(prev_cap.saturating_add(4 * 1024 * 1024));
+    if !charge_script {
+        vm.heap
+            .set_max_heap_bytes(prev_cap.saturating_add(4 * 1024 * 1024));
+    }
     let res = match bit {
         LAZY_TEMPORAL => {
             install_lazy_group(vm, LAZY_INTL)?;
@@ -298,10 +303,13 @@ pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
         LAZY_DATE => {
             date::install(vm, obj_proto).and_then(|()| ensure_builtin_fn_meta(vm, "Date", 7))
         }
+        LAZY_SHADOW_REALM => shadow_realm::install(vm, obj_proto),
         _ => Ok(()),
     };
-    let delta = vm.heap.live_bytes().saturating_sub(before_live);
-    vm.heap.set_max_heap_bytes(prev_cap.saturating_add(delta));
+    if !charge_script {
+        let delta = vm.heap.live_bytes().saturating_sub(before_live);
+        vm.heap.set_max_heap_bytes(prev_cap.saturating_add(delta));
+    }
     if res.is_ok() {
         vm.bump_global_epoch();
     } else {

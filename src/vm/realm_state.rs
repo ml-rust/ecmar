@@ -28,8 +28,10 @@ pub(crate) const LAZY_TYPED_ARRAY: u16 = 1 << 5;
 pub(crate) const LAZY_PROXY: u16 = 1 << 6;
 /// Lazy built-in group bit: `Date`.
 pub(crate) const LAZY_DATE: u16 = 1 << 7;
+/// Lazy built-in group bit: `ShadowRealm`.
+pub(crate) const LAZY_SHADOW_REALM: u16 = 1 << 8;
 /// Mask with all lazy built-in groups installed.
-pub(crate) const LAZY_ALL: u16 = (1 << 8) - 1;
+pub(crate) const LAZY_ALL: u16 = (1 << 9) - 1;
 
 /// Per-realm state swapped into [`crate::vm::Vm::cur_realm`] when switching realms.
 pub(crate) struct RealmState {
@@ -359,6 +361,14 @@ impl RealmState {
     }
 }
 
+impl RealmSlot {
+    /// Returns `true` if a full GC may reclaim this realm when nothing refers to it.
+    #[inline]
+    pub(crate) fn is_collectable(&self) -> bool {
+        self.dropped || self.script_owned
+    }
+}
+
 /// Slot in [`crate::vm::Vm::realms`] storing an inactive realm or metadata for the active one.
 pub(crate) struct RealmSlot {
     pub(crate) generation: u32,
@@ -366,6 +376,9 @@ pub(crate) struct RealmSlot {
     pub(crate) state: Option<Box<RealmState>>,
     /// `true` once `drop_realm` was called (keeps alive until GC finds no references).
     pub(crate) dropped: bool,
+    /// `true` for the realm of a `ShadowRealm`, which stays usable but is reclaimed like a
+    /// dropped realm once nothing refers to it.
+    pub(crate) script_owned: bool,
     /// Host embedder data attached to this realm (`realm_data::<T>`).
     pub(crate) data: Option<Box<dyn Any>>,
 }
