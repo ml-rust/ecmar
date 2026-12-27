@@ -2799,6 +2799,9 @@ pub fn build_graph_with_lookup<'a>(
         if bb.idx() >= reg_out.len() {
             reg_out.resize_with(bb.idx() + 1, Vec::new);
         }
+        if bb.idx() != bi {
+            reg_out[bi] = cur_regs.clone();
+        }
         reg_out[bb.idx()] = cur_regs;
     }
 

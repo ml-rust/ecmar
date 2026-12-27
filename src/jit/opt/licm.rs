@@ -167,12 +167,13 @@ pub fn run_licm(graph: &mut OptGraph) {
                         } else {
                             frame_idx
                         };
+                        let header_start_pc = graph.blocks[lp.header.idx()].start_pc;
                         match remap_frame_for_preheader(
                             graph,
                             src_frame,
                             &loop_defs,
                             &header_phi_pre,
-                            None,
+                            Some(header_start_pc),
                             false,
                         ) {
                             Some(nf) => Some(nf),
@@ -425,6 +426,7 @@ fn remap_frame_for_preheader(
     let (mut new_fs, mut changed) =
         remap_frame_state_recursive(&fs, loop_defs, header_phi_pre, drop_loop_temps)?;
     if let Some(pc) = override_pc
+        && new_fs.caller.is_none()
         && new_fs.pc != pc
     {
         new_fs.pc = pc;
