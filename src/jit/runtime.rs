@@ -4880,7 +4880,7 @@ pub extern "C" fn jit_array_push_one(ctx: *mut JitContext, arr_bits: u64, val_bi
         if vm.needs_gc_safepoint() {
             vm.with_temp_roots(&[arr, val], |vm| vm.gc_safepoint())?;
         }
-        vm.heap.grow_accounting(8)?;
+        vm.heap.check_budget(8)?;
         let Some(new_len) = vm.heap.array_push_grow(h, val) else {
             return Ok(fallback);
         };
