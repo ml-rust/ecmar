@@ -619,6 +619,8 @@ pub struct JitDetailStatsSnapshot {
     pub opt_refused_other: u64,
     /// Per-function refusal entries from the typed SSA optimiser, sorted descending by `runs`.
     pub opt_refused_fns: Vec<OptRefusedFnEntry>,
+    /// Hot functions with an un-disabled JIT table slot, no compiled code, and no queued bg job.
+    pub jit_hot_no_entry_no_queue: usize,
 }
 
 /// Per-function refusal record from the typed SSA optimiser for `JITSTATS=1`.
@@ -667,6 +669,11 @@ impl JitDetailStatsSnapshot {
             self.under_10_runs_compile_pct(),
             self.compiled_under_10_runs_count,
             self.compiled_fns.len(),
+        );
+        let _ = writeln!(
+            out,
+            "jit_hot_no_entry_no_queue={}",
+            self.jit_hot_no_entry_no_queue,
         );
         let mut top_compiled: Vec<&CompiledFnLifecycle> = self.compiled_fns.iter().collect();
         top_compiled.sort_unstable_by(|a, b| {
@@ -10841,12 +10848,37 @@ impl Vm {
             }
             refused_fns.sort_unstable_by_key(|a| std::cmp::Reverse(a.runs));
             snap.opt_refused_fns = refused_fns;
+            snap.jit_hot_no_entry_no_queue = self.jit_hot_no_entry_no_queue_count();
             Some(snap)
         }
         #[cfg(not(feature = "jit"))]
         {
             None
         }
+    }
+
+    /// Counts hot functions that have an un-disabled JIT table slot with no compiled code
+    /// and no background compilation in flight.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_hot_no_entry_no_queue_count(&self) -> usize {
+        if self.hot_threshold == u32::MAX {
+            return 0;
+        }
+        self.jit_table
+            .iter()
+            .enumerate()
+            .filter(|(pid, slot)| {
+                let Some(entry) = slot.as_ref() else {
+                    return false;
+                };
+                if entry.disabled || entry.compiled.is_some() || entry.bg_pending {
+                    return false;
+                }
+                self.protos
+                    .get(*pid)
+                    .is_some_and(|p| !p.is_dead() && p.hotness >= self.hot_threshold)
+            })
+            .count()
     }
 
     /// Formats the detailed `JITSTATS=1` summary report, if enabled.

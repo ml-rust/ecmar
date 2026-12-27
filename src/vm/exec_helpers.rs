@@ -7899,6 +7899,8 @@ impl Vm {
                 prev_deopt,
                 prev_recompile,
                 prev_evict,
+                prev_bg_pending,
+                prev_bg_cancel,
                 prev_deopted_pcs,
                 prev_index_feedback,
                 prev_opt_disabled,
@@ -7909,6 +7911,8 @@ impl Vm {
                         0,
                         0,
                         0,
+                        false,
+                        None,
                         crate::fxhash::FxHashSet::default(),
                         crate::fxhash::FxHashMap::default(),
                         false,
@@ -7920,6 +7924,8 @@ impl Vm {
                         e.deopt_count,
                         e.recompile_count,
                         e.eviction_count,
+                        e.bg_pending,
+                        e.bg_cancel.take(),
                         std::mem::take(&mut e.deopted_pcs),
                         std::mem::take(&mut e.index_feedback),
                         e.opt_disabled,
@@ -7927,9 +7933,6 @@ impl Vm {
                     )
                 },
             );
-            if let Some(old) = slot.as_mut() {
-                Self::cancel_entry_bg_job(&mut old.bg_cancel);
-            }
             *slot = Some(JitTableEntry {
                 compiled: Some(compiled),
                 tier: JitCodeTier::Baseline,
@@ -7939,8 +7942,8 @@ impl Vm {
                 recompile_count: prev_recompile,
                 optimized: false,
                 fast_execs: 0,
-                bg_pending: false,
-                bg_cancel: None,
+                bg_pending: prev_bg_pending,
+                bg_cancel: prev_bg_cancel,
                 eviction_count: prev_evict,
                 used: true,
                 last_used_epoch: self.code_age_epoch,
@@ -8529,23 +8532,15 @@ impl Vm {
         let mut retired = None;
         let mut should_recompile = false;
         let mut fallback_baseline = false;
+        let mut baseline_unsupported = false;
         if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize)
             && entry.tier != JitCodeTier::Baseline
         {
+            baseline_unsupported = entry.baseline_unsupported;
             let used_opt = entry.compiled.as_ref().is_some_and(|c| c.used_opt());
             if used_opt {
-                entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
-                if entry.opt_deopt_count >= 2 {
-                    entry.opt_disabled = true;
-                    retired = entry.compiled.take();
-                    entry.optimized = false;
-                    entry.bg_pending = false;
-                    entry.deopt_count = 0;
-                    entry.disabled = false;
-                    disable_direct = true;
-                    should_recompile = true;
-                } else {
-                    entry.deopted_pcs.insert(resume_pc);
+                let newly_deopted = entry.deopted_pcs.insert(resume_pc) || new_index_fb;
+                if newly_deopted && entry.recompile_count < MAX_JIT_RECOMPILES {
                     retired = entry.compiled.take();
                     entry.optimized = false;
                     entry.bg_pending = false;
@@ -8553,6 +8548,27 @@ impl Vm {
                     entry.deopt_count = 0;
                     disable_direct = true;
                     should_recompile = true;
+                } else {
+                    entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
+                    if entry.opt_deopt_count >= 2 {
+                        entry.opt_disabled = true;
+                        retired = entry.compiled.take();
+                        entry.optimized = false;
+                        entry.bg_pending = false;
+                        entry.deopt_count = 0;
+                        entry.recompile_count = 0;
+                        entry.disabled = false;
+                        disable_direct = true;
+                        should_recompile = true;
+                    } else {
+                        retired = entry.compiled.take();
+                        entry.optimized = false;
+                        entry.bg_pending = false;
+                        entry.recompile_count = entry.recompile_count.saturating_add(1);
+                        entry.deopt_count = 0;
+                        disable_direct = true;
+                        should_recompile = true;
+                    }
                 }
             } else {
                 let newly_deopted = entry.deopted_pcs.insert(resume_pc) || new_index_fb;
@@ -8575,6 +8591,8 @@ impl Vm {
                             entry.disabled = false;
                             entry.optimized = false;
                             entry.opt_disabled = true;
+                            entry.bg_pending = false;
+                            Self::cancel_entry_bg_job(&mut entry.bg_cancel);
                             entry.tier = JitCodeTier::Baseline;
                             disable_direct = true;
                             fallback_baseline = true;
@@ -8604,6 +8622,9 @@ impl Vm {
                 entry.disabled = true;
             }
         } else if should_recompile && !self.sync_jit {
+            if self.baseline_threshold != u32::MAX && !baseline_unsupported {
+                self.maybe_compile_baseline_jit(proto_id);
+            }
             self.enqueue_bg_compile(
                 crate::jit::bg::BgJobKind::WholeFn { proto_id },
                 1,
@@ -9292,15 +9313,19 @@ impl Vm {
         let sync_jit = self.sync_jit;
         let mut was_used = true;
         let mut needs_recompile = false;
+        let mut missing_compiled: Option<(bool, bool)> = None;
         let (check_baseline, fast_hit) = if let Some(entry) = self
             .jit_table
             .get_mut(proto_id as usize)
             .and_then(Option::as_mut)
         {
-            if entry.disabled || entry.compiled.is_none() {
+            if entry.disabled {
                 return Ok(None);
             }
-            if !sync_jit && entry.bg_pending {
+            if entry.compiled.is_none() {
+                missing_compiled = Some((entry.bg_pending, entry.baseline_unsupported));
+                (None, None)
+            } else if !sync_jit && entry.bg_pending {
                 if !entry.optimized {
                     entry.fast_execs = entry.fast_execs.saturating_add(1);
                 }
@@ -9334,6 +9359,23 @@ impl Vm {
         } else {
             return Ok(None);
         };
+        if let Some((bg_pending, baseline_unsupported)) = missing_compiled {
+            if sync_jit {
+                self.maybe_compile_native_jit(proto_id);
+            } else {
+                if self.baseline_threshold != u32::MAX && !baseline_unsupported {
+                    self.maybe_compile_baseline_jit(proto_id);
+                }
+                if !bg_pending {
+                    self.enqueue_bg_compile(
+                        crate::jit::bg::BgJobKind::WholeFn { proto_id },
+                        1,
+                        true,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
         if let Some(fast_execs) = check_baseline {
             needs_recompile = self.baseline_tier_up_ready(proto_id, has_loop, code_len, fast_execs);
         }
@@ -9669,21 +9711,13 @@ impl Vm {
             let mut retired = None;
             let mut should_recompile = false;
             let mut fallback_baseline = false;
+            let mut baseline_unsupported = false;
             if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
+                baseline_unsupported = entry.baseline_unsupported;
                 let used_opt = entry.compiled.as_ref().is_some_and(|c| c.used_opt());
                 if used_opt {
-                    entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
-                    if entry.opt_deopt_count >= 2 {
-                        entry.opt_disabled = true;
-                        retired = entry.compiled.take();
-                        entry.optimized = false;
-                        entry.bg_pending = false;
-                        entry.deopt_count = 0;
-                        entry.disabled = false;
-                        disable_direct = true;
-                        should_recompile = true;
-                    } else {
-                        entry.deopted_pcs.insert(check_pc);
+                    let newly_deopted = entry.deopted_pcs.insert(check_pc) || new_index_fb;
+                    if newly_deopted && entry.recompile_count < MAX_JIT_RECOMPILES {
                         retired = entry.compiled.take();
                         entry.optimized = false;
                         entry.bg_pending = false;
@@ -9691,6 +9725,27 @@ impl Vm {
                         entry.deopt_count = 0;
                         disable_direct = true;
                         should_recompile = true;
+                    } else {
+                        entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
+                        if entry.opt_deopt_count >= 2 {
+                            entry.opt_disabled = true;
+                            retired = entry.compiled.take();
+                            entry.optimized = false;
+                            entry.bg_pending = false;
+                            entry.deopt_count = 0;
+                            entry.recompile_count = 0;
+                            entry.disabled = false;
+                            disable_direct = true;
+                            should_recompile = true;
+                        } else {
+                            retired = entry.compiled.take();
+                            entry.optimized = false;
+                            entry.bg_pending = false;
+                            entry.recompile_count = entry.recompile_count.saturating_add(1);
+                            entry.deopt_count = 0;
+                            disable_direct = true;
+                            should_recompile = true;
+                        }
                     }
                 } else {
                     let newly_deopted = entry.deopted_pcs.insert(check_pc) || new_index_fb;
@@ -9713,6 +9768,8 @@ impl Vm {
                                 entry.disabled = false;
                                 entry.optimized = false;
                                 entry.opt_disabled = true;
+                                entry.bg_pending = false;
+                                Self::cancel_entry_bg_job(&mut entry.bg_cancel);
                                 entry.tier = JitCodeTier::Baseline;
                                 disable_direct = true;
                                 fallback_baseline = true;
@@ -9745,6 +9802,9 @@ impl Vm {
                 if self.sync_jit {
                     self.maybe_compile_native_jit(proto_id);
                 } else {
+                    if self.baseline_threshold != u32::MAX && !baseline_unsupported {
+                        self.maybe_compile_baseline_jit(proto_id);
+                    }
                     self.enqueue_bg_compile(
                         crate::jit::bg::BgJobKind::WholeFn { proto_id },
                         1,
