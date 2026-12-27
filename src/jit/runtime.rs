@@ -4757,9 +4757,11 @@ pub extern "C" fn jit_resume_child_in_place(
     let vm = unsafe { &mut *vm_ptr };
     vm.fuel = child_fuel;
     vm.stats.ic_hits += child_ic_hits;
-    // SAFETY: Reset `ic_hits` so the caller does not double-count hits on its own exit.
+    // SAFETY: Reset `ic_hits` and `deopt_site_id` so the child's exit state does not leak
+    // into the caller's subsequent exit.
     unsafe {
         (*ctx).ic_hits = 0;
+        (*ctx).deopt_site_id = u32::MAX;
     }
 
     match status {
@@ -6062,8 +6064,9 @@ pub(crate) fn exec_compiled_raw(
                 u32::MAX
             } else {
                 // SAFETY: `ctx` points to `Vm::jit_ctx` and no `&mut JitContext` exists
-                // after `execute_raw` returns.
-                unsafe { (*ctx).deopt_site_id }
+                // after `execute_raw` returns; reset to `u32::MAX` so a child
+                // deopt site ID never leaks into the caller's subsequent exit.
+                unsafe { std::mem::replace(&mut (*ctx).deopt_site_id, u32::MAX) }
             };
             // SAFETY: Same lifetime guarantee as `execute_raw` above.
             let deopt_sites = unsafe { (*compiled_ptr).deopt_sites() };

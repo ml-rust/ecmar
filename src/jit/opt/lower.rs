@@ -15,6 +15,14 @@ use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MemFlagsData, SigRef, 
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
+use crate::gc::header::{CellFlags, CellState};
+use crate::heap::arena_store::{OBJ_FLAG_HOST_COLLECTION_OVERRIDE, TA_FLAG_WRITABLE};
+use crate::heap::{
+    FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8,
+    FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16,
+    FAST_META_TA_U32, INLINE_PROP_SLOTS,
+};
+use crate::ic::{GlobalIcSlot, GlobalLexCell};
 use crate::jit::cranelift::{
     DeoptFrame, DeoptSite, JIT_STATUS_BAILOUT, JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT,
 };
@@ -32,6 +40,11 @@ const TAG_INT: i64 = 0xfff9_0000_0000_0000_u64 as i64;
 const TAG_BOOL: i64 = 0xfffa_0000_0000_0000_u64 as i64;
 const TAG_NULL: i64 = 0xfffb_0000_0000_0000_u64 as i64;
 const TAG_UNDEFINED: i64 = 0xfffc_0000_0000_0000_u64 as i64;
+const TAG_EMPTY: i64 = 0xfffe_0000_0000_0000_u64 as i64;
+const OBJECT_HANDLE_PREFIX: i64 = 0xfffd_0001_u32 as i64;
+const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
+const TYPED_ARRAY_HANDLE_PREFIX: i64 =
+    0xfffd_0000_u32 as i64 | (crate::value::HeapKind::TypedArray as u8 as i64);
 
 /// Maps an SSA [`Repr`] to its Cranelift IR scalar type.
 #[inline]
@@ -73,6 +86,18 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::CheckInt { .. }
                 | Op::CheckNumber { .. }
                 | Op::CheckBool { .. }
+                | Op::CheckShape { .. }
+                | Op::CheckShapeWritable { .. }
+                | Op::CheckSeq { .. }
+                | Op::CheckBounds { .. }
+                | Op::CheckNotHole { .. }
+                | Op::LoadSeqLen { .. }
+                | Op::LoadSeqDataPtr { .. }
+                | Op::LoadSeqTag { .. }
+                | Op::LoadSeqElement { .. }
+                | Op::StoreSeqElement { .. }
+                | Op::GetGlobal { .. }
+                | Op::LoadCtx { .. }
                 | Op::UnboxI32(_)
                 | Op::UnboxF64(_)
                 | Op::UnboxBool(_)
@@ -88,6 +113,11 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::CmpI32 { .. }
                 | Op::CmpF64 { .. }
                 | Op::NotBool(_) => {}
+                Op::LoadField { slot, .. } | Op::StoreField { slot, .. } => {
+                    if (*slot as usize) >= INLINE_PROP_SLOTS {
+                        return false;
+                    }
+                }
                 Op::CmpBoxed { kind, .. } => {
                     if !matches!(kind, CmpKind::StrictEq | CmpKind::StrictNe) {
                         return false;
@@ -151,12 +181,47 @@ pub fn lower_to_cranelift(
             .push(cranelift_codegen::ir::AbiParam::new(types::F64));
         builder.import_signature(sig)
     };
+    let barrier_cell_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        builder.import_signature(sig)
+    };
+    let get_global_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        builder.import_signature(sig)
+    };
 
     // Create entry block and load invariant fields from `JitContext`.
     let entry_cl = builder.create_block();
     builder.append_block_params_for_function_params(entry_cl);
     builder.switch_to_block(entry_cl);
     let ctx_ptr = builder.block_params(entry_cl)[0];
+
+    // Direct-call callers rely on the callee prologue to populate `ctx.proto_id` and
+    // `ctx.reg_count` (used by `jit_resume_child_in_place` and any helper calls).
+    let pid_c = builder.ins().iconst(types::I32, i64::from(graph.proto_id));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        pid_c,
+        ctx_ptr,
+        offset_of!(JitContext, proto_id) as i32,
+    );
+    let rc_c = builder.ins().iconst(ptr_ty, i64::from(graph.reg_count));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        rc_c,
+        ctx_ptr,
+        offset_of!(JitContext, reg_count) as i32,
+    );
 
     let regs_ptr = builder.ins().load(
         ptr_ty,
@@ -182,6 +247,23 @@ pub fn lower_to_cranelift(
         ctx_ptr,
         offset_of!(JitContext, stop_word_ptr) as i32,
     );
+    let arena_base = builder.ins().load(
+        ptr_ty,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        offset_of!(JitContext, arena_base) as i32,
+    );
+    let arena_mask_i32 = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        offset_of!(JitContext, arena_mask) as i32,
+    );
+    let arena_mask = if ptr_ty == types::I32 {
+        arena_mask_i32
+    } else {
+        builder.ins().uextend(ptr_ty, arena_mask_i32)
+    };
     let fuel_init = builder.ins().load(
         types::I64,
         MemFlagsData::trusted(),
@@ -199,9 +281,13 @@ pub fn lower_to_cranelift(
         this_bits,
         helpers_ptr,
         stop_word_ptr,
+        arena_base,
+        arena_mask,
         fuel_var,
         has_fuel_limit,
         float_mod_sig,
+        barrier_cell_sig,
+        get_global_sig,
         values: HashMap::with_capacity(graph.next_val as usize),
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
@@ -277,9 +363,13 @@ struct LowerState<'a> {
     this_bits: Value,
     helpers_ptr: Value,
     stop_word_ptr: Value,
+    arena_base: Value,
+    arena_mask: Value,
     fuel_var: Variable,
     has_fuel_limit: bool,
     float_mod_sig: SigRef,
+    barrier_cell_sig: SigRef,
+    get_global_sig: SigRef,
     values: HashMap<ValId, (Value, Repr)>,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
@@ -588,6 +678,182 @@ impl<'a> LowerState<'a> {
         builder.ins().brif(cond, deopt_blk, &[], ok_blk, &[]);
         self.fill_cold_deopt_block(builder, deopt_blk, frame_idx);
         builder.switch_to_block(ok_blk);
+    }
+
+    #[inline]
+    fn emit_arena_hdr(&self, builder: &mut FunctionBuilder<'_>, cell_off_i32: Value) -> Value {
+        let off_ptr = if self.ptr_ty == types::I32 {
+            cell_off_i32
+        } else {
+            builder.ins().uextend(self.ptr_ty, cell_off_i32)
+        };
+        let masked = builder.ins().band(off_ptr, self.arena_mask);
+        let byte_off = builder.ins().ishl_imm_s(masked, 3);
+        builder.ins().iadd(self.arena_base, byte_off)
+    }
+
+    fn emit_arena_write_barrier(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        cell_off_i32: Value,
+        hdr_ptr: Value,
+        val_v: Value,
+    ) {
+        let hi = builder.ins().ushr_imm_u(val_v, 48);
+        let is_handle = builder.ins().icmp_imm_s(IntCC::Equal, hi, 0xfffd);
+        let check_state_blk = builder.create_block();
+        let slow_wb_blk = builder.create_block();
+        builder.set_cold_block(slow_wb_blk);
+        let done_wb_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(is_handle, check_state_blk, &[], done_wb_blk, &[]);
+
+        builder.switch_to_block(check_state_blk);
+        let st = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), hdr_ptr, 5);
+        let is_old = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, st, i64::from(CellState::Old.bits()));
+        builder
+            .ins()
+            .brif(is_old, slow_wb_blk, &[], done_wb_blk, &[]);
+
+        builder.switch_to_block(slow_wb_blk);
+        let fn_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, barrier_cell) as i32,
+        );
+        let _ = builder.ins().call_indirect(
+            self.barrier_cell_sig,
+            fn_ptr,
+            &[self.ctx_ptr, cell_off_i32],
+        );
+        builder.ins().jump(done_wb_blk, &[]);
+
+        builder.switch_to_block(done_wb_blk);
+    }
+
+    fn emit_check_object_hdr(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        obj_v: Value,
+        forbidden_flags: u8,
+        expected_shape: u32,
+        frame: u32,
+    ) -> (Value, Value) {
+        let arena_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+        let prefix = builder.ins().ushr_imm_u(obj_v, 32);
+        let want_prefix = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
+        let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+        let cell_off = builder.ins().ireduce(types::I32, obj_v);
+        let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+        let addr_ok = builder.ins().band(arena_ok, prefix_ok);
+        let addr_ok = builder.ins().band(addr_ok, cell_ok);
+        let addr_bad = builder.ins().bxor_imm_u(addr_ok, 1);
+        self.emit_deopt_if(builder, addr_bad, frame);
+
+        let hdr = self.emit_arena_hdr(builder, cell_off);
+        let flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), hdr, 7);
+        let bad_flags = builder.ins().band_imm_s(flags, i64::from(forbidden_flags));
+        let flags_bad = builder.ins().icmp_imm_s(IntCC::NotEqual, bad_flags, 0);
+        self.emit_deopt_if(builder, flags_bad, frame);
+
+        let actual_shape = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+        let want_shape = builder.ins().iconst(types::I32, i64::from(expected_shape));
+        let shape_bad = builder
+            .ins()
+            .icmp(IntCC::NotEqual, actual_shape, want_shape);
+        self.emit_deopt_if(builder, shape_bad, frame);
+        (cell_off, hdr)
+    }
+
+    fn emit_check_seq_hdr(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        obj_v: Value,
+        frame: u32,
+    ) -> (Value, Value, Value) {
+        let arena_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+        let cell_off = builder.ins().ireduce(types::I32, obj_v);
+        let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+        let prefix = builder.ins().ushr_imm_u(obj_v, 32);
+        let arr_pref = builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
+        let ta_pref = builder.ins().iconst(types::I64, TYPED_ARRAY_HANDLE_PREFIX);
+        let is_arr_h = builder.ins().icmp(IntCC::Equal, prefix, arr_pref);
+        let is_ta_h = builder.ins().icmp(IntCC::Equal, prefix, ta_pref);
+        let kind_ok = builder.ins().bor(is_arr_h, is_ta_h);
+        let pre_ok = builder.ins().band(arena_ok, cell_ok);
+        let pre_ok = builder.ins().band(pre_ok, kind_ok);
+        let pre_bad = builder.ins().bxor_imm_u(pre_ok, 1);
+        self.emit_deopt_if(builder, pre_bad, frame);
+
+        let hdr = self.emit_arena_hdr(builder, cell_off);
+        let shape = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+        let vec_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+        let inl_tag = builder
+            .ins()
+            .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+        let is_vec = builder.ins().icmp(IntCC::Equal, shape, vec_tag);
+        let is_inl = builder.ins().icmp(IntCC::Equal, shape, inl_tag);
+        let is_dense_arr = builder.ins().bor(is_vec, is_inl);
+        let ta_lo = builder.ins().iconst(types::I32, i64::from(FAST_META_TA_I8));
+        let ta_hi = builder
+            .ins()
+            .iconst(types::I32, i64::from(FAST_META_TA_F32));
+        let ge_lo = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, shape, ta_lo);
+        let le_hi = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, shape, ta_hi);
+        let is_ta = builder.ins().band(ge_lo, le_hi);
+        let arr_ok = builder.ins().band(is_arr_h, is_dense_arr);
+        let ta_ok = builder.ins().band(is_ta_h, is_ta);
+        let ok = builder.ins().bor(arr_ok, ta_ok);
+        let not_ok = builder.ins().bxor_imm_u(ok, 1);
+        self.emit_deopt_if(builder, not_ok, frame);
+        (cell_off, hdr, shape)
+    }
+
+    #[inline]
+    fn emit_seq_data_ptr(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        hdr: Value,
+        shape: Value,
+    ) -> Value {
+        let inl_tag = builder
+            .ins()
+            .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+        let is_inl = builder.ins().icmp(IntCC::Equal, shape, inl_tag);
+        let vec_ptr = builder
+            .ins()
+            .load(self.ptr_ty, MemFlagsData::trusted(), hdr, 24);
+        let inl_ptr = builder.ins().iadd_imm_s(hdr, 16);
+        builder.ins().select(is_inl, inl_ptr, vec_ptr)
+    }
+
+    #[inline]
+    fn idx_to_ptr(&self, builder: &mut FunctionBuilder<'_>, idx_i32: Value) -> Value {
+        if self.ptr_ty == types::I32 {
+            idx_i32
+        } else {
+            builder.ins().uextend(self.ptr_ty, idx_i32)
+        }
     }
 
     fn lower_inst(
@@ -1166,6 +1432,839 @@ impl<'a> LowerState<'a> {
                 let b = self.convert_repr(builder, v, repr, Repr::Bool);
                 let neg = builder.ins().bxor_imm_u(b, 1);
                 self.set_val(id, neg, Repr::Bool);
+            }
+
+            // --- Globals & closure context ---
+            Op::GetGlobal { name_idx, frame } => {
+                let deopt_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+                let check_lex_blk = builder.create_block();
+                let lex_probe_blk = builder.create_block();
+                let lex_cell_blk = builder.create_block();
+                let lex_hit_blk = builder.create_block();
+                let check_var_blk = builder.create_block();
+                let var_arena_blk = builder.create_block();
+                let var_dict_blk = builder.create_block();
+                let var_dict_addr_blk = builder.create_block();
+                let var_hit_blk = builder.create_block();
+                let var_ptr_param = builder.append_block_param(var_hit_blk, self.ptr_ty);
+                let check_epoch_blk = builder.create_block();
+                let check_e1_blk = builder.create_block();
+                let hit0_blk = builder.create_block();
+                let hit1_blk = builder.create_block();
+
+                let ics_len = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_ics_len) as i32,
+                );
+                let idx_c = builder.ins().iconst(self.ptr_ty, i64::from(*name_idx));
+                let in_b = builder.ins().icmp(IntCC::UnsignedLessThan, idx_c, ics_len);
+                builder.ins().brif(in_b, check_lex_blk, &[], deopt_blk, &[]);
+
+                builder.switch_to_block(check_lex_blk);
+                let ics_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_ics_ptr) as i32,
+                );
+                let byte_off = builder.ins().iconst(
+                    self.ptr_ty,
+                    (usize::from(*name_idx) * std::mem::size_of::<GlobalIcSlot>()) as i64,
+                );
+                let slot_ptr = builder.ins().iadd(ics_ptr, byte_off);
+                let lex_slot = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    slot_ptr,
+                    offset_of!(GlobalIcSlot, lex_slot) as i32,
+                );
+                let is_lex =
+                    builder
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, lex_slot, i64::from(u32::MAX as i32));
+                builder
+                    .ins()
+                    .brif(is_lex, lex_probe_blk, &[], check_var_blk, &[]);
+
+                builder.switch_to_block(lex_probe_blk);
+                let realm_idx = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, realm_index) as i32,
+                );
+                let is_realm0 = builder.ins().icmp_imm_s(IntCC::Equal, realm_idx, 0);
+                let lex_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_lex_ptr) as i32,
+                );
+                let lex_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, lex_ptr, 0);
+                let lex_len = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_lex_len) as i32,
+                );
+                let lex_ib = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, lex_slot, lex_len);
+                let lex_ok = builder.ins().band(is_realm0, lex_ptr_ok);
+                let lex_ok = builder.ins().band(lex_ok, lex_ib);
+                builder
+                    .ins()
+                    .brif(lex_ok, lex_cell_blk, &[], deopt_blk, &[]);
+
+                builder.switch_to_block(lex_cell_blk);
+                let lex_slot_ext = self.idx_to_ptr(builder, lex_slot);
+                let lex_off = builder.ins().ishl_imm_s(lex_slot_ext, 4);
+                let cell_ptr = builder.ins().iadd(lex_ptr, lex_off);
+                let init_b = builder.ins().load(
+                    types::I8,
+                    MemFlagsData::trusted(),
+                    cell_ptr,
+                    offset_of!(GlobalLexCell, initialized) as i32,
+                );
+                let is_init = builder.ins().icmp_imm_s(IntCC::NotEqual, init_b, 0);
+                builder
+                    .ins()
+                    .brif(is_init, lex_hit_blk, &[], deopt_blk, &[]);
+
+                builder.switch_to_block(lex_hit_blk);
+                let lex_val = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    cell_ptr,
+                    offset_of!(GlobalLexCell, value_bits) as i32,
+                );
+                builder.ins().jump(done_blk, &[BlockArg::Value(lex_val)]);
+
+                builder.switch_to_block(check_var_blk);
+                let var_realm = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, realm_index) as i32,
+                );
+                let var_realm_ok = builder.ins().icmp_imm_s(IntCC::Equal, var_realm, 0);
+                let struct_epoch_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_struct_epoch_ptr) as i32,
+                );
+                let cur_struct_epoch =
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), struct_epoch_ptr, 0);
+                let var_struct_epoch = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    slot_ptr,
+                    offset_of!(GlobalIcSlot, var_struct_epoch) as i32,
+                );
+                let se_nz = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, cur_struct_epoch, 0);
+                let se_eq = builder
+                    .ins()
+                    .icmp(IntCC::Equal, var_struct_epoch, cur_struct_epoch);
+                let var_ok = builder.ins().band(var_realm_ok, se_nz);
+                let var_ok = builder.ins().band(var_ok, se_eq);
+                builder
+                    .ins()
+                    .brif(var_ok, var_arena_blk, &[], check_epoch_blk, &[]);
+
+                builder.switch_to_block(var_arena_blk);
+                let var_cell_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    slot_ptr,
+                    offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
+                );
+                let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
+                builder.ins().brif(
+                    var_ptr_ok,
+                    var_hit_blk,
+                    &[BlockArg::Value(var_cell_ptr)],
+                    var_dict_blk,
+                    &[],
+                );
+
+                builder.switch_to_block(var_dict_blk);
+                let var_dict_idx = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    slot_ptr,
+                    offset_of!(GlobalIcSlot, var_dict_idx) as i32,
+                );
+                let dict_idx_ok = builder.ins().icmp_imm_s(
+                    IntCC::NotEqual,
+                    var_dict_idx,
+                    i64::from(u32::MAX as i32),
+                );
+                let dict_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_dict_entries_ptr) as i32,
+                );
+                let dict_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, dict_ptr, 0);
+                let dict_len = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_dict_entries_len) as i32,
+                );
+                let dict_ib = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, var_dict_idx, dict_len);
+                let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
+                let dict_ok = builder.ins().band(dict_ok, dict_ib);
+                builder
+                    .ins()
+                    .brif(dict_ok, var_dict_addr_blk, &[], check_epoch_blk, &[]);
+
+                builder.switch_to_block(var_dict_addr_blk);
+                let dict_idx_ext = self.idx_to_ptr(builder, var_dict_idx);
+                let stride = builder.ins().iconst(
+                    self.ptr_ty,
+                    crate::heap::DictProperties::ENTRY_STRIDE as i64,
+                );
+                let entry_off = builder.ins().imul(dict_idx_ext, stride);
+                let entry_ptr = builder.ins().iadd(dict_ptr, entry_off);
+                let dict_val_ptr = builder.ins().iadd_imm_s(
+                    entry_ptr,
+                    crate::heap::DictProperties::ENTRY_VALUE_OFFSET as i64,
+                );
+                builder
+                    .ins()
+                    .jump(var_hit_blk, &[BlockArg::Value(dict_val_ptr)]);
+
+                builder.switch_to_block(var_hit_blk);
+                let var_val =
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), var_ptr_param, 0);
+                builder.ins().jump(done_blk, &[BlockArg::Value(var_val)]);
+
+                builder.switch_to_block(check_epoch_blk);
+                let epoch_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_epoch_ptr) as i32,
+                );
+                let cur_epoch =
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+                let e0_epoch = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    slot_ptr,
+                    (offset_of!(GlobalIcSlot, e0) + offset_of!(crate::vm::GlobalIcEntry, epoch))
+                        as i32,
+                );
+                let e_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cur_epoch, 0);
+                let same_e0 = builder.ins().icmp(IntCC::Equal, e0_epoch, cur_epoch);
+                let hit0 = builder.ins().band(e_nz, same_e0);
+                builder.ins().brif(hit0, hit0_blk, &[], check_e1_blk, &[]);
+
+                builder.switch_to_block(check_e1_blk);
+                let e1_epoch = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    slot_ptr,
+                    (offset_of!(GlobalIcSlot, e1) + offset_of!(crate::vm::GlobalIcEntry, epoch))
+                        as i32,
+                );
+                let same_e1 = builder.ins().icmp(IntCC::Equal, e1_epoch, cur_epoch);
+                let hit1 = builder.ins().band(e_nz, same_e1);
+                builder.ins().brif(hit1, hit1_blk, &[], deopt_blk, &[]);
+
+                builder.switch_to_block(hit0_blk);
+                let v0 = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    slot_ptr,
+                    (offset_of!(GlobalIcSlot, e0) + offset_of!(crate::vm::GlobalIcEntry, value))
+                        as i32,
+                );
+                builder.ins().jump(done_blk, &[BlockArg::Value(v0)]);
+
+                builder.switch_to_block(hit1_blk);
+                let v1 = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    slot_ptr,
+                    (offset_of!(GlobalIcSlot, e1) + offset_of!(crate::vm::GlobalIcEntry, value))
+                        as i32,
+                );
+                builder.ins().jump(done_blk, &[BlockArg::Value(v1)]);
+
+                builder.set_cold_block(deopt_blk);
+                builder.switch_to_block(deopt_blk);
+                if let Some(fs) = self.graph.frames.get(*frame as usize) {
+                    let live: Vec<(u16, ValId)> = fs.live_regs.clone();
+                    for (reg, vid) in live {
+                        if let Some((val, repr)) = self.get_val(vid) {
+                            let boxed = self.box_to_i64(builder, val, repr);
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                boxed,
+                                self.regs_ptr,
+                                (reg as i32) * 8,
+                            );
+                        }
+                    }
+                }
+                self.flush_fuel(builder);
+                let gg_fn = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, get_global) as i32,
+                );
+                let ni_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
+                let gg_call =
+                    builder
+                        .ins()
+                        .call_indirect(self.get_global_sig, gg_fn, &[self.ctx_ptr, ni_v]);
+                let gg_val = builder.inst_results(gg_call)[0];
+                let new_fuel = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, fuel) as i32,
+                );
+                builder.def_var(self.fuel_var, new_fuel);
+                let has_err = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, has_error) as i32,
+                );
+                let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
+                let err_blk = builder.create_block();
+                builder.set_cold_block(err_blk);
+                builder
+                    .ins()
+                    .brif(is_err, err_blk, &[], done_blk, &[BlockArg::Value(gg_val)]);
+                builder.switch_to_block(err_blk);
+                let (site_idx, resume_pc) = self.record_deopt_site(*frame);
+                let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
+                builder.ins().store(
+                    MemFlagsData::trusted(),
+                    pc_v,
+                    self.ctx_ptr,
+                    offset_of!(JitContext, resume_pc) as i32,
+                );
+                let site_v = builder.ins().iconst(types::I32, i64::from(site_idx));
+                builder.ins().store(
+                    MemFlagsData::trusted(),
+                    site_v,
+                    self.ctx_ptr,
+                    offset_of!(JitContext, deopt_site_id) as i32,
+                );
+                let err_st = builder.ins().iconst(
+                    types::I32,
+                    i64::from(crate::jit::cranelift::JIT_STATUS_ERROR),
+                );
+                builder.ins().return_(&[err_st]);
+
+                builder.switch_to_block(done_blk);
+                self.set_val(id, out_param, Repr::Boxed);
+            }
+            Op::LoadCtx {
+                depth,
+                slot,
+                checked,
+                frame,
+            } => {
+                let ctx_bits = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, context_bits) as i32,
+                );
+                let arena_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+                let bits_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ctx_bits, 0);
+                let start_ok = builder.ins().band(arena_ok, bits_ok);
+                let start_bad = builder.ins().bxor_imm_u(start_ok, 1);
+                self.emit_deopt_if(builder, start_bad, *frame);
+
+                let mut cur_off = builder.ins().ireduce(types::I32, ctx_bits);
+                let cur_bad = builder.ins().icmp_imm_s(IntCC::Equal, cur_off, 0);
+                self.emit_deopt_if(builder, cur_bad, *frame);
+
+                for _ in 0..*depth {
+                    let hdr = self.emit_arena_hdr(builder, cur_off);
+                    let parent_off =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+                    let p_bad = builder.ins().icmp_imm_s(IntCC::Equal, parent_off, 0);
+                    self.emit_deopt_if(builder, p_bad, *frame);
+                    cur_off = parent_off;
+                }
+
+                let ctx_hdr = self.emit_arena_hdr(builder, cur_off);
+                let ctx_len = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), ctx_hdr, 12);
+                let slot_bad = builder.ins().icmp_imm_s(
+                    IntCC::UnsignedLessThanOrEqual,
+                    ctx_len,
+                    i64::from(*slot),
+                );
+                self.emit_deopt_if(builder, slot_bad, *frame);
+
+                let raw_val = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    ctx_hdr,
+                    (16 + u32::from(*slot) * 8) as i32,
+                );
+                let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, raw_val, TAG_EMPTY);
+                let final_val = if *checked {
+                    self.emit_deopt_if(builder, is_empty, *frame);
+                    raw_val
+                } else {
+                    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    builder.ins().select(is_empty, undef_v, raw_val)
+                };
+                self.set_val(id, final_val, Repr::Boxed);
+            }
+
+            // --- Objects & hidden-class guards ---
+            Op::CheckShape { obj, shape, frame } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let forbidden =
+                    CellFlags::DICT_MODE.bits() | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
+                let _ = self.emit_check_object_hdr(builder, ob, forbidden, *shape, *frame);
+                self.set_val(id, ob, Repr::Boxed);
+            }
+            Op::CheckShapeWritable { obj, shape, frame } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let forbidden = CellFlags::DICT_MODE.bits()
+                    | CellFlags::IS_PROTOTYPE.bits()
+                    | CellFlags::FROZEN.bits()
+                    | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
+                let _ = self.emit_check_object_hdr(builder, ob, forbidden, *shape, *frame);
+                self.set_val(id, ob, Repr::Boxed);
+            }
+            Op::LoadField { obj, slot } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let cell_off = builder.ins().ireduce(types::I32, ob);
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+                let val = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    hdr,
+                    (16 + slot * 8) as i32,
+                );
+                self.set_val(id, val, Repr::Boxed);
+            }
+            Op::StoreField { obj, slot, val } => {
+                let (Some((ov, or)), Some((vv, vr))) = (self.get_val(*obj), self.get_val(*val))
+                else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let vb = self.box_to_i64(builder, vv, vr);
+                let cell_off = builder.ins().ireduce(types::I32, ob);
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), vb, hdr, (16 + slot * 8) as i32);
+                self.emit_arena_write_barrier(builder, cell_off, hdr, vb);
+                self.set_val(id, vb, Repr::Boxed);
+            }
+
+            // --- Dense Arrays & TypedArrays ---
+            Op::CheckSeq { obj, frame } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let _ = self.emit_check_seq_hdr(builder, ob, *frame);
+                self.set_val(id, ob, Repr::Boxed);
+            }
+            Op::LoadSeqLen { obj, frame } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let cell_off = builder.ins().ireduce(types::I32, ob);
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+                let len = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), hdr, 12);
+                let neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, len, 0);
+                self.emit_deopt_if(builder, neg, *frame);
+                self.set_val(id, len, Repr::I32);
+            }
+            Op::LoadSeqDataPtr { obj, frame } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let cell_off = builder.ins().ireduce(types::I32, ob);
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+                let shape = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+                let data_ptr = self.emit_seq_data_ptr(builder, hdr, shape);
+                let is_null = builder.ins().icmp_imm_s(IntCC::Equal, data_ptr, 0);
+                self.emit_deopt_if(builder, is_null, *frame);
+                self.set_val(id, data_ptr, Repr::Boxed);
+            }
+            Op::LoadSeqTag { obj } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let cell_off = builder.ins().ireduce(types::I32, ob);
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+                let shape = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+                self.set_val(id, shape, Repr::U32);
+            }
+            Op::CheckBounds { idx, len, frame } => {
+                let (Some((iv, ir)), Some((lv, lr))) = (self.get_val(*idx), self.get_val(*len))
+                else {
+                    return false;
+                };
+                let ii = self.convert_repr(builder, iv, ir, Repr::I32);
+                let li = self.convert_repr(builder, lv, lr, Repr::I32);
+                let oob = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, ii, li);
+                self.emit_deopt_if(builder, oob, *frame);
+                self.set_val(id, ii, Repr::I32);
+            }
+            Op::CheckNotHole { val, frame } => {
+                let Some((vv, vr)) = self.get_val(*val) else {
+                    return false;
+                };
+                let vb = self.box_to_i64(builder, vv, vr);
+                let is_hole = builder.ins().icmp_imm_s(IntCC::Equal, vb, TAG_EMPTY);
+                self.emit_deopt_if(builder, is_hole, *frame);
+                self.set_val(id, vb, Repr::Boxed);
+            }
+            Op::LoadSeqElement {
+                data,
+                tag,
+                idx,
+                frame,
+                ..
+            } => {
+                let (Some((data_ptr, _)), Some((shape, _)), Some((iv, ir))) =
+                    (self.get_val(*data), self.get_val(*tag), self.get_val(*idx))
+                else {
+                    return false;
+                };
+                let idx_i32 = self.convert_repr(builder, iv, ir, Repr::I32);
+                let idx_ext = self.idx_to_ptr(builder, idx_i32);
+
+                let vec_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+                let inl_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+                let is_vec = builder.ins().icmp(IntCC::Equal, shape, vec_tag);
+                let is_inl = builder.ins().icmp(IntCC::Equal, shape, inl_tag);
+                let is_arr = builder.ins().bor(is_vec, is_inl);
+
+                let arr_blk = builder.create_block();
+                let ta_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+                builder.ins().brif(is_arr, arr_blk, &[], ta_blk, &[]);
+
+                // Dense JS Array element load + hole guard.
+                builder.switch_to_block(arr_blk);
+                let off8 = builder.ins().ishl_imm_s(idx_ext, 3);
+                let ep_arr = builder.ins().iadd(data_ptr, off8);
+                let raw = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), ep_arr, 0);
+                let is_hole = builder.ins().icmp_imm_s(IntCC::Equal, raw, TAG_EMPTY);
+                self.emit_deopt_if(builder, is_hole, *frame);
+                builder.ins().jump(done_blk, &[BlockArg::Value(raw)]);
+
+                // TypedArray element load dispatch.
+                builder.switch_to_block(ta_blk);
+                let f64_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_F64));
+                let is_f64 = builder.ins().icmp(IntCC::Equal, shape, f64_tag);
+                let f64_blk = builder.create_block();
+                let other_ta_blk = builder.create_block();
+                builder.ins().brif(is_f64, f64_blk, &[], other_ta_blk, &[]);
+
+                builder.switch_to_block(f64_blk);
+                let off_f64 = builder.ins().ishl_imm_s(idx_ext, 3);
+                let ep_f64 = builder.ins().iadd(data_ptr, off_f64);
+                let fv = builder
+                    .ins()
+                    .load(types::F64, MemFlagsData::trusted(), ep_f64, 0);
+                let boxed_f64 = self.box_f64(builder, fv);
+                builder.ins().jump(done_blk, &[BlockArg::Value(boxed_f64)]);
+
+                builder.switch_to_block(other_ta_blk);
+                let i32_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_I32));
+                let is_i32 = builder.ins().icmp(IntCC::Equal, shape, i32_tag);
+                let i32_blk = builder.create_block();
+                let more_ta_blk = builder.create_block();
+                builder.ins().brif(is_i32, i32_blk, &[], more_ta_blk, &[]);
+
+                builder.switch_to_block(i32_blk);
+                let off_i32 = builder.ins().ishl_imm_s(idx_ext, 2);
+                let ep_i32 = builder.ins().iadd(data_ptr, off_i32);
+                let v_i32 = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), ep_i32, 0);
+                let boxed_i32 = self.box_i32(builder, v_i32);
+                builder.ins().jump(done_blk, &[BlockArg::Value(boxed_i32)]);
+
+                builder.switch_to_block(more_ta_blk);
+                let u32_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_U32));
+                let is_u32 = builder.ins().icmp(IntCC::Equal, shape, u32_tag);
+                let u32_blk = builder.create_block();
+                let byte_ta_blk = builder.create_block();
+                builder.ins().brif(is_u32, u32_blk, &[], byte_ta_blk, &[]);
+
+                builder.switch_to_block(u32_blk);
+                let off_u32 = builder.ins().ishl_imm_s(idx_ext, 2);
+                let ep_u32 = builder.ins().iadd(data_ptr, off_u32);
+                let v_u32 = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), ep_u32, 0);
+                let boxed_u32 = self.box_u32(builder, v_u32);
+                builder.ins().jump(done_blk, &[BlockArg::Value(boxed_u32)]);
+
+                builder.switch_to_block(byte_ta_blk);
+                let u8_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_TA_U8));
+                let u8c_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_U8C));
+                let is_u8 = builder.ins().icmp(IntCC::Equal, shape, u8_tag);
+                let is_u8c = builder.ins().icmp(IntCC::Equal, shape, u8c_tag);
+                let is_u8_any = builder.ins().bor(is_u8, is_u8c);
+                let u8_blk = builder.create_block();
+                let rest_ta_blk = builder.create_block();
+                builder.ins().brif(is_u8_any, u8_blk, &[], rest_ta_blk, &[]);
+
+                builder.switch_to_block(u8_blk);
+                let ep_u8 = builder.ins().iadd(data_ptr, idx_ext);
+                let v_u8 = builder
+                    .ins()
+                    .uload8(types::I32, MemFlagsData::trusted(), ep_u8, 0);
+                let boxed_u8 = self.box_i32(builder, v_u8);
+                builder.ins().jump(done_blk, &[BlockArg::Value(boxed_u8)]);
+
+                builder.switch_to_block(rest_ta_blk);
+                let f32_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_F32));
+                let is_f32 = builder.ins().icmp(IntCC::Equal, shape, f32_tag);
+                let f32_blk = builder.create_block();
+                let small_ta_blk = builder.create_block();
+                builder.ins().brif(is_f32, f32_blk, &[], small_ta_blk, &[]);
+
+                builder.switch_to_block(f32_blk);
+                let off_f32 = builder.ins().ishl_imm_s(idx_ext, 2);
+                let ep_f32 = builder.ins().iadd(data_ptr, off_f32);
+                let v_f32 = builder
+                    .ins()
+                    .load(types::F32, MemFlagsData::trusted(), ep_f32, 0);
+                let v_f32_64 = builder.ins().fpromote(types::F64, v_f32);
+                let boxed_f32 = self.box_f64(builder, v_f32_64);
+                builder.ins().jump(done_blk, &[BlockArg::Value(boxed_f32)]);
+
+                builder.switch_to_block(small_ta_blk);
+                let i8_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_TA_I8));
+                let i16_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_I16));
+                let u16_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_U16));
+                let is_i8 = builder.ins().icmp(IntCC::Equal, shape, i8_tag);
+                let is_i16 = builder.ins().icmp(IntCC::Equal, shape, i16_tag);
+                let is_u16 = builder.ins().icmp(IntCC::Equal, shape, u16_tag);
+                let i8_blk = builder.create_block();
+                let i16_check_blk = builder.create_block();
+                let i16_blk = builder.create_block();
+                let u16_check_blk = builder.create_block();
+                let u16_blk = builder.create_block();
+                let deopt_blk = builder.create_block();
+                builder.ins().brif(is_i8, i8_blk, &[], i16_check_blk, &[]);
+
+                builder.switch_to_block(i8_blk);
+                let ep_i8 = builder.ins().iadd(data_ptr, idx_ext);
+                let v_i8 = builder
+                    .ins()
+                    .sload8(types::I32, MemFlagsData::trusted(), ep_i8, 0);
+                let boxed_i8 = self.box_i32(builder, v_i8);
+                builder.ins().jump(done_blk, &[BlockArg::Value(boxed_i8)]);
+
+                builder.switch_to_block(i16_check_blk);
+                builder.ins().brif(is_i16, i16_blk, &[], u16_check_blk, &[]);
+
+                builder.switch_to_block(i16_blk);
+                let off_i16 = builder.ins().ishl_imm_s(idx_ext, 1);
+                let ep_i16 = builder.ins().iadd(data_ptr, off_i16);
+                let v_i16 = builder
+                    .ins()
+                    .sload16(types::I32, MemFlagsData::trusted(), ep_i16, 0);
+                let boxed_i16 = self.box_i32(builder, v_i16);
+                builder.ins().jump(done_blk, &[BlockArg::Value(boxed_i16)]);
+
+                builder.switch_to_block(u16_check_blk);
+                builder.ins().brif(is_u16, u16_blk, &[], deopt_blk, &[]);
+
+                builder.switch_to_block(u16_blk);
+                let off_u16 = builder.ins().ishl_imm_s(idx_ext, 1);
+                let ep_u16 = builder.ins().iadd(data_ptr, off_u16);
+                let v_u16 = builder
+                    .ins()
+                    .uload16(types::I32, MemFlagsData::trusted(), ep_u16, 0);
+                let boxed_u16 = self.box_i32(builder, v_u16);
+                builder.ins().jump(done_blk, &[BlockArg::Value(boxed_u16)]);
+
+                self.fill_cold_deopt_block(builder, deopt_blk, *frame);
+                builder.switch_to_block(done_blk);
+                self.set_val(id, out_param, Repr::Boxed);
+            }
+            Op::StoreSeqElement {
+                obj,
+                data,
+                tag,
+                idx,
+                val,
+                frame,
+            } => {
+                let (
+                    Some((ov, or)),
+                    Some((data_ptr, _)),
+                    Some((shape, _)),
+                    Some((iv, ir)),
+                    Some((vv, vr)),
+                ) = (
+                    self.get_val(*obj),
+                    self.get_val(*data),
+                    self.get_val(*tag),
+                    self.get_val(*idx),
+                    self.get_val(*val),
+                )
+                else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let vb = self.box_to_i64(builder, vv, vr);
+                let idx_i32 = self.convert_repr(builder, iv, ir, Repr::I32);
+                let idx_ext = self.idx_to_ptr(builder, idx_i32);
+                let cell_off = builder.ins().ireduce(types::I32, ob);
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+
+                let vec_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+                let inl_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+                let is_vec = builder.ins().icmp(IntCC::Equal, shape, vec_tag);
+                let is_inl = builder.ins().icmp(IntCC::Equal, shape, inl_tag);
+                let is_arr = builder.ins().bor(is_vec, is_inl);
+
+                let arr_blk = builder.create_block();
+                let ta_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                builder.ins().brif(is_arr, arr_blk, &[], ta_blk, &[]);
+
+                // Dense JS Array store + GC write barrier.
+                builder.switch_to_block(arr_blk);
+                let off8 = builder.ins().ishl_imm_s(idx_ext, 3);
+                let ep_arr = builder.ins().iadd(data_ptr, off8);
+                builder.ins().store(MemFlagsData::trusted(), vb, ep_arr, 0);
+                self.emit_arena_write_barrier(builder, cell_off, hdr, vb);
+                builder.ins().jump(done_blk, &[]);
+
+                // TypedArray store fast paths (F64 / I32 writable with numeric value).
+                builder.switch_to_block(ta_blk);
+                let flags = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), hdr, 7);
+                let writable = builder
+                    .ins()
+                    .band_imm_s(flags, i64::from(TA_FLAG_WRITABLE.bits()));
+                let not_writable = builder.ins().icmp_imm_s(IntCC::Equal, writable, 0);
+                self.emit_deopt_if(builder, not_writable, *frame);
+
+                let is_num = self.is_number(builder, vb);
+                let not_num = builder.ins().bxor_imm_u(is_num, 1);
+                self.emit_deopt_if(builder, not_num, *frame);
+
+                let f64_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_F64));
+                let is_f64 = builder.ins().icmp(IntCC::Equal, shape, f64_tag);
+                let f64_blk = builder.create_block();
+                let i32_check_blk = builder.create_block();
+                let i32_blk = builder.create_block();
+                let deopt_blk = builder.create_block();
+                builder.ins().brif(is_f64, f64_blk, &[], i32_check_blk, &[]);
+
+                builder.switch_to_block(f64_blk);
+                let fv = self.unbox_to_f64(builder, vb, Repr::Boxed);
+                let off_f64 = builder.ins().ishl_imm_s(idx_ext, 3);
+                let ep_f64 = builder.ins().iadd(data_ptr, off_f64);
+                builder.ins().store(MemFlagsData::trusted(), fv, ep_f64, 0);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(i32_check_blk);
+                let i32_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_TA_I32));
+                let is_i32 = builder.ins().icmp(IntCC::Equal, shape, i32_tag);
+                builder.ins().brif(is_i32, i32_blk, &[], deopt_blk, &[]);
+
+                builder.switch_to_block(i32_blk);
+                let is_i = self.is_int(builder, vb);
+                let not_i = builder.ins().bxor_imm_u(is_i, 1);
+                self.emit_deopt_if(builder, not_i, *frame);
+                let iv_store = builder.ins().ireduce(types::I32, vb);
+                let off_i32 = builder.ins().ishl_imm_s(idx_ext, 2);
+                let ep_i32 = builder.ins().iadd(data_ptr, off_i32);
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), iv_store, ep_i32, 0);
+                builder.ins().jump(done_blk, &[]);
+
+                self.fill_cold_deopt_block(builder, deopt_blk, *frame);
+                builder.switch_to_block(done_blk);
+                self.set_val(id, vb, Repr::Boxed);
             }
             _ => return false,
         }

@@ -19,6 +19,8 @@ enum ExprKey {
     CheckDenseArray(ValId),
     CheckTypedArray(ValId, TaKind),
     CheckShape(ValId, u32),
+    CheckShapeWritable(ValId, u32),
+    CheckSeq(ValId),
     CheckCallee(ValId, u32),
     CheckValidityCell(u32, u32),
     CheckNotHole(ValId),
@@ -26,6 +28,11 @@ enum ExprKey {
     ArrayDataPtr(ValId),
     TypedArrayLen(ValId),
     TypedArrayDataPtr(ValId),
+    LoadSeqLen(ValId),
+    LoadSeqDataPtr(ValId),
+    LoadSeqTag(ValId),
+    GetGlobal(u16),
+    LoadCtx(u16, u16, bool),
     LoadField(ValId, u32),
     UnboxI32(ValId),
     UnboxF64(ValId),
@@ -54,6 +61,10 @@ impl ExprKey {
             Op::CheckDenseArray { obj, .. } => Some((Self::CheckDenseArray(obj), true)),
             Op::CheckTypedArray { obj, kind, .. } => Some((Self::CheckTypedArray(obj, kind), true)),
             Op::CheckShape { obj, shape, .. } => Some((Self::CheckShape(obj, shape), true)),
+            Op::CheckShapeWritable { obj, shape, .. } => {
+                Some((Self::CheckShapeWritable(obj, shape), true))
+            }
+            Op::CheckSeq { obj, .. } => Some((Self::CheckSeq(obj), true)),
             Op::CheckCallee {
                 callee, proto_id, ..
             } => Some((Self::CheckCallee(callee, proto_id), true)),
@@ -67,6 +78,16 @@ impl ExprKey {
             Op::ArrayDataPtr { arr } => Some((Self::ArrayDataPtr(arr), false)),
             Op::TypedArrayLen { ta } => Some((Self::TypedArrayLen(ta), false)),
             Op::TypedArrayDataPtr { ta } => Some((Self::TypedArrayDataPtr(ta), false)),
+            Op::LoadSeqLen { obj, .. } => Some((Self::LoadSeqLen(obj), false)),
+            Op::LoadSeqDataPtr { obj, .. } => Some((Self::LoadSeqDataPtr(obj), false)),
+            Op::LoadSeqTag { obj } => Some((Self::LoadSeqTag(obj), false)),
+            Op::GetGlobal { name_idx, .. } => Some((Self::GetGlobal(name_idx), false)),
+            Op::LoadCtx {
+                depth,
+                slot,
+                checked,
+                ..
+            } => Some((Self::LoadCtx(depth, slot, checked), false)),
             Op::LoadField { obj, slot } => Some((Self::LoadField(obj, slot), false)),
             Op::UnboxI32(v) => Some((Self::UnboxI32(v), false)),
             Op::UnboxF64(v) => Some((Self::UnboxF64(v), false)),

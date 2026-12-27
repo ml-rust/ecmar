@@ -200,12 +200,18 @@ fn is_check_op(op: &Op) -> bool {
             | Op::CheckNumber { .. }
             | Op::CheckBool { .. }
             | Op::CheckShape { .. }
+            | Op::CheckShapeWritable { .. }
+            | Op::CheckSeq { .. }
             | Op::CheckDenseArray { .. }
             | Op::CheckTypedArray { .. }
             | Op::CheckBounds { .. }
             | Op::CheckCallee { .. }
             | Op::CheckValidityCell { .. }
             | Op::CheckNotHole { .. }
+            | Op::LoadSeqLen { .. }
+            | Op::LoadSeqDataPtr { .. }
+            | Op::GetGlobal { .. }
+            | Op::LoadCtx { checked: true, .. }
     )
 }
 
@@ -216,6 +222,8 @@ fn is_hoistable_kind(op: &Op) -> bool {
             | Op::CheckNumber { .. }
             | Op::CheckBool { .. }
             | Op::CheckShape { .. }
+            | Op::CheckShapeWritable { .. }
+            | Op::CheckSeq { .. }
             | Op::CheckDenseArray { .. }
             | Op::CheckTypedArray { .. }
             | Op::CheckCallee { .. }
@@ -224,6 +232,11 @@ fn is_hoistable_kind(op: &Op) -> bool {
             | Op::ArrayDataPtr { .. }
             | Op::TypedArrayLen { .. }
             | Op::TypedArrayDataPtr { .. }
+            | Op::LoadSeqLen { .. }
+            | Op::LoadSeqDataPtr { .. }
+            | Op::LoadSeqTag { .. }
+            | Op::GetGlobal { .. }
+            | Op::LoadCtx { .. }
             | Op::LoadField { .. }
             | Op::UnboxI32(_)
             | Op::UnboxF64(_)

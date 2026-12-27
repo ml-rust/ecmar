@@ -136,6 +136,9 @@ fn infer_inst(
         Op::BoxBool(_) => (None, Repr::Boxed, Facts::boolean()),
         Op::I32ToF64(_) => (None, Repr::F64, Facts::number()),
         Op::F64ToI32(_) => (None, Repr::I32, Facts::int32(None)),
+        Op::LoadSeqLen { .. } | Op::ArrayLen { .. } | Op::TypedArrayLen { .. } => {
+            (None, Repr::I32, Facts::int32(Some((0, i32::MAX as i64))))
+        }
         Op::Copy(v) => (None, r_of(v), f_of(v)),
         Op::GenericArith {
             op: arith_op,
@@ -151,6 +154,9 @@ fn infer_inst(
             let both_i32 = lr == Repr::I32 && matches!(rr, None | Some(Repr::I32));
             let both_num = matches!(lr, Repr::I32 | Repr::F64)
                 && matches!(rr, None | Some(Repr::I32 | Repr::F64));
+            let one_num_one_boxed = (matches!(lr, Repr::I32 | Repr::F64)
+                && matches!(rr, Some(Repr::Boxed)))
+                || (lr == Repr::Boxed && matches!(rr, Some(Repr::I32 | Repr::F64)));
             if both_i32
                 && matches!(
                     arith_op,
@@ -168,7 +174,7 @@ fn infer_inst(
                     Repr::I32,
                     Facts::int32(None),
                 )
-            } else if both_num {
+            } else if both_num || one_num_one_boxed {
                 (
                     Some(Op::ArithF64 {
                         op: arith_op,
@@ -214,13 +220,23 @@ fn infer_inst(
             }
             let lr = r_of(lhs);
             let rr = r_of(rhs);
+            let is_rel = matches!(
+                kind,
+                super::CmpKind::Lt | super::CmpKind::Le | super::CmpKind::Gt | super::CmpKind::Ge
+            );
+            let is_strict = matches!(kind, super::CmpKind::StrictEq | super::CmpKind::StrictNe);
+            let one_num_one_boxed = (matches!(lr, Repr::I32 | Repr::F64) && rr == Repr::Boxed)
+                || (lr == Repr::Boxed && matches!(rr, Repr::I32 | Repr::F64));
             if lr == Repr::I32 && rr == Repr::I32 {
                 (
                     Some(Op::CmpI32 { kind, lhs, rhs }),
                     Repr::Bool,
                     Facts::boolean(),
                 )
-            } else if matches!(lr, Repr::I32 | Repr::F64) && matches!(rr, Repr::I32 | Repr::F64) {
+            } else if matches!(lr, Repr::I32 | Repr::F64) && matches!(rr, Repr::I32 | Repr::F64)
+                || (one_num_one_boxed && (is_rel || is_strict))
+                || (is_rel && lr == Repr::Boxed && rr == Repr::Boxed)
+            {
                 (
                     Some(Op::CmpF64 { kind, lhs, rhs }),
                     Repr::Bool,
@@ -462,6 +478,45 @@ fn insert_boundary_conversions(
                 }
                 Op::NotBool(v) => {
                     *v = coerce_for(graph, &mut new_insts, reprs, *v, Repr::Bool, None);
+                }
+                Op::CheckBounds { idx, len, frame } => {
+                    let f = Some(*frame);
+                    *idx = coerce_for(graph, &mut new_insts, reprs, *idx, Repr::I32, f);
+                    *len = coerce_for(graph, &mut new_insts, reprs, *len, Repr::I32, f);
+                }
+                Op::CheckShape { obj, frame, .. }
+                | Op::CheckShapeWritable { obj, frame, .. }
+                | Op::CheckSeq { obj, frame }
+                | Op::LoadSeqLen { obj, frame }
+                | Op::LoadSeqDataPtr { obj, frame } => {
+                    let f = Some(*frame);
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                }
+                Op::LoadSeqTag { obj } | Op::LoadField { obj, .. } => {
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, None);
+                }
+                Op::LoadSeqElement {
+                    obj, idx, frame, ..
+                } => {
+                    let f = Some(*frame);
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                    *idx = coerce_for(graph, &mut new_insts, reprs, *idx, Repr::I32, f);
+                }
+                Op::StoreSeqElement {
+                    obj,
+                    idx,
+                    val,
+                    frame,
+                    ..
+                } => {
+                    let f = Some(*frame);
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                    *idx = coerce_for(graph, &mut new_insts, reprs, *idx, Repr::I32, f);
+                    *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
+                }
+                Op::StoreField { obj, val, .. } => {
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, None);
+                    *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, None);
                 }
                 _ => {}
             }

@@ -8345,7 +8345,7 @@ impl Vm {
                 (
                     ctx.fuel,
                     ctx.ic_hits,
-                    ctx.deopt_site_id,
+                    std::mem::replace(&mut ctx.deopt_site_id, u32::MAX),
                     ctx.baseline_osr_budget,
                     ctx.pending_error.take(),
                 )

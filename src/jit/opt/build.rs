@@ -11,6 +11,49 @@ use crate::bytecode::{
     CALL_FLAG_HAS_ARGUMENTS, CALL_FLAG_HAS_TRY_OR_WITH, CALL_FLAG_UNESCAPED_ARGS,
     CALL_FLAG_USES_NEW_TARGET, CALL_FLAG_USES_SUPER_CALL, Constant, FunctionProto, OpCode,
 };
+use crate::heap::INLINE_PROP_SLOTS;
+use crate::ic::{IcEntry, IcSlot, IcState};
+
+/// Returns the single monomorphic own-data `(shape, slot)` entry if `ic_idx` holds one
+/// inline slot (no proto, setter, transition, or overflow entries).
+fn mono_own_inline_entry(proto: &FunctionProto, ic_idx: u16) -> Option<IcEntry> {
+    let slot = proto.ic_slot(ic_idx as usize)?;
+    match slot {
+        IcSlot::MonoOwn(entry) => {
+            if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                Some(*entry)
+            } else {
+                None
+            }
+        }
+        IcSlot::Full(ic) => {
+            if ic.state() == IcState::Monomorphic
+                && ic.entries().len() == 1
+                && ic.proto_count() == 0
+                && ic.setter_count() == 0
+                && ic.transition_count() == 0
+                && (ic.entries()[0].slot as usize) < INLINE_PROP_SLOTS
+            {
+                Some(ic.entries()[0])
+            } else {
+                None
+            }
+        }
+        IcSlot::Empty => None,
+    }
+}
+
+/// Returns `true` if `GetPropIc` should use sequence `.length` (`Array`/`TypedArray`).
+fn is_seq_length_get(proto: &FunctionProto, name_idx: u16, ic_idx: u16) -> bool {
+    let is_len = matches!(
+        proto.constants.get(name_idx as usize),
+        Some(Constant::String(s)) if s.as_ref() == "length"
+    );
+    if !is_len {
+        return false;
+    }
+    matches!(proto.ic_slot(ic_idx as usize), None | Some(IcSlot::Empty))
+}
 
 use super::{
     ArithOp, BitOp, BlockId, CmpKind, Facts, FrameState, Inst, Op, OptGraph, Repr, Terminator,
@@ -48,6 +91,26 @@ pub fn supports_proto(proto: &FunctionProto) -> bool {
                     proto.constants.get(*idx as usize),
                     Some(Constant::Number(_))
                 ) {
+                    return false;
+                }
+            }
+            OpCode::GetGlobal { .. } | OpCode::GetIndex { .. } | OpCode::SetIndex { .. } => {}
+            OpCode::LoadCtx { depth, .. } | OpCode::LoadCtxChecked { depth, .. } => {
+                if *depth > 16 {
+                    return false;
+                }
+            }
+            OpCode::GetPropIc {
+                name_idx, ic_idx, ..
+            } => {
+                if !is_seq_length_get(proto, *name_idx, *ic_idx)
+                    && mono_own_inline_entry(proto, *ic_idx).is_none()
+                {
+                    return false;
+                }
+            }
+            OpCode::SetPropIc { ic_idx, .. } => {
+                if mono_own_inline_entry(proto, *ic_idx).is_none() {
                     return false;
                 }
             }
@@ -396,6 +459,269 @@ pub fn build_graph(
                 OpCode::LoadThis { dst } => {
                     let id = emit_inst(&mut graph, bb, pc, Op::This, Repr::Boxed, Facts::unknown());
                     set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::GetGlobal { dst, name_idx } => {
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::GetGlobal { name_idx, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::LoadCtx { dst, depth, slot } => {
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadCtx {
+                            depth,
+                            slot,
+                            checked: false,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::LoadCtxChecked {
+                    dst, depth, slot, ..
+                } => {
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadCtx {
+                            depth,
+                            slot,
+                            checked: true,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::GetPropIc {
+                    dst,
+                    obj,
+                    name_idx,
+                    ic_idx,
+                } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    if is_seq_length_get(proto, name_idx, ic_idx) {
+                        let _ = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::CheckSeq { obj: obj_v, frame },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        let len_v = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadSeqLen { obj: obj_v, frame },
+                            Repr::I32,
+                            Facts::int32(Some((0, i32::MAX as i64))),
+                        );
+                        set_reg(&mut cur_regs, dst, len_v);
+                    } else {
+                        let entry = mono_own_inline_entry(proto, ic_idx)?;
+                        let _ = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::CheckShape {
+                                obj: obj_v,
+                                shape: entry.shape.0,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        let val_v = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadField {
+                                obj: obj_v,
+                                slot: entry.slot,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, val_v);
+                    }
+                }
+                OpCode::SetPropIc {
+                    obj, val, ic_idx, ..
+                } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let val_v = get_reg(&cur_regs, val);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let entry = mono_own_inline_entry(proto, ic_idx)?;
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckShapeWritable {
+                            obj: obj_v,
+                            shape: entry.shape.0,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::StoreField {
+                            obj: obj_v,
+                            slot: entry.slot,
+                            val: val_v,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                }
+                OpCode::GetIndex { dst, obj, key } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let key_v = get_reg(&cur_regs, key);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckSeq { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let len_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqLen { obj: obj_v, frame },
+                        Repr::I32,
+                        Facts::int32(Some((0, i32::MAX as i64))),
+                    );
+                    let data_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqDataPtr { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let tag_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqTag { obj: obj_v },
+                        Repr::U32,
+                        Facts::unknown(),
+                    );
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckBounds {
+                            idx: key_v,
+                            len: len_v,
+                            frame,
+                        },
+                        Repr::I32,
+                        Facts::int32(None),
+                    );
+                    let elem_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqElement {
+                            obj: obj_v,
+                            data: data_v,
+                            tag: tag_v,
+                            idx: key_v,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, elem_v);
+                }
+                OpCode::SetIndex { obj, key, val } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let key_v = get_reg(&cur_regs, key);
+                    let val_v = get_reg(&cur_regs, val);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckSeq { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let len_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqLen { obj: obj_v, frame },
+                        Repr::I32,
+                        Facts::int32(Some((0, i32::MAX as i64))),
+                    );
+                    let data_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqDataPtr { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let tag_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqTag { obj: obj_v },
+                        Repr::U32,
+                        Facts::unknown(),
+                    );
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckBounds {
+                            idx: key_v,
+                            len: len_v,
+                            frame,
+                        },
+                        Repr::I32,
+                        Facts::int32(None),
+                    );
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::StoreSeqElement {
+                            obj: obj_v,
+                            data: data_v,
+                            tag: tag_v,
+                            idx: key_v,
+                            val: val_v,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
                 }
                 OpCode::Move { dst, src } => {
                     let v = get_reg(&cur_regs, src);
@@ -907,7 +1233,21 @@ fn op_uses(op: OpCode) -> impl Iterator<Item = u16> {
         | OpCode::Pos { src, .. }
         | OpCode::Not { src, .. }
         | OpCode::BitNot { src, .. }
+        | OpCode::GetPropIc { obj: src, .. }
         | OpCode::Return { src } => push(src),
+        OpCode::SetPropIc { obj, val, .. } => {
+            push(obj);
+            push(val);
+        }
+        OpCode::GetIndex { obj, key, .. } => {
+            push(obj);
+            push(key);
+        }
+        OpCode::SetIndex { obj, key, val } => {
+            push(obj);
+            push(key);
+            push(val);
+        }
         OpCode::IncLocal { dst } | OpCode::DecLocal { dst } => push(dst),
         OpCode::JumpIfTrue { cond, .. } | OpCode::JumpIfFalse { cond, .. } => push(cond),
         OpCode::Add { a, b, .. }
@@ -947,6 +1287,11 @@ fn op_defs(op: OpCode) -> Option<u16> {
         | OpCode::LoadNull { dst }
         | OpCode::LoadBool { dst, .. }
         | OpCode::LoadThis { dst }
+        | OpCode::GetGlobal { dst, .. }
+        | OpCode::LoadCtx { dst, .. }
+        | OpCode::LoadCtxChecked { dst, .. }
+        | OpCode::GetPropIc { dst, .. }
+        | OpCode::GetIndex { dst, .. }
         | OpCode::Move { dst, .. }
         | OpCode::IncLocal { dst }
         | OpCode::DecLocal { dst }

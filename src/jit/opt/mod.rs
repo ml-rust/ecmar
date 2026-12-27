@@ -517,6 +517,22 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Guard that `obj` has hidden-class `shape` and is writable (not dict/frozen/prototype/host-override).
+    CheckShapeWritable {
+        /// Object value to check.
+        obj: ValId,
+        /// Expected hidden-class shape ID.
+        shape: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `obj` is a dense JS array or supported `TypedArray` with valid backing storage.
+    CheckSeq {
+        /// Sequence value (Array or TypedArray) to check.
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Guard that `obj` is a dense ordinary JS array.
     CheckDenseArray {
         /// Array value to check.
@@ -713,6 +729,71 @@ pub enum Op {
         /// TypedArray value (already guarded by `CheckTypedArray`).
         ta: ValId,
     },
+    /// Reads the non-negative `i32` length of a dense JS array or `TypedArray` (already guarded by `CheckSeq`).
+    LoadSeqLen {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads the backing data pointer of a dense JS array or `TypedArray` (already guarded by `CheckSeq`).
+    LoadSeqDataPtr {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads the `shape_or_tag` header word of a dense JS array or `TypedArray`.
+    LoadSeqTag {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+    },
+    /// Loads an element from a sequence at a bounds-checked index (dense `Array` or `TypedArray`).
+    LoadSeqElement {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+        /// Hoisted backing data pointer from [`Op::LoadSeqDataPtr`].
+        data: ValId,
+        /// Hoisted `shape_or_tag` from [`Op::LoadSeqTag`].
+        tag: ValId,
+        /// Bounds-checked element index.
+        idx: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Stores an element into a sequence at a bounds-checked index (dense `Array` or `TypedArray`).
+    StoreSeqElement {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+        /// Hoisted backing data pointer from [`Op::LoadSeqDataPtr`].
+        data: ValId,
+        /// Hoisted `shape_or_tag` from [`Op::LoadSeqTag`].
+        tag: ValId,
+        /// Bounds-checked element index.
+        idx: ValId,
+        /// Value to store.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads a global binding via `ctx.global_ics_ptr[name_idx]`.
+    GetGlobal {
+        /// Name constant index in `FunctionProto::constants`.
+        name_idx: u16,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads a captured variable slot from an arena `Context` cell.
+    LoadCtx {
+        /// Parent links to walk from `ctx.context_bits`.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
+        /// If `true`, deopt on `TAG_EMPTY` (TDZ check); otherwise yield `undefined`.
+        checked: bool,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Loads an element from a backing data pointer at a bounds-checked index.
     LoadElement {
         /// Backing data pointer value.
@@ -797,6 +878,8 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::CheckNumber { .. }
         | Op::CheckBool { .. }
         | Op::CheckShape { .. }
+        | Op::CheckShapeWritable { .. }
+        | Op::CheckSeq { .. }
         | Op::CheckDenseArray { .. }
         | Op::CheckTypedArray { .. }
         | Op::CheckBounds { .. }
@@ -823,12 +906,18 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::ArrayDataPtr { .. }
         | Op::TypedArrayLen { .. }
         | Op::TypedArrayDataPtr { .. }
+        | Op::LoadSeqLen { .. }
+        | Op::LoadSeqDataPtr { .. }
+        | Op::LoadSeqTag { .. }
+        | Op::LoadSeqElement { .. }
+        | Op::GetGlobal { .. }
+        | Op::LoadCtx { .. }
         | Op::LoadElement { .. }
         | Op::LoadField { .. }
         | Op::Copy(_)
         | Op::Nop => Effects::NONE,
 
-        Op::StoreElement { .. } => Effects::ELEMENTS,
+        Op::StoreElement { .. } | Op::StoreSeqElement { .. } => Effects::ELEMENTS,
         Op::StoreField { .. } => Effects::SHAPES,
         Op::AllocObject { .. } | Op::AllocClosure { .. } => Effects::MAY_GC,
 
@@ -846,16 +935,22 @@ pub fn op_effects(op: &Op) -> Effects {
 #[inline]
 pub fn op_reads_effects(op: &Op) -> Effects {
     match op {
-        Op::CheckShape { .. } | Op::LoadField { .. } => Effects::SHAPES,
-        Op::LoadElement { .. } => Effects::ELEMENTS | Effects::LENGTHS,
+        Op::CheckShape { .. } | Op::CheckShapeWritable { .. } | Op::LoadField { .. } => {
+            Effects::SHAPES
+        }
+        Op::LoadElement { .. } | Op::LoadSeqElement { .. } => Effects::ELEMENTS | Effects::LENGTHS,
         Op::CheckNotHole { .. } => Effects::ELEMENTS,
         Op::ArrayLen { .. }
         | Op::ArrayDataPtr { .. }
         | Op::TypedArrayLen { .. }
-        | Op::TypedArrayDataPtr { .. } => Effects::LENGTHS,
-        Op::CheckDenseArray { .. } | Op::CheckTypedArray { .. } => {
-            Effects::SHAPES | Effects::LENGTHS
-        }
+        | Op::TypedArrayDataPtr { .. }
+        | Op::LoadSeqLen { .. }
+        | Op::LoadSeqDataPtr { .. } => Effects::LENGTHS,
+        Op::CheckDenseArray { .. }
+        | Op::CheckTypedArray { .. }
+        | Op::CheckSeq { .. }
+        | Op::LoadSeqTag { .. } => Effects::SHAPES | Effects::LENGTHS,
+        Op::GetGlobal { .. } | Op::LoadCtx { .. } => Effects::GLOBALS,
         Op::CheckValidityCell { .. } => Effects::SHAPES | Effects::GLOBALS | Effects::CALLS_JS,
         Op::CmpBoxed { .. }
         | Op::GenericArith { .. }
@@ -892,6 +987,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::Truthy(_)
         | Op::NotBool(_)
         | Op::StoreElement { .. }
+        | Op::StoreSeqElement { .. }
         | Op::StoreField { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
@@ -912,6 +1008,8 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::Param(_)
         | Op::This
         | Op::CheckValidityCell { .. }
+        | Op::GetGlobal { .. }
+        | Op::LoadCtx { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
         | Op::Nop => {}
@@ -920,8 +1018,13 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::CheckBool { val, .. }
         | Op::CheckNotHole { val, .. } => f(*val),
         Op::CheckShape { obj, .. }
+        | Op::CheckShapeWritable { obj, .. }
+        | Op::CheckSeq { obj, .. }
         | Op::CheckDenseArray { obj, .. }
         | Op::CheckTypedArray { obj, .. }
+        | Op::LoadSeqLen { obj, .. }
+        | Op::LoadSeqDataPtr { obj, .. }
+        | Op::LoadSeqTag { obj }
         | Op::LoadField { obj, .. } => f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             f(*idx);
@@ -968,6 +1071,32 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*idx);
             f(*val);
         }
+        Op::LoadSeqElement {
+            obj,
+            data,
+            tag,
+            idx,
+            ..
+        } => {
+            f(*obj);
+            f(*data);
+            f(*tag);
+            f(*idx);
+        }
+        Op::StoreSeqElement {
+            obj,
+            data,
+            tag,
+            idx,
+            val,
+            ..
+        } => {
+            f(*obj);
+            f(*data);
+            f(*tag);
+            f(*idx);
+            f(*val);
+        }
         Op::StoreField { obj, val, .. } => {
             f(*obj);
             f(*val);
@@ -993,6 +1122,8 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::Param(_)
         | Op::This
         | Op::CheckValidityCell { .. }
+        | Op::GetGlobal { .. }
+        | Op::LoadCtx { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
         | Op::Nop => {}
@@ -1001,8 +1132,13 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::CheckBool { val, .. }
         | Op::CheckNotHole { val, .. } => *val = f(*val),
         Op::CheckShape { obj, .. }
+        | Op::CheckShapeWritable { obj, .. }
+        | Op::CheckSeq { obj, .. }
         | Op::CheckDenseArray { obj, .. }
         | Op::CheckTypedArray { obj, .. }
+        | Op::LoadSeqLen { obj, .. }
+        | Op::LoadSeqDataPtr { obj, .. }
+        | Op::LoadSeqTag { obj }
         | Op::LoadField { obj, .. } => *obj = f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             *idx = f(*idx);
@@ -1046,6 +1182,32 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         }
         Op::StoreElement { data, idx, val, .. } => {
             *data = f(*data);
+            *idx = f(*idx);
+            *val = f(*val);
+        }
+        Op::LoadSeqElement {
+            obj,
+            data,
+            tag,
+            idx,
+            ..
+        } => {
+            *obj = f(*obj);
+            *data = f(*data);
+            *tag = f(*tag);
+            *idx = f(*idx);
+        }
+        Op::StoreSeqElement {
+            obj,
+            data,
+            tag,
+            idx,
+            val,
+            ..
+        } => {
+            *obj = f(*obj);
+            *data = f(*data);
+            *tag = f(*tag);
             *idx = f(*idx);
             *val = f(*val);
         }
