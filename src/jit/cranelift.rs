@@ -253,6 +253,8 @@ pub struct InlineCompileStats {
     pub refused_poly_cap: u32,
     /// `true` when this artifact was compiled via the typed SSA optimiser (`src/jit/opt`).
     pub used_opt: bool,
+    /// Reason `src/jit/opt::try_build_ir` refused to compile this function, if any.
+    pub opt_refusal: Option<crate::jit::opt::OptRefusalReason>,
 }
 
 /// Native machine code compiled from an eligible [`FunctionProto`].
@@ -605,9 +607,11 @@ impl JitCompiler {
         optimize: bool,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
+        let empty_deopted = crate::fxhash::FxHashSet::default();
         self.compile_with_boxed_checked(
             proto,
             extra_boxed,
+            &empty_deopted,
             protos,
             scalar_repl_guard,
             string_proto_guard,
@@ -625,6 +629,7 @@ impl JitCompiler {
         &mut self,
         proto: &FunctionProto,
         extra_boxed: &[u16],
+        deopted_pcs: &crate::fxhash::FxHashSet<u32>,
         protos: &[FunctionProto],
         scalar_repl_guard: &crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
@@ -648,6 +653,7 @@ impl JitCompiler {
                 caller_proto_id,
                 None,
                 extra_boxed,
+                deopted_pcs,
                 &lookup,
                 scalar_repl_guard,
                 string_proto_guard,
@@ -697,10 +703,12 @@ impl JitCompiler {
         optimize: bool,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
+        let empty_deopted = crate::fxhash::FxHashSet::default();
         self.compile_osr_checked(
             proto,
             entry_pc,
             initial_boxed,
+            &empty_deopted,
             protos,
             scalar_repl_guard,
             string_proto_guard,
@@ -719,6 +727,7 @@ impl JitCompiler {
         proto: &FunctionProto,
         entry_pc: u32,
         initial_boxed: &[u16],
+        deopted_pcs: &crate::fxhash::FxHashSet<u32>,
         protos: &[FunctionProto],
         scalar_repl_guard: &crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
@@ -739,6 +748,7 @@ impl JitCompiler {
                 caller_proto_id,
                 Some(entry_pc),
                 initial_boxed,
+                deopted_pcs,
                 &lookup,
                 scalar_repl_guard,
                 string_proto_guard,
@@ -783,6 +793,7 @@ impl JitCompiler {
         caller_proto_id: u32,
         entry_pc: Option<u32>,
         extra_boxed: &[u16],
+        deopted_pcs: &crate::fxhash::FxHashSet<u32>,
         lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
         scalar_repl_guard: &'a crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&'a crate::vm::ValidityCellGuard>,
@@ -810,6 +821,7 @@ impl JitCompiler {
                 caller_proto_id,
                 osr_entry,
                 &boxed_regs,
+                deopted_pcs,
                 lookup_callee,
                 scalar_repl_guard,
                 string_proto_guard,
@@ -833,6 +845,7 @@ impl JitCompiler {
         caller_proto_id: u32,
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
+        deopted_pcs: &crate::fxhash::FxHashSet<u32>,
         lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
         scalar_repl_guard: &'a crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&'a crate::vm::ValidityCellGuard>,
@@ -863,42 +876,52 @@ impl JitCompiler {
         self.ctx.func.signature = signature;
 
         let opt_disabled = std::env::var_os("NOOPT").is_some_and(|v| v == "1");
-        if optimize && osr_entry.is_none() && boxed_regs.is_empty() && !opt_disabled {
-            let empty_deopted = crate::fxhash::FxHashSet::default();
+        if optimize && boxed_regs.is_empty() && !opt_disabled {
             let opt_sites = {
                 let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
                 let res = crate::jit::opt::try_build_ir(
                     &mut builder,
                     caller_proto_id,
                     main.proto,
-                    &empty_deopted,
+                    deopted_pcs,
+                    osr_entry.and_then(|pc| u32::try_from(pc).ok()),
                     ptr_ty,
                     call_conv,
                     has_fuel_limit,
                     lookup_callee,
                 );
-                if res.is_some() {
+                if res.is_ok() {
                     builder.seal_all_blocks();
                     builder.finalize(isa.frontend_config());
                 }
                 res
             };
-            if let Some(deopt_sites) = opt_sites {
-                let ir_insts = self.ctx.func.dfg.num_insts();
-                let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
-                let code_bytes = self
-                    .ctx
-                    .compile(isa, &mut trap_sink)
-                    .ok()
-                    .map(|compiled| compiled.code_buffer().to_vec());
-                if let Some(code_bytes) = code_bytes {
-                    if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
-                        self.shrink_buffers();
+            match opt_sites {
+                Ok(deopt_sites) => {
+                    let ir_insts = self.ctx.func.dfg.num_insts();
+                    let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
+                    let code_bytes = self
+                        .ctx
+                        .compile(isa, &mut trap_sink)
+                        .ok()
+                        .map(|compiled| compiled.code_buffer().to_vec());
+                    if let Some(code_bytes) = code_bytes {
+                        if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
+                            self.shrink_buffers();
+                        }
+                        self.last_inline_stats.used_opt = true;
+                        let mut embedded_proto_ids = Vec::new();
+                        crate::jit::record_embedded_proto_id(
+                            &mut embedded_proto_ids,
+                            caller_proto_id,
+                        );
+                        return Some((code_bytes, deopt_sites, embedded_proto_ids, Vec::new()));
                     }
-                    self.last_inline_stats.used_opt = true;
-                    let mut embedded_proto_ids = Vec::new();
-                    crate::jit::record_embedded_proto_id(&mut embedded_proto_ids, caller_proto_id);
-                    return Some((code_bytes, deopt_sites, embedded_proto_ids, Vec::new()));
+                    self.last_inline_stats.opt_refusal =
+                        Some(crate::jit::opt::OptRefusalReason::LowerFailed);
+                }
+                Err(reason) => {
+                    self.last_inline_stats.opt_refusal = Some(reason);
                 }
             }
             // Reset builder/function state cleanly before falling back to legacy `build_ir`.
@@ -940,7 +963,9 @@ impl JitCompiler {
             self.fb_ctx = FunctionBuilderContext::new();
             return None;
         };
+        let opt_refusal = self.last_inline_stats.opt_refusal;
         self.last_inline_stats = inline_stats;
+        self.last_inline_stats.opt_refusal = opt_refusal;
 
         let ir_insts = self.ctx.func.dfg.num_insts();
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
@@ -964,7 +989,7 @@ pub(crate) const CRANELIFT_SHRINK_IR_INST_THRESHOLD: usize = 512;
 
 /// Returns `true` when `proto` can be compiled profitably by the Cranelift backend.
 pub fn is_eligible(proto: &FunctionProto) -> bool {
-    if proto.is_async || proto.is_generator || proto.code.is_empty() {
+    if proto.code.is_empty() {
         return false;
     }
     let reg_count = proto.reg_count as usize;

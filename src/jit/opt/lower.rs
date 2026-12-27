@@ -25,9 +25,12 @@ use crate::heap::{
 };
 use crate::ic::{GlobalIcSlot, GlobalLexCell};
 use crate::jit::cranelift::{
-    DeoptFrame, DeoptSite, JIT_STATUS_BAILOUT, JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT,
+    DeoptFrame, DeoptSite, JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED,
+    JIT_STATUS_OK_INT,
 };
-use crate::jit::runtime::{JitContext, JitHelpers};
+use crate::jit::runtime::{
+    JitContext, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
+};
 
 use super::{
     ArithOp, BitOp, BlockId, CmpKind, DomTree, LoopInfo, Op, OptGraph, Repr, Terminator, ValId,
@@ -69,8 +72,6 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
         return false;
     }
 
-    let reprs = graph.repr_map();
-
     for bb in &graph.blocks {
         for inst in &bb.insts {
             match &inst.op {
@@ -83,12 +84,13 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::LoadConstStr { .. }
                 | Op::This
                 | Op::Nop => {}
-                Op::Param(r) => {
+                Op::Param(r) | Op::LoadReg { reg: r } => {
                     if *r >= graph.reg_count {
                         return false;
                     }
                 }
-                Op::Copy(_)
+                Op::BytecodeOp { .. }
+                | Op::Copy(_)
                 | Op::CheckInt { .. }
                 | Op::CheckNumber { .. }
                 | Op::CheckBool { .. }
@@ -132,25 +134,13 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                         return false;
                     }
                 }
-                Op::CmpBoxed { kind, .. } => {
-                    if !matches!(kind, CmpKind::StrictEq | CmpKind::StrictNe) {
-                        return false;
-                    }
-                }
-                Op::Truthy(v) => {
-                    // Boxed `Truthy` on arbitrary heap handles (e.g. strings) requires
-                    // inspecting heap length; fall back if still boxed.
-                    if matches!(reprs.get(v).copied().unwrap_or(Repr::Boxed), Repr::Boxed) {
-                        return false;
-                    }
-                }
+                Op::CmpBoxed { .. }
+                | Op::GenericArith { .. }
+                | Op::GenericBit { .. }
+                | Op::GenericToNumeric { .. }
+                | Op::Truthy(_) => {}
                 _ => return false,
             }
-        }
-        if matches!(bb.term, Terminator::Branch { cond, .. }
-            if matches!(reprs.get(&cond).copied().unwrap_or(Repr::Boxed), Repr::Boxed))
-        {
-            return false;
         }
     }
     true
@@ -275,6 +265,26 @@ pub fn lower_to_cranelift(
             .push(cranelift_codegen::ir::AbiParam::new(types::I64));
         builder.import_signature(sig)
     };
+    let exec_single_op_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        builder.import_signature(sig)
+    };
+    let is_truthy_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        builder.import_signature(sig)
+    };
 
     // Create entry block and load invariant fields from `JitContext`.
     let entry_cl = builder.create_block();
@@ -372,6 +382,8 @@ pub fn lower_to_cranelift(
         array_species_ok_sig,
         array_push_one_sig,
         get_prop_sig,
+        exec_single_op_sig,
+        is_truthy_sig,
         values: HashMap::with_capacity(graph.next_val as usize),
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
@@ -416,7 +428,7 @@ pub fn lower_to_cranelift(
 
         let insts = &graph.blocks[bi].insts;
         for inst in insts {
-            if !state.lower_inst(builder, inst.id, &inst.op, inst.repr) {
+            if !state.lower_inst(builder, inst.id, &inst.op, inst.repr, inst.pc) {
                 return None;
             }
         }
@@ -459,6 +471,8 @@ struct LowerState<'a> {
     array_species_ok_sig: SigRef,
     array_push_one_sig: SigRef,
     get_prop_sig: SigRef,
+    exec_single_op_sig: SigRef,
+    is_truthy_sig: SigRef,
     values: HashMap<ValId, (Value, Repr)>,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
@@ -485,6 +499,50 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, fuel) as i32,
         );
+    }
+
+    #[inline]
+    fn reload_fuel(&self, builder: &mut FunctionBuilder<'_>) {
+        let fuel = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, fuel) as i32,
+        );
+        builder.def_var(self.fuel_var, fuel);
+    }
+
+    fn emit_frame_flush(&self, builder: &mut FunctionBuilder<'_>, frame_idx: u32) {
+        let regs_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        if let Some(fs) = self.graph.frames.get(frame_idx as usize) {
+            for &(reg, vid) in &fs.live_regs {
+                if let Some((val, repr)) = self.get_val(vid) {
+                    let boxed = self.box_to_i64(builder, val, repr);
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), boxed, regs_ptr, (reg as i32) * 8);
+                }
+            }
+        }
+    }
+
+    fn emit_is_truthy(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
+        let fn_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, is_truthy) as i32,
+        );
+        let call = builder
+            .ins()
+            .call_indirect(self.is_truthy_sig, fn_ptr, &[self.ctx_ptr, val]);
+        let res = builder.inst_results(call)[0];
+        builder.ins().icmp_imm_s(IntCC::NotEqual, res, 0)
     }
 
     #[inline]
@@ -692,16 +750,19 @@ impl<'a> LowerState<'a> {
 
         // Box and store every live register from the FrameState snapshot ONLY in this cold block.
         if let Some(fs) = self.graph.frames.get(frame_idx as usize) {
+            let regs_ptr = builder.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, regs_ptr) as i32,
+            );
             let live: Vec<(u16, ValId)> = fs.live_regs.clone();
             for (reg, vid) in live {
                 if let Some((val, repr)) = self.get_val(vid) {
                     let boxed = self.box_to_i64(builder, val, repr);
-                    builder.ins().store(
-                        MemFlagsData::trusted(),
-                        boxed,
-                        self.regs_ptr,
-                        (reg as i32) * 8,
-                    );
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), boxed, regs_ptr, (reg as i32) * 8);
                 }
             }
         }
@@ -733,14 +794,19 @@ impl<'a> LowerState<'a> {
         resume_pc: u32,
         live_regs: &[(u16, Value, Repr)],
     ) {
-        for &(reg, val, repr) in live_regs {
-            let boxed = self.box_to_i64(builder, val, repr);
-            builder.ins().store(
+        if !live_regs.is_empty() {
+            let regs_ptr = builder.ins().load(
+                self.ptr_ty,
                 MemFlagsData::trusted(),
-                boxed,
-                self.regs_ptr,
-                (reg as i32) * 8,
+                self.ctx_ptr,
+                offset_of!(JitContext, regs_ptr) as i32,
             );
+            for &(reg, val, repr) in live_regs {
+                let boxed = self.box_to_i64(builder, val, repr);
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), boxed, regs_ptr, (reg as i32) * 8);
+            }
         }
         self.flush_fuel(builder);
         let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
@@ -974,12 +1040,138 @@ impl<'a> LowerState<'a> {
         }
     }
 
+    fn emit_bytecode_op(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        id: ValId,
+        pc: u32,
+        dst: Option<u16>,
+        frame: u32,
+        result_repr: Repr,
+    ) {
+        self.emit_frame_flush(builder, frame);
+        if self.has_fuel_limit {
+            self.flush_fuel(builder);
+        }
+        let fn_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, exec_single_op) as i32,
+        );
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        let call =
+            builder
+                .ins()
+                .call_indirect(self.exec_single_op_sig, fn_ptr, &[self.ctx_ptr, pc_v]);
+        let status = builder.inst_results(call)[0];
+        if self.has_fuel_limit {
+            self.reload_fuel(builder);
+        }
+        let is_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_OK));
+        let ok_blk = builder.create_block();
+        let exit_blk = builder.create_block();
+        builder.set_cold_block(exit_blk);
+        builder.ins().brif(is_ok, ok_blk, &[], exit_blk, &[]);
+
+        builder.switch_to_block(exit_blk);
+        let is_bail = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_BAILOUT));
+        let bail_blk = builder.create_block();
+        let not_bail_blk = builder.create_block();
+        builder.set_cold_block(bail_blk);
+        builder.set_cold_block(not_bail_blk);
+        builder
+            .ins()
+            .brif(is_bail, bail_blk, &[], not_bail_blk, &[]);
+
+        builder.switch_to_block(bail_blk);
+        let rpc = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, resume_pc) as i32,
+        );
+        let no_site = builder.ins().iconst(types::I32, i64::from(u32::MAX));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            no_site,
+            self.ctx_ptr,
+            offset_of!(JitContext, deopt_site_id) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            rpc,
+            self.ctx_ptr,
+            offset_of!(JitContext, resume_pc) as i32,
+        );
+        if self.has_fuel_limit {
+            self.flush_fuel(builder);
+        }
+        let bail_code = builder
+            .ins()
+            .iconst(types::I32, i64::from(JIT_STATUS_BAILOUT));
+        builder.ins().return_(&[bail_code]);
+
+        builder.switch_to_block(not_bail_blk);
+        let is_ret = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, i64::from(SINGLE_OP_RETURN));
+        let ret_blk = builder.create_block();
+        let err_blk = builder.create_block();
+        builder.set_cold_block(ret_blk);
+        builder.set_cold_block(err_blk);
+        builder.ins().brif(is_ret, ret_blk, &[], err_blk, &[]);
+
+        builder.switch_to_block(ret_blk);
+        if self.has_fuel_limit {
+            self.flush_fuel(builder);
+        }
+        let ok_code = builder
+            .ins()
+            .iconst(types::I32, i64::from(JIT_STATUS_OK_INT));
+        builder.ins().return_(&[ok_code]);
+
+        builder.switch_to_block(err_blk);
+        if self.has_fuel_limit {
+            self.flush_fuel(builder);
+        }
+        let err_code = builder
+            .ins()
+            .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
+        builder.ins().return_(&[err_code]);
+
+        builder.switch_to_block(ok_blk);
+        let fresh_regs_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        let out_v = if let Some(d) = dst {
+            builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                fresh_regs_ptr,
+                (d as i32) * 8,
+            )
+        } else {
+            builder.ins().iconst(types::I64, TAG_UNDEFINED)
+        };
+        let _ = result_repr;
+        self.set_val(id, out_v, Repr::Boxed);
+    }
+
     fn lower_inst(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
         id: ValId,
         op: &Op,
         result_repr: Repr,
+        inst_pc: u32,
     ) -> bool {
         match op {
             Op::ConstI32(v) => {
@@ -1015,12 +1207,38 @@ impl<'a> LowerState<'a> {
                 );
                 self.set_val(id, v, Repr::Boxed);
             }
+            Op::LoadReg { reg } => {
+                let regs_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, regs_ptr) as i32,
+                );
+                let v = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    regs_ptr,
+                    (*reg as i32) * 8,
+                );
+                self.set_val(id, v, Repr::Boxed);
+            }
+            Op::BytecodeOp { pc, dst, frame } => {
+                self.emit_bytecode_op(builder, id, *pc, *dst, *frame, Repr::Boxed);
+            }
+            Op::GenericArith { frame, .. }
+            | Op::GenericBit { frame, .. }
+            | Op::GenericToNumeric { frame, .. } => {
+                let dst = self.graph.pc_dst.get(inst_pc as usize).copied().flatten();
+                self.emit_bytecode_op(builder, id, inst_pc, dst, *frame, result_repr);
+            }
             Op::This => {
                 self.set_val(id, self.this_bits, Repr::Boxed);
             }
             Op::Nop => {
-                let cv = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-                self.set_val(id, cv, Repr::Boxed);
+                if self.get_val(id).is_none() {
+                    let cv = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    self.set_val(id, cv, Repr::Boxed);
+                }
             }
             Op::Copy(src) => {
                 let Some((val, repr)) = self.get_val(*src) else {
@@ -1594,7 +1812,10 @@ impl<'a> LowerState<'a> {
                 let flag = builder
                     .ins()
                     .load(types::I8, MemFlagsData::trusted(), ptr, 0);
-                let not_intact = builder.ins().icmp_imm_s(IntCC::Equal, flag, 0);
+                let arr_bit = builder
+                    .ins()
+                    .band_imm_s(flag, i64::from(crate::vm::Vm::ITER_INTACT_ARRAY));
+                let not_intact = builder.ins().icmp_imm_s(IntCC::Equal, arr_bit, 0);
                 self.emit_deopt_if(builder, not_intact, *frame);
                 let true_v = builder.ins().iconst(types::I8, 1);
                 self.set_val(id, true_v, Repr::Bool);
@@ -1644,6 +1865,7 @@ impl<'a> LowerState<'a> {
                     return false;
                 };
                 let cap_i32 = self.convert_repr(builder, cv, cr, Repr::I32);
+                self.emit_frame_flush(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -1667,6 +1889,7 @@ impl<'a> LowerState<'a> {
                 };
                 let ab = self.box_to_i64(builder, av, ar);
                 let vb = self.box_to_i64(builder, vv, vr);
+                self.emit_frame_flush(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -1742,20 +1965,30 @@ impl<'a> LowerState<'a> {
                 self.emit_arena_write_barrier(builder, cur_off, ctx_hdr, vb);
                 self.set_val(id, vb, Repr::Boxed);
             }
-            Op::CmpBoxed { kind, lhs, rhs, .. } => {
-                let (Some((lv, lr)), Some((rv, rr))) = (self.get_val(*lhs), self.get_val(*rhs))
-                else {
-                    return false;
-                };
-                let lb = self.box_to_i64(builder, lv, lr);
-                let rb = self.box_to_i64(builder, rv, rr);
-                let is_eq = self.emit_strict_eq_boxed(builder, lb, rb);
-                let res = match kind {
-                    CmpKind::StrictEq => is_eq,
-                    CmpKind::StrictNe => builder.ins().bxor_imm_u(is_eq, 1),
-                    _ => return false,
-                };
-                self.set_val(id, res, Repr::Bool);
+            Op::CmpBoxed {
+                kind,
+                lhs,
+                rhs,
+                frame,
+            } => {
+                if !matches!(kind, CmpKind::StrictEq | CmpKind::StrictNe) {
+                    let dst = self.graph.pc_dst.get(inst_pc as usize).copied().flatten();
+                    self.emit_bytecode_op(builder, id, inst_pc, dst, *frame, result_repr);
+                } else {
+                    let (Some((lv, lr)), Some((rv, rr))) = (self.get_val(*lhs), self.get_val(*rhs))
+                    else {
+                        return false;
+                    };
+                    let lb = self.box_to_i64(builder, lv, lr);
+                    let rb = self.box_to_i64(builder, rv, rr);
+                    let is_eq = self.emit_strict_eq_boxed(builder, lb, rb);
+                    let res = if matches!(kind, CmpKind::StrictNe) {
+                        builder.ins().bxor_imm_u(is_eq, 1)
+                    } else {
+                        is_eq
+                    };
+                    self.set_val(id, res, Repr::Bool);
+                }
             }
             Op::Truthy(src) => {
                 let Some((v, repr)) = self.get_val(*src) else {
@@ -1770,7 +2003,7 @@ impl<'a> LowerState<'a> {
                         let not_nan = builder.ins().fcmp(FloatCC::Equal, v, v);
                         builder.ins().band(ne_zero, not_nan)
                     }
-                    Repr::Boxed => return false,
+                    Repr::Boxed => self.emit_is_truthy(builder, v),
                 };
                 self.set_val(id, b, Repr::Bool);
             }
@@ -3094,7 +3327,11 @@ impl<'a> LowerState<'a> {
                 else_bb,
             } => {
                 let (cv, cr) = self.get_val(cond)?;
-                let b = self.convert_repr(builder, cv, cr, Repr::Bool);
+                let b = if cr == Repr::Boxed {
+                    self.emit_is_truthy(builder, cv)
+                } else {
+                    self.convert_repr(builder, cv, cr, Repr::Bool)
+                };
                 let then_is_back = self.backedges.contains(&(bb_id, then_bb));
                 let else_is_back = self.backedges.contains(&(bb_id, else_bb));
                 let then_has_phis = !self.graph.blocks[then_bb.idx()].phis.is_empty();

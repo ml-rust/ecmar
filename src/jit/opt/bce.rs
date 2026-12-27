@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
-use super::{ArithOp, CmpKind, DomTree, LoopInfo, Op, OptGraph, Terminator, ValId};
+use super::{
+    ArithOp, CmpKind, DomTree, Effects, LoopInfo, Op, OptGraph, Terminator, ValId, op_effects,
+};
 
 struct InductionVar {
     phi_id: ValId,
@@ -186,8 +188,19 @@ pub fn run_bce(graph: &mut OptGraph) {
             continue;
         };
 
+        let loop_mutates_lengths = lp.body.iter().any(|&bb| {
+            graph.blocks[bb.idx()]
+                .insts
+                .iter()
+                .any(|inst| op_effects(&inst.op).intersects(Effects::LENGTHS))
+        });
+
         let bound_base = unwrap_alias(bound, &def_map, graph);
-        let bound_len_obj = resolve_len_obj(bound, &def_map, graph);
+        let bound_len_obj = if loop_mutates_lengths {
+            None
+        } else {
+            resolve_len_obj(bound, &def_map, graph)
+        };
         let bound_non_neg = is_non_neg_bound(bound, &const_i32, &def_map, graph);
 
         // Eliminate dominated `CheckBounds { idx: iv.phi_id, len: bound }` inside the loop body,

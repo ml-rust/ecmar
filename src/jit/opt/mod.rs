@@ -498,6 +498,20 @@ pub enum Op {
     ConstBoxed(u64),
     /// Entry value of a bytecode register (parameter or initial `undefined`).
     Param(u16),
+    /// Loads a boxed bytecode register directly from `ctx.regs[reg]` (OSR / handler entry).
+    LoadReg {
+        /// Bytecode register index.
+        reg: u16,
+    },
+    /// General bytecode operation executed via `JitHelpers::exec_single_op`.
+    BytecodeOp {
+        /// Bytecode PC to execute.
+        pc: u32,
+        /// Optional destination register written by `exec_single_op`.
+        dst: Option<u16>,
+        /// Snapshot of all live registers at `pc` flushed before the helper call.
+        frame: u32,
+    },
     /// Constant string loaded from `proto.constants[const_idx]` via `JitHelpers::load_const_str`.
     LoadConstStr {
         /// Constant table index in the caller prototype.
@@ -953,6 +967,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::ConstBoxed(_)
         | Op::LoadConstStr { .. }
         | Op::Param(_)
+        | Op::LoadReg { .. }
         | Op::This
         | Op::CheckInt { .. }
         | Op::CheckNumber { .. }
@@ -1013,7 +1028,8 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
-        | Op::GenericCall { .. } => Effects::ALL,
+        | Op::GenericCall { .. }
+        | Op::BytecodeOp { .. } => Effects::ALL,
     }
 }
 
@@ -1028,12 +1044,10 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         }
         Op::LoadElement { .. } | Op::LoadSeqElement { .. } => Effects::ELEMENTS | Effects::LENGTHS,
         Op::CheckNotHole { .. } => Effects::ELEMENTS,
-        Op::ArrayLen { .. }
-        | Op::ArrayDataPtr { .. }
-        | Op::TypedArrayLen { .. }
-        | Op::TypedArrayDataPtr { .. }
-        | Op::LoadSeqLen { .. }
-        | Op::LoadSeqDataPtr { .. } => Effects::LENGTHS,
+        Op::ArrayLen { .. } | Op::TypedArrayLen { .. } | Op::LoadSeqLen { .. } => Effects::LENGTHS,
+        Op::ArrayDataPtr { .. } | Op::TypedArrayDataPtr { .. } | Op::LoadSeqDataPtr { .. } => {
+            Effects::LENGTHS | Effects::MAY_GC
+        }
         Op::CheckDenseArray { .. }
         | Op::CheckTypedArray { .. }
         | Op::CheckSeq { .. }
@@ -1048,7 +1062,9 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
-        | Op::GenericCall { .. } => Effects::ALL,
+        | Op::GenericCall { .. }
+        | Op::BytecodeOp { .. }
+        | Op::LoadReg { .. } => Effects::ALL,
         Op::ConstI32(_)
         | Op::ConstF64(_)
         | Op::ConstBool(_)
@@ -1103,6 +1119,8 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::ConstBoxed(_)
         | Op::LoadConstStr { .. }
         | Op::Param(_)
+        | Op::LoadReg { .. }
+        | Op::BytecodeOp { .. }
         | Op::This
         | Op::CheckValidityCell { .. }
         | Op::CheckIterationIntact { .. }
@@ -1227,6 +1245,8 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::ConstBoxed(_)
         | Op::LoadConstStr { .. }
         | Op::Param(_)
+        | Op::LoadReg { .. }
+        | Op::BytecodeOp { .. }
         | Op::This
         | Op::CheckValidityCell { .. }
         | Op::CheckIterationIntact { .. }
@@ -1449,6 +1469,10 @@ pub struct OptGraph {
     pub next_val: u32,
     /// Entry block ID.
     pub entry: BlockId,
+    /// Optional OSR entry bytecode PC when compiling an on-stack-replacement entry.
+    pub osr_entry: Option<u32>,
+    /// Optional destination register indexed by bytecode PC (for unspecialized fallback lowering).
+    pub pc_dst: Vec<Option<u16>>,
 }
 
 impl OptGraph {
@@ -1463,6 +1487,8 @@ impl OptGraph {
             deopted_pcs,
             next_val: 0,
             entry: BlockId(0),
+            osr_entry: None,
+            pc_dst: Vec::new(),
         }
     }
 
@@ -1849,28 +1875,35 @@ pub fn optimize(graph: &mut OptGraph) {
     escape::run_escape(graph);
 }
 
+/// Reason why [`try_build_ir`] declined to compile a function through the typed SSA pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptRefusalReason {
+    /// Function bytecode exceeds `MAX_OPT_CODE_LEN`.
+    CodeTooLarge,
+    /// Function register count exceeds `MAX_OPT_REGS`.
+    TooManyRegs,
+    /// Lowering to Cranelift IR failed.
+    LowerFailed,
+}
+
 /// Attempts to compile `proto` through the typed SSA optimiser pipeline (`build` →
 /// `optimize` → `lower_to_cranelift`).
-///
-/// Returns `Some(deopt_sites)` on success, or `None` if `proto` uses unsupported features
-/// or any pass/lowering declines (allowing the caller to fall back cleanly to the legacy
-/// Cranelift IR builder).
 #[allow(clippy::too_many_arguments)]
 pub fn try_build_ir<'a>(
     builder: &mut cranelift_frontend::FunctionBuilder<'_>,
     proto_id: u32,
     proto: &'a crate::bytecode::FunctionProto,
-    deopted_pcs: &crate::fxhash::FxHashSet<u32>,
+    deopted: &crate::fxhash::FxHashSet<u32>,
+    osr_entry: Option<u32>,
     ptr_ty: cranelift_codegen::ir::types::Type,
     call_conv: cranelift_codegen::isa::CallConv,
     has_fuel_limit: bool,
-    lookup_callee: &'a dyn Fn(u32) -> Option<crate::jit::cranelift::ProtoView<'a>>,
-) -> Option<Vec<crate::jit::cranelift::DeoptSite>> {
-    if !build::supports_proto_with_lookup(proto, lookup_callee) {
-        return None;
-    }
-    let deopted: HashSet<u32> = deopted_pcs.iter().copied().collect();
-    let mut graph = build::build_graph_with_lookup(proto_id, proto, deopted, lookup_callee)?;
+    lookup_callee: &dyn Fn(u32) -> Option<crate::jit::cranelift::ProtoView<'a>>,
+) -> Result<Vec<crate::jit::cranelift::DeoptSite>, OptRefusalReason> {
+    let deopted_set: HashSet<u32> = deopted.iter().copied().collect();
+    let mut graph =
+        build::build_graph_with_lookup(proto_id, proto, deopted_set, osr_entry, lookup_callee)?;
     optimize(&mut graph);
     lower::lower_to_cranelift(builder, &graph, ptr_ty, call_conv, has_fuel_limit)
+        .ok_or(OptRefusalReason::LowerFailed)
 }

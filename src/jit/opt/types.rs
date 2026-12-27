@@ -140,6 +140,7 @@ fn infer_inst(
         Op::ConstUndef => (None, Repr::Boxed, Facts::undef()),
         Op::ConstNull => (None, Repr::Boxed, Facts::null()),
         Op::LoadConstStr { .. } => (None, Repr::Boxed, Facts::string()),
+        Op::BytecodeOp { .. } | Op::LoadReg { .. } => (None, Repr::Boxed, Facts::unknown()),
         Op::ArithI32Wrap { .. } | Op::BitI32 { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::ArithI32 { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::ArithF64 { .. } => (None, Repr::F64, Facts::number()),
@@ -335,14 +336,22 @@ fn insert_boundary_conversions(
                         id
                     }
                     (Repr::Boxed, Repr::I32) if can_speculate => {
-                        let frame = frame_opt.unwrap_or_else(|| {
-                            graph.add_frame(FrameState {
-                                proto_id: graph.proto_id,
-                                pc,
-                                live_regs: Vec::new(),
-                                caller: None,
+                        let frame = frame_opt
+                            .or_else(|| {
+                                graph
+                                    .frames
+                                    .iter()
+                                    .rposition(|f| f.pc == pc && !f.live_regs.is_empty())
+                                    .map(|i| i as u32)
                             })
-                        });
+                            .unwrap_or_else(|| {
+                                graph.add_frame(FrameState {
+                                    proto_id: graph.proto_id,
+                                    pc,
+                                    live_regs: Vec::new(),
+                                    caller: None,
+                                })
+                            });
                         let chk = graph.fresh_val();
                         out.push(Inst {
                             id: chk,
@@ -363,14 +372,22 @@ fn insert_boundary_conversions(
                         unb
                     }
                     (Repr::Boxed, Repr::F64) if can_speculate => {
-                        let frame = frame_opt.unwrap_or_else(|| {
-                            graph.add_frame(FrameState {
-                                proto_id: graph.proto_id,
-                                pc,
-                                live_regs: Vec::new(),
-                                caller: None,
+                        let frame = frame_opt
+                            .or_else(|| {
+                                graph
+                                    .frames
+                                    .iter()
+                                    .rposition(|f| f.pc == pc && !f.live_regs.is_empty())
+                                    .map(|i| i as u32)
                             })
-                        });
+                            .unwrap_or_else(|| {
+                                graph.add_frame(FrameState {
+                                    proto_id: graph.proto_id,
+                                    pc,
+                                    live_regs: Vec::new(),
+                                    caller: None,
+                                })
+                            });
                         let chk = graph.fresh_val();
                         out.push(Inst {
                             id: chk,

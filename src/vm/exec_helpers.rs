@@ -4924,6 +4924,7 @@ impl Vm {
             evicted_in_cleanup_epoch: None,
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
+            deopted_pcs: crate::fxhash::FxHashSet::default(),
         });
         let first_refusal_without_code =
             entry.compiled.is_none() && entry.no_room_cleanup_epoch.is_none();
@@ -5192,6 +5193,25 @@ impl Vm {
             .stats
             .jit_inline_refused_poly_cap
             .saturating_add(u64::from(s.refused_poly_cap));
+        self.record_opt_refusal(s.opt_refusal);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn record_opt_refusal(&mut self, reason: Option<crate::jit::opt::OptRefusalReason>) {
+        match reason {
+            Some(crate::jit::opt::OptRefusalReason::CodeTooLarge) => {
+                self.stats.opt_refused_code_len = self.stats.opt_refused_code_len.saturating_add(1);
+            }
+            Some(crate::jit::opt::OptRefusalReason::TooManyRegs) => {
+                self.stats.opt_refused_reg_count =
+                    self.stats.opt_refused_reg_count.saturating_add(1);
+            }
+            Some(crate::jit::opt::OptRefusalReason::LowerFailed) => {
+                self.stats.opt_refused_other = self.stats.opt_refused_other.saturating_add(1);
+            }
+            None => {}
+        }
     }
 
     #[cfg(feature = "jit")]
@@ -5303,6 +5323,12 @@ impl Vm {
             id
         };
         let job_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deopted_pcs = self
+            .jit_table
+            .get(main_pid as usize)
+            .and_then(Option::as_ref)
+            .map(|e| e.deopted_pcs.clone())
+            .unwrap_or_default();
         let job = crate::jit::bg::BgCompileJob {
             realm_id: self.realm_id,
             cancel: std::sync::Arc::clone(&self.bg_cancel),
@@ -5318,6 +5344,7 @@ impl Vm {
             main_live_proto_ics_len,
             callees,
             extra_boxed: extra_boxed.into_boxed_slice(),
+            deopted_pcs,
             scalar_repl_guard: self.scalar_repl_guard(),
             string_proto_guard: self
                 .string_proto_cell()
@@ -5587,6 +5614,7 @@ impl Vm {
                     self.stats.jit_tier1_compiles += 1;
                 }
             } else {
+                self.record_opt_refusal(res.inline_stats.opt_refusal);
                 self.stats.jit_compile_failures += 1;
                 self.stats.jit_bg_discard_unsupported += 1;
                 self.stats.jit_bg_discarded += 1;
@@ -5673,6 +5701,7 @@ impl Vm {
                                 evicted_in_cleanup_epoch: None,
                                 no_room_cleanup_epoch: None,
                                 baseline_unsupported: false,
+                                deopted_pcs: crate::fxhash::FxHashSet::default(),
                             });
                             if self.jit_stats_enabled
                                 && let Some(new_bytes) = installed_bytes
@@ -6099,12 +6128,19 @@ impl Vm {
                         let Some(proto) = self.protos.get(proto_id as usize) else {
                             return OsrOutcome::Skip;
                         };
+                        let empty_deopted = crate::fxhash::FxHashSet::default();
+                        let deopted_pcs = self
+                            .jit_table
+                            .get(proto_id as usize)
+                            .and_then(Option::as_ref)
+                            .map_or(&empty_deopted, |e| &e.deopted_pcs);
                         let t0 = std::time::Instant::now();
                         let outcome = compiler
                             .compile_osr_checked(
                                 proto,
                                 target,
                                 &osr_boxed,
+                                deopted_pcs,
                                 &self.protos,
                                 &scalar_repl_guard,
                                 string_proto_guard.as_ref(),
@@ -6211,20 +6247,29 @@ impl Vm {
                             self.jit_compiler.as_mut(),
                             self.protos.get(proto_id as usize),
                         ) {
-                            (Some(compiler), Some(proto)) => compiler
-                                .compile_osr_checked(
-                                    proto,
-                                    target,
-                                    &osr_boxed,
-                                    &self.protos,
-                                    &scalar_repl_guard,
-                                    string_proto_guard.as_ref(),
-                                    virtual_alloc_clean,
-                                    self.fuel != u64::MAX,
-                                    true,
-                                    Some(&mut self.code_arena),
-                                )
-                                .map(std::sync::Arc::new),
+                            (Some(compiler), Some(proto)) => {
+                                let empty_deopted = crate::fxhash::FxHashSet::default();
+                                let deopted_pcs = self
+                                    .jit_table
+                                    .get(proto_id as usize)
+                                    .and_then(Option::as_ref)
+                                    .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                                compiler
+                                    .compile_osr_checked(
+                                        proto,
+                                        target,
+                                        &osr_boxed,
+                                        deopted_pcs,
+                                        &self.protos,
+                                        &scalar_repl_guard,
+                                        string_proto_guard.as_ref(),
+                                        virtual_alloc_clean,
+                                        self.fuel != u64::MAX,
+                                        true,
+                                        Some(&mut self.code_arena),
+                                    )
+                                    .map(std::sync::Arc::new)
+                            }
                             _ => crate::jit::CompileOutcome::Unsupported,
                         };
                         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -6325,20 +6370,29 @@ impl Vm {
                             self.jit_compiler.as_mut(),
                             self.protos.get(proto_id as usize),
                         ) {
-                            (Some(compiler), Some(proto)) => compiler
-                                .compile_osr_checked(
-                                    proto,
-                                    target,
-                                    &osr_boxed,
-                                    &self.protos,
-                                    &scalar_repl_guard,
-                                    string_proto_guard.as_ref(),
-                                    virtual_alloc_clean,
-                                    self.fuel != u64::MAX,
-                                    optimize,
-                                    Some(&mut self.code_arena),
-                                )
-                                .map(std::sync::Arc::new),
+                            (Some(compiler), Some(proto)) => {
+                                let empty_deopted = crate::fxhash::FxHashSet::default();
+                                let deopted_pcs = self
+                                    .jit_table
+                                    .get(proto_id as usize)
+                                    .and_then(Option::as_ref)
+                                    .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                                compiler
+                                    .compile_osr_checked(
+                                        proto,
+                                        target,
+                                        &osr_boxed,
+                                        deopted_pcs,
+                                        &self.protos,
+                                        &scalar_repl_guard,
+                                        string_proto_guard.as_ref(),
+                                        virtual_alloc_clean,
+                                        self.fuel != u64::MAX,
+                                        optimize,
+                                        Some(&mut self.code_arena),
+                                    )
+                                    .map(std::sync::Arc::new)
+                            }
                             _ => crate::jit::CompileOutcome::Unsupported,
                         };
                         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -6639,12 +6693,19 @@ impl Vm {
                         let Some(proto) = self.protos.get(proto_id as usize) else {
                             return OsrOutcome::Skip;
                         };
+                        let empty_deopted = crate::fxhash::FxHashSet::default();
+                        let deopted_pcs = self
+                            .jit_table
+                            .get(proto_id as usize)
+                            .and_then(Option::as_ref)
+                            .map_or(&empty_deopted, |e| &e.deopted_pcs);
                         let t0 = std::time::Instant::now();
                         let outcome = compiler
                             .compile_osr_checked(
                                 proto,
                                 target,
                                 &osr_boxed,
+                                deopted_pcs,
                                 &self.protos,
                                 &scalar_repl_guard,
                                 string_proto_guard.as_ref(),
@@ -6749,20 +6810,29 @@ impl Vm {
                             self.jit_compiler.as_mut(),
                             self.protos.get(proto_id as usize),
                         ) {
-                            (Some(compiler), Some(proto)) => compiler
-                                .compile_osr_checked(
-                                    proto,
-                                    target,
-                                    &osr_boxed,
-                                    &self.protos,
-                                    &scalar_repl_guard,
-                                    string_proto_guard.as_ref(),
-                                    virtual_alloc_clean,
-                                    self.fuel != u64::MAX,
-                                    true,
-                                    Some(&mut self.code_arena),
-                                )
-                                .map(std::sync::Arc::new),
+                            (Some(compiler), Some(proto)) => {
+                                let empty_deopted = crate::fxhash::FxHashSet::default();
+                                let deopted_pcs = self
+                                    .jit_table
+                                    .get(proto_id as usize)
+                                    .and_then(Option::as_ref)
+                                    .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                                compiler
+                                    .compile_osr_checked(
+                                        proto,
+                                        target,
+                                        &osr_boxed,
+                                        deopted_pcs,
+                                        &self.protos,
+                                        &scalar_repl_guard,
+                                        string_proto_guard.as_ref(),
+                                        virtual_alloc_clean,
+                                        self.fuel != u64::MAX,
+                                        true,
+                                        Some(&mut self.code_arena),
+                                    )
+                                    .map(std::sync::Arc::new)
+                            }
                             _ => crate::jit::CompileOutcome::Unsupported,
                         };
                         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -6853,20 +6923,29 @@ impl Vm {
                             self.jit_compiler.as_mut(),
                             self.protos.get(proto_id as usize),
                         ) {
-                            (Some(compiler), Some(proto)) => compiler
-                                .compile_osr_checked(
-                                    proto,
-                                    target,
-                                    &osr_boxed,
-                                    &self.protos,
-                                    &scalar_repl_guard,
-                                    string_proto_guard.as_ref(),
-                                    virtual_alloc_clean,
-                                    self.fuel != u64::MAX,
-                                    optimize,
-                                    Some(&mut self.code_arena),
-                                )
-                                .map(std::sync::Arc::new),
+                            (Some(compiler), Some(proto)) => {
+                                let empty_deopted = crate::fxhash::FxHashSet::default();
+                                let deopted_pcs = self
+                                    .jit_table
+                                    .get(proto_id as usize)
+                                    .and_then(Option::as_ref)
+                                    .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                                compiler
+                                    .compile_osr_checked(
+                                        proto,
+                                        target,
+                                        &osr_boxed,
+                                        deopted_pcs,
+                                        &self.protos,
+                                        &scalar_repl_guard,
+                                        string_proto_guard.as_ref(),
+                                        virtual_alloc_clean,
+                                        self.fuel != u64::MAX,
+                                        optimize,
+                                        Some(&mut self.code_arena),
+                                    )
+                                    .map(std::sync::Arc::new)
+                            }
                             _ => crate::jit::CompileOutcome::Unsupported,
                         };
                         let fg_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -7450,6 +7529,7 @@ impl Vm {
                         evicted_in_cleanup_epoch: None,
                         no_room_cleanup_epoch: None,
                         baseline_unsupported: true,
+                        deopted_pcs: crate::fxhash::FxHashSet::default(),
                     });
                     entry.baseline_unsupported = true;
                 }
@@ -7476,9 +7556,18 @@ impl Vm {
             self.jit_table.resize_with(idx + 1, || None);
         }
         if let Some(slot) = self.jit_table.get_mut(idx) {
-            let (prev_deopt, prev_recompile, prev_evict) = slot.as_ref().map_or((0, 0, 0), |e| {
-                (e.deopt_count, e.recompile_count, e.eviction_count)
-            });
+            let (prev_deopt, prev_recompile, prev_evict, prev_deopted_pcs) =
+                slot.as_mut().map_or_else(
+                    || (0, 0, 0, crate::fxhash::FxHashSet::default()),
+                    |e| {
+                        (
+                            e.deopt_count,
+                            e.recompile_count,
+                            e.eviction_count,
+                            std::mem::take(&mut e.deopted_pcs),
+                        )
+                    },
+                );
             if let Some(old) = slot.as_mut() {
                 Self::cancel_entry_bg_job(&mut old.bg_cancel);
             }
@@ -7499,6 +7588,7 @@ impl Vm {
                 evicted_in_cleanup_epoch: None,
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: false,
+                deopted_pcs: prev_deopted_pcs,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -7667,19 +7757,28 @@ impl Vm {
             self.ensure_proto_const_strs(proto_id);
             let t0 = std::time::Instant::now();
             let outcome = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
-                (Some(compiler), Some(proto)) => compiler
-                    .compile_with_boxed_checked(
-                        proto,
-                        &extra_boxed,
-                        &self.protos,
-                        &scalar_repl_guard,
-                        string_proto_guard.as_ref(),
-                        virtual_alloc_clean,
-                        self.fuel != u64::MAX,
-                        optimize,
-                        Some(&mut self.code_arena),
-                    )
-                    .map(std::sync::Arc::new),
+                (Some(compiler), Some(proto)) => {
+                    let empty_deopted = crate::fxhash::FxHashSet::default();
+                    let deopted_pcs = self
+                        .jit_table
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                    compiler
+                        .compile_with_boxed_checked(
+                            proto,
+                            &extra_boxed,
+                            deopted_pcs,
+                            &self.protos,
+                            &scalar_repl_guard,
+                            string_proto_guard.as_ref(),
+                            virtual_alloc_clean,
+                            self.fuel != u64::MAX,
+                            optimize,
+                            Some(&mut self.code_arena),
+                        )
+                        .map(std::sync::Arc::new)
+                }
                 _ => crate::jit::CompileOutcome::Unsupported,
             };
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -7725,6 +7824,11 @@ impl Vm {
                     return;
                 }
                 crate::jit::CompileOutcome::Unsupported => {
+                    let refusal = self
+                        .jit_compiler
+                        .as_ref()
+                        .and_then(|c| c.last_inline_stats().opt_refusal);
+                    self.record_opt_refusal(refusal);
                     self.stats.jit_compile_failures += 1;
                     None
                 }
@@ -7815,10 +7919,17 @@ impl Vm {
         };
         let optimize = false;
         let t0 = std::time::Instant::now();
+        let empty_deopted = crate::fxhash::FxHashSet::default();
+        let deopted_pcs = self
+            .jit_table
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map_or(&empty_deopted, |e| &e.deopted_pcs);
         let outcome = compiler
             .compile_with_boxed_checked(
                 proto,
                 &extra_boxed,
+                deopted_pcs,
                 &self.protos,
                 &scalar_repl_guard,
                 string_proto_guard.as_ref(),
@@ -7861,6 +7972,11 @@ impl Vm {
                 return;
             }
             crate::jit::CompileOutcome::Unsupported => {
+                let refusal = self
+                    .jit_compiler
+                    .as_ref()
+                    .and_then(|c| c.last_inline_stats().opt_refusal);
+                self.record_opt_refusal(refusal);
                 self.stats.jit_compile_failures += 1;
                 None
             }
@@ -7871,15 +7987,24 @@ impl Vm {
         }
         let last_used_epoch = if compiled_ok { self.code_age_epoch } else { 0 };
         if let Some(slot) = self.jit_table.get_mut(idx) {
-            let (prev_deopt, prev_recompile, prev_baseline_unsupported, prev_evict) =
-                slot.as_ref().map_or((0, 0, false, 0), |e| {
+            let (
+                prev_deopt,
+                prev_recompile,
+                prev_baseline_unsupported,
+                prev_evict,
+                prev_deopted_pcs,
+            ) = slot.as_mut().map_or_else(
+                || (0, 0, false, 0, crate::fxhash::FxHashSet::default()),
+                |e| {
                     (
                         e.deopt_count,
                         e.recompile_count,
                         e.baseline_unsupported,
                         e.eviction_count,
+                        std::mem::take(&mut e.deopted_pcs),
                     )
-                });
+                },
+            );
             if let Some(old) = slot.as_mut() {
                 Self::cancel_entry_bg_job(&mut old.bg_cancel);
             }
@@ -7904,6 +8029,7 @@ impl Vm {
                 evicted_in_cleanup_epoch: None,
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: prev_baseline_unsupported,
+                deopted_pcs: prev_deopted_pcs,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -8857,6 +8983,7 @@ impl Vm {
         if entry_tier != JitCodeTier::Baseline {
             let mut disable_direct = false;
             if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
+                entry.deopted_pcs.insert(effective_pc);
                 entry.deopt_count = entry.deopt_count.saturating_add(1);
                 if entry.deopt_count >= MAX_JIT_DEOPTS {
                     entry.disabled = true;
@@ -12624,6 +12751,7 @@ mod jit_deopt_tests {
                 main_live_proto_ics_len: 0,
                 callees: crate::fxhash::FxHashMap::default(),
                 extra_boxed: Box::new([]),
+                deopted_pcs: crate::fxhash::FxHashSet::default(),
                 scalar_repl_guard: realm.vm().scalar_repl_guard(),
                 string_proto_guard: None,
                 ic_epoch: 0,
@@ -13167,6 +13295,7 @@ mod code_cache_limit_tests {
             evicted_in_cleanup_epoch: None,
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
+            deopted_pcs: crate::fxhash::FxHashSet::default(),
         });
         entry.bg_pending = true;
         realm.vm_mut().pending_bg_jobs.insert(key.clone());
@@ -13801,6 +13930,7 @@ mod code_cache_limit_tests {
                 evicted_in_cleanup_epoch: None,
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: false,
+                deopted_pcs: crate::fxhash::FxHashSet::default(),
             });
             let before = vm.stats.jit_compile_failures;
             for _ in 0..1000 {
@@ -13863,6 +13993,7 @@ mod code_cache_limit_tests {
             evicted_in_cleanup_epoch: None,
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
+            deopted_pcs: crate::fxhash::FxHashSet::default(),
         });
         vm.pending_bg_jobs.insert(key.clone());
         vm.bg_pending_estimates.insert(key.clone(), 1024);

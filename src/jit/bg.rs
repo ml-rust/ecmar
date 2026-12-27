@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::bytecode::FunctionProto;
 use crate::jit::cranelift::{DeoptSite, JitCompiler, ProtoView};
@@ -84,6 +84,8 @@ pub struct BgCompileJob {
     pub callees: FxHashMap<u32, (FunctionProto, u32, usize, usize)>,
     /// Extra boxed local registers (e.g. lazily captured or active frame-boxed locals).
     pub extra_boxed: Box<[u16]>,
+    /// Bytecode PCs that have previously deoptimized out of compiled code for this function.
+    pub deopted_pcs: FxHashSet<u32>,
     /// Owning VM's `scalar_repl_cell` snapshot for `emit_virtual_alloc` / inline object alloc.
     pub scalar_repl_guard: ValidityCellGuard,
     /// Owning VM's `String.prototype` validity cell snapshot for `charCodeAt` intrinsic.
@@ -338,6 +340,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             caller_proto_id,
             entry_pc,
             &job.extra_boxed,
+            &job.deopted_pcs,
             &lookup,
             &job.scalar_repl_guard,
             job.string_proto_guard.as_ref(),

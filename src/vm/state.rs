@@ -611,6 +611,12 @@ pub struct JitDetailStatsSnapshot {
     pub opt_runs: u64,
     /// Number of runs executed in legacy Tier-2 code.
     pub legacy_tier2_runs: u64,
+    /// Number of functions refused by the typed SSA optimiser due to code length.
+    pub opt_refused_code_len: u64,
+    /// Number of functions refused by the typed SSA optimiser due to register count.
+    pub opt_refused_reg_count: u64,
+    /// Number of functions refused by the typed SSA optimiser for other reasons.
+    pub opt_refused_other: u64,
 }
 
 impl JitDetailStatsSnapshot {
@@ -785,6 +791,11 @@ impl JitDetailStatsSnapshot {
             self.legacy_tier2_compile_us as f64 / 1_000.0,
             self.opt_runs,
             self.legacy_tier2_runs,
+        );
+        let _ = writeln!(
+            out,
+            "jit_opt_refused: code_len={} reg_count={} other={}",
+            self.opt_refused_code_len, self.opt_refused_reg_count, self.opt_refused_other,
         );
         out
     }
@@ -1147,6 +1158,12 @@ pub struct VmStats {
     pub legacy_tier2_runs: u64,
     /// Number of deoptimization exits taken from SSA-optimised compiled code.
     pub opt_deopts: u64,
+    /// Number of functions refused by the typed SSA optimiser due to code length.
+    pub opt_refused_code_len: u64,
+    /// Number of functions refused by the typed SSA optimiser due to register count.
+    pub opt_refused_reg_count: u64,
+    /// Number of functions refused by the typed SSA optimiser for other reasons.
+    pub opt_refused_other: u64,
     /// Number of successful Sparkplug-style baseline JIT compilations.
     pub jit_baseline_compiles: u64,
     /// Number of functions skipped by the baseline JIT profitability gate.
@@ -2355,7 +2372,7 @@ pub(crate) const MAX_JIT_DEOPTS: u8 = 3;
 
 /// Maximum number of dynamic `ic_epoch`-triggered JIT recompilations per entry.
 #[cfg(feature = "jit")]
-pub(crate) const MAX_JIT_RECOMPILES: u8 = 2;
+pub(crate) const MAX_JIT_RECOMPILES: u8 = 3;
 
 /// Maximum combined number of entries across `osr_unboxed_cache` and `osr_boxed_cache`.
 #[cfg(feature = "jit")]
@@ -2408,6 +2425,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) no_room_cleanup_epoch: Option<u64>,
     /// `true` if Baseline compilation returned `Unsupported` for this function.
     pub(crate) baseline_unsupported: bool,
+    /// Bytecode PCs that have previously deoptimized out of compiled code for this entry.
+    pub(crate) deopted_pcs: FxHashSet<u32>,
 }
 
 /// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
@@ -10733,6 +10752,9 @@ impl Vm {
             snap.legacy_tier2_compile_us = self.stats.legacy_tier2_compile_us;
             snap.opt_runs = self.stats.opt_runs;
             snap.legacy_tier2_runs = self.stats.legacy_tier2_runs;
+            snap.opt_refused_code_len = self.stats.opt_refused_code_len;
+            snap.opt_refused_reg_count = self.stats.opt_refused_reg_count;
+            snap.opt_refused_other = self.stats.opt_refused_other;
             Some(snap)
         }
         #[cfg(not(feature = "jit"))]
