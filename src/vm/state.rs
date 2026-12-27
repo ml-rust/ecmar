@@ -1111,6 +1111,10 @@ pub struct VmStats {
     pub jit_tier1_compiles: u64,
     /// Number of successful Tier-2 (optimized) JIT compilations.
     pub jit_tier2_compiles: u64,
+    /// Number of functions compiled through the typed SSA optimising compiler (`src/jit/opt`).
+    pub opt_compiles: u64,
+    /// Number of deoptimization exits taken from SSA-optimised compiled code.
+    pub opt_deopts: u64,
     /// Number of successful Sparkplug-style baseline JIT compilations.
     pub jit_baseline_compiles: u64,
     /// Number of functions skipped by the baseline JIT profitability gate.

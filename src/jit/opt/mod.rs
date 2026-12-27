@@ -1,0 +1,1594 @@
+//! Typed SSA optimising compiler graph between register bytecode and Cranelift IR.
+//!
+//! # Architecture
+//!
+//! The optimiser replaces per-opcode translation (where fast and slow paths rejoin after
+//! every bytecode instruction, discarding all proven type and layout facts) with a typed
+//! SSA graph where guards are explicit operations that exit to cold deoptimization blocks.
+//!
+//! ## SSA Graph
+//!
+//! An [`OptGraph`] owns a vector of basic [`Block`]s identified by [`BlockId`], a table of
+//! [`FrameState`] snapshots referenced by deopt-capable instructions, and a monotonic
+//! [`ValId`] allocator. Each [`Block`] contains:
+//!
+//! - `preds`: predecessor [`BlockId`]s in the CFG.
+//! - `phis`: SSA [`Phi`] nodes joining register values from predecessors.
+//! - `insts`: sequential [`Inst`] nodes, each producing a [`ValId`] with a [`Repr`] and [`Facts`].
+//! - `term`: a single [`Terminator`] (`Jump`, `Branch`, `Return`, `Deopt`, or `Unreachable`).
+//!
+//! ## Representations and Facts
+//!
+//! Every SSA value carries:
+//!
+//! - A machine [`Repr`] (`I32`, `U32`, `F64`, `Bool`, or `Boxed`).
+//! - Semantic [`Facts`]: static [`ValueType`], optional hidden-class shape ID, optional
+//!   monomorphic callee `proto_id`, dense-array flag, optional [`TaKind`], and optional
+//!   closed integer range `(min, max)`.
+//!
+//! ## Separate Check Operations and Deopt Exits
+//!
+//! Guards (`CheckInt`, `CheckNumber`, `CheckBool`, `CheckShape`, `CheckDenseArray`,
+//! `CheckTypedArray`, `CheckBounds`, `CheckCallee`, `CheckValidityCell`, `CheckNotHole`)
+//! do **not** rejoin the fast path. On failure they exit to a cold deoptimization stub
+//! using the attached [`FrameState`] (`pc`, `live_regs`, and optional inlined `caller`
+//! chain). Boxing happens only inside the cold exit path, so every proven fact remains
+//! valid for all code dominated by the check until an instruction whose [`Effects`]
+//! invalidates it.
+//!
+//! To prevent compile–deopt loops, [`OptGraph::deopted_pcs`] records bytecode PCs that
+//! have already triggered a deoptimization exit. At those PCs the type pass keeps a boxed
+//! joining fallback path instead of emitting a speculating check.
+//!
+//! ## Single "Can Change" Table ([`Effects`])
+//!
+//! Every [`Op`] has an explicit entry in [`op_effects`], returning an [`Effects`] bitmask
+//! (`SHAPES`, `ELEMENTS`, `LENGTHS`, `GLOBALS`, `CALLS_JS`, `MAY_GC`, or `ALL`). Any
+//! generic or unrecognised operation returns [`Effects::ALL`]. GVN, LICM, BCE, and
+//! escape analysis all consult only [`op_effects`] and [`op_reads_effects`].
+//!
+//! ## Pass Pipeline
+//!
+//! 1. **build** ([`build`]): bytecode → SSA graph with CFG, liveness-driven phis,
+//!    [`FrameState`] snapshots, and `(a op b) | 0` wrapping `i32` recognition.
+//! 2. **types** ([`types`]): forward fixed-point type/representation inference and
+//!    boundary check/unbox/box insertion (respecting `deopted_pcs`).
+//! 3. **gvn** ([`gvn`]): dominator-tree value numbering and redundant check/load
+//!    elimination invalidated by [`Effects`].
+//! 4. **licm** ([`licm`]): loop-invariant check and load hoisting into preheaders.
+//! 5. **bce** ([`bce`]): induction-variable detection and `CheckBounds` / overflow
+//!    elimination.
+//! 6. **escape** ([`escape`]): escape analysis and scalar-replacement scaffold for
+//!    non-escaping allocations.
+//! 7. **lower** ([`lower`]): SSA graph → Cranelift IR.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::{BitAnd, BitOr, BitOrAssign};
+
+pub mod bce;
+pub mod build;
+pub mod escape;
+pub mod gvn;
+pub mod licm;
+pub mod lower;
+pub mod types;
+
+/// Basic block identifier inside an [`OptGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockId(pub u32);
+
+impl BlockId {
+    /// Returns the block index as a `usize`.
+    #[inline]
+    pub fn idx(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// SSA value identifier inside an [`OptGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ValId(pub u32);
+
+/// Machine-level representation assigned to an SSA value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Repr {
+    /// Unboxed signed 32-bit integer.
+    I32,
+    /// Unboxed unsigned 32-bit integer.
+    U32,
+    /// Unboxed IEEE-754 64-bit float.
+    F64,
+    /// Unboxed boolean (`0` or `1`).
+    Bool,
+    /// NaN-boxed `JsValue` (64-bit).
+    Boxed,
+}
+
+impl Repr {
+    /// Lattice join of two representations.
+    #[inline]
+    pub fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Self::I32, Self::F64) | (Self::F64, Self::I32) => Self::F64,
+            (Self::U32, Self::F64) | (Self::F64, Self::U32) => Self::F64,
+            (Self::I32, Self::U32) | (Self::U32, Self::I32) => Self::F64,
+            _ => Self::Boxed,
+        }
+    }
+}
+
+/// Semantic JavaScript value type inferred for an SSA value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValueType {
+    /// Unknown or mixed type.
+    Unknown,
+    /// `undefined`.
+    Undef,
+    /// `null`.
+    Null,
+    /// `boolean`.
+    Bool,
+    /// Signed 32-bit integer.
+    Int32,
+    /// IEEE-754 number (int32 or f64).
+    Number,
+    /// JS string.
+    String,
+    /// Ordinary JS object.
+    Object,
+    /// JS `Array`.
+    Array,
+    /// JS `TypedArray`.
+    TypedArray,
+    /// JS function / closure.
+    Function,
+}
+
+impl ValueType {
+    /// Lattice join of two semantic value types.
+    #[inline]
+    pub fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Self::Int32, Self::Number) | (Self::Number, Self::Int32) => Self::Number,
+            (Self::Array, Self::Object) | (Self::Object, Self::Array) => Self::Object,
+            (Self::TypedArray, Self::Object) | (Self::Object, Self::TypedArray) => Self::Object,
+            (Self::Function, Self::Object) | (Self::Object, Self::Function) => Self::Object,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// TypedArray element kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaKind {
+    /// `Int8Array`
+    I8,
+    /// `Uint8Array`
+    U8,
+    /// `Uint8ClampedArray`
+    U8C,
+    /// `Int16Array`
+    I16,
+    /// `Uint16Array`
+    U16,
+    /// `Int32Array`
+    I32,
+    /// `Uint32Array`
+    U32,
+    /// `Float32Array`
+    F32,
+    /// `Float64Array`
+    F64,
+}
+
+/// Proven semantic facts attached to an SSA value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facts {
+    /// Inferred JS value type.
+    pub ty: ValueType,
+    /// Proven hidden-class shape ID, if known.
+    pub shape: Option<u32>,
+    /// Proven monomorphic callee prototype ID, if known.
+    pub callee_proto: Option<u32>,
+    /// True if proven to be a dense ordinary JS array (no holes/getters/sparse storage).
+    pub dense_array: bool,
+    /// Proven `TypedArray` element kind, if known.
+    pub ta_kind: Option<TaKind>,
+    /// Proven closed integer range `(min, max)`, if known.
+    pub range: Option<(i64, i64)>,
+}
+
+impl Default for Facts {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+impl Facts {
+    /// Unknown facts (lattice top).
+    #[inline]
+    pub const fn unknown() -> Self {
+        Self {
+            ty: ValueType::Unknown,
+            shape: None,
+            callee_proto: None,
+            dense_array: false,
+            ta_kind: None,
+            range: None,
+        }
+    }
+
+    /// Exact signed 32-bit integer facts with an optional range.
+    #[inline]
+    pub const fn int32(range: Option<(i64, i64)>) -> Self {
+        Self {
+            ty: ValueType::Int32,
+            shape: None,
+            callee_proto: None,
+            dense_array: false,
+            ta_kind: None,
+            range,
+        }
+    }
+
+    /// General number facts.
+    #[inline]
+    pub const fn number() -> Self {
+        Self {
+            ty: ValueType::Number,
+            shape: None,
+            callee_proto: None,
+            dense_array: false,
+            ta_kind: None,
+            range: None,
+        }
+    }
+
+    /// Boolean facts.
+    #[inline]
+    pub const fn boolean() -> Self {
+        Self {
+            ty: ValueType::Bool,
+            shape: None,
+            callee_proto: None,
+            dense_array: false,
+            ta_kind: None,
+            range: None,
+        }
+    }
+
+    /// `undefined` facts.
+    #[inline]
+    pub const fn undef() -> Self {
+        Self {
+            ty: ValueType::Undef,
+            shape: None,
+            callee_proto: None,
+            dense_array: false,
+            ta_kind: None,
+            range: None,
+        }
+    }
+
+    /// `null` facts.
+    #[inline]
+    pub const fn null() -> Self {
+        Self {
+            ty: ValueType::Null,
+            shape: None,
+            callee_proto: None,
+            dense_array: false,
+            ta_kind: None,
+            range: None,
+        }
+    }
+
+    /// Lattice join of two fact sets.
+    #[inline]
+    pub fn join(&self, other: &Self) -> Self {
+        let range = match (self.range, other.range) {
+            (Some((lo1, hi1)), Some((lo2, hi2))) => Some((lo1.min(lo2), hi1.max(hi2))),
+            _ => None,
+        };
+        Self {
+            ty: self.ty.join(other.ty),
+            shape: if self.shape == other.shape {
+                self.shape
+            } else {
+                None
+            },
+            callee_proto: if self.callee_proto == other.callee_proto {
+                self.callee_proto
+            } else {
+                None
+            },
+            dense_array: self.dense_array && other.dense_array,
+            ta_kind: if self.ta_kind == other.ta_kind {
+                self.ta_kind
+            } else {
+                None
+            },
+            range,
+        }
+    }
+}
+
+/// Bitflag set describing what program state an [`Op`] may mutate or observe.
+///
+/// This is the **single source of truth** used by GVN, LICM, BCE, and escape analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Effects(pub u8);
+
+impl Effects {
+    /// No observable side effects.
+    pub const NONE: Self = Self(0);
+    /// May mutate hidden-class shapes, prototypes, or property attributes.
+    pub const SHAPES: Self = Self(1 << 0);
+    /// May mutate array or typed-array elements.
+    pub const ELEMENTS: Self = Self(1 << 1);
+    /// May mutate array/typed-array lengths or backing storage pointers.
+    pub const LENGTHS: Self = Self(1 << 2);
+    /// May mutate global bindings or global object properties.
+    pub const GLOBALS: Self = Self(1 << 3);
+    /// May execute arbitrary JavaScript (calls, getters, setters, `valueOf`, etc.).
+    pub const CALLS_JS: Self = Self(1 << 4);
+    /// May trigger garbage collection (allocations, calls).
+    pub const MAY_GC: Self = Self(1 << 5);
+    /// Conservative mask: may change everything.
+    pub const ALL: Self = Self(0b0011_1111);
+
+    /// Returns the raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if no effect bits are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` if `self` and `other` share any effect bit.
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns the union of two effect sets.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for Effects {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for Effects {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for Effects {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Comparison operator kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CmpKind {
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `==`
+    Eq,
+    /// `===`
+    StrictEq,
+    /// `!=`
+    Ne,
+    /// `!==`
+    StrictNe,
+}
+
+/// Arithmetic operator kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArithOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Mod,
+    /// Unary `-`
+    Neg,
+}
+
+/// Bitwise operator kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BitOp {
+    /// `&`
+    And,
+    /// `|`
+    Or,
+    /// `^`
+    Xor,
+    /// `<<`
+    Shl,
+    /// `>>`
+    Shr,
+    /// `>>>`
+    UShr,
+    /// Unary `~`
+    Not,
+}
+
+/// Deoptimization frame snapshot attached to a check or speculative instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameState {
+    /// Bytecode PC to resume at in the interpreter on deoptimization.
+    pub pc: u32,
+    /// Live bytecode register mappings `(reg, value)` materialized only in the cold exit.
+    pub live_regs: Vec<(u16, ValId)>,
+    /// Outer caller frame state when inside an inlined callee.
+    pub caller: Option<Box<FrameState>>,
+}
+
+/// Typed SSA operation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    // --- Constants & entry ---
+    /// Immediate signed 32-bit integer constant.
+    ConstI32(i32),
+    /// Immediate IEEE-754 64-bit float constant.
+    ConstF64(f64),
+    /// Immediate boolean constant.
+    ConstBool(bool),
+    /// `undefined` constant.
+    ConstUndef,
+    /// `null` constant.
+    ConstNull,
+    /// Opaque NaN-boxed `JsValue` constant bits.
+    ConstBoxed(u64),
+    /// Entry value of a bytecode register (parameter or initial `undefined`).
+    Param(u16),
+    /// Entry `this` binding.
+    This,
+
+    // --- Separate check operations (exit to cold deopt block on failure) ---
+    /// Guard that `val` is a signed 32-bit integer.
+    CheckInt {
+        /// Value to check.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `val` is a number (int32 or f64).
+    CheckNumber {
+        /// Value to check.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `val` is a boolean.
+    CheckBool {
+        /// Value to check.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `obj` has hidden-class `shape`.
+    CheckShape {
+        /// Object value to check.
+        obj: ValId,
+        /// Expected hidden-class shape ID.
+        shape: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `obj` is a dense ordinary JS array.
+    CheckDenseArray {
+        /// Array value to check.
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `obj` is a `TypedArray` of element kind `kind`.
+    CheckTypedArray {
+        /// TypedArray value to check.
+        obj: ValId,
+        /// Expected element kind.
+        kind: TaKind,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `0 <= idx < len`.
+    CheckBounds {
+        /// Index value.
+        idx: ValId,
+        /// Container length value.
+        len: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `callee` is a closure whose prototype matches `proto_id`.
+    CheckCallee {
+        /// Callee value.
+        callee: ValId,
+        /// Expected function prototype ID.
+        proto_id: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that a validity cell still matches `expected_version`.
+    CheckValidityCell {
+        /// Validity cell identifier.
+        cell_id: u32,
+        /// Expected monotonic version.
+        expected_version: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that a loaded array element is not the array-hole sentinel.
+    CheckNotHole {
+        /// Element value to check.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+
+    // --- Boxing / unboxing / numeric conversions ---
+    /// Unbox a known-int32 `Boxed` value to `I32`.
+    UnboxI32(ValId),
+    /// Unbox a known-number `Boxed` value to `F64`.
+    UnboxF64(ValId),
+    /// Unbox a known-bool `Boxed` value to `Bool`.
+    UnboxBool(ValId),
+    /// Box an `I32` value into a NaN-boxed `JsValue`.
+    BoxI32(ValId),
+    /// Box an `F64` value into a NaN-boxed `JsValue`.
+    BoxF64(ValId),
+    /// Box a `Bool` value into a NaN-boxed `JsValue`.
+    BoxBool(ValId),
+    /// Convert `I32` to `F64`.
+    I32ToF64(ValId),
+    /// Truncate `F64` to signed `I32` (`ToInt32`).
+    F64ToI32(ValId),
+
+    // --- Arithmetic, bitwise, and comparisons ---
+    /// Checked `I32` arithmetic. When `no_overflow` is `false`, overflow or divide-by-zero deopts.
+    ArithI32 {
+        /// Operation kind.
+        op: ArithOp,
+        /// Left operand (or sole operand for `Neg`).
+        lhs: ValId,
+        /// Right operand (`None` for unary `Neg`).
+        rhs: Option<ValId>,
+        /// True when proven not to overflow (e.g. by BCE).
+        no_overflow: bool,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Wrapping 32-bit integer arithmetic (e.g. `(a + b) | 0`), never deopts.
+    ArithI32Wrap {
+        /// Operation kind.
+        op: ArithOp,
+        /// Left operand (or sole operand for `Neg`).
+        lhs: ValId,
+        /// Right operand (`None` for unary `Neg`).
+        rhs: Option<ValId>,
+    },
+    /// IEEE-754 `F64` arithmetic.
+    ArithF64 {
+        /// Operation kind.
+        op: ArithOp,
+        /// Left operand (or sole operand for `Neg`).
+        lhs: ValId,
+        /// Right operand (`None` for unary `Neg`).
+        rhs: Option<ValId>,
+    },
+    /// Bitwise `I32` operation.
+    BitI32 {
+        /// Operation kind.
+        op: BitOp,
+        /// Left operand (or sole operand for `Not`).
+        lhs: ValId,
+        /// Right operand (`None` for unary `Not`).
+        rhs: Option<ValId>,
+    },
+    /// Unboxed `I32` comparison producing `Bool`.
+    CmpI32 {
+        /// Comparison kind.
+        kind: CmpKind,
+        /// Left operand.
+        lhs: ValId,
+        /// Right operand.
+        rhs: ValId,
+    },
+    /// Unboxed `F64` comparison producing `Bool`.
+    CmpF64 {
+        /// Comparison kind.
+        kind: CmpKind,
+        /// Left operand.
+        lhs: ValId,
+        /// Right operand.
+        rhs: ValId,
+    },
+    /// Boxed comparison (may invoke `valueOf`/`toString` for abstract comparisons).
+    CmpBoxed {
+        /// Comparison kind.
+        kind: CmpKind,
+        /// Left operand.
+        lhs: ValId,
+        /// Right operand.
+        rhs: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// JavaScript `ToBoolean` producing `Bool`.
+    Truthy(ValId),
+    /// Boolean logical negation `!val`.
+    NotBool(ValId),
+
+    // --- Generic boxed operations (used when types are unknown or PC already deopted) ---
+    /// Generic JS arithmetic on boxed values (may invoke `ToPrimitive` / concat strings).
+    GenericArith {
+        /// Operation kind.
+        op: ArithOp,
+        /// Left operand (or sole operand for `Neg`).
+        lhs: ValId,
+        /// Right operand (`None` for unary `Neg`).
+        rhs: Option<ValId>,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Generic JS bitwise operation on boxed values (`ToInt32`).
+    GenericBit {
+        /// Operation kind.
+        op: BitOp,
+        /// Left operand (or sole operand for `Not`).
+        lhs: ValId,
+        /// Right operand (`None` for unary `Not`).
+        rhs: Option<ValId>,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Generic JS `ToNumeric` coercion on a boxed value.
+    GenericToNumeric {
+        /// Source operand.
+        src: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+
+    // --- Arrays, typed arrays, objects, allocations, calls ---
+    /// Reads the length of a dense JS array.
+    ArrayLen {
+        /// Array value (already guarded by `CheckDenseArray`).
+        arr: ValId,
+    },
+    /// Reads the backing element pointer of a dense JS array.
+    ArrayDataPtr {
+        /// Array value (already guarded by `CheckDenseArray`).
+        arr: ValId,
+    },
+    /// Reads the element length of a `TypedArray`.
+    TypedArrayLen {
+        /// TypedArray value (already guarded by `CheckTypedArray`).
+        ta: ValId,
+    },
+    /// Reads the backing buffer pointer of a `TypedArray`.
+    TypedArrayDataPtr {
+        /// TypedArray value (already guarded by `CheckTypedArray`).
+        ta: ValId,
+    },
+    /// Loads an element from a backing data pointer at a bounds-checked index.
+    LoadElement {
+        /// Backing data pointer value.
+        data: ValId,
+        /// Bounds-checked element index.
+        idx: ValId,
+        /// `None` for dense JS arrays, `Some(kind)` for typed arrays.
+        kind: Option<TaKind>,
+    },
+    /// Stores an element into a backing data pointer at a bounds-checked index.
+    StoreElement {
+        /// Backing data pointer value.
+        data: ValId,
+        /// Bounds-checked element index.
+        idx: ValId,
+        /// Value to store.
+        val: ValId,
+        /// `None` for dense JS arrays, `Some(kind)` for typed arrays.
+        kind: Option<TaKind>,
+    },
+    /// Loads an own object slot at a shape-guarded offset.
+    LoadField {
+        /// Object value (already guarded by `CheckShape`).
+        obj: ValId,
+        /// Fixed slot offset.
+        slot: u32,
+    },
+    /// Stores an own object slot at a shape-guarded offset.
+    StoreField {
+        /// Object value (already guarded by `CheckShape`).
+        obj: ValId,
+        /// Fixed slot offset.
+        slot: u32,
+        /// Value to store.
+        val: ValId,
+    },
+    /// Allocates an ordinary object with `shape` and `slot_count` slots.
+    AllocObject {
+        /// Initial hidden-class shape ID.
+        shape: u32,
+        /// Inline slot count.
+        slot_count: u16,
+    },
+    /// Allocates a closure for `proto_id`.
+    AllocClosure {
+        /// Function prototype ID.
+        proto_id: u32,
+    },
+    /// Generic JS call (may change everything and trigger GC).
+    GenericCall {
+        /// Callee value.
+        callee: ValId,
+        /// Call arguments.
+        args: Vec<ValId>,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+
+    // --- Graph utilities ---
+    /// Alias for another SSA value (left by GVN/copy propagation).
+    Copy(ValId),
+    /// Eliminated instruction.
+    Nop,
+}
+
+/// Returns the mutation/side-effect mask for `op`.
+///
+/// This is the **single** "can change" table consulted by all optimisation passes.
+/// Every [`Op`] variant has an explicit arm; any generic operation returns [`Effects::ALL`].
+#[inline]
+pub fn op_effects(op: &Op) -> Effects {
+    match op {
+        Op::ConstI32(_)
+        | Op::ConstF64(_)
+        | Op::ConstBool(_)
+        | Op::ConstUndef
+        | Op::ConstNull
+        | Op::ConstBoxed(_)
+        | Op::Param(_)
+        | Op::This
+        | Op::CheckInt { .. }
+        | Op::CheckNumber { .. }
+        | Op::CheckBool { .. }
+        | Op::CheckShape { .. }
+        | Op::CheckDenseArray { .. }
+        | Op::CheckTypedArray { .. }
+        | Op::CheckBounds { .. }
+        | Op::CheckCallee { .. }
+        | Op::CheckValidityCell { .. }
+        | Op::CheckNotHole { .. }
+        | Op::UnboxI32(_)
+        | Op::UnboxF64(_)
+        | Op::UnboxBool(_)
+        | Op::BoxI32(_)
+        | Op::BoxF64(_)
+        | Op::BoxBool(_)
+        | Op::I32ToF64(_)
+        | Op::F64ToI32(_)
+        | Op::ArithI32 { .. }
+        | Op::ArithI32Wrap { .. }
+        | Op::ArithF64 { .. }
+        | Op::BitI32 { .. }
+        | Op::CmpI32 { .. }
+        | Op::CmpF64 { .. }
+        | Op::Truthy(_)
+        | Op::NotBool(_)
+        | Op::ArrayLen { .. }
+        | Op::ArrayDataPtr { .. }
+        | Op::TypedArrayLen { .. }
+        | Op::TypedArrayDataPtr { .. }
+        | Op::LoadElement { .. }
+        | Op::LoadField { .. }
+        | Op::Copy(_)
+        | Op::Nop => Effects::NONE,
+
+        Op::StoreElement { .. } => Effects::ELEMENTS,
+        Op::StoreField { .. } => Effects::SHAPES,
+        Op::AllocObject { .. } | Op::AllocClosure { .. } => Effects::MAY_GC,
+
+        Op::CmpBoxed { .. }
+        | Op::GenericArith { .. }
+        | Op::GenericBit { .. }
+        | Op::GenericToNumeric { .. }
+        | Op::GenericCall { .. } => Effects::ALL,
+    }
+}
+
+/// Returns the dependency effect mask whose mutation invalidates `op`'s proven result.
+///
+/// Used by both GVN (to kill tracked facts) and LICM (to decide if `op` is loop-invariant).
+#[inline]
+pub fn op_reads_effects(op: &Op) -> Effects {
+    match op {
+        Op::CheckShape { .. } | Op::LoadField { .. } => Effects::SHAPES,
+        Op::LoadElement { .. } => Effects::ELEMENTS | Effects::LENGTHS,
+        Op::CheckNotHole { .. } => Effects::ELEMENTS,
+        Op::ArrayLen { .. }
+        | Op::ArrayDataPtr { .. }
+        | Op::TypedArrayLen { .. }
+        | Op::TypedArrayDataPtr { .. } => Effects::LENGTHS,
+        Op::CheckDenseArray { .. } | Op::CheckTypedArray { .. } => {
+            Effects::SHAPES | Effects::LENGTHS
+        }
+        Op::CheckValidityCell { .. } => Effects::SHAPES | Effects::GLOBALS | Effects::CALLS_JS,
+        Op::CmpBoxed { .. }
+        | Op::GenericArith { .. }
+        | Op::GenericBit { .. }
+        | Op::GenericToNumeric { .. }
+        | Op::GenericCall { .. } => Effects::ALL,
+        Op::ConstI32(_)
+        | Op::ConstF64(_)
+        | Op::ConstBool(_)
+        | Op::ConstUndef
+        | Op::ConstNull
+        | Op::ConstBoxed(_)
+        | Op::Param(_)
+        | Op::This
+        | Op::CheckInt { .. }
+        | Op::CheckNumber { .. }
+        | Op::CheckBool { .. }
+        | Op::CheckBounds { .. }
+        | Op::CheckCallee { .. }
+        | Op::UnboxI32(_)
+        | Op::UnboxF64(_)
+        | Op::UnboxBool(_)
+        | Op::BoxI32(_)
+        | Op::BoxF64(_)
+        | Op::BoxBool(_)
+        | Op::I32ToF64(_)
+        | Op::F64ToI32(_)
+        | Op::ArithI32 { .. }
+        | Op::ArithI32Wrap { .. }
+        | Op::ArithF64 { .. }
+        | Op::BitI32 { .. }
+        | Op::CmpI32 { .. }
+        | Op::CmpF64 { .. }
+        | Op::Truthy(_)
+        | Op::NotBool(_)
+        | Op::StoreElement { .. }
+        | Op::StoreField { .. }
+        | Op::AllocObject { .. }
+        | Op::AllocClosure { .. }
+        | Op::Copy(_)
+        | Op::Nop => Effects::NONE,
+    }
+}
+
+/// Calls `f` on every operand [`ValId`] read by `op`.
+pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
+    match op {
+        Op::ConstI32(_)
+        | Op::ConstF64(_)
+        | Op::ConstBool(_)
+        | Op::ConstUndef
+        | Op::ConstNull
+        | Op::ConstBoxed(_)
+        | Op::Param(_)
+        | Op::This
+        | Op::CheckValidityCell { .. }
+        | Op::AllocObject { .. }
+        | Op::AllocClosure { .. }
+        | Op::Nop => {}
+        Op::CheckInt { val, .. }
+        | Op::CheckNumber { val, .. }
+        | Op::CheckBool { val, .. }
+        | Op::CheckNotHole { val, .. } => f(*val),
+        Op::CheckShape { obj, .. }
+        | Op::CheckDenseArray { obj, .. }
+        | Op::CheckTypedArray { obj, .. }
+        | Op::LoadField { obj, .. } => f(*obj),
+        Op::CheckBounds { idx, len, .. } => {
+            f(*idx);
+            f(*len);
+        }
+        Op::CheckCallee { callee, .. } => f(*callee),
+        Op::UnboxI32(v)
+        | Op::UnboxF64(v)
+        | Op::UnboxBool(v)
+        | Op::BoxI32(v)
+        | Op::BoxF64(v)
+        | Op::BoxBool(v)
+        | Op::I32ToF64(v)
+        | Op::F64ToI32(v)
+        | Op::Truthy(v)
+        | Op::NotBool(v)
+        | Op::Copy(v) => f(*v),
+        Op::GenericToNumeric { src, .. } => f(*src),
+        Op::ArithI32 { lhs, rhs, .. }
+        | Op::ArithI32Wrap { lhs, rhs, .. }
+        | Op::ArithF64 { lhs, rhs, .. }
+        | Op::BitI32 { lhs, rhs, .. }
+        | Op::GenericArith { lhs, rhs, .. }
+        | Op::GenericBit { lhs, rhs, .. } => {
+            f(*lhs);
+            if let Some(r) = rhs {
+                f(*r);
+            }
+        }
+        Op::CmpI32 { lhs, rhs, .. }
+        | Op::CmpF64 { lhs, rhs, .. }
+        | Op::CmpBoxed { lhs, rhs, .. } => {
+            f(*lhs);
+            f(*rhs);
+        }
+        Op::ArrayLen { arr } | Op::ArrayDataPtr { arr } => f(*arr),
+        Op::TypedArrayLen { ta } | Op::TypedArrayDataPtr { ta } => f(*ta),
+        Op::LoadElement { data, idx, .. } => {
+            f(*data);
+            f(*idx);
+        }
+        Op::StoreElement { data, idx, val, .. } => {
+            f(*data);
+            f(*idx);
+            f(*val);
+        }
+        Op::StoreField { obj, val, .. } => {
+            f(*obj);
+            f(*val);
+        }
+        Op::GenericCall { callee, args, .. } => {
+            f(*callee);
+            for a in args {
+                f(*a);
+            }
+        }
+    }
+}
+
+/// Rewrites every operand [`ValId`] in `op` using `f`.
+pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
+    match op {
+        Op::ConstI32(_)
+        | Op::ConstF64(_)
+        | Op::ConstBool(_)
+        | Op::ConstUndef
+        | Op::ConstNull
+        | Op::ConstBoxed(_)
+        | Op::Param(_)
+        | Op::This
+        | Op::CheckValidityCell { .. }
+        | Op::AllocObject { .. }
+        | Op::AllocClosure { .. }
+        | Op::Nop => {}
+        Op::CheckInt { val, .. }
+        | Op::CheckNumber { val, .. }
+        | Op::CheckBool { val, .. }
+        | Op::CheckNotHole { val, .. } => *val = f(*val),
+        Op::CheckShape { obj, .. }
+        | Op::CheckDenseArray { obj, .. }
+        | Op::CheckTypedArray { obj, .. }
+        | Op::LoadField { obj, .. } => *obj = f(*obj),
+        Op::CheckBounds { idx, len, .. } => {
+            *idx = f(*idx);
+            *len = f(*len);
+        }
+        Op::CheckCallee { callee, .. } => *callee = f(*callee),
+        Op::UnboxI32(v)
+        | Op::UnboxF64(v)
+        | Op::UnboxBool(v)
+        | Op::BoxI32(v)
+        | Op::BoxF64(v)
+        | Op::BoxBool(v)
+        | Op::I32ToF64(v)
+        | Op::F64ToI32(v)
+        | Op::Truthy(v)
+        | Op::NotBool(v)
+        | Op::Copy(v) => *v = f(*v),
+        Op::GenericToNumeric { src, .. } => *src = f(*src),
+        Op::ArithI32 { lhs, rhs, .. }
+        | Op::ArithI32Wrap { lhs, rhs, .. }
+        | Op::ArithF64 { lhs, rhs, .. }
+        | Op::BitI32 { lhs, rhs, .. }
+        | Op::GenericArith { lhs, rhs, .. }
+        | Op::GenericBit { lhs, rhs, .. } => {
+            *lhs = f(*lhs);
+            if let Some(r) = rhs {
+                *r = f(*r);
+            }
+        }
+        Op::CmpI32 { lhs, rhs, .. }
+        | Op::CmpF64 { lhs, rhs, .. }
+        | Op::CmpBoxed { lhs, rhs, .. } => {
+            *lhs = f(*lhs);
+            *rhs = f(*rhs);
+        }
+        Op::ArrayLen { arr } | Op::ArrayDataPtr { arr } => *arr = f(*arr),
+        Op::TypedArrayLen { ta } | Op::TypedArrayDataPtr { ta } => *ta = f(*ta),
+        Op::LoadElement { data, idx, .. } => {
+            *data = f(*data);
+            *idx = f(*idx);
+        }
+        Op::StoreElement { data, idx, val, .. } => {
+            *data = f(*data);
+            *idx = f(*idx);
+            *val = f(*val);
+        }
+        Op::StoreField { obj, val, .. } => {
+            *obj = f(*obj);
+            *val = f(*val);
+        }
+        Op::GenericCall { callee, args, .. } => {
+            *callee = f(*callee);
+            for a in args {
+                *a = f(*a);
+            }
+        }
+    }
+}
+
+/// Single SSA instruction.
+#[derive(Debug, Clone)]
+pub struct Inst {
+    /// Result SSA value ID.
+    pub id: ValId,
+    /// Operation performed.
+    pub op: Op,
+    /// Machine representation of the result value.
+    pub repr: Repr,
+    /// Proven semantic facts about the result value.
+    pub facts: Facts,
+    /// Originating bytecode PC.
+    pub pc: u32,
+}
+
+/// SSA phi node at a basic block entry.
+#[derive(Debug, Clone)]
+pub struct Phi {
+    /// Result SSA value ID.
+    pub id: ValId,
+    /// Bytecode register merged by this phi.
+    pub reg: u16,
+    /// Machine representation chosen for this phi.
+    pub repr: Repr,
+    /// Joined semantic facts across all incoming edges.
+    pub facts: Facts,
+    /// Incoming `(predecessor_block, value)` pairs.
+    pub args: Vec<(BlockId, ValId)>,
+}
+
+/// Control-flow terminator of a basic [`Block`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Terminator {
+    /// Unconditional jump to target block.
+    Jump(BlockId),
+    /// Conditional branch on a boolean (or truthy) SSA value.
+    Branch {
+        /// Condition value.
+        cond: ValId,
+        /// Target when truthy.
+        then_bb: BlockId,
+        /// Target when falsy.
+        else_bb: BlockId,
+    },
+    /// Return a value from the function.
+    Return(ValId),
+    /// Unconditional cold deoptimization exit.
+    Deopt {
+        /// Index into [`OptGraph::frames`].
+        frame: u32,
+    },
+    /// Unreachable block terminator (placeholder before wiring).
+    Unreachable,
+}
+
+impl Terminator {
+    /// Returns the outgoing successor blocks without allocating.
+    #[inline]
+    pub fn succs(self) -> [Option<BlockId>; 2] {
+        match self {
+            Self::Jump(t) => [Some(t), None],
+            Self::Branch {
+                then_bb, else_bb, ..
+            } => [Some(then_bb), Some(else_bb)],
+            Self::Return(_) | Self::Deopt { .. } | Self::Unreachable => [None, None],
+        }
+    }
+}
+
+/// Single basic block in an [`OptGraph`].
+#[derive(Debug, Clone)]
+pub struct Block {
+    /// Block identifier (equals its index in [`OptGraph::blocks`]).
+    pub id: BlockId,
+    /// Starting bytecode PC for this block.
+    pub start_pc: u32,
+    /// Predecessor block IDs.
+    pub preds: Vec<BlockId>,
+    /// Block-entry SSA phi nodes.
+    pub phis: Vec<Phi>,
+    /// Sequential SSA instructions.
+    pub insts: Vec<Inst>,
+    /// Block terminator.
+    pub term: Terminator,
+    /// True if this block is the header of a natural loop.
+    pub is_loop_header: bool,
+}
+
+/// Typed SSA control-flow graph for a single function (plus any inlined callees).
+#[derive(Debug, Clone)]
+pub struct OptGraph {
+    /// Function prototype identifier.
+    pub proto_id: u32,
+    /// Number of named formal parameters.
+    pub param_count: u16,
+    /// Total bytecode register count.
+    pub reg_count: u16,
+    /// Basic blocks indexed by `BlockId::idx()`.
+    pub blocks: Vec<Block>,
+    /// Deoptimization frame states referenced by check ops.
+    pub frames: Vec<FrameState>,
+    /// Bytecode PCs that have previously deoptimized (avoid re-speculating into a loop).
+    pub deopted_pcs: HashSet<u32>,
+    /// Next unallocated [`ValId`].
+    pub next_val: u32,
+    /// Entry block ID.
+    pub entry: BlockId,
+}
+
+impl OptGraph {
+    /// Creates a new empty graph with no blocks yet.
+    pub fn new(proto_id: u32, param_count: u16, reg_count: u16, deopted_pcs: HashSet<u32>) -> Self {
+        Self {
+            proto_id,
+            param_count,
+            reg_count,
+            blocks: Vec::new(),
+            frames: Vec::new(),
+            deopted_pcs,
+            next_val: 0,
+            entry: BlockId(0),
+        }
+    }
+
+    /// Allocates a fresh [`ValId`].
+    #[inline]
+    pub fn fresh_val(&mut self) -> ValId {
+        let id = ValId(self.next_val);
+        self.next_val += 1;
+        id
+    }
+
+    /// Appends a new basic block starting at `start_pc` and returns its [`BlockId`].
+    pub fn add_block(&mut self, start_pc: u32) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(Block {
+            id,
+            start_pc,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::Unreachable,
+            is_loop_header: false,
+        });
+        id
+    }
+
+    /// Records a [`FrameState`] and returns its index.
+    pub fn add_frame(&mut self, frame: FrameState) -> u32 {
+        let idx = self.frames.len() as u32;
+        self.frames.push(frame);
+        idx
+    }
+
+    /// Returns a reference to block `id`.
+    #[inline]
+    pub fn block(&self, id: BlockId) -> &Block {
+        &self.blocks[id.idx()]
+    }
+
+    /// Returns a mutable reference to block `id`.
+    #[inline]
+    pub fn block_mut(&mut self, id: BlockId) -> &mut Block {
+        &mut self.blocks[id.idx()]
+    }
+
+    /// Recomputes `preds` for every block from terminators.
+    pub fn rebuild_preds(&mut self) {
+        for b in &mut self.blocks {
+            b.preds.clear();
+        }
+        let edges: Vec<(BlockId, BlockId)> = self
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                let from = b.id;
+                b.term
+                    .succs()
+                    .into_iter()
+                    .flatten()
+                    .map(move |to| (from, to))
+            })
+            .collect();
+        for (from, to) in edges {
+            if to.idx() < self.blocks.len() && !self.blocks[to.idx()].preds.contains(&from) {
+                self.blocks[to.idx()].preds.push(from);
+            }
+        }
+    }
+
+    /// Collects a map from every defined [`ValId`] to its current [`Repr`].
+    pub fn repr_map(&self) -> HashMap<ValId, Repr> {
+        let mut map = HashMap::with_capacity(self.next_val as usize);
+        for b in &self.blocks {
+            for phi in &b.phis {
+                map.insert(phi.id, phi.repr);
+            }
+            for inst in &b.insts {
+                map.insert(inst.id, inst.repr);
+            }
+        }
+        map
+    }
+
+    /// Collects a map from every defined [`ValId`] to its current [`Facts`].
+    pub fn facts_map(&self) -> HashMap<ValId, Facts> {
+        let mut map = HashMap::with_capacity(self.next_val as usize);
+        for b in &self.blocks {
+            for phi in &b.phis {
+                map.insert(phi.id, phi.facts);
+            }
+            for inst in &b.insts {
+                map.insert(inst.id, inst.facts);
+            }
+        }
+        map
+    }
+
+    /// Applies a value substitution map across all instructions, phis, terminators, and frame states.
+    pub fn apply_value_subst(&mut self, subst: &HashMap<ValId, ValId>) {
+        if subst.is_empty() {
+            return;
+        }
+        let resolve = |mut v: ValId| -> ValId {
+            let mut steps = 0usize;
+            while let Some(&next) = subst.get(&v) {
+                if next == v || steps >= 64 {
+                    break;
+                }
+                v = next;
+                steps += 1;
+            }
+            v
+        };
+        for b in &mut self.blocks {
+            for phi in &mut b.phis {
+                for (_, val) in &mut phi.args {
+                    *val = resolve(*val);
+                }
+            }
+            for inst in &mut b.insts {
+                rewrite_op_operands(&mut inst.op, resolve);
+            }
+            match &mut b.term {
+                Terminator::Branch { cond, .. } => *cond = resolve(*cond),
+                Terminator::Return(v) => *v = resolve(*v),
+                Terminator::Jump(_) | Terminator::Deopt { .. } | Terminator::Unreachable => {}
+            }
+        }
+        for frame in &mut self.frames {
+            let mut cur = Some(frame);
+            while let Some(f) = cur {
+                for (_, v) in &mut f.live_regs {
+                    *v = resolve(*v);
+                }
+                cur = f.caller.as_deref_mut();
+            }
+        }
+    }
+}
+
+/// Dominator tree computed via the Cooper–Harvey–Kennedy iterative algorithm.
+#[derive(Debug, Clone)]
+pub struct DomTree {
+    /// Blocks in reverse postorder starting from the entry block.
+    pub rpo: Vec<BlockId>,
+    /// Immediate dominator indexed by `BlockId::idx()`.
+    pub idom: Vec<Option<BlockId>>,
+    /// Dominator tree children indexed by `BlockId::idx()`.
+    pub children: Vec<Vec<BlockId>>,
+}
+
+impl DomTree {
+    /// Computes the dominator tree for `graph`.
+    pub fn compute(graph: &OptGraph) -> Self {
+        let n = graph.blocks.len();
+        if n == 0 {
+            return Self {
+                rpo: Vec::new(),
+                idom: Vec::new(),
+                children: Vec::new(),
+            };
+        }
+
+        // Compute postorder DFS from entry.
+        let mut visited = vec![false; n];
+        let mut postorder = Vec::with_capacity(n);
+        let mut stack: Vec<(BlockId, u8)> = vec![(graph.entry, 0)];
+        visited[graph.entry.idx()] = true;
+
+        while let Some((b, stage)) = stack.pop() {
+            if stage == 1 {
+                postorder.push(b);
+                continue;
+            }
+            stack.push((b, 1));
+            for succ in graph.blocks[b.idx()].term.succs().into_iter().flatten() {
+                if succ.idx() < n && !visited[succ.idx()] {
+                    visited[succ.idx()] = true;
+                    stack.push((succ, 0));
+                }
+            }
+        }
+
+        postorder.reverse();
+        let rpo = postorder;
+        let mut rpo_num = vec![usize::MAX; n];
+        for (idx, &b) in rpo.iter().enumerate() {
+            rpo_num[b.idx()] = idx;
+        }
+
+        let mut idom: Vec<Option<BlockId>> = vec![None; n];
+        idom[graph.entry.idx()] = Some(graph.entry);
+
+        let intersect = |mut b1: BlockId, mut b2: BlockId, idom: &[Option<BlockId>]| -> BlockId {
+            while b1 != b2 {
+                while rpo_num[b1.idx()] > rpo_num[b2.idx()] {
+                    if let Some(d) = idom[b1.idx()] {
+                        b1 = d;
+                    } else {
+                        break;
+                    }
+                }
+                while rpo_num[b2.idx()] > rpo_num[b1.idx()] {
+                    if let Some(d) = idom[b2.idx()] {
+                        b2 = d;
+                    } else {
+                        break;
+                    }
+                }
+                if rpo_num[b1.idx()] == rpo_num[b2.idx()] && b1 != b2 {
+                    break;
+                }
+            }
+            b1
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new_idom: Option<BlockId> = None;
+                for &p in &graph.blocks[b.idx()].preds {
+                    if idom[p.idx()].is_some() {
+                        new_idom = Some(match new_idom {
+                            None => p,
+                            Some(cur) => intersect(p, cur, &idom),
+                        });
+                    }
+                }
+                if let Some(d) = new_idom
+                    && idom[b.idx()] != Some(d)
+                {
+                    idom[b.idx()] = Some(d);
+                    changed = true;
+                }
+            }
+        }
+
+        let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for &b in &rpo {
+            if b == graph.entry {
+                continue;
+            }
+            if let Some(parent) = idom[b.idx()]
+                && parent != b
+            {
+                children[parent.idx()].push(b);
+            }
+        }
+
+        Self {
+            rpo,
+            idom,
+            children,
+        }
+    }
+
+    /// Returns `true` if block `a` dominates block `b`.
+    pub fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {
+        if a.idx() >= self.idom.len() || b.idx() >= self.idom.len() {
+            return false;
+        }
+        loop {
+            if b == a {
+                return true;
+            }
+            match self.idom[b.idx()] {
+                Some(parent) if parent != b => b = parent,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Returns reachable blocks in dominator-tree preorder.
+    pub fn preorder(&self) -> Vec<BlockId> {
+        let Some(&entry) = self.rpo.first() else {
+            return Vec::new();
+        };
+        let mut order = Vec::with_capacity(self.rpo.len());
+        let mut stack = vec![entry];
+        while let Some(b) = stack.pop() {
+            order.push(b);
+            for &child in self.children[b.idx()].iter().rev() {
+                stack.push(child);
+            }
+        }
+        order
+    }
+}
+
+/// Natural loop detected via back-edges in the dominator tree.
+#[derive(Debug, Clone)]
+pub struct NaturalLoop {
+    /// Loop header block (dominates all blocks in `body`).
+    pub header: BlockId,
+    /// Back-edge predecessor blocks jumping to `header`.
+    pub latches: Vec<BlockId>,
+    /// All blocks belonging to this loop (including `header`).
+    pub body: Vec<BlockId>,
+    /// Fast membership set for `body`.
+    pub body_set: HashSet<BlockId>,
+    /// Preheader block, if a single outside predecessor dominates the header.
+    pub preheader: Option<BlockId>,
+}
+
+/// All natural loops in an [`OptGraph`], sorted innermost-first.
+#[derive(Debug, Clone, Default)]
+pub struct LoopInfo {
+    /// Natural loops ordered from smallest (innermost) to largest (outermost).
+    pub loops: Vec<NaturalLoop>,
+}
+
+impl LoopInfo {
+    /// Finds all natural loops in `graph` using `dom`.
+    pub fn find_loops(graph: &OptGraph, dom: &DomTree) -> Self {
+        let mut header_latches: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+        for b in &graph.blocks {
+            for succ in b.term.succs().into_iter().flatten() {
+                if dom.dominates(succ, b.id) {
+                    header_latches.entry(succ).or_default().push(b.id);
+                }
+            }
+        }
+
+        let mut loops = Vec::with_capacity(header_latches.len());
+        for (header, latches) in header_latches {
+            let mut body_set = HashSet::new();
+            body_set.insert(header);
+            let mut work = Vec::new();
+            for &latch in &latches {
+                if body_set.insert(latch) {
+                    work.push(latch);
+                }
+            }
+            while let Some(cur) = work.pop() {
+                for &pred in &graph.blocks[cur.idx()].preds {
+                    if body_set.insert(pred) {
+                        work.push(pred);
+                    }
+                }
+            }
+            let mut body: Vec<BlockId> = body_set.iter().copied().collect();
+            body.sort();
+
+            // A single outside predecessor is immediately usable as a preheader.
+            let outside_preds: Vec<BlockId> = graph.blocks[header.idx()]
+                .preds
+                .iter()
+                .copied()
+                .filter(|p| !body_set.contains(p))
+                .collect();
+            let preheader = if outside_preds.len() == 1 {
+                let ph = outside_preds[0];
+                if dom.dominates(ph, header) {
+                    Some(ph)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            loops.push(NaturalLoop {
+                header,
+                latches,
+                body,
+                body_set,
+                preheader,
+            });
+        }
+
+        // Innermost loops first.
+        loops.sort_by_key(|l| (l.body.len(), l.header));
+        Self { loops }
+    }
+}
+
+/// Runs optimiser passes 2 → 3 → 4 → 5 → 6 in order on `graph`.
+pub fn optimize(graph: &mut OptGraph) {
+    types::run_types(graph);
+    gvn::run_gvn(graph);
+    licm::run_licm(graph);
+    bce::run_bce(graph);
+    escape::run_escape(graph);
+}
+
+/// Attempts to compile `proto` through the typed SSA optimiser pipeline (`build` →
+/// `optimize` → `lower_to_cranelift`).
+///
+/// Returns `Some(deopt_sites)` on success, or `None` if `proto` uses unsupported features
+/// or any pass/lowering declines (allowing the caller to fall back cleanly to the legacy
+/// Cranelift IR builder).
+pub fn try_build_ir(
+    builder: &mut cranelift_frontend::FunctionBuilder<'_>,
+    proto_id: u32,
+    proto: &crate::bytecode::FunctionProto,
+    deopted_pcs: &crate::fxhash::FxHashSet<u32>,
+    ptr_ty: cranelift_codegen::ir::types::Type,
+    call_conv: cranelift_codegen::isa::CallConv,
+    has_fuel_limit: bool,
+) -> Option<Vec<crate::jit::cranelift::DeoptSite>> {
+    if !build::supports_proto(proto) {
+        return None;
+    }
+    let deopted: HashSet<u32> = deopted_pcs.iter().copied().collect();
+    let mut graph = build::build_graph(proto_id, proto, deopted)?;
+    optimize(&mut graph);
+    lower::lower_to_cranelift(builder, &graph, ptr_ty, call_conv, has_fuel_limit)
+}

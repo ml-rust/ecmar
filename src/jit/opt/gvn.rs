@@ -1,0 +1,177 @@
+//! Pass 3: Dominator-tree Global Value Numbering (GVN) and redundant check elimination.
+//!
+//! Walks the dominator tree in preorder maintaining available checks, metadata loads,
+//! and pure expressions with scoped undo logs. Any instruction whose [`op_effects`]
+//! intersects a tracked entry's [`op_reads_effects`] invalidates that entry.
+
+use std::collections::HashMap;
+
+use super::{
+    ArithOp, BitOp, BlockId, CmpKind, DomTree, Effects, Op, OptGraph, TaKind, ValId, op_effects,
+    op_reads_effects,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ExprKey {
+    CheckInt(ValId),
+    CheckNumber(ValId),
+    CheckBool(ValId),
+    CheckDenseArray(ValId),
+    CheckTypedArray(ValId, TaKind),
+    CheckShape(ValId, u32),
+    CheckCallee(ValId, u32),
+    CheckValidityCell(u32, u32),
+    CheckNotHole(ValId),
+    ArrayLen(ValId),
+    ArrayDataPtr(ValId),
+    TypedArrayLen(ValId),
+    TypedArrayDataPtr(ValId),
+    LoadField(ValId, u32),
+    UnboxI32(ValId),
+    UnboxF64(ValId),
+    UnboxBool(ValId),
+    I32ToF64(ValId),
+    F64ToI32(ValId),
+    ConstI32(i32),
+    ConstF64(u64),
+    ConstBool(bool),
+    ConstUndef,
+    ConstNull,
+    ArithI32Wrap(ArithOp, ValId, Option<ValId>),
+    ArithF64(ArithOp, ValId, Option<ValId>),
+    BitI32(BitOp, ValId, Option<ValId>),
+    CmpI32(CmpKind, ValId, ValId),
+    CmpF64(CmpKind, ValId, ValId),
+}
+
+impl ExprKey {
+    fn from_op(op: &Op) -> Option<(Self, bool)> {
+        // Returns (key, is_check_only).
+        match *op {
+            Op::CheckInt { val, .. } => Some((Self::CheckInt(val), true)),
+            Op::CheckNumber { val, .. } => Some((Self::CheckNumber(val), true)),
+            Op::CheckBool { val, .. } => Some((Self::CheckBool(val), true)),
+            Op::CheckDenseArray { obj, .. } => Some((Self::CheckDenseArray(obj), true)),
+            Op::CheckTypedArray { obj, kind, .. } => Some((Self::CheckTypedArray(obj, kind), true)),
+            Op::CheckShape { obj, shape, .. } => Some((Self::CheckShape(obj, shape), true)),
+            Op::CheckCallee {
+                callee, proto_id, ..
+            } => Some((Self::CheckCallee(callee, proto_id), true)),
+            Op::CheckValidityCell {
+                cell_id,
+                expected_version,
+                ..
+            } => Some((Self::CheckValidityCell(cell_id, expected_version), true)),
+            Op::CheckNotHole { val, .. } => Some((Self::CheckNotHole(val), true)),
+            Op::ArrayLen { arr } => Some((Self::ArrayLen(arr), false)),
+            Op::ArrayDataPtr { arr } => Some((Self::ArrayDataPtr(arr), false)),
+            Op::TypedArrayLen { ta } => Some((Self::TypedArrayLen(ta), false)),
+            Op::TypedArrayDataPtr { ta } => Some((Self::TypedArrayDataPtr(ta), false)),
+            Op::LoadField { obj, slot } => Some((Self::LoadField(obj, slot), false)),
+            Op::UnboxI32(v) => Some((Self::UnboxI32(v), false)),
+            Op::UnboxF64(v) => Some((Self::UnboxF64(v), false)),
+            Op::UnboxBool(v) => Some((Self::UnboxBool(v), false)),
+            Op::I32ToF64(v) => Some((Self::I32ToF64(v), false)),
+            Op::F64ToI32(v) => Some((Self::F64ToI32(v), false)),
+            Op::ConstI32(v) => Some((Self::ConstI32(v), false)),
+            Op::ConstF64(v) => Some((Self::ConstF64(v.to_bits()), false)),
+            Op::ConstBool(v) => Some((Self::ConstBool(v), false)),
+            Op::ConstUndef => Some((Self::ConstUndef, false)),
+            Op::ConstNull => Some((Self::ConstNull, false)),
+            Op::ArithI32Wrap { op, lhs, rhs } => Some((Self::ArithI32Wrap(op, lhs, rhs), false)),
+            Op::ArithF64 { op, lhs, rhs } => Some((Self::ArithF64(op, lhs, rhs), false)),
+            Op::BitI32 { op, lhs, rhs } => Some((Self::BitI32(op, lhs, rhs), false)),
+            Op::CmpI32 { kind, lhs, rhs } => Some((Self::CmpI32(kind, lhs, rhs), false)),
+            Op::CmpF64 { kind, lhs, rhs } => Some((Self::CmpF64(kind, lhs, rhs), false)),
+            _ => None,
+        }
+    }
+}
+
+enum UndoEntry {
+    Inserted(ExprKey),
+    Removed(ExprKey, (ValId, Effects)),
+}
+
+/// Runs dominator-tree GVN and redundant check elimination on `graph`.
+pub fn run_gvn(graph: &mut OptGraph) {
+    let dom = DomTree::compute(graph);
+    if dom.rpo.is_empty() {
+        return;
+    }
+
+    let mut avail: HashMap<ExprKey, (ValId, Effects)> = HashMap::new();
+    let mut subst: HashMap<ValId, ValId> = HashMap::new();
+
+    visit_block(graph, &dom, graph.entry, &mut avail, &mut subst);
+
+    if !subst.is_empty() {
+        graph.apply_value_subst(&subst);
+    }
+}
+
+fn visit_block(
+    graph: &mut OptGraph,
+    dom: &DomTree,
+    bb: BlockId,
+    avail: &mut HashMap<ExprKey, (ValId, Effects)>,
+    subst: &mut HashMap<ValId, ValId>,
+) {
+    let mut undo: Vec<UndoEntry> = Vec::new();
+    let bi = bb.idx();
+
+    for inst in &mut graph.blocks[bi].insts {
+        if let Op::Copy(src) = inst.op {
+            subst.insert(inst.id, src);
+            inst.op = Op::Nop;
+            continue;
+        }
+
+        if let Some((key, is_check)) = ExprKey::from_op(&inst.op) {
+            if let Some(&(existing, _)) = avail.get(&key) {
+                if !is_check {
+                    subst.insert(inst.id, existing);
+                }
+                inst.op = Op::Nop;
+                continue;
+            }
+            let reads = op_reads_effects(&inst.op);
+            avail.insert(key, (inst.id, reads));
+            undo.push(UndoEntry::Inserted(key));
+        }
+
+        let eff = op_effects(&inst.op);
+        if !eff.is_empty() {
+            let killed: Vec<ExprKey> = avail
+                .iter()
+                .filter_map(
+                    |(&k, &(_, reads))| {
+                        if reads.intersects(eff) { Some(k) } else { None }
+                    },
+                )
+                .collect();
+            for k in killed {
+                if let Some(prev) = avail.remove(&k) {
+                    undo.push(UndoEntry::Removed(k, prev));
+                }
+            }
+        }
+    }
+
+    let children = dom.children[bi].clone();
+    for child in children {
+        visit_block(graph, dom, child, avail, subst);
+    }
+
+    // Restore parent scope in reverse order.
+    for entry in undo.into_iter().rev() {
+        match entry {
+            UndoEntry::Inserted(k) => {
+                avail.remove(&k);
+            }
+            UndoEntry::Removed(k, prev) => {
+                avail.insert(k, prev);
+            }
+        }
+    }
+}

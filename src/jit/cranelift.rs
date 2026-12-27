@@ -843,6 +843,52 @@ impl JitCompiler {
         signature.returns.push(AbiParam::new(types::I32));
         self.ctx.func.signature = signature;
 
+        let opt_disabled = std::env::var_os("NOOPT").is_some_and(|v| v == "1");
+        if optimize && osr_entry.is_none() && boxed_regs.is_empty() && !opt_disabled {
+            let empty_deopted = crate::fxhash::FxHashSet::default();
+            let opt_sites = {
+                let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
+                let res = crate::jit::opt::try_build_ir(
+                    &mut builder,
+                    caller_proto_id,
+                    main.proto,
+                    &empty_deopted,
+                    ptr_ty,
+                    call_conv,
+                    has_fuel_limit,
+                );
+                if res.is_some() {
+                    builder.seal_all_blocks();
+                    builder.finalize(isa.frontend_config());
+                }
+                res
+            };
+            if let Some(deopt_sites) = opt_sites {
+                let ir_insts = self.ctx.func.dfg.num_insts();
+                let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
+                let code_bytes = self
+                    .ctx
+                    .compile(isa, &mut trap_sink)
+                    .ok()
+                    .map(|compiled| compiled.code_buffer().to_vec());
+                if let Some(code_bytes) = code_bytes {
+                    if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
+                        self.shrink_buffers();
+                    }
+                    let mut embedded_proto_ids = Vec::new();
+                    crate::jit::record_embedded_proto_id(&mut embedded_proto_ids, caller_proto_id);
+                    return Some((code_bytes, deopt_sites, embedded_proto_ids, Vec::new()));
+                }
+            }
+            // Reset builder/function state cleanly before falling back to legacy `build_ir`.
+            self.ctx.clear();
+            self.fb_ctx = FunctionBuilderContext::new();
+            let mut signature = Signature::new(call_conv);
+            signature.params.push(AbiParam::new(ptr_ty)); // ctx: *mut JitContext
+            signature.returns.push(AbiParam::new(types::I32));
+            self.ctx.func.signature = signature;
+        }
+
         let collect_uninit_call_ic = osr_entry.is_none() && optimize;
         let ir_out = {
             let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
