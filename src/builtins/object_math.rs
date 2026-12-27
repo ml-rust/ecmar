@@ -1755,9 +1755,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 match k {
                     crate::atom::PropertyKey::Index(i) => indices.push(i),
                     crate::atom::PropertyKey::String(_) => {
-                        if !vm.shapes.key_name(k).starts_with('\0') {
-                            strings.push(k);
-                        }
+                        strings.push(k);
                     }
                     crate::atom::PropertyKey::Symbol(_) | crate::atom::PropertyKey::Private(_) => {}
                 }
