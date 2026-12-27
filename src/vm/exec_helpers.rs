@@ -5680,6 +5680,19 @@ impl Vm {
                         );
                     }
                     self.update_direct_call_target(proto_id);
+                    if res.optimize
+                        && res.inline_stats.refused_no_feedback > 0
+                        && let Some(cur_ic_epoch) =
+                            self.protos.get(pid as usize).map(|p| p.ic_epoch)
+                        && cur_ic_epoch != res.ic_epoch
+                        && self
+                            .jit_table
+                            .get(pid as usize)
+                            .and_then(|s| s.as_ref())
+                            .is_some_and(|e| e.recompile_count == 0 && !e.disabled)
+                    {
+                        self.maybe_compile_native_jit(proto_id);
+                    }
                 }
                 crate::jit::bg::BgJobKind::Osr {
                     proto_id,
@@ -8499,6 +8512,9 @@ impl Vm {
         EcmaError,
     > {
         self.check_native_stack()?;
+        if !self.sync_jit {
+            self.poll_bg_compilations();
+        }
         let Some(proto) = self.protos.get(proto_id as usize) else {
             return Ok(None);
         };

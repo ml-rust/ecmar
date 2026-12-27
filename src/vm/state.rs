@@ -5803,15 +5803,30 @@ impl Vm {
                 (changed, false)
             }
         };
-        if transitioned {
+        let new_ic_epoch = if transitioned {
             proto.ic_epoch = proto.ic_epoch.wrapping_add(1);
-        }
+            Some(proto.ic_epoch)
+        } else {
+            None
+        };
         if force_mark_young || (transitioned && mark_young) {
             self.mark_proto_ic_young(proto_id);
         }
         if ext_delta != 0 {
             self.add_proto_external_bytes(proto_id as usize, ext_delta);
         }
+        #[cfg(feature = "jit")]
+        if let Some(ic_epoch) = new_ic_epoch
+            && let Some(Some(entry)) = self.jit_table.get(proto_id as usize)
+            && entry.optimized
+            && !entry.disabled
+            && entry.compiled_ic_epoch != ic_epoch
+            && entry.recompile_count == 0
+        {
+            self.maybe_compile_native_jit(proto_id);
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = new_ic_epoch;
     }
 
     /// Allocates a host function callable and returns its [`JsValue`].

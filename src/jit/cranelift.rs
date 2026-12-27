@@ -843,6 +843,7 @@ impl JitCompiler {
         signature.returns.push(AbiParam::new(types::I32));
         self.ctx.func.signature = signature;
 
+        let collect_uninit_call_ic = osr_entry.is_none() && optimize;
         let ir_out = {
             let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
             let out = build_ir(
@@ -860,6 +861,7 @@ impl JitCompiler {
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
+                collect_uninit_call_ic,
             );
             if out.is_some() {
                 builder.seal_all_blocks();
@@ -1882,6 +1884,7 @@ struct IrState<'a> {
     has_native_floor: bool,
     has_fuel_limit: bool,
     optimize: bool,
+    collect_uninit_call_ic: bool,
     is_large_fn: bool,
     compact_loop_free: bool,
     inline_budget: Cell<u32>,
@@ -4036,6 +4039,7 @@ fn build_ir<'a>(
     object_proto_clean: bool,
     has_fuel_limit: bool,
     optimize: bool,
+    collect_uninit_call_ic: bool,
 ) -> Option<(
     Vec<DeoptSite>,
     Vec<u32>,
@@ -4563,6 +4567,7 @@ fn build_ir<'a>(
         has_native_floor,
         has_fuel_limit,
         optimize,
+        collect_uninit_call_ic,
         is_large_fn,
         compact_loop_free,
         inline_budget: Cell::new(if optimize {
@@ -21048,11 +21053,11 @@ fn emit_call(
                     done_blk,
                 )?;
             }
-        } else if !state.optimize
-            && matches!(
-                call_target,
-                None | Some(crate::ic::CallTarget::Uninitialized)
-            )
+        } else if matches!(
+            call_target,
+            None | Some(crate::ic::CallTarget::Uninitialized)
+        ) && (!state.optimize
+            || (state.collect_uninit_call_ic && call_ic_idx != u16::MAX))
         {
             builder.ins().jump(slow_blk, &[]);
         } else {

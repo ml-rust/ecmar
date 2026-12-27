@@ -2528,7 +2528,8 @@ mod x86_64_impl {
             let emit_arr = (fb & crate::bytecode::IDX_FB_ARRAY) != 0;
             let emit_f32 = (fb & crate::bytecode::IDX_FB_TA_F32) != 0;
             let emit_i32 = (fb & crate::bytecode::IDX_FB_TA_I32) != 0;
-            let emit_ta = emit_f32 || emit_i32;
+            let emit_u32 = (fb & crate::bytecode::IDX_FB_TA_U32) != 0;
+            let emit_ta = emit_f32 || emit_i32 || emit_u32;
             if !emit_arr && !emit_ta {
                 self.emit_call_set_index_stub(pc, obj, key, val);
                 return;
@@ -2617,7 +2618,7 @@ mod x86_64_impl {
                 if emit_f32 {
                     self.a.cmp_ri32(Reg::R9, FAST_META_TA_F32 as i32);
                     let j_not_f32 = self.a.jcc_rel32(Cond::Ne);
-                    if !emit_i32 {
+                    if !emit_i32 && !emit_u32 {
                         miss.push(j_not_f32);
                     }
 
@@ -2640,14 +2641,45 @@ mod x86_64_impl {
                     self.a.movss_mx(Reg::R11, 0, Xmm::Xmm0);
                     done_jumps.push(self.a.jmp_rel32());
 
-                    if emit_i32 {
-                        let i32_pos = self.a.pos();
-                        self.a.patch_rel32(j_not_f32, i32_pos);
+                    if emit_i32 || emit_u32 {
+                        let next_pos = self.a.pos();
+                        self.a.patch_rel32(j_not_f32, next_pos);
                     }
                 }
 
                 if emit_i32 {
                     self.a.cmp_ri32(Reg::R9, FAST_META_TA_I32 as i32);
+                    let j_not_i32 = self.a.jcc_rel32(Cond::Ne);
+                    if !emit_u32 {
+                        miss.push(j_not_i32);
+                    }
+
+                    self.a.mov_rr(Reg::R9, Reg::Rcx);
+                    self.a.mov_ri32(Reg::R10, u32::MAX);
+                    self.a.and_rr(Reg::R9, Reg::R10);
+                    self.a.mov_rm32(Reg::R10, Reg::Rdx, ARENA_HDR_STORAGE);
+                    self.a.cmp_rr32(Reg::R9, Reg::R10);
+                    miss.push(self.a.jcc_rel32(Cond::Ae));
+
+                    self.a.mov_rm(Reg::R11, Reg::Rdx, ARENA_HDR_DATA_PTR);
+                    self.a.test_rr(Reg::R11, Reg::R11);
+                    miss.push(self.a.jcc_rel32(Cond::E));
+                    self.a.shl_ri8(Reg::R9, 2);
+                    self.a.add_rr(Reg::R11, Reg::R9);
+
+                    self.a.mov_rm(Reg::Rax, REGS, reg_off(val));
+                    miss.push(self.emit_guard_smi(Reg::Rax, Reg::Rcx, Reg::R9));
+                    self.a.mov_mr32(Reg::R11, 0, Reg::Rax);
+                    done_jumps.push(self.a.jmp_rel32());
+
+                    if emit_u32 {
+                        let u32_pos = self.a.pos();
+                        self.a.patch_rel32(j_not_i32, u32_pos);
+                    }
+                }
+
+                if emit_u32 {
+                    self.a.cmp_ri32(Reg::R9, FAST_META_TA_U32 as i32);
                     miss.push(self.a.jcc_rel32(Cond::Ne));
 
                     self.a.mov_rr(Reg::R9, Reg::Rcx);
