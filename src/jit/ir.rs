@@ -165,22 +165,25 @@ pub struct VirtualAllocPlan {
     pub deopt_rewind_pc: Vec<Option<u32>>,
 }
 
+/// Maximum number of properties fused in a final-shape object literal init (`1..=8`).
+pub const MAX_FUSED_LITERAL_SLOTS: usize = 8;
+
 /// Action to emit at a bytecode PC belonging to a fused final-shape object literal init.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectLiteralInitAction {
     /// Skip the `NewObject` allocation; the object will be allocated at `EmitFinal`.
     SkipNewObject,
-    /// Capture `val_reg` into `slot_idx` of the reusable 4-slot literal buffer and skip `SetPropIc`.
+    /// Capture `val_reg` into `slot_idx` of the reusable literal buffer and skip `SetPropIc`.
     CaptureSlot {
-        /// Inline slot index (`0..INLINE_PROP_SLOTS`).
+        /// Property slot index (`0..MAX_FUSED_LITERAL_SLOTS`).
         slot_idx: u8,
         /// Bytecode register holding the property value.
         val_reg: u16,
     },
     /// Capture `val_reg` into `slot_idx`, allocate the object directly in `final_shape` with
-    /// `count` inline slots, bail out to `new_pc` on `TAG_EMPTY`, and store into `dst`.
+    /// `count` slots, bail out to `new_pc` on `TAG_EMPTY`, and store into `dst`.
     EmitFinal {
-        /// Inline slot index of the final property (`count - 1`).
+        /// Property slot index of the final property (`count - 1`).
         slot_idx: u8,
         /// Bytecode register holding the final property value.
         val_reg: u16,
@@ -188,7 +191,7 @@ pub enum ObjectLiteralInitAction {
         dst: u16,
         /// Final `ShapeId` raw value after all `count` transitions.
         final_shape: u32,
-        /// Number of inline properties initialized (`1..=INLINE_PROP_SLOTS`).
+        /// Number of properties initialized (`1..=MAX_FUSED_LITERAL_SLOTS`).
         count: u8,
         /// Bytecode PC of the skipped `NewObject` (bailout rewind target).
         new_pc: u32,
@@ -2298,7 +2301,7 @@ fn pure_literal_init_op_regs(op: OpCode) -> Option<(Option<u16>, [Option<u16>; 2
     }
 }
 
-/// Detects escaping `NewObject { dst }` followed in the same basic block by 1..=`INLINE_PROP_SLOTS`
+/// Detects escaping `NewObject { dst }` followed in the same basic block by 1..=`MAX_FUSED_LITERAL_SLOTS`
 /// consecutive `SetPropIc` ops whose IC transition entries chain cleanly from `ShapeId::ROOT`.
 fn find_object_literal_inits(
     proto: &FunctionProto,
@@ -2342,7 +2345,7 @@ fn find_object_literal_inits(
         let mut safe_to_rewind = true;
         let mut scan_pc = new_pc + 1;
 
-        while scan_pc < n && captures.len() < crate::heap::INLINE_PROP_SLOTS {
+        while scan_pc < n && captures.len() < MAX_FUSED_LITERAL_SLOTS {
             if jump_targets.contains(&scan_pc) {
                 break;
             }

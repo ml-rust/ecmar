@@ -1302,6 +1302,7 @@ struct HelperSigs {
     typeof_val: SigRef,
     new_object: SigRef,
     new_object_with_shape_inline: SigRef,
+    new_object_with_shape_vals: SigRef,
     new_array: SigRef,
     add_slow: SigRef,
     bigint_binop: SigRef,
@@ -1442,6 +1443,8 @@ impl HelperSigs {
             typeof_val: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             new_object: builder.import_signature(mk(&[ptr_ty], types::I64)),
             new_object_with_shape_inline: builder
+                .import_signature(mk(&[ptr_ty, types::I32, ptr_ty, types::I32], types::I64)),
+            new_object_with_shape_vals: builder
                 .import_signature(mk(&[ptr_ty, types::I32, ptr_ty, types::I32], types::I64)),
             new_array: builder.import_signature(mk(&[ptr_ty, ptr_ty, types::I32], types::I64)),
             add_slow: builder.import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
@@ -4249,7 +4252,7 @@ fn build_ir<'a>(
     let lit_vals_slot = if ir_analysis.object_literal_inits.has_any {
         Some(builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            (crate::heap::INLINE_PROP_SLOTS * 8) as u32,
+            (crate::jit::ir::MAX_FUSED_LITERAL_SLOTS * 8) as u32,
             3,
         )))
     } else {
@@ -23415,6 +23418,10 @@ mod tests {
             mega_prop_cache_ptr: std::ptr::null(),
             obj_has_own_prop_bits: 0,
             object_proto_clean: 0,
+            shape_enum_arrays_ptr: std::ptr::null(),
+            shape_enum_arrays_len: 0,
+            object_proto_idx: 0,
+            for_in_proto_clean: 0,
         };
         let outcome = compiled.execute(&mut ctx);
         (vm, outcome)
@@ -23898,6 +23905,10 @@ mod tests {
             mega_prop_cache_ptr: std::ptr::null(),
             obj_has_own_prop_bits: 0,
             object_proto_clean: 0,
+            shape_enum_arrays_ptr: std::ptr::null(),
+            shape_enum_arrays_len: 0,
+            object_proto_idx: 0,
+            for_in_proto_clean: 0,
         };
         let outcome = compiled.execute(&mut ctx);
         vm.pop_frame();

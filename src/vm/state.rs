@@ -970,6 +970,13 @@ pub struct ConsoleEntry {
 /// Number of slots in the VM-wide direct-mapped megamorphic property cache.
 #[cfg(feature = "jit")]
 pub(crate) const MEGA_PROP_CACHE_LEN: usize = 4096;
+/// Cached shape transition and slot copy plan for `{ ...src }` object spread.
+#[derive(Debug, Clone)]
+pub(crate) struct SpreadPlan {
+    pub(crate) result_shape: ShapeId,
+    pub(crate) copies: Box<[(u16, u16)]>,
+}
+
 /// Bitmask for indexing [`Vm::mega_prop_cache`].
 #[cfg(feature = "jit")]
 pub(crate) const MEGA_PROP_CACHE_MASK: u32 = (MEGA_PROP_CACHE_LEN as u32) - 1;
@@ -2152,6 +2159,12 @@ pub struct Vm {
     /// VM-wide direct-mapped megamorphic property cache (`(shape, atom) -> own/proto data slot`).
     #[cfg(feature = "jit")]
     pub(crate) mega_prop_cache: Box<[MegaPropEntry]>,
+    /// Cached enumerable-key `Array` handles indexed by `ShapeId::0` (`0` = uncached).
+    pub(crate) shape_enum_arrays: Vec<u64>,
+    /// Populated indices into `shape_enum_arrays` for O(populated) GC rooting and clearing.
+    pub(crate) shape_enum_array_indices: Vec<u32>,
+    /// Cached `(dst_shape, src_shape) -> SpreadPlan` transitions for fast `{ ...src }`.
+    pub(crate) spread_plan_cache: FxHashMap<(ShapeId, ShapeId), SpreadPlan>,
     /// Detailed per-function exit and compiled-code lifecycle stats (allocated only when `jit_stats_enabled`).
     #[cfg(feature = "jit")]
     pub(crate) jit_detail_stats: Option<Box<JitDetailStats>>,
@@ -2566,6 +2579,9 @@ impl Vm {
             global_lex_tables: Vec::new(),
             #[cfg(feature = "jit")]
             mega_prop_cache: vec![MegaPropEntry::default(); MEGA_PROP_CACHE_LEN].into_boxed_slice(),
+            shape_enum_arrays: Vec::new(),
+            shape_enum_array_indices: Vec::new(),
+            spread_plan_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
             jit_detail_stats: None,
             #[cfg(feature = "jit")]
@@ -4188,7 +4204,10 @@ impl Vm {
         self.bump_global_struct_epoch();
         self.sync_heap_default_protos();
         #[cfg(feature = "jit")]
-        self.sync_jit_ctx_realm();
+        {
+            self.sync_jit_ctx_realm();
+            self.sync_jit_ctx_for_in_cache();
+        }
         old
     }
 
@@ -6706,6 +6725,8 @@ impl Vm {
         if self.cur_realm.for_in_proto_ver == 0 {
             self.cur_realm.for_in_proto_ver = 1;
         }
+        #[cfg(feature = "jit")]
+        self.sync_jit_ctx_for_in_cache();
     }
 
     /// Invalidates `obj`'s validity cell and every transitive dependant via BFS (cycle-safe).
@@ -7126,6 +7147,37 @@ impl Vm {
             ctx.global_lex_ptr = ptr;
             ctx.global_lex_len = len;
         }
+    }
+
+    /// Refreshes `JitContext`'s cached shape enum key array table and `for..in` proto cleanliness flag.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn sync_jit_ctx_for_in_cache(&mut self) {
+        if self.jit_ctx.is_none() {
+            return;
+        }
+        let ptr = self.shape_enum_arrays.as_ptr();
+        let len = self.shape_enum_arrays.len();
+        let obj_proto = self.object_proto();
+        let object_proto_idx = obj_proto.map_or(0, Handle::index);
+        let for_in_proto_clean = u32::from(self.proto_chain_has_no_enum_keys(obj_proto));
+        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.shape_enum_arrays_ptr = ptr;
+            ctx.shape_enum_arrays_len = len;
+            ctx.object_proto_idx = object_proto_idx;
+            ctx.for_in_proto_clean = for_in_proto_clean;
+        }
+    }
+
+    /// Clears all cached shape enum key arrays in O(populated) and syncs `jit_ctx`.
+    pub(crate) fn clear_shape_enum_arrays(&mut self) {
+        for idx in self.shape_enum_array_indices.drain(..) {
+            if let Some(slot) = self.shape_enum_arrays.get_mut(idx as usize) {
+                *slot = 0;
+            }
+        }
+        #[cfg(feature = "jit")]
+        self.sync_jit_ctx_for_in_cache();
     }
 
     /// Allocates (or resets on re-declaration) a `GlobalLexCell` slot for `name` in the active realm.
@@ -8453,6 +8505,13 @@ impl Vm {
             for &v in &self.atom_str_cache {
                 if !v.is_empty() {
                     f("atom_str_cache", v);
+                }
+            }
+            for &idx in &self.shape_enum_array_indices {
+                if let Some(&bits) = self.shape_enum_arrays.get(idx as usize)
+                    && bits != 0
+                {
+                    f("shape_enum_arrays", JsValue::from_bits(bits));
                 }
             }
             #[cfg(feature = "jit")]
@@ -10739,6 +10798,7 @@ impl Vm {
         let start = std::time::Instant::now();
         self.sync_and_clear_fast_array_iters();
         self.atom_str_cache.clear();
+        self.clear_shape_enum_arrays();
         let mut roots = std::mem::take(&mut self.gc_roots_scratch);
         self.gather_gc_roots(&mut roots, false);
         let mut live_protos = vec![false; self.protos.len()];

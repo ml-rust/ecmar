@@ -932,6 +932,12 @@ pub(super) fn emit_object_literal(
     count: u8,
     new_pc: u32,
 ) -> Option<bool> {
+    let is_inline = usize::from(count) <= INLINE_PROP_SLOTS;
+    if !is_inline && !state.object_proto_clean {
+        state.current_deopt_rewind_pc.set(Some(new_pc));
+        state.jump_deopt(builder, new_pc);
+        return Some(true);
+    }
     let slot = state.lit_vals_slot?;
     let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
     let slow = builder.create_block();
@@ -939,15 +945,7 @@ pub(super) fn emit_object_literal(
         builder.set_cold_block(slow);
     }
     let done = builder.create_block();
-
     if state.object_proto_clean {
-        let vals: Vec<Value> = (0..usize::from(count).min(INLINE_PROP_SLOTS))
-            .map(|i| {
-                builder
-                    .ins()
-                    .load(types::I64, MemFlagsData::trusted(), ptr, (i * 8) as i32)
-            })
-            .collect();
         // A setter installed on `Object.prototype` or `Array.prototype` bumps `scalar_repl_cell`.
         let ver_ptr = load_ctx_word(
             builder,
@@ -972,36 +970,72 @@ pub(super) fn emit_object_literal(
         let guarded = builder.create_block();
         builder.ins().brif(same, guarded, &[], slow, &[]);
         builder.switch_to_block(guarded);
-        let val = emit_inline_object(builder, state, final_shape, &vals, slow)?;
-        builder.def_var(state.tmp_i64, val);
-        builder.ins().jump(done, &[]);
+        if is_inline {
+            let vals: Vec<Value> = (0..usize::from(count))
+                .map(|i| {
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), ptr, (i * 8) as i32)
+                })
+                .collect();
+            let val = emit_inline_object(builder, state, final_shape, &vals, slow)?;
+            builder.def_var(state.tmp_i64, val);
+            builder.ins().jump(done, &[]);
+        } else {
+            let shape_v = imm32(builder, final_shape);
+            let count_v = imm32(builder, u32::from(count));
+            let val = call_helper(
+                builder,
+                state,
+                pc,
+                offset_of!(JitHelpers, new_object_with_shape_vals),
+                state.sigs.new_object_with_shape_vals,
+                &[state.ctx_ptr, shape_v, ptr, count_v],
+            )?;
+            let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
+            let bail = builder.create_block();
+            builder.set_cold_block(bail);
+            let ok = builder.create_block();
+            builder.ins().brif(is_empty, bail, &[], ok, &[]);
+            builder.switch_to_block(bail);
+            state.current_deopt_rewind_pc.set(Some(new_pc));
+            state.jump_deopt(builder, new_pc);
+            builder.switch_to_block(ok);
+            builder.def_var(state.tmp_i64, val);
+            builder.ins().jump(done, &[]);
+        }
     } else {
         builder.ins().jump(slow, &[]);
     }
 
     // The helper roots the slot values before it can collect.
     builder.switch_to_block(slow);
-    let shape_v = imm32(builder, final_shape);
-    let count_v = imm32(builder, u32::from(count));
-    let val = call_helper(
-        builder,
-        state,
-        pc,
-        offset_of!(JitHelpers, new_object_with_shape_inline),
-        state.sigs.new_object_with_shape_inline,
-        &[state.ctx_ptr, shape_v, ptr, count_v],
-    )?;
-    let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
-    let bail = builder.create_block();
-    builder.set_cold_block(bail);
-    let ok = builder.create_block();
-    builder.ins().brif(is_empty, bail, &[], ok, &[]);
-    builder.switch_to_block(bail);
-    state.current_deopt_rewind_pc.set(Some(new_pc));
-    state.jump_deopt(builder, new_pc);
-    builder.switch_to_block(ok);
-    builder.def_var(state.tmp_i64, val);
-    builder.ins().jump(done, &[]);
+    if is_inline {
+        let shape_v = imm32(builder, final_shape);
+        let count_v = imm32(builder, u32::from(count));
+        let val = call_helper(
+            builder,
+            state,
+            pc,
+            offset_of!(JitHelpers, new_object_with_shape_inline),
+            state.sigs.new_object_with_shape_inline,
+            &[state.ctx_ptr, shape_v, ptr, count_v],
+        )?;
+        let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_EMPTY);
+        let bail = builder.create_block();
+        builder.set_cold_block(bail);
+        let ok = builder.create_block();
+        builder.ins().brif(is_empty, bail, &[], ok, &[]);
+        builder.switch_to_block(bail);
+        state.current_deopt_rewind_pc.set(Some(new_pc));
+        state.jump_deopt(builder, new_pc);
+        builder.switch_to_block(ok);
+        builder.def_var(state.tmp_i64, val);
+        builder.ins().jump(done, &[]);
+    } else {
+        state.current_deopt_rewind_pc.set(Some(new_pc));
+        state.jump_deopt(builder, new_pc);
+    }
 
     builder.switch_to_block(done);
     let val = builder.use_var(state.tmp_i64);
@@ -1412,7 +1446,86 @@ fn emit_object_keys(
 ) -> Option<bool> {
     let obj_v = state.read_reg(builder, obj, pc)?;
     let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-    let res = call_runtime_op(builder, state, pc, RuntimeOp::ObjectKeys, 0, obj_v, undef_v)?;
+
+    let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+    let merge_blk = builder.create_block();
+    builder.append_block_param(merge_blk, types::I64);
+
+    // Inline fast path: when `Object.prototype` has no enumerable keys on its chain and
+    // `obj` is a plain non-dict arena object with `Object.prototype`, read the cached
+    // key-array handle directly from `ctx.shape_enum_arrays_ptr[shape]`.
+    let proto_clean = load_ctx_word(
+        builder,
+        state,
+        types::I32,
+        offset_of!(JitContext, for_in_proto_clean),
+    );
+    let clean_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, proto_clean, 0);
+    let obj_blk = builder.create_block();
+    builder.ins().brif(clean_ok, obj_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(obj_blk);
+    let forbidden = CellFlags::DICT_MODE.bits()
+        | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
+    let (_off, hdr_fast, shape_fast) =
+        emit_arena_object_hdr(builder, state, obj_v, slow_blk, forbidden);
+    let obj_proto_idx = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), hdr_fast, 8);
+    let want_proto_idx = load_ctx_word(
+        builder,
+        state,
+        types::I32,
+        offset_of!(JitContext, object_proto_idx),
+    );
+    let proto_eq = builder
+        .ins()
+        .icmp(IntCC::Equal, obj_proto_idx, want_proto_idx);
+    let bounds_blk = builder.create_block();
+    builder.ins().brif(proto_eq, bounds_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(bounds_blk);
+    let shape_idx = builder.ins().uextend(state.ptr_ty, shape_fast);
+    let table_len = load_ctx_word(
+        builder,
+        state,
+        state.ptr_ty,
+        offset_of!(JitContext, shape_enum_arrays_len),
+    );
+    let in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, shape_idx, table_len);
+    let tbl_blk = builder.create_block();
+    builder.ins().brif(in_bounds, tbl_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(tbl_blk);
+    let table_ptr = load_ctx_word(
+        builder,
+        state,
+        state.ptr_ty,
+        offset_of!(JitContext, shape_enum_arrays_ptr),
+    );
+    let byte_off = builder.ins().ishl_imm_u(shape_idx, 3);
+    let elem_ptr = builder.ins().iadd(table_ptr, byte_off);
+    let arr_bits = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), elem_ptr, 0);
+    let has_arr = builder.ins().icmp_imm_s(IntCC::NotEqual, arr_bits, 0);
+    builder.ins().brif(
+        has_arr,
+        merge_blk,
+        &[BlockArg::Value(arr_bits)],
+        slow_blk,
+        &[],
+    );
+
+    builder.switch_to_block(slow_blk);
+    let slow_res = call_runtime_op(builder, state, pc, RuntimeOp::ObjectKeys, 0, obj_v, undef_v)?;
+    builder.ins().jump(merge_blk, &[BlockArg::Value(slow_res)]);
+
+    builder.switch_to_block(merge_blk);
+    let res = builder.block_params(merge_blk)[0];
     state.write_reg(builder, dst, res, pc + 1)?;
     if snap == u16::MAX {
         return Some(false);

@@ -4182,6 +4182,77 @@ impl Heap {
         Ok(handle)
     }
 
+    /// Copies property slots from `src` into `dst`, sets `dst`'s shape to `shape`,
+    /// and runs a single write barrier on `dst`.
+    ///
+    /// When `copies` is `None`, every slot `0..src_slot_len` is copied verbatim
+    /// (fast path for spreading into an empty root-shaped `dst`).
+    /// When `copies` is `Some(plan)`, each `(dst_slot, src_slot)` pair is copied.
+    pub(crate) fn copy_object_slots_with_shape(
+        &mut self,
+        dst: Handle,
+        src: Handle,
+        shape: ShapeId,
+        copies: Option<&[(u16, u16)]>,
+    ) -> EcmaResult<()> {
+        let dst_cell = dst.index();
+        let src_cell = src.index();
+        match copies {
+            None => {
+                let src_len = self.gc.read(src_cell, arena_store::OBJ_SLOT_LEN_OFFSET) as u32;
+                let inline_n = (src_len as usize).min(INLINE_PROP_SLOTS) as u32;
+                for i in 0..inline_n {
+                    let bits = self.gc.read(src_cell, arena_store::OBJ_INLINE_OFFSET + i);
+                    self.gc
+                        .write_value(dst_cell, arena_store::OBJ_INLINE_OFFSET + i, bits);
+                }
+                if src_len > INLINE_PROP_SLOTS as u32 {
+                    let ov_len = src_len - INLINE_PROP_SLOTS as u32;
+                    let src_storage = self.gc.storage(src_cell);
+                    let mut ov_vals: Vec<JsValue> = Vec::with_capacity(ov_len as usize);
+                    for i in 0..ov_len {
+                        let v = if src_storage != 0 {
+                            JsValue::from_bits(
+                                self.gc
+                                    .read(src_storage, arena_store::SLOTS_DATA_OFFSET + i),
+                            )
+                        } else {
+                            JsValue::undefined()
+                        };
+                        ov_vals.push(v);
+                    }
+                    let new_storage = arena_store::alloc_slots_cell(
+                        &mut self.gc,
+                        &mut self.tables,
+                        ov_len,
+                        &ov_vals,
+                    )
+                    .map_err(|_| EcmaError::OutOfMemory)?;
+                    self.gc.set_storage(dst_cell, new_storage);
+                }
+                self.gc
+                    .write_raw(dst_cell, arena_store::OBJ_SLOT_LEN_OFFSET, src_len as u64);
+            }
+            Some(plan) => {
+                for &(dst_slot, src_slot) in plan {
+                    let val = arena_store::read_obj_slot(&self.gc, src_cell, src_slot as u32)
+                        .unwrap_or_else(JsValue::undefined);
+                    arena_store::write_obj_slot(
+                        &mut self.gc,
+                        &mut self.tables,
+                        dst_cell,
+                        dst_slot as u32,
+                        val,
+                    )
+                    .map_err(|_| EcmaError::OutOfMemory)?;
+                }
+            }
+        }
+        self.gc.set_shape(dst_cell, shape.0);
+        self.write_barrier(dst_cell as usize);
+        Ok(())
+    }
+
     /// Marks any allocated cell as having been installed on a prototype chain.
     #[inline]
     pub(crate) fn mark_as_prototype(&mut self, handle: Handle) {

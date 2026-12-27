@@ -249,28 +249,54 @@ impl Vm {
                             && !dst_o.is_dict()
                             && dst_o.shape().is_plain() =>
                     {
-                        Some((src_o.shape(), src_o.slot_len()))
+                        Some((dst_o.shape(), src_o.shape(), src_o.slot_len()))
                     }
                     _ => None,
                 }
             } else {
                 None
             };
-        let Some((src_shape, src_slot_len)) = plain_pair.filter(|&(_, len)| len as usize <= 8)
-        else {
+        let Some((dst_shape, src_shape, src_slot_len)) = plain_pair else {
             return self.copy_data_properties(dh, s, &[]);
         };
-        const STACK_OBJ_CAP: usize = 8;
-        let mut stack_entries: [Option<(crate::atom::PropertyKey, JsValue)>; STACK_OBJ_CAP] =
-            Default::default();
-        let mut count = 0usize;
+        // Fast path 1: spreading into an empty root-shaped object copies slots verbatim.
+        if dst_shape == crate::shape::ShapeId::ROOT {
+            let keys = self.shapes.keys(src_shape);
+            let all_non_digit = keys.iter().take(src_slot_len as usize).all(|k| match *k {
+                crate::atom::PropertyKey::String(a) => !self
+                    .shapes
+                    .atoms
+                    .str(a)
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit),
+                _ => false,
+            });
+            if all_non_digit && keys.len() >= src_slot_len as usize {
+                return self
+                    .heap
+                    .copy_object_slots_with_shape(dh, sh, src_shape, None);
+            }
+            return self.copy_data_properties(dh, s, &[]);
+        }
+        // Fast path 2: cached (dst_shape, src_shape) transition and copy plan.
+        if src_slot_len as usize > 16 {
+            return self.copy_data_properties(dh, s, &[]);
+        }
+        if let Some(plan) = self.spread_plan_cache.get(&(dst_shape, src_shape)).cloned() {
+            return self.heap.copy_object_slots_with_shape(
+                dh,
+                sh,
+                plan.result_shape,
+                Some(&plan.copies),
+            );
+        }
+        let mut src_keys: [Option<crate::atom::PropertyKey>; 16] = [None; 16];
+        let mut key_count = 0usize;
         let mut needs_ordered = false;
         {
             let keys = self.shapes.keys(src_shape);
-            for (idx, k) in keys.iter().enumerate() {
-                if idx >= src_slot_len as usize {
-                    break;
-                }
+            for k in keys.iter().take(src_slot_len as usize) {
                 let digit_start = match *k {
                     crate::atom::PropertyKey::String(a) => self
                         .shapes
@@ -285,19 +311,46 @@ impl Vm {
                     needs_ordered = true;
                     break;
                 }
-                if let Some(v) = self.heap.get_object_slot(sh, idx as u32) {
-                    stack_entries[count] = Some((*k, v));
-                    count += 1;
-                }
+                src_keys[key_count] = Some(*k);
+                key_count += 1;
             }
         }
         if needs_ordered {
             return self.copy_data_properties(dh, s, &[]);
         }
-        for (k, v) in stack_entries.iter().take(count).flatten() {
-            let _ = self.heap.set_property_key(dh, *k, *v, &mut self.shapes)?;
+        let mut cur_shape = dst_shape;
+        let mut copies: Vec<(u16, u16)> = Vec::with_capacity(key_count);
+        for (src_slot, key_opt) in src_keys.iter().take(key_count).enumerate() {
+            let Some(key) = *key_opt else {
+                continue;
+            };
+            if let Some((existing_slot, existing_attrs)) = self.shapes.find(cur_shape, key) {
+                if existing_attrs.is_accessor() || !existing_attrs.writable() {
+                    return self.copy_data_properties(dh, s, &[]);
+                }
+                copies.push((existing_slot as u16, src_slot as u16));
+            } else {
+                let (next_shape, new_slot, _) = self.shapes.try_transition_key(
+                    cur_shape,
+                    key,
+                    crate::shape::SlotAttrs::DEFAULT,
+                )?;
+                cur_shape = next_shape;
+                copies.push((new_slot as u16, src_slot as u16));
+            }
         }
-        Ok(())
+        let copies_box = copies.into_boxed_slice();
+        let res = self
+            .heap
+            .copy_object_slots_with_shape(dh, sh, cur_shape, Some(&copies_box));
+        self.spread_plan_cache.insert(
+            (dst_shape, src_shape),
+            super::state::SpreadPlan {
+                result_shape: cur_shape,
+                copies: copies_box,
+            },
+        );
+        res
     }
 
     /// Executes object rest, excluding the keys listed in `excl`.
@@ -434,7 +487,7 @@ impl Vm {
 
     /// Returns `true` when `proto` and its entire prototype chain contain no proxies
     /// and no enumerable non-symbol, non-private keys (zero heap allocation).
-    fn proto_chain_has_no_enum_keys(&self, proto: Option<Handle>) -> bool {
+    pub(crate) fn proto_chain_has_no_enum_keys(&self, proto: Option<Handle>) -> bool {
         let Some(start) = proto else {
             return true;
         };
@@ -503,12 +556,43 @@ impl Vm {
                 .map(|obj| (obj.shape(), obj.proto()))
             && self.proto_chain_has_no_enum_keys(proto)
         {
+            let cacheable =
+                proto == self.object_proto() && shape.0 <= crate::shape::ShapeId::INDEX_MASK;
+            if cacheable
+                && let Some(&cached) = self.shape_enum_arrays.get(shape.0 as usize)
+                && cached != 0
+            {
+                return Ok(JsValue::from_bits(cached));
+            }
             let keys = self.shapes.enum_keys_arc(shape);
             let mut vals = self.heap.take_reusable_array_vec(keys.len());
             for &k in keys.iter() {
                 vals.push(self.get_or_alloc_atom_str(k)?);
             }
-            return Ok(JsValue::from_handle(self.heap.alloc_array(vals)?));
+            let arr = JsValue::from_handle(self.heap.alloc_array(vals)?);
+            if cacheable {
+                let idx = shape.0 as usize;
+                if self.shape_enum_arrays.len() <= idx {
+                    self.shape_enum_arrays.resize(idx + 1, 0);
+                }
+                if self.shape_enum_arrays[idx] == 0 {
+                    self.shape_enum_array_indices.push(shape.0);
+                }
+                self.shape_enum_arrays[idx] = arr.to_bits();
+                #[cfg(feature = "jit")]
+                {
+                    self.sync_jit_ctx_for_in_cache();
+                    for &k in keys.iter() {
+                        if let crate::atom::PropertyKey::String(atom) = k
+                            && let Some((slot, attrs)) = self.shapes.find(shape, k)
+                            && !attrs.is_accessor()
+                        {
+                            self.record_mega_prop_own(shape, atom, slot, true);
+                        }
+                    }
+                }
+            }
+            return Ok(arr);
         }
         let keys = self.for_in_keys(o)?;
         let mut vals = self.heap.take_reusable_array_vec(keys.len());

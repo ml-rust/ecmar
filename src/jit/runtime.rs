@@ -210,6 +210,14 @@ pub struct JitContext {
     pub(crate) obj_has_own_prop_bits: u64,
     /// `1` when current realm's `Object.prototype` has only writable data props, else `0`.
     pub(crate) object_proto_clean: u32,
+    /// Pointer to `Vm::shape_enum_arrays` (`u64` array handle bits indexed by `ShapeId::0`, `0` = uncached).
+    pub shape_enum_arrays_ptr: *const u64,
+    /// Length of `Vm::shape_enum_arrays`.
+    pub shape_enum_arrays_len: usize,
+    /// Handle index of current realm's `Object.prototype` (`0` when unset).
+    pub object_proto_idx: u32,
+    /// `1` iff current realm's `Object.prototype` has no enumerable keys on its chain, else `0`.
+    pub for_in_proto_clean: u32,
 }
 
 /// Addresses that inline allocation reads and updates, shared with Rust so no
@@ -389,6 +397,10 @@ impl JitContext {
             mega_prop_cache_ptr,
             obj_has_own_prop_bits: 0,
             object_proto_clean: 0,
+            shape_enum_arrays_ptr: std::ptr::null(),
+            shape_enum_arrays_len: 0,
+            object_proto_idx: 0,
+            for_in_proto_clean: 0,
         }
     }
 
@@ -492,6 +504,9 @@ pub struct JitHelpers {
     /// Allocates an ordinary object with `shape_id` and up to 4 inline slots from `vals_ptr`.
     /// Returns `TAG_EMPTY` if `Object.prototype` is no longer clean (setter installed).
     pub new_object_with_shape_inline: extern "C" fn(*mut JitContext, u32, *const u64, u32) -> u64,
+    /// Allocates an ordinary object with `shape_id` and up to 8 slot values (inline + overflow)
+    /// copied from `vals_ptr[..count]`. Returns `TAG_EMPTY` on error.
+    pub new_object_with_shape_vals: extern "C" fn(*mut JitContext, u32, *const u64, u32) -> u64,
     /// Allocates an array from `count` contiguous NaN-boxed elements at `elems_ptr`.
     pub new_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
     /// Evaluates non-numeric ECMAScript `+` (string concatenation, BigInt, coercion).
@@ -678,6 +693,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     typeof_val: jit_typeof_val,
     new_object: jit_new_object,
     new_object_with_shape_inline: jit_new_object_with_shape_inline,
+    new_object_with_shape_vals: jit_new_object_with_shape_vals,
     new_array: jit_new_array,
     add_slow: jit_add_slow,
     add_str_str_leaf: jit_add_str_str_leaf,
@@ -4016,6 +4032,37 @@ pub extern "C" fn jit_new_object_with_shape_inline(
             return Ok(TAG_EMPTY);
         }
         let h = vm.heap.alloc_object_with_inline(
+            vm.cur_realm.object_proto,
+            crate::shape::ShapeId(shape_id),
+            &vals[..n],
+        )?;
+        Ok(JsValue::from_handle(h).to_bits())
+    })
+}
+
+/// Allocates an ordinary object with `shape_id` and up to 8 slot values (inline + overflow)
+/// copied from `vals_ptr[..count]`. Returns `TAG_EMPTY` (`0xfffe_0000_0000_0000`) on error.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_new_object_with_shape_vals(
+    ctx: *mut JitContext,
+    shape_id: u32,
+    vals_ptr: *const u64,
+    count: u32,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_new_object_with_shape_vals");
+    const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000;
+    const MAX_SLOTS: usize = 8;
+    let n = (count as usize).min(MAX_SLOTS);
+    let mut vals = [JsValue::undefined(); MAX_SLOTS];
+    if n > 0 && !vals_ptr.is_null() {
+        // SAFETY: Cranelift stack slot holds `n` initialized `u64` NaN-boxed values.
+        let raw = unsafe { slice::from_raw_parts(vals_ptr, n) };
+        for (dst, &bits) in vals[..n].iter_mut().zip(raw.iter()) {
+            *dst = JsValue::from_bits(bits);
+        }
+    }
+    with_ctx_vm_gc_retry(ctx, TAG_EMPTY, &vals[..n], |vm, _frame_idx, _proto_id| {
+        let h = vm.heap.alloc_object_with_slots(
             vm.cur_realm.object_proto,
             crate::shape::ShapeId(shape_id),
             &vals[..n],

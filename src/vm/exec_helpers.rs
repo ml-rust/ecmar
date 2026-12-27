@@ -7974,6 +7974,11 @@ impl Vm {
         ctx.function_proto_idx = self.fn_default_proto(false, false).map_or(0, Handle::index);
         ctx.obj_has_own_prop_bits = self.current_obj_has_own_prop_bits();
         ctx.object_proto_clean = u32::from(self.is_virtual_alloc_proto_clean());
+        ctx.shape_enum_arrays_ptr = self.shape_enum_arrays.as_ptr();
+        ctx.shape_enum_arrays_len = self.shape_enum_arrays.len();
+        ctx.object_proto_idx = self.cur_realm.object_proto.map_or(0, Handle::index);
+        ctx.for_in_proto_clean =
+            u32::from(self.proto_chain_has_no_enum_keys(self.cur_realm.object_proto));
         self.jit_ctx = Some(ctx);
         Some(())
     }
@@ -9161,6 +9166,10 @@ impl Vm {
             mega_prop_cache_ptr: self.mega_prop_cache.as_ptr(),
             obj_has_own_prop_bits: self.current_obj_has_own_prop_bits(),
             object_proto_clean: u32::from(self.is_virtual_alloc_proto_clean()),
+            shape_enum_arrays_ptr: self.shape_enum_arrays.as_ptr(),
+            shape_enum_arrays_len: self.shape_enum_arrays.len(),
+            object_proto_idx: self.object_proto().map_or(0, crate::Handle::index),
+            for_in_proto_clean: u32::from(self.proto_chain_has_no_enum_keys(self.object_proto())),
         };
         let last_gc_runs = self.heap.gc_runs();
         let last_reg_stack_cap = self.reg_stack.capacity();
