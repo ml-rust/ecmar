@@ -4304,8 +4304,8 @@ impl Heap {
         self.alloc(HeapObject::Array(elements))
     }
 
-    /// Allocates a holey array of length `len`, storing arrays up to
-    /// [`arena_store::INLINE_ARRAY_CAP`] directly inline without a backing `Vec`.
+    /// Allocates a holey array of length `len`, storing small arrays
+    /// directly inline without a backing `Vec`.
     #[inline]
     pub fn alloc_holey_array(&mut self, len: usize) -> EcmaResult<Handle> {
         if len <= arena_store::INLINE_ARRAY_CAP {
