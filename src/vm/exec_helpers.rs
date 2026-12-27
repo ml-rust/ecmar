@@ -7501,6 +7501,14 @@ impl Vm {
         code_len: usize,
         fast_execs: u32,
     ) -> bool {
+        if self
+            .jit_table
+            .get(proto_id as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.deopt_count >= MAX_JIT_DEOPTS)
+        {
+            return false;
+        }
         fast_execs >= self.baseline_tier_up_threshold(proto_id, has_loop, code_len)
     }
 
@@ -9294,13 +9302,17 @@ impl Vm {
                 {
                     entry.disabled = true;
                 }
-            } else if should_recompile && !self.sync_jit {
-                self.enqueue_bg_compile(
-                    crate::jit::bg::BgJobKind::WholeFn { proto_id },
-                    1,
-                    true,
-                    Vec::new(),
-                );
+            } else if should_recompile {
+                if self.sync_jit {
+                    self.maybe_compile_native_jit(proto_id);
+                } else {
+                    self.enqueue_bg_compile(
+                        crate::jit::bg::BgJobKind::WholeFn { proto_id },
+                        1,
+                        true,
+                        Vec::new(),
+                    );
+                }
             }
         }
         if let Some(frame) = self.frames.get_mut(frame_idx) {
@@ -10157,7 +10169,36 @@ mod jit_deopt_tests {
 
     #[test]
     fn whole_function_deopt_caps_and_disables() -> EcmaResult<()> {
-        let mut vm = Vm::new(sync_jit_cfg());
+        // With Baseline enabled, repeated Tier-2 bailouts downgrade to Baseline rather than
+        // stranding a hot function in the interpreter.
+        let mut base_cfg = sync_jit_cfg();
+        base_cfg.baseline_threshold = 8;
+        base_cfg.jit_loop_free_threshold = 100;
+        let mut vm_base = Vm::new(base_cfg);
+        if vm_base.jit_compiler.is_none() {
+            return Ok(());
+        }
+        let _ = run_script(
+            &mut vm_base,
+            "var sink = 0; function bit(x) { sink = 1; return x | 0; } for (let i = 0; i < 2500; i++) { bit(1); }",
+        )?;
+        for _ in 0..(MAX_JIT_DEOPTS + 4) {
+            let _ = run_script(&mut vm_base, "bit(true);")?;
+        }
+        let still_compiled = vm_base
+            .jit_table
+            .iter()
+            .filter_map(Option::as_ref)
+            .find(|e| e.compiled.is_some() && !e.disabled);
+        assert!(
+            still_compiled.is_some(),
+            "expected hot function to remain compiled (Tier-2 or Baseline), not disabled into interpreter"
+        );
+
+        // With Baseline disabled, repeated Tier-2 bailouts still cap and disable.
+        let mut no_base_cfg = sync_jit_cfg();
+        no_base_cfg.baseline_threshold = u32::MAX;
+        let mut vm = Vm::new(no_base_cfg);
         if vm.jit_compiler.is_none() {
             return Ok(());
         }
@@ -10173,7 +10214,7 @@ mod jit_deopt_tests {
             has_compiled,
             "expected function to compile before deopt test"
         );
-        for _ in 0..(MAX_JIT_DEOPTS + 2) {
+        for _ in 0..(MAX_JIT_DEOPTS + 4) {
             let _ = run_script(&mut vm, "bit(true);")?;
         }
         let disabled_entry = vm

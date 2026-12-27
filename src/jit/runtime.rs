@@ -592,6 +592,8 @@ pub struct JitHelpers {
     pub push_try: extern "C" fn(*mut JitContext, u32, u32, u32),
     /// Removes the innermost try handler.
     pub pop_try: extern "C" fn(*mut JitContext),
+    /// Records a `TypeError` for a derived constructor returning a non-undefined primitive.
+    pub throw_derived_ctor_return: extern "C" fn(*mut JitContext),
     /// Spread call: `(kind, callee, this, args_array, pc)`.
     pub call_spread: extern "C" fn(*mut JitContext, u32, u64, u64, u64, u32) -> u64,
     /// Allocates a rest-parameter array from `(args_ptr, count)`; returns `TAG_EMPTY` on error.
@@ -739,6 +741,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     window_exit: jit_window_exit,
     push_try: jit_push_try,
     pop_try: jit_pop_try,
+    throw_derived_ctor_return: jit_throw_derived_ctor_return,
     call_spread: jit_call_spread,
     alloc_rest_array: jit_alloc_rest_array,
     call_apply_args: jit_call_apply_args,
@@ -1813,6 +1816,18 @@ pub extern "C" fn jit_push_try(
         let frame_idx = active_frame(vm, (*ctx).frame_idx);
         vm.exec_push_try(frame_idx, catch_target, catch_reg as u16, finally_target);
     }
+}
+
+/// Records a `TypeError` when a derived constructor returns a non-undefined primitive.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_throw_derived_ctor_return(ctx: *mut JitContext) {
+    if ctx.is_null() {
+        return;
+    }
+    record_error(
+        ctx,
+        EcmaError::TypeError("Derived constructors may only return object or undefined".into()),
+    );
 }
 
 /// Removes the innermost handler record (`OpCode::PopTry`).

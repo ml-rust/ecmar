@@ -12950,6 +12950,29 @@ fn emit_direct_call_sequence_ext(
             offset_of!(JitFrame, this_val) as i32,
         );
         let overrides = emit_is_ctor_object_override(builder, raw_ret_bits);
+        if is_derived_construct {
+            let is_undef = builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, raw_ret_bits, TAG_UNDEFINED);
+            let derived_ok = builder.ins().bor(overrides, is_undef);
+            let derived_err_blk = builder.create_block();
+            builder.set_cold_block(derived_err_blk);
+            let derived_ok_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(derived_ok, derived_ok_blk, &[], derived_err_blk, &[]);
+
+            builder.switch_to_block(derived_err_blk);
+            let throw_fn =
+                state.load_helper_fn(builder, offset_of!(JitHelpers, throw_derived_ctor_return));
+            builder
+                .ins()
+                .call_indirect(state.sigs.pop_try, throw_fn, &[state.ctx_ptr]);
+            state.check_helper_error_flushed(builder, pc + 1);
+            builder.ins().jump(derived_ok_blk, &[]);
+
+            builder.switch_to_block(derived_ok_blk);
+        }
         builder.ins().select(overrides, raw_ret_bits, saved_this)
     } else {
         raw_ret_bits
