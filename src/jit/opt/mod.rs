@@ -2007,6 +2007,9 @@ pub struct Block {
     pub term: Terminator,
     /// True if this block is the header of a natural loop.
     pub is_loop_header: bool,
+    /// True when the block sits inside an inlined callback loop where mid-loop
+    /// deoptimization to the pre-loop call PC would re-execute side effects.
+    pub no_deopt_speculation: bool,
 }
 
 /// Typed SSA control-flow graph for a single function (plus any inlined callees).
@@ -2076,6 +2079,7 @@ impl OptGraph {
             insts: Vec::new(),
             term: Terminator::Unreachable,
             is_loop_header: false,
+            no_deopt_speculation: false,
         });
         id
     }

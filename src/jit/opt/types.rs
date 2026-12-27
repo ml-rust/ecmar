@@ -95,8 +95,9 @@ pub fn run_types(graph: &mut OptGraph) {
             }
 
             // Infer instruction repr & facts and specialize generic numeric ops when safe.
+            let no_deopt = graph.blocks[bi].no_deopt_speculation;
             for inst in &mut graph.blocks[bi].insts {
-                let can_speculate = !graph.deopted_pcs.contains(&inst.pc);
+                let can_speculate = !no_deopt && !graph.deopted_pcs.contains(&inst.pc);
                 let (new_op, new_r, new_f) = infer_inst(
                     inst.id,
                     &inst.op,
@@ -350,10 +351,11 @@ fn insert_boundary_conversions(
         let old_insts = std::mem::take(&mut graph.blocks[bi].insts);
         let mut new_insts: Vec<Inst> = Vec::with_capacity(old_insts.len());
 
+        let no_deopt = graph.blocks[bi].no_deopt_speculation;
         for mut inst in old_insts {
             let pc = inst.pc;
             let orig_frame = orig_frames.get(&inst.id).copied();
-            let can_speculate = !graph.deopted_pcs.contains(&pc);
+            let can_speculate = !no_deopt && !graph.deopted_pcs.contains(&pc);
 
             let coerce_for = |graph: &mut OptGraph,
                               out: &mut Vec<Inst>,
@@ -428,7 +430,7 @@ fn insert_boundary_conversions(
                         reprs.insert(unb, Repr::I32);
                         unb
                     }
-                    (Repr::Boxed, Repr::F64) => {
+                    (Repr::Boxed, Repr::F64) if can_speculate => {
                         let frame = frame_opt
                             .or_else(|| {
                                 graph

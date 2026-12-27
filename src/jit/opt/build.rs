@@ -426,6 +426,9 @@ fn supports_inline_callee<'a>(
             | OpCode::EndFinally { .. }
             | OpCode::GetIterator { .. }
             | OpCode::IteratorNext { .. }
+            | OpCode::PushContext { .. }
+            | OpCode::PopContext
+            | OpCode::CopyContext
             | OpCode::MakeClosure { .. } => return false,
             _ => {
                 if matches!(op, OpCode::StoreCtx { .. }) {
@@ -527,7 +530,10 @@ fn lookup_mono_js_callee<'a>(
         return None;
     };
     let view = lookup_callee(proto_id)?;
-    if !view.proto.is_class_ctor && supports_inline_callee(view.proto, depth + 1, lookup_callee) {
+    if !view.proto.is_class_ctor
+        && proto_has_no_ctx_ops(view.proto)
+        && supports_inline_callee(view.proto, depth + 1, lookup_callee)
+    {
         Some((proto_id, view))
     } else {
         None
@@ -552,6 +558,40 @@ fn is_array_cb_method_get(
         Some(IcSlot::MonoOwn(_)) => false,
     };
     ok_ic.then_some(kind)
+}
+
+/// Returns `true` when every bytecode in an array-callback body lowers without
+/// any mid-loop deopt to the caller's `call_pc` (assuming `types.rs` suppresses
+/// deopting speculation via `Block::no_deopt_speculation`).
+fn cb_proto_is_loop_deopt_free(proto: &FunctionProto) -> bool {
+    proto.code.iter().all(|op| match op {
+        OpCode::Nop
+        | OpCode::LoadSmi { .. }
+        | OpCode::LoadUndef { .. }
+        | OpCode::LoadNull { .. }
+        | OpCode::LoadBool { .. }
+        | OpCode::LoadThis { .. }
+        | OpCode::Move { .. }
+        | OpCode::GetGlobal { .. }
+        | OpCode::LoadCtx { .. }
+        | OpCode::LoadCtxChecked { .. }
+        | OpCode::StoreCtx { depth: 0, .. }
+        | OpCode::Add { .. }
+        | OpCode::AddInt { .. }
+        | OpCode::IncLocal { .. }
+        | OpCode::Not { .. }
+        | OpCode::StrictEq { .. }
+        | OpCode::StrictNe { .. }
+        | OpCode::Jump { .. }
+        | OpCode::JumpIfTrue { .. }
+        | OpCode::JumpIfFalse { .. }
+        | OpCode::Return { .. } => true,
+        OpCode::LoadConst { idx, .. } => matches!(
+            proto.constants.get(*idx as usize),
+            Some(Constant::Number(_) | Constant::String(_))
+        ),
+        _ => false,
+    })
 }
 
 fn match_array_cb_sites<'a>(
@@ -621,6 +661,7 @@ fn match_array_cb_sites<'a>(
         };
         if let Some(cb_view) = lookup_callee(cb_proto_id)
             && supports_inline_callee(cb_view.proto, 1, lookup_callee)
+            && cb_proto_is_loop_deopt_free(cb_view.proto)
         {
             // Ensure callback register is not read between `cb_pc` and `i`, nor read
             // after `i` before being overwritten (chained `.map(...).filter(...)` reuses
@@ -5646,6 +5687,8 @@ fn emit_array_cb_loop<'a>(
     } else {
         vec![elem, i_phi, arr_v]
     };
+    graph.block_mut(body_bb).no_deopt_speculation = true;
+    let cb_blk_start = graph.blocks.len();
     let (body_bb, cb_ret) = inline_straight_line_callee(
         graph,
         body_bb,
@@ -5659,6 +5702,10 @@ fn emit_array_cb_loop<'a>(
         1,
         lookup_callee,
     )?;
+    for b in &mut graph.blocks[cb_blk_start..] {
+        b.no_deopt_speculation = true;
+    }
+    graph.block_mut(body_bb).no_deopt_speculation = true;
 
     let (latch_bb, next_acc) = match site.kind {
         ArrayCbKind::ForEach => (body_bb, None),
@@ -5683,6 +5730,8 @@ fn emit_array_cb_loop<'a>(
         ArrayCbKind::Filter => {
             let push_bb = graph.add_block(site.call_pc);
             let inc_bb = graph.add_block(site.call_pc);
+            graph.block_mut(push_bb).no_deopt_speculation = true;
+            graph.block_mut(inc_bb).no_deopt_speculation = true;
             let pred = emit_inst(
                 graph,
                 body_bb,
@@ -5715,6 +5764,7 @@ fn emit_array_cb_loop<'a>(
         }
         ArrayCbKind::Some | ArrayCbKind::Every | ArrayCbKind::Find | ArrayCbKind::FindIndex => {
             let inc_bb = graph.add_block(site.call_pc);
+            graph.block_mut(inc_bb).no_deopt_speculation = true;
             let eb = early_exit_bb.unwrap_or(exit_bb);
             let pred = emit_inst(
                 graph,

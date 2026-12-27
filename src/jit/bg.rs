@@ -126,6 +126,8 @@ pub struct BgCompileResult {
     pub job_id: u64,
     /// `main.ic_epoch` at snapshot time.
     pub ic_epoch: u32,
+    /// Whether `Object.prototype` was clean at snapshot time.
+    pub object_proto_clean: bool,
     /// Target VM's `main.live_proto_ics.as_ptr() as usize` at snapshot time.
     pub main_live_proto_ics_base: usize,
     /// Target VM's `(proto_id, proto_gen, live_proto_ics_base)` for every snapshotted callee.
@@ -231,6 +233,7 @@ impl BgCompilePool {
                 proto_gen: evicted_job.proto_gen,
                 job_id: evicted_job.job_id,
                 ic_epoch: evicted_job.ic_epoch,
+                object_proto_clean: evicted_job.object_proto_clean,
                 main_live_proto_ics_base: evicted_job.main_live_proto_ics_base,
                 callee_live_bases: Vec::new(),
                 compiled: None,
@@ -379,6 +382,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             proto_gen: job.proto_gen,
             job_id: job.job_id,
             ic_epoch: job.ic_epoch,
+            object_proto_clean: job.object_proto_clean,
             main_live_proto_ics_base: job.main_live_proto_ics_base,
             callee_live_bases,
             compiled,

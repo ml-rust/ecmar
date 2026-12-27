@@ -5571,7 +5571,9 @@ impl Vm {
                 rearm_countdown(&mut self.protos, pid);
                 continue;
             }
-            if res.validity_cells.iter().any(|g| !g.is_valid()) {
+            if res.validity_cells.iter().any(|g| !g.is_valid())
+                || res.object_proto_clean != self.is_virtual_alloc_proto_clean()
+            {
                 self.stats.jit_bg_discard_cell_changed += 1;
                 self.stats.jit_bg_discarded += 1;
                 // Requeue once with fresh data without marking the entry optimized.
@@ -5826,7 +5828,7 @@ impl Vm {
                             } else if !is_first_install {
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
                             }
-                            entry.compiled_ic_epoch = res.ic_epoch;
+                            entry.compiled_ic_epoch = entry.compiled_ic_epoch.max(res.ic_epoch);
                         } else {
                             let disabled = installed.is_none();
                             let last_used_epoch = if installed.is_some() {
@@ -10306,11 +10308,20 @@ impl Vm {
         fast.ctx.has_error = 0;
         fast.ctx.out_bits = JsValue::undefined().to_bits();
         fast.ctx.resume_pc = 0;
+        fast.ctx.deopt_site_id = u32::MAX;
         fast.ctx.ic_hits = 0;
         fast.ctx.pending_error = None;
 
+        let compiled_ptr = std::sync::Arc::as_ptr(&fast.compiled);
         let used_opt = fast.compiled.used_opt();
-        let outcome = fast.compiled.execute(&mut fast.ctx);
+        let omit_try_ops = fast.compiled.omit_try_ops();
+        let entry_tier = self
+            .jit_table
+            .get(fast.proto_id as usize)
+            .and_then(Option::as_ref)
+            .map_or(JitCodeTier::CraneliftSpeed, |e| e.tier);
+        let (outcome, effective_pc, check_pc, inlined_protos) =
+            crate::jit::runtime::exec_compiled_raw(compiled_ptr, &mut fast.ctx);
         self.fuel = fast.ctx.fuel;
         self.stats.ic_hits += fast.ctx.ic_hits;
         self.stats.native_jit_executions += 1;
@@ -10329,24 +10340,53 @@ impl Vm {
                     Err(EcmaError::FuelExhausted)
                 }
             }
-            crate::jit::JitOutcome::Error { .. } => Err(fast
-                .ctx
-                .pending_error
-                .take()
-                .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()))),
+            crate::jit::JitOutcome::Error { .. } => {
+                let pending = fast.ctx.pending_error.take();
+                let frame_idx = fast.saved_frames_len;
+                let prev_top = self.reg_top;
+                if omit_try_ops {
+                    let try_pc = if used_opt {
+                        effective_pc
+                    } else {
+                        effective_pc.saturating_sub(1)
+                    };
+                    self.sync_omitted_try_stack(frame_idx, fast.proto_id, try_pc);
+                }
+                let res = self.handle_jit_error(
+                    frame_idx,
+                    effective_pc,
+                    fast.this_arg,
+                    inlined_protos,
+                    pending,
+                );
+                while self.frames.len() > fast.saved_frames_len {
+                    self.frames.pop();
+                }
+                self.push_raw_frame(fast.frame);
+                self.reg_top = prev_top;
+                fast.last_gc_runs = u64::MAX;
+                res
+            }
             crate::jit::JitOutcome::Bailout { .. } => {
-                let mut disable_direct = false;
-                if let Some(Some(entry)) = self.jit_table.get_mut(fast.proto_id as usize) {
-                    entry.deopt_count = entry.deopt_count.saturating_add(1);
-                    if entry.deopt_count >= MAX_JIT_DEOPTS {
-                        entry.disabled = true;
-                        disable_direct = true;
-                    }
+                let frame_idx = fast.saved_frames_len;
+                let prev_top = self.reg_top;
+                if omit_try_ops {
+                    self.sync_omitted_try_stack(frame_idx, fast.proto_id, effective_pc);
                 }
-                if disable_direct {
-                    self.disable_direct_call_target(fast.proto_id);
+                let res = self.handle_jit_deopt(
+                    frame_idx,
+                    fast.proto_id,
+                    entry_tier,
+                    effective_pc,
+                    check_pc,
+                );
+                while self.frames.len() > fast.saved_frames_len {
+                    self.frames.pop();
                 }
-                self.call_fast_callback_slow(fast, cb_fn, args)
+                self.push_raw_frame(fast.frame);
+                self.reg_top = prev_top;
+                fast.last_gc_runs = u64::MAX;
+                res
             }
         }
     }
@@ -13522,6 +13562,7 @@ mod jit_deopt_tests {
             optimize: true,
             proto_gen,
             ic_epoch: 0,
+            object_proto_clean: realm.vm().is_virtual_alloc_proto_clean(),
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
@@ -14123,6 +14164,7 @@ mod code_cache_limit_tests {
             optimize: true,
             proto_gen,
             ic_epoch: 0,
+            object_proto_clean: realm.vm().is_virtual_alloc_proto_clean(),
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: Some((vec![0xC3; 64], Vec::new(), Vec::new())),
@@ -14835,6 +14877,7 @@ mod code_cache_limit_tests {
             optimize: true,
             proto_gen,
             ic_epoch: 0,
+            object_proto_clean: vm.is_virtual_alloc_proto_clean(),
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
@@ -14878,6 +14921,7 @@ mod code_cache_limit_tests {
             optimize: true,
             proto_gen,
             ic_epoch: 0,
+            object_proto_clean: vm.is_virtual_alloc_proto_clean(),
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
@@ -14907,6 +14951,114 @@ mod code_cache_limit_tests {
         assert!(
             !vm.pending_bg_jobs.contains(&key),
             "requeued cell_changed discard must not requeue a second time"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn bg_compile_object_proto_dirty_discards_stale_result() -> EcmaResult<()> {
+        let mut realm = crate::runtime::Realm::with_config(crate::vm::VmConfig {
+            sync_jit: false,
+            hot_threshold: 16,
+            ..Default::default()
+        })?;
+        realm.eval(
+            "function target(x) { let s = 0; for (let i = 0; i < 4; i++) s += x + i; return s; }",
+        )?;
+        assert!(
+            realm.vm().is_virtual_alloc_proto_clean(),
+            "Object.prototype must start clean for virtual allocation"
+        );
+        let pid = realm
+            .vm()
+            .protos
+            .iter()
+            .position(|p| p.name.as_deref() == Some("target"))
+            .ok_or_else(|| EcmaError::TypeError("missing target proto".into()))?;
+        let proto_gen = realm.vm().proto_gen(pid as u32);
+        let kind = crate::jit::bg::BgJobKind::WholeFn {
+            proto_id: pid as u32,
+        };
+        let key = (kind.clone(), true, proto_gen);
+
+        // Mutate Object.prototype with an accessor after snapshotting `object_proto_clean: true`.
+        realm.eval(
+            "Object.defineProperty(Object.prototype, '__plan35_dirty', { get() { return 1; }, configurable: true });",
+        )?;
+        assert!(
+            !realm.vm().is_virtual_alloc_proto_clean(),
+            "defining an accessor on Object.prototype must mark it dirty"
+        );
+
+        let vm = realm.vm_mut();
+        if vm.jit_table.len() <= pid {
+            vm.jit_table.resize_with(pid + 1, || None);
+        }
+        vm.jit_table[pid] = Some(JitTableEntry {
+            compiled: None,
+            tier: JitCodeTier::Baseline,
+            deopt_count: 0,
+            disabled: false,
+            compiled_ic_epoch: 0,
+            recompile_count: 0,
+            optimized: false,
+            fast_execs: 0,
+            bg_pending: true,
+            bg_cancel: None,
+            eviction_count: 0,
+            used: true,
+            last_used_epoch: 0,
+            evicted_in_cleanup_epoch: None,
+            no_room_cleanup_epoch: None,
+            baseline_unsupported: false,
+            deopted_pcs: crate::fxhash::FxHashSet::default(),
+            index_feedback: crate::fxhash::FxHashMap::default(),
+            opt_disabled: false,
+            opt_deopt_count: 0,
+            opt_refusal: None,
+        });
+        vm.pending_bg_jobs.insert(key.clone());
+        vm.bg_pending_estimates.insert(key.clone(), 1024);
+        vm.bg_pending_estimated_bytes = 1024;
+        vm.bg_in_flight = 1;
+
+        let stale = crate::jit::bg::BgCompileResult {
+            kind,
+            optimize: true,
+            proto_gen,
+            ic_epoch: 0,
+            object_proto_clean: true,
+            main_live_proto_ics_base: 0,
+            callee_live_bases: Vec::new(),
+            compiled: None,
+            embedded_proto_ids: Vec::new(),
+            validity_cells: Vec::new(),
+            compile_ns: 0,
+            evicted: false,
+            requeued: true,
+            job_id: 0,
+            inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+        };
+        vm.bg_completed = std::sync::Arc::default();
+        vm.bg_completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(stale);
+        vm.bg_has_completed.store(true, Ordering::Release);
+        vm.drain_bg_compilations();
+
+        assert_eq!(vm.stats.jit_bg_discard_cell_changed, 1);
+        assert_eq!(vm.stats.jit_bg_discarded, 1);
+        assert!(
+            vm.jit_table[pid]
+                .as_ref()
+                .is_some_and(|e| !e.optimized && e.compiled.is_none()),
+            "stale object_proto_clean result must not be installed or mark optimized"
+        );
+        assert!(
+            !vm.pending_bg_jobs.contains(&key),
+            "requeued stale result must not requeue again"
         );
         Ok(())
     }

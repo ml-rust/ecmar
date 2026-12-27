@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use crate::atom::PropertyKey;
 use crate::builtins::{
     proxy_define_property, proxy_delete_property, proxy_get_own_descriptor, proxy_own_keys,
-    unwrap_array_handle,
+    typed_array_current_length, unwrap_array_handle,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::fxhash::FxHashMap;
@@ -579,7 +579,11 @@ fn apply_replacer(
     if let Some(h) = val.as_handle()
         && matches!(
             h.kind(),
-            HeapKind::Object | HeapKind::Array | HeapKind::Proxy | HeapKind::BigInt
+            HeapKind::Object
+                | HeapKind::Array
+                | HeapKind::Proxy
+                | HeapKind::BigInt
+                | HeapKind::TypedArray
         )
         && may_have_to_json(vm, h)
     {
@@ -770,7 +774,7 @@ fn stringify_value(
             HeapKind::Array => {
                 stringify_array(vm, val, h, depth, visited, replacer, indent, out)?;
             }
-            HeapKind::Proxy | HeapKind::Object => {
+            HeapKind::Proxy | HeapKind::Object | HeapKind::TypedArray => {
                 if h.kind() == HeapKind::Proxy
                     && let Some(arr_h) = unwrap_array_handle(vm, val)?
                 {
@@ -815,8 +819,28 @@ fn stringify_value(
                     return Ok(());
                 }
                 let is_proxy = h.kind() == HeapKind::Proxy;
+                let is_typed_array = h.kind() == HeapKind::TypedArray;
                 let keys = match replacer {
                     Replacer::AllowList(list) => list.clone(),
+                    _ if is_typed_array => {
+                        let len = vm
+                            .heap
+                            .typed_array(h)
+                            .and_then(|ta| typed_array_current_length(&vm.heap, *ta))
+                            .unwrap_or(0);
+                        let mut ta_keys = Vec::with_capacity(len);
+                        for i in 0..len {
+                            ta_keys.push(i.to_string());
+                        }
+                        if let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h) {
+                            for k in vm.own_keys(JsValue::from_handle(bag)) {
+                                if !Vm::is_symbol_key(&k) {
+                                    ta_keys.push(k);
+                                }
+                            }
+                        }
+                        ta_keys
+                    }
                     _ if is_proxy => {
                         let raw_keys = proxy_own_keys(vm, h)?;
                         let mut enum_keys = Vec::with_capacity(raw_keys.len());
@@ -858,8 +882,12 @@ fn stringify_value(
                 let cur_indent = indent.repeat(depth);
                 let mut first = true;
                 for k in keys {
-                    if is_proxy || is_host_coll || matches!(replacer, Replacer::AllowList(_)) {
-                        // Proxy/host-collection keys are already filtered for enumerability via [[GetOwnProperty]];
+                    if is_proxy
+                        || is_host_coll
+                        || is_typed_array
+                        || matches!(replacer, Replacer::AllowList(_))
+                    {
+                        // Proxy/host-collection/typed-array keys are already filtered for enumerability;
                         // PropertyList keys are always read via [[Get]] (ES2026 §25.5.2.3).
                     } else if let Some((_, desc)) =
                         vm.heap.get_property_descriptor(h, &k, &vm.shapes)
