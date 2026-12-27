@@ -1629,6 +1629,22 @@ pub fn build_graph_with_lookup<'a>(
                     let id = emit_inst(&mut graph, bb, pc, op, Repr::Boxed, Facts::unknown());
                     set_reg(&mut cur_regs, dst, id);
                 }
+                OpCode::SetGlobal { name_idx, src } => {
+                    let val = get_reg(&cur_regs, src);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::SetGlobal {
+                            name_idx,
+                            val,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                }
                 OpCode::LoadCtx { dst, depth, slot } => {
                     if depth == 0
                         && let Some(slots) = scalar_ctx_vals.as_ref()

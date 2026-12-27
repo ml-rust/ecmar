@@ -924,6 +924,15 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Writes a global binding via `ctx.global_ics_ptr[name_idx]`.
+    SetGlobal {
+        /// Name constant index in `FunctionProto::constants`.
+        name_idx: u16,
+        /// Value to store.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Reads a captured variable slot from an arena `Context` cell.
     LoadCtx {
         /// Parent links to walk from `ctx.context_bits`.
@@ -1264,6 +1273,7 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::StoreElement { .. } | Op::StoreSeqElement { .. } => Effects::ELEMENTS,
         Op::StoreField { .. } => Effects::SHAPES,
         Op::StoreCtx { .. } => Effects::GLOBALS,
+        Op::SetGlobal { .. } => Effects::ALL,
         Op::AllocObject { .. }
         | Op::AllocClosure { .. }
         | Op::ArrayNewDense { .. }
@@ -1379,6 +1389,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::ArrayNewDense { .. }
         | Op::ArrayPushOne { .. }
         | Op::StoreCtx { .. }
+        | Op::SetGlobal { .. }
         | Op::Copy(_)
         | Op::Nop => Effects::NONE,
     }
@@ -1449,6 +1460,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*key);
         }
         Op::StoreCtx { val, .. } => f(*val),
+        Op::SetGlobal { val, .. } => f(*val),
         Op::UnboxI32(v)
         | Op::UnboxF64(v)
         | Op::UnboxBool(v)
@@ -1611,6 +1623,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
             *key = f(*key);
         }
         Op::StoreCtx { val, .. } => *val = f(*val),
+        Op::SetGlobal { val, .. } => *val = f(*val),
         Op::UnboxI32(v)
         | Op::UnboxF64(v)
         | Op::UnboxBool(v)
@@ -2260,7 +2273,6 @@ fn op_is_general_form(op: &Op) -> bool {
             | Op::PushTry { .. }
             | Op::PopTry
             | Op::Typeof { .. }
-            | Op::GetGlobal { .. }
     )
 }
 
