@@ -2427,6 +2427,8 @@ pub(crate) struct JitTableEntry {
     pub(crate) baseline_unsupported: bool,
     /// Bytecode PCs that have previously deoptimized out of compiled code for this entry.
     pub(crate) deopted_pcs: FxHashSet<u32>,
+    /// Observed shape, element, and key feedback for `GetIndex` / `SetIndex` PCs.
+    pub(crate) index_feedback: crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
     /// `true` once optimizing (`opt`) tier code has deoptimized too many times;
     /// future Tier-2 compiles fall back to the legacy backend (`allow_opt = false`).
     pub(crate) opt_disabled: bool,

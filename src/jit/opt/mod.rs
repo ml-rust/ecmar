@@ -2003,6 +2003,8 @@ pub struct OptGraph {
     pub frames: Vec<FrameState>,
     /// Bytecode PCs that have previously deoptimized (avoid re-speculating into a loop).
     pub deopted_pcs: HashSet<u32>,
+    /// Observed shape, element, and key feedback for `GetIndex` / `SetIndex` PCs.
+    pub index_feedback: HashMap<u32, crate::jit::IndexFeedback>,
     /// Next unallocated [`ValId`].
     pub next_val: u32,
     /// Entry block ID.
@@ -2025,6 +2027,7 @@ impl OptGraph {
             blocks: Vec::new(),
             frames: Vec::new(),
             deopted_pcs,
+            index_feedback: HashMap::new(),
             next_val: 0,
             entry: BlockId(0),
             osr_entry: None,
@@ -2477,6 +2480,7 @@ pub fn try_build_ir<'a>(
     proto_id: u32,
     proto: &'a crate::bytecode::FunctionProto,
     deopted: &crate::fxhash::FxHashSet<u32>,
+    index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
     osr_entry: Option<u32>,
     ptr_ty: cranelift_codegen::ir::types::Type,
     call_conv: cranelift_codegen::isa::CallConv,
@@ -2484,8 +2488,16 @@ pub fn try_build_ir<'a>(
     lookup_callee: &dyn Fn(u32) -> Option<crate::jit::cranelift::ProtoView<'a>>,
 ) -> Result<OptBuildOutput, OptRefusalReason> {
     let deopted_set: HashSet<u32> = deopted.iter().copied().collect();
-    let mut graph =
-        build::build_graph_with_lookup(proto_id, proto, deopted_set, osr_entry, lookup_callee)?;
+    let index_fb_map: HashMap<u32, crate::jit::IndexFeedback> =
+        index_feedback.iter().map(|(&k, &v)| (k, v)).collect();
+    let mut graph = build::build_graph_with_lookup(
+        proto_id,
+        proto,
+        deopted_set,
+        index_fb_map,
+        osr_entry,
+        lookup_callee,
+    )?;
     optimize(&mut graph);
     let dom = DomTree::compute(&graph);
     let loop_info = LoopInfo::find_loops(&graph, &dom);

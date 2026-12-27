@@ -88,6 +88,8 @@ pub struct BgCompileJob {
     pub extra_boxed: Box<[u16]>,
     /// Bytecode PCs that have previously deoptimized out of compiled code for this function.
     pub deopted_pcs: FxHashSet<u32>,
+    /// Observed shape, element, and key feedback for `GetIndex` / `SetIndex` PCs.
+    pub index_feedback: FxHashMap<u32, crate::jit::IndexFeedback>,
     /// Owning VM's `scalar_repl_cell` snapshot for `emit_virtual_alloc` / inline object alloc.
     pub scalar_repl_guard: ValidityCellGuard,
     /// Owning VM's `String.prototype` validity cell snapshot for `charCodeAt` intrinsic.
@@ -343,6 +345,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             entry_pc,
             &job.extra_boxed,
             &job.deopted_pcs,
+            &job.index_feedback,
             &lookup,
             &job.scalar_repl_guard,
             job.string_proto_guard.as_ref(),

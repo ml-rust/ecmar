@@ -5031,6 +5031,7 @@ impl Vm {
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
             deopted_pcs: crate::fxhash::FxHashSet::default(),
+            index_feedback: crate::fxhash::FxHashMap::default(),
             opt_disabled: false,
             opt_deopt_count: 0,
         });
@@ -5438,11 +5439,11 @@ impl Vm {
             id
         };
         let job_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let deopted_pcs = self
+        let (deopted_pcs, index_feedback) = self
             .jit_table
             .get(main_pid as usize)
             .and_then(Option::as_ref)
-            .map(|e| e.deopted_pcs.clone())
+            .map(|e| (e.deopted_pcs.clone(), e.index_feedback.clone()))
             .unwrap_or_default();
         let allow_opt = match &kind {
             crate::jit::bg::BgJobKind::WholeFn { proto_id } => self
@@ -5482,6 +5483,7 @@ impl Vm {
             callees,
             extra_boxed: extra_boxed.into_boxed_slice(),
             deopted_pcs,
+            index_feedback,
             scalar_repl_guard: self.scalar_repl_guard(),
             string_proto_guard: self
                 .string_proto_cell()
@@ -5839,6 +5841,7 @@ impl Vm {
                                 no_room_cleanup_epoch: None,
                                 baseline_unsupported: false,
                                 deopted_pcs: crate::fxhash::FxHashSet::default(),
+                                index_feedback: crate::fxhash::FxHashMap::default(),
                                 opt_disabled: false,
                                 opt_deopt_count: 0,
                             });
@@ -6292,11 +6295,14 @@ impl Vm {
                             return OsrOutcome::Skip;
                         };
                         let empty_deopted = crate::fxhash::FxHashSet::default();
-                        let deopted_pcs = self
+                        let empty_index_fb = crate::fxhash::FxHashMap::default();
+                        let (deopted_pcs, index_feedback) = self
                             .jit_table
                             .get(proto_id as usize)
                             .and_then(Option::as_ref)
-                            .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                            .map_or((&empty_deopted, &empty_index_fb), |e| {
+                                (&e.deopted_pcs, &e.index_feedback)
+                            });
                         let t0 = std::time::Instant::now();
                         let outcome = compiler
                             .compile_osr_checked(
@@ -6304,6 +6310,7 @@ impl Vm {
                                 target,
                                 &osr_boxed,
                                 deopted_pcs,
+                                index_feedback,
                                 &self.protos,
                                 &scalar_repl_guard,
                                 string_proto_guard.as_ref(),
@@ -6433,17 +6440,21 @@ impl Vm {
                         ) {
                             (Some(compiler), Some(proto)) => {
                                 let empty_deopted = crate::fxhash::FxHashSet::default();
-                                let deopted_pcs = self
+                                let empty_index_fb = crate::fxhash::FxHashMap::default();
+                                let (deopted_pcs, index_feedback) = self
                                     .jit_table
                                     .get(proto_id as usize)
                                     .and_then(Option::as_ref)
-                                    .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                                    .map_or((&empty_deopted, &empty_index_fb), |e| {
+                                        (&e.deopted_pcs, &e.index_feedback)
+                                    });
                                 compiler
                                     .compile_osr_checked(
                                         proto,
                                         target,
                                         &osr_boxed,
                                         deopted_pcs,
+                                        index_feedback,
                                         &self.protos,
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
@@ -6561,17 +6572,21 @@ impl Vm {
                         ) {
                             (Some(compiler), Some(proto)) => {
                                 let empty_deopted = crate::fxhash::FxHashSet::default();
-                                let deopted_pcs = self
+                                let empty_index_fb = crate::fxhash::FxHashMap::default();
+                                let (deopted_pcs, index_feedback) = self
                                     .jit_table
                                     .get(proto_id as usize)
                                     .and_then(Option::as_ref)
-                                    .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                                    .map_or((&empty_deopted, &empty_index_fb), |e| {
+                                        (&e.deopted_pcs, &e.index_feedback)
+                                    });
                                 compiler
                                     .compile_osr_checked(
                                         proto,
                                         target,
                                         &osr_boxed,
                                         deopted_pcs,
+                                        index_feedback,
                                         &self.protos,
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
@@ -6904,11 +6919,14 @@ impl Vm {
                             return OsrOutcome::Skip;
                         };
                         let empty_deopted = crate::fxhash::FxHashSet::default();
-                        let deopted_pcs = self
+                        let empty_index_fb = crate::fxhash::FxHashMap::default();
+                        let (deopted_pcs, index_feedback) = self
                             .jit_table
                             .get(proto_id as usize)
                             .and_then(Option::as_ref)
-                            .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                            .map_or((&empty_deopted, &empty_index_fb), |e| {
+                                (&e.deopted_pcs, &e.index_feedback)
+                            });
                         let t0 = std::time::Instant::now();
                         let outcome = compiler
                             .compile_osr_checked(
@@ -6916,6 +6934,7 @@ impl Vm {
                                 target,
                                 &osr_boxed,
                                 deopted_pcs,
+                                index_feedback,
                                 &self.protos,
                                 &scalar_repl_guard,
                                 string_proto_guard.as_ref(),
@@ -7043,17 +7062,21 @@ impl Vm {
                         ) {
                             (Some(compiler), Some(proto)) => {
                                 let empty_deopted = crate::fxhash::FxHashSet::default();
-                                let deopted_pcs = self
+                                let empty_index_fb = crate::fxhash::FxHashMap::default();
+                                let (deopted_pcs, index_feedback) = self
                                     .jit_table
                                     .get(proto_id as usize)
                                     .and_then(Option::as_ref)
-                                    .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                                    .map_or((&empty_deopted, &empty_index_fb), |e| {
+                                        (&e.deopted_pcs, &e.index_feedback)
+                                    });
                                 compiler
                                     .compile_osr_checked(
                                         proto,
                                         target,
                                         &osr_boxed,
                                         deopted_pcs,
+                                        index_feedback,
                                         &self.protos,
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
@@ -7161,17 +7184,21 @@ impl Vm {
                         ) {
                             (Some(compiler), Some(proto)) => {
                                 let empty_deopted = crate::fxhash::FxHashSet::default();
-                                let deopted_pcs = self
+                                let empty_index_fb = crate::fxhash::FxHashMap::default();
+                                let (deopted_pcs, index_feedback) = self
                                     .jit_table
                                     .get(proto_id as usize)
                                     .and_then(Option::as_ref)
-                                    .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                                    .map_or((&empty_deopted, &empty_index_fb), |e| {
+                                        (&e.deopted_pcs, &e.index_feedback)
+                                    });
                                 compiler
                                     .compile_osr_checked(
                                         proto,
                                         target,
                                         &osr_boxed,
                                         deopted_pcs,
+                                        index_feedback,
                                         &self.protos,
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
@@ -7320,7 +7347,7 @@ impl Vm {
         let (
             ctx_fuel,
             _ctx_ic_hits,
-            _ctx_deopt_site_id,
+            ctx_deopt_site_id,
             ctx_baseline_osr_budget,
             mut ctx_pending_error,
         ) = self.end_jit_entry(has_saved);
@@ -7437,6 +7464,14 @@ impl Vm {
                 OsrOutcome::Error(err)
             }
             crate::jit::JitOutcome::Bailout { resume_pc } => {
+                let (check_pc, check_kind) = compiled
+                    .deopt_sites()
+                    .get(ctx_deopt_site_id as usize)
+                    .map_or((resume_pc, crate::jit::DeoptKind::Other), |s| {
+                        (s.check_pc.unwrap_or(resume_pc), s.kind)
+                    });
+                let frame_reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
+                let _ = self.record_index_feedback(proto_id, check_pc, frame_reg_base, check_kind);
                 let used_opt = compiled.used_opt();
                 let mut retired = None;
                 let entry = if let Some(boxed) = boxed_key {
@@ -7797,6 +7832,7 @@ impl Vm {
                         no_room_cleanup_epoch: None,
                         baseline_unsupported: true,
                         deopted_pcs: crate::fxhash::FxHashSet::default(),
+                        index_feedback: crate::fxhash::FxHashMap::default(),
                         opt_disabled: false,
                         opt_deopt_count: 0,
                     });
@@ -7830,16 +7866,28 @@ impl Vm {
                 prev_recompile,
                 prev_evict,
                 prev_deopted_pcs,
+                prev_index_feedback,
                 prev_opt_disabled,
                 prev_opt_deopt_count,
             ) = slot.as_mut().map_or_else(
-                || (0, 0, 0, crate::fxhash::FxHashSet::default(), false, 0),
+                || {
+                    (
+                        0,
+                        0,
+                        0,
+                        crate::fxhash::FxHashSet::default(),
+                        crate::fxhash::FxHashMap::default(),
+                        false,
+                        0,
+                    )
+                },
                 |e| {
                     (
                         e.deopt_count,
                         e.recompile_count,
                         e.eviction_count,
                         std::mem::take(&mut e.deopted_pcs),
+                        std::mem::take(&mut e.index_feedback),
                         e.opt_disabled,
                         e.opt_deopt_count,
                     )
@@ -7866,6 +7914,7 @@ impl Vm {
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: false,
                 deopted_pcs: prev_deopted_pcs,
+                index_feedback: prev_index_feedback,
                 opt_disabled: prev_opt_disabled,
                 opt_deopt_count: prev_opt_deopt_count,
             });
@@ -8038,11 +8087,14 @@ impl Vm {
             let outcome = match (self.jit_compiler.as_mut(), self.protos.get(idx)) {
                 (Some(compiler), Some(proto)) => {
                     let empty_deopted = crate::fxhash::FxHashSet::default();
-                    let deopted_pcs = self
+                    let empty_index_fb = crate::fxhash::FxHashMap::default();
+                    let (deopted_pcs, index_feedback) = self
                         .jit_table
                         .get(idx)
                         .and_then(Option::as_ref)
-                        .map_or(&empty_deopted, |e| &e.deopted_pcs);
+                        .map_or((&empty_deopted, &empty_index_fb), |e| {
+                            (&e.deopted_pcs, &e.index_feedback)
+                        });
                     let allow_opt = self
                         .jit_table
                         .get(idx)
@@ -8053,6 +8105,7 @@ impl Vm {
                             proto,
                             &extra_boxed,
                             deopted_pcs,
+                            index_feedback,
                             &self.protos,
                             &scalar_repl_guard,
                             string_proto_guard.as_ref(),
@@ -8205,11 +8258,14 @@ impl Vm {
         let optimize = false;
         let t0 = std::time::Instant::now();
         let empty_deopted = crate::fxhash::FxHashSet::default();
-        let deopted_pcs = self
+        let empty_index_fb = crate::fxhash::FxHashMap::default();
+        let (deopted_pcs, index_feedback) = self
             .jit_table
             .get(idx)
             .and_then(Option::as_ref)
-            .map_or(&empty_deopted, |e| &e.deopted_pcs);
+            .map_or((&empty_deopted, &empty_index_fb), |e| {
+                (&e.deopted_pcs, &e.index_feedback)
+            });
         let allow_opt = self
             .jit_table
             .get(idx)
@@ -8220,6 +8276,7 @@ impl Vm {
                 proto,
                 &extra_boxed,
                 deopted_pcs,
+                index_feedback,
                 &self.protos,
                 &scalar_repl_guard,
                 string_proto_guard.as_ref(),
@@ -8284,6 +8341,7 @@ impl Vm {
                 prev_baseline_unsupported,
                 prev_evict,
                 prev_deopted_pcs,
+                prev_index_feedback,
                 prev_opt_disabled,
                 prev_opt_deopt_count,
             ) = slot.as_mut().map_or_else(
@@ -8294,6 +8352,7 @@ impl Vm {
                         false,
                         0,
                         crate::fxhash::FxHashSet::default(),
+                        crate::fxhash::FxHashMap::default(),
                         false,
                         0,
                     )
@@ -8305,6 +8364,7 @@ impl Vm {
                         e.baseline_unsupported,
                         e.eviction_count,
                         std::mem::take(&mut e.deopted_pcs),
+                        std::mem::take(&mut e.index_feedback),
                         e.opt_disabled,
                         e.opt_deopt_count,
                     )
@@ -8335,6 +8395,7 @@ impl Vm {
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: prev_baseline_unsupported,
                 deopted_pcs: prev_deopted_pcs,
+                index_feedback: prev_index_feedback,
                 opt_disabled: prev_opt_disabled,
                 opt_deopt_count: prev_opt_deopt_count,
             });
@@ -8362,6 +8423,8 @@ impl Vm {
         resume_pc: u32,
         this_val: JsValue,
     ) -> EcmaResult<JsValue> {
+        let new_index_fb =
+            self.record_index_feedback(proto_id, resume_pc, reg_base, crate::jit::DeoptKind::Other);
         let mut disable_direct = false;
         let mut retired = None;
         let mut should_recompile = false;
@@ -8392,7 +8455,7 @@ impl Vm {
                     should_recompile = true;
                 }
             } else {
-                let newly_deopted = entry.deopted_pcs.insert(resume_pc);
+                let newly_deopted = entry.deopted_pcs.insert(resume_pc) || new_index_fb;
                 if newly_deopted
                     && entry.recompile_count < MAX_JIT_RECOMPILES
                     && entry.compiled.is_some()
@@ -9352,6 +9415,136 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    fn record_index_feedback(
+        &mut self,
+        proto_id: u32,
+        check_pc: u32,
+        frame_reg_base: usize,
+        check_kind: crate::jit::DeoptKind,
+    ) -> bool {
+        use crate::heap::{
+            FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_TA_F32, FAST_META_TA_F64,
+            FAST_META_TA_I8,
+        };
+        use crate::jit::IndexFeedback;
+        let Some(op) = self
+            .protos
+            .get(proto_id as usize)
+            .and_then(|p| p.code.get(check_pc as usize))
+            .copied()
+        else {
+            return false;
+        };
+        let (obj_reg, key_reg, set_val_reg) = match op {
+            OpCode::GetIndex { obj, key, .. } => (obj, key, None),
+            OpCode::SetIndex { obj, key, val } => (obj, key, Some(val)),
+            _ => return false,
+        };
+        let obj_val = self
+            .reg_stack
+            .get(frame_reg_base + obj_reg as usize)
+            .copied()
+            .unwrap_or_else(JsValue::undefined);
+        let key_val = self
+            .reg_stack
+            .get(frame_reg_base + key_reg as usize)
+            .copied()
+            .unwrap_or_else(JsValue::undefined);
+        let mut fb = IndexFeedback::default();
+        let int_key_idx = if let Some(i) = key_val.as_int() {
+            if i >= 0 {
+                fb.insert(IndexFeedback::KEY_INT);
+                Some(i as usize)
+            } else {
+                fb.insert(IndexFeedback::KEY_OTHER);
+                None
+            }
+        } else if let Some(n) = key_val.as_number() {
+            if n.is_finite() && n >= 0.0 && n <= i32::MAX as f64 && n.trunc() == n {
+                fb.insert(IndexFeedback::KEY_INT);
+                Some(n as usize)
+            } else {
+                fb.insert(IndexFeedback::KEY_OTHER);
+                None
+            }
+        } else if key_val.is_string() {
+            fb.insert(IndexFeedback::KEY_STRING);
+            None
+        } else {
+            fb.insert(IndexFeedback::KEY_OTHER);
+            None
+        };
+        let obj_handle = obj_val.as_handle();
+        let obj_meta = obj_handle.map(|h| self.heap.fast_meta_of(h));
+        let mut is_ta_other = false;
+        match obj_meta {
+            Some(FAST_META_INLINE_ARRAY) => fb.insert(IndexFeedback::OBJ_INLINE_ARRAY),
+            Some(FAST_META_ARRAY) => fb.insert(IndexFeedback::OBJ_DENSE_ARRAY),
+            Some(FAST_META_TA_F64) => fb.insert(IndexFeedback::OBJ_TYPED_F64),
+            Some(m) if (FAST_META_TA_I8..=FAST_META_TA_F32).contains(&m) => {
+                fb.insert(IndexFeedback::OBJ_TYPED_OTHER);
+                is_ta_other = true;
+            }
+            _ => fb.insert(IndexFeedback::OBJ_OTHER),
+        }
+        if let Some(val_reg) = set_val_reg {
+            let val = self
+                .reg_stack
+                .get(frame_reg_base + val_reg as usize)
+                .copied()
+                .unwrap_or_else(JsValue::undefined);
+            if val.as_int().is_some() {
+                fb.insert(IndexFeedback::ELEM_I32);
+            } else if val.is_number() {
+                fb.insert(IndexFeedback::ELEM_F64);
+            } else {
+                fb.insert(IndexFeedback::ELEM_BOXED);
+            }
+        } else if matches!(obj_meta, Some(FAST_META_INLINE_ARRAY | FAST_META_ARRAY)) {
+            if let (Some(idx), Some(arr)) =
+                (int_key_idx, obj_handle.and_then(|h| self.heap.array(h)))
+            {
+                if let Some(elem) = arr.at(idx) {
+                    if elem.is_empty() {
+                        fb.insert(IndexFeedback::ELEM_BOXED);
+                        fb.insert(IndexFeedback::SEQ_FAILED);
+                    } else if elem.as_int().is_some() {
+                        fb.insert(IndexFeedback::ELEM_I32);
+                    } else if elem.is_number() {
+                        fb.insert(IndexFeedback::ELEM_F64);
+                    } else {
+                        fb.insert(IndexFeedback::ELEM_BOXED);
+                    }
+                } else {
+                    fb.insert(IndexFeedback::ELEM_BOXED);
+                    fb.insert(IndexFeedback::SEQ_FAILED);
+                }
+            }
+        } else if obj_meta == Some(FAST_META_TA_F64) {
+            fb.insert(IndexFeedback::ELEM_F64);
+        } else if is_ta_other {
+            fb.insert(IndexFeedback::ELEM_I32);
+        }
+        let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) else {
+            return false;
+        };
+        if fb.has_other_obj()
+            || fb.has_other_key()
+            || entry.deopted_pcs.contains(&check_pc)
+            || matches!(
+                check_kind,
+                crate::jit::DeoptKind::Bounds | crate::jit::DeoptKind::Hole
+            )
+        {
+            fb.insert(IndexFeedback::SEQ_FAILED);
+        }
+        let slot = entry.index_feedback.entry(check_pc).or_default();
+        let before = *slot;
+        slot.insert(fb);
+        *slot != before
+    }
+
+    #[cfg(feature = "jit")]
     #[inline(never)]
     fn handle_jit_deopt(
         &mut self,
@@ -9362,6 +9555,13 @@ impl Vm {
         check_pc: u32,
     ) -> EcmaResult<JsValue> {
         if entry_tier != JitCodeTier::Baseline {
+            let frame_reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
+            let new_index_fb = self.record_index_feedback(
+                proto_id,
+                check_pc,
+                frame_reg_base,
+                crate::jit::DeoptKind::Other,
+            );
             let mut disable_direct = false;
             let mut retired = None;
             let mut should_recompile = false;
@@ -9390,7 +9590,7 @@ impl Vm {
                         should_recompile = true;
                     }
                 } else {
-                    let newly_deopted = entry.deopted_pcs.insert(check_pc);
+                    let newly_deopted = entry.deopted_pcs.insert(check_pc) || new_index_fb;
                     if newly_deopted
                         && entry.recompile_count < MAX_JIT_RECOMPILES
                         && entry.compiled.is_some()
@@ -13239,6 +13439,7 @@ mod jit_deopt_tests {
                 callees: crate::fxhash::FxHashMap::default(),
                 extra_boxed: Box::new([]),
                 deopted_pcs: crate::fxhash::FxHashSet::default(),
+                index_feedback: crate::fxhash::FxHashMap::default(),
                 scalar_repl_guard: realm.vm().scalar_repl_guard(),
                 string_proto_guard: None,
                 ic_epoch: 0,
@@ -13783,6 +13984,7 @@ mod code_cache_limit_tests {
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
             deopted_pcs: crate::fxhash::FxHashSet::default(),
+            index_feedback: crate::fxhash::FxHashMap::default(),
             opt_disabled: false,
             opt_deopt_count: 0,
         });
@@ -14420,6 +14622,7 @@ mod code_cache_limit_tests {
                 no_room_cleanup_epoch: None,
                 baseline_unsupported: false,
                 deopted_pcs: crate::fxhash::FxHashSet::default(),
+                index_feedback: crate::fxhash::FxHashMap::default(),
                 opt_disabled: false,
                 opt_deopt_count: 0,
             });
@@ -14485,6 +14688,7 @@ mod code_cache_limit_tests {
             no_room_cleanup_epoch: None,
             baseline_unsupported: false,
             deopted_pcs: crate::fxhash::FxHashSet::default(),
+            index_feedback: crate::fxhash::FxHashMap::default(),
             opt_disabled: false,
             opt_deopt_count: 0,
         });

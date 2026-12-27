@@ -637,10 +637,12 @@ impl JitCompiler {
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
         let empty_deopted = crate::fxhash::FxHashSet::default();
+        let empty_index_fb = crate::fxhash::FxHashMap::default();
         self.compile_with_boxed_checked(
             proto,
             extra_boxed,
             &empty_deopted,
+            &empty_index_fb,
             protos,
             scalar_repl_guard,
             string_proto_guard,
@@ -660,6 +662,7 @@ impl JitCompiler {
         proto: &FunctionProto,
         extra_boxed: &[u16],
         deopted_pcs: &crate::fxhash::FxHashSet<u32>,
+        index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
         protos: &[FunctionProto],
         scalar_repl_guard: &crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
@@ -685,6 +688,7 @@ impl JitCompiler {
                 None,
                 extra_boxed,
                 deopted_pcs,
+                index_feedback,
                 &lookup,
                 scalar_repl_guard,
                 string_proto_guard,
@@ -736,11 +740,13 @@ impl JitCompiler {
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> Option<CompiledNativeFn> {
         let empty_deopted = crate::fxhash::FxHashSet::default();
+        let empty_index_fb = crate::fxhash::FxHashMap::default();
         self.compile_osr_checked(
             proto,
             entry_pc,
             initial_boxed,
             &empty_deopted,
+            &empty_index_fb,
             protos,
             scalar_repl_guard,
             string_proto_guard,
@@ -761,6 +767,7 @@ impl JitCompiler {
         entry_pc: u32,
         initial_boxed: &[u16],
         deopted_pcs: &crate::fxhash::FxHashSet<u32>,
+        index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
         protos: &[FunctionProto],
         scalar_repl_guard: &crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
@@ -783,6 +790,7 @@ impl JitCompiler {
                 Some(entry_pc),
                 initial_boxed,
                 deopted_pcs,
+                index_feedback,
                 &lookup,
                 scalar_repl_guard,
                 string_proto_guard,
@@ -829,6 +837,7 @@ impl JitCompiler {
         entry_pc: Option<u32>,
         extra_boxed: &[u16],
         deopted_pcs: &crate::fxhash::FxHashSet<u32>,
+        index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
         lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
         scalar_repl_guard: &'a crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&'a crate::vm::ValidityCellGuard>,
@@ -858,6 +867,7 @@ impl JitCompiler {
                 osr_entry,
                 &boxed_regs,
                 deopted_pcs,
+                index_feedback,
                 lookup_callee,
                 scalar_repl_guard,
                 string_proto_guard,
@@ -883,6 +893,7 @@ impl JitCompiler {
         osr_entry: Option<usize>,
         boxed_regs: &[u16],
         deopted_pcs: &crate::fxhash::FxHashSet<u32>,
+        index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
         lookup_callee: &'a (dyn Fn(u32) -> Option<ProtoView<'a>> + 'a),
         scalar_repl_guard: &'a crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&'a crate::vm::ValidityCellGuard>,
@@ -922,6 +933,7 @@ impl JitCompiler {
                     caller_proto_id,
                     main.proto,
                     deopted_pcs,
+                    index_feedback,
                     osr_entry.and_then(|pc| u32::try_from(pc).ok()),
                     ptr_ty,
                     call_conv,

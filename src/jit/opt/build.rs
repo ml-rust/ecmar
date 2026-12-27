@@ -959,7 +959,9 @@ pub fn build_graph(
     proto: &FunctionProto,
     deopted_pcs: HashSet<u32>,
 ) -> Result<OptGraph, OptRefusalReason> {
-    build_graph_with_lookup(proto_id, proto, deopted_pcs, None, &|_| None)
+    build_graph_with_lookup(proto_id, proto, deopted_pcs, HashMap::new(), None, &|_| {
+        None
+    })
 }
 
 /// Builds a typed SSA [`OptGraph`] from `proto`, inlining monomorphic JS calls and
@@ -969,6 +971,7 @@ pub fn build_graph_with_lookup<'a>(
     proto_id: u32,
     proto: &FunctionProto,
     deopted_pcs: HashSet<u32>,
+    index_feedback: HashMap<u32, crate::jit::IndexFeedback>,
     osr_entry: Option<u32>,
     lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
 ) -> Result<OptGraph, OptRefusalReason> {
@@ -1082,6 +1085,7 @@ pub fn build_graph_with_lookup<'a>(
     leaders.dedup();
 
     let mut graph = OptGraph::new(proto_id, proto.param_count, proto.reg_count, deopted_pcs);
+    graph.index_feedback = index_feedback;
     graph.osr_entry = osr_entry;
     graph.pc_dst = code.iter().map(op_dst_reg).collect();
     let mut pc_to_block: HashMap<u32, BlockId> = HashMap::with_capacity(leaders.len());
@@ -1402,6 +1406,8 @@ pub fn build_graph_with_lookup<'a>(
                         | OpCode::Throw { .. }
                         | OpCode::ThrowTypeError { .. }
                         | OpCode::EndFinally { .. }
+                        | OpCode::GetIndex { .. }
+                        | OpCode::SetIndex { .. }
                 )
             {
                 let frame = push_frame(&mut graph, pc, &cur_regs);
@@ -1421,23 +1427,6 @@ pub fn build_graph_with_lookup<'a>(
                                 obj: obj_v,
                                 name_idx,
                                 ic_idx,
-                                frame,
-                            },
-                            Repr::Boxed,
-                            Facts::unknown(),
-                        );
-                        set_reg(&mut cur_regs, dst, id);
-                    }
-                    OpCode::GetIndex { dst, obj, key } => {
-                        let obj_v = get_reg(&cur_regs, obj);
-                        let key_v = get_reg(&cur_regs, key);
-                        let id = emit_inst(
-                            &mut graph,
-                            bb,
-                            pc,
-                            Op::GetIndexKeyed {
-                                obj: obj_v,
-                                key: key_v,
                                 frame,
                             },
                             Repr::Boxed,
@@ -2311,6 +2300,15 @@ pub fn build_graph_with_lookup<'a>(
                     let obj_v = get_reg(&cur_regs, obj);
                     let key_v = get_reg(&cur_regs, key);
                     let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let fb = graph.index_feedback.get(&pc).copied().unwrap_or_default();
+                    let is_deopted = graph.deopted_pcs.contains(&pc);
+                    let key_has_string_fact = !is_deopted
+                        && graph.blocks[bb.idx()]
+                            .insts
+                            .iter()
+                            .rev()
+                            .find(|i| i.id == key_v)
+                            .is_some_and(|i| i.facts.ty == super::ValueType::String);
                     let elem_used_as_arith =
                         [pc as usize + 1, pc as usize + 2]
                             .into_iter()
@@ -2331,55 +2329,176 @@ pub fn build_graph_with_lookup<'a>(
                                     ) if *a == dst || *b == dst
                                 )
                             });
-                    let elem_v = if !graph.deopted_pcs.contains(&pc) && elem_used_as_arith {
+                    let elem_v =
+                        if (fb.has_string_key() && !fb.has_int_key() && !fb.has_other_key())
+                            || key_has_string_fact
+                        {
+                            emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::GetIndexKeyed {
+                                    obj: obj_v,
+                                    key: key_v,
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            )
+                        } else if fb.has_other_obj()
+                            || fb.has_other_key()
+                            || fb.has_string_key()
+                            || fb.seq_failed()
+                            || (is_deopted && fb.is_empty())
+                        {
+                            emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::GetIndexSlow {
+                                    obj: obj_v,
+                                    key: key_v,
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            )
+                        } else if !is_deopted && fb.is_empty() && elem_used_as_arith {
+                            let _ = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::CheckDenseVecArray { obj: obj_v, frame },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                            let len_v = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::LoadDenseVecLen { obj: obj_v, frame },
+                                Repr::I32,
+                                Facts::int32(Some((0, i32::MAX as i64))),
+                            );
+                            let data_v = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::LoadDenseVecDataPtr { obj: obj_v, frame },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                            let _ = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::CheckBounds {
+                                    idx: key_v,
+                                    len: len_v,
+                                    frame,
+                                },
+                                Repr::I32,
+                                Facts::int32(None),
+                            );
+                            emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::LoadDenseVecElem {
+                                    data: data_v,
+                                    idx: key_v,
+                                    frame,
+                                },
+                                Repr::I32,
+                                Facts::int32(None),
+                            )
+                        } else {
+                            let _ = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::CheckSeq { obj: obj_v, frame },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                            let len_v = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::LoadSeqLen { obj: obj_v, frame },
+                                Repr::I32,
+                                Facts::int32(Some((0, i32::MAX as i64))),
+                            );
+                            let data_v = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::LoadSeqDataPtr { obj: obj_v, frame },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                            let tag_v = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::LoadSeqTag { obj: obj_v },
+                                Repr::U32,
+                                Facts::unknown(),
+                            );
+                            let _ = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::CheckBounds {
+                                    idx: key_v,
+                                    len: len_v,
+                                    frame,
+                                },
+                                Repr::I32,
+                                Facts::int32(None),
+                            );
+                            emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::LoadSeqElement {
+                                    obj: obj_v,
+                                    data: data_v,
+                                    tag: tag_v,
+                                    idx: key_v,
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            )
+                        };
+                    set_reg(&mut cur_regs, dst, elem_v);
+                }
+                OpCode::SetIndex { obj, key, val } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let key_v = get_reg(&cur_regs, key);
+                    let val_v = get_reg(&cur_regs, val);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let fb = graph.index_feedback.get(&pc).copied().unwrap_or_default();
+                    let is_deopted = graph.deopted_pcs.contains(&pc);
+                    if fb.has_other_obj()
+                        || fb.has_other_key()
+                        || fb.has_string_key()
+                        || fb.seq_failed()
+                        || (is_deopted && fb.is_empty())
+                    {
                         let _ = emit_inst(
                             &mut graph,
                             bb,
                             pc,
-                            Op::CheckDenseVecArray { obj: obj_v, frame },
+                            Op::BytecodeOp {
+                                pc,
+                                dst: None,
+                                frame,
+                            },
                             Repr::Boxed,
                             Facts::unknown(),
                         );
-                        let len_v = emit_inst(
-                            &mut graph,
-                            bb,
-                            pc,
-                            Op::LoadDenseVecLen { obj: obj_v, frame },
-                            Repr::I32,
-                            Facts::int32(Some((0, i32::MAX as i64))),
-                        );
-                        let data_v = emit_inst(
-                            &mut graph,
-                            bb,
-                            pc,
-                            Op::LoadDenseVecDataPtr { obj: obj_v, frame },
-                            Repr::Boxed,
-                            Facts::unknown(),
-                        );
-                        let _ = emit_inst(
-                            &mut graph,
-                            bb,
-                            pc,
-                            Op::CheckBounds {
-                                idx: key_v,
-                                len: len_v,
-                                frame,
-                            },
-                            Repr::I32,
-                            Facts::int32(None),
-                        );
-                        emit_inst(
-                            &mut graph,
-                            bb,
-                            pc,
-                            Op::LoadDenseVecElem {
-                                data: data_v,
-                                idx: key_v,
-                                frame,
-                            },
-                            Repr::I32,
-                            Facts::int32(None),
-                        )
                     } else {
                         let _ = emit_inst(
                             &mut graph,
@@ -2425,87 +2544,22 @@ pub fn build_graph_with_lookup<'a>(
                             Repr::I32,
                             Facts::int32(None),
                         );
-                        emit_inst(
+                        let _ = emit_inst(
                             &mut graph,
                             bb,
                             pc,
-                            Op::LoadSeqElement {
+                            Op::StoreSeqElement {
                                 obj: obj_v,
                                 data: data_v,
                                 tag: tag_v,
                                 idx: key_v,
+                                val: val_v,
                                 frame,
                             },
                             Repr::Boxed,
                             Facts::unknown(),
-                        )
-                    };
-                    set_reg(&mut cur_regs, dst, elem_v);
-                }
-                OpCode::SetIndex { obj, key, val } => {
-                    let obj_v = get_reg(&cur_regs, obj);
-                    let key_v = get_reg(&cur_regs, key);
-                    let val_v = get_reg(&cur_regs, val);
-                    let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let _ = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::CheckSeq { obj: obj_v, frame },
-                        Repr::Boxed,
-                        Facts::unknown(),
-                    );
-                    let len_v = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::LoadSeqLen { obj: obj_v, frame },
-                        Repr::I32,
-                        Facts::int32(Some((0, i32::MAX as i64))),
-                    );
-                    let data_v = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::LoadSeqDataPtr { obj: obj_v, frame },
-                        Repr::Boxed,
-                        Facts::unknown(),
-                    );
-                    let tag_v = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::LoadSeqTag { obj: obj_v },
-                        Repr::U32,
-                        Facts::unknown(),
-                    );
-                    let _ = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::CheckBounds {
-                            idx: key_v,
-                            len: len_v,
-                            frame,
-                        },
-                        Repr::I32,
-                        Facts::int32(None),
-                    );
-                    let _ = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::StoreSeqElement {
-                            obj: obj_v,
-                            data: data_v,
-                            tag: tag_v,
-                            idx: key_v,
-                            val: val_v,
-                            frame,
-                        },
-                        Repr::Boxed,
-                        Facts::unknown(),
-                    );
+                        );
+                    }
                 }
                 OpCode::Move { dst, src } => {
                     let v = get_reg(&cur_regs, src);

@@ -2463,6 +2463,17 @@ impl Heap {
         self.gc.proto(handle.index())
     }
 
+    /// Reads the raw `Header::shape` / `FAST_META_*` tag for `handle`.
+    #[inline]
+    pub(crate) fn fast_meta_of(&self, handle: Handle) -> u32 {
+        let cell = handle.index();
+        if self.gc.is_allocated(cell) {
+            self.gc.shape(cell)
+        } else {
+            FAST_META_SLOW
+        }
+    }
+
     /// Updates a cell's `Header::proto` field with the GC write barrier.
     #[inline]
     pub(crate) fn set_cell_proto(&mut self, handle: Handle, proto: Option<Handle>) {
