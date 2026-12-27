@@ -6489,7 +6489,13 @@ impl Vm {
                         let en = self.get_property(desc, "enumerable")?;
                         if self.is_truthy(en) {
                             let v = self.get_property(src, &k)?;
-                            let _ = self.heap.set_property(dst, &k, v, &mut self.shapes)?;
+                            let _ = self.heap.define_property(
+                                dst,
+                                &k,
+                                v,
+                                crate::property::PropertyDescriptor::data_default(),
+                                &mut self.shapes,
+                            )?;
                         }
                     }
                 }
@@ -6505,7 +6511,13 @@ impl Vm {
                         continue;
                     }
                     let v = self.heap.alloc_string(String::from_utf16_lossy(&[unit]))?;
-                    let _ = self.heap.set_property(dst, &k, v, &mut self.shapes)?;
+                    let _ = self.heap.define_property(
+                        dst,
+                        &k,
+                        v,
+                        crate::property::PropertyDescriptor::data_default(),
+                        &mut self.shapes,
+                    )?;
                 }
             }
             HeapKind::Object => {
@@ -6527,9 +6539,13 @@ impl Vm {
                                 } => self.call_value(g, src, &[])?,
                                 PropertyKind::Accessor { getter: None, .. } => JsValue::undefined(),
                             };
-                            let _ = self
-                                .heap
-                                .set_property(dst, &k, prop_val, &mut self.shapes)?;
+                            let _ = self.heap.define_property(
+                                dst,
+                                &k,
+                                prop_val,
+                                crate::property::PropertyDescriptor::data_default(),
+                                &mut self.shapes,
+                            )?;
                         }
                     }
                     return Ok(());
@@ -6553,9 +6569,13 @@ impl Vm {
                         } => self.call_value(g, src, &[])?,
                         PropertyKind::Accessor { getter: None, .. } => JsValue::undefined(),
                     };
-                    let _ = self
-                        .heap
-                        .set_property(dst, &k, prop_val, &mut self.shapes)?;
+                    let _ = self.heap.define_property(
+                        dst,
+                        &k,
+                        prop_val,
+                        crate::property::PropertyDescriptor::data_default(),
+                        &mut self.shapes,
+                    )?;
                 }
             }
             _ => {
@@ -6564,7 +6584,13 @@ impl Vm {
                         continue;
                     }
                     let v = self.get_property(src, &k)?;
-                    let _ = self.heap.set_property(dst, &k, v, &mut self.shapes)?;
+                    let _ = self.heap.define_property(
+                        dst,
+                        &k,
+                        v,
+                        crate::property::PropertyDescriptor::data_default(),
+                        &mut self.shapes,
+                    )?;
                 }
             }
         }
