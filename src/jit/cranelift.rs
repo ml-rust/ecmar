@@ -15944,10 +15944,73 @@ fn emit_set_prop(
                     state.bump_ic_hit(builder);
                     builder.ins().jump(done_block, &[]);
                 } else {
+                    let tr_ov_check_block = builder.create_block();
                     let tr_call_block = builder.create_block();
                     builder
                         .ins()
-                        .brif(tr_ok, tr_call_block, &[], next_tr_block, &[]);
+                        .brif(tr_ok, tr_ov_check_block, &[], next_tr_block, &[]);
+
+                    builder.switch_to_block(tr_ov_check_block);
+                    let ov_idx = tr.slot - INLINE_PROP_SLOTS as u32;
+                    let ov = builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), hdr_ptr, 12);
+                    let ov_nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, ov, 0);
+                    let tr_ov_cap_block = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(ov_nonzero, tr_ov_cap_block, &[], tr_call_block, &[]);
+
+                    builder.switch_to_block(tr_ov_cap_block);
+                    let ov_hdr = emit_arena_hdr(builder, state, ov);
+                    let ov_len =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), ov_hdr, 16);
+                    let ov_cap =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), ov_hdr, 20);
+                    let len_eq = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, ov_len, i64::from(ov_idx));
+                    let cap_ok = builder.ins().icmp_imm_s(
+                        IntCC::UnsignedGreaterThan,
+                        ov_cap,
+                        i64::from(ov_idx),
+                    );
+                    let ov_fast_ok = builder.ins().band(len_eq, cap_ok);
+                    let tr_ov_fast_block = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(ov_fast_ok, tr_ov_fast_block, &[], tr_call_block, &[]);
+
+                    builder.switch_to_block(tr_ov_fast_block);
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        val_v,
+                        ov_hdr,
+                        (24 + ov_idx * 8) as i32,
+                    );
+                    let new_ov_len_v = builder.ins().iconst(types::I32, i64::from(ov_idx + 1));
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), new_ov_len_v, ov_hdr, 16);
+                    let new_len_v = builder.ins().iconst(types::I32, i64::from(tr.slot + 1));
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        new_len_v,
+                        hdr_ptr,
+                        (16 + INLINE_PROP_SLOTS * 8) as i32,
+                    );
+                    let new_shape_v = builder.ins().iconst(types::I32, i64::from(tr.new_shape.0));
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), new_shape_v, hdr_ptr, 0);
+                    emit_arena_write_barrier(builder, state, ov, ov_hdr, val_v);
+                    state.invalidate_shape(tr.old_shape);
+                    state.bump_ic_hit(builder);
+                    builder.ins().jump(done_block, &[]);
 
                     builder.switch_to_block(tr_call_block);
                     let fn_ptr =
