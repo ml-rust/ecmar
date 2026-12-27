@@ -13054,6 +13054,7 @@ fn emit_get_prop(
     } else {
         &raw_ic_entries[..raw_ic_entries.len().min(MAX_INLINE_POLY_ARMS)]
     };
+    let ic_own_truncated = raw_ic_entries.len() > ic_entries.len();
     let mut poly_proto_entries: Vec<crate::ic::ProtoIcEntry> = Vec::new();
     if let Some(ic) = ic.and_then(|s| s.as_full()) {
         let count = ic.proto_count();
@@ -13781,8 +13782,9 @@ fn emit_get_prop(
 
             builder.switch_to_block(next_check);
         }
-        if let Some(Some(crate::atom::PropertyKey::String(atom))) =
-            state.proto.const_keys.get(name_idx as usize)
+        if ic_own_truncated
+            && let Some(Some(crate::atom::PropertyKey::String(atom))) =
+                state.proto.const_keys.get(name_idx as usize)
             && atom.0 < u32::MAX
         {
             let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));

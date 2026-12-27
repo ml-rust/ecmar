@@ -2258,7 +2258,7 @@ mod x86_64_impl {
                 .ic_slot(usize::from(ic_idx))
                 .filter(|ic| ic.state() != IcState::Megamorphic);
 
-            if is_length {
+            if is_length && proto.code.len() > 256 {
                 // Fast `.length` for Arrays and Strings.
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
                 self.a.mov_rr(Reg::R9, Reg::Rax);
@@ -2295,10 +2295,11 @@ mod x86_64_impl {
                 emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
                 done_jumps.push(self.a.jmp_rel32());
             } else if let Some(ic) = ic_slot {
+                let max_inline = if proto.code.len() > 256 { 2 } else { 1 };
                 let inline_entries: Vec<_> = ic
                     .entries()
                     .iter()
-                    .take(2)
+                    .take(max_inline)
                     .filter(|e| (e.slot as usize) < INLINE_PROP_SLOTS)
                     .collect();
                 if !inline_entries.is_empty() {
@@ -2336,7 +2337,8 @@ mod x86_64_impl {
                             self.a.patch_rel32(ne, next_pos);
                         }
                     }
-                } else if ic.entries().is_empty()
+                } else if proto.code.len() > 256
+                    && ic.entries().is_empty()
                     && let Some(full) = ic.as_full()
                     && let Some(entry) = full.proto_entries().first().and_then(Option::as_ref)
                     && entry.getter.is_none()
