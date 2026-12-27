@@ -678,6 +678,21 @@ impl Realm {
 
     #[doc(hidden)]
     #[cfg(feature = "jit")]
+    pub fn compiled_opt_bytes_for_test(&self, name: &str) -> Option<Vec<u8>> {
+        for (pid, proto) in self.vm.protos.iter().enumerate() {
+            if proto.name.as_deref() == Some(name)
+                && let Some(Some(entry)) = self.vm.jit_table.get(pid)
+                && let Some(compiled) = entry.compiled.as_deref()
+                && compiled.used_opt()
+            {
+                return Some(compiled.code_bytes().to_vec());
+            }
+        }
+        None
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
     pub fn proto_id_by_name_for_test(&self, name: &str) -> Option<u32> {
         self.vm
             .protos

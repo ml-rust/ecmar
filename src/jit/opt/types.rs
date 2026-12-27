@@ -37,6 +37,12 @@ pub fn run_types(graph: &mut OptGraph) {
             }
         }
     }
+    let phi_args_map: HashMap<ValId, Vec<ValId>> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .map(|phi| (phi.id, phi.args.iter().map(|&(_, arg)| arg).collect()))
+        .collect();
     let mut reprs: HashMap<ValId, Repr> = graph.repr_map();
     let mut facts: HashMap<ValId, Facts> = graph.facts_map();
 
@@ -92,12 +98,14 @@ pub fn run_types(graph: &mut OptGraph) {
             for inst in &mut graph.blocks[bi].insts {
                 let can_speculate = !graph.deopted_pcs.contains(&inst.pc);
                 let (new_op, new_r, new_f) = infer_inst(
+                    inst.id,
                     &inst.op,
                     inst.repr,
                     inst.facts,
                     can_speculate,
                     &reprs,
                     &facts,
+                    &phi_args_map,
                 );
                 if let Some(op) = new_op {
                     inst.op = op;
@@ -122,16 +130,38 @@ pub fn run_types(graph: &mut OptGraph) {
     insert_boundary_conversions(graph, &rpo, &mut reprs, &orig_frames);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn infer_inst(
+    inst_id: ValId,
     op: &Op,
     cur_repr: Repr,
     cur_facts: Facts,
     can_speculate: bool,
     reprs: &HashMap<ValId, Repr>,
     facts: &HashMap<ValId, Facts>,
+    phi_args_map: &HashMap<ValId, Vec<ValId>>,
 ) -> (Option<Op>, Repr, Facts) {
     let r_of = |v: ValId| reprs.get(&v).copied().unwrap_or(Repr::Boxed);
     let f_of = |v: ValId| facts.get(&v).copied().unwrap_or_else(Facts::unknown);
+    // Returns true when `v` is a phi whose incoming edges (excluding self and `inst_id`)
+    // are all known to be `Repr::I32`, allowing `s += i32` loops to stay in GPRs instead
+    // of prematurely widening to `ArithF64` on the first fixpoint iteration.
+    let phi_entry_is_i32 = |v: ValId| -> bool {
+        let Some(args) = phi_args_map.get(&v) else {
+            return false;
+        };
+        let mut saw_any = false;
+        for &arg in args {
+            if arg == v || arg == inst_id {
+                continue;
+            }
+            if r_of(arg) != Repr::I32 {
+                return false;
+            }
+            saw_any = true;
+        }
+        saw_any
+    };
 
     match *op {
         Op::ConstI32(v) => (None, Repr::I32, Facts::int32(Some((v as i64, v as i64)))),
@@ -157,9 +187,11 @@ fn infer_inst(
         Op::BoxBool(_) => (None, Repr::Boxed, Facts::boolean()),
         Op::I32ToF64(_) => (None, Repr::F64, Facts::number()),
         Op::F64ToI32(_) => (None, Repr::I32, Facts::int32(None)),
-        Op::LoadSeqLen { .. } | Op::ArrayLen { .. } | Op::TypedArrayLen { .. } => {
-            (None, Repr::I32, Facts::int32(Some((0, i32::MAX as i64))))
-        }
+        Op::LoadSeqLen { .. }
+        | Op::LoadDenseVecLen { .. }
+        | Op::ArrayLen { .. }
+        | Op::TypedArrayLen { .. } => (None, Repr::I32, Facts::int32(Some((0, i32::MAX as i64)))),
+        Op::LoadDenseVecElem { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::Copy(v) => (None, r_of(v), f_of(v)),
         Op::GenericArith {
             op: arith_op,
@@ -178,7 +210,12 @@ fn infer_inst(
             let one_num_one_boxed = (matches!(lr, Repr::I32 | Repr::F64)
                 && matches!(rr, Some(Repr::Boxed)))
                 || (lr == Repr::Boxed && matches!(rr, Some(Repr::I32 | Repr::F64)));
-            if both_i32
+            let opt_phi_i32 = matches!(arith_op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
+                && ((lr == Repr::Boxed && rr == Some(Repr::I32) && phi_entry_is_i32(lhs))
+                    || (lr == Repr::I32
+                        && rr == Some(Repr::Boxed)
+                        && rhs.is_some_and(phi_entry_is_i32)));
+            if (both_i32 || opt_phi_i32)
                 && matches!(
                     arith_op,
                     ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Neg
@@ -373,7 +410,7 @@ fn insert_boundary_conversions(
                         reprs.insert(unb, Repr::I32);
                         unb
                     }
-                    (Repr::Boxed, Repr::F64) if can_speculate => {
+                    (Repr::Boxed, Repr::F64) => {
                         let frame = frame_opt
                             .or_else(|| {
                                 graph
@@ -500,14 +537,10 @@ fn insert_boundary_conversions(
                         *r = coerce_for(graph, &mut new_insts, reprs, *r, Repr::Boxed, f);
                     }
                 }
-                Op::GenericBit {
-                    lhs, rhs, frame, ..
-                } => {
-                    let f = Some(*frame);
-                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::Boxed, f);
-                    if let Some(r) = rhs {
-                        *r = coerce_for(graph, &mut new_insts, reprs, *r, Repr::Boxed, f);
-                    }
+                Op::GenericBit { lhs, rhs, .. } => {
+                    // Keep operand reprs unboxed so `lower.rs` runs `emit_to_i32_inline` directly
+                    // without boxing or deopting on null/undefined/bool/f64.
+                    let _ = (lhs, rhs);
                 }
                 Op::GenericToNumeric { src, frame } => {
                     let f = Some(*frame);
@@ -531,15 +564,24 @@ fn insert_boundary_conversions(
                 Op::CheckShape { obj, frame, .. }
                 | Op::CheckShapeWritable { obj, frame, .. }
                 | Op::CheckSeq { obj, frame }
+                | Op::CheckDenseVecArray { obj, frame }
                 | Op::LoadSeqLen { obj, frame }
-                | Op::LoadSeqDataPtr { obj, frame } => {
+                | Op::LoadSeqDataPtr { obj, frame }
+                | Op::LoadDenseVecLen { obj, frame }
+                | Op::LoadDenseVecDataPtr { obj, frame } => {
                     let f = Some(*frame);
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                }
+                Op::LoadDenseVecElem { idx, frame, .. } => {
+                    let f = Some(*frame);
+                    *idx = coerce_for(graph, &mut new_insts, reprs, *idx, Repr::I32, f);
                 }
                 Op::LoadSeqTag { obj } | Op::LoadField { obj, .. } => {
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, None);
                 }
-                Op::GetProp { obj, frame, .. } | Op::GetPropPoly { obj, frame, .. } => {
+                Op::GetProp { obj, frame, .. }
+                | Op::GetPropPoly { obj, frame, .. }
+                | Op::GetPrivate { obj, frame, .. } => {
                     let f = Some(*frame);
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
                 }
@@ -573,6 +615,9 @@ fn insert_boundary_conversions(
                     obj, val, frame, ..
                 }
                 | Op::SetPropTransition {
+                    obj, val, frame, ..
+                }
+                | Op::SetPrivate {
                     obj, val, frame, ..
                 } => {
                     let f = Some(*frame);

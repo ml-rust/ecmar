@@ -124,8 +124,59 @@ enum UndoEntry {
     Removed(ExprKey, (ValId, Effects)),
 }
 
+/// Eliminates trivial phis whose non-self incoming arguments all agree on one dominating value.
+fn simplify_trivial_phis(graph: &mut OptGraph) {
+    let dom = DomTree::compute(graph);
+    let mut def_block: HashMap<ValId, BlockId> = HashMap::new();
+    for b in &graph.blocks {
+        for phi in &b.phis {
+            def_block.insert(phi.id, b.id);
+        }
+        for inst in &b.insts {
+            def_block.insert(inst.id, b.id);
+        }
+    }
+    loop {
+        let mut subst: HashMap<ValId, ValId> = HashMap::new();
+        for b in &mut graph.blocks {
+            let mut keep = Vec::with_capacity(b.phis.len());
+            for phi in b.phis.drain(..) {
+                let mut unique: Option<ValId> = None;
+                let mut trivial = true;
+                for &(_, arg) in &phi.args {
+                    if arg == phi.id {
+                        continue;
+                    }
+                    match unique {
+                        None => unique = Some(arg),
+                        Some(u) if u == arg => {}
+                        Some(_) => {
+                            trivial = false;
+                            break;
+                        }
+                    }
+                }
+                if trivial
+                    && let Some(u) = unique
+                    && def_block.get(&u).is_some_and(|&db| dom.dominates(db, b.id))
+                {
+                    subst.insert(phi.id, u);
+                } else {
+                    keep.push(phi);
+                }
+            }
+            b.phis = keep;
+        }
+        if subst.is_empty() {
+            break;
+        }
+        graph.apply_value_subst(&subst);
+    }
+}
+
 /// Runs dominator-tree GVN and redundant check elimination on `graph`.
 pub fn run_gvn(graph: &mut OptGraph) {
+    simplify_trivial_phis(graph);
     let dom = DomTree::compute(graph);
     if dom.rpo.is_empty() {
         return;

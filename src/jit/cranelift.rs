@@ -333,6 +333,14 @@ impl CompiledNativeFn {
         })
     }
 
+    /// Returns the compiled native machine-code bytes.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn code_bytes(&self) -> &[u8] {
+        // SAFETY: `mem` owns `code_size` initialized bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.mem.as_ptr(), self.code_size) }
+    }
+
     /// Attaches the list of function `proto_id` constants embedded in this machine code.
     #[inline]
     pub fn with_embedded_proto_ids(mut self, embedded_proto_ids: Vec<u32>) -> Self {
@@ -900,11 +908,10 @@ impl JitCompiler {
                 Ok(deopt_sites) => {
                     let ir_insts = self.ctx.func.dfg.num_insts();
                     let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
-                    let code_bytes = self
-                        .ctx
-                        .compile(isa, &mut trap_sink)
-                        .ok()
-                        .map(|compiled| compiled.code_buffer().to_vec());
+                    let code_bytes = match self.ctx.compile(isa, &mut trap_sink) {
+                        Ok(compiled) => Some(compiled.code_buffer().to_vec()),
+                        Err(_) => None,
+                    };
                     if let Some(code_bytes) = code_bytes {
                         if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
                             self.shrink_buffers();
@@ -919,18 +926,15 @@ impl JitCompiler {
                     }
                     self.last_inline_stats.opt_refusal =
                         Some(crate::jit::opt::OptRefusalReason::LowerFailed);
+                    self.fb_ctx = FunctionBuilderContext::new();
+                    return None;
                 }
                 Err(reason) => {
                     self.last_inline_stats.opt_refusal = Some(reason);
+                    self.fb_ctx = FunctionBuilderContext::new();
+                    return None;
                 }
             }
-            // Reset builder/function state cleanly before falling back to legacy `build_ir`.
-            self.ctx.clear();
-            self.fb_ctx = FunctionBuilderContext::new();
-            let mut signature = Signature::new(call_conv);
-            signature.params.push(AbiParam::new(ptr_ty)); // ctx: *mut JitContext
-            signature.returns.push(AbiParam::new(types::I32));
-            self.ctx.func.signature = signature;
         }
 
         let collect_uninit_call_ic = osr_entry.is_none() && optimize;

@@ -488,6 +488,13 @@ pub enum PropGetEntry {
         /// Slot index on the holder prototype object.
         slot: u32,
     },
+    /// Cached missing property on receiver `shape` with direct prototype `expected_proto_idx`.
+    Missing {
+        /// Expected receiver hidden-class shape ID.
+        shape: u32,
+        /// Expected direct prototype handle index (`0` for `null` prototype).
+        expected_proto_idx: u32,
+    },
 }
 
 /// Single cached entry in a polymorphic property write ([`Op::SetPropPoly`]).
@@ -835,6 +842,36 @@ pub enum Op {
         /// Sequence value (Array or TypedArray).
         obj: ValId,
     },
+    /// Speculative guard that `obj` is a dense Vec-backed JS array (`FAST_META_ARRAY`).
+    CheckDenseVecArray {
+        /// Array value to check.
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads the non-negative `i32` length of a `FAST_META_ARRAY` (already guarded by `CheckDenseVecArray`).
+    LoadDenseVecLen {
+        /// Dense Vec array value.
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads the backing data pointer (`hdr + 24`) of a `FAST_META_ARRAY` (already guarded by `CheckDenseVecArray`).
+    LoadDenseVecDataPtr {
+        /// Dense Vec array value.
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Speculatively loads an `i32` element from a `FAST_META_ARRAY` at a bounds-checked index.
+    LoadDenseVecElem {
+        /// Hoisted backing data pointer from [`Op::LoadDenseVecDataPtr`].
+        data: ValId,
+        /// Bounds-checked element index.
+        idx: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Loads an element from a sequence at a bounds-checked index (dense `Array` or `TypedArray`).
     LoadSeqElement {
         /// Sequence value (Array or TypedArray).
@@ -974,7 +1011,8 @@ pub enum Op {
         frame: u32,
     },
     /// Shape-transition property write for null- or ordinary-prototype objects via
-    /// `JitHelpers::set_prop_transition`, falling back directly to `JitHelpers::set_prop` on miss.
+    /// inline transition (for `define_own` inline slots) or `JitHelpers::set_prop_transition`,
+    /// falling back to `JitHelpers::define_own_prop` / `JitHelpers::set_prop` on miss.
     SetPropTransition {
         /// Receiver object value.
         obj: ValId,
@@ -992,6 +1030,40 @@ pub enum Op {
         slot: u32,
         /// Expected direct prototype handle index (`0` for `null` prototype).
         expected_proto_idx: u32,
+        /// If `true`, `CreateDataPropertyOrThrow` semantics (inline transition + `define_own_prop` miss).
+        define_own: bool,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Monomorphic/polymorphic private field read with inline arena shape+slot checks
+    /// (up to 4 shapes), falling back to `exec_single_op` on miss.
+    GetPrivate {
+        /// Receiver object value.
+        obj: ValId,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Expected `(shape, slot)` pairs (1..=4 entries).
+        entries: Box<[(u32, u32)]>,
+        /// Bytecode PC for cold fallback.
+        pc: u32,
+        /// Destination bytecode register for cold fallback.
+        dst: u16,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Monomorphic/polymorphic private field write with inline arena shape+slot checks
+    /// (up to 4 shapes), falling back to `exec_single_op` on miss.
+    SetPrivate {
+        /// Receiver object value.
+        obj: ValId,
+        /// Value to store.
+        val: ValId,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Expected `(shape, slot)` pairs (1..=4 entries).
+        entries: Box<[(u32, u32)]>,
+        /// Bytecode PC for cold fallback.
+        pc: u32,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -1152,6 +1224,10 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::LoadSeqDataPtr { .. }
         | Op::LoadSeqTag { .. }
         | Op::LoadSeqElement { .. }
+        | Op::CheckDenseVecArray { .. }
+        | Op::LoadDenseVecLen { .. }
+        | Op::LoadDenseVecDataPtr { .. }
+        | Op::LoadDenseVecElem { .. }
         | Op::GetGlobal { .. }
         | Op::LoadCtx { .. }
         | Op::LoadElement { .. }
@@ -1174,9 +1250,11 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
+        | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
         | Op::SetPropTransition { .. }
+        | Op::SetPrivate { .. }
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
@@ -1196,12 +1274,17 @@ pub fn op_reads_effects(op: &Op) -> Effects {
             Effects::SHAPES
         }
         Op::LoadElement { .. } | Op::LoadSeqElement { .. } => Effects::ELEMENTS | Effects::LENGTHS,
-        Op::CheckNotHole { .. } => Effects::ELEMENTS,
-        Op::ArrayLen { .. } | Op::TypedArrayLen { .. } | Op::LoadSeqLen { .. } => Effects::LENGTHS,
-        Op::ArrayDataPtr { .. } | Op::TypedArrayDataPtr { .. } | Op::LoadSeqDataPtr { .. } => {
-            Effects::LENGTHS | Effects::MAY_GC
-        }
+        Op::LoadDenseVecElem { .. } | Op::CheckNotHole { .. } => Effects::ELEMENTS,
+        Op::ArrayLen { .. }
+        | Op::TypedArrayLen { .. }
+        | Op::LoadSeqLen { .. }
+        | Op::LoadDenseVecLen { .. } => Effects::LENGTHS,
+        Op::ArrayDataPtr { .. }
+        | Op::TypedArrayDataPtr { .. }
+        | Op::LoadSeqDataPtr { .. }
+        | Op::LoadDenseVecDataPtr { .. } => Effects::LENGTHS | Effects::MAY_GC,
         Op::CheckDenseArray { .. }
+        | Op::CheckDenseVecArray { .. }
         | Op::CheckTypedArray { .. }
         | Op::CheckSeq { .. }
         | Op::LoadSeqTag { .. } => Effects::SHAPES | Effects::LENGTHS,
@@ -1213,9 +1296,11 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
+        | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
         | Op::SetPropTransition { .. }
+        | Op::SetPrivate { .. }
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
@@ -1310,12 +1395,16 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::CheckSeq { obj, .. }
         | Op::CheckDenseArray { obj, .. }
         | Op::CheckTypedArray { obj, .. }
+        | Op::CheckDenseVecArray { obj, .. }
+        | Op::LoadDenseVecLen { obj, .. }
+        | Op::LoadDenseVecDataPtr { obj, .. }
         | Op::LoadSeqLen { obj, .. }
         | Op::LoadSeqDataPtr { obj, .. }
         | Op::LoadSeqTag { obj }
         | Op::LoadField { obj, .. }
         | Op::GetProp { obj, .. }
-        | Op::GetPropPoly { obj, .. } => f(*obj),
+        | Op::GetPropPoly { obj, .. }
+        | Op::GetPrivate { obj, .. } => f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             f(*idx);
             f(*len);
@@ -1359,7 +1448,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         }
         Op::ArrayLen { arr } | Op::ArrayDataPtr { arr } => f(*arr),
         Op::TypedArrayLen { ta } | Op::TypedArrayDataPtr { ta } => f(*ta),
-        Op::LoadElement { data, idx, .. } => {
+        Op::LoadElement { data, idx, .. } | Op::LoadDenseVecElem { data, idx, .. } => {
             f(*data);
             f(*idx);
         }
@@ -1397,7 +1486,8 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         Op::StoreField { obj, val, .. }
         | Op::SetProp { obj, val, .. }
         | Op::SetPropPoly { obj, val, .. }
-        | Op::SetPropTransition { obj, val, .. } => {
+        | Op::SetPropTransition { obj, val, .. }
+        | Op::SetPrivate { obj, val, .. } => {
             f(*obj);
             f(*val);
         }
@@ -1461,12 +1551,16 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::CheckSeq { obj, .. }
         | Op::CheckDenseArray { obj, .. }
         | Op::CheckTypedArray { obj, .. }
+        | Op::CheckDenseVecArray { obj, .. }
+        | Op::LoadDenseVecLen { obj, .. }
+        | Op::LoadDenseVecDataPtr { obj, .. }
         | Op::LoadSeqLen { obj, .. }
         | Op::LoadSeqDataPtr { obj, .. }
         | Op::LoadSeqTag { obj }
         | Op::LoadField { obj, .. }
         | Op::GetProp { obj, .. }
-        | Op::GetPropPoly { obj, .. } => *obj = f(*obj),
+        | Op::GetPropPoly { obj, .. }
+        | Op::GetPrivate { obj, .. } => *obj = f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             *idx = f(*idx);
             *len = f(*len);
@@ -1512,7 +1606,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         }
         Op::ArrayLen { arr } | Op::ArrayDataPtr { arr } => *arr = f(*arr),
         Op::TypedArrayLen { ta } | Op::TypedArrayDataPtr { ta } => *ta = f(*ta),
-        Op::LoadElement { data, idx, .. } => {
+        Op::LoadElement { data, idx, .. } | Op::LoadDenseVecElem { data, idx, .. } => {
             *data = f(*data);
             *idx = f(*idx);
         }
@@ -1550,7 +1644,8 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         Op::StoreField { obj, val, .. }
         | Op::SetProp { obj, val, .. }
         | Op::SetPropPoly { obj, val, .. }
-        | Op::SetPropTransition { obj, val, .. } => {
+        | Op::SetPropTransition { obj, val, .. }
+        | Op::SetPrivate { obj, val, .. } => {
             *obj = f(*obj);
             *val = f(*val);
         }

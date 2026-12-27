@@ -24,7 +24,9 @@ fn unwrap_alias(mut v: ValId, def_map: &HashMap<ValId, (usize, usize)>, graph: &
             break;
         };
         match graph.blocks[bi].insts[ii].op {
-            Op::Copy(src) | Op::CheckSeq { obj: src, .. } => v = src,
+            Op::Copy(src)
+            | Op::CheckSeq { obj: src, .. }
+            | Op::CheckDenseVecArray { obj: src, .. } => v = src,
             _ => break,
         }
     }
@@ -39,9 +41,10 @@ fn resolve_len_obj(
     let base = unwrap_alias(v, def_map, graph);
     let &(bi, ii) = def_map.get(&base)?;
     let obj = match graph.blocks[bi].insts[ii].op {
-        Op::LoadSeqLen { obj, .. } | Op::ArrayLen { arr: obj } | Op::TypedArrayLen { ta: obj } => {
-            obj
-        }
+        Op::LoadSeqLen { obj, .. }
+        | Op::LoadDenseVecLen { obj, .. }
+        | Op::ArrayLen { arr: obj }
+        | Op::TypedArrayLen { ta: obj } => obj,
         _ => return None,
     };
     Some(unwrap_alias(obj, def_map, graph))
@@ -127,9 +130,10 @@ pub fn run_bce(graph: &mut OptGraph) {
         };
 
         // Find matching basic induction variable in header phis.
+        let cmp_lhs_base = unwrap_alias(cmp_lhs, &def_map, graph);
         let mut matched_iv: Option<InductionVar> = None;
         for phi in &graph.blocks[header_idx].phis {
-            if phi.id != cmp_lhs || phi.args.len() != 2 {
+            if phi.id != cmp_lhs_base || phi.args.len() != 2 {
                 continue;
             }
             let (start_val, back_val) = if lp.body_set.contains(&phi.args[0].0) {

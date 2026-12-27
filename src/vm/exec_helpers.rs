@@ -5352,7 +5352,7 @@ impl Vm {
             job_id,
             ic_epoch,
             object_proto_clean: self.is_virtual_alloc_proto_clean(),
-            has_fuel_limit: self.fuel != u64::MAX,
+            has_fuel_limit: self.fuel < (u64::MAX / 2),
             requeued,
         };
         if crate::jit::bg::enqueue(job) {
@@ -6145,7 +6145,7 @@ impl Vm {
                                 &scalar_repl_guard,
                                 string_proto_guard.as_ref(),
                                 virtual_alloc_clean,
-                                self.fuel != u64::MAX,
+                                self.fuel < (u64::MAX / 2),
                                 false,
                                 Some(&mut self.code_arena),
                             )
@@ -6264,7 +6264,7 @@ impl Vm {
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
                                         virtual_alloc_clean,
-                                        self.fuel != u64::MAX,
+                                        self.fuel < (u64::MAX / 2),
                                         true,
                                         Some(&mut self.code_arena),
                                     )
@@ -6387,7 +6387,7 @@ impl Vm {
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
                                         virtual_alloc_clean,
-                                        self.fuel != u64::MAX,
+                                        self.fuel < (u64::MAX / 2),
                                         optimize,
                                         Some(&mut self.code_arena),
                                     )
@@ -6710,7 +6710,7 @@ impl Vm {
                                 &scalar_repl_guard,
                                 string_proto_guard.as_ref(),
                                 virtual_alloc_clean,
-                                self.fuel != u64::MAX,
+                                self.fuel < (u64::MAX / 2),
                                 false,
                                 Some(&mut self.code_arena),
                             )
@@ -6827,7 +6827,7 @@ impl Vm {
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
                                         virtual_alloc_clean,
-                                        self.fuel != u64::MAX,
+                                        self.fuel < (u64::MAX / 2),
                                         true,
                                         Some(&mut self.code_arena),
                                     )
@@ -6940,7 +6940,7 @@ impl Vm {
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
                                         virtual_alloc_clean,
-                                        self.fuel != u64::MAX,
+                                        self.fuel < (u64::MAX / 2),
                                         optimize,
                                         Some(&mut self.code_arena),
                                     )
@@ -7773,7 +7773,7 @@ impl Vm {
                             &scalar_repl_guard,
                             string_proto_guard.as_ref(),
                             virtual_alloc_clean,
-                            self.fuel != u64::MAX,
+                            self.fuel < (u64::MAX / 2),
                             optimize,
                             Some(&mut self.code_arena),
                         )
@@ -7934,7 +7934,7 @@ impl Vm {
                 &scalar_repl_guard,
                 string_proto_guard.as_ref(),
                 virtual_alloc_clean,
-                self.fuel != u64::MAX,
+                self.fuel < (u64::MAX / 2),
                 optimize,
                 Some(&mut self.code_arena),
             )
@@ -8056,17 +8056,43 @@ impl Vm {
         this_val: JsValue,
     ) -> EcmaResult<JsValue> {
         let mut disable_direct = false;
+        let mut retired = None;
         if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize)
             && entry.tier != JitCodeTier::Baseline
         {
-            entry.deopt_count = entry.deopt_count.saturating_add(1);
-            if entry.deopt_count >= MAX_JIT_DEOPTS {
-                entry.disabled = true;
+            let newly_deopted = entry.deopted_pcs.insert(resume_pc);
+            if newly_deopted
+                && entry.recompile_count < MAX_JIT_RECOMPILES
+                && entry.compiled.is_some()
+            {
+                retired = entry.compiled.take();
+                entry.optimized = false;
+                entry.bg_pending = false;
+                entry.recompile_count = entry.recompile_count.saturating_add(1);
+                entry.deopt_count = 0;
                 disable_direct = true;
+            } else {
+                entry.deopt_count = entry.deopt_count.saturating_add(1);
+                if entry.deopt_count >= MAX_JIT_DEOPTS {
+                    entry.disabled = true;
+                    disable_direct = true;
+                }
             }
+        }
+        let should_recompile = retired.is_some();
+        if let Some(old) = retired {
+            self.jit_retired_code.push(old);
         }
         if disable_direct {
             self.disable_direct_call_target(proto_id);
+        }
+        if should_recompile && !self.sync_jit {
+            self.enqueue_bg_compile(
+                crate::jit::bg::BgJobKind::WholeFn { proto_id },
+                1,
+                true,
+                Vec::new(),
+            );
         }
         // Turn the child's JIT frame into an interpreter frame in place. The registers
         // the child already wrote at `reg_base` stay as they are.
@@ -8982,16 +9008,41 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         if entry_tier != JitCodeTier::Baseline {
             let mut disable_direct = false;
+            let mut retired = None;
             if let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) {
-                entry.deopted_pcs.insert(effective_pc);
-                entry.deopt_count = entry.deopt_count.saturating_add(1);
-                if entry.deopt_count >= MAX_JIT_DEOPTS {
-                    entry.disabled = true;
+                let newly_deopted = entry.deopted_pcs.insert(effective_pc);
+                if newly_deopted
+                    && entry.recompile_count < MAX_JIT_RECOMPILES
+                    && entry.compiled.is_some()
+                {
+                    retired = entry.compiled.take();
+                    entry.optimized = false;
+                    entry.bg_pending = false;
+                    entry.recompile_count = entry.recompile_count.saturating_add(1);
+                    entry.deopt_count = 0;
                     disable_direct = true;
+                } else {
+                    entry.deopt_count = entry.deopt_count.saturating_add(1);
+                    if entry.deopt_count >= MAX_JIT_DEOPTS {
+                        entry.disabled = true;
+                        disable_direct = true;
+                    }
                 }
+            }
+            let should_recompile = retired.is_some();
+            if let Some(old) = retired {
+                self.jit_retired_code.push(old);
             }
             if disable_direct {
                 self.disable_direct_call_target(proto_id);
+            }
+            if should_recompile && !self.sync_jit {
+                self.enqueue_bg_compile(
+                    crate::jit::bg::BgJobKind::WholeFn { proto_id },
+                    1,
+                    true,
+                    Vec::new(),
+                );
             }
         }
         if let Some(frame) = self.frames.get_mut(frame_idx) {
