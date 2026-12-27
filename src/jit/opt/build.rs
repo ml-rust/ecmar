@@ -765,6 +765,9 @@ fn op_supported_in_inline_callee<'a>(
             is_seq_length_get(proto, *name_idx, *ic_idx)
                 || mono_own_inline_entry(proto, *ic_idx).is_some()
         }
+        OpCode::GetPrivate { ic_idx, .. } => {
+            !collect_poly_private_entries(proto, *ic_idx).is_empty()
+        }
         OpCode::Call { call_ic_idx, .. } | OpCode::CallMethod { call_ic_idx, .. } => {
             lookup_mono_js_callee(proto, *call_ic_idx, depth, lookup_callee).is_some()
         }
@@ -3419,6 +3422,32 @@ fn inline_straight_line_callee<'a>(
                     set_reg(&mut regs, dst, loaded);
                 }
             }
+            OpCode::GetPrivate {
+                dst, obj, ic_idx, ..
+            } => {
+                let entries = collect_poly_private_entries(callee, ic_idx);
+                if entries.is_empty() {
+                    return None;
+                }
+                let obj_v = get_reg(&regs, obj);
+                let frame = make_frame(graph, pc, &regs);
+                let val_v = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GetPrivate {
+                        obj: obj_v,
+                        ic_idx,
+                        entries: entries.into_boxed_slice(),
+                        pc,
+                        dst,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, val_v);
+            }
             OpCode::SetPropIc {
                 obj, ic_idx, val, ..
             } => {
@@ -4528,6 +4557,32 @@ fn emit_inline_callee_nonbranch_op<'a>(
                 );
                 set_reg(regs, dst, loaded);
             }
+        }
+        OpCode::GetPrivate {
+            dst, obj, ic_idx, ..
+        } => {
+            let entries = collect_poly_private_entries(callee, ic_idx);
+            if entries.is_empty() {
+                return false;
+            }
+            let obj_v = get_reg(regs, obj);
+            let frame = make_frame(graph, pc, regs);
+            let val_v = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::GetPrivate {
+                    obj: obj_v,
+                    ic_idx,
+                    entries: entries.into_boxed_slice(),
+                    pc,
+                    dst,
+                    frame,
+                },
+                Repr::Boxed,
+                Facts::unknown(),
+            );
+            set_reg(regs, dst, val_v);
         }
         OpCode::SetPropIc {
             obj, ic_idx, val, ..

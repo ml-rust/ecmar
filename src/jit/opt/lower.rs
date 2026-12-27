@@ -7634,9 +7634,18 @@ impl<'a> LowerState<'a> {
                 }
                 builder.ins().jump(miss_blk, &[]);
 
-                builder.switch_to_block(miss_blk);
-                let miss_val = self.emit_bytecode_op_inner(builder, *pc, Some(*dst), *frame);
-                builder.ins().jump(done_blk, &[BlockArg::Value(miss_val)]);
+                let is_inlined = self
+                    .graph
+                    .frames
+                    .get(*frame as usize)
+                    .is_some_and(|f| f.caller.is_some());
+                if is_inlined {
+                    self.fill_cold_deopt_block_kind(builder, miss_blk, *frame, DeoptKind::Shape);
+                } else {
+                    builder.switch_to_block(miss_blk);
+                    let miss_val = self.emit_bytecode_op_inner(builder, *pc, Some(*dst), *frame);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(miss_val)]);
+                }
 
                 builder.switch_to_block(done_blk);
                 self.set_val(id, out_param, Repr::Boxed);
