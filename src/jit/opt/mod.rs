@@ -289,6 +289,19 @@ impl Facts {
         }
     }
 
+    /// String facts.
+    #[inline]
+    pub const fn string() -> Self {
+        Self {
+            ty: ValueType::String,
+            shape: None,
+            callee_proto: None,
+            dense_array: false,
+            ta_kind: None,
+            range: None,
+        }
+    }
+
     /// Lattice join of two fact sets.
     #[inline]
     pub fn join(&self, other: &Self) -> Self {
@@ -457,6 +470,8 @@ pub enum BitOp {
 /// Deoptimization frame snapshot attached to a check or speculative instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameState {
+    /// Prototype ID owning this frame (`graph.proto_id` for caller, callee ID when inlined).
+    pub proto_id: u32,
     /// Bytecode PC to resume at in the interpreter on deoptimization.
     pub pc: u32,
     /// Live bytecode register mappings `(reg, value)` materialized only in the cold exit.
@@ -483,6 +498,11 @@ pub enum Op {
     ConstBoxed(u64),
     /// Entry value of a bytecode register (parameter or initial `undefined`).
     Param(u16),
+    /// Constant string loaded from `proto.constants[const_idx]` via `JitHelpers::load_const_str`.
+    LoadConstStr {
+        /// Constant table index in the caller prototype.
+        const_idx: u16,
+    },
     /// Entry `this` binding.
     This,
 
@@ -514,6 +534,22 @@ pub enum Op {
         obj: ValId,
         /// Expected hidden-class shape ID.
         shape: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `obj` has hidden-class `shape` and is writable (not dict/frozen/prototype/host-override).
+    CheckShapeWritable {
+        /// Object value to check.
+        obj: ValId,
+        /// Expected hidden-class shape ID.
+        shape: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `obj` is a dense JS array or supported `TypedArray` with valid backing storage.
+    CheckSeq {
+        /// Sequence value (Array or TypedArray) to check.
+        obj: ValId,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -564,6 +600,27 @@ pub enum Op {
     CheckNotHole {
         /// Element value to check.
         val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `ctx.iteration_intact_ptr` still points to a non-zero byte.
+    CheckIterationIntact {
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `callee` matches `ctx.builtin_fn_bits[builtin_id]`.
+    CheckArrayMethod {
+        /// Callee value loaded from `.forEach`/`.reduce`/`.map`/`.filter`.
+        callee: ValId,
+        /// [`crate::ic::BuiltinId`] index.
+        builtin_id: u8,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Guard that `ArraySpeciesCreate` for `arr` produces a plain `Array`.
+    CheckArraySpeciesOk {
+        /// Receiver array value.
+        arr: ValId,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -713,6 +770,71 @@ pub enum Op {
         /// TypedArray value (already guarded by `CheckTypedArray`).
         ta: ValId,
     },
+    /// Reads the non-negative `i32` length of a dense JS array or `TypedArray` (already guarded by `CheckSeq`).
+    LoadSeqLen {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads the backing data pointer of a dense JS array or `TypedArray` (already guarded by `CheckSeq`).
+    LoadSeqDataPtr {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads the `shape_or_tag` header word of a dense JS array or `TypedArray`.
+    LoadSeqTag {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+    },
+    /// Loads an element from a sequence at a bounds-checked index (dense `Array` or `TypedArray`).
+    LoadSeqElement {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+        /// Hoisted backing data pointer from [`Op::LoadSeqDataPtr`].
+        data: ValId,
+        /// Hoisted `shape_or_tag` from [`Op::LoadSeqTag`].
+        tag: ValId,
+        /// Bounds-checked element index.
+        idx: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Stores an element into a sequence at a bounds-checked index (dense `Array` or `TypedArray`).
+    StoreSeqElement {
+        /// Sequence value (Array or TypedArray).
+        obj: ValId,
+        /// Hoisted backing data pointer from [`Op::LoadSeqDataPtr`].
+        data: ValId,
+        /// Hoisted `shape_or_tag` from [`Op::LoadSeqTag`].
+        tag: ValId,
+        /// Bounds-checked element index.
+        idx: ValId,
+        /// Value to store.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads a global binding via `ctx.global_ics_ptr[name_idx]`.
+    GetGlobal {
+        /// Name constant index in `FunctionProto::constants`.
+        name_idx: u16,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Reads a captured variable slot from an arena `Context` cell.
+    LoadCtx {
+        /// Parent links to walk from `ctx.context_bits`.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
+        /// If `true`, deopt on `TAG_EMPTY` (TDZ check); otherwise yield `undefined`.
+        checked: bool,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Loads an element from a backing data pointer at a bounds-checked index.
     LoadElement {
         /// Backing data pointer value.
@@ -740,6 +862,17 @@ pub enum Op {
         /// Fixed slot offset.
         slot: u32,
     },
+    /// Generic property load via `JitHelpers::get_prop` (used outside loops for prototype methods).
+    GetProp {
+        /// Receiver object value.
+        obj: ValId,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Stores an own object slot at a shape-guarded offset.
     StoreField {
         /// Object value (already guarded by `CheckShape`).
@@ -760,6 +893,33 @@ pub enum Op {
     AllocClosure {
         /// Function prototype ID.
         proto_id: u32,
+    },
+    /// Allocates a dense JS array with initial capacity `cap`.
+    ArrayNewDense {
+        /// Initial capacity (`I32`).
+        cap: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Appends a single boxed value to a dense JS array via `JitHelpers::array_push_one`.
+    ArrayPushOne {
+        /// Target array value.
+        arr: ValId,
+        /// Boxed value to push.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Stores a boxed value into a closure context slot.
+    StoreCtx {
+        /// Context chain depth (`0` = current frame context).
+        depth: u16,
+        /// Slot index within the target context.
+        slot: u16,
+        /// Value to store.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
     },
     /// Generic JS call (may change everything and trigger GC).
     GenericCall {
@@ -791,18 +951,24 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::ConstUndef
         | Op::ConstNull
         | Op::ConstBoxed(_)
+        | Op::LoadConstStr { .. }
         | Op::Param(_)
         | Op::This
         | Op::CheckInt { .. }
         | Op::CheckNumber { .. }
         | Op::CheckBool { .. }
         | Op::CheckShape { .. }
+        | Op::CheckShapeWritable { .. }
+        | Op::CheckSeq { .. }
         | Op::CheckDenseArray { .. }
         | Op::CheckTypedArray { .. }
         | Op::CheckBounds { .. }
         | Op::CheckCallee { .. }
         | Op::CheckValidityCell { .. }
         | Op::CheckNotHole { .. }
+        | Op::CheckIterationIntact { .. }
+        | Op::CheckArrayMethod { .. }
+        | Op::CheckArraySpeciesOk { .. }
         | Op::UnboxI32(_)
         | Op::UnboxF64(_)
         | Op::UnboxBool(_)
@@ -823,16 +989,27 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::ArrayDataPtr { .. }
         | Op::TypedArrayLen { .. }
         | Op::TypedArrayDataPtr { .. }
+        | Op::LoadSeqLen { .. }
+        | Op::LoadSeqDataPtr { .. }
+        | Op::LoadSeqTag { .. }
+        | Op::LoadSeqElement { .. }
+        | Op::GetGlobal { .. }
+        | Op::LoadCtx { .. }
         | Op::LoadElement { .. }
         | Op::LoadField { .. }
         | Op::Copy(_)
         | Op::Nop => Effects::NONE,
 
-        Op::StoreElement { .. } => Effects::ELEMENTS,
+        Op::StoreElement { .. } | Op::StoreSeqElement { .. } => Effects::ELEMENTS,
         Op::StoreField { .. } => Effects::SHAPES,
-        Op::AllocObject { .. } | Op::AllocClosure { .. } => Effects::MAY_GC,
+        Op::StoreCtx { .. } => Effects::GLOBALS,
+        Op::AllocObject { .. } | Op::AllocClosure { .. } | Op::ArrayNewDense { .. } => {
+            Effects::MAY_GC
+        }
+        Op::ArrayPushOne { .. } => Effects::ELEMENTS | Effects::LENGTHS | Effects::MAY_GC,
 
         Op::CmpBoxed { .. }
+        | Op::GetProp { .. }
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
@@ -846,18 +1023,28 @@ pub fn op_effects(op: &Op) -> Effects {
 #[inline]
 pub fn op_reads_effects(op: &Op) -> Effects {
     match op {
-        Op::CheckShape { .. } | Op::LoadField { .. } => Effects::SHAPES,
-        Op::LoadElement { .. } => Effects::ELEMENTS | Effects::LENGTHS,
+        Op::CheckShape { .. } | Op::CheckShapeWritable { .. } | Op::LoadField { .. } => {
+            Effects::SHAPES
+        }
+        Op::LoadElement { .. } | Op::LoadSeqElement { .. } => Effects::ELEMENTS | Effects::LENGTHS,
         Op::CheckNotHole { .. } => Effects::ELEMENTS,
         Op::ArrayLen { .. }
         | Op::ArrayDataPtr { .. }
         | Op::TypedArrayLen { .. }
-        | Op::TypedArrayDataPtr { .. } => Effects::LENGTHS,
-        Op::CheckDenseArray { .. } | Op::CheckTypedArray { .. } => {
-            Effects::SHAPES | Effects::LENGTHS
-        }
-        Op::CheckValidityCell { .. } => Effects::SHAPES | Effects::GLOBALS | Effects::CALLS_JS,
+        | Op::TypedArrayDataPtr { .. }
+        | Op::LoadSeqLen { .. }
+        | Op::LoadSeqDataPtr { .. } => Effects::LENGTHS,
+        Op::CheckDenseArray { .. }
+        | Op::CheckTypedArray { .. }
+        | Op::CheckSeq { .. }
+        | Op::LoadSeqTag { .. } => Effects::SHAPES | Effects::LENGTHS,
+        Op::GetGlobal { .. } | Op::LoadCtx { .. } => Effects::GLOBALS,
+        Op::CheckIterationIntact { .. }
+        | Op::CheckArrayMethod { .. }
+        | Op::CheckArraySpeciesOk { .. }
+        | Op::CheckValidityCell { .. } => Effects::SHAPES | Effects::GLOBALS | Effects::CALLS_JS,
         Op::CmpBoxed { .. }
+        | Op::GetProp { .. }
         | Op::GenericArith { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
@@ -868,6 +1055,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::ConstUndef
         | Op::ConstNull
         | Op::ConstBoxed(_)
+        | Op::LoadConstStr { .. }
         | Op::Param(_)
         | Op::This
         | Op::CheckInt { .. }
@@ -892,9 +1080,13 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::Truthy(_)
         | Op::NotBool(_)
         | Op::StoreElement { .. }
+        | Op::StoreSeqElement { .. }
         | Op::StoreField { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
+        | Op::ArrayNewDense { .. }
+        | Op::ArrayPushOne { .. }
+        | Op::StoreCtx { .. }
         | Op::Copy(_)
         | Op::Nop => Effects::NONE,
     }
@@ -909,9 +1101,13 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::ConstUndef
         | Op::ConstNull
         | Op::ConstBoxed(_)
+        | Op::LoadConstStr { .. }
         | Op::Param(_)
         | Op::This
         | Op::CheckValidityCell { .. }
+        | Op::CheckIterationIntact { .. }
+        | Op::GetGlobal { .. }
+        | Op::LoadCtx { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
         | Op::Nop => {}
@@ -920,14 +1116,27 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::CheckBool { val, .. }
         | Op::CheckNotHole { val, .. } => f(*val),
         Op::CheckShape { obj, .. }
+        | Op::CheckShapeWritable { obj, .. }
+        | Op::CheckSeq { obj, .. }
         | Op::CheckDenseArray { obj, .. }
         | Op::CheckTypedArray { obj, .. }
-        | Op::LoadField { obj, .. } => f(*obj),
+        | Op::LoadSeqLen { obj, .. }
+        | Op::LoadSeqDataPtr { obj, .. }
+        | Op::LoadSeqTag { obj }
+        | Op::LoadField { obj, .. }
+        | Op::GetProp { obj, .. } => f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             f(*idx);
             f(*len);
         }
-        Op::CheckCallee { callee, .. } => f(*callee),
+        Op::CheckCallee { callee, .. } | Op::CheckArrayMethod { callee, .. } => f(*callee),
+        Op::CheckArraySpeciesOk { arr, .. } => f(*arr),
+        Op::ArrayNewDense { cap, .. } => f(*cap),
+        Op::ArrayPushOne { arr, val, .. } => {
+            f(*arr);
+            f(*val);
+        }
+        Op::StoreCtx { val, .. } => f(*val),
         Op::UnboxI32(v)
         | Op::UnboxF64(v)
         | Op::UnboxBool(v)
@@ -968,6 +1177,32 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*idx);
             f(*val);
         }
+        Op::LoadSeqElement {
+            obj,
+            data,
+            tag,
+            idx,
+            ..
+        } => {
+            f(*obj);
+            f(*data);
+            f(*tag);
+            f(*idx);
+        }
+        Op::StoreSeqElement {
+            obj,
+            data,
+            tag,
+            idx,
+            val,
+            ..
+        } => {
+            f(*obj);
+            f(*data);
+            f(*tag);
+            f(*idx);
+            f(*val);
+        }
         Op::StoreField { obj, val, .. } => {
             f(*obj);
             f(*val);
@@ -990,9 +1225,13 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::ConstUndef
         | Op::ConstNull
         | Op::ConstBoxed(_)
+        | Op::LoadConstStr { .. }
         | Op::Param(_)
         | Op::This
         | Op::CheckValidityCell { .. }
+        | Op::CheckIterationIntact { .. }
+        | Op::GetGlobal { .. }
+        | Op::LoadCtx { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
         | Op::Nop => {}
@@ -1001,14 +1240,29 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::CheckBool { val, .. }
         | Op::CheckNotHole { val, .. } => *val = f(*val),
         Op::CheckShape { obj, .. }
+        | Op::CheckShapeWritable { obj, .. }
+        | Op::CheckSeq { obj, .. }
         | Op::CheckDenseArray { obj, .. }
         | Op::CheckTypedArray { obj, .. }
-        | Op::LoadField { obj, .. } => *obj = f(*obj),
+        | Op::LoadSeqLen { obj, .. }
+        | Op::LoadSeqDataPtr { obj, .. }
+        | Op::LoadSeqTag { obj }
+        | Op::LoadField { obj, .. }
+        | Op::GetProp { obj, .. } => *obj = f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             *idx = f(*idx);
             *len = f(*len);
         }
-        Op::CheckCallee { callee, .. } => *callee = f(*callee),
+        Op::CheckCallee { callee, .. } | Op::CheckArrayMethod { callee, .. } => {
+            *callee = f(*callee)
+        }
+        Op::CheckArraySpeciesOk { arr, .. } => *arr = f(*arr),
+        Op::ArrayNewDense { cap, .. } => *cap = f(*cap),
+        Op::ArrayPushOne { arr, val, .. } => {
+            *arr = f(*arr);
+            *val = f(*val);
+        }
+        Op::StoreCtx { val, .. } => *val = f(*val),
         Op::UnboxI32(v)
         | Op::UnboxF64(v)
         | Op::UnboxBool(v)
@@ -1046,6 +1300,32 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         }
         Op::StoreElement { data, idx, val, .. } => {
             *data = f(*data);
+            *idx = f(*idx);
+            *val = f(*val);
+        }
+        Op::LoadSeqElement {
+            obj,
+            data,
+            tag,
+            idx,
+            ..
+        } => {
+            *obj = f(*obj);
+            *data = f(*data);
+            *tag = f(*tag);
+            *idx = f(*idx);
+        }
+        Op::StoreSeqElement {
+            obj,
+            data,
+            tag,
+            idx,
+            val,
+            ..
+        } => {
+            *obj = f(*obj);
+            *data = f(*data);
+            *tag = f(*tag);
             *idx = f(*idx);
             *val = f(*val);
         }
@@ -1575,20 +1855,22 @@ pub fn optimize(graph: &mut OptGraph) {
 /// Returns `Some(deopt_sites)` on success, or `None` if `proto` uses unsupported features
 /// or any pass/lowering declines (allowing the caller to fall back cleanly to the legacy
 /// Cranelift IR builder).
-pub fn try_build_ir(
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_ir<'a>(
     builder: &mut cranelift_frontend::FunctionBuilder<'_>,
     proto_id: u32,
-    proto: &crate::bytecode::FunctionProto,
+    proto: &'a crate::bytecode::FunctionProto,
     deopted_pcs: &crate::fxhash::FxHashSet<u32>,
     ptr_ty: cranelift_codegen::ir::types::Type,
     call_conv: cranelift_codegen::isa::CallConv,
     has_fuel_limit: bool,
+    lookup_callee: &'a dyn Fn(u32) -> Option<crate::jit::cranelift::ProtoView<'a>>,
 ) -> Option<Vec<crate::jit::cranelift::DeoptSite>> {
-    if !build::supports_proto(proto) {
+    if !build::supports_proto_with_lookup(proto, lookup_callee) {
         return None;
     }
     let deopted: HashSet<u32> = deopted_pcs.iter().copied().collect();
-    let mut graph = build::build_graph(proto_id, proto, deopted)?;
+    let mut graph = build::build_graph_with_lookup(proto_id, proto, deopted, lookup_callee)?;
     optimize(&mut graph);
     lower::lower_to_cranelift(builder, &graph, ptr_ty, call_conv, has_fuel_limit)
 }

@@ -11,17 +11,124 @@ use crate::bytecode::{
     CALL_FLAG_HAS_ARGUMENTS, CALL_FLAG_HAS_TRY_OR_WITH, CALL_FLAG_UNESCAPED_ARGS,
     CALL_FLAG_USES_NEW_TARGET, CALL_FLAG_USES_SUPER_CALL, Constant, FunctionProto, OpCode,
 };
+use crate::heap::INLINE_PROP_SLOTS;
+use crate::ic::{BuiltinId, CallTarget, IcEntry, IcSlot, IcState};
+use crate::jit::cranelift::ProtoView;
 
-use super::{
-    ArithOp, BitOp, BlockId, CmpKind, Facts, FrameState, Inst, Op, OptGraph, Repr, Terminator,
-    ValId,
-};
+/// Returns the single monomorphic own-data `(shape, slot)` entry if `ic_idx` holds one
+/// inline slot (no proto, setter, transition, or overflow entries).
+fn mono_own_inline_entry(proto: &FunctionProto, ic_idx: u16) -> Option<IcEntry> {
+    let slot = proto.ic_slot(ic_idx as usize)?;
+    match slot {
+        IcSlot::MonoOwn(entry) => {
+            if (entry.slot as usize) < INLINE_PROP_SLOTS {
+                Some(*entry)
+            } else {
+                None
+            }
+        }
+        IcSlot::Full(ic) => {
+            if ic.state() == IcState::Monomorphic
+                && ic.entries().len() == 1
+                && ic.proto_count() == 0
+                && ic.setter_count() == 0
+                && ic.transition_count() == 0
+                && (ic.entries()[0].slot as usize) < INLINE_PROP_SLOTS
+            {
+                Some(ic.entries()[0])
+            } else {
+                None
+            }
+        }
+        IcSlot::Empty => None,
+    }
+}
 
-/// Maximum register count supported by the SSA optimiser in Part D1.
-const MAX_OPT_REGS: u16 = 128;
+/// Returns `true` if `GetPropIc` should use sequence `.length` (`Array`/`TypedArray`).
+fn is_seq_length_get(proto: &FunctionProto, name_idx: u16, ic_idx: u16) -> bool {
+    let is_len = matches!(
+        proto.constants.get(name_idx as usize),
+        Some(Constant::String(s)) if s.as_ref() == "length"
+    );
+    if !is_len {
+        return false;
+    }
+    match proto.ic_slot(ic_idx as usize) {
+        None | Some(IcSlot::Empty) => true,
+        Some(IcSlot::Full(ic)) => {
+            ic.entries().is_empty()
+                && ic.setter_count() == 0
+                && ic.transition_count() == 0
+                && ic.proto_count() > 0
+        }
+        Some(IcSlot::MonoOwn(_)) => false,
+    }
+}
 
-/// Returns `true` if `proto` uses only features supported by the typed SSA pipeline.
-pub fn supports_proto(proto: &FunctionProto) -> bool {
+/// Maximum inlining nesting depth inside `opt::build`.
+const MAX_INLINE_DEPTH: usize = 3;
+
+/// Maximum bytecode length of an inlineable callee.
+const MAX_INLINE_CALLEE_LEN: usize = 80;
+
+/// Array higher-order method kind recognized for callback-inlining loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayCbKind {
+    ForEach,
+    Reduce,
+    Map,
+    Filter,
+}
+
+impl ArrayCbKind {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "forEach" => Some(Self::ForEach),
+            "reduce" => Some(Self::Reduce),
+            "map" => Some(Self::Map),
+            "filter" => Some(Self::Filter),
+            _ => None,
+        }
+    }
+
+    fn builtin_id(self) -> BuiltinId {
+        match self {
+            Self::ForEach => BuiltinId::ArrayForEach,
+            Self::Reduce => BuiltinId::ArrayReduce,
+            Self::Map => BuiltinId::ArrayMap,
+            Self::Filter => BuiltinId::ArrayFilter,
+        }
+    }
+}
+
+/// Matched `arr.<method>(cb[, init])` pattern for callback inlining.
+#[derive(Debug, Clone, Copy)]
+struct ArrayCbSite {
+    kind: ArrayCbKind,
+    fn_pc: u32,
+    fn_reg: u16,
+    arr_reg: u16,
+    cb_pc: u32,
+    _cb_reg: u16,
+    cb_proto_id: u32,
+    call_pc: u32,
+    dst_reg: u16,
+    init_reg: Option<u16>,
+}
+
+/// Matched simple dense-array `for (const x of arr) { ... }` loop.
+#[derive(Debug, Clone, Copy)]
+struct SimpleForOf {
+    get_iter_pc: u32,
+    arr_reg: u16,
+    loop_start: u32,
+    body_start: u32,
+    update_pc: u32,
+    val_reg: u16,
+    normal_exit_pc: u32,
+}
+
+fn proto_basic_eligible(proto: &FunctionProto) -> bool {
     if proto.is_generator
         || proto.is_async
         || proto.has_rest
@@ -31,31 +138,373 @@ pub fn supports_proto(proto: &FunctionProto) -> bool {
     {
         return false;
     }
-
-    let unsupported_flags = CALL_FLAG_HAS_TRY_OR_WITH
-        | CALL_FLAG_HAS_ARGUMENTS
+    let unsupported_flags = CALL_FLAG_HAS_ARGUMENTS
         | CALL_FLAG_UNESCAPED_ARGS
         | CALL_FLAG_USES_NEW_TARGET
         | CALL_FLAG_USES_SUPER_CALL;
-    if (proto.call_flags & unsupported_flags) != 0 {
+    (proto.call_flags & unsupported_flags) == 0
+}
+
+fn supports_inline_callee<'a>(
+    proto: &FunctionProto,
+    depth: usize,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> bool {
+    if depth > MAX_INLINE_DEPTH
+        || proto.code.len() > MAX_INLINE_CALLEE_LEN
+        || !proto_basic_eligible(proto)
+        || (proto.call_flags & CALL_FLAG_HAS_TRY_OR_WITH) != 0
+    {
         return false;
     }
-
-    for op in proto.code.iter() {
+    // Straight-line single-block callee ending in Return.
+    let len = proto.code.len();
+    for (i, op) in proto.code.iter().enumerate() {
+        let is_last = i + 1 == len;
         match op {
-            OpCode::LoadConst { idx, .. } => {
-                if !matches!(
-                    proto.constants.get(*idx as usize),
-                    Some(Constant::Number(_))
-                ) {
+            OpCode::Return { .. } if is_last => {}
+            OpCode::Jump { .. }
+            | OpCode::LoopBack { .. }
+            | OpCode::JumpIfTrue { .. }
+            | OpCode::JumpIfFalse { .. }
+            | OpCode::Return { .. }
+            | OpCode::PushTry { .. }
+            | OpCode::PopTry
+            | OpCode::Throw { .. }
+            | OpCode::EndFinally { .. }
+            | OpCode::GetIterator { .. }
+            | OpCode::IteratorNext { .. }
+            | OpCode::MakeClosure { .. } => return false,
+            _ => {
+                if !op_supported_in_opt(proto, i, op, depth, lookup_callee) {
                     return false;
                 }
             }
+        }
+    }
+    matches!(proto.code.last(), Some(OpCode::Return { .. }))
+}
+
+fn lookup_mono_js_callee<'a>(
+    proto: &FunctionProto,
+    call_ic_idx: u16,
+    depth: usize,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> Option<(u32, ProtoView<'a>)> {
+    if depth >= MAX_INLINE_DEPTH {
+        return None;
+    }
+    let ic = proto.call_ics.get(call_ic_idx as usize)?;
+    let CallTarget::JsProto { proto_id } = ic.target else {
+        return None;
+    };
+    let view = lookup_callee(proto_id)?;
+    if supports_inline_callee(view.proto, depth + 1, lookup_callee) {
+        Some((proto_id, view))
+    } else {
+        None
+    }
+}
+
+fn is_array_cb_method_get(
+    proto: &FunctionProto,
+    name_idx: u16,
+    ic_idx: u16,
+) -> Option<ArrayCbKind> {
+    let name = match proto.constants.get(name_idx as usize) {
+        Some(Constant::String(s)) => s.as_ref(),
+        _ => return None,
+    };
+    let kind = ArrayCbKind::from_name(name)?;
+    let ok_ic = match proto.ic_slot(ic_idx as usize) {
+        None | Some(IcSlot::Empty) => true,
+        Some(IcSlot::Full(ic)) => {
+            ic.entries().is_empty() && ic.setter_count() == 0 && ic.transition_count() == 0
+        }
+        Some(IcSlot::MonoOwn(_)) => false,
+    };
+    ok_ic.then_some(kind)
+}
+
+fn match_array_cb_sites<'a>(
+    proto: &FunctionProto,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> Vec<ArrayCbSite> {
+    let mut sites = Vec::new();
+    let code = &proto.code;
+    for (i, &op) in code.iter().enumerate() {
+        let OpCode::CallMethod {
+            dst,
+            this_reg,
+            callee,
+            base,
+            argc,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        if argc == 0 || argc > 2 {
+            continue;
+        }
+        // Look back a short window for `MakeClosure { dst: base, proto_id }` and
+        // `GetPropIc { dst: callee, obj: this_reg, name_idx, ic_idx }`.
+        let win_start = i.saturating_sub(16);
+        let mut cb_info: Option<(usize, u32)> = None;
+        let mut fn_info: Option<(usize, ArrayCbKind)> = None;
+        for j in (win_start..i).rev() {
+            match code[j] {
+                OpCode::MakeClosure {
+                    dst: cd, proto_id, ..
+                } if cd == base && cb_info.is_none() => {
+                    cb_info = Some((j, proto_id));
+                }
+                OpCode::GetPropIc {
+                    dst: fd,
+                    obj: fo,
+                    name_idx,
+                    ic_idx,
+                } if fd == callee && fo == this_reg && fn_info.is_none() => {
+                    if let Some(kind) = is_array_cb_method_get(proto, name_idx, ic_idx) {
+                        fn_info = Some((j, kind));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (Some((cb_pc, cb_proto_id)), Some((fn_pc, kind))) = (cb_info, fn_info) else {
+            continue;
+        };
+        let init_reg = match (kind, argc) {
+            (ArrayCbKind::Reduce, 2) => Some(base + 1),
+            (ArrayCbKind::Reduce, _) => continue,
+            _ => None,
+        };
+        if let Some(cb_view) = lookup_callee(cb_proto_id)
+            && supports_inline_callee(cb_view.proto, 1, lookup_callee)
+        {
+            // Ensure callback register is not used outside this CallMethod.
+            let used_elsewhere = code
+                .iter()
+                .enumerate()
+                .any(|(k, &kop)| k != i && k != cb_pc && op_uses(kop).any(|r| r == base));
+            if used_elsewhere {
+                continue;
+            }
+            sites.push(ArrayCbSite {
+                kind,
+                fn_pc: fn_pc as u32,
+                fn_reg: callee,
+                arr_reg: this_reg,
+                cb_pc: cb_pc as u32,
+                _cb_reg: base,
+                cb_proto_id,
+                call_pc: i as u32,
+                dst_reg: dst,
+                init_reg,
+            });
+        }
+    }
+    sites
+}
+
+fn match_scalar_ctx_for_cb(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> Option<u16> {
+    if cb_sites.is_empty() {
+        return None;
+    }
+    let mut push_count = 0usize;
+    let mut pop_count = 0usize;
+    let mut slot_count = 0u16;
+    let mut push_pc = None;
+    let mut pop_pc = None;
+    for (i, op) in proto.code.iter().enumerate() {
+        match *op {
+            OpCode::PushContext { slots: sc } => {
+                push_count += 1;
+                slot_count = sc;
+                push_pc = Some(i);
+            }
+            OpCode::PopContext => {
+                pop_count += 1;
+                pop_pc = Some(i);
+            }
+            OpCode::CopyContext => return None,
+            OpCode::MakeClosure { .. } if !cb_sites.iter().any(|s| s.cb_pc == i as u32) => {
+                return None;
+            }
+            OpCode::LoadCtx { depth, slot, .. }
+            | OpCode::LoadCtxChecked { depth, slot, .. }
+            | OpCode::StoreCtx { depth, slot, .. }
+                if depth == 0 && slot >= slot_count =>
+            {
+                return None;
+            }
+            OpCode::Jump { .. }
+            | OpCode::LoopBack { .. }
+            | OpCode::JumpIfTrue { .. }
+            | OpCode::JumpIfFalse { .. } => return None,
+            _ => {}
+        }
+    }
+    if push_count != 1 || pop_count != 1 || slot_count == 0 || slot_count > 8 {
+        return None;
+    }
+    let (p_pc, q_pc) = (push_pc?, pop_pc?);
+    if p_pc >= q_pc {
+        return None;
+    }
+    // Every callback site must lie inside the PushContext..PopContext span.
+    if !cb_sites
+        .iter()
+        .all(|s| (s.call_pc as usize) > p_pc && (s.call_pc as usize) < q_pc)
+    {
+        return None;
+    }
+    Some(slot_count)
+}
+
+fn match_simple_for_of(proto: &FunctionProto) -> Option<SimpleForOf> {
+    let code = &proto.code;
+    let get_iter_pc = code.iter().position(|op| {
+        matches!(
+            op,
+            OpCode::GetIterator {
+                is_async: false,
+                ..
+            }
+        )
+    })?;
+    let OpCode::GetIterator {
+        dst: iter_reg,
+        src: arr_reg,
+        is_async: false,
+    } = code[get_iter_pc]
+    else {
+        return None;
+    };
+    if get_iter_pc + 7 >= code.len() {
+        return None;
+    }
+    let OpCode::LoadUndef { dst: undef_reg } = code[get_iter_pc + 1] else {
+        return None;
+    };
+    let (loop_start, has_try, in_body_reg) = match code[get_iter_pc + 2] {
+        OpCode::LoadBool {
+            dst: ib,
+            val: false,
+        } if matches!(code.get(get_iter_pc + 3), Some(OpCode::PushTry { .. })) => {
+            (get_iter_pc + 4, true, Some(ib))
+        }
+        OpCode::IteratorNext { .. } => (get_iter_pc + 2, false, None),
+        _ => return None,
+    };
+    if loop_start + 4 >= code.len() {
+        return None;
+    }
+    let OpCode::IteratorNext {
+        dst: step_reg,
+        iter,
+        val,
+    } = code[loop_start]
+    else {
+        return None;
+    };
+    if iter != iter_reg || val != undef_reg {
+        return None;
+    }
+    let OpCode::GetPropIc {
+        dst: done_reg,
+        obj: done_obj,
+        name_idx: done_name,
+        ..
+    } = code[loop_start + 1]
+    else {
+        return None;
+    };
+    if done_obj != step_reg
+        || !matches!(
+            proto.constants.get(done_name as usize),
+            Some(Constant::String(s)) if s.as_ref() == "done"
+        )
+    {
+        return None;
+    }
+    let OpCode::JumpIfTrue {
+        cond,
+        target: normal_exit_pc,
+    } = code[loop_start + 2]
+    else {
+        return None;
+    };
+    if cond != done_reg || (normal_exit_pc as usize) >= code.len() {
+        return None;
+    }
+    if has_try && !matches!(code[normal_exit_pc as usize], OpCode::PopTry) {
+        return None;
+    }
+    let OpCode::GetPropIc {
+        dst: val_reg,
+        obj: val_obj,
+        name_idx: val_name,
+        ..
+    } = code[loop_start + 3]
+    else {
+        return None;
+    };
+    if val_obj != step_reg
+        || !matches!(
+            proto.constants.get(val_name as usize),
+            Some(Constant::String(s)) if s.as_ref() == "value"
+        )
+    {
+        return None;
+    }
+    let body_start = if let Some(ib) = in_body_reg {
+        if !matches!(
+            code[loop_start + 4],
+            OpCode::LoadBool {
+                dst,
+                val: true,
+            } if dst == ib
+        ) {
+            return None;
+        }
+        loop_start + 5
+    } else {
+        loop_start + 4
+    };
+    let update_pc = if let Some(ib) = in_body_reg {
+        (body_start..normal_exit_pc as usize).find(|&k| {
+            k + 1 < code.len()
+                && matches!(
+                    code[k],
+                    OpCode::LoadBool {
+                        dst,
+                        val: false,
+                    } if dst == ib
+                )
+                && matches!(
+                    code[k + 1],
+                    OpCode::LoopBack { target } if target == loop_start as u32
+                )
+        })?
+    } else {
+        (body_start..normal_exit_pc as usize).find(|&k| {
+            matches!(
+                code[k],
+                OpCode::LoopBack { target } if target == loop_start as u32
+            )
+        })?
+    };
+    // Body must be straight-line, pure of external mutations so hole-deopt to `get_iter_pc`
+    // is completely side-effect-free.
+    for &op in &code[body_start..update_pc] {
+        match op {
             OpCode::LoadSmi { .. }
+            | OpCode::LoadConst { .. }
             | OpCode::LoadUndef { .. }
             | OpCode::LoadNull { .. }
             | OpCode::LoadBool { .. }
-            | OpCode::LoadThis { .. }
             | OpCode::Move { .. }
             | OpCode::Add { .. }
             | OpCode::AddInt { .. }
@@ -84,13 +533,138 @@ pub fn supports_proto(proto: &FunctionProto) -> bool {
             | OpCode::BangEq { .. }
             | OpCode::StrictEq { .. }
             | OpCode::StrictNe { .. }
-            | OpCode::Jump { .. }
-            | OpCode::LoopBack { .. }
-            | OpCode::JumpIfTrue { .. }
-            | OpCode::JumpIfFalse { .. }
-            | OpCode::Return { .. }
             | OpCode::Nop => {}
-            _ => return false,
+            _ => return None,
+        }
+    }
+    Some(SimpleForOf {
+        get_iter_pc: get_iter_pc as u32,
+        arr_reg,
+        loop_start: loop_start as u32,
+        body_start: body_start as u32,
+        update_pc: update_pc as u32,
+        val_reg,
+        normal_exit_pc,
+    })
+}
+
+fn op_supported_in_opt<'a>(
+    proto: &FunctionProto,
+    _pc: usize,
+    op: &OpCode,
+    depth: usize,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> bool {
+    match op {
+        OpCode::LoadConst { idx, .. } => matches!(
+            proto.constants.get(*idx as usize),
+            Some(Constant::Number(_) | Constant::String(_))
+        ),
+        OpCode::GetGlobal { .. } | OpCode::GetIndex { .. } | OpCode::SetIndex { .. } => true,
+        OpCode::LoadCtx { depth: d, .. }
+        | OpCode::LoadCtxChecked { depth: d, .. }
+        | OpCode::StoreCtx { depth: d, .. } => *d <= 16,
+        OpCode::GetPropIc {
+            name_idx, ic_idx, ..
+        } => {
+            is_seq_length_get(proto, *name_idx, *ic_idx)
+                || mono_own_inline_entry(proto, *ic_idx).is_some()
+        }
+        OpCode::SetPropIc { ic_idx, .. } => mono_own_inline_entry(proto, *ic_idx).is_some(),
+        OpCode::Call { call_ic_idx, .. } | OpCode::CallMethod { call_ic_idx, .. } => {
+            lookup_mono_js_callee(proto, *call_ic_idx, depth, lookup_callee).is_some()
+        }
+        OpCode::LoadSmi { .. }
+        | OpCode::LoadUndef { .. }
+        | OpCode::LoadNull { .. }
+        | OpCode::LoadBool { .. }
+        | OpCode::LoadThis { .. }
+        | OpCode::Move { .. }
+        | OpCode::Add { .. }
+        | OpCode::AddInt { .. }
+        | OpCode::Sub { .. }
+        | OpCode::Mul { .. }
+        | OpCode::Div { .. }
+        | OpCode::Mod { .. }
+        | OpCode::IncLocal { .. }
+        | OpCode::DecLocal { .. }
+        | OpCode::Neg { .. }
+        | OpCode::Pos { .. }
+        | OpCode::BitAnd { .. }
+        | OpCode::BitOr { .. }
+        | OpCode::BitXor { .. }
+        | OpCode::Shl { .. }
+        | OpCode::Shr { .. }
+        | OpCode::UShr { .. }
+        | OpCode::BitNot { .. }
+        | OpCode::Not { .. }
+        | OpCode::Lt { .. }
+        | OpCode::LessInt { .. }
+        | OpCode::LtEq { .. }
+        | OpCode::Gt { .. }
+        | OpCode::GtEq { .. }
+        | OpCode::EqEq { .. }
+        | OpCode::BangEq { .. }
+        | OpCode::StrictEq { .. }
+        | OpCode::StrictNe { .. }
+        | OpCode::Jump { .. }
+        | OpCode::LoopBack { .. }
+        | OpCode::JumpIfTrue { .. }
+        | OpCode::JumpIfFalse { .. }
+        | OpCode::Return { .. }
+        | OpCode::Nop => true,
+        _ => false,
+    }
+}
+
+use super::{
+    ArithOp, BitOp, BlockId, CmpKind, Facts, FrameState, Inst, Op, OptGraph, Repr, Terminator,
+    ValId,
+};
+
+/// Maximum register count supported by the SSA optimiser in Part D1.
+const MAX_OPT_REGS: u16 = 128;
+
+/// Returns `true` if `proto` uses only features supported by the typed SSA pipeline.
+pub fn supports_proto(proto: &FunctionProto) -> bool {
+    supports_proto_with_lookup(proto, &|_| None)
+}
+
+/// Returns `true` if `proto` (with access to callee prototypes for inlining) uses only
+/// features supported by the typed SSA pipeline.
+pub fn supports_proto_with_lookup<'a>(
+    proto: &FunctionProto,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> bool {
+    if !proto_basic_eligible(proto) {
+        return false;
+    }
+    let for_of = match_simple_for_of(proto);
+    if (proto.call_flags & CALL_FLAG_HAS_TRY_OR_WITH) != 0 && for_of.is_none() {
+        return false;
+    }
+    let cb_sites = match_array_cb_sites(proto, lookup_callee);
+    let has_scalar_ctx = match_scalar_ctx_for_cb(proto, &cb_sites).is_some();
+
+    for (i, op) in proto.code.iter().enumerate() {
+        let pc = i as u32;
+        if let Some(fo) = for_of
+            && pc >= fo.get_iter_pc
+            && pc <= fo.normal_exit_pc
+        {
+            continue;
+        }
+        if cb_sites
+            .iter()
+            .any(|s| pc == s.fn_pc || pc == s.cb_pc || pc == s.call_pc)
+        {
+            continue;
+        }
+        if has_scalar_ctx && matches!(op, OpCode::PushContext { .. } | OpCode::PopContext) {
+            continue;
+        }
+        if !op_supported_in_opt(proto, i, op, 0, lookup_callee) {
+            return false;
         }
     }
     true
@@ -102,8 +676,25 @@ pub fn build_graph(
     proto: &FunctionProto,
     deopted_pcs: HashSet<u32>,
 ) -> Option<OptGraph> {
-    if !supports_proto(proto) {
+    build_graph_with_lookup(proto_id, proto, deopted_pcs, &|_| None)
+}
+
+/// Builds a typed SSA [`OptGraph`] from `proto`, inlining monomorphic JS calls and
+/// array callback loops via `lookup_callee`.
+pub fn build_graph_with_lookup<'a>(
+    proto_id: u32,
+    proto: &FunctionProto,
+    deopted_pcs: HashSet<u32>,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> Option<OptGraph> {
+    if !supports_proto_with_lookup(proto, lookup_callee) {
         return None;
+    }
+    let for_of = match_simple_for_of(proto);
+    let cb_sites = match_array_cb_sites(proto, lookup_callee);
+    let scalar_ctx_slots_count = match_scalar_ctx_for_cb(proto, &cb_sites);
+    if let Some(fo) = for_of {
+        return build_simple_for_of_graph(proto_id, proto, deopted_pcs, fo, lookup_callee);
     }
 
     let code = &proto.code;
@@ -325,15 +916,84 @@ pub fn build_graph(
             init
         };
 
+        let mut scalar_ctx_vals: Option<Vec<ValId>> = None;
+
         // Track last emitted instruction metadata per register inside this block
         // for `(a op b) | 0` wrapping i32 recognition.
+        let mut bb = bb;
         let mut block_terminated = false;
         let mut val_defs_in_block: HashMap<ValId, usize> = HashMap::new();
 
         for pc in start..end {
             let op = code[pc as usize];
+            // Skip `MakeClosure` when it only feeds a matched array-callback site.
+            if cb_sites.iter().any(|s| s.cb_pc == pc) {
+                continue;
+            }
+            // Load `arr.<forEach|reduce|map|filter>` via `Op::GetProp` so `CheckArrayMethod`
+            // validates the exact unmodified builtin before the loop.
+            if let Some(site) = cb_sites.iter().copied().find(|s| s.fn_pc == pc)
+                && let OpCode::GetPropIc {
+                    dst,
+                    obj,
+                    name_idx,
+                    ic_idx,
+                } = op
+            {
+                let obj_v = get_reg(&cur_regs, obj);
+                let frame = push_frame(&mut graph, pc, &cur_regs);
+                let m = emit_inst(
+                    &mut graph,
+                    bb,
+                    pc,
+                    Op::GetProp {
+                        obj: obj_v,
+                        name_idx,
+                        ic_idx,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut cur_regs, dst, m);
+                let _ = site;
+                continue;
+            }
+            // Lower `arr.<forEach|reduce|map|filter>(cb[, init])` directly as an indexed loop.
+            if let Some(site) = cb_sites.iter().copied().find(|s| s.call_pc == pc) {
+                let cb_view = lookup_callee(site.cb_proto_id)?;
+                let (next_bb, res_val) = emit_array_cb_loop(
+                    &mut graph,
+                    bb,
+                    site,
+                    proto,
+                    cb_view,
+                    &mut cur_regs,
+                    scalar_ctx_vals.as_mut(),
+                    lookup_callee,
+                )?;
+                bb = next_bb;
+                set_reg(&mut cur_regs, site.dst_reg, res_val);
+                val_defs_in_block.clear();
+                continue;
+            }
             match op {
                 OpCode::Nop => {}
+                OpCode::PushContext { slots: slot_count } if scalar_ctx_slots_count.is_some() => {
+                    let sc = scalar_ctx_slots_count.unwrap_or(slot_count) as usize;
+                    let undef = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::ConstUndef,
+                        Repr::Boxed,
+                        Facts::undef(),
+                    );
+                    scalar_ctx_vals = Some(vec![undef; sc]);
+                }
+                OpCode::PopContext if scalar_ctx_slots_count.is_some() => {
+                    scalar_ctx_vals = None;
+                }
                 OpCode::LoadSmi { dst, val } => {
                     let id = emit_inst(
                         &mut graph,
@@ -346,18 +1006,25 @@ pub fn build_graph(
                     set_reg(&mut cur_regs, dst, id);
                 }
                 OpCode::LoadConst { dst, idx } => {
-                    let num = match proto.constants.get(idx as usize) {
-                        Some(Constant::Number(n)) => *n,
+                    let id = match proto.constants.get(idx as usize) {
+                        Some(Constant::Number(n)) => emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::ConstF64(*n),
+                            Repr::F64,
+                            Facts::number(),
+                        ),
+                        Some(Constant::String(_)) => emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadConstStr { const_idx: idx },
+                            Repr::Boxed,
+                            Facts::string(),
+                        ),
                         _ => return None,
                     };
-                    let id = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::ConstF64(num),
-                        Repr::F64,
-                        Facts::number(),
-                    );
                     set_reg(&mut cur_regs, dst, id);
                 }
                 OpCode::LoadUndef { dst } => {
@@ -396,6 +1063,399 @@ pub fn build_graph(
                 OpCode::LoadThis { dst } => {
                     let id = emit_inst(&mut graph, bb, pc, Op::This, Repr::Boxed, Facts::unknown());
                     set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::GetGlobal { dst, name_idx } => {
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::GetGlobal { name_idx, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::LoadCtx { dst, depth, slot } => {
+                    if depth == 0
+                        && let Some(slots) = scalar_ctx_vals.as_ref()
+                        && let Some(&v) = slots.get(slot as usize)
+                    {
+                        set_reg(&mut cur_regs, dst, v);
+                    } else {
+                        let frame = push_frame(&mut graph, pc, &cur_regs);
+                        let id = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadCtx {
+                                depth,
+                                slot,
+                                checked: false,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, id);
+                    }
+                }
+                OpCode::LoadCtxChecked {
+                    dst, depth, slot, ..
+                } => {
+                    if depth == 0
+                        && let Some(slots) = scalar_ctx_vals.as_ref()
+                        && let Some(&v) = slots.get(slot as usize)
+                    {
+                        set_reg(&mut cur_regs, dst, v);
+                    } else {
+                        let frame = push_frame(&mut graph, pc, &cur_regs);
+                        let id = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadCtx {
+                                depth,
+                                slot,
+                                checked: true,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, id);
+                    }
+                }
+                OpCode::StoreCtx { depth, slot, src } => {
+                    let val = get_reg(&cur_regs, src);
+                    if depth == 0
+                        && let Some(slots) = scalar_ctx_vals.as_mut()
+                        && let Some(slot_v) = slots.get_mut(slot as usize)
+                    {
+                        *slot_v = val;
+                    } else {
+                        let frame = push_frame(&mut graph, pc, &cur_regs);
+                        let _ = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::StoreCtx {
+                                depth,
+                                slot,
+                                val,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                    }
+                }
+                OpCode::Call {
+                    dst,
+                    callee,
+                    base,
+                    argc,
+                    call_ic_idx,
+                } => {
+                    let (target_pid, callee_view) =
+                        lookup_mono_js_callee(proto, call_ic_idx, 0, lookup_callee)?;
+                    let callee_v = get_reg(&cur_regs, callee);
+                    let caller_frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckCallee {
+                            callee: callee_v,
+                            proto_id: target_pid,
+                            frame: caller_frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let this_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::ConstUndef,
+                        Repr::Boxed,
+                        Facts::undef(),
+                    );
+                    let args: Vec<ValId> =
+                        (0..argc).map(|i| get_reg(&cur_regs, base + i)).collect();
+                    let caller_fs = graph.frames[caller_frame as usize].clone();
+                    let ret_v = inline_straight_line_callee(
+                        &mut graph,
+                        bb,
+                        pc,
+                        target_pid,
+                        callee_view.proto,
+                        this_v,
+                        &args,
+                        Some(caller_fs),
+                        scalar_ctx_vals.as_mut(),
+                        1,
+                        lookup_callee,
+                    )?;
+                    set_reg(&mut cur_regs, dst, ret_v);
+                }
+                OpCode::CallMethod {
+                    dst,
+                    this_reg,
+                    callee,
+                    base,
+                    argc,
+                    call_ic_idx,
+                } => {
+                    let (target_pid, callee_view) =
+                        lookup_mono_js_callee(proto, call_ic_idx, 0, lookup_callee)?;
+                    let callee_v = get_reg(&cur_regs, callee);
+                    let caller_frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckCallee {
+                            callee: callee_v,
+                            proto_id: target_pid,
+                            frame: caller_frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let this_v = get_reg(&cur_regs, this_reg);
+                    let args: Vec<ValId> =
+                        (0..argc).map(|i| get_reg(&cur_regs, base + i)).collect();
+                    let caller_fs = graph.frames[caller_frame as usize].clone();
+                    let ret_v = inline_straight_line_callee(
+                        &mut graph,
+                        bb,
+                        pc,
+                        target_pid,
+                        callee_view.proto,
+                        this_v,
+                        &args,
+                        Some(caller_fs),
+                        scalar_ctx_vals.as_mut(),
+                        1,
+                        lookup_callee,
+                    )?;
+                    set_reg(&mut cur_regs, dst, ret_v);
+                }
+                OpCode::GetPropIc {
+                    dst,
+                    obj,
+                    name_idx,
+                    ic_idx,
+                } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    if is_seq_length_get(proto, name_idx, ic_idx) {
+                        let _ = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::CheckSeq { obj: obj_v, frame },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        let len_v = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadSeqLen { obj: obj_v, frame },
+                            Repr::I32,
+                            Facts::int32(Some((0, i32::MAX as i64))),
+                        );
+                        set_reg(&mut cur_regs, dst, len_v);
+                    } else {
+                        let entry = mono_own_inline_entry(proto, ic_idx)?;
+                        let _ = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::CheckShape {
+                                obj: obj_v,
+                                shape: entry.shape.0,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        let val_v = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadField {
+                                obj: obj_v,
+                                slot: entry.slot,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, val_v);
+                    }
+                }
+                OpCode::SetPropIc {
+                    obj, val, ic_idx, ..
+                } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let val_v = get_reg(&cur_regs, val);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let entry = mono_own_inline_entry(proto, ic_idx)?;
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckShapeWritable {
+                            obj: obj_v,
+                            shape: entry.shape.0,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::StoreField {
+                            obj: obj_v,
+                            slot: entry.slot,
+                            val: val_v,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                }
+                OpCode::GetIndex { dst, obj, key } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let key_v = get_reg(&cur_regs, key);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckSeq { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let len_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqLen { obj: obj_v, frame },
+                        Repr::I32,
+                        Facts::int32(Some((0, i32::MAX as i64))),
+                    );
+                    let data_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqDataPtr { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let tag_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqTag { obj: obj_v },
+                        Repr::U32,
+                        Facts::unknown(),
+                    );
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckBounds {
+                            idx: key_v,
+                            len: len_v,
+                            frame,
+                        },
+                        Repr::I32,
+                        Facts::int32(None),
+                    );
+                    let elem_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqElement {
+                            obj: obj_v,
+                            data: data_v,
+                            tag: tag_v,
+                            idx: key_v,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, elem_v);
+                }
+                OpCode::SetIndex { obj, key, val } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let key_v = get_reg(&cur_regs, key);
+                    let val_v = get_reg(&cur_regs, val);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckSeq { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let len_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqLen { obj: obj_v, frame },
+                        Repr::I32,
+                        Facts::int32(Some((0, i32::MAX as i64))),
+                    );
+                    let data_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqDataPtr { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let tag_v = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::LoadSeqTag { obj: obj_v },
+                        Repr::U32,
+                        Facts::unknown(),
+                    );
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::CheckBounds {
+                            idx: key_v,
+                            len: len_v,
+                            frame,
+                        },
+                        Repr::I32,
+                        Facts::int32(None),
+                    );
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::StoreSeqElement {
+                            obj: obj_v,
+                            data: data_v,
+                            tag: tag_v,
+                            idx: key_v,
+                            val: val_v,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
                 }
                 OpCode::Move { dst, src } => {
                     let v = get_reg(&cur_regs, src);
@@ -457,28 +1517,7 @@ pub fn build_graph(
                     val_defs_in_block.insert(id, graph.block(bb).insts.len() - 1);
                     set_reg(&mut cur_regs, dst, id);
                 }
-                OpCode::AddInt { dst, a, b } => {
-                    let va = get_reg(&cur_regs, a);
-                    let vb = get_reg(&cur_regs, b);
-                    let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let id = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::ArithI32 {
-                            op: ArithOp::Add,
-                            lhs: va,
-                            rhs: Some(vb),
-                            no_overflow: false,
-                            frame,
-                        },
-                        Repr::I32,
-                        Facts::int32(None),
-                    );
-                    val_defs_in_block.insert(id, graph.block(bb).insts.len() - 1);
-                    set_reg(&mut cur_regs, dst, id);
-                }
-                OpCode::Add { dst, a, b } => {
+                OpCode::AddInt { dst, a, b } | OpCode::Add { dst, a, b } => {
                     let id =
                         emit_generic_arith(&mut graph, bb, pc, ArithOp::Add, a, Some(b), &cur_regs);
                     val_defs_in_block.insert(id, graph.block(bb).insts.len() - 1);
@@ -591,24 +1630,7 @@ pub fn build_graph(
                     );
                     set_reg(&mut cur_regs, dst, id);
                 }
-                OpCode::LessInt { dst, a, b } => {
-                    let va = get_reg(&cur_regs, a);
-                    let vb = get_reg(&cur_regs, b);
-                    let id = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::CmpI32 {
-                            kind: CmpKind::Lt,
-                            lhs: va,
-                            rhs: vb,
-                        },
-                        Repr::Bool,
-                        Facts::boolean(),
-                    );
-                    set_reg(&mut cur_regs, dst, id);
-                }
-                OpCode::Lt { dst, a, b } => {
+                OpCode::LessInt { dst, a, b } | OpCode::Lt { dst, a, b } => {
                     let id = emit_cmp(&mut graph, bb, pc, CmpKind::Lt, a, b, &cur_regs);
                     set_reg(&mut cur_regs, dst, id);
                 }
@@ -683,12 +1705,16 @@ pub fn build_graph(
         {
             graph.block_mut(bb).term = Terminator::Jump(next_bb);
         }
-        reg_out[bi] = cur_regs;
+        if bb.idx() >= reg_out.len() {
+            reg_out.resize_with(bb.idx() + 1, Vec::new);
+        }
+        reg_out[bb.idx()] = cur_regs;
     }
 
     graph.rebuild_preds();
 
     // 6. Populate incoming Phi arguments from every predecessor's outgoing state.
+    // Note: blocks synthesized by `emit_array_cb_loop` already carry complete phi args.
     for block in graph.blocks.iter_mut().take(num_blocks) {
         let block_preds = block.preds.clone();
         for phi in &mut block.phis {
@@ -702,6 +1728,1617 @@ pub fn build_graph(
         }
     }
 
+    Some(graph)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_straight_line_callee<'a>(
+    graph: &mut OptGraph,
+    bb: BlockId,
+    caller_pc: u32,
+    callee_proto_id: u32,
+    callee: &FunctionProto,
+    this_val: ValId,
+    args: &[ValId],
+    caller_fs: Option<FrameState>,
+    mut scalar_ctx: Option<&mut Vec<ValId>>,
+    depth: usize,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> Option<ValId> {
+    let reg_count = callee.reg_count as usize;
+    let undef = emit_inst(
+        graph,
+        bb,
+        caller_pc,
+        Op::ConstUndef,
+        Repr::Boxed,
+        Facts::undef(),
+    );
+    let mut regs: Vec<ValId> = vec![undef; reg_count];
+    for (i, &arg) in args.iter().enumerate() {
+        if i < reg_count {
+            regs[i] = arg;
+        }
+    }
+    let mut ret_val: Option<ValId> = None;
+
+    let make_frame = |graph: &mut OptGraph, pc: u32, regs: &[ValId]| -> u32 {
+        let live_regs: Vec<(u16, ValId)> = regs
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u16, v))
+            .collect();
+        graph.add_frame(FrameState {
+            proto_id: callee_proto_id,
+            pc,
+            live_regs,
+            caller: caller_fs.clone().map(Box::new),
+        })
+    };
+
+    for (i, &op) in callee.code.iter().enumerate() {
+        let pc = i as u32;
+        match op {
+            OpCode::Nop => {}
+            OpCode::LoadSmi { dst, val } => {
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::ConstI32(val),
+                    Repr::I32,
+                    Facts::int32(Some((val as i64, val as i64))),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::LoadConst { dst, idx } => {
+                let id = match callee.constants.get(idx as usize) {
+                    Some(Constant::Number(n)) => emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::ConstF64(*n),
+                        Repr::F64,
+                        Facts::number(),
+                    ),
+                    Some(Constant::String(_)) => emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadConstStr { const_idx: idx },
+                        Repr::Boxed,
+                        Facts::string(),
+                    ),
+                    _ => return None,
+                };
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::LoadUndef { dst } => {
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::ConstUndef,
+                    Repr::Boxed,
+                    Facts::undef(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::LoadNull { dst } => {
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::ConstNull,
+                    Repr::Boxed,
+                    Facts::null(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::LoadBool { dst, val } => {
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::ConstBool(val),
+                    Repr::Bool,
+                    Facts::boolean(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::LoadThis { dst } => {
+                set_reg(&mut regs, dst, this_val);
+            }
+            OpCode::Move { dst, src } => {
+                let v = get_reg(&regs, src);
+                set_reg(&mut regs, dst, v);
+            }
+            OpCode::GetGlobal { dst, name_idx } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GetGlobal { name_idx, frame },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::LoadCtx { dst, depth, slot } => {
+                if depth == 0
+                    && let Some(slots) = scalar_ctx.as_deref()
+                    && let Some(&v) = slots.get(slot as usize)
+                {
+                    set_reg(&mut regs, dst, v);
+                } else {
+                    let frame = make_frame(graph, pc, &regs);
+                    let id = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadCtx {
+                            depth,
+                            slot,
+                            checked: false,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut regs, dst, id);
+                }
+            }
+            OpCode::LoadCtxChecked {
+                dst, depth, slot, ..
+            } => {
+                if depth == 0
+                    && let Some(slots) = scalar_ctx.as_deref()
+                    && let Some(&v) = slots.get(slot as usize)
+                {
+                    set_reg(&mut regs, dst, v);
+                } else {
+                    let frame = make_frame(graph, pc, &regs);
+                    let id = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadCtx {
+                            depth,
+                            slot,
+                            checked: true,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut regs, dst, id);
+                }
+            }
+            OpCode::StoreCtx { depth, slot, src } => {
+                let val = get_reg(&regs, src);
+                if depth == 0
+                    && let Some(slots) = scalar_ctx.as_deref_mut()
+                    && let Some(slot_v) = slots.get_mut(slot as usize)
+                {
+                    *slot_v = val;
+                } else {
+                    let frame = make_frame(graph, pc, &regs);
+                    let _ = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::StoreCtx {
+                            depth,
+                            slot,
+                            val,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                }
+            }
+            OpCode::GetPropIc {
+                dst,
+                obj,
+                name_idx,
+                ic_idx,
+            } => {
+                let obj_v = get_reg(&regs, obj);
+                let frame = make_frame(graph, pc, &regs);
+                if is_seq_length_get(callee, name_idx, ic_idx) {
+                    let _ = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::CheckSeq { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    let len = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadSeqLen { obj: obj_v, frame },
+                        Repr::I32,
+                        Facts::int32(Some((0, i32::MAX as i64))),
+                    );
+                    set_reg(&mut regs, dst, len);
+                } else {
+                    let entry = mono_own_inline_entry(callee, ic_idx)?;
+                    let _ = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::CheckShape {
+                            obj: obj_v,
+                            shape: entry.shape.0,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts {
+                            ty: super::ValueType::Object,
+                            shape: Some(entry.shape.0),
+                            callee_proto: None,
+                            dense_array: false,
+                            ta_kind: None,
+                            range: None,
+                        },
+                    );
+                    let loaded = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadField {
+                            obj: obj_v,
+                            slot: entry.slot,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut regs, dst, loaded);
+                }
+            }
+            OpCode::SetPropIc {
+                obj, ic_idx, val, ..
+            } => {
+                let entry = mono_own_inline_entry(callee, ic_idx)?;
+                let obj_v = get_reg(&regs, obj);
+                let val_v = get_reg(&regs, val);
+                let frame = make_frame(graph, pc, &regs);
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::CheckShapeWritable {
+                        obj: obj_v,
+                        shape: entry.shape.0,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::StoreField {
+                        obj: obj_v,
+                        slot: entry.slot,
+                        val: val_v,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+            }
+            OpCode::GetIndex { dst, obj, key } => {
+                let obj_v = get_reg(&regs, obj);
+                let key_v = get_reg(&regs, key);
+                let frame = make_frame(graph, pc, &regs);
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::CheckSeq { obj: obj_v, frame },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                let len = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::LoadSeqLen { obj: obj_v, frame },
+                    Repr::I32,
+                    Facts::int32(Some((0, i32::MAX as i64))),
+                );
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::CheckBounds {
+                        idx: key_v,
+                        len,
+                        frame,
+                    },
+                    Repr::I32,
+                    Facts::int32(None),
+                );
+                let data = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::LoadSeqDataPtr { obj: obj_v, frame },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                let tag = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::LoadSeqTag { obj: obj_v },
+                    Repr::I32,
+                    Facts::int32(None),
+                );
+                let elem = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::LoadSeqElement {
+                        obj: obj_v,
+                        data,
+                        tag,
+                        idx: key_v,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, elem);
+            }
+            OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Add,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Sub { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Sub,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Mul { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Mul,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Div { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Div,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Mod { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Mod,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::IncLocal { dst } => {
+                let one = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::ConstI32(1),
+                    Repr::I32,
+                    Facts::int32(Some((1, 1))),
+                );
+                let lhs = get_reg(&regs, dst);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Add,
+                        lhs,
+                        rhs: Some(one),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::DecLocal { dst } => {
+                let one = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::ConstI32(1),
+                    Repr::I32,
+                    Facts::int32(Some((1, 1))),
+                );
+                let lhs = get_reg(&regs, dst);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Sub,
+                        lhs,
+                        rhs: Some(one),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Neg { dst, src } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Neg,
+                        lhs: get_reg(&regs, src),
+                        rhs: None,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Pos { dst, src } => {
+                let s = get_reg(&regs, src);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericToNumeric { src: s, frame },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::BitAnd { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::And,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::BitOr { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Or,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::BitXor { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Xor,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Shl { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Shl,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Shr { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Shr,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::UShr { dst, a, b } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::UShr,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::BitNot { dst, src } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Not,
+                        lhs: get_reg(&regs, src),
+                        rhs: None,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Not { dst, src } => {
+                let s = get_reg(&regs, src);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::NotBool(s),
+                    Repr::Bool,
+                    Facts::boolean(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
+                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Lt, a, b, &regs);
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::LtEq { dst, a, b } => {
+                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Le, a, b, &regs);
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Gt { dst, a, b } => {
+                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Gt, a, b, &regs);
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::GtEq { dst, a, b } => {
+                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Ge, a, b, &regs);
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::EqEq { dst, a, b } => {
+                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Eq, a, b, &regs);
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::BangEq { dst, a, b } => {
+                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Ne, a, b, &regs);
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::StrictEq { dst, a, b } => {
+                let id = emit_cmp(graph, bb, caller_pc, CmpKind::StrictEq, a, b, &regs);
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::StrictNe { dst, a, b } => {
+                let id = emit_cmp(graph, bb, caller_pc, CmpKind::StrictNe, a, b, &regs);
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::Call {
+                dst,
+                callee: c_reg,
+                base,
+                argc,
+                call_ic_idx,
+            } => {
+                let (pid, nested) =
+                    lookup_mono_js_callee(callee, call_ic_idx, depth, lookup_callee)?;
+                let cv = get_reg(&regs, c_reg);
+                let frame = make_frame(graph, pc, &regs);
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::CheckCallee {
+                        callee: cv,
+                        proto_id: pid,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                let nested_args: Vec<ValId> = (0..argc).map(|k| get_reg(&regs, base + k)).collect();
+                let nested_fs = graph.frames[frame as usize].clone();
+                let rv = inline_straight_line_callee(
+                    graph,
+                    bb,
+                    caller_pc,
+                    pid,
+                    nested.proto,
+                    undef,
+                    &nested_args,
+                    Some(nested_fs),
+                    scalar_ctx.as_deref_mut(),
+                    depth + 1,
+                    lookup_callee,
+                )?;
+                set_reg(&mut regs, dst, rv);
+            }
+            OpCode::CallMethod {
+                dst,
+                this_reg,
+                callee: c_reg,
+                base,
+                argc,
+                call_ic_idx,
+            } => {
+                let (pid, nested) =
+                    lookup_mono_js_callee(callee, call_ic_idx, depth, lookup_callee)?;
+                let cv = get_reg(&regs, c_reg);
+                let frame = make_frame(graph, pc, &regs);
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::CheckCallee {
+                        callee: cv,
+                        proto_id: pid,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                let tv = get_reg(&regs, this_reg);
+                let nested_args: Vec<ValId> = (0..argc).map(|k| get_reg(&regs, base + k)).collect();
+                let nested_fs = graph.frames[frame as usize].clone();
+                let rv = inline_straight_line_callee(
+                    graph,
+                    bb,
+                    caller_pc,
+                    pid,
+                    nested.proto,
+                    tv,
+                    &nested_args,
+                    Some(nested_fs),
+                    scalar_ctx.as_deref_mut(),
+                    depth + 1,
+                    lookup_callee,
+                )?;
+                set_reg(&mut regs, dst, rv);
+            }
+            OpCode::Return { src } => {
+                ret_val = Some(get_reg(&regs, src));
+            }
+            _ => return None,
+        }
+    }
+    ret_val
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_array_cb_loop<'a>(
+    graph: &mut OptGraph,
+    pre_bb: BlockId,
+    site: ArrayCbSite,
+    caller: &FunctionProto,
+    cb_view: ProtoView<'a>,
+    cur_regs: &mut [ValId],
+    scalar_ctx: Option<&mut Vec<ValId>>,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> Option<(BlockId, ValId)> {
+    let arr_v = get_reg(cur_regs, site.arr_reg);
+    let fn_v = get_reg(cur_regs, site.fn_reg);
+    let frame = push_frame(graph, site.call_pc, cur_regs);
+    let caller_fs = graph.frames[frame as usize].clone();
+
+    let _ = emit_inst(
+        graph,
+        pre_bb,
+        site.call_pc,
+        Op::CheckArrayMethod {
+            callee: fn_v,
+            builtin_id: site.kind.builtin_id().index() as u8,
+            frame,
+        },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    let _ = emit_inst(
+        graph,
+        pre_bb,
+        site.call_pc,
+        Op::CheckSeq { obj: arr_v, frame },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    if matches!(site.kind, ArrayCbKind::Map | ArrayCbKind::Filter) {
+        let _ = emit_inst(
+            graph,
+            pre_bb,
+            site.call_pc,
+            Op::CheckArraySpeciesOk { arr: arr_v, frame },
+            Repr::Boxed,
+            Facts::unknown(),
+        );
+    }
+
+    let len_v = emit_inst(
+        graph,
+        pre_bb,
+        site.call_pc,
+        Op::LoadSeqLen { obj: arr_v, frame },
+        Repr::I32,
+        Facts::int32(Some((0, i32::MAX as i64))),
+    );
+    let data_v = emit_inst(
+        graph,
+        pre_bb,
+        site.call_pc,
+        Op::LoadSeqDataPtr { obj: arr_v, frame },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    let tag_v = emit_inst(
+        graph,
+        pre_bb,
+        site.call_pc,
+        Op::LoadSeqTag { obj: arr_v },
+        Repr::I32,
+        Facts::int32(None),
+    );
+    let out_arr = match site.kind {
+        ArrayCbKind::Map => Some(emit_inst(
+            graph,
+            pre_bb,
+            site.call_pc,
+            Op::ArrayNewDense { cap: len_v, frame },
+            Repr::Boxed,
+            Facts::unknown(),
+        )),
+        ArrayCbKind::Filter => {
+            let zero = emit_inst(
+                graph,
+                pre_bb,
+                site.call_pc,
+                Op::ConstI32(0),
+                Repr::I32,
+                Facts::int32(Some((0, 0))),
+            );
+            Some(emit_inst(
+                graph,
+                pre_bb,
+                site.call_pc,
+                Op::ArrayNewDense { cap: zero, frame },
+                Repr::Boxed,
+                Facts::unknown(),
+            ))
+        }
+        ArrayCbKind::ForEach | ArrayCbKind::Reduce => None,
+    };
+
+    let i0 = emit_inst(
+        graph,
+        pre_bb,
+        site.call_pc,
+        Op::ConstI32(0),
+        Repr::I32,
+        Facts::int32(Some((0, 0))),
+    );
+    let header_bb = graph.add_block(site.call_pc);
+    graph.block_mut(header_bb).is_loop_header = true;
+    let body_bb = graph.add_block(site.call_pc);
+    let exit_bb = graph.add_block(site.call_pc);
+
+    let i_phi = graph.fresh_val();
+    let acc_phi = (site.kind == ArrayCbKind::Reduce).then(|| graph.fresh_val());
+    let init_acc = site.init_reg.map(|r| get_reg(cur_regs, r));
+    let ctx_init: Vec<ValId> = scalar_ctx.as_deref().cloned().unwrap_or_default();
+    let ctx_phis: Vec<ValId> = ctx_init.iter().map(|_| graph.fresh_val()).collect();
+    let mut ctx_body = ctx_phis.clone();
+
+    graph.block_mut(pre_bb).term = Terminator::Jump(header_bb);
+
+    // Header condition: i < len
+    let cond = emit_inst(
+        graph,
+        header_bb,
+        site.call_pc,
+        Op::CmpI32 {
+            kind: CmpKind::Lt,
+            lhs: i_phi,
+            rhs: len_v,
+        },
+        Repr::Bool,
+        Facts::boolean(),
+    );
+    graph.block_mut(header_bb).term = Terminator::Branch {
+        cond,
+        then_bb: body_bb,
+        else_bb: exit_bb,
+    };
+
+    // Body: load element + inline callback.
+    let elem = emit_inst(
+        graph,
+        body_bb,
+        site.call_pc,
+        Op::LoadSeqElement {
+            obj: arr_v,
+            data: data_v,
+            tag: tag_v,
+            idx: i_phi,
+            frame,
+        },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    let cb_this = if cb_view.proto.is_arrow {
+        emit_inst(
+            graph,
+            body_bb,
+            site.call_pc,
+            Op::This,
+            Repr::Boxed,
+            Facts::unknown(),
+        )
+    } else {
+        emit_inst(
+            graph,
+            body_bb,
+            site.call_pc,
+            Op::ConstUndef,
+            Repr::Boxed,
+            Facts::undef(),
+        )
+    };
+    let cb_args: Vec<ValId> = if let Some(acc) = acc_phi {
+        vec![acc, elem, i_phi, arr_v]
+    } else {
+        vec![elem, i_phi, arr_v]
+    };
+    let cb_ret = inline_straight_line_callee(
+        graph,
+        body_bb,
+        site.call_pc,
+        site.cb_proto_id,
+        cb_view.proto,
+        cb_this,
+        &cb_args,
+        Some(caller_fs),
+        (!ctx_body.is_empty()).then_some(&mut ctx_body),
+        1,
+        lookup_callee,
+    )?;
+
+    let (latch_bb, next_acc) = match site.kind {
+        ArrayCbKind::ForEach => (body_bb, None),
+        ArrayCbKind::Reduce => (body_bb, Some(cb_ret)),
+        ArrayCbKind::Map => {
+            if let Some(out) = out_arr {
+                let _ = emit_inst(
+                    graph,
+                    body_bb,
+                    site.call_pc,
+                    Op::ArrayPushOne {
+                        arr: out,
+                        val: cb_ret,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+            }
+            (body_bb, None)
+        }
+        ArrayCbKind::Filter => {
+            let push_bb = graph.add_block(site.call_pc);
+            let inc_bb = graph.add_block(site.call_pc);
+            let pred = emit_inst(
+                graph,
+                body_bb,
+                site.call_pc,
+                Op::Truthy(cb_ret),
+                Repr::Bool,
+                Facts::boolean(),
+            );
+            graph.block_mut(body_bb).term = Terminator::Branch {
+                cond: pred,
+                then_bb: push_bb,
+                else_bb: inc_bb,
+            };
+            if let Some(out) = out_arr {
+                let _ = emit_inst(
+                    graph,
+                    push_bb,
+                    site.call_pc,
+                    Op::ArrayPushOne {
+                        arr: out,
+                        val: elem,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+            }
+            graph.block_mut(push_bb).term = Terminator::Jump(inc_bb);
+            (inc_bb, None)
+        }
+    };
+
+    let one = emit_inst(
+        graph,
+        latch_bb,
+        site.call_pc,
+        Op::ConstI32(1),
+        Repr::I32,
+        Facts::int32(Some((1, 1))),
+    );
+    let i_next = emit_inst(
+        graph,
+        latch_bb,
+        site.call_pc,
+        Op::ArithI32Wrap {
+            op: ArithOp::Add,
+            lhs: i_phi,
+            rhs: Some(one),
+        },
+        Repr::I32,
+        Facts::int32(None),
+    );
+    graph.block_mut(latch_bb).term = Terminator::Jump(header_bb);
+
+    // Populate header phis.
+    graph.block_mut(header_bb).phis.push(super::Phi {
+        id: i_phi,
+        reg: caller.reg_count,
+        repr: Repr::I32,
+        facts: Facts::int32(None),
+        args: vec![(pre_bb, i0), (latch_bb, i_next)],
+    });
+    if let (Some(ap), Some(ia), Some(na)) = (acc_phi, init_acc, next_acc) {
+        graph.block_mut(header_bb).phis.push(super::Phi {
+            id: ap,
+            reg: caller.reg_count.saturating_add(1),
+            repr: Repr::Boxed,
+            facts: Facts::unknown(),
+            args: vec![(pre_bb, ia), (latch_bb, na)],
+        });
+    }
+    for (idx, (&phi_id, (&init_v, &next_v))) in ctx_phis
+        .iter()
+        .zip(ctx_init.iter().zip(ctx_body.iter()))
+        .enumerate()
+    {
+        graph.block_mut(header_bb).phis.push(super::Phi {
+            id: phi_id,
+            reg: caller.reg_count.saturating_add(2 + idx as u16),
+            repr: Repr::Boxed,
+            facts: Facts::unknown(),
+            args: vec![(pre_bb, init_v), (latch_bb, next_v)],
+        });
+    }
+    if let Some(out_ctx) = scalar_ctx {
+        out_ctx.clone_from(&ctx_phis);
+    }
+
+    let result = match site.kind {
+        ArrayCbKind::ForEach => emit_inst(
+            graph,
+            exit_bb,
+            site.call_pc,
+            Op::ConstUndef,
+            Repr::Boxed,
+            Facts::undef(),
+        ),
+        ArrayCbKind::Reduce => acc_phi.unwrap_or(i0),
+        ArrayCbKind::Map | ArrayCbKind::Filter => out_arr.unwrap_or(i0),
+    };
+    Some((exit_bb, result))
+}
+
+fn build_simple_for_of_graph<'a>(
+    proto_id: u32,
+    proto: &FunctionProto,
+    deopted_pcs: HashSet<u32>,
+    fo: SimpleForOf,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> Option<OptGraph> {
+    let code = &proto.code;
+    let reg_count = proto.reg_count as usize;
+    let mut graph = OptGraph::new(proto_id, proto.param_count, proto.reg_count, deopted_pcs);
+    let entry_bb = graph.add_block(0);
+    graph.entry = entry_bb;
+
+    let mut cur_regs: Vec<ValId> = Vec::with_capacity(reg_count);
+    for r in 0..proto.reg_count {
+        let id = if r < proto.param_count {
+            emit_inst(
+                &mut graph,
+                entry_bb,
+                0,
+                Op::Param(r),
+                Repr::Boxed,
+                Facts::unknown(),
+            )
+        } else {
+            emit_inst(
+                &mut graph,
+                entry_bb,
+                0,
+                Op::ConstUndef,
+                Repr::Boxed,
+                Facts::undef(),
+            )
+        };
+        cur_regs.push(id);
+    }
+
+    // Translate pre-loop straight-line code `[0..fo.get_iter_pc]`.
+    for pc in 0..fo.get_iter_pc {
+        let op = code[pc as usize];
+        match op {
+            OpCode::Nop => {}
+            OpCode::LoadSmi { dst, val } => {
+                let id = emit_inst(
+                    &mut graph,
+                    entry_bb,
+                    pc,
+                    Op::ConstI32(val),
+                    Repr::I32,
+                    Facts::int32(Some((val as i64, val as i64))),
+                );
+                set_reg(&mut cur_regs, dst, id);
+            }
+            OpCode::LoadConst { dst, idx } => {
+                let id = match proto.constants.get(idx as usize) {
+                    Some(Constant::Number(n)) => emit_inst(
+                        &mut graph,
+                        entry_bb,
+                        pc,
+                        Op::ConstF64(*n),
+                        Repr::F64,
+                        Facts::number(),
+                    ),
+                    Some(Constant::String(_)) => emit_inst(
+                        &mut graph,
+                        entry_bb,
+                        pc,
+                        Op::LoadConstStr { const_idx: idx },
+                        Repr::Boxed,
+                        Facts::string(),
+                    ),
+                    _ => return None,
+                };
+                set_reg(&mut cur_regs, dst, id);
+            }
+            OpCode::LoadUndef { dst } => {
+                let id = emit_inst(
+                    &mut graph,
+                    entry_bb,
+                    pc,
+                    Op::ConstUndef,
+                    Repr::Boxed,
+                    Facts::undef(),
+                );
+                set_reg(&mut cur_regs, dst, id);
+            }
+            OpCode::LoadNull { dst } => {
+                let id = emit_inst(
+                    &mut graph,
+                    entry_bb,
+                    pc,
+                    Op::ConstNull,
+                    Repr::Boxed,
+                    Facts::null(),
+                );
+                set_reg(&mut cur_regs, dst, id);
+            }
+            OpCode::LoadBool { dst, val } => {
+                let id = emit_inst(
+                    &mut graph,
+                    entry_bb,
+                    pc,
+                    Op::ConstBool(val),
+                    Repr::Bool,
+                    Facts::boolean(),
+                );
+                set_reg(&mut cur_regs, dst, id);
+            }
+            OpCode::LoadThis { dst } => {
+                let id = emit_inst(
+                    &mut graph,
+                    entry_bb,
+                    pc,
+                    Op::This,
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut cur_regs, dst, id);
+            }
+            OpCode::Move { dst, src } => {
+                let v = get_reg(&cur_regs, src);
+                set_reg(&mut cur_regs, dst, v);
+            }
+            OpCode::GetGlobal { dst, name_idx } => {
+                let frame = push_frame(&mut graph, pc, &cur_regs);
+                let id = emit_inst(
+                    &mut graph,
+                    entry_bb,
+                    pc,
+                    Op::GetGlobal { name_idx, frame },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut cur_regs, dst, id);
+            }
+            OpCode::LoadCtx { dst, depth, slot } => {
+                let frame = push_frame(&mut graph, pc, &cur_regs);
+                let id = emit_inst(
+                    &mut graph,
+                    entry_bb,
+                    pc,
+                    Op::LoadCtx {
+                        depth,
+                        slot,
+                        checked: false,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut cur_regs, dst, id);
+            }
+            OpCode::LoadCtxChecked {
+                dst, depth, slot, ..
+            } => {
+                let frame = push_frame(&mut graph, pc, &cur_regs);
+                let id = emit_inst(
+                    &mut graph,
+                    entry_bb,
+                    pc,
+                    Op::LoadCtx {
+                        depth,
+                        slot,
+                        checked: true,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut cur_regs, dst, id);
+            }
+            _ => return None,
+        }
+    }
+
+    let arr_v = get_reg(&cur_regs, fo.arr_reg);
+    let frame = push_frame(&mut graph, fo.get_iter_pc, &cur_regs);
+    let _ = emit_inst(
+        &mut graph,
+        entry_bb,
+        fo.get_iter_pc,
+        Op::CheckSeq { obj: arr_v, frame },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    let _ = emit_inst(
+        &mut graph,
+        entry_bb,
+        fo.get_iter_pc,
+        Op::CheckIterationIntact { frame },
+        Repr::Bool,
+        Facts::boolean(),
+    );
+    let len_v = emit_inst(
+        &mut graph,
+        entry_bb,
+        fo.get_iter_pc,
+        Op::LoadSeqLen { obj: arr_v, frame },
+        Repr::I32,
+        Facts::int32(Some((0, i32::MAX as i64))),
+    );
+    let data_v = emit_inst(
+        &mut graph,
+        entry_bb,
+        fo.get_iter_pc,
+        Op::LoadSeqDataPtr { obj: arr_v, frame },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    let tag_v = emit_inst(
+        &mut graph,
+        entry_bb,
+        fo.get_iter_pc,
+        Op::LoadSeqTag { obj: arr_v },
+        Repr::I32,
+        Facts::int32(None),
+    );
+    let i0 = emit_inst(
+        &mut graph,
+        entry_bb,
+        fo.get_iter_pc,
+        Op::ConstI32(0),
+        Repr::I32,
+        Facts::int32(Some((0, 0))),
+    );
+
+    // Find registers modified inside the loop body (excluding `fo.val_reg`, which is always
+    // overwritten before use in each iteration).
+    let mut modified_regs: Vec<u16> = Vec::new();
+    for pc in fo.body_start..fo.update_pc {
+        if let Some(r) = op_defs(code[pc as usize])
+            && r != fo.val_reg
+            && (r as usize) < reg_count
+            && !modified_regs.contains(&r)
+        {
+            modified_regs.push(r);
+        }
+    }
+
+    let header_bb = graph.add_block(fo.loop_start);
+    graph.block_mut(header_bb).is_loop_header = true;
+    let body_bb = graph.add_block(fo.body_start);
+    let exit_bb = graph.add_block(fo.normal_exit_pc + 1);
+    graph.block_mut(entry_bb).term = Terminator::Jump(header_bb);
+
+    let i_phi = graph.fresh_val();
+    let entry_vals: Vec<ValId> = modified_regs
+        .iter()
+        .map(|&r| get_reg(&cur_regs, r))
+        .collect();
+    let mut body_regs = cur_regs.clone();
+    let mut reg_phis: Vec<(u16, ValId)> = Vec::with_capacity(modified_regs.len());
+    for &r in &modified_regs {
+        let pv = graph.fresh_val();
+        reg_phis.push((r, pv));
+        set_reg(&mut body_regs, r, pv);
+    }
+
+    let cond = emit_inst(
+        &mut graph,
+        header_bb,
+        fo.loop_start,
+        Op::CmpI32 {
+            kind: CmpKind::Lt,
+            lhs: i_phi,
+            rhs: len_v,
+        },
+        Repr::Bool,
+        Facts::boolean(),
+    );
+    graph.block_mut(header_bb).term = Terminator::Branch {
+        cond,
+        then_bb: body_bb,
+        else_bb: exit_bb,
+    };
+
+    let elem = emit_inst(
+        &mut graph,
+        body_bb,
+        fo.loop_start,
+        Op::LoadSeqElement {
+            obj: arr_v,
+            data: data_v,
+            tag: tag_v,
+            idx: i_phi,
+            frame,
+        },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    set_reg(&mut body_regs, fo.val_reg, elem);
+
+    for pc in fo.body_start..fo.update_pc {
+        let op = code[pc as usize];
+        match op {
+            OpCode::Nop => {}
+            OpCode::LoadSmi { dst, val } => {
+                let id = emit_inst(
+                    &mut graph,
+                    body_bb,
+                    pc,
+                    Op::ConstI32(val),
+                    Repr::I32,
+                    Facts::int32(Some((val as i64, val as i64))),
+                );
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::LoadConst { dst, idx } => {
+                let id = match proto.constants.get(idx as usize) {
+                    Some(Constant::Number(n)) => emit_inst(
+                        &mut graph,
+                        body_bb,
+                        pc,
+                        Op::ConstF64(*n),
+                        Repr::F64,
+                        Facts::number(),
+                    ),
+                    Some(Constant::String(_)) => emit_inst(
+                        &mut graph,
+                        body_bb,
+                        pc,
+                        Op::LoadConstStr { const_idx: idx },
+                        Repr::Boxed,
+                        Facts::string(),
+                    ),
+                    _ => return None,
+                };
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::Move { dst, src } => {
+                let v = get_reg(&body_regs, src);
+                set_reg(&mut body_regs, dst, v);
+            }
+            OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
+                let id = emit_generic_arith(
+                    &mut graph,
+                    body_bb,
+                    pc,
+                    ArithOp::Add,
+                    a,
+                    Some(b),
+                    &body_regs,
+                );
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::Sub { dst, a, b } => {
+                let id = emit_generic_arith(
+                    &mut graph,
+                    body_bb,
+                    pc,
+                    ArithOp::Sub,
+                    a,
+                    Some(b),
+                    &body_regs,
+                );
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::Mul { dst, a, b } => {
+                let id = emit_generic_arith(
+                    &mut graph,
+                    body_bb,
+                    pc,
+                    ArithOp::Mul,
+                    a,
+                    Some(b),
+                    &body_regs,
+                );
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::Div { dst, a, b } => {
+                let id = emit_generic_arith(
+                    &mut graph,
+                    body_bb,
+                    pc,
+                    ArithOp::Div,
+                    a,
+                    Some(b),
+                    &body_regs,
+                );
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::Mod { dst, a, b } => {
+                let id = emit_generic_arith(
+                    &mut graph,
+                    body_bb,
+                    pc,
+                    ArithOp::Mod,
+                    a,
+                    Some(b),
+                    &body_regs,
+                );
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::IncLocal { dst } => {
+                let one = emit_inst(
+                    &mut graph,
+                    body_bb,
+                    pc,
+                    Op::ConstI32(1),
+                    Repr::I32,
+                    Facts::int32(Some((1, 1))),
+                );
+                let lhs = get_reg(&body_regs, dst);
+                let fr = push_frame(&mut graph, pc, &body_regs);
+                let id = emit_inst(
+                    &mut graph,
+                    body_bb,
+                    pc,
+                    Op::GenericArith {
+                        op: ArithOp::Add,
+                        lhs,
+                        rhs: Some(one),
+                        frame: fr,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::BitOr { dst, a, b } => {
+                let id =
+                    emit_generic_bit(&mut graph, body_bb, pc, BitOp::Or, a, Some(b), &body_regs);
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::BitAnd { dst, a, b } => {
+                let id =
+                    emit_generic_bit(&mut graph, body_bb, pc, BitOp::And, a, Some(b), &body_regs);
+                set_reg(&mut body_regs, dst, id);
+            }
+            OpCode::BitXor { dst, a, b } => {
+                let id =
+                    emit_generic_bit(&mut graph, body_bb, pc, BitOp::Xor, a, Some(b), &body_regs);
+                set_reg(&mut body_regs, dst, id);
+            }
+            _ => return None,
+        }
+    }
+
+    let one = emit_inst(
+        &mut graph,
+        body_bb,
+        fo.update_pc,
+        Op::ConstI32(1),
+        Repr::I32,
+        Facts::int32(Some((1, 1))),
+    );
+    let i_next = emit_inst(
+        &mut graph,
+        body_bb,
+        fo.update_pc,
+        Op::ArithI32Wrap {
+            op: ArithOp::Add,
+            lhs: i_phi,
+            rhs: Some(one),
+        },
+        Repr::I32,
+        Facts::int32(None),
+    );
+    graph.block_mut(body_bb).term = Terminator::Jump(header_bb);
+
+    graph.block_mut(header_bb).phis.push(super::Phi {
+        id: i_phi,
+        reg: proto.reg_count,
+        repr: Repr::I32,
+        facts: Facts::int32(None),
+        args: vec![(entry_bb, i0), (body_bb, i_next)],
+    });
+    let mut exit_regs = cur_regs;
+    for (idx, &(r, pv)) in reg_phis.iter().enumerate() {
+        let bv = get_reg(&body_regs, r);
+        graph.block_mut(header_bb).phis.push(super::Phi {
+            id: pv,
+            reg: r,
+            repr: Repr::Boxed,
+            facts: Facts::unknown(),
+            args: vec![(entry_bb, entry_vals[idx]), (body_bb, bv)],
+        });
+        set_reg(&mut exit_regs, r, pv);
+    }
+
+    // Translate post-loop straight-line code `[fo.normal_exit_pc + 1 .. code.len()]`.
+    let _ = lookup_callee;
+    for pc in (fo.normal_exit_pc + 1)..(code.len() as u32) {
+        let op = code[pc as usize];
+        match op {
+            OpCode::Nop => {}
+            OpCode::Move { dst, src } => {
+                let v = get_reg(&exit_regs, src);
+                set_reg(&mut exit_regs, dst, v);
+            }
+            OpCode::Return { src } => {
+                let v = get_reg(&exit_regs, src);
+                graph.block_mut(exit_bb).term = Terminator::Return(v);
+                graph.rebuild_preds();
+                return Some(graph);
+            }
+            _ => return None,
+        }
+    }
+
+    graph.rebuild_preds();
     Some(graph)
 }
 
@@ -724,6 +3361,7 @@ fn push_frame(graph: &mut OptGraph, pc: u32, cur_regs: &[ValId]) -> u32 {
         .map(|(i, &v)| (i as u16, v))
         .collect();
     graph.add_frame(FrameState {
+        proto_id: graph.proto_id,
         pc,
         live_regs,
         caller: None,
@@ -893,7 +3531,7 @@ fn try_fold_wrap_i32(
 }
 
 fn op_uses(op: OpCode) -> impl Iterator<Item = u16> {
-    let mut buf = [u16::MAX; 3];
+    let mut buf = [u16::MAX; 16];
     let mut len = 0usize;
     let mut push = |r: u16| {
         if len < buf.len() {
@@ -907,7 +3545,43 @@ fn op_uses(op: OpCode) -> impl Iterator<Item = u16> {
         | OpCode::Pos { src, .. }
         | OpCode::Not { src, .. }
         | OpCode::BitNot { src, .. }
+        | OpCode::GetPropIc { obj: src, .. }
         | OpCode::Return { src } => push(src),
+        OpCode::SetPropIc { obj, val, .. } => {
+            push(obj);
+            push(val);
+        }
+        OpCode::GetIndex { obj, key, .. } => {
+            push(obj);
+            push(key);
+        }
+        OpCode::SetIndex { obj, key, val } => {
+            push(obj);
+            push(key);
+            push(val);
+        }
+        OpCode::StoreCtx { src, .. } => push(src),
+        OpCode::Call {
+            callee, base, argc, ..
+        } => {
+            push(callee);
+            for i in 0..argc {
+                push(base + i);
+            }
+        }
+        OpCode::CallMethod {
+            this_reg,
+            callee,
+            base,
+            argc,
+            ..
+        } => {
+            push(this_reg);
+            push(callee);
+            for i in 0..argc {
+                push(base + i);
+            }
+        }
         OpCode::IncLocal { dst } | OpCode::DecLocal { dst } => push(dst),
         OpCode::JumpIfTrue { cond, .. } | OpCode::JumpIfFalse { cond, .. } => push(cond),
         OpCode::Add { a, b, .. }
@@ -947,6 +3621,14 @@ fn op_defs(op: OpCode) -> Option<u16> {
         | OpCode::LoadNull { dst }
         | OpCode::LoadBool { dst, .. }
         | OpCode::LoadThis { dst }
+        | OpCode::GetGlobal { dst, .. }
+        | OpCode::LoadCtx { dst, .. }
+        | OpCode::LoadCtxChecked { dst, .. }
+        | OpCode::GetPropIc { dst, .. }
+        | OpCode::GetIndex { dst, .. }
+        | OpCode::MakeClosure { dst, .. }
+        | OpCode::Call { dst, .. }
+        | OpCode::CallMethod { dst, .. }
         | OpCode::Move { dst, .. }
         | OpCode::IncLocal { dst }
         | OpCode::DecLocal { dst }

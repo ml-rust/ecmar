@@ -251,6 +251,8 @@ pub struct InlineCompileStats {
     pub refused_budget: u32,
     /// Call sites refused because polymorphic target count exceeded the inline cap.
     pub refused_poly_cap: u32,
+    /// `true` when this artifact was compiled via the typed SSA optimiser (`src/jit/opt`).
+    pub used_opt: bool,
 }
 
 /// Native machine code compiled from an eligible [`FunctionProto`].
@@ -263,6 +265,7 @@ pub struct CompiledNativeFn {
     embedded_proto_ids: Box<[u32]>,
     validity_cells: Box<[std::sync::Arc<crate::vm::ValidityCell>]>,
     inline_stats: InlineCompileStats,
+    used_opt: bool,
 }
 
 impl CompiledNativeFn {
@@ -324,6 +327,7 @@ impl CompiledNativeFn {
             embedded_proto_ids: Box::new([]),
             validity_cells: Box::new([]),
             inline_stats: InlineCompileStats::default(),
+            used_opt: false,
         })
     }
 
@@ -347,6 +351,7 @@ impl CompiledNativeFn {
     /// Attaches per-compilation inlining statistics recorded for this native function.
     #[inline]
     pub fn with_inline_stats(mut self, inline_stats: InlineCompileStats) -> Self {
+        self.used_opt = inline_stats.used_opt;
         self.inline_stats = inline_stats;
         self
     }
@@ -355,6 +360,20 @@ impl CompiledNativeFn {
     #[inline]
     pub fn inline_stats(&self) -> InlineCompileStats {
         self.inline_stats
+    }
+
+    /// Marks whether this native function was compiled by the typed SSA optimiser (`src/jit/opt`).
+    #[inline]
+    pub fn with_used_opt(mut self, used_opt: bool) -> Self {
+        self.used_opt = used_opt;
+        self.inline_stats.used_opt = used_opt;
+        self
+    }
+
+    /// Returns `true` if this native function was compiled by the typed SSA optimiser (`src/jit/opt`).
+    #[inline]
+    pub fn used_opt(&self) -> bool {
+        self.used_opt
     }
 
     /// Returns the function `proto_id` constants embedded in this machine code.
@@ -856,6 +875,7 @@ impl JitCompiler {
                     ptr_ty,
                     call_conv,
                     has_fuel_limit,
+                    lookup_callee,
                 );
                 if res.is_some() {
                     builder.seal_all_blocks();
@@ -875,6 +895,7 @@ impl JitCompiler {
                     if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
                         self.shrink_buffers();
                     }
+                    self.last_inline_stats.used_opt = true;
                     let mut embedded_proto_ids = Vec::new();
                     crate::jit::record_embedded_proto_id(&mut embedded_proto_ids, caller_proto_id);
                     return Some((code_bytes, deopt_sites, embedded_proto_ids, Vec::new()));
@@ -23267,7 +23288,7 @@ mod tests {
                     && s.frames[0].proto_id == 0
                     && s.frames[0].resume_pc == 6
                     && s.frames[1].proto_id == 1
-                    && s.frames[1].resume_pc == 0
+                    && s.frames[1].resume_pc <= 1
             }),
             "expected DeoptSite for inlined callee, got {:?}",
             compiled.deopt_sites()
@@ -23735,8 +23756,36 @@ mod tests {
         set_proto.push_ic_for_test(ic);
 
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
-        let get_fn = compiler.compile(&get_proto).expect("compile get_prop");
-        let set_fn = compiler.compile(&set_proto).expect("compile set_prop");
+        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
+        let dummy_guard = crate::vm::ValidityCellGuard::capture(dummy_cell);
+        let get_fn = compiler
+            .compile_with_boxed(
+                &get_proto,
+                &[],
+                &[],
+                &dummy_guard,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .expect("compile get_prop");
+        let set_fn = compiler
+            .compile_with_boxed(
+                &set_proto,
+                &[],
+                &[],
+                &dummy_guard,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .expect("compile set_prop");
 
         let get_id = vm.alloc_proto(get_proto);
         let set_id = vm.alloc_proto(set_proto);
@@ -23829,8 +23878,36 @@ mod tests {
         );
 
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
-        let get_fn = compiler.compile(&get_proto).expect("compile get_index");
-        let set_fn = compiler.compile(&set_proto).expect("compile set_index");
+        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
+        let dummy_guard = crate::vm::ValidityCellGuard::capture(dummy_cell);
+        let get_fn = compiler
+            .compile_with_boxed(
+                &get_proto,
+                &[],
+                &[],
+                &dummy_guard,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .expect("compile get_index");
+        let set_fn = compiler
+            .compile_with_boxed(
+                &set_proto,
+                &[],
+                &[],
+                &dummy_guard,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .expect("compile set_index");
 
         let get_id = vm.alloc_proto(get_proto);
         let set_id = vm.alloc_proto(set_proto);

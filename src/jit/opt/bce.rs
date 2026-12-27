@@ -16,6 +16,45 @@ struct InductionVar {
     step: i32,
 }
 
+fn unwrap_alias(mut v: ValId, def_map: &HashMap<ValId, (usize, usize)>, graph: &OptGraph) -> ValId {
+    for _ in 0..8 {
+        let Some(&(bi, ii)) = def_map.get(&v) else {
+            break;
+        };
+        match graph.blocks[bi].insts[ii].op {
+            Op::Copy(src) | Op::CheckSeq { obj: src, .. } => v = src,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn resolve_len_obj(
+    v: ValId,
+    def_map: &HashMap<ValId, (usize, usize)>,
+    graph: &OptGraph,
+) -> Option<ValId> {
+    let base = unwrap_alias(v, def_map, graph);
+    let &(bi, ii) = def_map.get(&base)?;
+    let obj = match graph.blocks[bi].insts[ii].op {
+        Op::LoadSeqLen { obj, .. } | Op::ArrayLen { arr: obj } | Op::TypedArrayLen { ta: obj } => {
+            obj
+        }
+        _ => return None,
+    };
+    Some(unwrap_alias(obj, def_map, graph))
+}
+
+fn is_non_neg_bound(
+    v: ValId,
+    const_i32: &HashMap<ValId, i32>,
+    def_map: &HashMap<ValId, (usize, usize)>,
+    graph: &OptGraph,
+) -> bool {
+    let base = unwrap_alias(v, def_map, graph);
+    const_i32.get(&base).is_some_and(|&n| n >= 0) || resolve_len_obj(base, def_map, graph).is_some()
+}
+
 /// Runs bounds-check elimination across all natural loops in `graph`.
 pub fn run_bce(graph: &mut OptGraph) {
     let dom = DomTree::compute(graph);
@@ -147,24 +186,36 @@ pub fn run_bce(graph: &mut OptGraph) {
             continue;
         };
 
-        // Eliminate dominated `CheckBounds { idx: iv.phi_id, len: bound }` inside the loop body.
+        let bound_base = unwrap_alias(bound, &def_map, graph);
+        let bound_len_obj = resolve_len_obj(bound, &def_map, graph);
+        let bound_non_neg = is_non_neg_bound(bound, &const_i32, &def_map, graph);
+
+        // Eliminate dominated `CheckBounds { idx: iv.phi_id, len: bound }` inside the loop body,
+        // matching both direct `ValId` equality and identical `LoadSeqLen`/`ArrayLen`/`TypedArrayLen`
+        // sequence owners (e.g. `i < a.length` and `const n = a.length; i < n`).
         for &bb in &lp.body {
             if !dom.dominates(then_bb, bb) {
                 continue;
             }
-            for inst in &mut graph.blocks[bb.idx()].insts {
-                if let Op::CheckBounds { idx, len, .. } = inst.op
-                    && idx == iv.phi_id
-                    && len == bound
-                {
-                    inst.op = Op::Nop;
+            let n_insts = graph.blocks[bb.idx()].insts.len();
+            for ii in 0..n_insts {
+                if let Op::CheckBounds { idx, len, .. } = graph.blocks[bb.idx()].insts[ii].op {
+                    let idx_match = unwrap_alias(idx, &def_map, graph) == iv.phi_id;
+                    let len_match = unwrap_alias(len, &def_map, graph) == bound_base
+                        || (bound_len_obj.is_some()
+                            && resolve_len_obj(len, &def_map, graph) == bound_len_obj);
+                    if idx_match && len_match {
+                        graph.blocks[bb.idx()].insts[ii].op = Op::Nop;
+                    }
                 }
             }
         }
 
-        // Since `i < bound` with `bound: i32` and `step == 1`, `i + 1` cannot overflow signed `i32`.
+        // Since `0 <= i < bound` with non-negative `bound: i32` and `step == 1`,
+        // `i + 1` cannot overflow signed `i32`.
         if iv.start_non_neg
             && iv.step == 1
+            && bound_non_neg
             && let Some(&(inc_bi, inc_ii)) = def_map.get(&iv.inc_val)
             && let Op::ArithI32 { no_overflow, .. } = &mut graph.blocks[inc_bi].insts[inc_ii].op
         {

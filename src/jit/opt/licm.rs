@@ -5,11 +5,11 @@
 //! `ArrayDataPtr`, `TypedArrayLen`, `TypedArrayDataPtr`, `LoadField`), unboxing ops,
 //! and pure arithmetic into the loop preheader.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    BlockId, DomTree, Effects, LoopInfo, NaturalLoop, Op, OptGraph, Terminator, ValId, op_effects,
-    op_reads_effects, visit_op_operands,
+    BlockId, CmpKind, DomTree, Effects, FrameState, LoopInfo, NaturalLoop, Op, OptGraph,
+    Terminator, ValId, op_effects, op_reads_effects, visit_op_operands,
 };
 
 /// Runs LICM across all natural loops in `graph`.
@@ -29,9 +29,18 @@ pub fn run_licm(graph: &mut OptGraph) {
             }
         };
 
+        // Map header phis to their preheader incoming values so hoisted FrameStates stay valid.
+        let mut header_phi_pre: HashMap<ValId, ValId> = HashMap::new();
+        for phi in &graph.blocks[lp.header.idx()].phis {
+            if let Some(&(_, v)) = phi.args.iter().find(|&&(p, _)| p == preheader) {
+                header_phi_pre.insert(phi.id, v);
+            }
+        }
+
         // Union of all effects executed anywhere inside the loop.
         let mut loop_effects = Effects::NONE;
         let mut loop_defs: HashSet<ValId> = HashSet::new();
+        let mut const_i32: HashMap<ValId, i32> = HashMap::new();
         for &bb in &lp.body {
             let b = &graph.blocks[bb.idx()];
             for phi in &b.phis {
@@ -40,6 +49,23 @@ pub fn run_licm(graph: &mut OptGraph) {
             for inst in &b.insts {
                 loop_defs.insert(inst.id);
                 loop_effects |= op_effects(&inst.op);
+                if let Op::ConstI32(v) = inst.op {
+                    const_i32.insert(inst.id, v);
+                }
+            }
+        }
+        for inst in &graph.blocks[preheader.idx()].insts {
+            if let Op::ConstI32(v) = inst.op {
+                const_i32.insert(inst.id, v);
+            }
+        }
+        for b in &graph.blocks {
+            if b.id != lp.header && dom.dominates(b.id, preheader) {
+                for inst in &b.insts {
+                    if let Op::ConstI32(v) = inst.op {
+                        const_i32.insert(inst.id, v);
+                    }
+                }
             }
         }
 
@@ -58,6 +84,10 @@ pub fn run_licm(graph: &mut OptGraph) {
             })
             .collect();
 
+        // If header is `i < limit` with constant `start < limit`, `then_bb` always executes
+        // on iteration 0 so checks/loads in `then_bb` (e.g. `o.stock`) can hoist safely.
+        let always_then_bb = guaranteed_entry_bb(graph, &lp, &header_phi_pre, &const_i32);
+
         // Hoist invariant instructions in body order starting at header.
         let mut body_order = Vec::with_capacity(lp.body.len());
         body_order.push(lp.header);
@@ -68,23 +98,25 @@ pub fn run_licm(graph: &mut OptGraph) {
         }
 
         for bb in body_order {
-            let dom_all_exits = exits.iter().all(|&ex| dom.dominates(bb, ex));
+            let dom_all_exits = exits.iter().all(|&ex| dom.dominates(bb, ex))
+                || always_then_bb.is_some_and(|tb| bb == tb);
             let bi = bb.idx();
             let mut hoisted = Vec::new();
+            let inst_count = graph.blocks[bi].insts.len();
 
-            for inst_slot in &mut graph.blocks[bi].insts {
-                let op = &inst_slot.op;
-                if !is_hoistable_kind(op) {
+            for ii in 0..inst_count {
+                let op_clone = graph.blocks[bi].insts[ii].op.clone();
+                if !is_hoistable_kind(&op_clone) {
                     continue;
                 }
-                if !op_effects(op).is_empty() {
+                if !op_effects(&op_clone).is_empty() {
                     continue;
                 }
-                if op_reads_effects(op).intersects(loop_effects) {
+                if op_reads_effects(&op_clone).intersects(loop_effects) {
                     continue;
                 }
                 let mut invariant = true;
-                visit_op_operands(op, |v| {
+                visit_op_operands(&op_clone, |v| {
                     if loop_defs.contains(&v) {
                         invariant = false;
                     }
@@ -92,28 +124,34 @@ pub fn run_licm(graph: &mut OptGraph) {
                 if !invariant {
                     continue;
                 }
-                // Guard/deopt-capable ops may only hoist if they dominate all loop exits.
-                if is_check_op(op) && !dom_all_exits {
+                // Guard/deopt-capable ops and shape-dependent `LoadField` may only hoist
+                // when guaranteed to execute before the loop can exit.
+                if (is_check_op(&op_clone) || matches!(op_clone, Op::LoadField { .. }))
+                    && !dom_all_exits
+                {
                     continue;
                 }
 
-                let mut moved = inst_slot.clone();
-                inst_slot.op = Op::Nop;
+                // Remap any deopt FrameState so it never references loop-internal SSA values.
+                let new_frame = if let Some(frame_idx) = op_frame_idx(&op_clone) {
+                    match remap_frame_for_preheader(graph, frame_idx, &loop_defs, &header_phi_pre) {
+                        Some(nf) => Some(nf),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+
+                let mut moved = graph.blocks[bi].insts[ii].clone();
+                if let Some(nf) = new_frame {
+                    set_op_frame_idx(&mut moved.op, nf);
+                }
+                graph.blocks[bi].insts[ii].op = Op::Nop;
                 loop_defs.remove(&moved.id);
-                // Preserve hoisted op cleanly at preheader end.
                 if matches!(moved.op, Op::Nop) {
                     continue;
                 }
-                hoisted.push(std::mem::replace(
-                    &mut moved,
-                    super::Inst {
-                        id: ValId(0),
-                        op: Op::Nop,
-                        repr: super::Repr::Boxed,
-                        facts: super::Facts::unknown(),
-                        pc: 0,
-                    },
-                ));
+                hoisted.push(moved);
             }
 
             if !hoisted.is_empty() {
@@ -193,6 +231,142 @@ fn ensure_preheader(graph: &mut OptGraph, lp: &NaturalLoop) -> Option<BlockId> {
     Some(ph)
 }
 
+fn guaranteed_entry_bb(
+    graph: &OptGraph,
+    lp: &NaturalLoop,
+    header_phi_pre: &HashMap<ValId, ValId>,
+    const_i32: &HashMap<ValId, i32>,
+) -> Option<BlockId> {
+    let Terminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+    } = graph.blocks[lp.header.idx()].term
+    else {
+        return None;
+    };
+    if !lp.body_set.contains(&then_bb) || lp.body_set.contains(&else_bb) {
+        return None;
+    }
+    let cond_inst = graph.blocks[lp.header.idx()]
+        .insts
+        .iter()
+        .find(|i| i.id == cond)?;
+    let Op::CmpI32 {
+        kind: CmpKind::Lt,
+        lhs,
+        rhs,
+    } = cond_inst.op
+    else {
+        return None;
+    };
+    let start_v = header_phi_pre.get(&lhs)?;
+    let start = *const_i32.get(start_v)?;
+    let limit = *const_i32.get(&rhs)?;
+    (start < limit).then_some(then_bb)
+}
+
+fn op_frame_idx(op: &Op) -> Option<u32> {
+    match op {
+        Op::CheckInt { frame, .. }
+        | Op::CheckNumber { frame, .. }
+        | Op::CheckBool { frame, .. }
+        | Op::CheckShape { frame, .. }
+        | Op::CheckShapeWritable { frame, .. }
+        | Op::CheckSeq { frame, .. }
+        | Op::CheckDenseArray { frame, .. }
+        | Op::CheckTypedArray { frame, .. }
+        | Op::CheckBounds { frame, .. }
+        | Op::CheckCallee { frame, .. }
+        | Op::CheckValidityCell { frame, .. }
+        | Op::CheckNotHole { frame, .. }
+        | Op::CheckIterationIntact { frame, .. }
+        | Op::CheckArrayMethod { frame, .. }
+        | Op::CheckArraySpeciesOk { frame, .. }
+        | Op::LoadSeqLen { frame, .. }
+        | Op::LoadSeqDataPtr { frame, .. }
+        | Op::GetGlobal { frame, .. }
+        | Op::LoadCtx { frame, .. } => Some(*frame),
+        _ => None,
+    }
+}
+
+fn set_op_frame_idx(op: &mut Op, new_frame: u32) {
+    match op {
+        Op::CheckInt { frame, .. }
+        | Op::CheckNumber { frame, .. }
+        | Op::CheckBool { frame, .. }
+        | Op::CheckShape { frame, .. }
+        | Op::CheckShapeWritable { frame, .. }
+        | Op::CheckSeq { frame, .. }
+        | Op::CheckDenseArray { frame, .. }
+        | Op::CheckTypedArray { frame, .. }
+        | Op::CheckBounds { frame, .. }
+        | Op::CheckCallee { frame, .. }
+        | Op::CheckValidityCell { frame, .. }
+        | Op::CheckNotHole { frame, .. }
+        | Op::CheckIterationIntact { frame, .. }
+        | Op::CheckArrayMethod { frame, .. }
+        | Op::CheckArraySpeciesOk { frame, .. }
+        | Op::LoadSeqLen { frame, .. }
+        | Op::LoadSeqDataPtr { frame, .. }
+        | Op::GetGlobal { frame, .. }
+        | Op::LoadCtx { frame, .. } => *frame = new_frame,
+        _ => {}
+    }
+}
+
+fn remap_frame_state_recursive(
+    fs: &FrameState,
+    loop_defs: &HashSet<ValId>,
+    header_phi_pre: &HashMap<ValId, ValId>,
+) -> Option<(FrameState, bool)> {
+    let mut changed = false;
+    let mut new_live = Vec::with_capacity(fs.live_regs.len());
+    for &(reg, vid) in &fs.live_regs {
+        if loop_defs.contains(&vid) {
+            let pre_v = *header_phi_pre.get(&vid)?;
+            new_live.push((reg, pre_v));
+            changed = true;
+        } else {
+            new_live.push((reg, vid));
+        }
+    }
+    let new_caller = match &fs.caller {
+        Some(c) => {
+            let (rc, c_changed) = remap_frame_state_recursive(c, loop_defs, header_phi_pre)?;
+            changed |= c_changed;
+            Some(Box::new(rc))
+        }
+        None => None,
+    };
+    Some((
+        FrameState {
+            proto_id: fs.proto_id,
+            pc: fs.pc,
+            live_regs: new_live,
+            caller: new_caller,
+        },
+        changed,
+    ))
+}
+
+fn remap_frame_for_preheader(
+    graph: &mut OptGraph,
+    frame_idx: u32,
+    loop_defs: &HashSet<ValId>,
+    header_phi_pre: &HashMap<ValId, ValId>,
+) -> Option<u32> {
+    let fs = graph.frames.get(frame_idx as usize)?.clone();
+    let (new_fs, changed) = remap_frame_state_recursive(&fs, loop_defs, header_phi_pre)?;
+    if !changed {
+        return Some(frame_idx);
+    }
+    let id = graph.frames.len() as u32;
+    graph.frames.push(new_fs);
+    Some(id)
+}
+
 fn is_check_op(op: &Op) -> bool {
     matches!(
         op,
@@ -200,12 +374,21 @@ fn is_check_op(op: &Op) -> bool {
             | Op::CheckNumber { .. }
             | Op::CheckBool { .. }
             | Op::CheckShape { .. }
+            | Op::CheckShapeWritable { .. }
+            | Op::CheckSeq { .. }
             | Op::CheckDenseArray { .. }
             | Op::CheckTypedArray { .. }
             | Op::CheckBounds { .. }
             | Op::CheckCallee { .. }
             | Op::CheckValidityCell { .. }
             | Op::CheckNotHole { .. }
+            | Op::CheckIterationIntact { .. }
+            | Op::CheckArrayMethod { .. }
+            | Op::CheckArraySpeciesOk { .. }
+            | Op::LoadSeqLen { .. }
+            | Op::LoadSeqDataPtr { .. }
+            | Op::GetGlobal { .. }
+            | Op::LoadCtx { checked: true, .. }
     )
 }
 
@@ -216,14 +399,24 @@ fn is_hoistable_kind(op: &Op) -> bool {
             | Op::CheckNumber { .. }
             | Op::CheckBool { .. }
             | Op::CheckShape { .. }
+            | Op::CheckShapeWritable { .. }
+            | Op::CheckSeq { .. }
             | Op::CheckDenseArray { .. }
             | Op::CheckTypedArray { .. }
             | Op::CheckCallee { .. }
             | Op::CheckValidityCell { .. }
             | Op::ArrayLen { .. }
+            | Op::CheckIterationIntact { .. }
+            | Op::CheckArrayMethod { .. }
+            | Op::CheckArraySpeciesOk { .. }
             | Op::ArrayDataPtr { .. }
             | Op::TypedArrayLen { .. }
             | Op::TypedArrayDataPtr { .. }
+            | Op::LoadSeqLen { .. }
+            | Op::LoadSeqDataPtr { .. }
+            | Op::LoadSeqTag { .. }
+            | Op::GetGlobal { .. }
+            | Op::LoadCtx { .. }
             | Op::LoadField { .. }
             | Op::UnboxI32(_)
             | Op::UnboxF64(_)

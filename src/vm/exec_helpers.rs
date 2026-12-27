@@ -5522,7 +5522,8 @@ impl Vm {
                                 f.with_embedded_proto_ids(res.embedded_proto_ids)
                                     .with_validity_cells(
                                         res.validity_cells.into_iter().map(|g| g.cell).collect(),
-                                    ),
+                                    )
+                                    .with_inline_stats(res.inline_stats),
                             )
                         })
                     }
@@ -5566,6 +5567,18 @@ impl Vm {
                 self.stats.jit_bg_installed += 1;
                 if res.optimize {
                     self.stats.jit_tier2_compiles += 1;
+                    let compile_us = res.compile_ns / 1_000;
+                    if res.inline_stats.used_opt {
+                        self.stats.opt_compiles += 1;
+                        self.stats.opt_compile_us =
+                            self.stats.opt_compile_us.saturating_add(compile_us);
+                    } else {
+                        self.stats.legacy_tier2_compiles += 1;
+                        self.stats.legacy_tier2_compile_us = self
+                            .stats
+                            .legacy_tier2_compile_us
+                            .saturating_add(compile_us);
+                    }
                 } else {
                     self.stats.jit_tier1_compiles += 1;
                 }
@@ -6226,6 +6239,18 @@ impl Vm {
                                 self.record_inline_stats(new_fn.inline_stats());
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier2_compiles += 1;
+                                let compile_us = fg_ns / 1_000;
+                                if new_fn.used_opt() {
+                                    self.stats.opt_compiles += 1;
+                                    self.stats.opt_compile_us =
+                                        self.stats.opt_compile_us.saturating_add(compile_us);
+                                } else {
+                                    self.stats.legacy_tier2_compiles += 1;
+                                    self.stats.legacy_tier2_compile_us = self
+                                        .stats
+                                        .legacy_tier2_compile_us
+                                        .saturating_add(compile_us);
+                                }
                                 let jit_active =
                                     self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                                 if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
@@ -6327,6 +6352,18 @@ impl Vm {
                                 self.stats.native_jit_compilations += 1;
                                 if optimize {
                                     self.stats.jit_tier2_compiles += 1;
+                                    let compile_us = fg_ns / 1_000;
+                                    if new_fn.used_opt() {
+                                        self.stats.opt_compiles += 1;
+                                        self.stats.opt_compile_us =
+                                            self.stats.opt_compile_us.saturating_add(compile_us);
+                                    } else {
+                                        self.stats.legacy_tier2_compiles += 1;
+                                        self.stats.legacy_tier2_compile_us = self
+                                            .stats
+                                            .legacy_tier2_compile_us
+                                            .saturating_add(compile_us);
+                                    }
                                 } else {
                                     self.stats.jit_tier1_compiles += 1;
                                 }
@@ -6739,6 +6776,18 @@ impl Vm {
                                 self.record_inline_stats(new_fn.inline_stats());
                                 self.stats.native_jit_compilations += 1;
                                 self.stats.jit_tier2_compiles += 1;
+                                let compile_us = fg_ns / 1_000;
+                                if new_fn.used_opt() {
+                                    self.stats.opt_compiles += 1;
+                                    self.stats.opt_compile_us =
+                                        self.stats.opt_compile_us.saturating_add(compile_us);
+                                } else {
+                                    self.stats.legacy_tier2_compiles += 1;
+                                    self.stats.legacy_tier2_compile_us = self
+                                        .stats
+                                        .legacy_tier2_compile_us
+                                        .saturating_add(compile_us);
+                                }
                                 let jit_active =
                                     self.jit_ctx_depth > 0 || self.frames.has_jit_frames();
                                 if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
@@ -6829,6 +6878,18 @@ impl Vm {
                                 self.stats.native_jit_compilations += 1;
                                 if optimize {
                                     self.stats.jit_tier2_compiles += 1;
+                                    let compile_us = fg_ns / 1_000;
+                                    if new_fn.used_opt() {
+                                        self.stats.opt_compiles += 1;
+                                        self.stats.opt_compile_us =
+                                            self.stats.opt_compile_us.saturating_add(compile_us);
+                                    } else {
+                                        self.stats.legacy_tier2_compiles += 1;
+                                        self.stats.legacy_tier2_compile_us = self
+                                            .stats
+                                            .legacy_tier2_compile_us
+                                            .saturating_add(compile_us);
+                                    }
                                 } else {
                                     self.stats.jit_tier1_compiles += 1;
                                 }
@@ -6930,6 +6991,11 @@ impl Vm {
             baseline_osr_budget,
         );
         self.restore_jit_reentry_caller(prev_reentry);
+        if compiled.used_opt() {
+            self.stats.opt_runs += 1;
+        } else if !is_unopt_osr {
+            self.stats.legacy_tier2_runs += 1;
+        }
         let outcome = compiled.execute_raw(ctx_ptr);
         let (
             ctx_fuel,
@@ -7632,6 +7698,18 @@ impl Vm {
                     self.stats.native_jit_compilations += 1;
                     if optimize {
                         self.stats.jit_tier2_compiles += 1;
+                        let compile_us = elapsed_ns / 1_000;
+                        if new_fn.used_opt() {
+                            self.stats.opt_compiles += 1;
+                            self.stats.opt_compile_us =
+                                self.stats.opt_compile_us.saturating_add(compile_us);
+                        } else {
+                            self.stats.legacy_tier2_compiles += 1;
+                            self.stats.legacy_tier2_compile_us = self
+                                .stats
+                                .legacy_tier2_compile_us
+                                .saturating_add(compile_us);
+                        }
                     } else {
                         self.stats.jit_tier1_compiles += 1;
                     }
@@ -8345,7 +8423,7 @@ impl Vm {
                 (
                     ctx.fuel,
                     ctx.ic_hits,
-                    ctx.deopt_site_id,
+                    std::mem::replace(&mut ctx.deopt_site_id, u32::MAX),
                     ctx.baseline_osr_budget,
                     ctx.pending_error.take(),
                 )
@@ -9320,10 +9398,16 @@ impl Vm {
         fast.ctx.ic_hits = 0;
         fast.ctx.pending_error = None;
 
+        let used_opt = fast.compiled.used_opt();
         let outcome = fast.compiled.execute(&mut fast.ctx);
         self.fuel = fast.ctx.fuel;
         self.stats.ic_hits += fast.ctx.ic_hits;
         self.stats.native_jit_executions += 1;
+        if used_opt {
+            self.stats.opt_runs += 1;
+        } else {
+            self.stats.legacy_tier2_runs += 1;
+        }
 
         match outcome {
             crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
