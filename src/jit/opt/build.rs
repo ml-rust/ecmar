@@ -2016,7 +2016,14 @@ pub fn build_graph_with_lookup<'a>(
                             Facts::unknown(),
                         );
                     } else {
-                        let poly_entries = collect_poly_set_entries(proto, ic_idx);
+                        let has_transitions = proto
+                            .ic_slot(ic_idx as usize)
+                            .is_some_and(|ic| ic.transition_entry().is_some());
+                        let poly_entries = if has_transitions {
+                            Vec::new()
+                        } else {
+                            collect_poly_set_entries(proto, ic_idx)
+                        };
                         let op = if !poly_entries.is_empty() {
                             Op::SetPropPoly {
                                 obj: obj_v,
