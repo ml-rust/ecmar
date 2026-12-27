@@ -625,6 +625,10 @@ pub struct JitHelpers {
     pub array_new_dense: extern "C" fn(*mut JitContext, u32) -> u64,
     /// Returns `1` if `arr_bits` is an ordinary Array with intact default species and clean prototype.
     pub array_species_ok: extern "C" fn(*mut JitContext, u64) -> u32,
+    /// Allocates an empty `Map` (`new Map()`).
+    pub new_map_0: extern "C" fn(*mut JitContext) -> u64,
+    /// Fast path + full spec fallback for 1-arg `new Array(len)`.
+    pub new_array_1: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Verifies a JIT/Baseline property IC hit against the uncached lookup.
     #[cfg(feature = "ic-check")]
     pub ic_check_prop_hit: extern "C" fn(*mut JitContext, u64, u32, u32, u32, u64, u32),
@@ -738,6 +742,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     string_ctor_1: jit_string_ctor_1,
     array_new_dense: jit_array_new_dense,
     array_species_ok: jit_array_species_ok,
+    new_map_0: jit_new_map_0,
+    new_array_1: jit_new_array_1,
     #[cfg(feature = "ic-check")]
     ic_check_prop_hit: jit_ic_check_prop_hit,
     #[cfg(feature = "ic-check")]
@@ -6628,6 +6634,54 @@ pub(crate) extern "C" fn jit_array_species_ok(ctx: *mut JitContext, arr_bits: u6
     // SAFETY: the JIT never holds a Rust reference to `Vm` across a helper call.
     let vm = unsafe { &*vm_ptr };
     u32::from(array_species_ok_inner(vm, arr_bits))
+}
+
+/// Allocates an empty `Map` (`new Map()`).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_new_map_0(ctx: *mut JitContext) -> u64 {
+    record_rt_call_ctx(ctx, "jit_new_map_0");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        if vm.needs_gc_safepoint() {
+            vm.gc_safepoint()?;
+        }
+        let h = vm
+            .heap
+            .alloc(crate::heap::HeapObject::Map(Box::default()))?;
+        Ok(JsValue::from_handle(h).to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for 1-arg `new Array(len)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_new_array_1(ctx: *mut JitContext, len_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_new_array_1");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let arg = JsValue::from_bits(len_bits);
+        if let Some(n) = arg.as_int()
+            && (0..=65536).contains(&n)
+        {
+            if vm.needs_gc_safepoint() {
+                vm.gc_safepoint()?;
+            }
+            let len = n as usize;
+            vm.heap.check_budget(len.saturating_mul(8))?;
+            let h = vm.heap.alloc_array(vec![JsValue::empty(); len])?;
+            return Ok(JsValue::from_handle(h).to_bits());
+        }
+        let ctor_bits = vm.cur_realm.builtin_fn_bits[crate::ic::BuiltinId::ArrayCtor.index()];
+        let ctor = if ctor_bits != 0 {
+            JsValue::from_bits(ctor_bits)
+        } else {
+            vm.cur_realm
+                .globals
+                .get("Array")
+                .copied()
+                .unwrap_or(JsValue::undefined())
+        };
+        Ok(vm.exec_new(ctor, &[arg])?.to_bits())
+    })
 }
 
 #[cfg(all(test, feature = "jit"))]

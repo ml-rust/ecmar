@@ -1936,6 +1936,15 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         prototype: proto,
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(map_ctor_id))?);
+    {
+        let bits = ctor.to_bits();
+        let idx = crate::ic::BuiltinId::MapCtor.index();
+        vm.cur_realm.builtin_fn_bits[idx] = bits;
+        #[cfg(feature = "jit")]
+        if let Some(ctx) = vm.jit_ctx.as_deref_mut() {
+            ctx.builtin_fn_bits[idx] = bits;
+        }
+    }
     set_fn_meta(vm, ctor, "Map", 0)?;
     if let Some(ctor_h) = ctor.as_handle() {
         let bag = vm.resolve_prop_target(ctor_h)?;

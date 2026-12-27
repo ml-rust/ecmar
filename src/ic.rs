@@ -1209,10 +1209,14 @@ pub enum BuiltinId {
     StringCtor,
     /// `parseInt`
     ParseInt,
+    /// `Map` constructor
+    MapCtor,
+    /// `Array` constructor
+    ArrayCtor,
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 35;
+pub const BUILTIN_ID_COUNT: usize = 37;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.

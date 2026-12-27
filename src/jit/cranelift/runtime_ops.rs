@@ -1959,13 +1959,84 @@ fn emit_construct(
     builder.set_cold_block(slow_blk);
     let done_blk = builder.create_block();
 
+    // Fast path 0: direct built-in `new Map()` and `new Array(x)`.
+    if argc == 0 {
+        let map_blk = builder.create_block();
+        let next_blk = builder.create_block();
+        let b_off = (offset_of!(JitContext, builtin_fn_bits)
+            + crate::ic::BuiltinId::MapCtor.index() * 8) as i32;
+        let expected_bits =
+            builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), state.ctx_ptr, b_off);
+        let nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_bits, 0);
+        let eq = builder.ins().icmp(IntCC::Equal, callee_v, expected_bits);
+        let is_map = builder.ins().band(nonzero, eq);
+        builder.ins().brif(is_map, map_blk, &[], next_blk, &[]);
+
+        builder.switch_to_block(map_blk);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_map_0));
+        let call_inst =
+            builder
+                .ins()
+                .call_indirect(state.sigs.new_object, fn_ptr, &[state.ctx_ptr]);
+        let ret = *builder.inst_results(call_inst).first()?;
+        state.reload_fuel(builder);
+        state.reload_fast_meta(builder);
+        state.check_helper_error_flushed(builder, pc + 1);
+        builder.def_var(state.tmp_i64, ret);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(next_blk);
+    } else if argc == 1 {
+        let arr_blk = builder.create_block();
+        let next_blk = builder.create_block();
+        let b_off = (offset_of!(JitContext, builtin_fn_bits)
+            + crate::ic::BuiltinId::ArrayCtor.index() * 8) as i32;
+        let expected_bits =
+            builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), state.ctx_ptr, b_off);
+        let nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_bits, 0);
+        let eq = builder.ins().icmp(IntCC::Equal, callee_v, expected_bits);
+        let is_arr = builder.ins().band(nonzero, eq);
+        builder.ins().brif(is_arr, arr_blk, &[], next_blk, &[]);
+
+        builder.switch_to_block(arr_blk);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        state.flush_fuel(builder);
+        let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_array_1));
+        let call_inst = builder.ins().call_indirect(
+            state.sigs.typeof_val,
+            fn_ptr,
+            &[state.ctx_ptr, arg_vals[0]],
+        );
+        let ret = *builder.inst_results(call_inst).first()?;
+        state.reload_fuel(builder);
+        state.reload_fast_meta(builder);
+        state.check_helper_error_flushed(builder, pc + 1);
+        builder.def_var(state.tmp_i64, ret);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(next_blk);
+    }
+
     // Fast path: monomorphic `ConstructIc` hit with inline nursery allocation.
     let ic_opt = state
         .proto
         .construct_ic(pc)
         .filter(|ic| ic.has_proto_target())
         .cloned();
-    if let Some(ic) = ic_opt.as_ref()
+    // Prefer Fast Path 2 (callee_bits + ValidityCell) when available because it
+    // handles ES6 class constructors (which have `props_bag_idx != 0`) as well
+    // as plain functions, and still inline-allocates via `emit_inline_object_with_proto`.
+    let has_valid_cell_ic = ic_opt
+        .as_ref()
+        .is_some_and(|ic| ic.is_valid() && ic.prototype_idx() != 0 && ic.cell.is_some());
+    if !has_valid_cell_ic
+        && let Some(ic) = ic_opt.as_ref()
         && !ic.is_derived
         && usize::from(ic.learned_slot_cap) <= INLINE_PROP_SLOTS
     {
