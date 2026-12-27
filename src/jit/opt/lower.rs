@@ -254,6 +254,18 @@ pub fn lower_to_cranelift(
             .push(cranelift_codegen::ir::AbiParam::new(types::I64));
         builder.import_signature(sig)
     };
+    let get_global_3_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        builder.import_signature(sig)
+    };
     let str_eq_sig = {
         let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
         sig.params
@@ -569,6 +581,7 @@ pub fn lower_to_cranelift(
         float_mod_sig,
         barrier_cell_sig,
         get_global_sig,
+        get_global_3_sig,
         str_eq_sig,
         bigint_binop_sig,
         array_species_ok_sig,
@@ -725,6 +738,7 @@ struct LowerState<'a> {
     float_mod_sig: SigRef,
     barrier_cell_sig: SigRef,
     get_global_sig: SigRef,
+    get_global_3_sig: SigRef,
     str_eq_sig: SigRef,
     bigint_binop_sig: SigRef,
     array_species_ok_sig: SigRef,
@@ -3128,12 +3142,7 @@ impl<'a> LowerState<'a> {
                 };
                 if *op == BitOp::UShr {
                     match result_repr {
-                        Repr::U32 => self.set_val(id, res, Repr::U32),
-                        Repr::I32 => {
-                            let is_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
-                            self.emit_deopt_if(builder, is_neg, *frame);
-                            self.set_val(id, res, Repr::I32);
-                        }
+                        Repr::U32 | Repr::I32 => self.set_val(id, res, Repr::U32),
                         Repr::Boxed => {
                             let is_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
                             let as_i = self.box_i32(builder, res);
@@ -3627,7 +3636,7 @@ impl<'a> LowerState<'a> {
                         }
                     }
                 };
-                let out_repr = if *op == BitOp::UShr && result_repr == Repr::U32 {
+                let out_repr = if *op == BitOp::UShr {
                     Repr::U32
                 } else {
                     Repr::I32
@@ -4263,10 +4272,12 @@ impl<'a> LowerState<'a> {
                     offset_of!(JitHelpers, get_global) as i32,
                 );
                 let ni_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
-                let gg_call =
-                    builder
-                        .ins()
-                        .call_indirect(self.get_global_sig, gg_fn, &[self.ctx_ptr, ni_v]);
+                let allow_v = builder.ins().iconst(types::I32, 0);
+                let gg_call = builder.ins().call_indirect(
+                    self.get_global_3_sig,
+                    gg_fn,
+                    &[self.ctx_ptr, ni_v, allow_v],
+                );
                 let gg_val = builder.inst_results(gg_call)[0];
                 let new_fuel = builder.ins().load(
                     types::I64,

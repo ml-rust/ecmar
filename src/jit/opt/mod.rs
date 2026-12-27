@@ -2233,6 +2233,14 @@ pub enum OptRefusalReason {
     LowerFailed,
 }
 
+/// Output tuple returned by [`try_build_ir`]: deopt sites, embedded proto IDs, and pinned
+/// prototype validity guards.
+pub type OptBuildOutput = (
+    Vec<crate::jit::cranelift::DeoptSite>,
+    Vec<u32>,
+    Vec<crate::vm::ValidityCellGuard>,
+);
+
 /// Attempts to compile `proto` through the typed SSA optimiser pipeline (`build` →
 /// `optimize` → `lower_to_cranelift`).
 #[allow(clippy::too_many_arguments)]
@@ -2246,18 +2254,31 @@ pub fn try_build_ir<'a>(
     call_conv: cranelift_codegen::isa::CallConv,
     has_fuel_limit: bool,
     lookup_callee: &dyn Fn(u32) -> Option<crate::jit::cranelift::ProtoView<'a>>,
-) -> Result<
-    (
-        Vec<crate::jit::cranelift::DeoptSite>,
-        Vec<crate::vm::ValidityCellGuard>,
-    ),
-    OptRefusalReason,
-> {
+) -> Result<OptBuildOutput, OptRefusalReason> {
     let deopted_set: HashSet<u32> = deopted.iter().copied().collect();
     let mut graph =
         build::build_graph_with_lookup(proto_id, proto, deopted_set, osr_entry, lookup_callee)?;
     optimize(&mut graph);
+    let mut embedded_proto_ids = Vec::new();
+    crate::jit::record_embedded_proto_id(&mut embedded_proto_ids, graph.proto_id);
+    for fs in &graph.frames {
+        crate::jit::record_embedded_proto_id(&mut embedded_proto_ids, fs.proto_id);
+    }
+    for blk in &graph.blocks {
+        for inst in &blk.insts {
+            match inst.op {
+                Op::Call {
+                    expected_proto: Some(pid),
+                    ..
+                }
+                | Op::CheckCallee { proto_id: pid, .. } => {
+                    crate::jit::record_embedded_proto_id(&mut embedded_proto_ids, pid);
+                }
+                _ => {}
+            }
+        }
+    }
     let sites = lower::lower_to_cranelift(builder, &graph, ptr_ty, call_conv, has_fuel_limit)
         .ok_or(OptRefusalReason::LowerFailed)?;
-    Ok((sites, graph.validity_cells))
+    Ok((sites, embedded_proto_ids, graph.validity_cells))
 }

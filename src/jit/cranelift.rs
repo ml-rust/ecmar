@@ -905,7 +905,7 @@ impl JitCompiler {
                 res
             };
             match opt_sites {
-                Ok((deopt_sites, validity_cells)) => {
+                Ok((deopt_sites, embedded_proto_ids, validity_cells)) => {
                     let ir_insts = self.ctx.func.dfg.num_insts();
                     let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
                     let code_bytes = match self.ctx.compile(isa, &mut trap_sink) {
@@ -917,11 +917,6 @@ impl JitCompiler {
                             self.shrink_buffers();
                         }
                         self.last_inline_stats.used_opt = true;
-                        let mut embedded_proto_ids = Vec::new();
-                        crate::jit::record_embedded_proto_id(
-                            &mut embedded_proto_ids,
-                            caller_proto_id,
-                        );
                         return Some((code_bytes, deopt_sites, embedded_proto_ids, validity_cells));
                     }
                     self.last_inline_stats.opt_refusal =

@@ -364,7 +364,7 @@ fn lookup_mono_js_callee<'a>(
         return None;
     };
     let view = lookup_callee(proto_id)?;
-    if supports_inline_callee(view.proto, depth + 1, lookup_callee) {
+    if !view.proto.is_class_ctor && supports_inline_callee(view.proto, depth + 1, lookup_callee) {
         Some((proto_id, view))
     } else {
         None
@@ -443,6 +443,7 @@ fn match_array_cb_sites<'a>(
         let init_reg = match (kind, argc) {
             (ArrayCbKind::Reduce, 2) => Some(base + 1),
             (ArrayCbKind::Reduce, _) => continue,
+            (_, 2) => continue,
             _ => None,
         };
         if let Some(cb_view) = lookup_callee(cb_proto_id)
@@ -959,7 +960,9 @@ pub fn build_graph_with_lookup<'a>(
 
     let cb_sites =
         if osr_entry.is_none() && basic_ok && (proto.call_flags & CALL_FLAG_HAS_TRY_OR_WITH) == 0 {
-            match_array_cb_sites(proto, lookup_callee)
+            let mut sites = match_array_cb_sites(proto, lookup_callee);
+            sites.retain(|s| !deopted_pcs.contains(&s.call_pc));
+            sites
         } else {
             Vec::new()
         };
@@ -1275,8 +1278,11 @@ pub fn build_graph_with_lookup<'a>(
 
         for pc in start..end {
             let op = code[pc as usize];
-            // Skip `MakeClosure` when it only feeds a matched array-callback site.
-            if cb_sites.iter().any(|s| s.cb_pc == pc) {
+            // Skip `MakeClosure` only when scalarizing its context slot (so the
+            // closure would reference a skipped `PushContext`); otherwise keep it
+            // live in `cur_regs` so deopts from `emit_array_cb_loop` pass the real
+            // callback to `CallMethod`.
+            if scalar_ctx_slots_count.is_some() && cb_sites.iter().any(|s| s.cb_pc == pc) {
                 continue;
             }
             // Load `arr.<forEach|reduce|map|filter>` via `Op::GetProp` so `CheckArrayMethod`
