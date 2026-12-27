@@ -176,6 +176,7 @@ fn sum_param_array_loop_at_most_12_insns() {
     "#;
     let cfg = ecmar::VmConfig {
         sync_jit: true,
+        sync_tier2_budget_ns_per_sec: u64::MAX,
         baseline_threshold: u32::MAX,
         hot_threshold: 8,
         fuel: u64::MAX,
