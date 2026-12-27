@@ -17,6 +17,7 @@ mod number;
 pub(crate) mod object_math;
 mod proxy;
 pub(crate) mod regexp_fast;
+mod shadow_realm;
 pub(crate) mod string;
 mod temporal;
 mod typed_array;
@@ -69,6 +70,7 @@ pub(crate) use proxy::{
     proxy_prevent_extensions, proxy_set, proxy_set_with_handle, reflect_get_value,
     reflect_set_value,
 };
+pub(crate) use shadow_realm::call_wrapped;
 #[cfg(feature = "jit")]
 pub(crate) use string::{lookup_symbol_replace, str_replace_plain};
 #[cfg(feature = "jit")]

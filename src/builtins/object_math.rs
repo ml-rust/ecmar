@@ -1077,21 +1077,20 @@ pub(crate) fn fn_apply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     vm.call_value(this, this_arg, &arg_list)
 }
 
-fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    check_fn_receiver(this)?;
-    let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let target_proto = this.as_handle().and_then(|th| get_proto_handle(vm, th));
-    let bound_args = if args.len() > 1 {
-        args[1..].to_vec()
-    } else {
-        Vec::new()
-    };
-    let bound_arg_count = bound_args.len() as f64;
+/// Reads the `length` and `name` that a function forwarding to `target` gets
+/// (`CopyNameAndLength`).
+pub(super) fn name_and_length(
+    vm: &mut Vm,
+    target: JsValue,
+    arg_count: usize,
+) -> EcmaResult<(f64, String)> {
     let mut len = 0.0_f64;
     let len_key = vm.heap.alloc_string("length")?;
-    let target_has_length = has_own_impl(vm, this, len_key)?.as_bool().unwrap_or(false);
+    let target_has_length = has_own_impl(vm, target, len_key)?
+        .as_bool()
+        .unwrap_or(false);
     if target_has_length {
-        let target_len = vm.get_property(this, "length")?;
+        let target_len = vm.get_property(target, "length")?;
         if target_len.is_number() {
             let n = target_len.as_number().unwrap_or(0.0);
             if n.is_infinite() && n.is_sign_positive() {
@@ -1100,11 +1099,11 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
                 len = 0.0;
             } else if !n.is_nan() {
                 let int_len = n.trunc();
-                len = (int_len - bound_arg_count).max(0.0);
+                len = (int_len - arg_count as f64).max(0.0);
             }
         }
     }
-    let target_name_val = vm.get_property(this, "name")?;
+    let target_name_val = vm.get_property(target, "name")?;
     let target_name = if target_name_val
         .as_handle()
         .is_some_and(|h| h.kind() == HeapKind::String)
@@ -1113,21 +1112,25 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     } else {
         String::new()
     };
-    let bound_name = format!("bound {target_name}");
-    let id = vm.alloc_native(crate::vm::NativeCallable::Bound {
-        target: this,
-        this_arg,
-        bound_args,
-    })?;
-    let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
-    if let Some(proto) = target_proto {
+    Ok((len, target_name))
+}
+
+/// Sets the prototype, `length` and `name` of the new forwarding native with id `id`.
+pub(super) fn init_forwarder(
+    vm: &mut Vm,
+    id: crate::heap::NativeFnId,
+    proto: Option<Handle>,
+    len: f64,
+    name: String,
+) -> EcmaResult<()> {
+    if let Some(proto) = proto {
         vm.native_protos.insert(id.0, proto);
         vm.mark_native_proto_dirty(id.0);
         vm.native_null_protos.remove(&id.0);
     } else {
         vm.native_null_protos.insert(id.0);
     }
-    // Brand-new bound function has never been exposed to JS, so no IC can cache a
+    // Brand-new forwarding function has never been exposed to JS, so no IC can cache a
     // prototype lookup on it; allocate its prop bag without invalidating prototype cells.
     let bag = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     vm.native_props.insert(id.0, bag);
@@ -1140,10 +1143,31 @@ fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
         meta_desc,
         &mut vm.shapes,
     )?;
-    let name_val = vm.heap.alloc_string(bound_name)?;
+    let name_val = vm.heap.alloc_string(name)?;
     let _ = vm
         .heap
         .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
+    Ok(())
+}
+
+fn fn_bind(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_fn_receiver(this)?;
+    let this_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let target_proto = this.as_handle().and_then(|th| get_proto_handle(vm, th));
+    let bound_args = if args.len() > 1 {
+        args[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let (len, target_name) = name_and_length(vm, this, bound_args.len())?;
+    let bound_name = format!("bound {target_name}");
+    let id = vm.alloc_native(crate::vm::NativeCallable::Bound {
+        target: this,
+        this_arg,
+        bound_args,
+    })?;
+    let h = vm.heap.alloc(HeapObject::NativeFn(id))?;
+    init_forwarder(vm, id, target_proto, len, bound_name)?;
     Ok(JsValue::from_handle(h))
 }
 
@@ -5464,7 +5488,7 @@ fn obj_has_own(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     has_own_impl(vm, target, key_val)
 }
 
-fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<JsValue> {
+pub(super) fn has_own_impl(vm: &mut Vm, target: JsValue, key_val: JsValue) -> EcmaResult<JsValue> {
     if target.is_nullish() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
@@ -5498,6 +5522,12 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
             let desc = vm.host_collection_own_descriptor_checked(h, key_str)?;
             return Ok(JsValue::from_bool(desc.is_some()));
         }
+    }
+    if Some(h) == vm.cur_realm.global_this.as_handle()
+        && vm.cur_realm.lazy_builtins != crate::vm::realm_state::LAZY_ALL
+    {
+        let key_buf = vm.copy_primitive_property_key_small(prim_key);
+        vm.ensure_lazy_global(key_buf.as_str())?;
     }
     let prim_str_handle = prim_key
         .as_handle()

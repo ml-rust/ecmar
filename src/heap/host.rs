@@ -268,6 +268,9 @@ fn visit_native_fn<V: CellEdgeVisitor>(
                 visit_js_value(visitor, EdgeDesc::NativeTable("bound_arg"), v);
             }
         }
+        Some(crate::vm::NativeCallable::Wrapped { target }) => {
+            visit_js_value(visitor, EdgeDesc::NativeTable("wrapped_target"), *target);
+        }
         Some(
             crate::vm::NativeCallable::PromiseResolve { promise, .. }
             | crate::vm::NativeCallable::PromiseReject { promise, .. },

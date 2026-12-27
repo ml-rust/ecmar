@@ -562,6 +562,9 @@ impl Vm {
                 return res;
             }
         }
+        if let Some(&NativeCallable::Wrapped { target }) = self.natives.get(id) {
+            return crate::builtins::call_wrapped(self, callee_realm, target, this_val, args);
+        }
         // Temporarily swap out non-Rc callable to satisfy borrow checker with zero unsafe.
         let Some(slot) = self.natives.get_mut(id) else {
             return Err(EcmaError::TypeError("Unknown native function".into()));
@@ -587,7 +590,10 @@ impl Vm {
             NativeCallable::HostWithData(f) => f(self, callee_handle, this_val, args),
             NativeCallable::HostMethodFast { f, .. } => f(self, this_val, args),
             NativeCallable::HostGetterFast { f, .. } => f(self, this_val, args),
-            NativeCallable::Dead => Err(EcmaError::TypeError("Unknown native function".into())),
+            // Wrapped functions are handled above.
+            NativeCallable::Wrapped { .. } | NativeCallable::Dead => {
+                Err(EcmaError::TypeError("Unknown native function".into()))
+            }
             NativeCallable::HostCtor { ctor, prototype } => {
                 let root_mark = self.save_roots();
                 self.push_root(JsValue::from_handle(*prototype));

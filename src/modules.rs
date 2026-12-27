@@ -121,6 +121,11 @@ impl PendingModuleState {
         )
     }
 
+    /// Returns `true` while any `import()` waits for a module to load.
+    pub(crate) fn has_waiters(&self) -> bool {
+        !self.waiters.is_empty()
+    }
+
     fn alloc_waiter_id(&mut self) -> u64 {
         let id = self.next_waiter_id;
         self.next_waiter_id = self.next_waiter_id.wrapping_add(1);

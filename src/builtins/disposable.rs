@@ -74,7 +74,7 @@ fn well_known_symbol_key(vm: &mut Vm, name: &str) -> Option<String> {
         .then(|| vm.to_property_key(sym).into_owned())
 }
 
-fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
+pub(super) fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaResult<()> {
     let Some(h) = fn_val.as_handle() else {
         return Ok(());
     };
@@ -94,7 +94,7 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
     Ok(())
 }
 
-fn set_to_string_tag(vm: &mut Vm, proto: Handle, tag: &str) -> EcmaResult<()> {
+pub(super) fn set_to_string_tag(vm: &mut Vm, proto: Handle, tag: &str) -> EcmaResult<()> {
     if let Some(key) = well_known_symbol_key(vm, "toStringTag") {
         let tag_val = vm.heap.alloc_string(tag)?;
         let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
@@ -135,7 +135,7 @@ fn attach_method(
     Ok(fn_val)
 }
 
-fn attach_proto_and_ctor(
+pub(super) fn attach_proto_and_ctor(
     vm: &mut Vm,
     ctor_handle: Handle,
     proto: Handle,

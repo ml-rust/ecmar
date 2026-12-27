@@ -1504,6 +1504,10 @@ pub(crate) enum NativeCallable {
         this_arg: JsValue,
         bound_args: Vec<JsValue>,
     },
+    /// Wrapped function exotic object of a `ShadowRealm` boundary.
+    Wrapped {
+        target: JsValue,
+    },
     /// Built-in Promise `resolve` function created by `new Promise(executor)`.
     PromiseResolve {
         promise: Handle,
@@ -2428,6 +2432,7 @@ impl Vm {
                 generation: 0,
                 state: None,
                 dropped: false,
+                script_owned: false,
                 data: None,
             }],
             current_realm: RealmId::ROOT,
@@ -3831,6 +3836,76 @@ impl Vm {
         }
     }
 
+    /// Evaluates `source` as an indirect `eval` in the current realm, reporting the
+    /// [`EvalPhase`] on failure. Compiled sources are cached, unlike those of direct `eval`.
+    pub(crate) fn eval_indirect_with_phase(
+        &mut self,
+        source: &str,
+    ) -> Result<JsValue, (EvalPhase, EcmaError)> {
+        self.pending_exception = None;
+        if let Some((entry_pid, decls, _proto_ids)) =
+            self.script_cache
+                .get_and_touch(ScriptCacheKind::IndirectEval, false, source)
+        {
+            self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+            if !decls.is_module && !decls.is_strict_eval {
+                self.predeclare_script_decls(&decls, false)
+                    .map_err(|e| (EvalPhase::Runtime, e))?;
+            }
+            return self
+                .run_script(entry_pid, source.as_bytes().contains(&b'`'))
+                .map_err(|e| (EvalPhase::Runtime, e));
+        }
+        self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
+        let mut program =
+            Parser::parse_direct_eval_source(source, false, false, false, false, false, &[], &[])
+                .map_err(|e| (EvalPhase::Parse, e))?;
+        let is_strict_eval = !program.is_module && Self::is_strict_script_body(&program.body);
+        if is_strict_eval {
+            Self::isolate_strict_eval_vars(&mut program);
+        } else if !program.is_module && Self::eval_needs_lexical_wrapper(&program.body) {
+            let mut split = 0usize;
+            while split < program.body.len()
+                && matches!(
+                    &program.body[split],
+                    crate::ast::Stmt::Expr(crate::ast::Expr::String(_))
+                )
+            {
+                split += 1;
+            }
+            let block_body = program.body.split_off(split);
+            program.body.push(crate::ast::Stmt::Block(block_body));
+        }
+        let (mut new_protos, entry_id) =
+            Compiler::compile_direct_eval(&program, None).map_err(|e| (EvalPhase::Parse, e))?;
+        let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
+        FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
+        let count = new_protos.len();
+        let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
+        let entry_pid = remap.map(entry_id);
+        let proto_ids = remap.into_proto_ids(count);
+        let decls = Self::extract_script_decl_meta(&program, is_strict_eval);
+        if self.script_cache_cap() > 0 {
+            self.script_cache.insert(
+                ScriptCacheKind::IndirectEval,
+                false,
+                source,
+                entry_pid,
+                proto_ids,
+                decls.clone(),
+            );
+            self.sync_script_cache_bytes();
+            self.evict_script_cache_over_cap();
+        }
+        if !decls.is_module && !decls.is_strict_eval {
+            self.predeclare_script_decls(&decls, false)
+                .map_err(|e| (EvalPhase::Runtime, e))?;
+        }
+        let res = self.run_script(entry_pid, source.as_bytes().contains(&b'`'));
+        self.evict_script_cache_over_cap();
+        res.map_err(|e| (EvalPhase::Runtime, e))
+    }
+
     /// Parses, compiles, and evaluates an ECMAScript script source string for `eval`,
     /// using the caller's context when the call is a direct `eval`.
     pub(crate) fn eval_source_with_strict(
@@ -3838,72 +3913,8 @@ impl Vm {
         source: &str,
         direct: Option<DirectEvalCtx>,
     ) -> EcmaResult<JsValue> {
-        // Indirect eval (`direct.is_none()`) is cached; direct eval is never cached.
         if direct.is_none() {
-            self.pending_exception = None;
-            if let Some((entry_pid, decls, _proto_ids)) =
-                self.script_cache
-                    .get_and_touch(ScriptCacheKind::IndirectEval, false, source)
-            {
-                self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
-                if !decls.is_module && !decls.is_strict_eval {
-                    self.predeclare_script_decls(&decls, false)?;
-                }
-                return self.run_script(entry_pid, source.as_bytes().contains(&b'`'));
-            }
-            self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
-            let mut program = Parser::parse_direct_eval_source(
-                source,
-                false,
-                false,
-                false,
-                false,
-                false,
-                &[],
-                &[],
-            )?;
-            let is_strict_eval = !program.is_module && Self::is_strict_script_body(&program.body);
-            if is_strict_eval {
-                Self::isolate_strict_eval_vars(&mut program);
-            } else if !program.is_module && Self::eval_needs_lexical_wrapper(&program.body) {
-                let mut split = 0usize;
-                while split < program.body.len()
-                    && matches!(
-                        &program.body[split],
-                        crate::ast::Stmt::Expr(crate::ast::Expr::String(_))
-                    )
-                {
-                    split += 1;
-                }
-                let block_body = program.body.split_off(split);
-                program.body.push(crate::ast::Stmt::Block(block_body));
-            }
-            let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, None)?;
-            let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
-            FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
-            let count = new_protos.len();
-            let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
-            let entry_pid = remap.map(entry_id);
-            let proto_ids = remap.into_proto_ids(count);
-            let decls = Self::extract_script_decl_meta(&program, is_strict_eval);
-            if self.script_cache_cap() > 0 {
-                self.script_cache.insert(
-                    ScriptCacheKind::IndirectEval,
-                    false,
-                    source,
-                    entry_pid,
-                    proto_ids,
-                    decls.clone(),
-                );
-                self.sync_script_cache_bytes();
-                self.evict_script_cache_over_cap();
-            }
-            if !decls.is_module && !decls.is_strict_eval {
-                self.predeclare_script_decls(&decls, false)?;
-            }
-            let res = self.run_script(entry_pid, source.as_bytes().contains(&b'`'));
-            self.evict_script_cache_over_cap();
-            return res;
+            return self.eval_indirect_with_phase(source).map_err(|(_, e)| e);
         }
         let strict = direct.as_ref().is_some_and(|c| c.strict);
         let strict_source;
@@ -4428,7 +4439,7 @@ impl Vm {
         ));
         let cur_idx = self.current_realm.index as usize;
         let reuse = self.realms.iter().enumerate().find_map(|(idx, slot)| {
-            if idx != cur_idx && slot.state.is_none() && slot.dropped {
+            if idx != cur_idx && slot.state.is_none() && slot.is_collectable() {
                 Some(idx)
             } else {
                 None
@@ -4438,6 +4449,7 @@ impl Vm {
             let slot = &mut self.realms[idx];
             slot.generation = slot.generation.wrapping_add(1);
             slot.dropped = false;
+            slot.script_owned = false;
             slot.data = None;
             slot.state = Some(new_state);
             if let Some(table) = self.global_lex_tables.get_mut(idx) {
@@ -4454,6 +4466,7 @@ impl Vm {
                 generation: 0,
                 state: Some(new_state),
                 dropped: false,
+                script_owned: false,
                 data: None,
             });
             RealmId {
@@ -4484,6 +4497,23 @@ impl Vm {
             return Err(e);
         }
         Ok(new_id)
+    }
+
+    /// Creates a realm owned by a script object, which lives until nothing refers to it.
+    pub(crate) fn create_script_realm(&mut self) -> EcmaResult<RealmId> {
+        let id = self.create_realm()?;
+        if let Some(slot) = self.realms.get_mut(id.index as usize) {
+            slot.script_owned = true;
+        }
+        Ok(id)
+    }
+
+    /// Returns `true` if `id` was created by [`Self::create_script_realm`].
+    #[inline]
+    pub(crate) fn is_script_realm(&self, id: RealmId) -> bool {
+        self.realms
+            .get(id.index as usize)
+            .is_some_and(|slot| slot.generation == id.generation && slot.script_owned)
     }
 
     /// Detaches and schedules reclamation of `id`. Returns `false` if invalid, active, or root.
@@ -6011,6 +6041,7 @@ impl Vm {
             b'S' => match name {
                 "SuppressedError" => LAZY_DISPOSABLE,
                 "SharedArrayBuffer" => LAZY_TYPED_ARRAY,
+                "ShadowRealm" => LAZY_SHADOW_REALM,
                 _ => 0,
             },
             b'W' => match name {
@@ -6103,6 +6134,7 @@ impl Vm {
             LAZY_TYPED_ARRAY,
             LAZY_PROXY,
             LAZY_DATE,
+            LAZY_SHADOW_REALM,
         ] {
             if (missing & bit) != 0 {
                 res = crate::builtins::install::install_lazy_group(self, bit);
@@ -8295,7 +8327,7 @@ impl Vm {
     ) {
         self.cur_realm.trace_roots(&mut f);
         for slot in &self.realms {
-            if (include_proto_caches || !slot.dropped)
+            if (include_proto_caches || !slot.is_collectable())
                 && let Some(state) = &slot.state
             {
                 state.trace_roots(&mut f);
@@ -8304,7 +8336,7 @@ impl Vm {
         for (idx, table) in self.global_lex_tables.iter().enumerate() {
             let live = idx == self.current_realm.index as usize
                 || self.realms.get(idx).is_some_and(|slot| {
-                    (include_proto_caches || !slot.dropped) && slot.state.is_some()
+                    (include_proto_caches || !slot.is_collectable()) && slot.state.is_some()
                 });
             if !live {
                 continue;
@@ -10803,6 +10835,7 @@ impl Vm {
                 _ => "BuiltinCtor".to_owned(),
             },
             Some(NativeCallable::Bound { .. }) => "Bound".to_owned(),
+            Some(NativeCallable::Wrapped { .. }) => "Wrapped".to_owned(),
             Some(NativeCallable::PromiseResolve { .. }) => "PromiseResolve".to_owned(),
             Some(NativeCallable::PromiseReject { .. }) => "PromiseReject".to_owned(),
             Some(NativeCallable::PromiseAllFulfill { .. }) => "PromiseAllFulfill".to_owned(),
@@ -10875,7 +10908,9 @@ impl Vm {
         let native_realms = &self.native_realms;
         let private_bags = &self.private_bags;
         let microtasks = &self.microtasks;
-        let has_dropped_realms = realms.iter().any(|s| s.dropped && s.state.is_some());
+        let has_dropped_realms = realms
+            .iter()
+            .any(|s| s.is_collectable() && s.state.is_some());
         let native_tables = crate::heap::NativeGcTables {
             natives: &self.natives,
             native_props: &self.native_props,
@@ -10922,7 +10957,7 @@ impl Vm {
                         && !*flag
                         && let Some(slot) = realms.get(idx)
                         && slot.generation == rid.generation
-                        && slot.dropped
+                        && slot.is_collectable()
                         && let Some(state) = slot.state.as_deref()
                     {
                         *flag = true;
@@ -10981,12 +11016,13 @@ impl Vm {
                         mark_dropped_realm(rid, worklist);
                     }
                     for (idx, slot) in realms.iter().enumerate() {
-                        if slot.dropped
+                        if slot.is_collectable()
                             && let Some(state) = slot.state.as_deref()
-                            && state
-                                .global_this
-                                .as_handle()
-                                .is_some_and(|h| weak.is_live(h.index()))
+                            && (state.pending_modules.has_waiters()
+                                || state
+                                    .global_this
+                                    .as_handle()
+                                    .is_some_and(|h| weak.is_live(h.index())))
                         {
                             mark_dropped_realm(
                                 RealmId {
@@ -11048,7 +11084,7 @@ impl Vm {
             let cur_idx = self.current_realm.index as usize;
             for (idx, slot) in self.realms.iter_mut().enumerate() {
                 if idx != cur_idx
-                    && slot.dropped
+                    && slot.is_collectable()
                     && slot.state.is_some()
                     && !live_dropped_realms.get(idx).copied().unwrap_or(false)
                 {
