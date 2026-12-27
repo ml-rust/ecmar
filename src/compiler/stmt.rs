@@ -1796,13 +1796,7 @@ impl Compiler {
                             cond: hit_reg,
                             target: 0,
                         });
-                        let ic_idx = c.cur_mut()?.add_ic()?;
-                        c.cur_mut()?.emit(OpCode::SetPropIc {
-                            obj: obj_reg,
-                            name_idx,
-                            val: tmp,
-                            ic_idx,
-                        });
+                        c.emit_with_set(obj_reg, name_idx, tmp, name)?;
                         let j_end = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
                         let miss_pc = c.cur()?.code.len() as u32;
                         c.cur_mut()?.patch_jump(j_miss, miss_pc);
@@ -1901,13 +1895,7 @@ impl Compiler {
                             cond: hit_reg,
                             target: 0,
                         });
-                        let ic_idx = c.cur_mut()?.add_ic()?;
-                        c.cur_mut()?.emit(OpCode::SetPropIc {
-                            obj: obj_reg,
-                            name_idx,
-                            val: tmp,
-                            ic_idx,
-                        });
+                        c.emit_with_set(obj_reg, name_idx, tmp, name)?;
                         let j_end = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
                         let miss_pc = c.cur()?.code.len() as u32;
                         c.cur_mut()?.patch_jump(j_miss, miss_pc);

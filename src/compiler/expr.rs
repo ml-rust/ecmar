@@ -367,13 +367,7 @@ impl Compiler {
                 cond: hit_reg,
                 target: 0,
             });
-            let ic_idx = self.cur_mut()?.add_ic()?;
-            self.cur_mut()?.emit(OpCode::GetPropIc {
-                dst,
-                obj: obj_reg,
-                name_idx,
-                ic_idx,
-            });
+            self.emit_with_get(dst, obj_reg, name_idx, name)?;
             let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
             let miss_pc = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_miss, miss_pc);
@@ -530,13 +524,7 @@ impl Compiler {
                 cond: hit_reg,
                 target: 0,
             });
-            let ic_idx = self.cur_mut()?.add_ic()?;
-            self.cur_mut()?.emit(OpCode::SetPropIc {
-                obj: obj_reg,
-                name_idx,
-                val: src,
-                ic_idx,
-            });
+            self.emit_with_set(obj_reg, name_idx, src, name)?;
             let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
             let miss_pc = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_miss, miss_pc);
@@ -1344,6 +1332,33 @@ impl Compiler {
                 });
                 Ok(())
             }
+            // The binding is resolved once, so a getter that deletes it does not move the write.
+            Expr::Ident(name) if self.should_check_with(name) => {
+                let hit_reg = self.alloc_temp()?;
+                let obj_reg = self.alloc_temp()?;
+                let name_idx = self.cur_mut()?.add_string_const(name)?;
+                self.cur_mut()?.emit(OpCode::HasWithProp {
+                    dst: hit_reg,
+                    name_idx,
+                    out_obj: obj_reg,
+                });
+                let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                    cond: hit_reg,
+                    target: 0,
+                });
+                self.emit_with_get(old, obj_reg, name_idx, name)?;
+                let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
+                self.emit_with_set(obj_reg, name_idx, updated, name)?;
+                let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+                let miss_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_miss, miss_pc);
+                self.emit_read_ident_lexical(name, old)?;
+                let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
+                self.emit_assign_ident_lexical(name, updated)?;
+                let end_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_end, end_pc);
+                Ok(())
+            }
             _ => {
                 self.compile_expr(target, old)?;
                 let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
@@ -1513,13 +1528,7 @@ impl Compiler {
                         cond: hit_reg,
                         target: 0,
                     });
-                    let ic_idx = self.cur_mut()?.add_ic()?;
-                    self.cur_mut()?.emit(OpCode::SetPropIc {
-                        obj: obj_reg,
-                        name_idx,
-                        val: dst,
-                        ic_idx,
-                    });
+                    self.emit_with_set(obj_reg, name_idx, dst, name)?;
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let miss_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_miss, miss_pc);
@@ -2333,47 +2342,21 @@ impl Compiler {
                     target: 0,
                 });
                 if is_logical {
-                    let get_ic = self.cur_mut()?.add_ic()?;
-                    self.cur_mut()?.emit(OpCode::GetPropIc {
-                        dst,
-                        obj: obj_reg,
-                        name_idx,
-                        ic_idx: get_ic,
-                    });
+                    self.emit_with_get(dst, obj_reg, name_idx, name)?;
                     if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
                         self.compile_expr_named(value, dst, name)?;
-                        self.emit_check_with_prop_still_exists(obj_reg, name_idx, name)?;
-                        let set_ic = self.cur_mut()?.add_ic()?;
-                        self.cur_mut()?.emit(OpCode::SetPropIc {
-                            obj: obj_reg,
-                            name_idx,
-                            val: dst,
-                            ic_idx: set_ic,
-                        });
+                        self.emit_with_set(obj_reg, name_idx, dst, name)?;
                         let end_hit = self.cur()?.code.len() as u32;
                         self.cur_mut()?.patch_jump(j_skip, end_hit);
                     }
                 } else {
                     let old = self.alloc_temp()?;
-                    let get_ic = self.cur_mut()?.add_ic()?;
-                    self.cur_mut()?.emit(OpCode::GetPropIc {
-                        dst: old,
-                        obj: obj_reg,
-                        name_idx,
-                        ic_idx: get_ic,
-                    });
+                    self.emit_with_get(old, obj_reg, name_idx, name)?;
                     let rhs = self.alloc_temp()?;
                     self.compile_expr(value, rhs)?;
                     let inst = Self::compound_assign_op(op, dst, old, rhs);
                     self.cur_mut()?.emit(inst);
-                    self.emit_check_with_prop_still_exists(obj_reg, name_idx, name)?;
-                    let set_ic = self.cur_mut()?.add_ic()?;
-                    self.cur_mut()?.emit(OpCode::SetPropIc {
-                        obj: obj_reg,
-                        name_idx,
-                        val: dst,
-                        ic_idx: set_ic,
-                    });
+                    self.emit_with_set(obj_reg, name_idx, dst, name)?;
                 }
                 let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let miss_pc = self.cur()?.code.len() as u32;
@@ -2656,37 +2639,95 @@ impl Compiler {
         self.emit_write_target(target, dst)
     }
 
-    /// ECMA-262 §9.1.1.2.5 (`SetMutableBinding` for Object Environment Records):
-    /// in strict mode, throw `ReferenceError` if a `with`-resolved property was
-    /// deleted before `PutValue`.
-    fn emit_check_with_prop_still_exists(
+    /// Reads `name` from the `with` object `obj_reg` that `HasWithProp` found.
+    ///
+    /// ECMA-262 §9.1.1.2.6 (`GetBindingValue` of Object Environment Records) checks again that
+    /// the property exists. A missing property is `undefined`, or a `ReferenceError` in strict
+    /// mode.
+    fn emit_with_get(
         &mut self,
+        dst: u16,
         obj_reg: u16,
         name_idx: u16,
         name: &str,
     ) -> EcmaResult<()> {
-        if !self.cur()?.is_strict {
-            return Ok(());
+        let is_strict = self.cur()?.is_strict;
+        let j_missing = self.with_saved_regs(|c| {
+            let exists_reg = c.alloc_temp()?;
+            c.emit_with_prop_exists(exists_reg, obj_reg, name_idx)?;
+            Ok(c.cur_mut()?.emit(OpCode::JumpIfFalse {
+                cond: exists_reg,
+                target: 0,
+            }))
+        })?;
+        let ic_idx = self.cur_mut()?.add_ic()?;
+        self.cur_mut()?.emit(OpCode::GetPropIc {
+            dst,
+            obj: obj_reg,
+            name_idx,
+            ic_idx,
+        });
+        let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
+        let missing_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_missing, missing_pc);
+        if is_strict {
+            self.emit_throw_ref_error(&format!("{name} is not defined"))?;
+        } else {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst });
         }
+        let end_pc = self.cur()?.code.len() as u32;
+        self.cur_mut()?.patch_jump(j_end, end_pc);
+        Ok(())
+    }
+
+    /// Writes `name` to the `with` object `obj_reg` that `HasWithProp` found.
+    ///
+    /// ECMA-262 §9.1.1.2.5 (`SetMutableBinding` of Object Environment Records) checks again that
+    /// the property exists. Strict mode throws a `ReferenceError` when it was deleted, sloppy
+    /// mode creates it again.
+    pub(super) fn emit_with_set(
+        &mut self,
+        obj_reg: u16,
+        name_idx: u16,
+        val: u16,
+        name: &str,
+    ) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let exists_reg = c.alloc_temp()?;
+            c.emit_with_prop_exists(exists_reg, obj_reg, name_idx)?;
+            if c.cur()?.is_strict {
+                let j_set = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: exists_reg,
+                    target: 0,
+                });
+                c.emit_throw_ref_error(&format!("{name} is not defined"))?;
+                let set_pc = c.cur()?.code.len() as u32;
+                c.cur_mut()?.patch_jump(j_set, set_pc);
+            }
+            let ic_idx = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::SetPropIc {
+                obj: obj_reg,
+                name_idx,
+                val,
+                ic_idx,
+            });
+            Ok(())
+        })
+    }
+
+    /// Emits `HasProperty(obj, name)` into `dst`.
+    fn emit_with_prop_exists(&mut self, dst: u16, obj_reg: u16, name_idx: u16) -> EcmaResult<()> {
         self.with_saved_regs(|c| {
             let key_reg = c.alloc_temp()?;
             c.cur_mut()?.emit(OpCode::LoadConst {
                 dst: key_reg,
                 idx: name_idx,
             });
-            let exists_reg = c.alloc_temp()?;
             c.cur_mut()?.emit(OpCode::In {
-                dst: exists_reg,
+                dst,
                 a: key_reg,
                 b: obj_reg,
             });
-            let j_exists = c.cur_mut()?.emit(OpCode::JumpIfTrue {
-                cond: exists_reg,
-                target: 0,
-            });
-            c.emit_throw_ref_error(&format!("{name} is not defined"))?;
-            let exists_pc = c.cur()?.code.len() as u32;
-            c.cur_mut()?.patch_jump(j_exists, exists_pc);
             Ok(())
         })
     }
@@ -2968,13 +3009,7 @@ impl Compiler {
                     cond: hit_reg,
                     target: 0,
                 });
-                let ic_idx = self.cur_mut()?.add_ic()?;
-                self.cur_mut()?.emit(OpCode::GetPropIc {
-                    dst: fn_reg,
-                    obj: this_reg,
-                    name_idx,
-                    ic_idx,
-                });
+                self.emit_with_get(fn_reg, this_reg, name_idx, name)?;
                 let j_resolved = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let miss_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_miss, miss_pc);
@@ -3983,13 +4018,7 @@ impl Compiler {
                 cond: hit_reg,
                 target: 0,
             });
-            let ic_idx = self.cur_mut()?.add_ic()?;
-            self.cur_mut()?.emit(OpCode::GetPropIc {
-                dst: fn_reg,
-                obj: this_reg,
-                name_idx,
-                ic_idx,
-            });
+            self.emit_with_get(fn_reg, this_reg, name_idx, name)?;
             let j_resolved = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
             let miss_pc = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_miss, miss_pc);
