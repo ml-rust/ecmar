@@ -6364,7 +6364,7 @@ impl Heap {
 
     /// Replaces a proxy's target value in place, preserving proxy object identity.
     #[inline]
-    pub(crate) fn set_proxy_target(&mut self, handle: Handle, target: JsValue) {
+    pub fn set_proxy_target(&mut self, handle: Handle, target: JsValue) {
         if let Some(px) = self.proxy_mut(handle) {
             px.target = target;
         }
