@@ -747,6 +747,7 @@ impl JitCompiler {
             object_proto_clean,
             has_fuel_limit,
             optimize,
+            true,
             arena,
         )
         .ok()
@@ -766,6 +767,7 @@ impl JitCompiler {
         object_proto_clean: bool,
         has_fuel_limit: bool,
         optimize: bool,
+        allow_opt: bool,
         arena: Option<&mut crate::jit::CodeArena>,
     ) -> CompileOutcome<CompiledNativeFn> {
         let caller_proto_id = protos
@@ -787,7 +789,7 @@ impl JitCompiler {
                 object_proto_clean,
                 has_fuel_limit,
                 optimize,
-                true,
+                allow_opt,
             )
         else {
             return CompileOutcome::Unsupported;

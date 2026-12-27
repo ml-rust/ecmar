@@ -6175,6 +6175,10 @@ impl Vm {
                             return OsrOutcome::Skip;
                         }
                         self.ensure_proto_const_strs(proto_id);
+                        let allow_opt = self
+                            .osr_boxed_cache
+                            .get(&key)
+                            .is_none_or(|e| !e.opt_disabled);
                         let Some(compiler) = self.jit_compiler.as_mut() else {
                             return OsrOutcome::Skip;
                         };
@@ -6200,6 +6204,7 @@ impl Vm {
                                 virtual_alloc_clean,
                                 self.fuel < (u64::MAX / 2),
                                 false,
+                                allow_opt,
                                 Some(&mut self.code_arena),
                             )
                             .map(std::sync::Arc::new);
@@ -6311,6 +6316,10 @@ impl Vm {
                         self.mark_osr_boxed_no_room(&key);
                     } else {
                         self.ensure_proto_const_strs(proto_id);
+                        let allow_opt = self
+                            .osr_boxed_cache
+                            .get(&key)
+                            .is_none_or(|e| !e.opt_disabled);
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -6335,6 +6344,7 @@ impl Vm {
                                         virtual_alloc_clean,
                                         self.fuel < (u64::MAX / 2),
                                         true,
+                                        allow_opt,
                                         Some(&mut self.code_arena),
                                     )
                                     .map(std::sync::Arc::new)
@@ -6434,6 +6444,10 @@ impl Vm {
                         self.mark_osr_boxed_no_room(&key);
                     } else {
                         self.ensure_proto_const_strs(proto_id);
+                        let allow_opt = self
+                            .osr_boxed_cache
+                            .get(&key)
+                            .is_none_or(|e| !e.opt_disabled);
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -6458,6 +6472,7 @@ impl Vm {
                                         virtual_alloc_clean,
                                         self.fuel < (u64::MAX / 2),
                                         optimize,
+                                        allow_opt,
                                         Some(&mut self.code_arena),
                                     )
                                     .map(std::sync::Arc::new)
@@ -6772,6 +6787,10 @@ impl Vm {
                             self.mark_osr_unboxed_no_room(&key);
                             return OsrOutcome::Skip;
                         }
+                        let allow_opt = self
+                            .osr_unboxed_cache
+                            .get(&key)
+                            .is_none_or(|e| !e.opt_disabled);
                         let Some(compiler) = self.jit_compiler.as_mut() else {
                             return OsrOutcome::Skip;
                         };
@@ -6797,6 +6816,7 @@ impl Vm {
                                 virtual_alloc_clean,
                                 self.fuel < (u64::MAX / 2),
                                 false,
+                                allow_opt,
                                 Some(&mut self.code_arena),
                             )
                             .map(std::sync::Arc::new);
@@ -6906,6 +6926,10 @@ impl Vm {
                     if !self.check_jit_code_room(estimate) {
                         self.mark_osr_unboxed_no_room(&key);
                     } else {
+                        let allow_opt = self
+                            .osr_unboxed_cache
+                            .get(&key)
+                            .is_none_or(|e| !e.opt_disabled);
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -6930,6 +6954,7 @@ impl Vm {
                                         virtual_alloc_clean,
                                         self.fuel < (u64::MAX / 2),
                                         true,
+                                        allow_opt,
                                         Some(&mut self.code_arena),
                                     )
                                     .map(std::sync::Arc::new)
@@ -7019,6 +7044,10 @@ impl Vm {
                     if !self.check_jit_code_room(estimate) {
                         self.mark_osr_unboxed_no_room(&key);
                     } else {
+                        let allow_opt = self
+                            .osr_unboxed_cache
+                            .get(&key)
+                            .is_none_or(|e| !e.opt_disabled);
                         let t0 = std::time::Instant::now();
                         let outcome = match (
                             self.jit_compiler.as_mut(),
@@ -7043,6 +7072,7 @@ impl Vm {
                                         virtual_alloc_clean,
                                         self.fuel < (u64::MAX / 2),
                                         optimize,
+                                        allow_opt,
                                         Some(&mut self.code_arena),
                                     )
                                     .map(std::sync::Arc::new)

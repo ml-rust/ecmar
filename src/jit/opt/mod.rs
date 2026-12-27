@@ -2451,6 +2451,7 @@ fn op_is_general_form(op: &Op) -> bool {
             | Op::PushTry { .. }
             | Op::PopTry
             | Op::Typeof { .. }
+            | Op::NewObject { .. }
     ) || matches!(
         op,
         Op::GenericArith { op, .. } if !matches!(op, ArithOp::Add)

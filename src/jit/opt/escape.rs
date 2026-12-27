@@ -1,16 +1,20 @@
-//! Pass 6: Escape analysis and intra-block scalar replacement.
+//! Pass 6: Escape analysis and scalar replacement (intra-block and dominated cross-block diamonds).
 //!
 //! Identifies non-escaping object ([`Op::AllocObject`], [`Op::NewObject`]) and
 //! array literal ([`Op::NewArray`]) allocations and scalar-replaces their
-//! property loads / length reads intra-block, turning dead allocations, guards,
-//! stores, and loads into [`Op::Nop`]. Runs up to 3 fixpoint iterations so
-//! nested allocations whose outer container is eliminated can also be removed.
+//! property loads / length reads, turning dead allocations, guards, stores, and
+//! loads into [`Op::Nop`]. For objects allocated before an `if`/`else` diamond
+//! (or any region dominated by the allocation block), tracks per-slot and
+//! per-property values in RPO order and inserts SSA [`Phi`] nodes at merge
+//! blocks when all predecessor paths supply a known value. Runs up to 3
+//! fixpoint iterations so nested allocations whose outer container is
+//! eliminated can also be removed.
 
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Facts, FrameState, Inst, Op, OptGraph, Repr, Terminator, ValId, rewrite_op_operands,
-    visit_op_operands,
+    BlockId, DomTree, Facts, FrameState, Inst, Op, OptGraph, Phi, Repr, Terminator, ValId,
+    rewrite_op_operands, visit_op_operands,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,25 +25,24 @@ enum AllocKind {
 
 const MAX_ESCAPE_ITERS: usize = 3;
 
-/// Runs escape analysis and intra-block scalar replacement on `graph`
+/// Runs escape analysis and scalar replacement on `graph`
 /// (up to 3 fixpoint iterations).
 ///
 /// For any [`Op::AllocObject`] / [`Op::NewObject`] allocation that:
 /// - never appears in a `FrameState` (including inlined callers) of any
 ///   surviving instruction or [`Terminator::Deopt`],
 /// - never appears in any phi argument or block terminator,
-/// - is only used inside its defining basic block as the receiver of
-///   `CheckShape`, `CheckShapeWritable`, `LoadField`, `StoreField`,
+/// - is only used inside blocks dominated by its defining block as the receiver
+///   of `CheckShape`, `CheckShapeWritable`, `LoadField`, `StoreField`,
 ///   `SetPropTransition { define_own: true }`, `GetProp`, or `GetPropPoly`
 ///   (never as a stored value), and
-/// - every `LoadField { obj, slot }` is preceded by a matching `StoreField` or
-///   `SetPropTransition { define_own: true }` in the same block, and every
-///   `GetProp`/`GetPropPoly` on `(obj, name_idx)` is preceded by a matching
-///   `SetPropTransition { obj, name_idx, define_own: true }` with no
-///   intervening `StoreField`,
+/// - every `LoadField { obj, slot }` and `GetProp`/`GetPropPoly` on
+///   `(obj, name_idx)` has a known dominating store value or a sound merge
+///   [`Phi`] where all predecessor paths supply a known value (with no
+///   unhandled loop-carried store),
 ///
-/// replaces each load with the last stored `ValId` and turns the dead
-/// allocation, guards, stores, and loads into [`Op::Nop`].
+/// replaces each load with the dominating value or inserted [`Phi`] and turns
+/// the dead allocation, guards, stores, and loads into [`Op::Nop`].
 ///
 /// For any [`Op::NewArray`] allocation (`elems.len() <= i32::MAX`) that only
 /// feeds `CheckSeq`, `CheckDenseVecArray`, `LoadSeqLen`, or `LoadDenseVecLen`
@@ -73,8 +76,10 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
         return false;
     }
 
+    let dom = DomTree::compute(graph);
     let mut escaped: HashSet<ValId> = HashSet::new();
     for (bi, b) in graph.blocks.iter().enumerate() {
+        let bi_id = BlockId(bi as u32);
         for phi in &b.phis {
             for &(_, v) in &phi.args {
                 if candidates.contains_key(&v) {
@@ -103,14 +108,17 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
                 | Op::GetProp { obj, .. }
                 | Op::GetPropPoly { obj, .. } => {
                     if let Some(&(def_bi, kind)) = candidates.get(obj)
-                        && (def_bi != bi || kind != AllocKind::Object)
+                        && (kind != AllocKind::Object
+                            || !dom.dominates(BlockId(def_bi as u32), bi_id))
                     {
                         escaped.insert(*obj);
                     }
                 }
                 Op::StoreField { obj, val, .. } => {
                     if let Some(&(def_bi, kind)) = candidates.get(obj)
-                        && (def_bi != bi || kind != AllocKind::Object || val == obj)
+                        && (kind != AllocKind::Object
+                            || val == obj
+                            || !dom.dominates(BlockId(def_bi as u32), bi_id))
                     {
                         escaped.insert(*obj);
                     }
@@ -125,7 +133,9 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
                     ..
                 } => {
                     if let Some(&(def_bi, kind)) = candidates.get(obj)
-                        && (def_bi != bi || kind != AllocKind::Object || val == obj)
+                        && (kind != AllocKind::Object
+                            || val == obj
+                            || !dom.dominates(BlockId(def_bi as u32), bi_id))
                     {
                         escaped.insert(*obj);
                     }
@@ -159,64 +169,193 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
         return false;
     }
 
-    // Verify every object load has a preceding matching store in the same block.
-    let mut by_block: HashMap<usize, Vec<ValId>> = HashMap::new();
-    for (&id, &(bi, _)) in &candidates {
-        by_block.entry(bi).or_default().push(id);
-    }
+    // Collect store sites for object candidates (needed for loop-header soundness).
+    let obj_cands: Vec<(ValId, usize)> = candidates
+        .iter()
+        .filter_map(|(&id, &(def_bi, kind))| (kind == AllocKind::Object).then_some((id, def_bi)))
+        .collect();
+    let obj_def_block: HashMap<ValId, usize> = obj_cands.iter().copied().collect();
 
-    let mut bad_loads: HashSet<ValId> = HashSet::new();
-    for (&bi, ids) in &by_block {
-        let obj_set: HashSet<ValId> = ids
-            .iter()
-            .copied()
-            .filter(|id| {
-                candidates
-                    .get(id)
-                    .is_some_and(|&(_, k)| k == AllocKind::Object)
-            })
-            .collect();
-        if obj_set.is_empty() {
-            continue;
-        }
-        let mut by_slot: HashSet<(ValId, u32)> = HashSet::new();
-        let mut by_name: HashSet<(ValId, u16)> = HashSet::new();
-        let mut slot_name: HashMap<(ValId, u32), u16> = HashMap::new();
-        for inst in &graph.blocks[bi].insts {
-            match inst.op {
-                Op::StoreField { obj, slot, .. } if obj_set.contains(&obj) => {
-                    by_slot.insert((obj, slot));
-                    by_name.retain(|&(o, _)| o != obj);
-                }
-                Op::SetPropTransition {
-                    obj,
-                    name_idx,
-                    slot,
-                    define_own: true,
-                    ..
-                } if obj_set.contains(&obj) => {
-                    if let Some(old_name) = slot_name.insert((obj, slot), name_idx)
-                        && old_name != name_idx
-                    {
-                        by_name.remove(&(obj, old_name));
+    let mut slot_store_blocks: HashMap<(ValId, u32), Vec<usize>> = HashMap::new();
+    let mut name_store_blocks: HashMap<(ValId, u16), Vec<usize>> = HashMap::new();
+    let mut any_store_field_blocks: HashMap<ValId, Vec<usize>> = HashMap::new();
+    if !obj_def_block.is_empty() {
+        for (bi, b) in graph.blocks.iter().enumerate() {
+            for inst in &b.insts {
+                match inst.op {
+                    Op::StoreField { obj, slot, .. } if obj_def_block.contains_key(&obj) => {
+                        slot_store_blocks.entry((obj, slot)).or_default().push(bi);
+                        any_store_field_blocks.entry(obj).or_default().push(bi);
                     }
-                    by_name.insert((obj, name_idx));
-                    by_slot.insert((obj, slot));
+                    Op::SetPropTransition {
+                        obj,
+                        name_idx,
+                        slot,
+                        define_own: true,
+                        ..
+                    } if obj_def_block.contains_key(&obj) => {
+                        slot_store_blocks.entry((obj, slot)).or_default().push(bi);
+                        name_store_blocks
+                            .entry((obj, name_idx))
+                            .or_default()
+                            .push(bi);
+                    }
+                    _ => {}
                 }
-                Op::LoadField { obj, slot }
-                    if obj_set.contains(&obj) && !by_slot.contains(&(obj, slot)) =>
-                {
-                    bad_loads.insert(obj);
-                }
-                Op::GetProp { obj, name_idx, .. } | Op::GetPropPoly { obj, name_idx, .. }
-                    if obj_set.contains(&obj) && !by_name.contains(&(obj, name_idx)) =>
-                {
-                    bad_loads.insert(obj);
-                }
-                _ => {}
             }
         }
     }
+
+    // Cross-block RPO dataflow for object candidates.
+    // Every load must see a known stored value (or a sound diamond Phi where all
+    // predecessor paths are known). Unprocessed predecessors (loop backedges)
+    // invalidate any slot/name that has a store not strictly dominating the block.
+    let nblocks = graph.blocks.len();
+    let mut processed = vec![false; nblocks];
+    let mut out_states: Vec<HashMap<ValId, ObjState>> = vec![HashMap::new(); nblocks];
+    let mut planned_phis: Vec<PlannedPhi> = Vec::new();
+    let mut load_replacements: Vec<(usize, usize, ValId, SlotVal)> = Vec::new();
+    let mut bad_loads: HashSet<ValId> = HashSet::new();
+
+    if !obj_def_block.is_empty() {
+        for &bb in &dom.rpo {
+            let bi = bb.idx();
+            let b = &graph.blocks[bi];
+            let mut cur_states: HashMap<ValId, ObjState> = HashMap::new();
+
+            for &(obj, def_bi) in &obj_cands {
+                if bad_loads.contains(&obj) {
+                    continue;
+                }
+                let def_bb = BlockId(def_bi as u32);
+                if !dom.dominates(def_bb, bb) {
+                    continue;
+                }
+                if bi == def_bi {
+                    cur_states.insert(obj, ObjState::default());
+                    continue;
+                }
+                let preds = &b.preds;
+                if preds.is_empty() {
+                    continue;
+                }
+                let all_preds_ready = preds
+                    .iter()
+                    .all(|&p| processed[p.idx()] && dom.dominates(def_bb, p));
+                if all_preds_ready {
+                    let state = if preds.len() == 1 {
+                        out_states[preds[0].idx()]
+                            .get(&obj)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        merge_obj_states(bi, obj, preds, &out_states, &mut planned_phis)
+                    };
+                    cur_states.insert(obj, state);
+                } else {
+                    // Loop header or backedge: inherit only slots/names whose stores
+                    // all strictly dominate `bb` (so no backedge can mutate them).
+                    let mut state = ObjState::default();
+                    if let Some(idom) = dom.idom[bi]
+                        && processed[idom.idx()]
+                        && let Some(dom_state) = out_states[idom.idx()].get(&obj)
+                    {
+                        let all_sf_strict = any_store_field_blocks.get(&obj).is_none_or(|blocks| {
+                            blocks
+                                .iter()
+                                .all(|&sb| sb != bi && dom.dominates(BlockId(sb as u32), bb))
+                        });
+                        for (&slot, &sv) in &dom_state.slots {
+                            let ok = slot_store_blocks.get(&(obj, slot)).is_none_or(|blocks| {
+                                blocks
+                                    .iter()
+                                    .all(|&sb| sb != bi && dom.dominates(BlockId(sb as u32), bb))
+                            });
+                            if ok {
+                                state.slots.insert(slot, sv);
+                            }
+                        }
+                        if all_sf_strict {
+                            for (&name_idx, &sv) in &dom_state.names {
+                                let ok =
+                                    name_store_blocks
+                                        .get(&(obj, name_idx))
+                                        .is_none_or(|blocks| {
+                                            blocks.iter().all(|&sb| {
+                                                sb != bi && dom.dominates(BlockId(sb as u32), bb)
+                                            })
+                                        });
+                                if ok {
+                                    state.names.insert(name_idx, sv);
+                                }
+                            }
+                        }
+                        for (&slot, &name_idx) in &dom_state.slot_names {
+                            if state.slots.contains_key(&slot)
+                                && state.names.contains_key(&name_idx)
+                            {
+                                state.slot_names.insert(slot, name_idx);
+                            }
+                        }
+                    }
+                    cur_states.insert(obj, state);
+                }
+            }
+
+            for (ii, inst) in b.insts.iter().enumerate() {
+                match inst.op {
+                    Op::StoreField { obj, slot, val } => {
+                        if let Some(st) = cur_states.get_mut(&obj) {
+                            st.slots.insert(slot, SlotVal::Val(val));
+                            st.names.clear();
+                            st.slot_names.clear();
+                        }
+                    }
+                    Op::SetPropTransition {
+                        obj,
+                        name_idx,
+                        slot,
+                        val,
+                        define_own: true,
+                        ..
+                    } => {
+                        if let Some(st) = cur_states.get_mut(&obj) {
+                            if let Some(old_name) = st.slot_names.insert(slot, name_idx)
+                                && old_name != name_idx
+                            {
+                                st.names.remove(&old_name);
+                            }
+                            st.names.insert(name_idx, SlotVal::Val(val));
+                            st.slots.insert(slot, SlotVal::Val(val));
+                        }
+                    }
+                    Op::LoadField { obj, slot } if obj_def_block.contains_key(&obj) => {
+                        if let Some(&sv) = cur_states.get(&obj).and_then(|st| st.slots.get(&slot)) {
+                            load_replacements.push((bi, ii, obj, sv));
+                        } else {
+                            bad_loads.insert(obj);
+                        }
+                    }
+                    Op::GetProp { obj, name_idx, .. } | Op::GetPropPoly { obj, name_idx, .. }
+                        if obj_def_block.contains_key(&obj) =>
+                    {
+                        if let Some(&sv) =
+                            cur_states.get(&obj).and_then(|st| st.names.get(&name_idx))
+                        {
+                            load_replacements.push((bi, ii, obj, sv));
+                        } else {
+                            bad_loads.insert(obj);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            out_states[bi] = cur_states;
+            processed[bi] = true;
+        }
+    }
+
     candidates.retain(|id, _| !bad_loads.contains(id));
     if candidates.is_empty() {
         return false;
@@ -251,7 +390,7 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
                     surviving_frames.insert(frame);
                 }
                 for inst in &b.insts {
-                    if is_eliminated_for_candidate(inst, bi, &candidates) {
+                    if is_eliminated_for_candidate(inst, bi, &candidates, &dom) {
                         continue;
                     }
                     if let Some(frame) = op_frame(&inst.op) {
@@ -282,73 +421,137 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
         }
     }
 
-    let mut replacements: HashMap<ValId, ValId> = HashMap::new();
-    let mut eliminated_any = false;
-    for (&bi, ids) in &by_block {
-        let active: HashMap<ValId, AllocKind> = ids
-            .iter()
-            .copied()
-            .filter_map(|id| candidates.get(&id).map(|&(_, k)| (id, k)))
-            .collect();
-        if active.is_empty() {
+    // Materialize only the PlannedPhis actually referenced by surviving loads.
+    let mut needed_phis = vec![false; planned_phis.len()];
+    for &(_, _, obj, sv) in &load_replacements {
+        if candidates.contains_key(&obj)
+            && let SlotVal::Phi(pi) = sv
+        {
+            needed_phis[pi] = true;
+        }
+    }
+    for pi in (0..planned_phis.len()).rev() {
+        if !needed_phis[pi] {
             continue;
         }
-        let mut last_by_slot: HashMap<(ValId, u32), ValId> = HashMap::new();
-        let mut last_by_name: HashMap<(ValId, u16), ValId> = HashMap::new();
-        for inst in &mut graph.blocks[bi].insts {
-            if active.contains_key(&inst.id) {
+        for &(_, arg_sv) in &planned_phis[pi].args {
+            if let SlotVal::Phi(dep) = arg_sv {
+                needed_phis[dep] = true;
+            }
+        }
+    }
+
+    let mut phi_ids: Vec<Option<ValId>> = vec![None; planned_phis.len()];
+    let mut val_info: HashMap<ValId, (Repr, Facts)> = HashMap::new();
+    if needed_phis.iter().any(|&n| n) {
+        for b in &graph.blocks {
+            for phi in &b.phis {
+                val_info.insert(phi.id, (phi.repr, phi.facts));
+            }
+            for inst in &b.insts {
+                val_info.insert(inst.id, (inst.repr, inst.facts));
+            }
+        }
+        for (pi, pp) in planned_phis.iter().enumerate() {
+            if !needed_phis[pi] || !candidates.contains_key(&pp.obj) {
+                continue;
+            }
+            let phi_id = graph.fresh_val();
+            phi_ids[pi] = Some(phi_id);
+            let mut args: Vec<(BlockId, ValId)> = Vec::with_capacity(pp.args.len());
+            let mut repr: Option<Repr> = None;
+            let mut facts: Option<Facts> = None;
+            for &(pred, arg_sv) in &pp.args {
+                let arg_val = match arg_sv {
+                    SlotVal::Val(v) => v,
+                    SlotVal::Phi(dep) => match phi_ids[dep] {
+                        Some(id) => id,
+                        None => continue,
+                    },
+                };
+                let (ar, af) = val_info
+                    .get(&arg_val)
+                    .copied()
+                    .unwrap_or((Repr::Boxed, Facts::unknown()));
+                repr = Some(match repr {
+                    Some(r) => r.join(ar),
+                    None => ar,
+                });
+                facts = Some(match facts {
+                    Some(f) => f.join(&af),
+                    None => af,
+                });
+                args.push((pred, arg_val));
+            }
+            let final_repr = repr.unwrap_or(Repr::Boxed);
+            let final_facts = facts.unwrap_or_else(Facts::unknown);
+            val_info.insert(phi_id, (final_repr, final_facts));
+            graph.blocks[pp.bi].phis.push(Phi {
+                id: phi_id,
+                reg: u16::MAX,
+                repr: final_repr,
+                facts: final_facts,
+                args,
+            });
+        }
+    }
+
+    let mut replacements: HashMap<ValId, ValId> = HashMap::new();
+    let mut eliminated_any = false;
+
+    for &(bi, ii, obj, sv) in &load_replacements {
+        if !candidates.contains_key(&obj) {
+            continue;
+        }
+        let target = match sv {
+            SlotVal::Val(v) => v,
+            SlotVal::Phi(pi) => match phi_ids[pi] {
+                Some(id) => id,
+                None => continue,
+            },
+        };
+        let inst = &mut graph.blocks[bi].insts[ii];
+        replacements.insert(inst.id, target);
+        inst.op = Op::Nop;
+    }
+
+    for (bi, b) in graph.blocks.iter_mut().enumerate() {
+        let bi_id = BlockId(bi as u32);
+        for inst in &mut b.insts {
+            if candidates.contains_key(&inst.id) {
                 inst.op = Op::Nop;
                 eliminated_any = true;
                 continue;
             }
             match inst.op {
-                Op::CheckShape { obj, .. } | Op::CheckShapeWritable { obj, .. }
-                    if active.get(&obj) == Some(&AllocKind::Object) =>
+                Op::CheckShape { obj, .. } | Op::CheckShapeWritable { obj, .. } if matches!(candidates.get(&obj), Some(&(def_bi, AllocKind::Object)) if dom.dominates(BlockId(def_bi as u32), bi_id)) =>
                 {
                     inst.op = Op::Nop;
                 }
-                Op::StoreField { obj, slot, val }
-                    if active.get(&obj) == Some(&AllocKind::Object) =>
+                Op::StoreField { obj, val, .. }
+                    if val != obj
+                        && matches!(candidates.get(&obj), Some(&(def_bi, AllocKind::Object)) if dom.dominates(BlockId(def_bi as u32), bi_id)) =>
                 {
-                    let resolved = resolve_val(&replacements, val);
-                    last_by_slot.insert((obj, slot), resolved);
-                    last_by_name.retain(|&(o, _), _| o != obj);
                     inst.op = Op::Nop;
                 }
                 Op::SetPropTransition {
                     obj,
-                    name_idx,
                     val,
-                    slot,
                     define_own: true,
                     ..
-                } if active.get(&obj) == Some(&AllocKind::Object) => {
-                    let resolved = resolve_val(&replacements, val);
-                    last_by_name.insert((obj, name_idx), resolved);
-                    last_by_slot.insert((obj, slot), resolved);
+                } if val != obj
+                    && matches!(candidates.get(&obj), Some(&(def_bi, AllocKind::Object)) if dom.dominates(BlockId(def_bi as u32), bi_id)) =>
+                {
                     inst.op = Op::Nop;
                 }
-                Op::LoadField { obj, slot } if active.get(&obj) == Some(&AllocKind::Object) => {
-                    if let Some(&v) = last_by_slot.get(&(obj, slot)) {
-                        replacements.insert(inst.id, v);
-                        inst.op = Op::Nop;
-                    }
-                }
-                Op::GetProp { obj, name_idx, .. } | Op::GetPropPoly { obj, name_idx, .. }
-                    if active.get(&obj) == Some(&AllocKind::Object) =>
-                {
-                    if let Some(&v) = last_by_name.get(&(obj, name_idx)) {
-                        replacements.insert(inst.id, v);
-                        inst.op = Op::Nop;
-                    }
-                }
-                Op::CheckSeq { obj, .. } | Op::CheckDenseVecArray { obj, .. }
-                    if matches!(active.get(&obj), Some(AllocKind::Array(_))) =>
+                Op::CheckSeq { obj, .. } | Op::CheckDenseVecArray { obj, .. } if matches!(candidates.get(&obj), Some(&(def_bi, AllocKind::Array(_))) if def_bi == bi) =>
                 {
                     inst.op = Op::Nop;
                 }
                 Op::LoadSeqLen { obj, .. } | Op::LoadDenseVecLen { obj, .. } => {
-                    if let Some(&AllocKind::Array(len)) = active.get(&obj) {
+                    if let Some(&(def_bi, AllocKind::Array(len))) = candidates.get(&obj)
+                        && def_bi == bi
+                    {
                         inst.op = Op::ConstI32(len);
                         inst.repr = Repr::I32;
                         inst.facts = Facts::int32(Some((len as i64, len as i64)));
@@ -384,22 +587,147 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
     eliminated_any
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SlotVal {
+    Val(ValId),
+    Phi(usize),
+}
+
+#[derive(Clone, Default)]
+struct ObjState {
+    slots: HashMap<u32, SlotVal>,
+    names: HashMap<u16, SlotVal>,
+    slot_names: HashMap<u32, u16>,
+}
+
+struct PlannedPhi {
+    bi: usize,
+    obj: ValId,
+    args: Vec<(BlockId, SlotVal)>,
+}
+
+fn merge_obj_states(
+    bi: usize,
+    obj: ValId,
+    preds: &[BlockId],
+    out_states: &[HashMap<ValId, ObjState>],
+    planned_phis: &mut Vec<PlannedPhi>,
+) -> ObjState {
+    let mut merged = ObjState::default();
+    let Some(first) = out_states[preds[0].idx()].get(&obj) else {
+        return merged;
+    };
+
+    // Merge slots.
+    for (&slot, &first_sv) in &first.slots {
+        let mut args = Vec::with_capacity(preds.len());
+        let mut all_present = true;
+        let mut all_same = true;
+        for &p in preds {
+            let Some(&sv) = out_states[p.idx()]
+                .get(&obj)
+                .and_then(|s| s.slots.get(&slot))
+            else {
+                all_present = false;
+                break;
+            };
+            if sv != first_sv {
+                all_same = false;
+            }
+            args.push((p, sv));
+        }
+        if !all_present {
+            continue;
+        }
+        if all_same {
+            merged.slots.insert(slot, first_sv);
+        } else {
+            let pi = planned_phis.len();
+            planned_phis.push(PlannedPhi { bi, obj, args });
+            merged.slots.insert(slot, SlotVal::Phi(pi));
+        }
+    }
+
+    // Track conflicting slot->name mappings across predecessors so invalidated
+    // names are never exposed after the merge.
+    let mut conflicting_names: HashSet<u16> = HashSet::new();
+    for (&slot, &first_name) in &first.slot_names {
+        let mut same_name = true;
+        for &p in &preds[1..] {
+            match out_states[p.idx()]
+                .get(&obj)
+                .and_then(|s| s.slot_names.get(&slot))
+            {
+                Some(&n) if n == first_name => {}
+                Some(&n) => {
+                    conflicting_names.insert(first_name);
+                    conflicting_names.insert(n);
+                    same_name = false;
+                }
+                None => {
+                    same_name = false;
+                }
+            }
+        }
+        if same_name {
+            merged.slot_names.insert(slot, first_name);
+        }
+    }
+
+    // Merge names.
+    for (&name_idx, &first_sv) in &first.names {
+        if conflicting_names.contains(&name_idx) {
+            continue;
+        }
+        let mut args = Vec::with_capacity(preds.len());
+        let mut all_present = true;
+        let mut all_same = true;
+        for &p in preds {
+            let Some(&sv) = out_states[p.idx()]
+                .get(&obj)
+                .and_then(|s| s.names.get(&name_idx))
+            else {
+                all_present = false;
+                break;
+            };
+            if sv != first_sv {
+                all_same = false;
+            }
+            args.push((p, sv));
+        }
+        if !all_present {
+            continue;
+        }
+        if all_same {
+            merged.names.insert(name_idx, first_sv);
+        } else {
+            let pi = planned_phis.len();
+            planned_phis.push(PlannedPhi { bi, obj, args });
+            merged.names.insert(name_idx, SlotVal::Phi(pi));
+        }
+    }
+
+    merged
+}
+
 #[inline]
 fn is_eliminated_for_candidate(
     inst: &Inst,
     bi: usize,
     candidates: &HashMap<ValId, (usize, AllocKind)>,
+    dom: &DomTree,
 ) -> bool {
     if candidates.contains_key(&inst.id) {
         return true;
     }
+    let bi_id = BlockId(bi as u32);
     match &inst.op {
         Op::CheckShape { obj, .. }
         | Op::CheckShapeWritable { obj, .. }
         | Op::LoadField { obj, .. }
         | Op::GetProp { obj, .. }
         | Op::GetPropPoly { obj, .. } => {
-            matches!(candidates.get(obj), Some(&(def_bi, AllocKind::Object)) if def_bi == bi)
+            matches!(candidates.get(obj), Some(&(def_bi, AllocKind::Object)) if dom.dominates(BlockId(def_bi as u32), bi_id))
         }
         Op::StoreField { obj, val, .. }
         | Op::SetPropTransition {
@@ -409,7 +737,7 @@ fn is_eliminated_for_candidate(
             ..
         } => {
             val != obj
-                && matches!(candidates.get(obj), Some(&(def_bi, AllocKind::Object)) if def_bi == bi)
+                && matches!(candidates.get(obj), Some(&(def_bi, AllocKind::Object)) if dom.dominates(BlockId(def_bi as u32), bi_id))
         }
         Op::CheckSeq { obj, .. }
         | Op::CheckDenseVecArray { obj, .. }
