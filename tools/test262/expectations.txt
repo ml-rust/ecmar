@@ -50,8 +50,6 @@ built-ins/Array/prototype/exotic-array.js	sloppy	FAIL
 built-ins/Array/prototype/exotic-array.js	strict	FAIL
 built-ins/ArrayBuffer/data-allocation-after-object-creation.js	sloppy	FAIL
 built-ins/ArrayBuffer/data-allocation-after-object-creation.js	strict	FAIL
-built-ins/AsyncGeneratorFunction/proto-from-ctor-realm-prototype.js	sloppy	FAIL
-built-ins/AsyncGeneratorFunction/proto-from-ctor-realm-prototype.js	strict	FAIL
 built-ins/AsyncGeneratorPrototype/Symbol.toStringTag.js	sloppy	FAIL
 built-ins/AsyncGeneratorPrototype/Symbol.toStringTag.js	strict	FAIL
 built-ins/Atomics/notify/bigint/notify-all-on-loc.js	sloppy	FAIL
@@ -116,10 +114,6 @@ built-ins/Boolean/prototype/S15.6.3.1_A1.js	sloppy	FAIL
 built-ins/Boolean/prototype/S15.6.3.1_A1.js	strict	FAIL
 built-ins/Function/internals/Construct/derived-this-uninitialized-realm.js	sloppy	FAIL
 built-ins/Function/internals/Construct/derived-this-uninitialized-realm.js	strict	FAIL
-built-ins/Function/prototype/apply/argarray-not-object-realm.js	sloppy	FAIL
-built-ins/Function/prototype/apply/argarray-not-object-realm.js	strict	FAIL
-built-ins/GeneratorFunction/proto-from-ctor-realm-prototype.js	sloppy	FAIL
-built-ins/GeneratorFunction/proto-from-ctor-realm-prototype.js	strict	FAIL
 built-ins/GeneratorPrototype/Symbol.toStringTag.js	sloppy	FAIL
 built-ins/GeneratorPrototype/Symbol.toStringTag.js	strict	FAIL
 built-ins/Object/prototype/toString/symbol-tag-generators-builtin.js	sloppy	FAIL
