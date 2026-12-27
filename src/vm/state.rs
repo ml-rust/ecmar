@@ -7148,8 +7148,8 @@ impl Vm {
         )
     }
 
-    /// Marks the built-in iteration prototypes with `ITER_WATCHED` and recomputes all
-    /// `ITER_INTACT_*` bits.
+    /// Registers the built-in iteration prototypes in the heap's watched prototype
+    /// table and recomputes all `ITER_INTACT_*` bits.
     pub(crate) fn recompute_iteration_intact(&mut self) {
         let iter_proto = self.cur_realm.iterator_proto;
         let arr_iter_proto = crate::builtins::array_iter_proto(self);

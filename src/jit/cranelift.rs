@@ -13315,12 +13315,9 @@ fn emit_get_prop(
             let flags = builder
                 .ins()
                 .load(types::I8, MemFlagsData::trusted(), hdr_ptr, 7);
-            let hc_mask = i64::from(
-                crate::gc::header::CellFlags::HAS_HOST_DATA.bits()
-                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION.bits(),
-            );
+            let hc_mask = i64::from(crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION.bits());
             let host_bits = builder.ins().band_imm_s(flags, hc_mask);
-            let has_host = builder.ins().icmp_imm_s(IntCC::Equal, host_bits, hc_mask);
+            let has_host = builder.ins().icmp_imm_s(IntCC::NotEqual, host_bits, 0);
             let ovr_bit = builder.ins().band_imm_s(
                 flags,
                 i64::from(crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()),
@@ -13527,7 +13524,7 @@ fn emit_get_prop(
             .load(types::I8, MemFlagsData::trusted(), hc_hdr, 7);
         let hc_bit = builder.ins().band_imm_s(
             hc_flags,
-            i64::from(crate::gc::header::CellFlags::HAS_HOST_DATA.bits()),
+            i64::from(crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION.bits()),
         );
         let is_hc = builder.ins().icmp_imm_s(IntCC::NotEqual, hc_bit, 0);
         let hc_hit = builder.create_block();
@@ -17451,7 +17448,7 @@ fn emit_get_index(
             .load(types::I8, MemFlagsData::trusted(), hc_hdr, 7);
         let hc_bit = builder.ins().band_imm_s(
             hc_flags,
-            i64::from(crate::gc::header::CellFlags::HAS_HOST_DATA.bits()),
+            i64::from(crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION.bits()),
         );
         let is_hc = builder.ins().icmp_imm_s(IntCC::NotEqual, hc_bit, 0);
         let key_is_int = state.is_int(builder, key_v);

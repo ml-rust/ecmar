@@ -93,6 +93,7 @@ impl<'a> ObjView<'a> {
     /// Returns `true` if the object uses dictionary storage.
     #[inline]
     pub fn is_dict(self) -> bool {
+        debug_assert_eq!(self.gc.kind(self.cell), HeapKind::Object as u8);
         self.gc.flags(self.cell).contains(CellFlags::DICT_MODE)
     }
 
@@ -239,6 +240,7 @@ impl ObjViewMut<'_> {
     /// Returns `true` if the object uses dictionary storage.
     #[inline]
     pub fn is_dict(&self) -> bool {
+        debug_assert_eq!(self.gc.kind(self.cell), HeapKind::Object as u8);
         self.gc.flags(self.cell).contains(CellFlags::DICT_MODE)
     }
 

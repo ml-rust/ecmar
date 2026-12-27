@@ -3966,7 +3966,11 @@ impl Vm {
                     self.wrap_iterator_record(iter)
                 }
             }
-            HeapKind::String | HeapKind::TypedArray => {
+            HeapKind::String if self.cur_realm.iteration_intact & Self::ITER_INTACT_STRING != 0 => {
+                let iter = crate::builtins::make_builtin_iterator(self, h)?;
+                Ok(JsValue::from_handle(iter))
+            }
+            HeapKind::TypedArray => {
                 let iter = crate::builtins::make_builtin_iterator(self, h)?;
                 Ok(JsValue::from_handle(iter))
             }

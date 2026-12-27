@@ -170,6 +170,7 @@ pub(super) fn set_state_bit(gc: &mut Gc, cell: u32, bit: u32, on: bool) {
 /// Recomputes [`FN_FLAG_DIRECT`]: no bound values and no `with` stack.
 #[inline]
 pub(super) fn sync_direct_flag(gc: &mut Gc, cell: u32) {
+    debug_assert_eq!(gc.kind(cell), crate::value::HeapKind::Function as u8);
     let blocking = HAS_BOUND_THIS | HAS_BOUND_NEW_TARGET | HAS_WITH_STACK;
     let direct = state_bits(gc, cell) & blocking == 0;
     set_cell_flag(gc, cell, FN_FLAG_DIRECT, direct);
