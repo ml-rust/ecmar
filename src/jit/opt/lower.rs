@@ -21,6 +21,7 @@ use crate::heap::{
     FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_TA_F32, FAST_META_TA_F64, FAST_META_TA_I8,
     FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C, FAST_META_TA_U16,
     FAST_META_TA_U32, FN_FLAG_DIRECT, FN_STATE_OFFSET, FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS,
+    STR_FLAG_PACKED_ASCII,
 };
 use crate::ic::{GlobalIcSlot, GlobalLexCell};
 use crate::jit::cranelift::{
@@ -2632,6 +2633,8 @@ impl<'a> LowerState<'a> {
 
         builder.switch_to_block(non_f64_blk);
         let check_str_blk = builder.create_block();
+        let str_hdr_blk = builder.create_block();
+        let str_packed_blk = builder.create_block();
         let str_slow_blk = builder.create_block();
         let false_i8 = builder.ins().iconst(types::I8, 0);
         let true_i8 = builder.ins().iconst(types::I8, 1);
@@ -2656,6 +2659,16 @@ impl<'a> LowerState<'a> {
         let r_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, r_off, 0);
         let both_nz = builder.ins().band(l_nz, r_nz);
         let can_fast_str = builder.ins().band(both_str, both_nz);
+        let arena_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+        let use_hdr = builder.ins().band(can_fast_str, arena_ok);
+        let check_slow_str_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(use_hdr, str_hdr_blk, &[], check_slow_str_blk, &[]);
+
+        builder.switch_to_block(check_slow_str_blk);
         builder.ins().brif(
             can_fast_str,
             str_slow_blk,
@@ -2663,6 +2676,57 @@ impl<'a> LowerState<'a> {
             done_blk,
             &[BlockArg::Value(false_i8)],
         );
+
+        builder.switch_to_block(str_hdr_blk);
+        let l_hdr = self.emit_arena_hdr(builder, l_off);
+        let r_hdr = self.emit_arena_hdr(builder, r_off);
+        let l_len = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), l_hdr, 12);
+        let r_len = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), r_hdr, 12);
+        let len_eq = builder.ins().icmp(IntCC::Equal, l_len, r_len);
+        let check_packed_blk = builder.create_block();
+        builder.ins().brif(
+            len_eq,
+            check_packed_blk,
+            &[],
+            done_blk,
+            &[BlockArg::Value(false_i8)],
+        );
+
+        builder.switch_to_block(check_packed_blk);
+        let l_flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), l_hdr, 7);
+        let r_flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), r_hdr, 7);
+        let both_flags = builder.ins().band(l_flags, r_flags);
+        let packed_bit = builder
+            .ins()
+            .band_imm_s(both_flags, i64::from(STR_FLAG_PACKED_ASCII.bits()));
+        let both_packed = builder.ins().icmp_imm_s(IntCC::NotEqual, packed_bit, 0);
+        let short_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, l_len, 8);
+        let len_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, l_len, 0);
+        let packed_short = builder.ins().band(both_packed, short_ok);
+        let packed_short = builder.ins().band(packed_short, len_nz);
+        builder
+            .ins()
+            .brif(packed_short, str_packed_blk, &[], str_slow_blk, &[]);
+
+        builder.switch_to_block(str_packed_blk);
+        let l_word = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), l_hdr, 24);
+        let r_word = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), r_hdr, 24);
+        let words_eq = builder.ins().icmp(IntCC::Equal, l_word, r_word);
+        builder.ins().jump(done_blk, &[BlockArg::Value(words_eq)]);
 
         builder.set_cold_block(str_slow_blk);
         builder.switch_to_block(str_slow_blk);

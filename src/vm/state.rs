@@ -599,6 +599,18 @@ pub struct JitDetailStatsSnapshot {
     pub runtime_helper_calls: std::collections::BTreeMap<&'static str, u64>,
     /// Counts of `jit_add_slow` calls keyed by operand type pair `(a_type, b_type)`.
     pub jit_add_slow_pairs: std::collections::BTreeMap<(&'static str, &'static str), u64>,
+    /// Number of functions compiled by the typed SSA optimiser (`src/jit/opt`).
+    pub opt_compiles: u64,
+    /// Number of Tier-2 functions compiled by the legacy Cranelift IR builder.
+    pub legacy_tier2_compiles: u64,
+    /// Total typed SSA optimiser compile time (microseconds).
+    pub opt_compile_us: u64,
+    /// Total legacy Tier-2 compile time (microseconds).
+    pub legacy_tier2_compile_us: u64,
+    /// Number of runs executed in typed SSA optimiser code.
+    pub opt_runs: u64,
+    /// Number of runs executed in legacy Tier-2 code.
+    pub legacy_tier2_runs: u64,
 }
 
 impl JitDetailStatsSnapshot {
@@ -764,6 +776,16 @@ impl JitDetailStatsSnapshot {
         for ((ta, tb), count) in top_add_slow.into_iter().take(10) {
             let _ = writeln!(out, "jit_add_slow_pair a={ta} b={tb} count={count}");
         }
+        let _ = writeln!(
+            out,
+            "jit_opt_summary: opt_compiles={} legacy_t2_compiles={} opt_compile_ms={:.2} legacy_t2_compile_ms={:.2} opt_runs={} legacy_t2_runs={}",
+            self.opt_compiles,
+            self.legacy_tier2_compiles,
+            self.opt_compile_us as f64 / 1_000.0,
+            self.legacy_tier2_compile_us as f64 / 1_000.0,
+            self.opt_runs,
+            self.legacy_tier2_runs,
+        );
         out
     }
 }
@@ -1113,6 +1135,16 @@ pub struct VmStats {
     pub jit_tier2_compiles: u64,
     /// Number of functions compiled through the typed SSA optimising compiler (`src/jit/opt`).
     pub opt_compiles: u64,
+    /// Total compile time spent in the typed SSA optimising compiler (`src/jit/opt`), microseconds.
+    pub opt_compile_us: u64,
+    /// Number of Tier-2 functions compiled through the legacy Cranelift IR builder.
+    pub legacy_tier2_compiles: u64,
+    /// Total compile time spent in the legacy Tier-2 Cranelift IR builder, microseconds.
+    pub legacy_tier2_compile_us: u64,
+    /// Number of executions running SSA-optimised (`src/jit/opt`) native code.
+    pub opt_runs: u64,
+    /// Number of executions running legacy Tier-2 native code.
+    pub legacy_tier2_runs: u64,
     /// Number of deoptimization exits taken from SSA-optimised compiled code.
     pub opt_deopts: u64,
     /// Number of successful Sparkplug-style baseline JIT compilations.
@@ -10544,6 +10576,12 @@ impl Vm {
                 snap.compile_time_under_10_runs_ns = under_10_ns;
                 snap.compiled_under_10_runs_count = under_10_count;
             }
+            snap.opt_compiles = self.stats.opt_compiles;
+            snap.legacy_tier2_compiles = self.stats.legacy_tier2_compiles;
+            snap.opt_compile_us = self.stats.opt_compile_us;
+            snap.legacy_tier2_compile_us = self.stats.legacy_tier2_compile_us;
+            snap.opt_runs = self.stats.opt_runs;
+            snap.legacy_tier2_runs = self.stats.legacy_tier2_runs;
             Some(snap)
         }
         #[cfg(not(feature = "jit"))]

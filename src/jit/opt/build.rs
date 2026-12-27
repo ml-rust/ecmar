@@ -249,7 +249,7 @@ fn match_array_cb_sites<'a>(
         }
         // Look back a short window for `MakeClosure { dst: base, proto_id }` and
         // `GetPropIc { dst: callee, obj: this_reg, name_idx, ic_idx }`.
-        let win_start = i.saturating_sub(8);
+        let win_start = i.saturating_sub(16);
         let mut cb_info: Option<(usize, u32)> = None;
         let mut fn_info: Option<(usize, ArrayCbKind)> = None;
         for j in (win_start..i).rev() {
@@ -308,6 +308,61 @@ fn match_array_cb_sites<'a>(
     sites
 }
 
+fn match_scalar_ctx_for_cb(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> Option<u16> {
+    if cb_sites.is_empty() {
+        return None;
+    }
+    let mut push_count = 0usize;
+    let mut pop_count = 0usize;
+    let mut slot_count = 0u16;
+    let mut push_pc = None;
+    let mut pop_pc = None;
+    for (i, op) in proto.code.iter().enumerate() {
+        match *op {
+            OpCode::PushContext { slots: sc } => {
+                push_count += 1;
+                slot_count = sc;
+                push_pc = Some(i);
+            }
+            OpCode::PopContext => {
+                pop_count += 1;
+                pop_pc = Some(i);
+            }
+            OpCode::CopyContext => return None,
+            OpCode::MakeClosure { .. } if !cb_sites.iter().any(|s| s.cb_pc == i as u32) => {
+                return None;
+            }
+            OpCode::LoadCtx { depth, slot, .. }
+            | OpCode::LoadCtxChecked { depth, slot, .. }
+            | OpCode::StoreCtx { depth, slot, .. }
+                if depth == 0 && slot >= slot_count =>
+            {
+                return None;
+            }
+            OpCode::Jump { .. }
+            | OpCode::LoopBack { .. }
+            | OpCode::JumpIfTrue { .. }
+            | OpCode::JumpIfFalse { .. } => return None,
+            _ => {}
+        }
+    }
+    if push_count != 1 || pop_count != 1 || slot_count == 0 || slot_count > 8 {
+        return None;
+    }
+    let (p_pc, q_pc) = (push_pc?, pop_pc?);
+    if p_pc >= q_pc {
+        return None;
+    }
+    // Every callback site must lie inside the PushContext..PopContext span.
+    if !cb_sites
+        .iter()
+        .all(|s| (s.call_pc as usize) > p_pc && (s.call_pc as usize) < q_pc)
+    {
+        return None;
+    }
+    Some(slot_count)
+}
+
 fn match_simple_for_of(proto: &FunctionProto) -> Option<SimpleForOf> {
     let code = &proto.code;
     let get_iter_pc = code.iter().position(|op| {
@@ -327,23 +382,25 @@ fn match_simple_for_of(proto: &FunctionProto) -> Option<SimpleForOf> {
     else {
         return None;
     };
-    if get_iter_pc + 9 >= code.len() {
+    if get_iter_pc + 7 >= code.len() {
         return None;
     }
     let OpCode::LoadUndef { dst: undef_reg } = code[get_iter_pc + 1] else {
         return None;
     };
-    let OpCode::LoadBool {
-        dst: in_body_reg,
-        val: false,
-    } = code[get_iter_pc + 2]
-    else {
-        return None;
+    let (loop_start, has_try, in_body_reg) = match code[get_iter_pc + 2] {
+        OpCode::LoadBool {
+            dst: ib,
+            val: false,
+        } if matches!(code.get(get_iter_pc + 3), Some(OpCode::PushTry { .. })) => {
+            (get_iter_pc + 4, true, Some(ib))
+        }
+        OpCode::IteratorNext { .. } => (get_iter_pc + 2, false, None),
+        _ => return None,
     };
-    let OpCode::PushTry { .. } = code[get_iter_pc + 3] else {
+    if loop_start + 4 >= code.len() {
         return None;
-    };
-    let loop_start = get_iter_pc + 4;
+    }
     let OpCode::IteratorNext {
         dst: step_reg,
         iter,
@@ -382,7 +439,7 @@ fn match_simple_for_of(proto: &FunctionProto) -> Option<SimpleForOf> {
     if cond != done_reg || (normal_exit_pc as usize) >= code.len() {
         return None;
     }
-    if !matches!(code[normal_exit_pc as usize], OpCode::PopTry) {
+    if has_try && !matches!(code[normal_exit_pc as usize], OpCode::PopTry) {
         return None;
     }
     let OpCode::GetPropIc {
@@ -402,30 +459,43 @@ fn match_simple_for_of(proto: &FunctionProto) -> Option<SimpleForOf> {
     {
         return None;
     }
-    if !matches!(
-        code[loop_start + 4],
-        OpCode::LoadBool {
-            dst,
-            val: true,
-        } if dst == in_body_reg
-    ) {
-        return None;
-    }
-    let body_start = loop_start + 5;
-    let update_pc = (body_start..normal_exit_pc as usize).find(|&k| {
-        k + 1 < code.len()
-            && matches!(
+    let body_start = if let Some(ib) = in_body_reg {
+        if !matches!(
+            code[loop_start + 4],
+            OpCode::LoadBool {
+                dst,
+                val: true,
+            } if dst == ib
+        ) {
+            return None;
+        }
+        loop_start + 5
+    } else {
+        loop_start + 4
+    };
+    let update_pc = if let Some(ib) = in_body_reg {
+        (body_start..normal_exit_pc as usize).find(|&k| {
+            k + 1 < code.len()
+                && matches!(
+                    code[k],
+                    OpCode::LoadBool {
+                        dst,
+                        val: false,
+                    } if dst == ib
+                )
+                && matches!(
+                    code[k + 1],
+                    OpCode::LoopBack { target } if target == loop_start as u32
+                )
+        })?
+    } else {
+        (body_start..normal_exit_pc as usize).find(|&k| {
+            matches!(
                 code[k],
-                OpCode::LoadBool {
-                    dst,
-                    val: false,
-                } if dst == in_body_reg
-            )
-            && matches!(
-                code[k + 1],
                 OpCode::LoopBack { target } if target == loop_start as u32
             )
-    })?;
+        })?
+    };
     // Body must be straight-line, pure of external mutations so hole-deopt to `get_iter_pc`
     // is completely side-effect-free.
     for &op in &code[body_start..update_pc] {
@@ -574,6 +644,7 @@ pub fn supports_proto_with_lookup<'a>(
         return false;
     }
     let cb_sites = match_array_cb_sites(proto, lookup_callee);
+    let has_scalar_ctx = match_scalar_ctx_for_cb(proto, &cb_sites).is_some();
 
     for (i, op) in proto.code.iter().enumerate() {
         let pc = i as u32;
@@ -587,6 +658,9 @@ pub fn supports_proto_with_lookup<'a>(
             .iter()
             .any(|s| pc == s.fn_pc || pc == s.cb_pc || pc == s.call_pc)
         {
+            continue;
+        }
+        if has_scalar_ctx && matches!(op, OpCode::PushContext { .. } | OpCode::PopContext) {
             continue;
         }
         if !op_supported_in_opt(proto, i, op, 0, lookup_callee) {
@@ -618,6 +692,7 @@ pub fn build_graph_with_lookup<'a>(
     }
     let for_of = match_simple_for_of(proto);
     let cb_sites = match_array_cb_sites(proto, lookup_callee);
+    let scalar_ctx_slots_count = match_scalar_ctx_for_cb(proto, &cb_sites);
     if let Some(fo) = for_of {
         return build_simple_for_of_graph(proto_id, proto, deopted_pcs, fo, lookup_callee);
     }
@@ -841,6 +916,8 @@ pub fn build_graph_with_lookup<'a>(
             init
         };
 
+        let mut scalar_ctx_vals: Option<Vec<ValId>> = None;
+
         // Track last emitted instruction metadata per register inside this block
         // for `(a op b) | 0` wrapping i32 recognition.
         let mut bb = bb;
@@ -892,6 +969,7 @@ pub fn build_graph_with_lookup<'a>(
                     proto,
                     cb_view,
                     &mut cur_regs,
+                    scalar_ctx_vals.as_mut(),
                     lookup_callee,
                 )?;
                 bb = next_bb;
@@ -901,6 +979,21 @@ pub fn build_graph_with_lookup<'a>(
             }
             match op {
                 OpCode::Nop => {}
+                OpCode::PushContext { slots: slot_count } if scalar_ctx_slots_count.is_some() => {
+                    let sc = scalar_ctx_slots_count.unwrap_or(slot_count) as usize;
+                    let undef = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::ConstUndef,
+                        Repr::Boxed,
+                        Facts::undef(),
+                    );
+                    scalar_ctx_vals = Some(vec![undef; sc]);
+                }
+                OpCode::PopContext if scalar_ctx_slots_count.is_some() => {
+                    scalar_ctx_vals = None;
+                }
                 OpCode::LoadSmi { dst, val } => {
                     let id = emit_inst(
                         &mut graph,
@@ -984,57 +1077,78 @@ pub fn build_graph_with_lookup<'a>(
                     set_reg(&mut cur_regs, dst, id);
                 }
                 OpCode::LoadCtx { dst, depth, slot } => {
-                    let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let id = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::LoadCtx {
-                            depth,
-                            slot,
-                            checked: false,
-                            frame,
-                        },
-                        Repr::Boxed,
-                        Facts::unknown(),
-                    );
-                    set_reg(&mut cur_regs, dst, id);
+                    if depth == 0
+                        && let Some(slots) = scalar_ctx_vals.as_ref()
+                        && let Some(&v) = slots.get(slot as usize)
+                    {
+                        set_reg(&mut cur_regs, dst, v);
+                    } else {
+                        let frame = push_frame(&mut graph, pc, &cur_regs);
+                        let id = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadCtx {
+                                depth,
+                                slot,
+                                checked: false,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, id);
+                    }
                 }
                 OpCode::LoadCtxChecked {
                     dst, depth, slot, ..
                 } => {
-                    let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let id = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::LoadCtx {
-                            depth,
-                            slot,
-                            checked: true,
-                            frame,
-                        },
-                        Repr::Boxed,
-                        Facts::unknown(),
-                    );
-                    set_reg(&mut cur_regs, dst, id);
+                    if depth == 0
+                        && let Some(slots) = scalar_ctx_vals.as_ref()
+                        && let Some(&v) = slots.get(slot as usize)
+                    {
+                        set_reg(&mut cur_regs, dst, v);
+                    } else {
+                        let frame = push_frame(&mut graph, pc, &cur_regs);
+                        let id = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::LoadCtx {
+                                depth,
+                                slot,
+                                checked: true,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, id);
+                    }
                 }
                 OpCode::StoreCtx { depth, slot, src } => {
                     let val = get_reg(&cur_regs, src);
-                    let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let _ = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::StoreCtx {
-                            depth,
-                            slot,
-                            val,
-                            frame,
-                        },
-                        Repr::Boxed,
-                        Facts::unknown(),
-                    );
+                    if depth == 0
+                        && let Some(slots) = scalar_ctx_vals.as_mut()
+                        && let Some(slot_v) = slots.get_mut(slot as usize)
+                    {
+                        *slot_v = val;
+                    } else {
+                        let frame = push_frame(&mut graph, pc, &cur_regs);
+                        let _ = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::StoreCtx {
+                                depth,
+                                slot,
+                                val,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                    }
                 }
                 OpCode::Call {
                     dst,
@@ -1078,6 +1192,7 @@ pub fn build_graph_with_lookup<'a>(
                         this_v,
                         &args,
                         Some(caller_fs),
+                        scalar_ctx_vals.as_mut(),
                         1,
                         lookup_callee,
                     )?;
@@ -1119,6 +1234,7 @@ pub fn build_graph_with_lookup<'a>(
                         this_v,
                         &args,
                         Some(caller_fs),
+                        scalar_ctx_vals.as_mut(),
                         1,
                         lookup_callee,
                     )?;
@@ -1660,6 +1776,7 @@ fn inline_straight_line_callee<'a>(
     this_val: ValId,
     args: &[ValId],
     caller_fs: Option<FrameState>,
+    mut scalar_ctx: Option<&mut Vec<ValId>>,
     depth: usize,
     lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
 ) -> Option<ValId> {
@@ -1783,57 +1900,78 @@ fn inline_straight_line_callee<'a>(
                 set_reg(&mut regs, dst, id);
             }
             OpCode::LoadCtx { dst, depth, slot } => {
-                let frame = make_frame(graph, pc, &regs);
-                let id = emit_inst(
-                    graph,
-                    bb,
-                    caller_pc,
-                    Op::LoadCtx {
-                        depth,
-                        slot,
-                        checked: false,
-                        frame,
-                    },
-                    Repr::Boxed,
-                    Facts::unknown(),
-                );
-                set_reg(&mut regs, dst, id);
+                if depth == 0
+                    && let Some(slots) = scalar_ctx.as_deref()
+                    && let Some(&v) = slots.get(slot as usize)
+                {
+                    set_reg(&mut regs, dst, v);
+                } else {
+                    let frame = make_frame(graph, pc, &regs);
+                    let id = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadCtx {
+                            depth,
+                            slot,
+                            checked: false,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut regs, dst, id);
+                }
             }
             OpCode::LoadCtxChecked {
                 dst, depth, slot, ..
             } => {
-                let frame = make_frame(graph, pc, &regs);
-                let id = emit_inst(
-                    graph,
-                    bb,
-                    caller_pc,
-                    Op::LoadCtx {
-                        depth,
-                        slot,
-                        checked: true,
-                        frame,
-                    },
-                    Repr::Boxed,
-                    Facts::unknown(),
-                );
-                set_reg(&mut regs, dst, id);
+                if depth == 0
+                    && let Some(slots) = scalar_ctx.as_deref()
+                    && let Some(&v) = slots.get(slot as usize)
+                {
+                    set_reg(&mut regs, dst, v);
+                } else {
+                    let frame = make_frame(graph, pc, &regs);
+                    let id = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadCtx {
+                            depth,
+                            slot,
+                            checked: true,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut regs, dst, id);
+                }
             }
             OpCode::StoreCtx { depth, slot, src } => {
                 let val = get_reg(&regs, src);
-                let frame = make_frame(graph, pc, &regs);
-                let _ = emit_inst(
-                    graph,
-                    bb,
-                    caller_pc,
-                    Op::StoreCtx {
-                        depth,
-                        slot,
-                        val,
-                        frame,
-                    },
-                    Repr::Boxed,
-                    Facts::unknown(),
-                );
+                if depth == 0
+                    && let Some(slots) = scalar_ctx.as_deref_mut()
+                    && let Some(slot_v) = slots.get_mut(slot as usize)
+                {
+                    *slot_v = val;
+                } else {
+                    let frame = make_frame(graph, pc, &regs);
+                    let _ = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::StoreCtx {
+                            depth,
+                            slot,
+                            val,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                }
             }
             OpCode::GetPropIc {
                 dst,
@@ -2186,6 +2324,7 @@ fn inline_straight_line_callee<'a>(
                     undef,
                     &nested_args,
                     Some(nested_fs),
+                    scalar_ctx.as_deref_mut(),
                     depth + 1,
                     lookup_callee,
                 )?;
@@ -2226,6 +2365,7 @@ fn inline_straight_line_callee<'a>(
                     tv,
                     &nested_args,
                     Some(nested_fs),
+                    scalar_ctx.as_deref_mut(),
                     depth + 1,
                     lookup_callee,
                 )?;
@@ -2248,6 +2388,7 @@ fn emit_array_cb_loop<'a>(
     caller: &FunctionProto,
     cb_view: ProtoView<'a>,
     cur_regs: &mut [ValId],
+    scalar_ctx: Option<&mut Vec<ValId>>,
     lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
 ) -> Option<(BlockId, ValId)> {
     let arr_v = get_reg(cur_regs, site.arr_reg);
@@ -2356,6 +2497,9 @@ fn emit_array_cb_loop<'a>(
     let i_phi = graph.fresh_val();
     let acc_phi = (site.kind == ArrayCbKind::Reduce).then(|| graph.fresh_val());
     let init_acc = site.init_reg.map(|r| get_reg(cur_regs, r));
+    let ctx_init: Vec<ValId> = scalar_ctx.as_deref().cloned().unwrap_or_default();
+    let ctx_phis: Vec<ValId> = ctx_init.iter().map(|_| graph.fresh_val()).collect();
+    let mut ctx_body = ctx_phis.clone();
 
     graph.block_mut(pre_bb).term = Terminator::Jump(header_bb);
 
@@ -2425,6 +2569,7 @@ fn emit_array_cb_loop<'a>(
         cb_this,
         &cb_args,
         Some(caller_fs),
+        (!ctx_body.is_empty()).then_some(&mut ctx_body),
         1,
         lookup_callee,
     )?;
@@ -2522,6 +2667,22 @@ fn emit_array_cb_loop<'a>(
             facts: Facts::unknown(),
             args: vec![(pre_bb, ia), (latch_bb, na)],
         });
+    }
+    for (idx, (&phi_id, (&init_v, &next_v))) in ctx_phis
+        .iter()
+        .zip(ctx_init.iter().zip(ctx_body.iter()))
+        .enumerate()
+    {
+        graph.block_mut(header_bb).phis.push(super::Phi {
+            id: phi_id,
+            reg: caller.reg_count.saturating_add(2 + idx as u16),
+            repr: Repr::Boxed,
+            facts: Facts::unknown(),
+            args: vec![(pre_bb, init_v), (latch_bb, next_v)],
+        });
+    }
+    if let Some(out_ctx) = scalar_ctx {
+        out_ctx.clone_from(&ctx_phis);
     }
 
     let result = match site.kind {
