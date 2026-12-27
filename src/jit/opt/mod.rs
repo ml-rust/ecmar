@@ -1045,6 +1045,36 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Produces an array of enumerable own property keys for `for..in`.
+    ObjectKeys {
+        /// Target object value.
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Captures the `for..in` shape snapshot (`TAG_INT | shape`, or `TAG_UNDEFINED`).
+    ForInSnapShape {
+        /// Target object value.
+        obj: ValId,
+    },
+    /// Captures the `for..in` `(proto_idx << 28) | for_in_proto_ver` snapshot as an f64 bit pattern,
+    /// or `TAG_UNDEFINED`.
+    ForInSnapPacked {
+        /// Target object value.
+        obj: ValId,
+    },
+    /// Returns `true` if `key` still exists on `obj` during `for..in` enumeration.
+    ForInHasKey {
+        /// Target object value.
+        obj: ValId,
+        /// Property key value.
+        key: ValId,
+        /// Optional `(shape, proto+ver)` snapshot values from [`Op::ForInSnapShape`] /
+        /// [`Op::ForInSnapPacked`].
+        snap: Option<(ValId, ValId)>,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Stores an own object slot at a shape-guarded offset.
     StoreField {
         /// Object value (already guarded by `CheckShape`).
@@ -1339,6 +1369,7 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::ArrayPushOne { .. } => Effects::ELEMENTS | Effects::LENGTHS | Effects::MAY_GC,
         Op::Typeof { .. } => Effects::NONE,
         Op::PushTry { .. } | Op::PopTry => Effects::ALL,
+        Op::ForInSnapShape { .. } | Op::ForInSnapPacked { .. } => Effects::NONE,
 
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
@@ -1347,6 +1378,8 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::GetIndexSlow { .. }
         | Op::GetIndexKeyed { .. }
         | Op::HasProp { .. }
+        | Op::ObjectKeys { .. }
+        | Op::ForInHasKey { .. }
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
@@ -1398,6 +1431,10 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::GetIndexSlow { .. }
         | Op::GetIndexKeyed { .. }
         | Op::HasProp { .. }
+        | Op::ObjectKeys { .. }
+        | Op::ForInSnapShape { .. }
+        | Op::ForInSnapPacked { .. }
+        | Op::ForInHasKey { .. }
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
@@ -1529,6 +1566,17 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         Op::HasProp { key, obj, .. } => {
             f(*key);
             f(*obj);
+        }
+        Op::ObjectKeys { obj, .. } | Op::ForInSnapShape { obj } | Op::ForInSnapPacked { obj } => {
+            f(*obj)
+        }
+        Op::ForInHasKey { obj, key, snap, .. } => {
+            f(*obj);
+            f(*key);
+            if let Some((s, p)) = snap {
+                f(*s);
+                f(*p);
+            }
         }
         Op::StoreCtx { val, .. } => f(*val),
         Op::SetGlobal { val, .. } => f(*val),
@@ -1710,6 +1758,17 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         Op::HasProp { key, obj, .. } => {
             *key = f(*key);
             *obj = f(*obj);
+        }
+        Op::ObjectKeys { obj, .. } | Op::ForInSnapShape { obj } | Op::ForInSnapPacked { obj } => {
+            *obj = f(*obj)
+        }
+        Op::ForInHasKey { obj, key, snap, .. } => {
+            *obj = f(*obj);
+            *key = f(*key);
+            if let Some((s, p)) = snap {
+                *s = f(*s);
+                *p = f(*p);
+            }
         }
         Op::StoreCtx { val, .. } => *val = f(*val),
         Op::SetGlobal { val, .. } => *val = f(*val),

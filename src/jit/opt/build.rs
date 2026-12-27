@@ -1168,6 +1168,17 @@ pub fn build_graph_with_lookup<'a>(
                     def_sets[bi][vi] = true;
                 }
             }
+            if let OpCode::ObjectKeys { snap, .. } = op
+                && snap != u16::MAX
+            {
+                let si = snap as usize;
+                if si < reg_count {
+                    def_sets[bi][si] = true;
+                }
+                if si + 1 < reg_count {
+                    def_sets[bi][si + 1] = true;
+                }
+            }
         }
     }
 
@@ -2928,6 +2939,68 @@ pub fn build_graph_with_lookup<'a>(
                         Op::HasProp {
                             key: key_v,
                             obj: obj_v,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::ObjectKeys { dst, obj, snap } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let keys_id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::ObjectKeys { obj: obj_v, frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, keys_id);
+                    if snap != u16::MAX {
+                        let snap_shape = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::ForInSnapShape { obj: obj_v },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        let snap_packed = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::ForInSnapPacked { obj: obj_v },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, snap, snap_shape);
+                        set_reg(&mut cur_regs, snap + 1, snap_packed);
+                    }
+                }
+                OpCode::ForInHasKey {
+                    dst,
+                    obj,
+                    snap,
+                    key,
+                } => {
+                    let obj_v = get_reg(&cur_regs, obj);
+                    let key_v = get_reg(&cur_regs, key);
+                    let snap_vals = if snap == u16::MAX {
+                        None
+                    } else {
+                        Some((get_reg(&cur_regs, snap), get_reg(&cur_regs, snap + 1)))
+                    };
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::ForInHasKey {
+                            obj: obj_v,
+                            key: key_v,
+                            snap: snap_vals,
                             frame,
                         },
                         Repr::Boxed,
@@ -5944,6 +6017,15 @@ fn op_uses(op: OpCode) -> impl Iterator<Item = u16> {
         OpCode::GetIndex { obj, key, .. } => {
             push(obj);
             push(key);
+        }
+        OpCode::ObjectKeys { obj, .. } => push(obj),
+        OpCode::ForInHasKey { obj, snap, key, .. } => {
+            push(obj);
+            push(key);
+            if snap != u16::MAX {
+                push(snap);
+                push(snap + 1);
+            }
         }
         OpCode::SetIndex { obj, key, val } => {
             push(obj);
