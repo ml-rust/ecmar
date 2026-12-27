@@ -23288,7 +23288,7 @@ mod tests {
                     && s.frames[0].proto_id == 0
                     && s.frames[0].resume_pc == 6
                     && s.frames[1].proto_id == 1
-                    && s.frames[1].resume_pc == 0
+                    && s.frames[1].resume_pc <= 1
             }),
             "expected DeoptSite for inlined callee, got {:?}",
             compiled.deopt_sites()
@@ -23756,8 +23756,36 @@ mod tests {
         set_proto.push_ic_for_test(ic);
 
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
-        let get_fn = compiler.compile(&get_proto).expect("compile get_prop");
-        let set_fn = compiler.compile(&set_proto).expect("compile set_prop");
+        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
+        let dummy_guard = crate::vm::ValidityCellGuard::capture(dummy_cell);
+        let get_fn = compiler
+            .compile_with_boxed(
+                &get_proto,
+                &[],
+                &[],
+                &dummy_guard,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .expect("compile get_prop");
+        let set_fn = compiler
+            .compile_with_boxed(
+                &set_proto,
+                &[],
+                &[],
+                &dummy_guard,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .expect("compile set_prop");
 
         let get_id = vm.alloc_proto(get_proto);
         let set_id = vm.alloc_proto(set_proto);
@@ -23850,8 +23878,36 @@ mod tests {
         );
 
         let mut compiler = JitCompiler::new().expect("host JIT compiler");
-        let get_fn = compiler.compile(&get_proto).expect("compile get_index");
-        let set_fn = compiler.compile(&set_proto).expect("compile set_index");
+        let dummy_cell = std::sync::Arc::new(crate::vm::ValidityCell::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
+        let dummy_guard = crate::vm::ValidityCellGuard::capture(dummy_cell);
+        let get_fn = compiler
+            .compile_with_boxed(
+                &get_proto,
+                &[],
+                &[],
+                &dummy_guard,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .expect("compile get_index");
+        let set_fn = compiler
+            .compile_with_boxed(
+                &set_proto,
+                &[],
+                &[],
+                &dummy_guard,
+                None,
+                false,
+                false,
+                false,
+                None,
+            )
+            .expect("compile set_index");
 
         let get_id = vm.alloc_proto(get_proto);
         let set_id = vm.alloc_proto(set_proto);

@@ -470,6 +470,8 @@ pub enum BitOp {
 /// Deoptimization frame snapshot attached to a check or speculative instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameState {
+    /// Prototype ID owning this frame (`graph.proto_id` for caller, callee ID when inlined).
+    pub proto_id: u32,
     /// Bytecode PC to resume at in the interpreter on deoptimization.
     pub pc: u32,
     /// Live bytecode register mappings `(reg, value)` materialized only in the cold exit.

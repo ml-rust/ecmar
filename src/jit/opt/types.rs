@@ -20,6 +20,23 @@ pub fn run_types(graph: &mut OptGraph) {
     let rpo = dom.rpo.clone();
 
     // 1. Forward fixed-point inference of `repr` and `facts`, including phis.
+    // Record original deopt FrameStates before ops are specialized (e.g. GenericArith -> ArithF64)
+    // so inserted CheckNumber/CheckInt guards preserve multi-frame inlined deopt stacks.
+    let mut orig_frames: HashMap<ValId, u32> = HashMap::new();
+    for bb in &graph.blocks {
+        for inst in &bb.insts {
+            match inst.op {
+                Op::GenericArith { frame, .. }
+                | Op::GenericBit { frame, .. }
+                | Op::GenericToNumeric { frame, .. }
+                | Op::CmpBoxed { frame, .. }
+                | Op::ArithI32 { frame, .. } => {
+                    orig_frames.insert(inst.id, frame);
+                }
+                _ => {}
+            }
+        }
+    }
     let mut reprs: HashMap<ValId, Repr> = graph.repr_map();
     let mut facts: HashMap<ValId, Facts> = graph.facts_map();
 
@@ -102,7 +119,7 @@ pub fn run_types(graph: &mut OptGraph) {
     }
 
     // 2. Insert check/unbox/box conversions at representation boundaries.
-    insert_boundary_conversions(graph, &rpo, &mut reprs);
+    insert_boundary_conversions(graph, &rpo, &mut reprs, &orig_frames);
 }
 
 fn infer_inst(
@@ -225,7 +242,6 @@ fn infer_inst(
                 kind,
                 super::CmpKind::Lt | super::CmpKind::Le | super::CmpKind::Gt | super::CmpKind::Ge
             );
-            let is_strict = matches!(kind, super::CmpKind::StrictEq | super::CmpKind::StrictNe);
             let one_str = f_of(lhs).ty == ValueType::String || f_of(rhs).ty == ValueType::String;
             let one_num_one_boxed = !one_str
                 && ((matches!(lr, Repr::I32 | Repr::F64) && rr == Repr::Boxed)
@@ -239,7 +255,7 @@ fn infer_inst(
                     Facts::boolean(),
                 )
             } else if matches!(lr, Repr::I32 | Repr::F64) && matches!(rr, Repr::I32 | Repr::F64)
-                || (one_num_one_boxed && (is_rel || is_strict))
+                || (one_num_one_boxed && is_rel)
                 || (is_rel && lr == Repr::Boxed && rr == Repr::Boxed)
             {
                 (
@@ -270,6 +286,7 @@ fn insert_boundary_conversions(
     graph: &mut OptGraph,
     rpo: &[BlockId],
     reprs: &mut HashMap<ValId, Repr>,
+    orig_frames: &HashMap<ValId, u32>,
 ) {
     for &bb in rpo {
         let bi = bb.idx();
@@ -278,6 +295,7 @@ fn insert_boundary_conversions(
 
         for mut inst in old_insts {
             let pc = inst.pc;
+            let orig_frame = orig_frames.get(&inst.id).copied();
             let can_speculate = !graph.deopted_pcs.contains(&pc);
 
             let coerce_for = |graph: &mut OptGraph,
@@ -319,6 +337,7 @@ fn insert_boundary_conversions(
                     (Repr::Boxed, Repr::I32) if can_speculate => {
                         let frame = frame_opt.unwrap_or_else(|| {
                             graph.add_frame(FrameState {
+                                proto_id: graph.proto_id,
                                 pc,
                                 live_regs: Vec::new(),
                                 caller: None,
@@ -346,6 +365,7 @@ fn insert_boundary_conversions(
                     (Repr::Boxed, Repr::F64) if can_speculate => {
                         let frame = frame_opt.unwrap_or_else(|| {
                             graph.add_frame(FrameState {
+                                proto_id: graph.proto_id,
                                 pc,
                                 live_regs: Vec::new(),
                                 caller: None,
@@ -433,24 +453,24 @@ fn insert_boundary_conversions(
                     }
                 }
                 Op::ArithI32Wrap { lhs, rhs, .. } | Op::BitI32 { lhs, rhs, .. } => {
-                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::I32, None);
+                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::I32, orig_frame);
                     if let Some(r) = rhs {
-                        *r = coerce_for(graph, &mut new_insts, reprs, *r, Repr::I32, None);
+                        *r = coerce_for(graph, &mut new_insts, reprs, *r, Repr::I32, orig_frame);
                     }
                 }
                 Op::ArithF64 { lhs, rhs, .. } => {
-                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::F64, None);
+                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::F64, orig_frame);
                     if let Some(r) = rhs {
-                        *r = coerce_for(graph, &mut new_insts, reprs, *r, Repr::F64, None);
+                        *r = coerce_for(graph, &mut new_insts, reprs, *r, Repr::F64, orig_frame);
                     }
                 }
                 Op::CmpI32 { lhs, rhs, .. } => {
-                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::I32, None);
-                    *rhs = coerce_for(graph, &mut new_insts, reprs, *rhs, Repr::I32, None);
+                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::I32, orig_frame);
+                    *rhs = coerce_for(graph, &mut new_insts, reprs, *rhs, Repr::I32, orig_frame);
                 }
                 Op::CmpF64 { lhs, rhs, .. } => {
-                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::F64, None);
-                    *rhs = coerce_for(graph, &mut new_insts, reprs, *rhs, Repr::F64, None);
+                    *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::F64, orig_frame);
+                    *rhs = coerce_for(graph, &mut new_insts, reprs, *rhs, Repr::F64, orig_frame);
                 }
                 Op::GenericArith {
                     lhs, rhs, frame, ..

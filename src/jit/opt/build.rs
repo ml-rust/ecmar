@@ -1188,6 +1188,7 @@ pub fn build_graph_with_lookup<'a>(
                         &mut graph,
                         bb,
                         pc,
+                        target_pid,
                         callee_view.proto,
                         this_v,
                         &args,
@@ -1230,6 +1231,7 @@ pub fn build_graph_with_lookup<'a>(
                         &mut graph,
                         bb,
                         pc,
+                        target_pid,
                         callee_view.proto,
                         this_v,
                         &args,
@@ -1515,28 +1517,7 @@ pub fn build_graph_with_lookup<'a>(
                     val_defs_in_block.insert(id, graph.block(bb).insts.len() - 1);
                     set_reg(&mut cur_regs, dst, id);
                 }
-                OpCode::AddInt { dst, a, b } => {
-                    let va = get_reg(&cur_regs, a);
-                    let vb = get_reg(&cur_regs, b);
-                    let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let id = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::ArithI32 {
-                            op: ArithOp::Add,
-                            lhs: va,
-                            rhs: Some(vb),
-                            no_overflow: false,
-                            frame,
-                        },
-                        Repr::I32,
-                        Facts::int32(None),
-                    );
-                    val_defs_in_block.insert(id, graph.block(bb).insts.len() - 1);
-                    set_reg(&mut cur_regs, dst, id);
-                }
-                OpCode::Add { dst, a, b } => {
+                OpCode::AddInt { dst, a, b } | OpCode::Add { dst, a, b } => {
                     let id =
                         emit_generic_arith(&mut graph, bb, pc, ArithOp::Add, a, Some(b), &cur_regs);
                     val_defs_in_block.insert(id, graph.block(bb).insts.len() - 1);
@@ -1649,24 +1630,7 @@ pub fn build_graph_with_lookup<'a>(
                     );
                     set_reg(&mut cur_regs, dst, id);
                 }
-                OpCode::LessInt { dst, a, b } => {
-                    let va = get_reg(&cur_regs, a);
-                    let vb = get_reg(&cur_regs, b);
-                    let id = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::CmpI32 {
-                            kind: CmpKind::Lt,
-                            lhs: va,
-                            rhs: vb,
-                        },
-                        Repr::Bool,
-                        Facts::boolean(),
-                    );
-                    set_reg(&mut cur_regs, dst, id);
-                }
-                OpCode::Lt { dst, a, b } => {
+                OpCode::LessInt { dst, a, b } | OpCode::Lt { dst, a, b } => {
                     let id = emit_cmp(&mut graph, bb, pc, CmpKind::Lt, a, b, &cur_regs);
                     set_reg(&mut cur_regs, dst, id);
                 }
@@ -1772,6 +1736,7 @@ fn inline_straight_line_callee<'a>(
     graph: &mut OptGraph,
     bb: BlockId,
     caller_pc: u32,
+    callee_proto_id: u32,
     callee: &FunctionProto,
     this_val: ValId,
     args: &[ValId],
@@ -1804,6 +1769,7 @@ fn inline_straight_line_callee<'a>(
             .map(|(i, &v)| (i as u16, v))
             .collect();
         graph.add_frame(FrameState {
+            proto_id: callee_proto_id,
             pc,
             live_regs,
             caller: caller_fs.clone().map(Box::new),
@@ -2131,23 +2097,88 @@ fn inline_straight_line_callee<'a>(
                 set_reg(&mut regs, dst, elem);
             }
             OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
-                let id = emit_generic_arith(graph, bb, caller_pc, ArithOp::Add, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Add,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Sub { dst, a, b } => {
-                let id = emit_generic_arith(graph, bb, caller_pc, ArithOp::Sub, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Sub,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Mul { dst, a, b } => {
-                let id = emit_generic_arith(graph, bb, caller_pc, ArithOp::Mul, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Mul,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Div { dst, a, b } => {
-                let id = emit_generic_arith(graph, bb, caller_pc, ArithOp::Div, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Div,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Mod { dst, a, b } => {
-                let id = emit_generic_arith(graph, bb, caller_pc, ArithOp::Mod, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Mod,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::IncLocal { dst } => {
@@ -2203,7 +2234,20 @@ fn inline_straight_line_callee<'a>(
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Neg { dst, src } => {
-                let id = emit_generic_arith(graph, bb, caller_pc, ArithOp::Neg, src, None, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericArith {
+                        op: ArithOp::Neg,
+                        lhs: get_reg(&regs, src),
+                        rhs: None,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Pos { dst, src } => {
@@ -2220,31 +2264,122 @@ fn inline_straight_line_callee<'a>(
                 set_reg(&mut regs, dst, id);
             }
             OpCode::BitAnd { dst, a, b } => {
-                let id = emit_generic_bit(graph, bb, caller_pc, BitOp::And, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::And,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::BitOr { dst, a, b } => {
-                let id = emit_generic_bit(graph, bb, caller_pc, BitOp::Or, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Or,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::BitXor { dst, a, b } => {
-                let id = emit_generic_bit(graph, bb, caller_pc, BitOp::Xor, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Xor,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Shl { dst, a, b } => {
-                let id = emit_generic_bit(graph, bb, caller_pc, BitOp::Shl, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Shl,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Shr { dst, a, b } => {
-                let id = emit_generic_bit(graph, bb, caller_pc, BitOp::Shr, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Shr,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::UShr { dst, a, b } => {
-                let id = emit_generic_bit(graph, bb, caller_pc, BitOp::UShr, a, Some(b), &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::UShr,
+                        lhs: get_reg(&regs, a),
+                        rhs: Some(get_reg(&regs, b)),
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::BitNot { dst, src } => {
-                let id = emit_generic_bit(graph, bb, caller_pc, BitOp::Not, src, None, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GenericBit {
+                        op: BitOp::Not,
+                        lhs: get_reg(&regs, src),
+                        rhs: None,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Not { dst, src } => {
@@ -2320,6 +2455,7 @@ fn inline_straight_line_callee<'a>(
                     graph,
                     bb,
                     caller_pc,
+                    pid,
                     nested.proto,
                     undef,
                     &nested_args,
@@ -2361,6 +2497,7 @@ fn inline_straight_line_callee<'a>(
                     graph,
                     bb,
                     caller_pc,
+                    pid,
                     nested.proto,
                     tv,
                     &nested_args,
@@ -2565,6 +2702,7 @@ fn emit_array_cb_loop<'a>(
         graph,
         body_bb,
         site.call_pc,
+        site.cb_proto_id,
         cb_view.proto,
         cb_this,
         &cb_args,
@@ -3223,6 +3361,7 @@ fn push_frame(graph: &mut OptGraph, pc: u32, cur_regs: &[ValId]) -> u32 {
         .map(|(i, &v)| (i as u16, v))
         .collect();
     graph.add_frame(FrameState {
+        proto_id: graph.proto_id,
         pc,
         live_regs,
         caller: None,

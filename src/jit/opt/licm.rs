@@ -342,6 +342,7 @@ fn remap_frame_state_recursive(
     };
     Some((
         FrameState {
+            proto_id: fs.proto_id,
             pc: fs.pc,
             live_regs: new_live,
             caller: new_caller,
