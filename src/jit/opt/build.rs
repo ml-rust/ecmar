@@ -1606,14 +1606,20 @@ pub fn build_graph_with_lookup<'a>(
                 }
                 OpCode::GetGlobal { dst, name_idx } => {
                     let frame = push_frame(&mut graph, pc, &cur_regs);
-                    let id = emit_inst(
-                        &mut graph,
-                        bb,
-                        pc,
-                        Op::GetGlobal { name_idx, frame },
-                        Repr::Boxed,
-                        Facts::unknown(),
+                    let is_typeof_target = matches!(
+                        code.get(pc as usize + 1),
+                        Some(OpCode::Typeof { src, .. }) if *src == dst
                     );
+                    let op = if is_typeof_target {
+                        Op::BytecodeOp {
+                            pc,
+                            dst: Some(dst),
+                            frame,
+                        }
+                    } else {
+                        Op::GetGlobal { name_idx, frame }
+                    };
+                    let id = emit_inst(&mut graph, bb, pc, op, Repr::Boxed, Facts::unknown());
                     set_reg(&mut cur_regs, dst, id);
                 }
                 OpCode::LoadCtx { dst, depth, slot } => {
