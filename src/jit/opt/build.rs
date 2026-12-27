@@ -350,6 +350,27 @@ fn supports_inline_callee<'a>(
     has_return && matches!(proto.code.last(), Some(OpCode::Return { .. }))
 }
 
+fn is_direct_native_builtin(builtin_id: BuiltinId, argc: u16, is_method: bool) -> bool {
+    (is_method
+        && matches!(
+            (builtin_id, argc),
+            (BuiltinId::MapGet, 1)
+                | (BuiltinId::MapSet, 2)
+                | (BuiltinId::ArrayJoin, 0 | 1)
+                | (BuiltinId::ArraySlice, 0..=2)
+                | (BuiltinId::StringIndexOf, 1)
+                | (BuiltinId::StringSlice, 1)
+                | (BuiltinId::StringSplit, 1)
+                | (BuiltinId::ObjectHasOwnProperty, 1)
+        ))
+        || matches!(
+            (builtin_id, argc),
+            (BuiltinId::ParseInt, 1 | 2)
+                | (BuiltinId::ArrayIsArray, 1)
+                | (BuiltinId::StringCtor, 1)
+        )
+}
+
 fn lookup_mono_js_callee<'a>(
     proto: &FunctionProto,
     call_ic_idx: u16,
@@ -1800,14 +1821,32 @@ pub fn build_graph_with_lookup<'a>(
                         );
                         let args: Box<[ValId]> =
                             (0..argc).map(|i| get_reg(&cur_regs, base + i)).collect();
-                        let expected_proto =
-                            proto.call_ics.get(call_ic_idx as usize).and_then(|ic| {
-                                match ic.target {
-                                    CallTarget::JsProto { proto_id } => Some(proto_id),
-                                    _ => None,
-                                }
-                            });
+                        let ic_target =
+                            proto.call_ics.get(call_ic_idx as usize).map(|ic| ic.target);
                         let frame = push_frame(&mut graph, pc, &cur_regs);
+                        if let Some(CallTarget::NativeBuiltin { id }) = ic_target
+                            && is_direct_native_builtin(id, argc, false)
+                        {
+                            return emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::DirectNativeCall {
+                                    callee: callee_v,
+                                    this_val: this_v,
+                                    args,
+                                    builtin_id: id,
+                                    call_ic_idx: Some(u32::from(call_ic_idx)),
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                        }
+                        let expected_proto = match ic_target {
+                            Some(CallTarget::JsProto { proto_id }) => Some(proto_id),
+                            _ => None,
+                        };
                         emit_inst(
                             &mut graph,
                             bb,
@@ -1895,14 +1934,64 @@ pub fn build_graph_with_lookup<'a>(
                         let this_v = get_reg(&cur_regs, this_reg);
                         let args: Box<[ValId]> =
                             (0..argc).map(|i| get_reg(&cur_regs, base + i)).collect();
-                        let expected_proto =
-                            proto.call_ics.get(call_ic_idx as usize).and_then(|ic| {
-                                match ic.target {
-                                    CallTarget::JsProto { proto_id } => Some(proto_id),
-                                    _ => None,
-                                }
-                            });
+                        let ic_target =
+                            proto.call_ics.get(call_ic_idx as usize).map(|ic| ic.target);
                         let frame = push_frame(&mut graph, pc, &cur_regs);
+                        if matches!(
+                            ic_target,
+                            Some(CallTarget::NativeBuiltin {
+                                id: BuiltinId::ArrayPush,
+                            })
+                        ) && argc == 1
+                        {
+                            let _ = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::CheckArrayMethod {
+                                    callee: callee_v,
+                                    builtin_id: BuiltinId::ArrayPush.index() as u8,
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                            return emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::ArrayPushOne {
+                                    arr: this_v,
+                                    val: args[0],
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                        }
+                        if let Some(CallTarget::NativeBuiltin { id }) = ic_target
+                            && is_direct_native_builtin(id, argc, true)
+                        {
+                            return emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::DirectNativeCall {
+                                    callee: callee_v,
+                                    this_val: this_v,
+                                    args,
+                                    builtin_id: id,
+                                    call_ic_idx: Some(u32::from(call_ic_idx)),
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                        }
+                        let expected_proto = match ic_target {
+                            Some(CallTarget::JsProto { proto_id }) => Some(proto_id),
+                            _ => None,
+                        };
                         emit_inst(
                             &mut graph,
                             bb,
