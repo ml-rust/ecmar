@@ -1230,14 +1230,14 @@ impl<'a> LowerState<'a> {
             Repr::I32 | Repr::U32 => val,
             Repr::Bool => builder.ins().uextend(types::I32, val),
             Repr::F64 => {
-                let min_v = builder.ins().f64const(-2_147_483_648.0);
-                let max_v = builder.ins().f64const(2_147_483_647.0);
+                let min_v = builder.ins().f64const(-4_503_599_627_370_496.0);
+                let max_v = builder.ins().f64const(4_503_599_627_370_496.0);
                 let ge_min = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, val, min_v);
                 let le_max = builder.ins().fcmp(FloatCC::LessThanOrEqual, val, max_v);
                 let in_range = builder.ins().band(ge_min, le_max);
                 let not_ok = builder.ins().bxor_imm_u(in_range, 1);
                 self.emit_deopt_if(builder, not_ok, frame);
-                builder.ins().fcvt_to_sint_sat(types::I32, val)
+                self.f64_to_i32_trunc(builder, val)
             }
             Repr::Boxed => {
                 let done_blk = builder.create_block();
@@ -1296,14 +1296,14 @@ impl<'a> LowerState<'a> {
 
                 builder.switch_to_block(f64_blk);
                 let fv = builder.ins().bitcast(types::F64, MemFlagsData::new(), val);
-                let min_v = builder.ins().f64const(-2_147_483_648.0);
-                let max_v = builder.ins().f64const(2_147_483_647.0);
+                let min_v = builder.ins().f64const(-4_503_599_627_370_496.0);
+                let max_v = builder.ins().f64const(4_503_599_627_370_496.0);
                 let ge_min = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, fv, min_v);
                 let le_max = builder.ins().fcmp(FloatCC::LessThanOrEqual, fv, max_v);
                 let in_range = builder.ins().band(ge_min, le_max);
                 let not_ok = builder.ins().bxor_imm_u(in_range, 1);
                 self.emit_deopt_if(builder, not_ok, frame);
-                let fi = builder.ins().fcvt_to_sint_sat(types::I32, fv);
+                let fi = self.f64_to_i32_trunc(builder, fv);
                 builder.ins().jump(done_blk, &[BlockArg::Value(fi)]);
 
                 builder.switch_to_block(deopt_blk);
