@@ -8780,6 +8780,18 @@ impl<'a> LowerState<'a> {
         );
 
         builder.switch_to_block(check_packed_blk);
+        let true_i8 = builder.ins().iconst(types::I8, 1);
+        let len_zero = builder.ins().icmp_imm_s(IntCC::Equal, l_len, 0);
+        let nz_str_blk = builder.create_block();
+        builder.ins().brif(
+            len_zero,
+            done_blk,
+            &[BlockArg::Value(true_i8)],
+            nz_str_blk,
+            &[],
+        );
+
+        builder.switch_to_block(nz_str_blk);
         let l_flags = builder
             .ins()
             .load(types::I8, MemFlagsData::trusted(), l_hdr, 7);
@@ -8787,21 +8799,26 @@ impl<'a> LowerState<'a> {
             .ins()
             .load(types::I8, MemFlagsData::trusted(), r_hdr, 7);
         let both_flags = builder.ins().band(l_flags, r_flags);
-        let packed_bit = builder
-            .ins()
-            .band_imm_s(both_flags, i64::from(STR_FLAG_PACKED_ASCII.bits()));
+        let packed_mask = i64::from(STR_FLAG_PACKED_ASCII.bits());
+        let ascii_mask = i64::from(crate::heap::STR_FLAG_ASCII.bits());
+        let packed_bit = builder.ins().band_imm_s(both_flags, packed_mask);
         let both_packed = builder.ins().icmp_imm_s(IntCC::NotEqual, packed_bit, 0);
+        let not_packed_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(both_packed, str_packed_blk, &[], not_packed_blk, &[]);
+
+        builder.switch_to_block(str_packed_blk);
         let short_ok = builder
             .ins()
             .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, l_len, 8);
-        let len_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, l_len, 0);
-        let packed_short = builder.ins().band(both_packed, short_ok);
-        let packed_short = builder.ins().band(packed_short, len_nz);
+        let packed8_blk = builder.create_block();
+        let packed_long_blk = builder.create_block();
         builder
             .ins()
-            .brif(packed_short, str_packed_blk, &[], str_slow_blk, &[]);
+            .brif(short_ok, packed8_blk, &[], packed_long_blk, &[]);
 
-        builder.switch_to_block(str_packed_blk);
+        builder.switch_to_block(packed8_blk);
         let l_word = builder
             .ins()
             .load(types::I64, MemFlagsData::trusted(), l_hdr, 24);
@@ -8810,6 +8827,128 @@ impl<'a> LowerState<'a> {
             .load(types::I64, MemFlagsData::trusted(), r_hdr, 24);
         let words_eq = builder.ins().icmp(IntCC::Equal, l_word, r_word);
         builder.ins().jump(done_blk, &[BlockArg::Value(words_eq)]);
+
+        // Inline ASCII strings with 9..=30 bytes occupy `STR_INLINE_CELL_WORDS` (4 zero-padded words).
+        builder.switch_to_block(packed_long_blk);
+        let len_le30 = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, l_len, 30);
+        let packed30_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(len_le30, packed30_blk, &[], str_slow_blk, &[]);
+
+        builder.switch_to_block(packed30_blk);
+        let mut diff = builder.ins().iconst(types::I64, 0);
+        for i in 0..4 {
+            let off = 24 + i * 8;
+            let lv = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), l_hdr, off);
+            let rv = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), r_hdr, off);
+            let x = builder.ins().bxor(lv, rv);
+            diff = builder.ins().bor(diff, x);
+        }
+        let all_eq = builder.ins().icmp_imm_s(IntCC::Equal, diff, 0);
+        builder.ins().jump(done_blk, &[BlockArg::Value(all_eq)]);
+
+        // Flat/shared/sliced ASCII pointers: reject on first/last 8-byte mismatch,
+        // accept on pointer equality or when `len <= 16` and both halves match.
+        builder.switch_to_block(not_packed_blk);
+        let either_flags = builder.ins().bor(l_flags, r_flags);
+        let ascii_bit = builder.ins().band_imm_s(both_flags, ascii_mask);
+        let both_ascii = builder.ins().icmp_imm_s(IntCC::NotEqual, ascii_bit, 0);
+        let any_packed_bit = builder.ins().band_imm_s(either_flags, packed_mask);
+        let none_packed = builder.ins().icmp_imm_s(IntCC::Equal, any_packed_bit, 0);
+        let len_ge8 = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, l_len, 8);
+        let l_ptr_raw = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), l_hdr, 24);
+        let r_ptr_raw = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), r_hdr, 24);
+        let lp_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, l_ptr_raw, 0);
+        let rp_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, r_ptr_raw, 0);
+        let flat_ok = builder.ins().band(both_ascii, none_packed);
+        let flat_ok = builder.ins().band(flat_ok, len_ge8);
+        let flat_ok = builder.ins().band(flat_ok, lp_nz);
+        let flat_ok = builder.ins().band(flat_ok, rp_nz);
+        let flat_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(flat_ok, flat_blk, &[], str_slow_blk, &[]);
+
+        builder.switch_to_block(flat_blk);
+        let ptr_eq = builder.ins().icmp(IntCC::Equal, l_ptr_raw, r_ptr_raw);
+        let flat_cmp_blk = builder.create_block();
+        builder.ins().brif(
+            ptr_eq,
+            done_blk,
+            &[BlockArg::Value(true_i8)],
+            flat_cmp_blk,
+            &[],
+        );
+
+        builder.switch_to_block(flat_cmp_blk);
+        let pa = if self.ptr_ty == types::I64 {
+            l_ptr_raw
+        } else {
+            builder.ins().ireduce(self.ptr_ty, l_ptr_raw)
+        };
+        let pb = if self.ptr_ty == types::I64 {
+            r_ptr_raw
+        } else {
+            builder.ins().ireduce(self.ptr_ty, r_ptr_raw)
+        };
+        let unaligned = MemFlagsData::new();
+        let head_a = builder.ins().load(types::I64, unaligned, pa, 0);
+        let head_b = builder.ins().load(types::I64, unaligned, pb, 0);
+        let head_eq = builder.ins().icmp(IntCC::Equal, head_a, head_b);
+        let flat_tail_blk = builder.create_block();
+        builder.ins().brif(
+            head_eq,
+            flat_tail_blk,
+            &[],
+            done_blk,
+            &[BlockArg::Value(false_i8)],
+        );
+
+        builder.switch_to_block(flat_tail_blk);
+        let tail_off_i32 = builder.ins().iadd_imm_s(l_len, -8);
+        let tail_off = if self.ptr_ty == types::I32 {
+            tail_off_i32
+        } else {
+            builder.ins().uextend(self.ptr_ty, tail_off_i32)
+        };
+        let ta_ptr = builder.ins().iadd(pa, tail_off);
+        let tb_ptr = builder.ins().iadd(pb, tail_off);
+        let tail_a = builder.ins().load(types::I64, unaligned, ta_ptr, 0);
+        let tail_b = builder.ins().load(types::I64, unaligned, tb_ptr, 0);
+        let tail_eq = builder.ins().icmp(IntCC::Equal, tail_a, tail_b);
+        let flat_tail_eq_blk = builder.create_block();
+        builder.ins().brif(
+            tail_eq,
+            flat_tail_eq_blk,
+            &[],
+            done_blk,
+            &[BlockArg::Value(false_i8)],
+        );
+
+        builder.switch_to_block(flat_tail_eq_blk);
+        let len_le16 = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, l_len, 16);
+        builder.ins().brif(
+            len_le16,
+            done_blk,
+            &[BlockArg::Value(true_i8)],
+            str_slow_blk,
+            &[],
+        );
 
         builder.set_cold_block(str_slow_blk);
         builder.switch_to_block(str_slow_blk);
