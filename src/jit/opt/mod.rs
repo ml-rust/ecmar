@@ -996,6 +996,20 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Megamorphic property read probing the VM-wide direct-mapped cache,
+    /// falling back directly to `JitHelpers::get_prop` on miss.
+    GetPropMega {
+        /// Receiver object value.
+        obj: ValId,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Interned property atom id (`atom.0 < u32::MAX`).
+        atom_id: u32,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Computed property read via `JitHelpers::get_index` (avoids `exec_single_op`).
     GetIndexSlow {
         /// Receiver object value.
@@ -1302,6 +1316,7 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
+        | Op::GetPropMega { .. }
         | Op::GetIndexSlow { .. }
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
@@ -1350,6 +1365,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
+        | Op::GetPropMega { .. }
         | Op::GetIndexSlow { .. }
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
@@ -1461,6 +1477,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::LoadField { obj, .. }
         | Op::GetProp { obj, .. }
         | Op::GetPropPoly { obj, .. }
+        | Op::GetPropMega { obj, .. }
         | Op::GetPrivate { obj, .. } => f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             f(*idx);
@@ -1634,6 +1651,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::LoadField { obj, .. }
         | Op::GetProp { obj, .. }
         | Op::GetPropPoly { obj, .. }
+        | Op::GetPropMega { obj, .. }
         | Op::GetPrivate { obj, .. } => *obj = f(*obj),
         Op::CheckBounds { idx, len, .. } => {
             *idx = f(*idx);

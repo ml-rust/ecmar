@@ -18,6 +18,17 @@ use crate::value::HeapKind;
 /// Maximum number of polymorphic property IC arms emitted inline in `opt`.
 const MAX_OPT_POLY_ARMS: usize = 8;
 
+/// Returns the interned string atom id if `name_idx` is a string key usable in the mega cache.
+fn mega_prop_atom(proto: &FunctionProto, name_idx: u16) -> Option<u32> {
+    if let Some(Some(crate::atom::PropertyKey::String(atom))) =
+        proto.const_keys.get(name_idx as usize)
+        && atom.0 < u32::MAX
+    {
+        return Some(atom.0);
+    }
+    None
+}
+
 /// Returns the single monomorphic own-data `(shape, slot)` entry (inline or overflow)
 /// if `ic_idx` holds no proto, setter, or transition entries.
 fn mono_own_inline_entry(proto: &FunctionProto, ic_idx: u16) -> Option<IcEntry> {
@@ -2065,12 +2076,24 @@ pub fn build_graph_with_lookup<'a>(
                     } else {
                         let poly_entries =
                             collect_poly_get_entries(proto, ic_idx, &mut graph.validity_cells);
+                        let is_mega = matches!(
+                            proto.ic_slot(ic_idx as usize),
+                            Some(IcSlot::Full(ic)) if ic.state() == IcState::Megamorphic
+                        );
                         let op = if !poly_entries.is_empty() {
                             Op::GetPropPoly {
                                 obj: obj_v,
                                 name_idx,
                                 ic_idx,
                                 entries: poly_entries.into_boxed_slice(),
+                                frame,
+                            }
+                        } else if is_mega && let Some(atom_id) = mega_prop_atom(proto, name_idx) {
+                            Op::GetPropMega {
+                                obj: obj_v,
+                                name_idx,
+                                atom_id,
+                                ic_idx,
                                 frame,
                             }
                         } else {
