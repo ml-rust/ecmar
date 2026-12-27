@@ -339,6 +339,7 @@ fn error_matches_type(err: &EcmaError, expected: &str, realm: &mut Realm) -> boo
         EcmaError::ReferenceError(_) => expected == "ReferenceError",
         EcmaError::TypeError(_) => expected == "TypeError",
         EcmaError::RangeError(_) => expected == "RangeError",
+        EcmaError::Host { name, .. } => name == expected,
         EcmaError::Thrown(msg) => message_matches_type(msg, expected),
         EcmaError::OutOfMemory | EcmaError::FuelExhausted | EcmaError::Timeout => false,
     };
