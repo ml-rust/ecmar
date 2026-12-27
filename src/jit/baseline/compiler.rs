@@ -361,6 +361,7 @@ mod x86_64_impl {
     const OFF_GET_GLOBAL: i32 = offset_of!(JitHelpers, get_global) as i32;
     const OFF_SET_GLOBAL: i32 = offset_of!(JitHelpers, set_global) as i32;
     const OFF_GET_PROP: i32 = offset_of!(JitHelpers, get_prop) as i32;
+    const OFF_HC_HAS_NAMED: i32 = offset_of!(JitHelpers, hc_has_named) as i32;
     const OFF_SET_PROP: i32 = offset_of!(JitHelpers, set_prop) as i32;
     const OFF_DEFINE_OWN_PROP: i32 = offset_of!(JitHelpers, define_own_prop) as i32;
     const OFF_GET_INDEX: i32 = offset_of!(JitHelpers, get_index) as i32;
@@ -560,6 +561,7 @@ mod x86_64_impl {
         write_barrier: usize,
         is_truthy: usize,
         guard_obj_hdr: usize,
+        guard_obj_hdr_get: usize,
     }
 
     impl SharedBaselineStubs {
@@ -594,6 +596,7 @@ mod x86_64_impl {
             let write_barrier = emit_shared_write_barrier(&mut a);
             let is_truthy = emit_shared_is_truthy(&mut a);
             let guard_obj_hdr = emit_shared_guard_obj_hdr(&mut a);
+            let guard_obj_hdr_get = emit_shared_guard_obj_hdr_get(&mut a);
 
             let mem = ExecMem::from_code_checked(&a.code, 0).ok()?;
             let base = mem.as_ptr() as usize;
@@ -620,6 +623,7 @@ mod x86_64_impl {
                 write_barrier: base + write_barrier,
                 is_truthy: base + is_truthy,
                 guard_obj_hdr: base + guard_obj_hdr,
+                guard_obj_hdr_get: base + guard_obj_hdr_get,
             })
         }
     }
@@ -1233,6 +1237,53 @@ mod x86_64_impl {
         pos
     }
 
+    /// Shared non-dict Object arena-header guard stub for non-`"length"`, non-index property reads.
+    /// Allows `OBJ_FLAG_HOST_COLLECTION_OVERRIDE` when `JitHelpers::hc_has_named` returns `0`.
+    /// Input: `rax = obj_bits`. On hit: `rcx = cell_off`, `rdx = hdr_ptr` (non-zero).
+    /// On miss: `rdx = 0`. Clobbers `r9`, `r10`, `rdi`, `rsi`.
+    fn emit_shared_guard_obj_hdr_get(a: &mut X64Asm) -> usize {
+        let pos = a.pos();
+        let mut miss = Vec::new();
+        emit_guard_handle_prefix_into(a, OBJECT_HANDLE_PREFIX, &mut miss);
+        emit_arena_hdr_into(a, &mut miss);
+        a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+        a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+        a.and_rr32(Reg::R9, Reg::R10);
+        miss.push(a.jcc_rel32(Cond::Ne));
+
+        a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+        a.mov_ri32(Reg::R10, ARENA_FLAG_HOST_COLLECTION_OVERRIDE);
+        a.and_rr32(Reg::R9, Reg::R10);
+        let check_hc = a.jcc_rel32(Cond::Ne);
+        a.ret();
+
+        let check_hc_pos = a.pos();
+        a.patch_rel32(check_hc, check_hc_pos);
+        // Save `rcx` (cell_off) and `rdx` (hdr_ptr) across the leaf C call (16-byte aligned).
+        a.sub_ri64(Reg::Rsp, 24);
+        a.mov_mr(Reg::Rsp, 0, Reg::Rcx);
+        a.mov_mr(Reg::Rsp, 8, Reg::Rdx);
+        a.mov_rr(Reg::Rsi, Reg::Rax);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, OFF_HC_HAS_NAMED);
+        a.call_r(Reg::Rax);
+        a.mov_rm(Reg::Rcx, Reg::Rsp, 0);
+        a.mov_rm(Reg::Rdx, Reg::Rsp, 8);
+        a.add_ri64(Reg::Rsp, 24);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::Ne));
+        a.ret();
+
+        let miss_pos = a.pos();
+        for p in miss {
+            a.patch_rel32(p, miss_pos);
+        }
+        a.xor_rr32(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        pos
+    }
+
     /// Shared `get_prop` stub that probes `JitContext::mega_prop_cache_ptr` for an own
     /// inline data property on a non-dict, non-host-collection-override `HeapKind::Object`
     /// before tail-jumping to the slow `get_prop` stub.
@@ -1369,6 +1420,7 @@ mod x86_64_impl {
         push_try_patches: Vec<usize>,
         pop_try_patches: Vec<usize>,
         guard_obj_hdr_patches: Vec<usize>,
+        guard_obj_hdr_get_patches: Vec<usize>,
         pc_patches: Vec<(usize, u32)>,
         embedded_proto_ids: Vec<u32>,
         validity_cells: Vec<std::sync::Arc<crate::vm::ValidityCell>>,
@@ -1403,6 +1455,7 @@ mod x86_64_impl {
                 push_try_patches: Vec::new(),
                 pop_try_patches: Vec::new(),
                 guard_obj_hdr_patches: Vec::new(),
+                guard_obj_hdr_get_patches: Vec::new(),
                 pc_patches: Vec::new(),
                 embedded_proto_ids: Vec::new(),
                 validity_cells: Vec::new(),
@@ -1573,6 +1626,8 @@ mod x86_64_impl {
             self.emit_stub_trampoline_simple(p, stubs.is_truthy);
             let p = std::mem::take(&mut self.guard_obj_hdr_patches);
             self.emit_stub_trampoline_simple(p, stubs.guard_obj_hdr);
+            let p = std::mem::take(&mut self.guard_obj_hdr_get_patches);
+            self.emit_stub_trampoline_simple(p, stubs.guard_obj_hdr_get);
         }
 
         fn emit_stub_trampoline_err(
@@ -2201,9 +2256,25 @@ mod x86_64_impl {
                 .and_then(|ic| ic.entries().first())
                 .filter(|e| (e.slot as usize) < INLINE_PROP_SLOTS)
             {
+                let allow_hc_no_named =
+                    proto
+                        .constants
+                        .get(usize::from(name_idx))
+                        .is_some_and(|c| match c {
+                            Constant::String(s) => {
+                                s.as_ref() != "length"
+                                    && s.as_ref() != "prototype"
+                                    && crate::atom::parse_array_index(s).is_none()
+                            }
+                            _ => false,
+                        });
                 self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
                 let call_off = self.a.call_rel32();
-                self.guard_obj_hdr_patches.push(call_off);
+                if allow_hc_no_named {
+                    self.guard_obj_hdr_get_patches.push(call_off);
+                } else {
+                    self.guard_obj_hdr_patches.push(call_off);
+                }
                 self.a.test_rr(Reg::Rdx, Reg::Rdx);
                 miss.push(self.a.jcc_rel32(Cond::E));
 

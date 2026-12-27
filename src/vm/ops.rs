@@ -1158,7 +1158,12 @@ impl Vm {
         let handle = obj.as_handle()?;
         if handle.kind() == HeapKind::Object {
             if self.heap.is_host_collection(handle) {
-                return None;
+                let allow_own_ic = self.heap.host_collection_ref(handle).is_some_and(|c| {
+                    !c.supports_indexed() && (!c.supports_named() || !c.has_named_properties())
+                });
+                if !allow_own_ic {
+                    return None;
+                }
             }
             let shape = match self.heap.obj(handle) {
                 Some(o) if !o.is_dict() => o.shape(),
@@ -1395,9 +1400,14 @@ impl Vm {
                 let is_host_coll =
                     !Self::is_symbol_key(name) && self.heap.is_host_collection(handle);
                 if is_host_coll {
-                    let needs_early = self.heap.is_host_collection_override(handle)
-                        || name == "length"
-                        || parse_array_index(name).is_some();
+                    let is_override = self.heap.is_host_collection_override(handle);
+                    let has_named = is_override
+                        && self
+                            .heap
+                            .host_collection_ref(handle)
+                            .is_some_and(|c| c.supports_named() && c.has_named_properties());
+                    let needs_early =
+                        has_named || name == "length" || parse_array_index(name).is_some();
                     if needs_early
                         && let Some(val) =
                             self.host_collection_get_prop_checked(obj, handle, name, key)?
@@ -1579,13 +1589,15 @@ impl Vm {
                     );
                 }
                 if is_host_coll
-                    && let Some(coll) = self.heap.host_collection_rc(handle)
-                    && coll.supports_named()
-                    && coll.has_named_properties()
+                    && self
+                        .heap
+                        .host_collection_ref(handle)
+                        .is_some_and(|c| c.supports_named() && c.has_named_properties())
                     && !match proto {
                         Some(p) => self.find_proto_chain_property(p, name, key, 64)?.0 != 0,
                         None => false,
                     }
+                    && let Some(coll) = self.heap.host_collection_rc(handle)
                 {
                     if let Some(v) = coll.get_named(self, handle, name)? {
                         return Ok(v);
@@ -7451,9 +7463,7 @@ impl Vm {
                 }
             }
         }
-        if let Some(proto) = self.direct_proto_of_handle(handle)
-            && self.has_property_str_unified(JsValue::from_handle(proto), name)
-        {
+        if let Some(proto) = self.direct_proto_of_handle(handle) {
             return self.get_proto_property_keyed(Some(proto), obj, name, key);
         }
         Ok(JsValue::undefined())

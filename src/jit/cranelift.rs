@@ -1352,6 +1352,7 @@ struct HelperSigs {
     host_collection_get_index: SigRef,
     host_collection_length: SigRef,
     host_collection_get_named: SigRef,
+    hc_has_named: SigRef,
     i32_to_str: SigRef,
     is_string_ctor: SigRef,
     #[cfg(feature = "ic-check")]
@@ -1607,6 +1608,7 @@ impl HelperSigs {
                 &[ptr_ty, types::I64, types::I32, types::I32],
                 types::I64,
             )),
+            hc_has_named: builder.import_signature(mk(&[ptr_ty, types::I64], types::I32)),
             i32_to_str: builder.import_signature(mk(&[ptr_ty, types::I32], types::I64)),
             is_string_ctor: builder.import_signature(mk(&[ptr_ty, types::I64], types::I32)),
             context_op: builder.import_signature(mk(&[ptr_ty, types::I32, types::I32], types::I32)),
@@ -7637,6 +7639,73 @@ fn emit_arena_object_hdr(
     (cell_off, hdr, shape)
 }
 
+/// Like [`emit_arena_object_hdr`], but when `OBJ_FLAG_HOST_COLLECTION_OVERRIDE` is set,
+/// calls the leaf helper `jit_hc_has_named` and only branches to `slow_block` when
+/// `has_named_properties()` returns non-zero.
+///
+/// Only safe for non-`"length"`, non-`"prototype"`, non-array-index property reads.
+fn emit_arena_object_hdr_allow_hc_no_named(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    obj_v: Value,
+    slow_block: Block,
+    forbidden_flags: u8,
+) -> Option<(Value, Value, Value)> {
+    let arena_ok = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
+    let shift_32 = builder.ins().iconst(types::I64, 32);
+    let prefix = builder.ins().ushr(obj_v, shift_32);
+    let want_prefix = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
+    let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+    let cell_off = builder.ins().ireduce(types::I32, obj_v);
+    let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+    let addr_ok = builder.ins().band(arena_ok, prefix_ok);
+    let addr_ok = builder.ins().band(addr_ok, cell_ok);
+
+    let hdr_blk = builder.create_block();
+    builder.ins().brif(addr_ok, hdr_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(hdr_blk);
+    let hdr = emit_arena_hdr(builder, state, cell_off);
+    let flags = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), hdr, 7);
+    let bad_flags = builder.ins().band_imm_s(flags, i64::from(forbidden_flags));
+    let flags_ok = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
+    let hc_check_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(flags_ok, hc_check_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(hc_check_blk);
+    let ovr_bit = builder.ins().band_imm_s(
+        flags,
+        i64::from(crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()),
+    );
+    let is_ovr = builder.ins().icmp_imm_s(IntCC::NotEqual, ovr_bit, 0);
+    let hc_call_blk = builder.create_block();
+    builder.set_cold_block(hc_call_blk);
+    let ok_blk = builder.create_block();
+    builder.ins().brif(is_ovr, hc_call_blk, &[], ok_blk, &[]);
+
+    builder.switch_to_block(hc_call_blk);
+    let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, hc_has_named));
+    let inst =
+        builder
+            .ins()
+            .call_indirect(state.sigs.hc_has_named, fn_ptr, &[state.ctx_ptr, obj_v]);
+    let has_named = *builder.inst_results(inst).first()?;
+    let no_named = builder.ins().icmp_imm_s(IntCC::Equal, has_named, 0);
+    builder.ins().brif(no_named, ok_blk, &[], slow_block, &[]);
+
+    builder.switch_to_block(ok_blk);
+    let shape = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+    Some((cell_off, hdr, shape))
+}
+
 /// Guards that `arena_base != 0`, `val_v` carries `expected_prefix`, and `cell_off != 0`.
 /// Returns `(cell_off_i32, hdr_ptr)` in the continuation block.
 fn emit_arena_kind_hdr(
@@ -12883,6 +12952,11 @@ fn emit_get_prop(
         state.proto.constants.get(name_idx as usize),
         Some(crate::bytecode::Constant::String(s)) if s.as_ref() == "prototype"
     );
+    let is_array_index = matches!(
+        state.proto.constants.get(name_idx as usize),
+        Some(crate::bytecode::Constant::String(s)) if crate::atom::parse_array_index(s).is_some()
+    );
+    let allow_hc_no_named = !is_length && !is_prototype && !is_array_index;
 
     // Reuse an existing shape fact to skip tag, kind, header, flags, len, and shape checks.
     if !is_length
@@ -12942,14 +13016,24 @@ fn emit_get_prop(
     {
         let miss_block = builder.create_block();
         builder.set_cold_block(miss_block);
-        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
-            builder,
-            state,
-            obj_v,
-            miss_block,
-            crate::gc::header::CellFlags::DICT_MODE.bits()
-                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
-        );
+        let (cell_off, hdr_ptr, actual_shape) = if allow_hc_no_named {
+            emit_arena_object_hdr_allow_hc_no_named(
+                builder,
+                state,
+                obj_v,
+                miss_block,
+                crate::gc::header::CellFlags::DICT_MODE.bits(),
+            )?
+        } else {
+            emit_arena_object_hdr(
+                builder,
+                state,
+                obj_v,
+                miss_block,
+                crate::gc::header::CellFlags::DICT_MODE.bits()
+                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
+            )
+        };
         let actual_len = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
@@ -13081,14 +13165,24 @@ fn emit_get_prop(
             builder.set_cold_block(slow_block);
             let done_block = builder.create_block();
             let _res_param = builder.append_block_param(done_block, types::I64);
-            let (_cell_off, obj_hdr, obj_shape) = emit_arena_object_hdr(
-                builder,
-                state,
-                obj_v,
-                slow_block,
-                crate::gc::header::CellFlags::DICT_MODE.bits()
-                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
-            );
+            let (_cell_off, obj_hdr, obj_shape) = if allow_hc_no_named {
+                emit_arena_object_hdr_allow_hc_no_named(
+                    builder,
+                    state,
+                    obj_v,
+                    slow_block,
+                    crate::gc::header::CellFlags::DICT_MODE.bits(),
+                )?
+            } else {
+                emit_arena_object_hdr(
+                    builder,
+                    state,
+                    obj_v,
+                    slow_block,
+                    crate::gc::header::CellFlags::DICT_MODE.bits()
+                        | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
+                )
+            };
             let atom_v = builder.ins().iconst(types::I32, i64::from(atom.0 + 1));
             let hit_val =
                 emit_mega_prop_get(builder, state, obj_hdr, obj_shape, atom_v, slow_block);
@@ -13154,11 +13248,12 @@ fn emit_get_prop(
             let flags = builder
                 .ins()
                 .load(types::I8, MemFlagsData::trusted(), hdr_ptr, 7);
-            let host_bit = builder.ins().band_imm_s(
-                flags,
-                i64::from(crate::gc::header::CellFlags::HAS_HOST_DATA.bits()),
+            let hc_mask = i64::from(
+                crate::gc::header::CellFlags::HAS_HOST_DATA.bits()
+                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION.bits(),
             );
-            let has_host = builder.ins().icmp_imm_s(IntCC::NotEqual, host_bit, 0);
+            let host_bits = builder.ins().band_imm_s(flags, hc_mask);
+            let has_host = builder.ins().icmp_imm_s(IntCC::Equal, host_bits, hc_mask);
             let ovr_bit = builder.ins().band_imm_s(
                 flags,
                 i64::from(crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()),
@@ -13431,14 +13526,24 @@ fn emit_get_prop(
     }
 
     if !ic_entries.is_empty() {
-        let (cell_off, hdr_ptr, actual_shape) = emit_arena_object_hdr(
-            builder,
-            state,
-            obj_v,
-            own_miss_block,
-            crate::gc::header::CellFlags::DICT_MODE.bits()
-                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
-        );
+        let (cell_off, hdr_ptr, actual_shape) = if allow_hc_no_named {
+            emit_arena_object_hdr_allow_hc_no_named(
+                builder,
+                state,
+                obj_v,
+                own_miss_block,
+                crate::gc::header::CellFlags::DICT_MODE.bits(),
+            )?
+        } else {
+            emit_arena_object_hdr(
+                builder,
+                state,
+                obj_v,
+                own_miss_block,
+                crate::gc::header::CellFlags::DICT_MODE.bits()
+                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
+            )
+        };
         let actual_len = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
@@ -13543,14 +13648,24 @@ fn emit_get_prop(
             .brif(cell_ok, recv_check, &[], slow_block, &[]);
 
         builder.switch_to_block(recv_check);
-        let (recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
-            builder,
-            state,
-            obj_v,
-            slow_block,
-            crate::gc::header::CellFlags::DICT_MODE.bits()
-                | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
-        );
+        let (recv_off, recv_hdr, recv_shape) = if allow_hc_no_named {
+            emit_arena_object_hdr_allow_hc_no_named(
+                builder,
+                state,
+                obj_v,
+                slow_block,
+                crate::gc::header::CellFlags::DICT_MODE.bits(),
+            )?
+        } else {
+            emit_arena_object_hdr(
+                builder,
+                state,
+                obj_v,
+                slow_block,
+                crate::gc::header::CellFlags::DICT_MODE.bits()
+                    | crate::heap::arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits(),
+            )
+        };
         let recv_proto = builder
             .ins()
             .load(types::I32, MemFlagsData::trusted(), recv_hdr, 8);

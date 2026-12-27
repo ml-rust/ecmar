@@ -1726,3 +1726,165 @@ fn host_collection_keys_and_proto_assign_all_modes() -> EcmaResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn override_builtins_dynamic_has_named_all_modes() -> EcmaResult<()> {
+    struct PlainHostData;
+    impl HostData for PlainHostData {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    let modes: [(&str, VmConfig, bool); 4] = [
+        ("default", VmConfig::default(), true),
+        (
+            "HOT=50 SYNC=1",
+            VmConfig {
+                hot_threshold: 50,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+            true,
+        ),
+        (
+            "NOJIT=1",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: u32::MAX,
+                jit_loop_free_threshold: u32::MAX,
+                max_jit_code_bytes: 0,
+                ..VmConfig::default()
+            },
+            false,
+        ),
+        (
+            "BASE=1",
+            VmConfig {
+                hot_threshold: u32::MAX,
+                baseline_threshold: 10,
+                jit_loop_free_threshold: u32::MAX,
+                ..VmConfig::default()
+            },
+            true,
+        ),
+    ];
+
+    let script = r#"
+        var P = { inherited: 'proto' };
+        var h = __host(false, false, true, true, P);
+        var o = h.o;
+        o.expando = 'own';
+
+        function rdExpando(x) { return x.expando; }
+        function rdInherited(x) { return x.inherited; }
+        function rdMissing(x) { return x.missing; }
+
+        var bad = 0;
+        var n = 0;
+        function eq(label, got, want) {
+            n++;
+            if (got !== want) {
+                bad++;
+                console.log('FAIL ' + label + ': got ' + got + ' want ' + want);
+            }
+        }
+
+        // Phase 1: has_named_properties() == false (warm up own & proto ICs).
+        for (var i = 0; i < 400; i++) {
+            eq('p1-expando-' + i, rdExpando(o), 'own');
+            eq('p1-inherited-' + i, rdInherited(o), 'proto');
+            eq('p1-missing-' + i, rdMissing(o), undefined);
+        }
+
+        // Phase 2: flip has_named_properties() -> true.
+        h.add('expando', 'namedOwn');
+        h.add('inherited', 'namedProto');
+        for (var i = 0; i < 400; i++) {
+            eq('p2-expando-' + i, rdExpando(o), 'namedOwn');
+            eq('p2-inherited-' + i, rdInherited(o), 'namedProto');
+            eq('p2-missing-' + i, rdMissing(o), undefined);
+        }
+
+        // Phase 3: flip has_named_properties() -> false again (no stale cache).
+        h.del('expando');
+        h.del('inherited');
+        for (var i = 0; i < 400; i++) {
+            eq('p3-expando-' + i, rdExpando(o), 'own');
+            eq('p3-inherited-' + i, rdInherited(o), 'proto');
+            eq('p3-missing-' + i, rdMissing(o), undefined);
+        }
+
+        console.log('wrong ' + bad + ' of ' + n);
+    "#;
+
+    for (label, config, jit_enabled) in modes {
+        let mut realm = Realm::with_config(config)?;
+        if !jit_enabled {
+            realm.set_jit_enabled(false);
+        }
+        register_host_ctor(&mut realm)?;
+        // Sanity check cell-header flag behavior: normal object and HostData-only object
+        // are never reported as host collections.
+        {
+            let vm = realm.vm_mut();
+            let plain_obj = vm.heap.alloc_object(None)?;
+            let hd_obj = vm.heap.alloc_object(None)?;
+            vm.heap.set_host_data(hd_obj, Box::new(PlainHostData))?;
+            assert!(
+                !vm.heap.is_host_collection(plain_obj),
+                "{label}: plain object"
+            );
+            assert!(
+                !vm.heap.is_host_collection(hd_obj),
+                "{label}: HostData-only object"
+            );
+            assert!(
+                vm.heap.host_collection_rc(plain_obj).is_none(),
+                "{label}: plain host_collection_rc"
+            );
+            assert!(
+                vm.heap.host_collection_rc(hd_obj).is_none(),
+                "{label}: HostData host_collection_rc"
+            );
+        }
+
+        realm.eval(script)?;
+        let out = console_lines(&realm);
+        assert_eq!(out, "wrong 0 of 3600", "{label}: {out}");
+    }
+    // Timing sanity check (default JIT mode): measure form.expando (has_named=false)
+    // and override named-miss (has_named=true, reading own expando).
+    {
+        let mut realm = Realm::with_config(VmConfig {
+            fuel: u64::MAX,
+            ..VmConfig::default()
+        })?;
+        register_host_ctor(&mut realm)?;
+        let v = realm.eval(
+            r#"
+            var P = { inherited: 'proto' };
+            var h = __host(false, false, true, true, P);
+            var o = h.o;
+            o.expando = 42;
+            function loopExpando(x, n) { var s = 0; for (var i = 0; i < n; i++) s += x.expando; return s; }
+            for (var w = 0; w < 120; w++) loopExpando(o, 100);
+            var t0 = Date.now();
+            var r0 = loopExpando(o, 2000000);
+            var dt0 = Date.now() - t0;
+            h.add('other', 1);
+            function loopMiss(x, n) { var s = 0; for (var i = 0; i < n; i++) s += x.expando; return s; }
+            for (var w = 0; w < 120; w++) loopMiss(o, 100);
+            var t1 = Date.now();
+            var r1 = loopMiss(o, 2000000);
+            var dt1 = Date.now() - t1;
+            'expando_no_named=' + (dt0 * 1e6 / 2000000).toFixed(2) + 'ns override_miss=' + (dt1 * 1e6 / 2000000).toFixed(2) + 'ns sum=' + (r0 === r1);
+            "#,
+        )?;
+        println!("{}", realm.format_value(v));
+    }
+    Ok(())
+}

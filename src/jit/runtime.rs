@@ -613,6 +613,9 @@ pub struct JitHelpers {
     pub host_collection_length: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Reads a named property directly from a `HostCollection`.
     pub host_collection_get_named: extern "C" fn(*mut JitContext, u64, u32, u32) -> u64,
+    /// Returns `1` if `obj_bits` is a `HostCollection` with `supports_named() && has_named_properties()`.
+    /// Leaf helper: never allocates, GCs, throws, or mutates VM state.
+    pub hc_has_named: extern "C" fn(*mut JitContext, u64) -> u32,
     /// Formats an `i32` into a stack buffer and allocates an inline ASCII JS string.
     pub i32_to_str: extern "C" fn(*mut JitContext, i32) -> u64,
     /// Returns `1` if `callee_bits` is the active realm's built-in `String` constructor.
@@ -746,6 +749,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     host_collection_get_index: jit_host_collection_get_index,
     host_collection_length: jit_host_collection_length,
     host_collection_get_named: jit_host_collection_get_named,
+    hc_has_named: jit_hc_has_named,
     i32_to_str: jit_i32_to_str,
     is_string_ctor: jit_is_string_ctor,
     map_get: jit_map_get,
@@ -2534,6 +2538,10 @@ pub extern "C" fn jit_get_prop(
                         && (proto_id as usize) < vm.protos.len()
                     {
                         let is_override = vm.heap.is_host_collection_override(h);
+                        let has_named = vm
+                            .heap
+                            .host_collection_ref(h)
+                            .is_some_and(|c| c.supports_named() && c.has_named_properties());
                         let obj_info = vm.heap.obj(h).and_then(|o| {
                             if o.is_dict() {
                                 None
@@ -2541,8 +2549,12 @@ pub extern "C" fn jit_get_prop(
                                 Some((o.shape(), o.proto()))
                             }
                         });
-                        if let Some((shape, proto)) = obj_info
-                            && vm.shapes.lookup_key(shape, key).is_none()
+                        if is_override && !has_named {
+                            if let Some(p) = vm.protos.get_mut(proto_id as usize) {
+                                p.remove_hc_named_ic(ic_idx as u16);
+                            }
+                        } else if let Some((shape, proto)) = obj_info
+                            && (is_override || vm.shapes.lookup_key(shape, key).is_none())
                         {
                             if is_override {
                                 let proto_idx = proto.map_or(0, |p| p.index());
@@ -3014,11 +3026,26 @@ pub(crate) extern "C" fn jit_is_string_ctor(ctx: *mut JitContext, callee_bits: u
     ))
 }
 
+/// Returns `1` if `obj_bits` has an attached [`HostCollection`] whose
+/// `supports_named()` and `has_named_properties()` are both `true`; otherwise `0`.
+/// Leaf helper: never allocates, GCs, throws, or mutates VM state.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_hc_has_named(ctx: *mut JitContext, obj_bits: u64) -> u32 {
+    // SAFETY: `ctx` and `(*ctx).vm` stay live for this synchronous leaf call;
+    // JIT callers already verified `HeapKind::Object` and `OBJ_FLAG_HOST_COLLECTION_OVERRIDE`.
+    let vm = unsafe { &*(*ctx).vm };
+    match vm.heap.host_collection_by_cell(obj_bits as u32) {
+        Some(coll) => u32::from(coll.has_named_properties()),
+        None => 0,
+    }
+}
+
 /// Reads a named property directly from a `HostCollection` without checking `Proxy`,
 /// recording a prototype IC, or walking the prototype chain.
 ///
-/// Callers must guard that `obj_bits` is a `HeapKind::Object` with `HAS_HOST_DATA` set,
-/// no own expando for the key, and (when `!override_builtins`) no shadowing prototype property.
+/// Callers must guard that `obj_bits` is a `HeapKind::Object` with `HAS_HOST_DATA` and
+/// `OBJ_FLAG_HOST_COLLECTION` set, no own expando for the key, and (when `!override_builtins`)
+/// no shadowing prototype property.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub(crate) extern "C" fn jit_host_collection_get_named(
     ctx: *mut JitContext,
@@ -3065,6 +3092,16 @@ pub(crate) extern "C" fn jit_host_collection_get_named(
                     .protos
                     .get(proto_id as usize)
                     .and_then(|p| p.const_keys.get(name_idx as usize).copied().flatten());
+                if let Some(k) = key
+                    && let Some(o) = vm.heap.obj(h)
+                    && !o.is_dict()
+                    && let Some(slot) = vm.shapes.lookup_key(o.shape(), k)
+                    && (!o.shape().has_accessor()
+                        || !vm.shapes.slot_attrs(o.shape(), slot).is_accessor())
+                    && let Some(val) = vm.heap.get_object_slot(h, slot)
+                {
+                    return Ok(val.to_bits());
+                }
                 return vm
                     .with_temp_roots(&[obj], |vm| {
                         vm.host_collection_get_prop_after_override_miss(obj, h, key_str, key)

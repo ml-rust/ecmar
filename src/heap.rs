@@ -4279,10 +4279,15 @@ impl Heap {
     }
 
     /// Returns `true` when `handle` is watched by the VM's iteration-intact guard.
+    /// Excludes `HostCollection` cells, which repurpose `ITER_WATCHED` alongside `HAS_HOST_DATA`.
     #[inline]
     pub(crate) fn is_iter_watched(&self, handle: Handle) -> bool {
         let cell = handle.index();
-        self.gc.is_allocated(cell) && self.gc.flags(cell).contains(CellFlags::ITER_WATCHED)
+        if !self.gc.is_allocated(cell) {
+            return false;
+        }
+        let flags = self.gc.flags(cell);
+        flags.contains(CellFlags::ITER_WATCHED) && !flags.contains(CellFlags::HAS_HOST_DATA)
     }
 
     /// Returns a reusable small array backing vector with capacity at least `min_cap`.
@@ -5739,9 +5744,15 @@ impl Heap {
                 "Cannot attach host collection to non-object".into(),
             ));
         }
-        let override_builtins = coll.override_builtins();
+        let override_builtins = coll.override_builtins() && coll.supports_named();
         self.tables.host_collections.insert(cell, coll);
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, true);
+        arena_store::set_cell_flag(
+            &mut self.gc,
+            cell,
+            arena_store::OBJ_FLAG_HOST_COLLECTION,
+            true,
+        );
         arena_store::set_cell_flag(
             &mut self.gc,
             cell,
@@ -5752,27 +5763,49 @@ impl Heap {
         Ok(())
     }
 
+    /// Direct table lookup by raw cell index for JIT callers that already verified
+    /// `HeapKind::Object` and `OBJ_FLAG_HOST_COLLECTION_OVERRIDE` in the cell header.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn host_collection_by_cell(&self, cell: u32) -> Option<&dyn HostCollection> {
+        self.tables
+            .host_collections
+            .get(&cell)
+            .map(std::convert::AsRef::as_ref)
+    }
+
+    /// Returns a borrowed reference to the [`HostCollection`] attached to `handle`.
+    #[inline]
+    pub(crate) fn host_collection_ref(&self, handle: Handle) -> Option<&dyn HostCollection> {
+        if !self.is_host_collection(handle) {
+            return None;
+        }
+        self.tables
+            .host_collections
+            .get(&handle.index())
+            .map(|rc| rc.as_ref())
+    }
+
     /// Returns a cloned [`Rc`](std::rc::Rc) handle to the [`HostCollection`] attached to `handle`.
     #[inline]
     pub fn host_collection_rc(&self, handle: Handle) -> Option<std::rc::Rc<dyn HostCollection>> {
-        if self.tables.host_collections.is_empty() {
+        if !self.is_host_collection(handle) {
             return None;
         }
-        let cell = handle.index();
-        if !self.is_object_cell(cell) {
-            return None;
-        }
-        self.tables.host_collections.get(&cell).cloned()
+        self.tables.host_collections.get(&handle.index()).cloned()
     }
 
     /// Returns `true` if `handle` is an ordinary object with an attached [`HostCollection`].
+    /// Checks cell-header flags (`HAS_HOST_DATA` && `OBJ_FLAG_HOST_COLLECTION`) with no hash lookup.
     #[inline]
     pub fn is_host_collection(&self, handle: Handle) -> bool {
-        if self.tables.host_collections.is_empty() {
+        let cell = handle.index();
+        if !self.is_object_cell(cell) {
             return false;
         }
-        let cell = handle.index();
-        self.is_object_cell(cell) && self.tables.host_collections.contains_key(&cell)
+        let flags = self.gc.flags(cell);
+        flags.contains(CellFlags::HAS_HOST_DATA)
+            && flags.contains(arena_store::OBJ_FLAG_HOST_COLLECTION)
     }
 
     /// Returns `true` if `handle` is a [`HostCollection`] with `[LegacyOverrideBuiltIns]`.

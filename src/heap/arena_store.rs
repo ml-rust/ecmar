@@ -275,6 +275,16 @@ pub fn promote_inline_array(gc: &mut Gc, tables: &mut SideTables, cell: u32) -> 
     idx
 }
 
+/// Header flag on `HeapKind::Object` cells marking an attached [`HostCollection`].
+/// Repurposes [`CellFlags::ITER_WATCHED`] (bit 7).
+///
+/// Invariant: [`CellFlags::ITER_WATCHED`] is only set on the 4 built-in iteration
+/// prototypes (`Array.prototype`, `Map.prototype`, `Set.prototype`,
+/// `ArrayIteratorPrototype`), which never have [`CellFlags::HAS_HOST_DATA`].
+/// Conversely, every [`HostCollection`] sets both [`CellFlags::HAS_HOST_DATA`]
+/// (bit 4) and `OBJ_FLAG_HOST_COLLECTION` (bit 7).
+pub const OBJ_FLAG_HOST_COLLECTION: CellFlags = CellFlags::ITER_WATCHED;
+
 /// Header flag on `HeapKind::Object` cells marking a [`HostCollection`] with
 /// Web IDL `[LegacyOverrideBuiltIns]`, where supported named properties win over
 /// own expando properties and inherited prototype properties.
