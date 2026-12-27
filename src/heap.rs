@@ -4542,6 +4542,31 @@ impl Heap {
         Some(new_len as i32)
     }
 
+    /// Promotes an inline array if needed and pushes `val`, returning the new length.
+    /// Returns `None` if `handle` is not an extensible, non-frozen, non-dict `Array`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn array_push_grow(&mut self, handle: Handle, val: JsValue) -> Option<usize> {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Array as u8 {
+            return None;
+        }
+        let flags = self.gc.flags(cell);
+        if !flags.contains(CellFlags::EXTENSIBLE)
+            || flags.contains(CellFlags::FROZEN)
+            || flags.contains(CellFlags::DICT_MODE)
+        {
+            return None;
+        }
+        let mut a = self.array_mut(handle)?;
+        a.push(val);
+        let new_len = a.len();
+        drop(a);
+        if val.as_handle().is_some() {
+            self.gc.barrier(cell);
+        }
+        Some(new_len)
+    }
+
     /// Fast pop from a plain mutable array without double slot lookup.
     #[cfg(feature = "jit")]
     #[inline]

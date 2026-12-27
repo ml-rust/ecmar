@@ -107,6 +107,9 @@ pub(crate) fn install_object(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     ];
     for (name, f, len) in proto_methods {
         let val = vm.alloc_builtin(f)?;
+        if name == "hasOwnProperty" {
+            vm.tag_builtin(val, crate::ic::BuiltinId::ObjectHasOwnProperty);
+        }
         set_builtin_meta(vm, val, name, len)?;
         let _ = vm
             .heap

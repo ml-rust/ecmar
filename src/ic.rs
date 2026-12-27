@@ -1177,10 +1177,42 @@ pub enum BuiltinId {
     RegExpSymbolReplace,
     /// `RegExp.prototype[Symbol.split]`
     RegExpSymbolSplit,
+    /// `Map.prototype.get`
+    MapGet,
+    /// `Map.prototype.set`
+    MapSet,
+    /// `Array.prototype.join`
+    ArrayJoin,
+    /// `Array.prototype.slice`
+    ArraySlice,
+    /// `Array.prototype.filter`
+    ArrayFilter,
+    /// `Array.prototype.map`
+    ArrayMap,
+    /// `Array.prototype.forEach`
+    ArrayForEach,
+    /// `Array.prototype.reduce`
+    ArrayReduce,
+    /// `Array.prototype.some`
+    ArraySome,
+    /// `Array.prototype.find`
+    ArrayFind,
+    /// `Array.isArray`
+    ArrayIsArray,
+    /// `Object.prototype.hasOwnProperty`
+    ObjectHasOwnProperty,
+    /// `String.prototype.indexOf`
+    StringIndexOf,
+    /// `String.prototype.split`
+    StringSplit,
+    /// `String` constructor
+    StringCtor,
+    /// `parseInt`
+    ParseInt,
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 19;
+pub const BUILTIN_ID_COUNT: usize = 35;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.

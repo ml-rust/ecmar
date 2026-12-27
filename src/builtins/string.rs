@@ -78,6 +78,8 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             "charAt" => vm.tag_builtin(val, crate::ic::BuiltinId::StringCharAt),
             "charCodeAt" => vm.tag_builtin(val, crate::ic::BuiltinId::StringCharCodeAt),
             "replace" => vm.tag_builtin(val, crate::ic::BuiltinId::StringReplace),
+            "indexOf" => vm.tag_builtin(val, crate::ic::BuiltinId::StringIndexOf),
+            "split" => vm.tag_builtin(val, crate::ic::BuiltinId::StringSplit),
             _ => {}
         }
         set_fn_meta(vm, val, name, len)?;
@@ -121,6 +123,15 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         prototype: proto,
     });
     let ctor = JsValue::from_handle(vm.heap.alloc(crate::heap::HeapObject::NativeFn(id))?);
+    {
+        let bits = ctor.to_bits();
+        let idx = crate::ic::BuiltinId::StringCtor.index();
+        vm.cur_realm.builtin_fn_bits[idx] = bits;
+        #[cfg(feature = "jit")]
+        if let Some(ctx) = vm.jit_ctx.as_deref_mut() {
+            ctx.builtin_fn_bits[idx] = bits;
+        }
+    }
     set_fn_meta(vm, ctor, "String", 1)?;
     let ctor_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, false, true),
@@ -761,7 +772,7 @@ pub(crate) fn byte_to_utf16_offset(s: &str, is_ascii: bool, byte_idx: usize) -> 
     }
 }
 
-fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn str_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
     let a0 = match args.first().copied() {
         Some(v) if !v.is_undefined() => Some(vm.to_number_checked(v)?),
@@ -965,7 +976,7 @@ fn lookup_symbol_split(vm: &mut Vm, sep: JsValue) -> EcmaResult<Option<JsValue>>
     }
 }
 
-fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if this.is_null() || this.is_undefined() {
         return Err(EcmaError::TypeError(
             "Cannot convert undefined or null to object".into(),
@@ -2530,7 +2541,7 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     Ok(JsValue::from_int(-1))
 }
 
-fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
     let this_h = string_handle(this)?;
     let (len, this_is_ascii) = string_len(vm, this_h)?;

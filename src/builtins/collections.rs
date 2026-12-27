@@ -1904,6 +1904,11 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     ];
     for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
+        match name {
+            "get" => vm.tag_builtin(val, crate::ic::BuiltinId::MapGet),
+            "set" => vm.tag_builtin(val, crate::ic::BuiltinId::MapSet),
+            _ => {}
+        }
         set_fn_meta(vm, val, name, len)?;
         let _ = vm
             .heap
@@ -2167,7 +2172,7 @@ fn detach_key<'a>(key: CollectionKeyRef<'_>, scratch: &'a mut String) -> Collect
     }
 }
 
-fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
@@ -2197,7 +2202,7 @@ fn map_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     Ok(this)
 }
 
-fn map_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn map_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };

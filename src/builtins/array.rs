@@ -79,6 +79,14 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         match name {
             "push" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayPush),
             "pop" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayPop),
+            "join" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayJoin),
+            "slice" => vm.tag_builtin(val, crate::ic::BuiltinId::ArraySlice),
+            "filter" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayFilter),
+            "map" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayMap),
+            "forEach" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayForEach),
+            "reduce" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayReduce),
+            "some" => vm.tag_builtin(val, crate::ic::BuiltinId::ArraySome),
+            "find" => vm.tag_builtin(val, crate::ic::BuiltinId::ArrayFind),
             _ => {}
         }
         let _ = vm
@@ -106,6 +114,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         let from_async_fn = vm.alloc_builtin(array_from_async)?;
         set_fn_meta(vm, from_async_fn, "fromAsync", 1)?;
         let is_arr_fn = vm.alloc_builtin(array_is_array)?;
+        vm.tag_builtin(is_arr_fn, crate::ic::BuiltinId::ArrayIsArray);
         set_fn_meta(vm, is_arr_fn, "isArray", 1)?;
         let of_fn = vm.alloc_builtin(array_of)?;
         set_fn_meta(vm, of_fn, "of", 0)?;
@@ -322,7 +331,7 @@ fn is_intrinsic_array_ctor(vm: &Vm, val: JsValue) -> bool {
     )
 }
 
-fn array_is_array(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn array_is_array(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if is_array_value(vm, arg)? {
         return Ok(JsValue::from_bool(true));
@@ -2931,7 +2940,7 @@ fn arr_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     })
 }
 
-fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(h) = dense_array_handle(vm, this) {
         let len = dense_array_len(vm, h).unwrap_or(0);
         let start = match args.first() {
@@ -3012,7 +3021,7 @@ fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     Ok(JsValue::from_handle(out))
 }
 
-fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?.min(65_535);
     let (sep_str, sep_u16): (String, Option<Vec<u16>>) =

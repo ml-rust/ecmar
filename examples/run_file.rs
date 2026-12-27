@@ -24,6 +24,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         cfg.max_jit_code_bytes = v.parse()?;
     }
     let mut realm = Realm::with_config(cfg)?;
+    if let Ok(v) = env::var("FUEL") {
+        let fuel = if v == "0" { u64::MAX } else { v.parse()? };
+        realm.set_fuel(fuel);
+    }
     if env::var_os("NOJIT").is_some() {
         realm.set_jit_enabled(false);
     }

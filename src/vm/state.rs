@@ -704,7 +704,7 @@ impl JitDetailStatsSnapshot {
         }
         let mut top_builtin: Vec<(&(u32, String), &u64)> = self.builtin_exits.iter().collect();
         top_builtin.sort_unstable_by(|a, b| b.1.cmp(a.1));
-        for ((proto_id, bname), count) in top_builtin.into_iter().take(10) {
+        for ((proto_id, bname), count) in top_builtin.into_iter().take(20) {
             let _ = writeln!(
                 out,
                 "jit_exit_builtin proto={}({}) name={} count={}",
@@ -5572,6 +5572,19 @@ impl Vm {
                             return;
                         }
                         CallIcUpdate::Builtin(*bid)
+                    }
+                    Some(NativeCallable::BuiltinCtor { .. })
+                        if {
+                            let s_bits = self.cur_realm.builtin_fn_bits
+                                [crate::ic::BuiltinId::StringCtor.index()];
+                            s_bits != 0 && callee.to_bits() == s_bits
+                        } =>
+                    {
+                        let bid = crate::ic::BuiltinId::StringCtor;
+                        if target == (crate::ic::CallTarget::NativeBuiltin { id: bid }) {
+                            return;
+                        }
+                        CallIcUpdate::Builtin(bid)
                     }
                     Some(NativeCallable::HostMethod(_)) => {
                         let bits = callee.to_bits();
@@ -10655,17 +10668,29 @@ impl Vm {
         callee: JsValue,
         id: crate::NativeFnId,
     ) -> String {
-        let _ = callee;
+        let js_name = callee.as_handle().and_then(|h| {
+            self.heap
+                .get_own_property(h, "name", &self.shapes)
+                .and_then(|v| v.as_handle())
+                .and_then(|sh| self.heap.get_string(sh))
+                .map(std::borrow::Cow::into_owned)
+        });
         match self.natives.get(id.0 as usize) {
             Some(NativeCallable::Builtin(_, Some(bid))) => format!("{bid:?}"),
-            Some(NativeCallable::Builtin(_, None)) => "Builtin".to_owned(),
+            Some(NativeCallable::Builtin(_, None)) => match js_name {
+                Some(n) if !n.is_empty() => format!("Builtin({n})"),
+                _ => "Builtin".to_owned(),
+            },
             Some(NativeCallable::Host(_)) => "Host".to_owned(),
             Some(NativeCallable::HostMethod(_)) => "HostMethod".to_owned(),
             Some(NativeCallable::HostWithData(_)) => "HostWithData".to_owned(),
             Some(NativeCallable::HostMethodFast { .. }) => "HostMethodFast".to_owned(),
             Some(NativeCallable::HostGetterFast { .. }) => "HostGetterFast".to_owned(),
             Some(NativeCallable::HostCtor { .. }) => "HostCtor".to_owned(),
-            Some(NativeCallable::BuiltinCtor { .. }) => "BuiltinCtor".to_owned(),
+            Some(NativeCallable::BuiltinCtor { .. }) => match js_name {
+                Some(n) if !n.is_empty() => format!("BuiltinCtor({n})"),
+                _ => "BuiltinCtor".to_owned(),
+            },
             Some(NativeCallable::Bound { .. }) => "Bound".to_owned(),
             Some(NativeCallable::PromiseResolve { .. }) => "PromiseResolve".to_owned(),
             Some(NativeCallable::PromiseReject { .. }) => "PromiseReject".to_owned(),

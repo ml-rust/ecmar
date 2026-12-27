@@ -599,6 +599,32 @@ pub struct JitHelpers {
     pub i32_to_str: extern "C" fn(*mut JitContext, i32) -> u64,
     /// Returns `1` if `callee_bits` is the active realm's built-in `String` constructor.
     pub is_string_ctor: extern "C" fn(*mut JitContext, u64) -> i32,
+    /// Fast path + full spec fallback for `Map.prototype.get(key)`.
+    pub map_get: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `Map.prototype.set(key, val)`.
+    pub map_set: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `Array.prototype.join(sep)`.
+    pub array_join: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `Array.prototype.slice(start, end)`.
+    pub array_slice: extern "C" fn(*mut JitContext, u64, u32, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `String.prototype.indexOf(search)`.
+    pub string_index_of: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for 1-arg `String.prototype.slice(start)`.
+    pub string_slice_1: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for 1-arg `String.prototype.split(sep)`.
+    pub string_split_1: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `parseInt(str, radix)`.
+    pub parse_int_2: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `Array.isArray(val)`.
+    pub array_is_array: extern "C" fn(*mut JitContext, u64) -> u64,
+    /// Fast path + full spec fallback for `Object.prototype.hasOwnProperty(key)`.
+    pub has_own_prop: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for 1-arg `String(val)`.
+    pub string_ctor_1: extern "C" fn(*mut JitContext, u64) -> u64,
+    /// Allocates an empty dense JS array with initial capacity `cap`.
+    pub array_new_dense: extern "C" fn(*mut JitContext, u32) -> u64,
+    /// Returns `1` if `arr_bits` is an ordinary Array with intact default species and clean prototype.
+    pub array_species_ok: extern "C" fn(*mut JitContext, u64) -> u32,
     /// Verifies a JIT/Baseline property IC hit against the uncached lookup.
     #[cfg(feature = "ic-check")]
     pub ic_check_prop_hit: extern "C" fn(*mut JitContext, u64, u32, u32, u32, u64, u32),
@@ -699,6 +725,19 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     host_collection_get_named: jit_host_collection_get_named,
     i32_to_str: jit_i32_to_str,
     is_string_ctor: jit_is_string_ctor,
+    map_get: jit_map_get,
+    map_set: jit_map_set,
+    array_join: jit_array_join,
+    array_slice: jit_array_slice,
+    string_index_of: jit_string_index_of,
+    string_slice_1: jit_string_slice_1,
+    string_split_1: jit_string_split_1,
+    parse_int_2: jit_parse_int_2,
+    array_is_array: jit_array_is_array,
+    has_own_prop: jit_has_own_prop,
+    string_ctor_1: jit_string_ctor_1,
+    array_new_dense: jit_array_new_dense,
+    array_species_ok: jit_array_species_ok,
     #[cfg(feature = "ic-check")]
     ic_check_prop_hit: jit_ic_check_prop_hit,
     #[cfg(feature = "ic-check")]
@@ -4775,10 +4814,23 @@ pub extern "C" fn jit_array_push_one(ctx: *mut JitContext, arr_bits: u64, val_bi
         return fallback;
     }
     let val = JsValue::from_bits(val_bits);
-    let Some(new_len) = vm.heap.array_push_fast(h, val) else {
-        return fallback;
-    };
-    JsValue::from_int(new_len).to_bits()
+    if let Some(new_len) = vm.heap.array_push_fast(h, val) {
+        return JsValue::from_int(new_len).to_bits();
+    }
+    with_ctx_vm_rooted(ctx, fallback, |vm, _fi, _pid| {
+        if vm.needs_gc_safepoint() {
+            vm.with_temp_roots(&[arr, val], |vm| vm.gc_safepoint())?;
+        }
+        vm.heap.grow_accounting(8)?;
+        let Some(new_len) = vm.heap.array_push_grow(h, val) else {
+            return Ok(fallback);
+        };
+        if new_len <= i32::MAX as usize {
+            Ok(JsValue::from_int(new_len as i32).to_bits())
+        } else {
+            Ok(JsValue::from_f64(new_len as f64).to_bits())
+        }
+    })
 }
 
 /// Fast path for `Array.prototype.pop()` on a plain mutable array.
@@ -5891,6 +5943,693 @@ pub(crate) fn exec_compiled_raw(
     };
     (outcome, effective_pc, inlined_protos)
 }
+#[inline]
+fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\x0B'
+            | '\x0C'
+            | ' '
+            | '\u{00A0}'
+            | '\u{FEFF}'
+            | '\n'
+            | '\r'
+            | '\u{2028}'
+            | '\u{2029}'
+    ) || (c > '\u{007F}' && c.is_whitespace())
+}
+
+fn format_i32_stack(n: i32, buf: &mut [u8; 12]) -> &[u8] {
+    let mut i = buf.len();
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    if v == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while v > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        if neg {
+            i -= 1;
+            buf[i] = b'-';
+        }
+    }
+    &buf[i..]
+}
+
+fn array_species_ok_inner(vm: &Vm, arr_bits: u64) -> bool {
+    let Some(h) = JsValue::from_bits(arr_bits).as_handle() else {
+        return false;
+    };
+    if h.kind() != HeapKind::Array
+        || (!vm.array_props.is_empty() && vm.array_props.contains_key(&h))
+    {
+        return false;
+    }
+    let Some(proto_h) = vm.array_proto() else {
+        return false;
+    };
+    if crate::builtins::get_proto_handle(vm, h) != Some(proto_h) {
+        return false;
+    }
+    let Some(crate::heap::CellRef::Object(po)) = vm.heap.cell(proto_h) else {
+        return false;
+    };
+    let no_indexed = if let Some(dict) = po.dict() {
+        dict.entries.iter().all(|(k, v, _)| {
+            v.is_empty()
+                || crate::atom::parse_array_index(vm.shapes.key_name(*k).as_ref()).is_none()
+        })
+    } else {
+        vm.shapes
+            .keys(po.shape())
+            .iter()
+            .all(|k| crate::atom::parse_array_index(vm.shapes.key_name(*k).as_ref()).is_none())
+    };
+    if !no_indexed {
+        return false;
+    }
+    let Some(&default_ctor) = vm.cur_realm.globals.get("Array") else {
+        return false;
+    };
+    let ctor_key = vm.shapes.atoms.lookup_key("constructor");
+    let ctor_val = match vm.own_property_of_handle(proto_h, "constructor", ctor_key) {
+        crate::vm::OwnPropLookup::Data { value, .. } => value,
+        _ => return false,
+    };
+    if default_ctor.as_handle().is_none() || ctor_val.as_handle() != default_ctor.as_handle() {
+        return false;
+    }
+    if let Some(ctor_h) = ctor_val.as_handle()
+        && let Some(nid) = vm.heap.native_fn(ctor_h)
+        && let Some(&bag) = vm.native_props.get(&nid.0)
+        && let Some(species_pk) = vm.wk.symbol_species
+    {
+        let species_name = vm.shapes.key_name(species_pk);
+        match vm.own_property_of_handle(bag, species_name.as_ref(), Some(species_pk)) {
+            crate::vm::OwnPropLookup::Absent => true,
+            crate::vm::OwnPropLookup::Accessor {
+                getter: Some(g), ..
+            } => g
+                .as_handle()
+                .is_some_and(|gh| gh.kind() == HeapKind::NativeFn),
+            _ => false,
+        }
+    } else {
+        true
+    }
+}
+
+/// Fast path + full spec fallback for `Map.prototype.get(key)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_map_get(ctx: *mut JitContext, map_bits: u64, key_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_map_get");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let map_val = JsValue::from_bits(map_bits);
+        let key = JsValue::from_bits(key_bits);
+        if let Some(h) = map_val.as_handle()
+            && h.kind() == HeapKind::Map
+        {
+            if let Some(kh) = key.as_handle().filter(|kh| kh.kind() == HeapKind::String) {
+                let _ = vm.heap.flatten_string(kh);
+            }
+            let lookup = crate::heap::CollectionKeyRef::from_value(&vm.heap, key);
+            if let Some(m) = vm.heap.map(h) {
+                return Ok(m
+                    .get_by_key(&lookup)
+                    .unwrap_or_else(JsValue::undefined)
+                    .to_bits());
+            }
+        }
+        Ok(crate::builtins::map_get(vm, map_val, &[key])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `Map.prototype.set(key, val)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_map_set(
+    ctx: *mut JitContext,
+    map_bits: u64,
+    key_bits: u64,
+    val_bits: u64,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_map_set");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let map_val = JsValue::from_bits(map_bits);
+        let key = JsValue::from_bits(key_bits);
+        let val = JsValue::from_bits(val_bits);
+        if let Some(h) = map_val.as_handle()
+            && h.kind() == HeapKind::Map
+        {
+            if let Some(kh) = key.as_handle().filter(|kh| kh.kind() == HeapKind::String) {
+                let _ = vm.heap.flatten_string(kh);
+            }
+            let (existing_idx, new_key) = {
+                let lookup = crate::heap::CollectionKeyRef::from_value(&vm.heap, key);
+                match vm.heap.map(h) {
+                    Some(m) => match m.get_slot(&lookup) {
+                        Some(idx) => (Some(idx), None),
+                        None => (None, Some(lookup.to_owned_key())),
+                    },
+                    None => (None, None),
+                }
+            };
+            if existing_idx.is_some() || new_key.is_some() {
+                if existing_idx.is_none() {
+                    if vm.needs_gc_safepoint() {
+                        vm.with_temp_roots(&[map_val, key, val], |vm| vm.gc_safepoint())?;
+                    }
+                    vm.heap.grow_accounting(16)?;
+                }
+                if let Some(m) = vm.heap.map_mut(h) {
+                    if let Some(i) = existing_idx {
+                        m.set_value_at(i, val);
+                    } else if let Some(owned) = new_key {
+                        m.insert_new_with_key(owned, key, val);
+                    }
+                }
+                if key.as_handle().is_some() || val.as_handle().is_some() {
+                    vm.heap.write_barrier(h.index() as usize);
+                }
+                return Ok(map_bits);
+            }
+        }
+        Ok(crate::builtins::map_set(vm, map_val, &[key, val])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `Array.prototype.join(sep)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_array_join(ctx: *mut JitContext, arr_bits: u64, sep_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_array_join");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let arr_val = JsValue::from_bits(arr_bits);
+        let sep_val = JsValue::from_bits(sep_bits);
+        let sep_ok = sep_val.is_undefined()
+            || sep_val.as_handle().is_some_and(|sh| {
+                sh.kind() == HeapKind::String && !vm.heap.string_has_lone_surrogate(sh)
+            });
+        if sep_ok
+            && let Some(h) = arr_val.as_handle()
+            && h.kind() == HeapKind::Array
+            && (vm.array_props.is_empty() || !vm.array_props.contains_key(&h))
+            && let Some(len) = vm.heap.array_len(h)
+        {
+            if len == 0 {
+                if vm.needs_gc_safepoint() {
+                    vm.gc_safepoint()?;
+                }
+                return Ok(JsValue::from_handle(vm.heap.alloc_inline_ascii(b"")?).to_bits());
+            }
+            if len <= 65_535 {
+                let sep_cow = if sep_val.is_undefined() {
+                    None
+                } else {
+                    vm.heap.as_str(sep_val)
+                };
+                let sep_str = sep_cow.as_deref().unwrap_or(",");
+                let mut fast_ok = true;
+                let mut out = String::with_capacity(len.saturating_mul(4 + sep_str.len()));
+                let mut num_buf = [0u8; 12];
+                if let Some(elems) = vm.heap.array(h) {
+                    for i in 0..len {
+                        if i > 0 {
+                            out.push_str(sep_str);
+                        }
+                        let Some(elem) = elems.at(i) else {
+                            fast_ok = false;
+                            break;
+                        };
+                        if elem.is_empty() {
+                            fast_ok = false;
+                            break;
+                        }
+                        if elem.is_null() || elem.is_undefined() {
+                            continue;
+                        }
+                        if let Some(n) = elem.as_int() {
+                            let bytes = format_i32_stack(n, &mut num_buf);
+                            if let Ok(s) = std::str::from_utf8(bytes) {
+                                out.push_str(s);
+                            }
+                            continue;
+                        }
+                        if let Some(eh) = elem.as_handle()
+                            && eh.kind() == HeapKind::String
+                            && !vm.heap.string_has_lone_surrogate(eh)
+                            && let Some(s) = vm.heap.as_str(elem)
+                        {
+                            out.push_str(&s);
+                            continue;
+                        }
+                        fast_ok = false;
+                        break;
+                    }
+                } else {
+                    fast_ok = false;
+                }
+                if fast_ok {
+                    if vm.needs_gc_safepoint() {
+                        vm.gc_safepoint()?;
+                    }
+                    return Ok(vm.heap.alloc_string(out)?.to_bits());
+                }
+            }
+        }
+        let args_buf = [sep_val];
+        let args: &[JsValue] = if sep_val.is_undefined() {
+            &[]
+        } else {
+            &args_buf
+        };
+        Ok(crate::builtins::arr_join(vm, arr_val, args)?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `Array.prototype.slice(start, end)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_array_slice(
+    ctx: *mut JitContext,
+    arr_bits: u64,
+    argc: u32,
+    start_bits: u64,
+    end_bits: u64,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_array_slice");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let arr_val = JsValue::from_bits(arr_bits);
+        let start_val = JsValue::from_bits(start_bits);
+        let end_val = JsValue::from_bits(end_bits);
+        let start_ok = argc == 0 || start_val.is_undefined() || start_val.as_int().is_some();
+        let end_ok = argc < 2 || end_val.is_undefined() || end_val.as_int().is_some();
+        if start_ok
+            && end_ok
+            && array_species_ok_inner(vm, arr_bits)
+            && let Some(h) = arr_val.as_handle()
+            && let Some(len) = vm.heap.array_len(h)
+        {
+            let len_i = len as i64;
+            let s_idx = if argc == 0 || start_val.is_undefined() {
+                0usize
+            } else if let Some(n) = start_val.as_int() {
+                if n < 0 {
+                    (len_i + i64::from(n)).max(0) as usize
+                } else {
+                    i64::from(n).min(len_i) as usize
+                }
+            } else {
+                0usize
+            };
+            let e_idx = if argc < 2 || end_val.is_undefined() {
+                len
+            } else if let Some(n) = end_val.as_int() {
+                if n < 0 {
+                    (len_i + i64::from(n)).max(0) as usize
+                } else {
+                    i64::from(n).min(len_i) as usize
+                }
+            } else {
+                len
+            };
+            let sliced = if s_idx < e_idx {
+                match vm.heap.array(h) {
+                    Some(elems) => elems[s_idx..e_idx].to_vec(),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            if vm.needs_gc_safepoint() {
+                vm.with_temp_roots(&[arr_val], |vm| vm.gc_safepoint())?;
+            }
+            let out = vm.heap.alloc_array(sliced)?;
+            return Ok(JsValue::from_handle(out).to_bits());
+        }
+        let args_buf = [start_val, end_val];
+        let args = &args_buf[..(argc as usize).min(2)];
+        Ok(crate::builtins::arr_slice(vm, arr_val, args)?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `String.prototype.indexOf(search)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_string_index_of(
+    ctx: *mut JitContext,
+    str_bits: u64,
+    search_bits: u64,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_string_index_of");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let str_val = JsValue::from_bits(str_bits);
+        let search_val = JsValue::from_bits(search_bits);
+        if let Some(sh) = str_val.as_handle().filter(|h| h.kind() == HeapKind::String)
+            && let Some(nh) = search_val
+                .as_handle()
+                .filter(|h| h.kind() == HeapKind::String)
+        {
+            let _ = vm.heap.flatten_string_info(sh);
+            let _ = vm.heap.flatten_string_info(nh);
+            if !vm.heap.string_has_lone_surrogate(sh)
+                && !vm.heap.string_has_lone_surrogate(nh)
+                && let (Some(hay), Some(needle)) =
+                    (vm.heap.as_str(str_val), vm.heap.as_str(search_val))
+                && hay.is_ascii()
+                && needle.is_ascii()
+            {
+                let pos = hay.find(needle.as_ref()).map_or(-1, |p| p as i32);
+                return Ok(JsValue::from_int(pos).to_bits());
+            }
+        }
+        Ok(crate::builtins::str_index_of(vm, str_val, &[search_val])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for 1-arg `String.prototype.slice(start)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_string_slice_1(
+    ctx: *mut JitContext,
+    str_bits: u64,
+    start_bits: u64,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_string_slice_1");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let str_val = JsValue::from_bits(str_bits);
+        let start_val = JsValue::from_bits(start_bits);
+        if let Some(h) = str_val.as_handle().filter(|h| h.kind() == HeapKind::String)
+            && let Some(start) = start_val.as_int()
+            && let Some((flat, true)) = vm.heap.flatten_string_info(h)
+        {
+            let len = flat.len();
+            let len_i = len as i64;
+            let s_idx = if start < 0 {
+                (len_i + i64::from(start)).max(0) as usize
+            } else {
+                i64::from(start).min(len_i) as usize
+            };
+            if vm.needs_gc_safepoint() {
+                vm.with_temp_roots(&[str_val], |vm| vm.gc_safepoint())?;
+            }
+            let new_h = vm.heap.alloc_sliced_string(h, s_idx, len)?;
+            return Ok(JsValue::from_handle(new_h).to_bits());
+        }
+        Ok(crate::builtins::str_slice(vm, str_val, &[start_val])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for 1-arg `String.prototype.split(sep)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_string_split_1(
+    ctx: *mut JitContext,
+    str_bits: u64,
+    sep_bits: u64,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_string_split_1");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let str_val = JsValue::from_bits(str_bits);
+        let sep_val = JsValue::from_bits(sep_bits);
+        if let Some(sh) = str_val.as_handle().filter(|h| h.kind() == HeapKind::String)
+            && let Some(nh) = sep_val.as_handle().filter(|h| h.kind() == HeapKind::String)
+        {
+            let _ = vm.heap.flatten_string_info(sh);
+            let _ = vm.heap.flatten_string_info(nh);
+            let ranges = if !vm.heap.string_has_lone_surrogate(sh)
+                && !vm.heap.string_has_lone_surrogate(nh)
+                && let (Some(hay), Some(needle)) =
+                    (vm.heap.as_str(str_val), vm.heap.as_str(sep_val))
+                && hay.is_ascii()
+                && needle.is_ascii()
+                && !needle.is_empty()
+            {
+                let mut r = Vec::new();
+                let mut start = 0usize;
+                let needle_s = needle.as_ref();
+                let hay_s = hay.as_ref();
+                while let Some(rel) = hay_s[start..].find(needle_s) {
+                    let end = start + rel;
+                    r.push((start, end));
+                    start = end + needle_s.len();
+                }
+                r.push((start, hay_s.len()));
+                Some(r)
+            } else {
+                None
+            };
+            if let Some(ranges) = ranges {
+                let out = vm.with_temp_roots(&[str_val], |vm| {
+                    if vm.needs_gc_safepoint() {
+                        vm.gc_safepoint()?;
+                    }
+                    let mut elems = Vec::with_capacity(ranges.len());
+                    for (s, e) in ranges {
+                        let part = vm.heap.alloc_sliced_string(sh, s, e)?;
+                        elems.push(JsValue::from_handle(part));
+                    }
+                    let arr = vm.heap.alloc_array(elems)?;
+                    Ok::<u64, crate::EcmaError>(JsValue::from_handle(arr).to_bits())
+                })?;
+                return Ok(out);
+            }
+        }
+        Ok(crate::builtins::str_split(vm, str_val, &[sep_val])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `parseInt(str, radix)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_parse_int_2(
+    ctx: *mut JitContext,
+    str_bits: u64,
+    radix_bits: u64,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_parse_int_2");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let str_val = JsValue::from_bits(str_bits);
+        let radix_val = JsValue::from_bits(radix_bits);
+        let radix_is_undef = radix_val.is_undefined();
+        let radix_is_10 = radix_is_undef || radix_val.as_int() == Some(10);
+        if radix_is_10
+            && let Some(sh) = str_val.as_handle().filter(|h| h.kind() == HeapKind::String)
+            && !vm.heap.string_has_lone_surrogate(sh)
+            && let Some(s) = vm.heap.as_str(str_val)
+        {
+            let trimmed = s.trim_start_matches(is_js_whitespace);
+            let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+                (true, r)
+            } else if let Some(r) = trimmed.strip_prefix('+') {
+                (false, r)
+            } else {
+                (false, trimmed)
+            };
+            let is_hex_prefix =
+                radix_is_undef && (rest.starts_with("0x") || rest.starts_with("0X"));
+            if !is_hex_prefix {
+                let bytes = rest.as_bytes();
+                let mut idx = 0usize;
+                let mut acc: i64 = 0;
+                let mut overflow = false;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    if !overflow {
+                        acc = acc * 10 + i64::from(bytes[idx] - b'0');
+                        if acc > i64::from(i32::MAX) + 1 {
+                            overflow = true;
+                        }
+                    }
+                    idx += 1;
+                }
+                if idx == 0 {
+                    return Ok(JsValue::from_f64(f64::NAN).to_bits());
+                }
+                if !overflow {
+                    if neg {
+                        if acc == 0 {
+                            return Ok(JsValue::from_f64(-0.0).to_bits());
+                        }
+                        if acc <= i64::from(i32::MAX) + 1 {
+                            return Ok(JsValue::from_int((-acc) as i32).to_bits());
+                        }
+                    } else if acc <= i64::from(i32::MAX) {
+                        return Ok(JsValue::from_int(acc as i32).to_bits());
+                    }
+                }
+            }
+        }
+        let pi_bits = vm.cur_realm.builtin_fn_bits[crate::ic::BuiltinId::ParseInt.index()];
+        if pi_bits != 0 {
+            let pi_val = JsValue::from_bits(pi_bits);
+            if let Some(h) = pi_val.as_handle()
+                && let Some(id) = vm.heap.native_fn(h)
+                && let Some(&NativeCallable::Builtin(f, _)) = vm.natives.get(id.0 as usize)
+            {
+                let args_buf = [str_val, radix_val];
+                let args: &[JsValue] = if radix_is_undef {
+                    &args_buf[..1]
+                } else {
+                    &args_buf[..2]
+                };
+                return Ok(f(vm, JsValue::undefined(), args)?.to_bits());
+            }
+        }
+        if let Some(pi_val) = vm.cur_realm.globals.get("parseInt").copied() {
+            let args_buf = [str_val, radix_val];
+            let args: &[JsValue] = if radix_is_undef {
+                &args_buf[..1]
+            } else {
+                &args_buf[..2]
+            };
+            return Ok(vm.call_value(pi_val, JsValue::undefined(), args)?.to_bits());
+        }
+        Ok(JsValue::from_f64(f64::NAN).to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `Array.isArray(val)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_array_is_array(ctx: *mut JitContext, val_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_array_is_array");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let val = JsValue::from_bits(val_bits);
+        let Some(h) = val.as_handle() else {
+            return Ok(JsValue::from_bool(false).to_bits());
+        };
+        if h.kind() == HeapKind::Array {
+            return Ok(JsValue::from_bool(true).to_bits());
+        }
+        if h.kind() != HeapKind::Proxy {
+            return Ok(JsValue::from_bool(false).to_bits());
+        }
+        Ok(crate::builtins::array_is_array(vm, JsValue::undefined(), &[val])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `Object.prototype.hasOwnProperty(key)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_has_own_prop(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_has_own_prop");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let obj_val = JsValue::from_bits(obj_bits);
+        let key_val = JsValue::from_bits(key_bits);
+        if let Some(oh) = obj_val.as_handle().filter(|h| h.kind() == HeapKind::Object)
+            && vm.heap.obj(oh).is_some_and(|o| !o.has_host_data())
+            && let Some(kh) = key_val.as_handle().filter(|h| h.kind() == HeapKind::String)
+        {
+            let _ = vm.heap.flatten_string(kh);
+            if let Some(s) = vm.heap.as_str(key_val) {
+                let s_ref = s.as_ref();
+                let pk = vm.shapes.atoms.lookup_key(s_ref);
+                let found = !matches!(
+                    vm.own_property_of_handle(oh, s_ref, pk),
+                    crate::vm::OwnPropLookup::Absent
+                );
+                return Ok(JsValue::from_bool(found).to_bits());
+            }
+        }
+        Ok(crate::builtins::obj_proto_has_own_property(vm, obj_val, &[key_val])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for 1-arg `String(val)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_string_ctor_1(ctx: *mut JitContext, val_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_string_ctor_1");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let val = JsValue::from_bits(val_bits);
+        if let Some(h) = val.as_handle() {
+            if h.kind() == HeapKind::String {
+                return Ok(val_bits);
+            }
+            if h.kind() == HeapKind::Symbol {
+                let s = vm.format_value(val);
+                if vm.needs_gc_safepoint() {
+                    vm.gc_safepoint()?;
+                }
+                return Ok(vm.heap.alloc_string(s)?.to_bits());
+            }
+        }
+        if let Some(n) = val.as_int() {
+            let mut buf = [0u8; 12];
+            let bytes = format_i32_stack(n, &mut buf);
+            if vm.needs_gc_safepoint() {
+                vm.gc_safepoint()?;
+            }
+            return Ok(JsValue::from_handle(vm.heap.alloc_inline_ascii(bytes)?).to_bits());
+        }
+        if let Some(b) = val.as_bool() {
+            let bytes: &[u8] = if b { b"true" } else { b"false" };
+            if vm.needs_gc_safepoint() {
+                vm.gc_safepoint()?;
+            }
+            return Ok(JsValue::from_handle(vm.heap.alloc_inline_ascii(bytes)?).to_bits());
+        }
+        if val.is_null() {
+            if vm.needs_gc_safepoint() {
+                vm.gc_safepoint()?;
+            }
+            return Ok(JsValue::from_handle(vm.heap.alloc_inline_ascii(b"null")?).to_bits());
+        }
+        if val.is_undefined() {
+            if vm.needs_gc_safepoint() {
+                vm.gc_safepoint()?;
+            }
+            return Ok(JsValue::from_handle(vm.heap.alloc_inline_ascii(b"undefined")?).to_bits());
+        }
+        let s = vm.to_js_string(val)?;
+        if vm.needs_gc_safepoint() {
+            vm.gc_safepoint()?;
+        }
+        Ok(vm.heap.alloc_string(s)?.to_bits())
+    })
+}
+
+/// Allocates an empty dense JS array with initial capacity `cap`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_array_new_dense(ctx: *mut JitContext, cap: u32) -> u64 {
+    record_rt_call_ctx(ctx, "jit_array_new_dense");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        if vm.needs_gc_safepoint() {
+            vm.gc_safepoint()?;
+        }
+        let h = vm.heap.alloc_array(Vec::with_capacity(cap as usize))?;
+        Ok(JsValue::from_handle(h).to_bits())
+    })
+}
+
+/// Returns `1` if `arr_bits` is an ordinary Array whose prototype is `Array.prototype`
+/// with no indexed properties, no own `"constructor"` property, and default `Symbol.species`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_array_species_ok(ctx: *mut JitContext, arr_bits: u64) -> u32 {
+    record_rt_call_ctx(ctx, "jit_array_species_ok");
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` stay live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: the JIT never holds a Rust reference to `Vm` across a helper call.
+    let vm = unsafe { &*vm_ptr };
+    u32::from(array_species_ok_inner(vm, arr_bits))
+}
+
 #[cfg(all(test, feature = "jit"))]
 mod tests {
     use crate::{EcmaResult, Realm, VmConfig};

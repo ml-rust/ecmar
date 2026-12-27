@@ -24,12 +24,16 @@ mod typed_array_kernels;
 mod uri;
 mod weak;
 
+#[cfg(feature = "jit")]
+pub(crate) use array::{arr_join, arr_slice, array_is_array};
 pub(crate) use array::{arr_values, unwrap_array_handle};
 pub(crate) use bigint::to_bigint_value;
 pub(crate) use collections::{
     has_default_iteration, is_plain_native_promise, map_entries, map_iter_next, set_iter_next,
     set_values, then_is_unobservable,
 };
+#[cfg(feature = "jit")]
+pub(crate) use collections::{map_get, map_set};
 pub(crate) use date::DateData;
 pub(crate) use date_symbol_regex::{
     alloc_regexp, ceil_char_boundary, compile_effective_regex, escape_regexp_pattern,
@@ -40,7 +44,14 @@ pub(crate) use date_symbol_regex::{regexp_exec, regexp_test};
 pub(crate) use error_builtins::{alloc_error_object, format_error_object};
 pub(crate) use eval_fn::global_eval;
 pub(crate) use generator::{gen_next, make_iter_result};
-pub use install::install_builtins;
+/// Installs all standard ECMAScript built-in constructors, prototypes, and globals.
+pub fn install_builtins(vm: &mut crate::vm::Vm) -> crate::error::EcmaResult<()> {
+    install::install_builtins(vm)?;
+    if let Some(&pi) = vm.cur_realm.globals.get("parseInt") {
+        vm.tag_builtin(pi, crate::ic::BuiltinId::ParseInt);
+    }
+    Ok(())
+}
 pub(crate) use install::string_symbol_iterator;
 pub(crate) use iterator::{
     array_iter_proto, async_from_sync_parts, builtin_iter_step, builtin_next_override,
@@ -50,7 +61,7 @@ pub(crate) use iterator::{
 pub(crate) use json::parse_json_str;
 pub(crate) use object_math::{ArgumentsData, get_proto_handle, is_extensible_value};
 #[cfg(feature = "jit")]
-pub(crate) use object_math::{fn_apply, fn_call};
+pub(crate) use object_math::{fn_apply, fn_call, obj_proto_has_own_property};
 pub(crate) use proxy::{
     proxy_apply, proxy_construct, proxy_define_property, proxy_delete_property,
     proxy_enumerable_own_keys, proxy_get, proxy_get_own_descriptor, proxy_get_prototype_of,
@@ -60,6 +71,8 @@ pub(crate) use proxy::{
 };
 #[cfg(feature = "jit")]
 pub(crate) use string::{lookup_symbol_replace, str_replace_plain};
+#[cfg(feature = "jit")]
+pub(crate) use string::{str_index_of, str_slice, str_split};
 pub(crate) use typed_array::{
     typed_array_current_length, typed_array_get, typed_array_get_mut, typed_array_set_num,
     write_element_value,
