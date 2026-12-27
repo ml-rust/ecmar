@@ -101,6 +101,14 @@ impl Realm {
         self.vm.current_realm()
     }
 
+    /// Returns the realm that called into the running native function.
+    ///
+    /// See [`Vm::caller_realm`].
+    #[inline]
+    pub fn caller_realm(&self) -> RealmId {
+        self.vm.caller_realm()
+    }
+
     /// Creates a new isolated realm sharing this VM's heap, shapes, and caches.
     pub fn create_realm(&mut self) -> EcmaResult<RealmId> {
         self.vm.create_realm()

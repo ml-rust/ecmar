@@ -585,3 +585,108 @@ fn thousand_realm_cycles_return_memory_and_slots() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn native_function_sees_the_realm_that_called_it() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let r1 = realm.create_realm()?;
+    let r2 = realm.create_realm()?;
+    attach_other_global(&mut realm, r1, r2, "other")?;
+    let name = move |id: RealmId| match id {
+        id if id == r1 => 1.0,
+        id if id == r2 => 2.0,
+        _ => 0.0,
+    };
+    realm.with_realm(r2, |vm| {
+        vm.register_host_fn(
+            "caller",
+            Box::new(move |vm, _args| Ok(JsValue::from_f64(name(vm.caller_realm())))),
+        )?;
+        vm.register_host_fn(
+            "callBack",
+            Box::new(|vm, args| {
+                let cb = args.first().copied().unwrap_or_else(JsValue::undefined);
+                vm.call_value(cb, JsValue::undefined(), &[])
+            }),
+        )?;
+        vm.eval_source(
+            "function viaScript() { return caller(); }
+             function viaCallback() { return callBack(() => caller()); }
+             function viaBuiltin() { return [0].map(() => caller())[0]; }",
+        )
+    })?;
+
+    for (source, expected) in [
+        ("other.caller()", "1"),
+        ("Reflect.apply(other.caller, undefined, [])", "1"),
+        ("other.viaScript()", "2"),
+        ("other.viaCallback()", "2"),
+        ("other.viaBuiltin()", "2"),
+        ("other.viaScript(); other.caller()", "1"),
+        ("other.callBack(() => other.caller())", "1"),
+        // The callback belongs to the other realm, so its own call is a local one.
+        ("other.callBack(other.viaScript)", "2"),
+        (
+            "let hits = 0; for (let i = 0; i < 20000; i++) hits += other.caller() === 1; hits",
+            "20000",
+        ),
+        (
+            "let own = 0; for (let i = 0; i < 20000; i++) own += other.viaScript() === 2; own",
+            "20000",
+        ),
+    ] {
+        let val = realm.eval_in_realm(r1, source)?;
+        assert_eq!(realm.format_value(val), expected, "{source}");
+    }
+    let own = realm.eval_in_realm(r2, "caller()")?;
+    assert_eq!(realm.format_value(own), "2");
+    Ok(())
+}
+
+#[test]
+fn with_realm_restores_the_caller_realm() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let r1 = realm.create_realm()?;
+    let r2 = realm.create_realm()?;
+    attach_other_global(&mut realm, r1, r2, "other")?;
+    realm.with_realm(r2, |vm| {
+        vm.register_host_fn(
+            "callerSurvives",
+            Box::new(move |vm, _args| {
+                let before = vm.caller_realm();
+                vm.with_realm(RealmId::ROOT, |vm| vm.eval_source("1 + 1"))?;
+                let same = vm.caller_realm() == before && before == r1;
+                Ok(JsValue::from_bool(same && vm.current_realm() == r2))
+            }),
+        )
+    })?;
+    let kept = realm.eval_in_realm(r1, "other.callerSurvives()")?;
+    assert_eq!(kept.as_bool(), Some(true));
+    Ok(())
+}
+
+#[test]
+fn retained_realm_runs_until_nothing_refers_to_it() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let child = realm.create_realm()?;
+    let next = realm.eval_in_realm(child, "var n = 1; function next() { return ++n; } next")?;
+    realm.vm_mut().set_global("next", next);
+    assert!(realm.drop_realm(child));
+    realm.collect_garbage();
+
+    let vm = realm.vm_mut();
+    assert!(vm.with_realm(child, |_| Ok(())).is_err());
+    let n = vm.with_retained_realm(child, |vm| {
+        assert_eq!(vm.current_realm(), child);
+        vm.eval_source("n + next()")
+    })?;
+    assert_eq!(n.as_number(), Some(3.0));
+    assert_eq!(vm.current_realm(), RealmId::ROOT);
+
+    vm.set_global("next", JsValue::undefined());
+    realm.collect_garbage();
+    realm.collect_garbage();
+    let gone = realm.vm_mut().with_retained_realm(child, |_| Ok(()));
+    assert!(gone.is_err(), "a reclaimed realm must not run");
+    Ok(())
+}

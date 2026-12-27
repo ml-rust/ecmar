@@ -3324,11 +3324,7 @@ pub(crate) extern "C" fn jit_call_host_method(
             match vm.natives.get(id) {
                 Some(crate::vm::NativeCallable::HostMethod(f)) => {
                     let f = std::rc::Rc::clone(f);
-                    let prev_realm = if callee_realm != vm.current_realm {
-                        Some(vm.switch_realm(callee_realm))
-                    } else {
-                        None
-                    };
+                    let prev_realm = vm.enter_native_realm(callee_realm);
                     let r = f(vm, this_val, args);
                     if let Some(prev) = prev_realm {
                         if let Err(err) = &r {

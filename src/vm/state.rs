@@ -1951,6 +1951,8 @@ pub struct Vm {
     pub(crate) realms: Vec<crate::vm::RealmSlot>,
     /// Currently active realm identifier.
     pub(crate) current_realm: RealmId,
+    /// Realm that called into the running native function (see [`Vm::caller_realm`]).
+    pub(crate) caller_realm: RealmId,
     /// Monotonic counter feeding [`RealmState::global_epoch`] across all realms.
     pub(crate) next_global_epoch: u64,
     /// Active `new.target` during a `NativeCallable::HostCtor` / `BuiltinCtor` call.
@@ -2532,6 +2534,7 @@ impl Vm {
                 data: None,
             }],
             current_realm: RealmId::ROOT,
+            caller_realm: RealmId::ROOT,
             next_global_epoch: 1,
             active_new_target: None,
             validity_cell_live_count,
@@ -4250,6 +4253,16 @@ impl Vm {
         self.current_realm
     }
 
+    /// Returns the realm that called into the running native function.
+    ///
+    /// A native function always runs in its own realm, which [`Self::current_realm`] returns.
+    /// When script of another realm calls it, this returns the realm of that script.
+    /// Read the value before the native function calls back into script.
+    #[inline]
+    pub fn caller_realm(&self) -> RealmId {
+        self.caller_realm
+    }
+
     /// Allocates a fresh monotonic global-binding epoch.
     #[inline]
     pub(crate) fn alloc_global_epoch(&mut self) -> u64 {
@@ -4342,6 +4355,7 @@ impl Vm {
         let old_state = std::mem::replace(&mut self.cur_realm, new_state);
         self.realms[old.index as usize].state = Some(old_state);
         self.current_realm = target;
+        self.caller_realm = target;
         self.bump_global_struct_epoch();
         self.sync_heap_default_protos();
         #[cfg(feature = "jit")]
@@ -4350,6 +4364,28 @@ impl Vm {
             self.sync_jit_ctx_for_in_cache();
         }
         old
+    }
+
+    /// Enters the realm of a script function and returns the previous realm when it changed.
+    #[inline]
+    pub(crate) fn enter_script_realm(&mut self, callee: RealmId) -> Option<RealmId> {
+        if callee != self.current_realm {
+            return Some(self.switch_realm(callee));
+        }
+        // A native function can call back into script of its own realm.
+        self.caller_realm = callee;
+        None
+    }
+
+    /// Enters the realm of a native function and returns the previous realm when it changed.
+    #[inline]
+    pub(crate) fn enter_native_realm(&mut self, callee: RealmId) -> Option<RealmId> {
+        if callee == self.current_realm {
+            return None;
+        }
+        let prev = self.switch_realm(callee);
+        self.caller_realm = prev;
+        Some(prev)
     }
 
     /// Synchronizes `Heap::default_protos` (and `JitContext::alloc.array_proto`) with `self.cur_realm`.
@@ -4646,9 +4682,39 @@ impl Vm {
         if !self.is_realm_live(id) {
             return Err(EcmaError::TypeError("unknown realm".into()));
         }
+        self.run_in_realm(id, f)
+    }
+
+    /// Runs `f` in realm `id` like [`Self::with_realm`], also after `drop_realm`.
+    ///
+    /// A dropped realm stays usable while script still refers to one of its functions. Returns an
+    /// error when `id` is stale or the garbage collector already reclaimed the realm.
+    pub fn with_retained_realm<R>(
+        &mut self,
+        id: RealmId,
+        f: impl FnOnce(&mut Self) -> EcmaResult<R>,
+    ) -> EcmaResult<R> {
+        let retained = id == self.current_realm
+            || self
+                .realms
+                .get(id.index as usize)
+                .is_some_and(|slot| slot.generation == id.generation && slot.state.is_some());
+        if !retained {
+            return Err(EcmaError::TypeError("unknown realm".into()));
+        }
+        self.run_in_realm(id, f)
+    }
+
+    fn run_in_realm<R>(
+        &mut self,
+        id: RealmId,
+        f: impl FnOnce(&mut Self) -> EcmaResult<R>,
+    ) -> EcmaResult<R> {
+        let caller = self.caller_realm;
         let prev = self.switch_realm(id);
         let res = f(self);
         self.switch_realm(prev);
+        self.caller_realm = caller;
         res
     }
 
