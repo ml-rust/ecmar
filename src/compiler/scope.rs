@@ -65,7 +65,8 @@ pub(super) fn next_super_name() -> String {
 
 use crate::ast::{ClassField, ClassMethod, Expr, Pattern, Program, Stmt, VarKind};
 use crate::bytecode::{
-    Constant, EvalClassEnv, EvalPrivateName, FunctionProto, LazyCapture, OpCode, TemplateSite,
+    Constant, DERIVED_BRAND_PREFIX, EvalClassEnv, EvalPrivateName, FunctionProto, LazyCapture,
+    OpCode, PRIVATE_REQUIRE_PREFIX, PRIVATE_SELECT_PREFIX, TemplateSite, wrong_private_receiver,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::IcSlot;
@@ -585,8 +586,8 @@ pub(super) struct PrivateNameInfo {
     pub(super) mangled: String,
     /// Lexical binding holding this class evaluation's unique brand token object.
     pub(super) brand_binding: Option<String>,
-    /// Private slot holding the brand token on instances (`\0brand_i_{id}`) or
-    /// the constructor (`\0brand_s_{id}`).
+    /// Private slot holding the brand token on instances (`\0brand_i_{id}`, or
+    /// `\0brand_d_{id}` for a derived class) or the constructor (`\0brand_s_{id}`).
     pub(super) brand_slot: String,
 }
 
@@ -1418,10 +1419,20 @@ impl Compiler {
                 cond: eq_reg,
                 target: 0,
             });
-            let msg_idx = c.cur_mut()?.add_string_const(&format!(
-                "Cannot access private member '{display_name}' on an object whose class did not declare it"
-            ))?;
-            c.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+            if brand_slot.starts_with(DERIVED_BRAND_PREFIX) {
+                let name = format!("{PRIVATE_REQUIRE_PREFIX}{brand_slot}\0{display_name}");
+                let name_idx = c.cur_mut()?.add_string_const(&name)?;
+                c.cur_mut()?.emit(OpCode::InitPrivate {
+                    obj,
+                    name_idx,
+                    val: cur_brand,
+                });
+            } else {
+                let msg_idx = c
+                    .cur_mut()?
+                    .add_string_const(&wrong_private_receiver(display_name))?;
+                c.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
+            }
             let ok_pc = c.cur()?.code.len() as u32;
             c.cur_mut()?.patch_jump(j_ok, ok_pc);
             Ok(())
@@ -1511,6 +1522,32 @@ impl Compiler {
                         a: obj_brand,
                         b: cur_brand,
                     });
+                    if brand_slot.starts_with(DERIVED_BRAND_PREFIX) {
+                        let j_ok = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                            cond: dst,
+                            target: 0,
+                        });
+                        let name = format!("{PRIVATE_SELECT_PREFIX}{brand_slot}");
+                        let name_idx = c.cur_mut()?.add_string_const(&name)?;
+                        c.cur_mut()?.emit(OpCode::InitPrivate {
+                            obj,
+                            name_idx,
+                            val: cur_brand,
+                        });
+                        c.cur_mut()?.emit(OpCode::GetPrivate {
+                            dst: obj_brand,
+                            obj,
+                            name_idx: slot_idx,
+                            ic_idx,
+                        });
+                        c.cur_mut()?.emit(OpCode::StrictEq {
+                            dst,
+                            a: obj_brand,
+                            b: cur_brand,
+                        });
+                        let ok_pc = c.cur()?.code.len() as u32;
+                        c.cur_mut()?.patch_jump(j_ok, ok_pc);
+                    }
                     let j_false2 = c.cur_mut()?.emit(OpCode::JumpIfFalse {
                         cond: dst,
                         target: 0,

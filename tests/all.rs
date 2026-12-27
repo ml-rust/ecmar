@@ -1399,9 +1399,9 @@ fn private_fields_reject_reentrant_initialization() -> EcmaResult<()> {
         const p = {};
         new P1(p);
         new P2(p);
-        out.push(P2.run(p), threw(() => P1.run(p)), threw(() => new P2(p)));
+        out.push(P2.run(p), P1.run(p), threw(() => new P2(p)));
     "#;
-    let expected = "true,true,true,true,3,true,true,true,true,3,3,true,11,true,true";
+    let expected = "true,true,true,true,3,true,true,true,true,3,3,true,11,8,true";
     for src in [
         format!("{body} out.join();"),
         format!("(() => {{ {body} return out.join(); }})()"),

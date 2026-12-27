@@ -5,7 +5,7 @@ use crate::ast::{
     FuncDecl, Link, MethodKind, ObjectPatProp, ObjectProp, Param, Pattern, Stmt, SwitchCase,
     TryStmt, VarKind,
 };
-use crate::bytecode::{LazyCapture, OpCode};
+use crate::bytecode::{DERIVED_BRAND_PREFIX, LazyCapture, OpCode, PRIVATE_CLAIM_PREFIX};
 use crate::compiler::scope::{
     CapturePlan, Compiler, FuncState, LoopCtx, MAX_CAPTURE_PASSES, PrivateNameInfo, PrivateScope,
     TryCtx, capture_hint_key, expr_mentions_ident, next_super_name, params_mention_ident,
@@ -963,15 +963,6 @@ fn copy_annex_b_fn_ptrs_stmt(
             }
         }
         _ => {}
-    }
-}
-
-/// Marks an `InitPrivate` name so that a member left by another evaluation is replaced.
-fn private_init_name(name: String, replace: bool) -> String {
-    if replace {
-        format!("\0new:{name}")
-    } else {
-        name
     }
 }
 
@@ -2142,37 +2133,25 @@ impl Compiler {
         Ok(())
     }
 
-    /// Throws a `TypeError` if `obj` already has private member `name` of this class.
-    fn emit_reject_private_reinit(&mut self, obj: u16, name: &str) -> EcmaResult<()> {
-        self.with_saved_regs(|c| {
-            let has_reg = c.alloc_temp()?;
-            c.emit_has_private(has_reg, obj, name)?;
-            let j_ok = c.cur_mut()?.emit(OpCode::JumpIfFalse {
-                cond: has_reg,
-                target: 0,
-            });
-            let msg_idx = c
-                .cur_mut()?
-                .add_string_const("Cannot initialize private member twice")?;
-            c.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
-            let ok_pc = c.cur()?.code.len() as u32;
-            c.cur_mut()?.patch_jump(j_ok, ok_pc);
-            Ok(())
-        })
-    }
-
     /// Marks `obj` as initialized by the running evaluation of this class.
+    ///
+    /// With `claim`, `obj` can hold members of other evaluations, which are set aside. It
+    /// is then safe to repeat the call for the same evaluation.
     fn emit_private_brand_init(
         &mut self,
         obj: u16,
         is_static: bool,
-        replace: bool,
+        claim: bool,
     ) -> EcmaResult<()> {
         if let Some((brand_binding, brand_slot)) = self.cur_private_brand_init(is_static) {
             self.with_saved_regs(|c| {
                 let val = c.alloc_temp()?;
                 c.emit_read_ident(&brand_binding, val)?;
-                let name = private_init_name(brand_slot, replace);
+                let name = if claim {
+                    format!("{PRIVATE_CLAIM_PREFIX}{brand_slot}")
+                } else {
+                    brand_slot
+                };
                 let name_idx = c.cur_mut()?.add_string_const(&name)?;
                 c.cur_mut()?
                     .emit(OpCode::InitPrivate { obj, name_idx, val });
@@ -2208,25 +2187,22 @@ impl Compiler {
             // this object already has this class's private members. Only `super()` can
             // return such an object; otherwise `this` is always fresh.
             //
-            // `InitPrivate` rejects duplicates by itself, but evaluations of a branded
-            // class share their slots. There the brand decides, and members left by
-            // another evaluation are replaced.
-            //
-            // Members are installed in order, so checking the first one is enough: once
-            // it is installed, any other run of these initializers stops there. A field
-            // is checked, and the brand set, only after its initializer has run, because
-            // that initializer can construct the class on the same object.
-            let replace = after_super && c.cur_private_brand_init(is_static_init).is_some();
-            let mut unchecked_field = replace && private_methods.is_empty();
-            if replace && let Some(first) = private_methods.first() {
-                c.emit_reject_private_reinit(this_reg, &first.name)?;
-            }
-            if emit_brand && !unchecked_field {
-                c.emit_private_brand_init(this_reg, is_static_init, replace)?;
+            // `InitPrivate` rejects duplicates by itself, but evaluations of a class share
+            // their slots. Such an object is therefore claimed for the running evaluation
+            // before a member is installed. Field initializers and public fields can run
+            // code that constructs another evaluation on it, so it is claimed again after
+            // them.
+            let claims = after_super && c.cur_private_brand_init(is_static_init).is_some();
+            let mut claimed = false;
+            if claims && !private_methods.is_empty() {
+                c.emit_private_brand_init(this_reg, is_static_init, true)?;
+                claimed = true;
+            } else if !claims && emit_brand {
+                c.emit_private_brand_init(this_reg, is_static_init, false)?;
             }
             // ECMA-262 InitializeInstanceElements: install private methods before
             // evaluating instance field initializers (which may call `this.#method()`).
-            for (i, pm) in private_methods.iter().enumerate() {
+            for pm in private_methods {
                 let mreg = c.alloc_temp()?;
                 if let [Stmt::Expr(Expr::Ident(binding))] = &*pm.func.body
                     && binding.starts_with("\0pm_bind_")
@@ -2241,9 +2217,6 @@ impl Compiler {
                     MethodKind::Setter => format!("\0set:{mangled}"),
                     MethodKind::Normal => format!("\0meth:{mangled}"),
                 };
-                // The second half of an accessor pair must keep the first one.
-                let is_first = private_methods[..i].iter().all(|m| m.name != pm.name);
-                let encoded_name = private_init_name(encoded_name, replace && is_first);
                 let name_idx = c.cur_mut()?.add_string_const(&encoded_name)?;
                 c.cur_mut()?.emit(OpCode::InitPrivate {
                     obj: this_reg,
@@ -2252,6 +2225,11 @@ impl Compiler {
                 });
             }
             for field in fields {
+                claimed &= field.is_private
+                    && matches!(
+                        field.init,
+                        None | Some(Expr::Number(_) | Expr::String(_) | Expr::Bool(_) | Expr::Null)
+                    );
                 let val_reg = c.alloc_temp()?;
                 if let Some(init) = &field.init {
                     if expr_has_direct_eval(init)
@@ -2298,11 +2276,11 @@ impl Compiler {
                         val: val_reg,
                     });
                 } else if field.is_private {
-                    if std::mem::take(&mut unchecked_field) {
-                        c.emit_reject_private_reinit(this_reg, &field.name)?;
-                        c.emit_private_brand_init(this_reg, is_static_init, replace)?;
+                    if claims && !claimed {
+                        c.emit_private_brand_init(this_reg, is_static_init, true)?;
+                        claimed = true;
                     }
-                    let name = private_init_name(c.resolve_private_name(&field.name), replace);
+                    let name = c.resolve_private_name(&field.name);
                     let name_idx = c.cur_mut()?.add_string_const(&name)?;
                     c.cur_mut()?.emit(OpCode::InitPrivate {
                         obj: this_reg,
@@ -3679,7 +3657,12 @@ impl Compiler {
                 self.emit_sync_local(breg)?;
                 Some(bname)
             };
-            let inst_slot = format!("\0brand_i_{class_id}");
+            // Only `super()` can return an object that already has private members.
+            let inst_slot = if class.super_class.is_some() {
+                format!("{DERIVED_BRAND_PREFIX}{class_id}")
+            } else {
+                format!("\0brand_i_{class_id}")
+            };
             let static_slot = format!("\0brand_s_{class_id}");
             let mut names = std::collections::HashMap::new();
             for field in &class.fields {
@@ -3687,7 +3670,11 @@ impl Compiler {
                     names.insert(
                         field.name.clone(),
                         PrivateNameInfo {
-                            mangled: format!("{}\0{class_id}", field.name),
+                            mangled: if field.is_static {
+                                format!("{}\0s{class_id}", field.name)
+                            } else {
+                                format!("{}\0{class_id}", field.name)
+                            },
                             brand_binding: brand_binding.clone(),
                             brand_slot: if field.is_static {
                                 static_slot.clone()
@@ -3703,7 +3690,11 @@ impl Compiler {
                     names.insert(
                         method.name.clone(),
                         PrivateNameInfo {
-                            mangled: format!("{}\0{class_id}", method.name),
+                            mangled: if method.is_static {
+                                format!("{}\0s{class_id}", method.name)
+                            } else {
+                                format!("{}\0{class_id}", method.name)
+                            },
                             brand_binding: brand_binding.clone(),
                             brand_slot: if method.is_static {
                                 static_slot.clone()
