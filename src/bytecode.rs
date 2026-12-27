@@ -1120,6 +1120,26 @@ pub struct LazyFunctionBody {
     pub captures: Vec<LazyCapture>,
 }
 
+/// Prefix of the slot that holds the instance brand of a derived class.
+///
+/// Several evaluations of such a class can install private members on one object. Members
+/// of the current evaluation use the plain names. Those of the others carry a suffix.
+pub(crate) const DERIVED_BRAND_PREFIX: &str = "\0brand_d_";
+/// `InitPrivate` name prefix: makes the evaluation in `val` current on `obj`, and installs
+/// its brand if `obj` has none of its members yet.
+pub(crate) const PRIVATE_CLAIM_PREFIX: &str = "\0own:";
+/// `InitPrivate` name prefix: makes the evaluation in `val` current on `obj` if `obj` has
+/// members of it.
+pub(crate) const PRIVATE_SELECT_PREFIX: &str = "\0use:";
+/// Like [`PRIVATE_SELECT_PREFIX`], but throws a `TypeError` if `obj` has no such members.
+/// The name ends with `\0` and the accessed private name as written.
+pub(crate) const PRIVATE_REQUIRE_PREFIX: &str = "\0req:";
+
+/// Message of the `TypeError` for access to private member `name` of another class.
+pub(crate) fn wrong_private_receiver(name: &str) -> String {
+    format!("Cannot access private member '{name}' on an object whose class did not declare it")
+}
+
 /// Private name visible to direct `eval`.
 #[derive(Debug, Clone)]
 pub struct EvalPrivateName {

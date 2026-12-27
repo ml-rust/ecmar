@@ -8,7 +8,10 @@ use super::state::{
 };
 use crate::atom::PropertyKey;
 use crate::builtins::object_math::is_object_like_handle;
-use crate::bytecode::OpCode;
+use crate::bytecode::{
+    DERIVED_BRAND_PREFIX, OpCode, PRIVATE_CLAIM_PREFIX, PRIVATE_REQUIRE_PREFIX,
+    PRIVATE_SELECT_PREFIX, wrong_private_receiver,
+};
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
     AsyncGenJob, CellMut, CellRef, FnView, GeneratorState, HeapObject, JsClosure, PrivateEntry,
@@ -497,18 +500,34 @@ impl Vm {
     /// Initializes a private member slot (`#name`) on an object or class constructor.
     ///
     /// `name` carries a `\0get:`, `\0set:` or `\0meth:` prefix for accessors and methods.
-    /// A leading `\0new:` drops a member of the same name that an earlier evaluation of
-    /// the class installed.
+    /// [`PRIVATE_CLAIM_PREFIX`], [`PRIVATE_SELECT_PREFIX`] and [`PRIVATE_REQUIRE_PREFIX`]
+    /// switch the class evaluation whose members are current instead.
     pub(super) fn exec_init_private(
         &mut self,
         obj: JsValue,
         name: &str,
         val: JsValue,
     ) -> EcmaResult<()> {
-        let (replace, name) = match name.strip_prefix("\0new:") {
-            Some(k) => (true, k),
-            None => (false, name),
-        };
+        if let Some(slot) = name.strip_prefix(PRIVATE_CLAIM_PREFIX) {
+            return self
+                .switch_private_evaluation(obj, slot, val, true)
+                .map(|_| ());
+        }
+        if let Some(slot) = name.strip_prefix(PRIVATE_SELECT_PREFIX) {
+            return self
+                .switch_private_evaluation(obj, slot, val, false)
+                .map(|_| ());
+        }
+        if let Some((slot, display)) = name
+            .strip_prefix(PRIVATE_REQUIRE_PREFIX)
+            .and_then(|k| k.rsplit_once('\0'))
+        {
+            return if self.switch_private_evaluation(obj, slot, val, false)? {
+                Ok(())
+            } else {
+                Err(EcmaError::TypeError(wrong_private_receiver(display)))
+            };
+        }
         let (kind, display) = if let Some(k) = name.strip_prefix("\0get:") {
             (1u8, k)
         } else if let Some(k) = name.strip_prefix("\0set:") {
@@ -536,10 +555,6 @@ impl Vm {
                 )));
             }
         }
-        if replace && self.heap.get_private(bag, key, &self.shapes).is_some() {
-            self.heap
-                .force_remove_property_key(bag, key, &mut self.shapes)?;
-        }
         match kind {
             1 => self
                 .heap
@@ -552,6 +567,97 @@ impl Vm {
                 .init_private_method(bag, key, val, &mut self.shapes),
             _ => self.heap.init_private(bag, key, val, &mut self.shapes),
         }
+    }
+
+    /// Makes the private members that class evaluation `brand` installed on `obj` current.
+    ///
+    /// All evaluations of a class use the same private names. Members of an evaluation that
+    /// is not current get the suffix `\0{n}`, where `n` numbers these evaluations on `obj`.
+    ///
+    /// If `obj` has no members of `brand`, `claim` sets the current ones aside and installs
+    /// `brand`. Otherwise nothing changes. Returns whether `brand` is current.
+    fn switch_private_evaluation(
+        &mut self,
+        obj: JsValue,
+        brand_slot: &str,
+        brand: JsValue,
+        claim: bool,
+    ) -> EcmaResult<bool> {
+        let Some(bag) = self.private_bag_handle(obj, claim)? else {
+            return if claim {
+                Err(EcmaError::TypeError(
+                    "Cannot initialize private members on non-object".into(),
+                ))
+            } else {
+                Ok(false)
+            };
+        };
+        let slot_key = self.shapes.atoms.private_key(brand_slot);
+        let is_brand = |entry: &PrivateEntry| matches!(entry, PrivateEntry::Field(b) if b.to_bits() == brand.to_bits());
+        let current = self.heap.get_private(bag, slot_key, &self.shapes);
+        if current.as_ref().is_some_and(is_brand) {
+            return Ok(true);
+        }
+        let mut parked = 0usize;
+        let mut found = false;
+        if current.is_some() {
+            while let Some(entry) = self
+                .shapes
+                .atoms
+                .lookup_private_key(&format!("{brand_slot}\0{parked}"))
+                .and_then(|k| self.heap.get_private(bag, k, &self.shapes))
+            {
+                if is_brand(&entry) {
+                    found = true;
+                    break;
+                }
+                parked += 1;
+            }
+        }
+        if !found {
+            if !claim {
+                return Ok(false);
+            }
+            if !self.heap.is_extensible(bag) {
+                return Err(EcmaError::TypeError(
+                    "Cannot initialize private members on non-extensible object".into(),
+                ));
+            }
+        }
+        if current.is_some() {
+            let class_id = brand_slot
+                .strip_prefix(DERIVED_BRAND_PREFIX)
+                .unwrap_or(brand_slot);
+            let parked_id = format!("{class_id}\0{parked}");
+            let mut renames = Vec::new();
+            for (key, ..) in self.heap.collect_own_properties(bag, &self.shapes) {
+                if !key.is_private() {
+                    continue;
+                }
+                let name = self.shapes.key_name(key);
+                let renamed = if name == brand_slot {
+                    format!("{name}\0{parked}")
+                } else if let Some(rest) = name.strip_prefix(brand_slot) {
+                    if rest != parked_id.strip_prefix(class_id).unwrap_or_default() {
+                        continue;
+                    }
+                    brand_slot.to_owned()
+                } else {
+                    match name.split_once('\0') {
+                        Some((base, id)) if id == class_id => format!("{base}\0{parked_id}"),
+                        Some((base, id)) if id == parked_id => format!("{base}\0{class_id}"),
+                        _ => continue,
+                    }
+                };
+                renames.push((key, self.shapes.atoms.private_key(&renamed)));
+            }
+            self.heap.rename_private(bag, &renames, &mut self.shapes)?;
+        }
+        if !found {
+            self.heap
+                .init_private(bag, slot_key, brand, &mut self.shapes)?;
+        }
+        Ok(true)
     }
 
     /// Reads a private member (`#name`) with brand checking.

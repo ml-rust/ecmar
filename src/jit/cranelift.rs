@@ -8545,7 +8545,8 @@ fn is_pure_inline_callee_inner<'a>(
             | OpCode::Move { .. }
             | OpCode::Nop => true,
             OpCode::LoadThis { .. } => !proto.is_arrow,
-            OpCode::ThrowTypeError { .. } => true,
+            // Both leave the inlined code, which nothing has changed yet.
+            OpCode::ThrowTypeError { .. } | OpCode::InitPrivate { .. } => true,
             OpCode::LoadConst { idx, .. } => {
                 matches!(proto.constants.get(idx as usize), Some(Constant::Number(_)))
             }
@@ -9104,7 +9105,7 @@ fn emit_inlined_pure_callee_inner(
             OpCode::LoadThis { dst } => {
                 write_local(builder, dst, this_v);
             }
-            OpCode::ThrowTypeError { .. } => {
+            OpCode::ThrowTypeError { .. } | OpCode::InitPrivate { .. } => {
                 builder.ins().jump(slow_blk, &[]);
                 terminated = true;
             }

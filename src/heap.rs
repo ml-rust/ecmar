@@ -5955,6 +5955,38 @@ impl Heap {
         Ok(())
     }
 
+    /// Moves the private members of an object to other names, given as `(from, to)` pairs.
+    pub(crate) fn rename_private(
+        &mut self,
+        handle: Handle,
+        renames: &[(PropertyKey, PropertyKey)],
+        shapes: &mut ShapeTable,
+    ) -> EcmaResult<()> {
+        let mut entries = Vec::with_capacity(renames.len());
+        for &(from, to) in renames {
+            if let Some(entry) = self.get_private(handle, from, shapes) {
+                entries.push((to, entry));
+            }
+            self.force_remove_property_key(handle, from, shapes)?;
+        }
+        for (key, entry) in entries {
+            let (value, attrs, pair) = match entry {
+                PrivateEntry::Field(v) => (v, SlotAttrs::PRIVATE_FIELD, AccessorPair::default()),
+                PrivateEntry::Method(v) => (v, SlotAttrs::PRIVATE_METHOD, AccessorPair::default()),
+                PrivateEntry::Accessor { get, set } => (
+                    JsValue::undefined(),
+                    SlotAttrs::PRIVATE_ACCESSOR,
+                    AccessorPair {
+                        getter: get,
+                        setter: set,
+                    },
+                ),
+            };
+            self.put_private(handle, key, value, attrs, pair, shapes)?;
+        }
+        Ok(())
+    }
+
     /// Initializes a private data field slot (`#name`) on an object.
     pub fn init_private(
         &mut self,
