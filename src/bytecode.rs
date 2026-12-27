@@ -733,7 +733,10 @@ pub enum OpCode {
         /// Operand register.
         src: u16,
     },
-    /// Coerces `[base..base+count]` via `ToString` left-to-right and concatenates them in one allocation.
+    /// Coerces `[base..base+count]` left-to-right and concatenates them in one allocation.
+    ///
+    /// When `is_template` is `true`, uses `ToString` (`hint = "string"`).
+    /// Otherwise (`+` chain), uses `ToPrimitive(Default)` followed by `ToString`.
     ConcatN {
         /// Destination register.
         dst: u16,
@@ -741,6 +744,8 @@ pub enum OpCode {
         base: u16,
         /// Number of consecutive operand registers.
         count: u16,
+        /// `true` for template literals (`ToString`), `false` for `+` chains (`ToPrimitive(Default)`).
+        is_template: bool,
     },
     /// Unconditional forward/arbitrary jump.
     Jump {

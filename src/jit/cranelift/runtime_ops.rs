@@ -2017,6 +2017,7 @@ fn emit_concat_n(
     dst: u16,
     base: u16,
     count: u16,
+    is_template: bool,
 ) -> Option<bool> {
     let args_ptr = if count == 0 {
         builder.ins().iconst(state.ptr_ty, 0)
@@ -2036,14 +2037,15 @@ fn emit_concat_n(
         ptr
     };
     let count_v = imm32(builder, u32::from(count));
-    let pc_v = imm32(builder, pc);
+    // Pass `is_template` in the 4th (previously unused `_pc`) argument slot.
+    let flags_v = imm32(builder, u32::from(is_template));
     let out = call_helper(
         builder,
         state,
         pc,
         offset_of!(JitHelpers, concat_n),
         state.sigs.concat_n,
-        &[state.ctx_ptr, args_ptr, count_v, pc_v],
+        &[state.ctx_ptr, args_ptr, count_v, flags_v],
     )?;
     state.write_reg(builder, dst, out, pc + 1)?;
     Some(false)
@@ -3715,7 +3717,12 @@ pub(super) fn emit(
             emit_get_iterator(builder, state, pc, dst, src, is_async)
         }
         OpCode::ToString { dst, src } => emit_to_string(builder, state, pc, dst, src),
-        OpCode::ConcatN { dst, base, count } => emit_concat_n(builder, state, pc, dst, base, count),
+        OpCode::ConcatN {
+            dst,
+            base,
+            count,
+            is_template,
+        } => emit_concat_n(builder, state, pc, dst, base, count, is_template),
         OpCode::ArrayPush { arr, val } => {
             let arr_v = state.read_reg(builder, arr, pc)?;
             let val_v = state.read_reg(builder, val, pc)?;

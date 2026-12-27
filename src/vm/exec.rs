@@ -5104,8 +5104,17 @@ impl Vm {
                 let out = self.op_to_string(val)?;
                 self.write_reg(frame_idx, dst, out);
             }
-            OpCode::ConcatN { dst, base, count } => {
-                let out = self.concat_n(frame_idx, base, count)?;
+            OpCode::ConcatN {
+                dst,
+                base,
+                count,
+                is_template,
+            } => {
+                let out = if is_template {
+                    self.concat_n(frame_idx, base, count)?
+                } else {
+                    self.concat_n_add(frame_idx, base, count)?
+                };
                 self.write_reg(frame_idx, dst, out);
             }
             OpCode::Jump { target } => {
@@ -5510,6 +5519,67 @@ impl Vm {
         }
         Ok(())
     }
+    /// Coerces `[base..base+count]` using `ToPrimitive(Default)` then `ToString`
+    /// left-to-right (matching `+` string concatenation) and concatenates them.
+    fn concat_n_add(&mut self, frame_idx: usize, base: u16, count: u16) -> EcmaResult<JsValue> {
+        let count_usize = count as usize;
+        if count_usize == 0 {
+            return Ok(JsValue::from_handle(self.heap.alloc_str("")?));
+        }
+        let mut stack_vals = [JsValue::undefined(); 16];
+        let mut heap_vals;
+        let vals: &mut [JsValue] = if count_usize <= stack_vals.len() {
+            for (i, slot) in stack_vals[..count_usize].iter_mut().enumerate() {
+                *slot = self.read_reg(frame_idx, base.saturating_add(i as u16));
+            }
+            &mut stack_vals[..count_usize]
+        } else {
+            heap_vals = Vec::with_capacity(count_usize);
+            for i in 0..count_usize {
+                heap_vals.push(self.read_reg(frame_idx, base.saturating_add(i as u16)));
+            }
+            &mut heap_vals
+        };
+        if vals.iter().all(|&v| is_primitive_value(v)) {
+            return self.concat_n_values(vals);
+        }
+        let saved_roots = self.save_roots();
+        let res = (|| {
+            for &v in vals.iter() {
+                if v.as_handle().is_some() {
+                    self.push_root(v);
+                }
+            }
+            for slot in vals.iter_mut() {
+                let v = *slot;
+                if let Some(h) = v.as_handle()
+                    && h.kind() == HeapKind::Symbol
+                {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert a Symbol value to a string".into(),
+                    ));
+                }
+                if !is_primitive_value(v) {
+                    let prim = self.to_primitive_hint(v, "default")?;
+                    if let Some(h) = prim.as_handle()
+                        && h.kind() == HeapKind::Symbol
+                    {
+                        return Err(EcmaError::TypeError(
+                            "Cannot convert a Symbol value to a string".into(),
+                        ));
+                    }
+                    if prim.as_handle().is_some() {
+                        self.push_root(prim);
+                    }
+                    *slot = prim;
+                }
+            }
+            self.concat_n_values(vals)
+        })();
+        self.restore_roots(saved_roots);
+        res
+    }
+
     /// Converts `val` to a primitive value using ES2024 `ToPrimitive(val, hint)`.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_primitive_hint(&mut self, val: JsValue, hint: &str) -> EcmaResult<JsValue> {

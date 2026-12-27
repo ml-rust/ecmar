@@ -1021,9 +1021,9 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
         | OpCode::BitNot { dst, src }
         | OpCode::Typeof { dst, src }
         | OpCode::ToString { dst, src } => valid_reg(dst) && valid_reg(src),
-        OpCode::ConcatN { dst, base, count } => {
-            valid_reg(dst) && (usize::from(base) + usize::from(count) <= reg_count)
-        }
+        OpCode::ConcatN {
+            dst, base, count, ..
+        } => valid_reg(dst) && (usize::from(base) + usize::from(count) <= reg_count),
         OpCode::GetPropIc { dst, obj, .. } => valid_reg(dst) && valid_reg(obj),
         OpCode::SetPropIc { obj, val, .. } | OpCode::DefineOwnPropIc { obj, val, .. } => {
             valid_reg(obj) && valid_reg(val)
@@ -3558,7 +3558,9 @@ fn op_use_def(op: OpCode, all_mask: &RegSet, uses: &mut RegSet, defs: &mut RegSe
             uses.insert(src as usize);
             defs.insert(dst as usize);
         }
-        OpCode::ConcatN { dst, base, count } => {
+        OpCode::ConcatN {
+            dst, base, count, ..
+        } => {
             for i in 0..count {
                 uses.insert(base.saturating_add(i) as usize);
             }

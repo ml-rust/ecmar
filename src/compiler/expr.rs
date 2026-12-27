@@ -969,6 +969,57 @@ impl Compiler {
             });
             return Ok(());
         }
+        let is_pure_prim = |e: &Expr| {
+            matches!(
+                e,
+                Expr::String(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Null
+            )
+        };
+        let non_lit_count = exprs.iter().filter(|e| !is_pure_prim(e)).count();
+        if non_lit_count > 1 {
+            return self.with_saved_regs(|this| {
+                let acc = this.alloc_temp()?;
+                let tmp = this.alloc_temp()?;
+                let mut has_acc = false;
+                if let Some(first) = parts.first()
+                    && !first.is_empty()
+                {
+                    let idx = this.cur_mut()?.add_string_const(first)?;
+                    this.cur_mut()?.emit(OpCode::LoadConst { dst: acc, idx });
+                    has_acc = true;
+                }
+                for (i, expr) in exprs.iter().enumerate() {
+                    let target = if has_acc { tmp } else { acc };
+                    this.compile_expr(expr, target)?;
+                    this.cur_mut()?.emit(OpCode::ToString {
+                        dst: target,
+                        src: target,
+                    });
+                    if has_acc {
+                        this.cur_mut()?.emit(OpCode::Add {
+                            dst: acc,
+                            a: acc,
+                            b: tmp,
+                        });
+                    } else {
+                        has_acc = true;
+                    }
+                    if let Some(chunk) = parts.get(i + 1)
+                        && !chunk.is_empty()
+                    {
+                        let idx = this.cur_mut()?.add_string_const(chunk)?;
+                        this.cur_mut()?.emit(OpCode::LoadConst { dst: tmp, idx });
+                        this.cur_mut()?.emit(OpCode::Add {
+                            dst: acc,
+                            a: acc,
+                            b: tmp,
+                        });
+                    }
+                }
+                this.cur_mut()?.emit(OpCode::Move { dst, src: acc });
+                Ok(())
+            });
+        }
         let non_empty_quasis = parts.iter().filter(|p| !p.is_empty()).count();
         let count = non_empty_quasis
             .checked_add(exprs.len())
@@ -1012,6 +1063,7 @@ impl Compiler {
                     dst,
                     base,
                     count: count_u16,
+                    is_template: true,
                 });
             }
             Ok(())
@@ -1371,21 +1423,12 @@ impl Compiler {
                         Expr::String(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Null
                     )
                 };
-                let is_side_effect_free = |e: &Expr| {
-                    matches!(
-                        e,
-                        Expr::String(_)
-                            | Expr::Number(_)
-                            | Expr::Bool(_)
-                            | Expr::Null
-                            | Expr::Ident(_)
-                    )
-                };
+                // Only fuse when every operand after the first non-literal operand
+                // is a pure primitive literal, so no identifier/getter/TDZ/unknown
+                // name is read before an earlier operand's ToPrimitive runs.
                 let mut eligible = true;
                 for i in 0..parts.len() - 1 {
-                    if !is_pure_prim(parts[i])
-                        && !parts[i + 1..].iter().all(|p| is_side_effect_free(p))
-                    {
+                    if !is_pure_prim(parts[i]) && !parts[i + 1..].iter().all(|p| is_pure_prim(p)) {
                         eligible = false;
                         break;
                     }
@@ -1404,6 +1447,7 @@ impl Compiler {
                             dst,
                             base,
                             count: count_u16,
+                            is_template: false,
                         });
                         Ok(())
                     });
