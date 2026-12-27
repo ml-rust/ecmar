@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::validity::ValidityCell;
 use super::{ScriptCache, ScriptCacheKind, ScriptDeclMeta};
 use crate::bytecode::{Constant, FunctionProto, OpCode};
 use crate::compiler::Compiler;
@@ -978,6 +979,43 @@ pub(crate) const MEGA_PROP_CACHE_LEN: usize = 4096;
 pub(crate) struct SpreadPlan {
     pub(crate) result_shape: ShapeId,
     pub(crate) copies: Box<[(u16, u16)]>,
+}
+
+/// Cached O(1) result for the realm-level half of `array_species_ok_inner`.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub(crate) struct ArraySpeciesCache {
+    pub(crate) valid: bool,
+    pub(crate) realm_id: RealmId,
+    pub(crate) cell_version: u32,
+    pub(crate) array_proto: Option<Handle>,
+    pub(crate) object_proto: Option<Handle>,
+    pub(crate) array_proto_shape: ShapeId,
+    pub(crate) object_proto_shape: ShapeId,
+    pub(crate) orig_ctor: Option<Handle>,
+    pub(crate) orig_species_getter: Option<Handle>,
+    pub(crate) ctor_bag: Option<Handle>,
+    pub(crate) ctor_bag_shape: ShapeId,
+    pub(crate) ok: bool,
+}
+
+impl Default for ArraySpeciesCache {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            realm_id: RealmId::ROOT,
+            cell_version: 0,
+            array_proto: None,
+            object_proto: None,
+            array_proto_shape: ShapeId::ROOT,
+            object_proto_shape: ShapeId::ROOT,
+            orig_ctor: None,
+            orig_species_getter: None,
+            ctor_bag: None,
+            ctor_bag_shape: ShapeId::ROOT,
+            ok: false,
+        }
+    }
 }
 
 /// Bitmask for indexing [`Vm::mega_prop_cache`].
@@ -1988,6 +2026,10 @@ pub struct Vm {
     pub(crate) array_props: FxHashMap<Handle, ArrayPropBag>,
     /// Mirror of `array_props.len()` as `u64` for zero-cost JIT prototype-IC checks.
     pub(crate) array_props_len: u64,
+    /// Validity cell bumped whenever `Array.prototype`, `Object.prototype`, or `Array`'s species bag mutates.
+    pub(crate) array_species_cell: std::sync::Arc<ValidityCell>,
+    /// Cached realm-level result for `array_species_ok_inner` gated by `array_species_cell` and shape IDs.
+    pub(crate) array_species_cache: std::cell::Cell<ArraySpeciesCache>,
     /// Handle-index side-table for lazy `RegExp.exec` match metadata (`{ index, input, groups }`).
     pub(crate) regexp_match_slots: FxHashMap<u32, RegExpMatchMeta>,
     /// Live handles with active entries in `regexp_match_slots` for O(K) GC tracing and sweeping.
@@ -2372,6 +2414,9 @@ impl Vm {
         let wk = crate::vm::wellknown::WellKnown::new(&mut shapes.atoms);
         let prototype_key = shapes.atoms.key("prototype");
         let validity_cell_live_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let array_species_cell = std::sync::Arc::new(ValidityCell::new(std::sync::Arc::clone(
+            &validity_cell_live_count,
+        )));
         let cur_realm = Box::new(crate::vm::RealmState::new(
             1,
             std::sync::Arc::clone(&validity_cell_live_count),
@@ -2503,6 +2548,8 @@ impl Vm {
             native_null_protos: crate::fxhash::FxHashSet::default(),
             array_props: FxHashMap::default(),
             array_props_len: 0,
+            array_species_cell,
+            array_species_cache: std::cell::Cell::new(ArraySpeciesCache::default()),
             regexp_match_slots: FxHashMap::default(),
             regexp_match_handles: Vec::new(),
             has_regexp_own_props: false,
@@ -6785,8 +6832,11 @@ impl Vm {
         if !self.proto_cells.contains_key(&obj) {
             if is_scalar_owner {
                 self.cur_realm.scalar_repl_cell.bump();
+                self.array_species_cell.bump();
                 #[cfg(feature = "jit")]
                 self.clear_mega_prop_cache();
+            } else if Some(obj) == self.array_species_cache.get().ctor_bag {
+                self.array_species_cell.bump();
             }
             if self.heap.is_prototype_cell(obj) {
                 self.bump_for_in_proto_ver();
@@ -6813,6 +6863,9 @@ impl Vm {
         }
         if hit_scalar {
             self.cur_realm.scalar_repl_cell.bump();
+            self.array_species_cell.bump();
+        } else if Some(obj) == self.array_species_cache.get().ctor_bag {
+            self.array_species_cell.bump();
         }
         #[cfg(feature = "jit")]
         self.clear_mega_prop_cache();
@@ -7646,6 +7699,14 @@ impl Vm {
             PropertyDescriptor::data(attrs),
             &mut self.shapes,
         )?;
+        let cache = self.array_species_cache.get();
+        if Some(obj) == self.cur_realm.array_proto
+            || Some(obj) == self.cur_realm.object_proto
+            || Some(bag) == cache.ctor_bag
+            || Some(obj) == cache.orig_ctor
+        {
+            self.array_species_cell.bump();
+        }
         Ok(())
     }
 
@@ -7666,6 +7727,14 @@ impl Vm {
             PropertyDescriptor::accessor(getter, setter, attrs),
             &mut self.shapes,
         )?;
+        let cache = self.array_species_cache.get();
+        if Some(obj) == self.cur_realm.array_proto
+            || Some(obj) == self.cur_realm.object_proto
+            || Some(bag) == cache.ctor_bag
+            || Some(obj) == cache.orig_ctor
+        {
+            self.array_species_cell.bump();
+        }
         if self.heap.is_prototype_cell(obj) || self.heap.is_prototype_cell(bag) {
             self.on_proto_mutated(obj);
         }

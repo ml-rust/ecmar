@@ -1113,12 +1113,16 @@ fn record_rt_call_ctx(ctx: *mut JitContext, name: &'static str) {
 }
 
 /// Coerces and concatenates `count` values at `args_ptr` into a single inline, flat, or UTF-16 string.
+///
+/// When `is_template == 0` (`+` chain), non-primitive operands are first converted via
+/// `ToPrimitive(val, "default")` before `ToString`. When `is_template != 0` (template
+/// literal), operands are converted directly with `ToString`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_concat_n(
     ctx: *mut JitContext,
     args_ptr: *const u64,
     count: u32,
-    _pc: u32,
+    is_template: u32,
 ) -> u64 {
     if ctx.is_null() {
         return JsValue::undefined().to_bits();
@@ -1144,17 +1148,17 @@ pub extern "C" fn jit_concat_n(
         |vm, _frame_idx, _proto_id| {
             let mut stack_vals = [JsValue::undefined(); 16];
             let mut heap_vals;
-            let vals: &[JsValue] = if raw.len() <= stack_vals.len() {
+            let vals: &mut [JsValue] = if raw.len() <= stack_vals.len() {
                 for (dst, &bits) in stack_vals.iter_mut().zip(raw.iter()) {
                     *dst = JsValue::from_bits(bits);
                 }
-                &stack_vals[..raw.len()]
+                &mut stack_vals[..raw.len()]
             } else {
                 heap_vals = Vec::with_capacity(raw.len());
                 for &bits in raw {
                     heap_vals.push(JsValue::from_bits(bits));
                 }
-                &heap_vals
+                &mut heap_vals
             };
             if vals.iter().any(|v| {
                 v.as_int().is_none()
@@ -1163,6 +1167,52 @@ pub extern "C" fn jit_concat_n(
                     && !v.as_handle().is_some_and(|h| h.kind() == HeapKind::String)
             }) {
                 vm.stats.jit_slow_concat_n += 1;
+            }
+            if is_template == 0
+                && vals.iter().any(|v| {
+                    v.as_handle().is_some_and(|h| {
+                        !matches!(
+                            h.kind(),
+                            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                        )
+                    })
+                })
+            {
+                let saved_roots = vm.save_roots();
+                let res = (|| {
+                    for &v in vals.iter() {
+                        if v.as_handle().is_some() {
+                            vm.push_root(v);
+                        }
+                    }
+                    for slot in vals.iter_mut() {
+                        let v = *slot;
+                        if let Some(h) = v.as_handle() {
+                            if h.kind() == HeapKind::Symbol {
+                                return Err(crate::error::EcmaError::TypeError(
+                                    "Cannot convert a Symbol value to a string".into(),
+                                ));
+                            }
+                            if !matches!(h.kind(), HeapKind::String | HeapKind::BigInt) {
+                                let prim = vm.to_primitive_hint(v, "default")?;
+                                if let Some(ph) = prim.as_handle()
+                                    && ph.kind() == HeapKind::Symbol
+                                {
+                                    return Err(crate::error::EcmaError::TypeError(
+                                        "Cannot convert a Symbol value to a string".into(),
+                                    ));
+                                }
+                                if prim.as_handle().is_some() {
+                                    vm.push_root(prim);
+                                }
+                                *slot = prim;
+                            }
+                        }
+                    }
+                    vm.concat_n_values(vals)
+                })();
+                vm.restore_roots(saved_roots);
+                return Ok(res?.to_bits());
             }
             Ok(vm.concat_n_values(vals)?.to_bits())
         },
@@ -6002,22 +6052,6 @@ pub(crate) fn exec_compiled_raw(
     };
     (outcome, effective_pc, inlined_protos)
 }
-#[inline]
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\x0B'
-            | '\x0C'
-            | ' '
-            | '\u{00A0}'
-            | '\u{FEFF}'
-            | '\n'
-            | '\r'
-            | '\u{2028}'
-            | '\u{2029}'
-    ) || (c > '\u{007F}' && c.is_whitespace())
-}
-
 fn format_i32_stack(n: i32, buf: &mut [u8; 12]) -> &[u8] {
     let mut i = buf.len();
     let neg = n < 0;
@@ -6039,6 +6073,23 @@ fn format_i32_stack(n: i32, buf: &mut [u8; 12]) -> &[u8] {
     &buf[i..]
 }
 
+fn object_has_no_indexed_props(vm: &Vm, obj_h: Handle) -> bool {
+    let Some(crate::heap::CellRef::Object(o)) = vm.heap.cell(obj_h) else {
+        return false;
+    };
+    if let Some(dict) = o.dict() {
+        dict.entries.iter().all(|(k, v, _)| {
+            v.is_empty()
+                || crate::atom::parse_array_index(vm.shapes.key_name(*k).as_ref()).is_none()
+        })
+    } else {
+        vm.shapes
+            .keys(o.shape())
+            .iter()
+            .all(|k| crate::atom::parse_array_index(vm.shapes.key_name(*k).as_ref()).is_none())
+    }
+}
+
 fn array_species_ok_inner(vm: &Vm, arr_bits: u64) -> bool {
     let Some(h) = JsValue::from_bits(arr_bits).as_handle() else {
         return false;
@@ -6054,52 +6105,139 @@ fn array_species_ok_inner(vm: &Vm, arr_bits: u64) -> bool {
     if crate::builtins::get_proto_handle(vm, h) != Some(proto_h) {
         return false;
     }
+    let obj_proto_h = vm.cur_realm.object_proto;
     let Some(crate::heap::CellRef::Object(po)) = vm.heap.cell(proto_h) else {
         return false;
     };
-    let no_indexed = if let Some(dict) = po.dict() {
-        dict.entries.iter().all(|(k, v, _)| {
-            v.is_empty()
-                || crate::atom::parse_array_index(vm.shapes.key_name(*k).as_ref()).is_none()
-        })
-    } else {
-        vm.shapes
-            .keys(po.shape())
-            .iter()
-            .all(|k| crate::atom::parse_array_index(vm.shapes.key_name(*k).as_ref()).is_none())
+    let ap_shape = po.shape();
+    let op_shape = match obj_proto_h.and_then(|oh| vm.heap.cell(oh)) {
+        Some(crate::heap::CellRef::Object(oo)) => oo.shape(),
+        Some(_) => return false,
+        None => crate::shape::ShapeId::ROOT,
     };
-    if !no_indexed {
+    let cell_ver = vm.array_species_cell.version();
+    let mut cache = vm.array_species_cache.get();
+    if cache.valid
+        && cache.realm_id == vm.current_realm
+        && cache.cell_version == cell_ver
+        && cache.array_proto == Some(proto_h)
+        && cache.object_proto == obj_proto_h
+        && cache.array_proto_shape == ap_shape
+        && cache.object_proto_shape == op_shape
+    {
+        let cur_bag_shape = cache
+            .ctor_bag
+            .and_then(|bh| vm.heap.cell(bh))
+            .and_then(|c| match c {
+                crate::heap::CellRef::Object(bo) => Some(bo.shape()),
+                _ => None,
+            })
+            .unwrap_or(crate::shape::ShapeId::ROOT);
+        if cur_bag_shape == cache.ctor_bag_shape {
+            return cache.ok;
+        }
+    }
+    if !object_has_no_indexed_props(vm, proto_h) {
+        cache.valid = true;
+        cache.realm_id = vm.current_realm;
+        cache.cell_version = cell_ver;
+        cache.array_proto = Some(proto_h);
+        cache.object_proto = obj_proto_h;
+        cache.array_proto_shape = ap_shape;
+        cache.object_proto_shape = op_shape;
+        cache.ok = false;
+        vm.array_species_cache.set(cache);
+        return false;
+    }
+    if let Some(oh) = obj_proto_h
+        && !object_has_no_indexed_props(vm, oh)
+    {
+        cache.valid = true;
+        cache.realm_id = vm.current_realm;
+        cache.cell_version = cell_ver;
+        cache.array_proto = Some(proto_h);
+        cache.object_proto = obj_proto_h;
+        cache.array_proto_shape = ap_shape;
+        cache.object_proto_shape = op_shape;
+        cache.ok = false;
+        vm.array_species_cache.set(cache);
         return false;
     }
     let Some(&default_ctor) = vm.cur_realm.globals.get("Array") else {
         return false;
     };
+    let Some(default_ctor_h) = default_ctor.as_handle() else {
+        return false;
+    };
     let ctor_key = vm.shapes.atoms.lookup_key("constructor");
     let ctor_val = match vm.own_property_of_handle(proto_h, "constructor", ctor_key) {
         crate::vm::OwnPropLookup::Data { value, .. } => value,
-        _ => return false,
-    };
-    if default_ctor.as_handle().is_none() || ctor_val.as_handle() != default_ctor.as_handle() {
-        return false;
-    }
-    if let Some(ctor_h) = ctor_val.as_handle()
-        && let Some(nid) = vm.heap.native_fn(ctor_h)
-        && let Some(&bag) = vm.native_props.get(&nid.0)
-        && let Some(species_pk) = vm.wk.symbol_species
-    {
-        let species_name = vm.shapes.key_name(species_pk);
-        match vm.own_property_of_handle(bag, species_name.as_ref(), Some(species_pk)) {
-            crate::vm::OwnPropLookup::Absent => true,
-            crate::vm::OwnPropLookup::Accessor {
-                getter: Some(g), ..
-            } => g
-                .as_handle()
-                .is_some_and(|gh| gh.kind() == HeapKind::NativeFn),
-            _ => false,
+        _ => {
+            cache.valid = true;
+            cache.realm_id = vm.current_realm;
+            cache.cell_version = cell_ver;
+            cache.array_proto = Some(proto_h);
+            cache.object_proto = obj_proto_h;
+            cache.array_proto_shape = ap_shape;
+            cache.object_proto_shape = op_shape;
+            cache.ok = false;
+            vm.array_species_cache.set(cache);
+            return false;
         }
-    } else {
-        true
+    };
+    let ctor_h = ctor_val.as_handle();
+    if cache.orig_ctor.is_none()
+        && ctor_h == Some(default_ctor_h)
+        && default_ctor_h.kind() == HeapKind::NativeFn
+    {
+        cache.orig_ctor = Some(default_ctor_h);
     }
+    let expected_ctor = cache.orig_ctor.unwrap_or(default_ctor_h);
+    let mut ok = ctor_h == Some(expected_ctor);
+    let mut ctor_bag = None;
+    let mut ctor_bag_shape = crate::shape::ShapeId::ROOT;
+    if ok
+        && let Some(nid) = vm.heap.native_fn(expected_ctor)
+        && let Some(&bag) = vm.native_props.get(&nid.0)
+    {
+        ctor_bag = Some(bag);
+        if let Some(crate::heap::CellRef::Object(bo)) = vm.heap.cell(bag) {
+            ctor_bag_shape = bo.shape();
+        }
+        if let Some(species_pk) = vm.wk.symbol_species {
+            let species_name = vm.shapes.key_name(species_pk);
+            ok = match vm.own_property_of_handle(bag, species_name.as_ref(), Some(species_pk)) {
+                crate::vm::OwnPropLookup::Absent => true,
+                crate::vm::OwnPropLookup::Accessor {
+                    getter: Some(g), ..
+                } => {
+                    if let Some(gh) = g.as_handle()
+                        && gh.kind() == HeapKind::NativeFn
+                    {
+                        if cache.orig_species_getter.is_none() {
+                            cache.orig_species_getter = Some(gh);
+                        }
+                        cache.orig_species_getter == Some(gh)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+        }
+    }
+    cache.valid = true;
+    cache.realm_id = vm.current_realm;
+    cache.cell_version = cell_ver;
+    cache.array_proto = Some(proto_h);
+    cache.object_proto = obj_proto_h;
+    cache.array_proto_shape = ap_shape;
+    cache.object_proto_shape = op_shape;
+    cache.ctor_bag = ctor_bag;
+    cache.ctor_bag_shape = ctor_bag_shape;
+    cache.ok = ok;
+    vm.array_species_cache.set(cache);
+    ok
 }
 
 /// Fast path + full spec fallback for `Map.prototype.get(key)`.
@@ -6140,7 +6278,12 @@ pub(crate) extern "C" fn jit_map_set(
     let empty = JsValue::empty().to_bits();
     with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
         let map_val = JsValue::from_bits(map_bits);
-        let key = JsValue::from_bits(key_bits);
+        let raw_key = JsValue::from_bits(key_bits);
+        let key = if raw_key.as_number() == Some(0.0) {
+            JsValue::from_int(0)
+        } else {
+            raw_key
+        };
         let val = JsValue::from_bits(val_bits);
         if let Some(h) = map_val.as_handle()
             && h.kind() == HeapKind::Map
@@ -6206,72 +6349,70 @@ pub(crate) extern "C" fn jit_array_join(ctx: *mut JitContext, arr_bits: u64, sep
                 }
                 return Ok(JsValue::from_handle(vm.heap.alloc_inline_ascii(b"")?).to_bits());
             }
-            if len <= 65_535 {
-                let sep_cow = if sep_val.is_undefined() {
-                    None
-                } else {
-                    vm.heap.as_str(sep_val)
-                };
-                let sep_str = sep_cow.as_deref().unwrap_or(",");
-                let mut fast_ok = true;
-                let mut out = std::mem::take(&mut vm.join_scratch);
-                out.clear();
-                let mut num_buf = [0u8; 12];
-                if let Some(elems) = vm.heap.array(h) {
-                    for i in 0..len {
-                        if i > 0 {
-                            out.push_str(sep_str);
-                        }
-                        let Some(elem) = elems.at(i) else {
-                            fast_ok = false;
-                            break;
-                        };
-                        if elem.is_empty() {
-                            fast_ok = false;
-                            break;
-                        }
-                        if elem.is_null() || elem.is_undefined() {
-                            continue;
-                        }
-                        if let Some(n) = elem.as_int() {
-                            let bytes = format_i32_stack(n, &mut num_buf);
-                            if let Ok(s) = std::str::from_utf8(bytes) {
-                                out.push_str(s);
-                            }
-                            continue;
-                        }
-                        if let Some(eh) = elem.as_handle()
-                            && eh.kind() == HeapKind::String
-                            && !vm.heap.string_has_lone_surrogate(eh)
-                            && let Some(s) = vm.heap.as_str(elem)
-                        {
-                            out.push_str(&s);
-                            continue;
-                        }
+            let sep_cow = if sep_val.is_undefined() {
+                None
+            } else {
+                vm.heap.as_str(sep_val)
+            };
+            let sep_str = sep_cow.as_deref().unwrap_or(",");
+            let mut fast_ok = true;
+            let mut out = std::mem::take(&mut vm.join_scratch);
+            out.clear();
+            let mut num_buf = [0u8; 12];
+            if let Some(elems) = vm.heap.array(h) {
+                for i in 0..len {
+                    if i > 0 {
+                        out.push_str(sep_str);
+                    }
+                    let Some(elem) = elems.at(i) else {
+                        fast_ok = false;
+                        break;
+                    };
+                    if elem.is_empty() {
                         fast_ok = false;
                         break;
                     }
-                } else {
-                    fast_ok = false;
-                }
-                if fast_ok {
-                    if vm.needs_gc_safepoint()
-                        && let Err(err) = vm.gc_safepoint()
-                    {
-                        if out.capacity() <= 4096 {
-                            vm.join_scratch = out;
-                        }
-                        return Err(err);
+                    if elem.is_null() || elem.is_undefined() {
+                        continue;
                     }
-                    let res = vm.heap.alloc_str(&out);
+                    if let Some(n) = elem.as_int() {
+                        let bytes = format_i32_stack(n, &mut num_buf);
+                        if let Ok(s) = std::str::from_utf8(bytes) {
+                            out.push_str(s);
+                        }
+                        continue;
+                    }
+                    if let Some(eh) = elem.as_handle()
+                        && eh.kind() == HeapKind::String
+                        && !vm.heap.string_has_lone_surrogate(eh)
+                        && let Some(s) = vm.heap.as_str(elem)
+                    {
+                        out.push_str(&s);
+                        continue;
+                    }
+                    fast_ok = false;
+                    break;
+                }
+            } else {
+                fast_ok = false;
+            }
+            if fast_ok {
+                if vm.needs_gc_safepoint()
+                    && let Err(err) = vm.gc_safepoint()
+                {
                     if out.capacity() <= 4096 {
                         vm.join_scratch = out;
                     }
-                    return Ok(JsValue::from_handle(res?).to_bits());
+                    return Err(err);
                 }
+                let res = vm.heap.alloc_str(&out);
                 if out.capacity() <= 4096 {
                     vm.join_scratch = out;
                 }
+                return Ok(JsValue::from_handle(res?).to_bits());
+            }
+            if out.capacity() <= 4096 {
+                vm.join_scratch = out;
             }
         }
         let args_buf = [sep_val];
@@ -6490,12 +6631,20 @@ pub(crate) extern "C" fn jit_parse_int_2(
         let radix_val = JsValue::from_bits(radix_bits);
         let radix_is_undef = radix_val.is_undefined();
         let radix_is_10 = radix_is_undef || radix_val.as_int() == Some(10);
+        if str_val
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::Symbol)
+        {
+            return Err(crate::error::EcmaError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        }
         if radix_is_10
             && let Some(sh) = str_val.as_handle().filter(|h| h.kind() == HeapKind::String)
             && !vm.heap.string_has_lone_surrogate(sh)
             && let Some(s) = vm.heap.as_str(str_val)
         {
-            let trimmed = s.trim_start_matches(is_js_whitespace);
+            let trimmed = s.trim_start_matches(crate::lexer::is_js_whitespace);
             let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
                 (true, r)
             } else if let Some(r) = trimmed.strip_prefix('+') {
@@ -6533,6 +6682,9 @@ pub(crate) extern "C" fn jit_parse_int_2(
                     } else if acc <= i64::from(i32::MAX) {
                         return Ok(JsValue::from_int(acc as i32).to_bits());
                     }
+                } else if let Ok(f) = rest[..idx].parse::<f64>() {
+                    let val = if neg { -f } else { f };
+                    return Ok(crate::vm::Vm::number_to_value(val).to_bits());
                 }
             }
         }
@@ -6604,12 +6756,21 @@ pub(crate) extern "C" fn jit_has_own_prop(
             let _ = vm.heap.flatten_string(kh);
             if let Some(s) = vm.heap.as_str(key_val) {
                 let s_ref = s.as_ref();
-                let pk = vm.shapes.atoms.lookup_key(s_ref);
-                let found = !matches!(
-                    vm.own_property_of_handle(oh, s_ref, pk),
-                    crate::vm::OwnPropLookup::Absent
-                );
-                return Ok(JsValue::from_bool(found).to_bits());
+                if Some(oh) == vm.cur_realm.global_this.as_handle()
+                    && crate::vm::Vm::lazy_builtin_bit(s_ref) != 0
+                {
+                    let owned = s_ref.to_string();
+                    vm.ensure_lazy_global(&owned)?;
+                }
+                if let Some(s) = vm.heap.as_str(key_val) {
+                    let s_ref = s.as_ref();
+                    let pk = vm.shapes.atoms.lookup_key(s_ref);
+                    let found = !matches!(
+                        vm.own_property_of_handle(oh, s_ref, pk),
+                        crate::vm::OwnPropLookup::Absent
+                    );
+                    return Ok(JsValue::from_bool(found).to_bits());
+                }
             }
         }
         Ok(crate::builtins::obj_proto_has_own_property(vm, obj_val, &[key_val])?.to_bits())

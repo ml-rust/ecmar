@@ -2970,7 +2970,12 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         } else {
             Vec::new()
         };
-        if sliced.iter().any(|v| v.is_empty()) && array_proto_has_index_in_range(vm, start, end) {
+        let has_custom_proto = (!vm.instance_protos.is_empty()
+            && vm.instance_protos.contains_key(&h))
+            || vm.heap.cell_proto_index(h) != 0;
+        if sliced.iter().any(|v| v.is_empty())
+            && (has_custom_proto || array_proto_has_index_in_range(vm, start, end))
+        {
             for (offset, slot) in sliced.iter_mut().enumerate() {
                 if slot.is_empty()
                     && let Some(v) = read_array_hole(vm, this, start + offset)?
@@ -3030,9 +3035,24 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     Ok(JsValue::from_handle(out))
 }
 
+std::thread_local! {
+    static ACTIVE_JOIN_STACK: std::cell::RefCell<Vec<Handle>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct JoinGuard;
+
+impl Drop for JoinGuard {
+    fn drop(&mut self) {
+        ACTIVE_JOIN_STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
 pub(crate) fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = to_object_value(vm, this)?;
-    let len = to_length(vm, this)?.min(65_535);
+    let len = to_length(vm, this)?;
     let (sep_str, sep_u16): (String, Option<Vec<u16>>) =
         match args.first().filter(|v| !v.is_undefined()) {
             Some(v) => {
@@ -3046,6 +3066,22 @@ pub(crate) fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             }
             None => (",".into(), None),
         };
+    let this_handle = this.as_handle();
+    if let Some(h) = this_handle {
+        let already_active = ACTIVE_JOIN_STACK.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if s.contains(&h) {
+                true
+            } else {
+                s.push(h);
+                false
+            }
+        });
+        if already_active {
+            return vm.heap.alloc_string(String::new());
+        }
+    }
+    let _guard = this_handle.map(|_| JoinGuard);
     let mut out_utf8 = String::new();
     let mut out_u16: Option<Vec<u16>> = if sep_u16.is_some() {
         Some(Vec::new())
