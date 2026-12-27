@@ -208,11 +208,14 @@ impl Vm {
         alloc_eval_id: bool,
     ) -> EcmaResult<JsValue> {
         self.pending_exception = None;
-        let (reg_count, is_async) = self
+        let (reg_count, is_async, is_module) = self
             .protos
             .get(entry_id as usize)
-            .map(|p| (p.reg_count, p.is_async))
-            .unwrap_or((1, false));
+            .map(|p| {
+                let is_module = (p.call_flags & crate::bytecode::CALL_FLAG_MODULE) != 0;
+                (p.reg_count, p.is_async, is_module)
+            })
+            .unwrap_or((1, false, false));
         let global_this = if !self.cur_realm.global_this.is_undefined() {
             self.cur_realm.global_this
         } else {
@@ -224,7 +227,12 @@ impl Vm {
             self.bump_global_epoch();
             v
         };
-        let mut frame = Frame::new(entry_id, 0, reg_count as usize, global_this);
+        let this_val = if is_module {
+            JsValue::undefined()
+        } else {
+            global_this
+        };
+        let mut frame = Frame::new(entry_id, 0, reg_count as usize, this_val);
         frame.set_context(initial_context);
         let async_promise = if is_async {
             frame.flags |= FRAME_ASYNC;
@@ -342,10 +350,10 @@ impl Vm {
         if direct_eval {
             self.direct_eval_call = true;
         }
-        let prev_realm = if !direct_eval && callee_realm != self.current_realm {
-            Some(self.switch_realm(callee_realm))
-        } else {
+        let prev_realm = if direct_eval {
             None
+        } else {
+            self.enter_native_realm(callee_realm)
         };
         let prev_nt = std::mem::replace(
             &mut self.active_new_target,
@@ -435,11 +443,7 @@ impl Vm {
         if let Some(NativeCallable::BuiltinCtor { ctor, prototype }) = self.natives.get(id) {
             let ctor = *ctor;
             let proto = *prototype;
-            let prev_realm = if callee_realm != self.current_realm {
-                Some(self.switch_realm(callee_realm))
-            } else {
-                None
-            };
+            let prev_realm = self.enter_native_realm(callee_realm);
             let prev_nt = std::mem::replace(
                 &mut self.active_new_target,
                 (!new_target.is_undefined()).then_some(new_target),
@@ -536,11 +540,7 @@ impl Vm {
                 _ => None,
             };
             if let Some(host) = host {
-                let prev_realm = if callee_realm != self.current_realm {
-                    Some(self.switch_realm(callee_realm))
-                } else {
-                    None
-                };
+                let prev_realm = self.enter_native_realm(callee_realm);
                 let res = match host {
                     ReentrantHost::Fn(f) => f(self, args),
                     ReentrantHost::Method(f) => f(self, this_val, args),
@@ -578,10 +578,10 @@ impl Vm {
                 | NativeCallable::PromiseAllFulfill { .. }
                 | NativeCallable::PromiseAllReject { .. }
         );
-        let prev_realm = if !skip_realm_switch && callee_realm != self.current_realm {
-            Some(self.switch_realm(callee_realm))
-        } else {
+        let prev_realm = if skip_realm_switch {
             None
+        } else {
+            self.enter_native_realm(callee_realm)
         };
         let res = match &mut callable {
             NativeCallable::Builtin(f, _) => f(self, this_val, args),
@@ -1126,11 +1126,7 @@ impl Vm {
         self.ensure_proto_ics_fresh(proto_id);
         let effective_new_target = bound_new_target.unwrap_or(new_target);
         let callee_realm = self.heap.fn_realm(handle);
-        let prev_realm = if callee_realm != self.current_realm {
-            Some(self.switch_realm(callee_realm))
-        } else {
-            None
-        };
+        let prev_realm = self.enter_script_realm(callee_realm);
         if (call_flags & crate::bytecode::CALL_FLAG_CLASS_CTOR) != 0
             && effective_new_target.is_undefined()
         {
@@ -1407,11 +1403,7 @@ impl Vm {
             )));
         }
         let callee_realm = self.heap.fn_realm(handle);
-        let prev_realm = if callee_realm != self.current_realm {
-            Some(self.switch_realm(callee_realm))
-        } else {
-            None
-        };
+        let prev_realm = self.enter_script_realm(callee_realm);
         let effective_this =
             self.call_this_value(bound_this.unwrap_or(this_val), false, call_flags);
         self.poll_bg_compilations();
@@ -1587,11 +1579,7 @@ impl Vm {
             layout,
             arg_objects,
         )?;
-        let prev_realm = if callee_realm != self.current_realm {
-            Some(self.switch_realm(callee_realm))
-        } else {
-            None
-        };
+        let prev_realm = self.enter_script_realm(callee_realm);
         let res = self.run_frame_loop(frame_idx);
         if let Some(prev) = prev_realm {
             if let Err(err) = &res {

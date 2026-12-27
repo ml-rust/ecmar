@@ -1574,3 +1574,24 @@ fn multi_realm_finish_module_load_timeout_still_delivers_to_other_realms() -> Ec
     assert_eq!(eval_string(&mut realm, "2 + 3")?, "5");
     Ok(())
 }
+
+#[test]
+fn module_top_level_this_is_undefined() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    for (url, source) in [
+        ("sync.js", "globalThis.seen = [this, (() => this)()];"),
+        (
+            "async.js",
+            "await 0; globalThis.seen = [this, (() => this)()];",
+        ),
+    ] {
+        realm.eval("globalThis.seen = null;")?;
+        realm.eval_module(url, source)?;
+        realm.drain_microtasks()?;
+        let ok = realm.eval("seen !== null && seen.every(v => v === undefined)")?;
+        assert_eq!(ok.as_bool(), Some(true), "{url}");
+    }
+    let script = realm.eval("this === globalThis && (() => this)() === globalThis")?;
+    assert_eq!(script.as_bool(), Some(true));
+    Ok(())
+}
