@@ -1026,6 +1026,25 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Computed string-key property read probing `mega_prop_cache`,
+    /// falling back to `JitHelpers::get_index` on miss.
+    GetIndexKeyed {
+        /// Receiver object value.
+        obj: ValId,
+        /// Computed property key value.
+        key: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Property existence check (`key in obj`) via `JitHelpers::runtime_op` (`RuntimeOp::In`).
+    HasProp {
+        /// Property key value.
+        key: ValId,
+        /// Target object value.
+        obj: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Stores an own object slot at a shape-guarded offset.
     StoreField {
         /// Object value (already guarded by `CheckShape`).
@@ -1326,6 +1345,8 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::GetPropPoly { .. }
         | Op::GetPropMega { .. }
         | Op::GetIndexSlow { .. }
+        | Op::GetIndexKeyed { .. }
+        | Op::HasProp { .. }
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
@@ -1375,6 +1396,8 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::GetPropPoly { .. }
         | Op::GetPropMega { .. }
         | Op::GetIndexSlow { .. }
+        | Op::GetIndexKeyed { .. }
+        | Op::HasProp { .. }
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
@@ -1499,9 +1522,13 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*arr);
             f(*val);
         }
-        Op::GetIndexSlow { obj, key, .. } => {
+        Op::GetIndexSlow { obj, key, .. } | Op::GetIndexKeyed { obj, key, .. } => {
             f(*obj);
             f(*key);
+        }
+        Op::HasProp { key, obj, .. } => {
+            f(*key);
+            f(*obj);
         }
         Op::StoreCtx { val, .. } => f(*val),
         Op::SetGlobal { val, .. } => f(*val),
@@ -1676,9 +1703,13 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
             *arr = f(*arr);
             *val = f(*val);
         }
-        Op::GetIndexSlow { obj, key, .. } => {
+        Op::GetIndexSlow { obj, key, .. } | Op::GetIndexKeyed { obj, key, .. } => {
             *obj = f(*obj);
             *key = f(*key);
+        }
+        Op::HasProp { key, obj, .. } => {
+            *key = f(*key);
+            *obj = f(*obj);
         }
         Op::StoreCtx { val, .. } => *val = f(*val),
         Op::SetGlobal { val, .. } => *val = f(*val),

@@ -1421,7 +1421,7 @@ pub fn build_graph_with_lookup<'a>(
                             &mut graph,
                             bb,
                             pc,
-                            Op::GetIndexSlow {
+                            Op::GetIndexKeyed {
                                 obj: obj_v,
                                 key: key_v,
                                 frame,
@@ -2912,6 +2912,24 @@ pub fn build_graph_with_lookup<'a>(
                         bb,
                         pc,
                         Op::Typeof { val },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::In { dst, a, b } => {
+                    let key_v = get_reg(&cur_regs, a);
+                    let obj_v = get_reg(&cur_regs, b);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::HasProp {
+                            key: key_v,
+                            obj: obj_v,
+                            frame,
+                        },
                         Repr::Boxed,
                         Facts::unknown(),
                     );
