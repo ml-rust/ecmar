@@ -208,6 +208,9 @@ fn is_check_op(op: &Op) -> bool {
             | Op::CheckCallee { .. }
             | Op::CheckValidityCell { .. }
             | Op::CheckNotHole { .. }
+            | Op::CheckIterationIntact { .. }
+            | Op::CheckArrayMethod { .. }
+            | Op::CheckArraySpeciesOk { .. }
             | Op::LoadSeqLen { .. }
             | Op::LoadSeqDataPtr { .. }
             | Op::GetGlobal { .. }
@@ -229,6 +232,9 @@ fn is_hoistable_kind(op: &Op) -> bool {
             | Op::CheckCallee { .. }
             | Op::CheckValidityCell { .. }
             | Op::ArrayLen { .. }
+            | Op::CheckIterationIntact { .. }
+            | Op::CheckArrayMethod { .. }
+            | Op::CheckArraySpeciesOk { .. }
             | Op::ArrayDataPtr { .. }
             | Op::TypedArrayLen { .. }
             | Op::TypedArrayDataPtr { .. }

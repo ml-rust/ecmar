@@ -24,6 +24,10 @@ enum ExprKey {
     CheckCallee(ValId, u32),
     CheckValidityCell(u32, u32),
     CheckNotHole(ValId),
+    CheckIterationIntact,
+    CheckArrayMethod(ValId, u8),
+    CheckArraySpeciesOk(ValId),
+    LoadConstStr(u16),
     ArrayLen(ValId),
     ArrayDataPtr(ValId),
     TypedArrayLen(ValId),
@@ -74,6 +78,12 @@ impl ExprKey {
                 ..
             } => Some((Self::CheckValidityCell(cell_id, expected_version), true)),
             Op::CheckNotHole { val, .. } => Some((Self::CheckNotHole(val), true)),
+            Op::CheckIterationIntact { .. } => Some((Self::CheckIterationIntact, true)),
+            Op::CheckArrayMethod {
+                callee, builtin_id, ..
+            } => Some((Self::CheckArrayMethod(callee, builtin_id), true)),
+            Op::CheckArraySpeciesOk { arr, .. } => Some((Self::CheckArraySpeciesOk(arr), true)),
+            Op::LoadConstStr { const_idx } => Some((Self::LoadConstStr(const_idx), false)),
             Op::ArrayLen { arr } => Some((Self::ArrayLen(arr), false)),
             Op::ArrayDataPtr { arr } => Some((Self::ArrayDataPtr(arr), false)),
             Op::TypedArrayLen { ta } => Some((Self::TypedArrayLen(ta), false)),

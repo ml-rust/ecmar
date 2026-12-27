@@ -856,6 +856,7 @@ impl JitCompiler {
                     ptr_ty,
                     call_conv,
                     has_fuel_limit,
+                    lookup_callee,
                 );
                 if res.is_some() {
                     builder.seal_all_blocks();

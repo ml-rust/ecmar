@@ -122,6 +122,7 @@ fn infer_inst(
         Op::ConstBool(_) => (None, Repr::Bool, Facts::boolean()),
         Op::ConstUndef => (None, Repr::Boxed, Facts::undef()),
         Op::ConstNull => (None, Repr::Boxed, Facts::null()),
+        Op::LoadConstStr { .. } => (None, Repr::Boxed, Facts::string()),
         Op::ArithI32Wrap { .. } | Op::BitI32 { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::ArithI32 { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::ArithF64 { .. } => (None, Repr::F64, Facts::number()),
@@ -225,9 +226,13 @@ fn infer_inst(
                 super::CmpKind::Lt | super::CmpKind::Le | super::CmpKind::Gt | super::CmpKind::Ge
             );
             let is_strict = matches!(kind, super::CmpKind::StrictEq | super::CmpKind::StrictNe);
-            let one_num_one_boxed = (matches!(lr, Repr::I32 | Repr::F64) && rr == Repr::Boxed)
-                || (lr == Repr::Boxed && matches!(rr, Repr::I32 | Repr::F64));
-            if lr == Repr::I32 && rr == Repr::I32 {
+            let one_str = f_of(lhs).ty == ValueType::String || f_of(rhs).ty == ValueType::String;
+            let one_num_one_boxed = !one_str
+                && ((matches!(lr, Repr::I32 | Repr::F64) && rr == Repr::Boxed)
+                    || (lr == Repr::Boxed && matches!(rr, Repr::I32 | Repr::F64)));
+            if one_str {
+                (None, Repr::Bool, Facts::boolean())
+            } else if lr == Repr::I32 && rr == Repr::I32 {
                 (
                     Some(Op::CmpI32 { kind, lhs, rhs }),
                     Repr::Bool,
@@ -495,6 +500,10 @@ fn insert_boundary_conversions(
                 Op::LoadSeqTag { obj } | Op::LoadField { obj, .. } => {
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, None);
                 }
+                Op::GetProp { obj, frame, .. } => {
+                    let f = Some(*frame);
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                }
                 Op::LoadSeqElement {
                     obj, idx, frame, ..
                 } => {
@@ -517,6 +526,28 @@ fn insert_boundary_conversions(
                 Op::StoreField { obj, val, .. } => {
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, None);
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, None);
+                }
+                Op::CheckCallee { callee, frame, .. }
+                | Op::CheckArrayMethod { callee, frame, .. } => {
+                    let f = Some(*frame);
+                    *callee = coerce_for(graph, &mut new_insts, reprs, *callee, Repr::Boxed, f);
+                }
+                Op::CheckArraySpeciesOk { arr, frame } => {
+                    let f = Some(*frame);
+                    *arr = coerce_for(graph, &mut new_insts, reprs, *arr, Repr::Boxed, f);
+                }
+                Op::ArrayNewDense { cap, frame } => {
+                    let f = Some(*frame);
+                    *cap = coerce_for(graph, &mut new_insts, reprs, *cap, Repr::I32, f);
+                }
+                Op::ArrayPushOne { arr, val, frame } => {
+                    let f = Some(*frame);
+                    *arr = coerce_for(graph, &mut new_insts, reprs, *arr, Repr::Boxed, f);
+                    *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
+                }
+                Op::StoreCtx { val, frame, .. } => {
+                    let f = Some(*frame);
+                    *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
                 }
                 _ => {}
             }
