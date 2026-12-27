@@ -696,8 +696,8 @@ fn match_array_cb_sites<'a>(
     sites
 }
 
-fn match_scalar_ctx_for_cb(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> Option<u16> {
-    if cb_sites.is_empty() {
+fn match_scalar_ctx_for_cb(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> Option<(u16, u32)> {
+    if cb_sites.len() != 1 {
         return None;
     }
     let mut push_count = 0usize;
@@ -742,14 +742,35 @@ fn match_scalar_ctx_for_cb(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> O
     if p_pc >= q_pc {
         return None;
     }
-    // Every callback site must lie inside the PushContext..PopContext span.
-    if !cb_sites
-        .iter()
-        .all(|s| (s.call_pc as usize) > p_pc && (s.call_pc as usize) < q_pc)
-    {
+    let site = cb_sites[0];
+    let call_pc = site.call_pc as usize;
+    if call_pc <= p_pc || call_pc >= q_pc {
         return None;
     }
-    Some(slot_count)
+    // Every op between `PushContext` and the callback call must be pure (or a
+    // `StoreCtx` into the scalarized depth-0 context, or `fn_pc`/`cb_pc`) so a
+    // pre-loop deopt can safely resume at `p_pc` and recreate the VM context.
+    let pure_prefix = ((p_pc + 1)..call_pc).all(|k| {
+        k == site.fn_pc as usize
+            || k == site.cb_pc as usize
+            || matches!(
+                proto.code[k],
+                OpCode::Nop
+                    | OpCode::Move { .. }
+                    | OpCode::LoadSmi { .. }
+                    | OpCode::LoadConst { .. }
+                    | OpCode::LoadNull { .. }
+                    | OpCode::LoadUndef { .. }
+                    | OpCode::LoadBool { .. }
+                    | OpCode::LoadThis { .. }
+                    | OpCode::StoreCtx { depth: 0, .. }
+                    | OpCode::LoadCtx { depth: 0, .. }
+            )
+    });
+    if !pure_prefix {
+        return None;
+    }
+    Some((slot_count, p_pc as u32))
 }
 
 fn match_simple_for_of(proto: &FunctionProto) -> Option<SimpleForOf> {
@@ -1197,11 +1218,13 @@ pub fn build_graph_with_lookup<'a>(
         } else {
             Vec::new()
         };
-    let scalar_ctx_slots_count = if !cb_sites.is_empty() {
+    let scalar_ctx_info = if !cb_sites.is_empty() {
         match_scalar_ctx_for_cb(proto, &cb_sites)
     } else {
         None
     };
+    let scalar_ctx_slots_count = scalar_ctx_info.map(|(sc, _)| sc);
+    let scalar_ctx_push_pc = scalar_ctx_info.map(|(_, p)| p);
 
     let code = &proto.code;
     let code_len = code.len() as u32;
@@ -1549,6 +1572,7 @@ pub fn build_graph_with_lookup<'a>(
                     cb_view,
                     &mut cur_regs,
                     scalar_ctx_vals.as_mut(),
+                    scalar_ctx_push_pc,
                     lookup_callee,
                 ) {
                     bb = next_bb;
@@ -5400,10 +5424,13 @@ fn emit_array_cb_loop<'a>(
     cb_view: ProtoView<'a>,
     cur_regs: &mut [ValId],
     scalar_ctx: Option<&mut Vec<ValId>>,
+    scalar_ctx_push_pc: Option<u32>,
     lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
 ) -> Option<(BlockId, ValId)> {
     let arr_v = get_reg(cur_regs, site.arr_reg);
-    let deopt_pc = if site.can_skip_closure && scalar_ctx.is_none() {
+    let deopt_pc = if let (Some(_), Some(push_pc)) = (scalar_ctx.as_ref(), scalar_ctx_push_pc) {
+        push_pc
+    } else if site.can_skip_closure && scalar_ctx.is_none() {
         site.cb_pc.min(site.fn_pc)
     } else if site.can_skip_fn && scalar_ctx.is_none() {
         site.fn_pc
