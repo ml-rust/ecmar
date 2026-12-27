@@ -712,6 +712,13 @@ pub enum Op {
     I32ToF64(ValId),
     /// Truncate `F64` to signed `I32` (`ToInt32`).
     F64ToI32(ValId),
+    /// Truncate `F64` in `[-2^52, 2^52]` to signed `I32` modularly (`ToInt32`), deopting outside range or on NaN.
+    TruncF64ToI32 {
+        /// Source value (`F64`).
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
 
     // --- Arithmetic, bitwise, and comparisons ---
     /// Checked `I32` arithmetic. When `no_overflow` is `false`, overflow or divide-by-zero deopts.
@@ -1273,6 +1280,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::BoxBool(_)
         | Op::I32ToF64(_)
         | Op::F64ToI32(_)
+        | Op::TruncF64ToI32 { .. }
         | Op::ArithI32 { .. }
         | Op::ArithI32Wrap { .. }
         | Op::ArithF64 { .. }
@@ -1404,6 +1412,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::BoxBool(_)
         | Op::I32ToF64(_)
         | Op::F64ToI32(_)
+        | Op::TruncF64ToI32 { .. }
         | Op::ArithI32 { .. }
         | Op::ArithI32Wrap { .. }
         | Op::ArithF64 { .. }
@@ -1504,6 +1513,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::BoxBool(v)
         | Op::I32ToF64(v)
         | Op::F64ToI32(v)
+        | Op::TruncF64ToI32 { val: v, .. }
         | Op::Truthy(v)
         | Op::NotBool(v)
         | Op::Copy(v) => f(*v),
@@ -1680,6 +1690,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::BoxBool(v)
         | Op::I32ToF64(v)
         | Op::F64ToI32(v)
+        | Op::TruncF64ToI32 { val: v, .. }
         | Op::Truthy(v)
         | Op::NotBool(v)
         | Op::Copy(v) => *v = f(*v),

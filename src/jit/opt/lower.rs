@@ -150,6 +150,7 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::BoxBool(_)
                 | Op::I32ToF64(_)
                 | Op::F64ToI32(_)
+                | Op::TruncF64ToI32 { .. }
                 | Op::ArithI32 { .. }
                 | Op::ArithI32Wrap { .. }
                 | Op::ArithF64 { .. }
@@ -1322,39 +1323,6 @@ impl<'a> LowerState<'a> {
                 builder.ins().jump(done_blk, &[BlockArg::Value(iv)]);
 
                 builder.switch_to_block(not_int_blk);
-                let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_UNDEFINED);
-                let is_null = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_NULL);
-                let is_false = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_FALSE);
-                let is_zero = builder.ins().bor(is_undef, is_null);
-                let is_zero = builder.ins().bor(is_zero, is_false);
-
-                let zero_blk = builder.create_block();
-                let check_true_blk = builder.create_block();
-                builder.set_cold_block(zero_blk);
-                builder.set_cold_block(check_true_blk);
-                builder
-                    .ins()
-                    .brif(is_zero, zero_blk, &[], check_true_blk, &[]);
-
-                builder.switch_to_block(zero_blk);
-                let z = builder.ins().iconst(types::I32, 0);
-                builder.ins().jump(done_blk, &[BlockArg::Value(z)]);
-
-                builder.switch_to_block(check_true_blk);
-                let is_true = builder.ins().icmp_imm_s(IntCC::Equal, val, TAG_TRUE);
-                let one_blk = builder.create_block();
-                let check_f64_blk = builder.create_block();
-                builder.set_cold_block(one_blk);
-                builder.set_cold_block(check_f64_blk);
-                builder
-                    .ins()
-                    .brif(is_true, one_blk, &[], check_f64_blk, &[]);
-
-                builder.switch_to_block(one_blk);
-                let o = builder.ins().iconst(types::I32, 1);
-                builder.ins().jump(done_blk, &[BlockArg::Value(o)]);
-
-                builder.switch_to_block(check_f64_blk);
                 let is_f = self.is_f64(builder, val);
                 let f64_blk = builder.create_block();
                 let deopt_blk = builder.create_block();
@@ -3691,6 +3659,13 @@ impl<'a> LowerState<'a> {
                 };
                 let fv = self.unbox_to_f64(builder, v, repr);
                 let iv = self.f64_to_i32_trunc(builder, fv);
+                self.set_val(id, iv, Repr::I32);
+            }
+            Op::TruncF64ToI32 { val, frame } => {
+                let Some((v, repr)) = self.get_val(*val) else {
+                    return false;
+                };
+                let iv = self.emit_to_i32_inline(builder, v, repr, *frame);
                 self.set_val(id, iv, Repr::I32);
             }
 

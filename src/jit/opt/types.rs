@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use super::{
-    ArithOp, BlockId, DomTree, Facts, FrameState, Inst, Op, OptGraph, Repr, ValId, ValueType,
+    ArithOp, BitOp, BlockId, DomTree, Facts, FrameState, Inst, Op, OptGraph, Repr, ValId, ValueType,
 };
 
 /// Maximum fixed-point iterations before stopping.
@@ -173,7 +173,14 @@ fn infer_inst(
         Op::BytecodeOp { .. } | Op::Call { .. } | Op::LoadReg { .. } => {
             (None, Repr::Boxed, Facts::unknown())
         }
-        Op::ArithI32Wrap { .. } | Op::BitI32 { .. } => (None, Repr::I32, Facts::int32(None)),
+        Op::ArithI32Wrap { .. } => (None, Repr::I32, Facts::int32(None)),
+        Op::BitI32 { op: bit_op, .. } => {
+            if bit_op == BitOp::UShr {
+                (None, Repr::U32, Facts::number())
+            } else {
+                (None, Repr::I32, Facts::int32(None))
+            }
+        }
         Op::ArithI32 { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::ArithF64 { .. } => (None, Repr::F64, Facts::number()),
         Op::CmpI32 { .. } | Op::CmpF64 { .. } | Op::Truthy(_) | Op::NotBool(_) => {
@@ -186,7 +193,7 @@ fn infer_inst(
         Op::BoxF64(_) => (None, Repr::Boxed, Facts::number()),
         Op::BoxBool(_) => (None, Repr::Boxed, Facts::boolean()),
         Op::I32ToF64(_) => (None, Repr::F64, Facts::number()),
-        Op::F64ToI32(_) => (None, Repr::I32, Facts::int32(None)),
+        Op::F64ToI32(_) | Op::TruncF64ToI32 { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::LoadSeqLen { .. }
         | Op::LoadDenseVecLen { .. }
         | Op::ArrayLen { .. }
@@ -205,11 +212,11 @@ fn infer_inst(
             let lr = r_of(lhs);
             let rr = rhs.map(r_of);
             let both_i32 = lr == Repr::I32 && matches!(rr, None | Some(Repr::I32));
-            let both_num = matches!(lr, Repr::I32 | Repr::F64)
-                && matches!(rr, None | Some(Repr::I32 | Repr::F64));
-            let one_num_one_boxed = (matches!(lr, Repr::I32 | Repr::F64)
+            let both_num = matches!(lr, Repr::I32 | Repr::U32 | Repr::F64)
+                && matches!(rr, None | Some(Repr::I32 | Repr::U32 | Repr::F64));
+            let one_num_one_boxed = (matches!(lr, Repr::I32 | Repr::U32 | Repr::F64)
                 && matches!(rr, Some(Repr::Boxed)))
-                || (lr == Repr::Boxed && matches!(rr, Some(Repr::I32 | Repr::F64)));
+                || (lr == Repr::Boxed && matches!(rr, Some(Repr::I32 | Repr::U32 | Repr::F64)));
             let opt_phi_i32 = matches!(arith_op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
                 && ((lr == Repr::Boxed && rr == Some(Repr::I32) && phi_entry_is_i32(lhs))
                     || (lr == Repr::I32
@@ -252,24 +259,33 @@ fn infer_inst(
             rhs,
             ..
         } => {
+            let (out_repr, out_facts) = if bit_op == BitOp::UShr {
+                (Repr::U32, Facts::number())
+            } else {
+                (Repr::I32, Facts::int32(None))
+            };
             if !can_speculate {
-                return (None, Repr::I32, Facts::int32(None));
+                return (None, out_repr, out_facts);
             }
             let lr = r_of(lhs);
             let rr = rhs.map(r_of);
-            let both_i32 = lr == Repr::I32 && matches!(rr, None | Some(Repr::I32));
-            if both_i32 {
+            let can_specialize = matches!(lr, Repr::I32 | Repr::U32 | Repr::F64 | Repr::Boxed)
+                && matches!(
+                    rr,
+                    None | Some(Repr::I32 | Repr::U32 | Repr::F64 | Repr::Boxed)
+                );
+            if can_specialize {
                 (
                     Some(Op::BitI32 {
                         op: bit_op,
                         lhs,
                         rhs,
                     }),
-                    Repr::I32,
-                    Facts::int32(None),
+                    out_repr,
+                    out_facts,
                 )
             } else {
-                (None, Repr::I32, Facts::int32(None))
+                (None, out_repr, out_facts)
             }
         }
         Op::CmpBoxed { kind, lhs, rhs, .. } => {
@@ -284,8 +300,8 @@ fn infer_inst(
             );
             let one_str = f_of(lhs).ty == ValueType::String || f_of(rhs).ty == ValueType::String;
             let one_num_one_boxed = !one_str
-                && ((matches!(lr, Repr::I32 | Repr::F64) && rr == Repr::Boxed)
-                    || (lr == Repr::Boxed && matches!(rr, Repr::I32 | Repr::F64)));
+                && ((matches!(lr, Repr::I32 | Repr::U32 | Repr::F64) && rr == Repr::Boxed)
+                    || (lr == Repr::Boxed && matches!(rr, Repr::I32 | Repr::U32 | Repr::F64)));
             if one_str {
                 (None, Repr::Bool, Facts::boolean())
             } else if lr == Repr::I32 && rr == Repr::I32 {
@@ -294,7 +310,8 @@ fn infer_inst(
                     Repr::Bool,
                     Facts::boolean(),
                 )
-            } else if matches!(lr, Repr::I32 | Repr::F64) && matches!(rr, Repr::I32 | Repr::F64)
+            } else if matches!(lr, Repr::I32 | Repr::U32 | Repr::F64)
+                && matches!(rr, Repr::I32 | Repr::U32 | Repr::F64)
                 || (one_num_one_boxed && is_rel)
                 || (is_rel && lr == Repr::Boxed && rr == Repr::Boxed)
             {
@@ -350,7 +367,7 @@ fn insert_boundary_conversions(
                     return v;
                 }
                 match (have, want) {
-                    (Repr::I32, Repr::F64) => {
+                    (Repr::I32, Repr::F64) | (Repr::U32, Repr::F64) => {
                         let id = graph.fresh_val();
                         out.push(Inst {
                             id,
@@ -362,6 +379,7 @@ fn insert_boundary_conversions(
                         reprs.insert(id, Repr::F64);
                         id
                     }
+                    (Repr::U32, Repr::I32) | (Repr::I32, Repr::U32) => v,
                     (Repr::F64, Repr::I32) => {
                         let id = graph.fresh_val();
                         out.push(Inst {
@@ -508,10 +526,54 @@ fn insert_boundary_conversions(
                         *r = coerce_for(graph, &mut new_insts, reprs, *r, Repr::I32, f);
                     }
                 }
-                Op::ArithI32Wrap { lhs, rhs, .. } | Op::BitI32 { lhs, rhs, .. } => {
+                Op::ArithI32Wrap { lhs, rhs, .. } => {
                     *lhs = coerce_for(graph, &mut new_insts, reprs, *lhs, Repr::I32, orig_frame);
                     if let Some(r) = rhs {
                         *r = coerce_for(graph, &mut new_insts, reprs, *r, Repr::I32, orig_frame);
+                    }
+                }
+                Op::BitI32 { lhs, rhs, .. } => {
+                    let coerce_bit = |graph: &mut OptGraph,
+                                      out: &mut Vec<Inst>,
+                                      reprs: &mut HashMap<ValId, Repr>,
+                                      v: ValId|
+                     -> ValId {
+                        match reprs.get(&v).copied().unwrap_or(Repr::Boxed) {
+                            Repr::I32 | Repr::U32 => v,
+                            Repr::F64 | Repr::Boxed => {
+                                let frame = orig_frame
+                                    .or_else(|| {
+                                        graph
+                                            .frames
+                                            .iter()
+                                            .rposition(|f| f.pc == pc && !f.live_regs.is_empty())
+                                            .map(|i| i as u32)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        graph.add_frame(FrameState {
+                                            proto_id: graph.proto_id,
+                                            pc,
+                                            live_regs: Vec::new(),
+                                            caller: None,
+                                        })
+                                    });
+                                let id = graph.fresh_val();
+                                out.push(Inst {
+                                    id,
+                                    op: Op::TruncF64ToI32 { val: v, frame },
+                                    repr: Repr::I32,
+                                    facts: Facts::int32(None),
+                                    pc,
+                                });
+                                reprs.insert(id, Repr::I32);
+                                id
+                            }
+                            _ => coerce_for(graph, out, reprs, v, Repr::I32, orig_frame),
+                        }
+                    };
+                    *lhs = coerce_bit(graph, &mut new_insts, reprs, *lhs);
+                    if let Some(r) = rhs {
+                        *r = coerce_bit(graph, &mut new_insts, reprs, *r);
                     }
                 }
                 Op::ArithF64 { lhs, rhs, .. } => {
